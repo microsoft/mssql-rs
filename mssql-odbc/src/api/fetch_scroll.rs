@@ -7150,7 +7150,7 @@ mod tests {
         }
         assert_eq!(fetch_next(&h), SQL_ERROR);
         assert!(!posted_native(&h, 8134));
-        assert_eq!(last_state(&h), SQLSTATE_08S01, "the link is gone");
+        assert_eq!(last_state(&h), SQLSTATE_08S01);
         assert_eq!(fetch_next(&h), SQL_ERROR);
         assert_eq!(last_state(&h), SQLSTATE_24000, "nothing resumes after it");
     }

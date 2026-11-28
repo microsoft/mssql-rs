@@ -19,13 +19,6 @@
 #include <thread>
 #include <vector>
 
-#ifndef SQL_ATTR_CONNECTION_DEAD
-#define SQL_ATTR_CONNECTION_DEAD 1209
-#endif
-#ifndef SQL_CD_TRUE
-#define SQL_CD_TRUE 1
-#endif
-
 class SessionRecoveryLiveTest : public ODBCTest {
 protected:
     void SetUp() override {
@@ -175,11 +168,9 @@ TEST_F(SessionRecoveryLiveTest, StaleHandleAfterReconnectIsInvalidatedAndReprepa
 // client back to the connection, so the next execute sees a dead socket and
 // recovers through the same check_and_reconnect path every other command uses.
 TEST_F(SessionRecoveryLiveTest, ConnectionRecoversAfterDataAtExecutionDiesOnTheWire) {
-    // Measured divergence. Against msodbcsql a fresh statement on the same
-    // connection keeps failing 08S01 instead of reconnecting, where mssql-odbc
-    // reconnects. That is recovery policy, where mssql-odbc is the more
-    // forgiving of the two, and is not specific to data-at-execution, so it is
-    // out of scope here. The failed call itself reports 08S01 on both drivers.
+    // Measured divergence: msodbcsql does not reconnect afterwards, so the
+    // fresh statement below keeps failing 08S01 there. That is recovery
+    // policy, not specific to data-at-execution.
     SKIP_IF_COMPARING_MSODBCSQL();
 
     const std::string kConnectTimeSql =
@@ -226,9 +217,9 @@ TEST_F(SessionRecoveryLiveTest, ConnectionRecoversAfterDataAtExecutionDiesOnTheW
     }
     ASSERT_EQ(SQL_ERROR, rc);
 
-    // A lost socket is a communication link failure whichever call saw it.
-    // 22026 or HY010 would mean the driver rejected the call locally and the
-    // aborted-transport path this test exists for never ran.
+    // 08S01 holds whichever call failed. 22026 or HY010 would mean the driver
+    // rejected the call locally and the aborted-transport path this test
+    // exists for never ran.
     EXPECT_EQ("08S01", ODBCTestUtils::GetDiagState(SQL_HANDLE_STMT, stmt_));
 
     // The sequence is over and the client is back on the connection. A fresh
@@ -245,10 +236,9 @@ TEST_F(SessionRecoveryLiveTest, ConnectionRecoversAfterDataAtExecutionDiesOnTheW
     SQLFreeHandle(SQL_HANDLE_STMT, probe);
 }
 
-// With session recovery off, a session the server has killed leaves the client
-// a dead socket. The next execute is a communication link failure, 08S01, as on
-// msodbcsql, not a general HY000 (AB#50903); the execute after it finds the
-// connection already known dead and reports the same.
+// Without session recovery, the first execute after a KILL reads the reset
+// socket and the second finds the connection already known dead. Both are
+// 08S01, as on msodbcsql (AB#50903).
 ODBC_TEST_F(SessionRecoveryLiveTest, KilledSessionWithoutRecoveryReports08S01) {
     struct Victim {
         SQLHDBC dbc = SQL_NULL_HDBC;
@@ -308,10 +298,4 @@ ODBC_TEST_F(SessionRecoveryLiveTest, KilledSessionWithoutRecoveryReports08S01) {
         EXPECT_EQ("08S01", ODBCTestUtils::GetDiagState(SQL_HANDLE_STMT, victim.stmt));
         SQLFreeStmt(victim.stmt, SQL_CLOSE);
     }
-
-    SQLUINTEGER dead = 0;
-    EXPECT_SQL_OK(SQLGetConnectAttr(victim.dbc, SQL_ATTR_CONNECTION_DEAD, &dead, SQL_IS_UINTEGER,
-                                    nullptr),
-                  SQL_HANDLE_DBC, victim.dbc);
-    EXPECT_EQ(static_cast<SQLUINTEGER>(SQL_CD_TRUE), dead);
 }

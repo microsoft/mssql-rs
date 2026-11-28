@@ -372,10 +372,8 @@ pub(crate) fn claim_error_diag(error: ClaimError) -> DiagMsg {
 /// The override applies **only** to errors the engine raised. A transport or
 /// protocol failure is not the server rejecting the value, so labelling a
 /// dropped connection mid-`USE` as `HY024` would send the caller hunting for a
-/// bad catalog name. Those take [`post_tds_error`]'s general mapping instead:
-/// `08S01` for a lost connection, otherwise `HY000`. msodbcsql does relabel
-/// them, as `IDS_HY_024_01` "Database is invalid or cannot be accessed"
-/// (`sqlcmisc.cpp:1873-1898`); this driver deliberately does not.
+/// bad catalog name. Those take [`post_tds_error`]'s mapping instead, though
+/// msodbcsql reports them as `HY024` too (`sqlcmisc.cpp:1873-1898`).
 pub(crate) fn post_tds_error_as(
     state: &mut impl HasDiagnostics,
     err: &TdsError,
@@ -711,16 +709,9 @@ fn sqlstate_for_severity(class: i32) -> [u8; 5] {
     }
 }
 
-/// Whether `err` means the session's link is gone.
-///
-/// msodbcsql posts `08S01` ("Communication link failure") for every network
-/// read or write failure that is not its own timeout (`Parse.cpp:1449`, `:3103`;
-/// `TdsSend.cpp:989`, `:1246`, `:1272`; `sql_ums.cpp:1059`), whichever API was
-/// running. A failed or impossible session recovery posts its `IMC0x` detail
-/// record plus the same `08S01` "for Backcompat"
-/// (`connectionrecoverymanager.cpp:619-627`), and `08S01` (resource 40119)
-/// sorts ahead of every `IMC0x` (40420+), so it is record 1 there too. This
-/// driver posts only the `08S01`, carrying the recovery failure in its text.
+/// msodbcsql posts `08S01` for every network failure that is not a timeout
+/// (`tds/Parse.cpp:1449`, `tds/TdsSend.cpp:1246`), and puts `08S01` first
+/// after a failed or impossible recovery (`connectionrecoverymanager.cpp:619-626`).
 fn is_dead_connection(err: &TdsError) -> bool {
     matches!(
         err,
@@ -730,13 +721,6 @@ fn is_dead_connection(err: &TdsError) -> bool {
             | TdsError::SessionNotRecoverable(_)
             | TdsError::ReconnectionValidationFailed(_)
     )
-}
-
-/// A caller's `08xxx` default (`08001` while connecting, `08007` when a commit
-/// or rollback fails) already names the connection failure more precisely for
-/// its context than `08S01` would.
-fn is_connection_exception(state: [u8; 5]) -> bool {
-    state.starts_with(b"08")
 }
 
 /// Post one ODBC diagnostic record per server error in `err`.
@@ -752,9 +736,8 @@ fn is_connection_exception(state: [u8; 5]) -> bool {
 ///
 /// For any non-`SqlServerError` variant (transport, TLS, redirect, protocol,
 /// timeout, …), pushes a single record with `default`, native error 0, and
-/// the error's `Display` text. A lost connection overrides a non-`08xxx`
-/// `default` with `08S01`, and timeouts, cancellation, and encoded-length
-/// overflows carry their own states.
+/// the error's `Display` text. A lost connection takes `08S01` unless
+/// `default` is already an `08xxx` state.
 ///
 /// `default` therefore describes the caller's context for failures the engine
 /// did *not* raise — typically `08001` for connect-time failures and `HY000`
@@ -813,7 +796,7 @@ pub(crate) fn post_tds_error_with_info(
         TdsError::TimeoutError(_) => SQLSTATE_HYT00,
         TdsError::EncodedValueTooLong { .. } => SQLSTATE_22001,
         TdsError::OperationCancelledError(_) => SQLSTATE_HY008,
-        cause if is_dead_connection(cause) && !is_connection_exception(default) => SQLSTATE_08S01,
+        cause if is_dead_connection(cause) && !default.starts_with(b"08") => SQLSTATE_08S01,
         _ => default,
     };
     post_sql_error(state, sqlstate, 0, err.to_string());
