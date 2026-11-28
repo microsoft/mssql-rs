@@ -1240,12 +1240,32 @@ protected:
             std::to_string(spid_));
     }
 
-    /// KILLs the tested session and waits until the server has removed it.
+    /// KILLs the tested session and waits until the server has removed its
+    /// physical connection. SPIDs are reused, so the connection is matched by
+    /// its `connection_id`, read through the observer before the KILL so no
+    /// work is started on the victim.
     void KillTested() {
-        Exec("KILL " + std::to_string(spid_));
+        const std::string spid = std::to_string(spid_);
+        std::string connection_id;
+        {
+            ASSERT_SQL_OK(Run(stmt_, "SELECT CONVERT(varchar(36), connection_id) FROM "
+                                     "sys.dm_exec_connections WHERE session_id = " +
+                                         spid),
+                          SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+            SQLCHAR buf[64] = {};
+            SQLLEN indicator = 0;
+            ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_CHAR, buf, sizeof(buf), &indicator),
+                          SQL_HANDLE_STMT, stmt_);
+            SQLCloseCursor(stmt_);
+            connection_id = reinterpret_cast<const char*>(buf);
+        }
+        ASSERT_EQ(36u, connection_id.size());
+        Exec("KILL " + spid);
+        SQLFreeStmt(stmt_, SQL_CLOSE);
         const std::string alive =
-            "SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE session_id = " +
-            std::to_string(spid_);
+            "SELECT COUNT(*) FROM sys.dm_exec_connections WHERE connection_id = '" +
+            connection_id + "'";
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (Scalar(alive) != 0) {
             ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "session survived KILL";
