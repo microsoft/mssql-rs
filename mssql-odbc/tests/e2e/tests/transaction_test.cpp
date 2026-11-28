@@ -1165,11 +1165,13 @@ protected:
         TransactionLiveTest::TearDown();
     }
 
-    void ConnectTested(const std::string& extra = "") {
+    void ConnectTested(const std::string& prefix = "") {
         if (tested_ == SQL_NULL_HDBC) {
             ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &tested_), SQL_HANDLE_ENV, env_);
         }
-        SqlTString connstr = ODBCTestUtils::BuildConnectionString() + ODBCTestUtils::ToSqlTStr(extra);
+        // Prepended: the first occurrence of a keyword wins, so this overrides
+        // any value in the configured connection string.
+        SqlTString connstr = ODBCTestUtils::ToSqlTStr(prefix) + ODBCTestUtils::BuildConnectionString();
         SQLTCHAR outStr[1024] = {};
         SQLSMALLINT outLen = 0;
         ASSERT_SQL_OK(SQLDriverConnect(tested_, nullptr, const_cast<SQLTCHAR*>(connstr.c_str()),
@@ -1337,7 +1339,15 @@ TEST_F(AutoBeginTxnTest, SettingSurvivesReconnect) {
     ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
     EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
     ASSERT_SQL_OK(EndTran(SQL_COMMIT), SQL_HANDLE_DBC, tested_);
+#ifdef _WIN32
     EXPECT_EQ(0, ObservedTransaction());
+#else
+    // unixODBC frees the driver's connection on SQLDisconnect (SQLConnect.c,
+    // __disconnect_part_three) and replays only attributes set before
+    // connecting, so the value set while connected is gone and the default
+    // (on) applies.
+    EXPECT_NE(0, ObservedTransaction());
+#endif
 }
 
 // The replacement holds no user work, so switching autocommit on rolls it back
@@ -1447,7 +1457,7 @@ TEST_F(AutoBeginTxnTest, ResetAfterEndTranLeavesTheBorrowerInATransaction) {
 // is recovered.
 TEST_F(AutoBeginTxnTest, DroppedSessionAfterEndTranIsNotRecovered) {
     DisconnectTested();
-    ConnectTested(";ConnectRetryCount=1;ConnectRetryInterval=1");
+    ConnectTested("ConnectRetryCount=1;ConnectRetryInterval=1;");
     ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
     EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
     ASSERT_SQL_OK(EndTran(SQL_COMMIT), SQL_HANDLE_DBC, tested_);
@@ -1459,7 +1469,7 @@ TEST_F(AutoBeginTxnTest, DroppedSessionAfterEndTranIsNotRecovered) {
 
 TEST_F(AutoBeginTxnTest, DroppedSessionAfterEndTranWithoutReplacementIsRecovered) {
     DisconnectTested();
-    ConnectTested(";ConnectRetryCount=1;ConnectRetryInterval=1");
+    ConnectTested("ConnectRetryCount=1;ConnectRetryInterval=1;");
     ASSERT_SQL_OK(SetAutoBegin(tested_, 0), SQL_HANDLE_DBC, tested_);
     ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
     EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
