@@ -1442,10 +1442,9 @@ TEST_F(AutoBeginTxnTest, ResetAfterEndTranLeavesTheBorrowerInATransaction) {
 
 // Idle connection resiliency does not reconnect a session that holds a
 // transaction, and the replacement is one: after EndTran a dropped session is
-// reported rather than silently replaced, as on msodbcsql. With the replacement
-// turned off there is no transaction and the drop is recovered. Only the outcome
-// is compared: the SQLSTATE is 08S01 on msodbcsql and HY000 here until AB#50903
-// maps execute-path I/O failures to 08S01.
+// reported rather than silently replaced, as on msodbcsql, with 08S01 on both
+// drivers. With the replacement turned off there is no transaction and the drop
+// is recovered.
 TEST_F(AutoBeginTxnTest, DroppedSessionAfterEndTranIsNotRecovered) {
     DisconnectTested();
     ConnectTested(";ConnectRetryCount=1;ConnectRetryInterval=1");
@@ -1454,6 +1453,7 @@ TEST_F(AutoBeginTxnTest, DroppedSessionAfterEndTranIsNotRecovered) {
     ASSERT_SQL_OK(EndTran(SQL_COMMIT), SQL_HANDLE_DBC, tested_);
     KillTested();
     EXPECT_SQL_ERROR(Run(tested_stmt_, "SELECT 1"));
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, tested_stmt_, "08S01");
     SQLFreeStmt(tested_stmt_, SQL_CLOSE);
 }
 

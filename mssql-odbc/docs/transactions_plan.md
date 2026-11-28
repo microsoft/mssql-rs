@@ -283,11 +283,10 @@ Idle connection resiliency does not recover a session that holds a transaction,
 and the replacement is one, so this matches msodbcsql: a session killed after
 `SQLEndTran` (an idle pooled connection after its check-in rollback, or an Azure
 SQL connection past the gateway idle timeout) fails the next execute instead of
-reconnecting, and with the attribute off it reconnects. msodbcsql reports
-`08S01`; this driver reports `HY000`, the mapping every execute-path I/O error
-has today, until
-[AB#50903](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50903)
-maps them to `08S01`. Before this change, this driver reconnected silently in the
+reconnecting, and with the attribute off it reconnects. Both drivers report the
+failure as `08S01`
+([AB#50903](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50903)).
+Before this change, this driver reconnected silently in the
 first case, where msodbcsql did not. msodbcsql defers to the server's session
 recoverability (`CheckOrRecoverConnection`, `connectionrecoverymanager.cpp`),
 which the measured behaviour shows is withheld while a transaction is open, and
