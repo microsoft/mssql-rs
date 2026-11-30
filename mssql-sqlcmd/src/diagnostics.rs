@@ -5134,6 +5134,23 @@ impl Diagnosis {
         // when encryption starts at login, follows it.
         phases.sort_by_key(|s| s.ended);
         let redirected = followed_redirect(&mut phases) || redirected;
+        // An ActiveDirectoryIntegrated login: the server's pre-login answer
+        // the client chose from, as the ODBC driver does, and the choice, on
+        // the connection these phases are of. A routed login chooses again
+        // where it was sent, so the gateway's answer and choice never stand for
+        // that connection, even when it ended before the server answered.
+        // Read before a failed login around a failed TLS handshake is dropped:
+        // the choice is recorded on the login.
+        let integrated =
+            (self.request.authentication == Authentication::EntraIntegrated).then(|| {
+                let latest = |stage| phases.iter().rev().filter(move |s| s.stage == stage);
+                (
+                    latest(Stage::Prelogin)
+                        .find_map(|s| s.detail(connect_stage::FED_AUTH_REQUIRED))
+                        .map(str::to_string),
+                    latest(Stage::Login).find_map(IntegratedChoice::recorded),
+                )
+            });
         if matches!(ended, Ended::Failed(_)) {
             drop_enclosing_failures(&mut phases);
         }
@@ -5169,18 +5186,11 @@ impl Diagnosis {
             .filter(|s| s.stage == Stage::Login)
             .find_map(|s| s.detail(connect_stage::SPN))
             .map(str::to_string);
-        // An ActiveDirectoryIntegrated login: the server's pre-login answer
-        // the client chose from, as the ODBC driver does, and the choice.
-        if self.request.authentication == Authentication::EntraIntegrated {
-            let latest = |stage| all.iter().rev().filter(move |s| s.stage == stage);
-            if let Some(required) =
-                latest(Stage::Prelogin).find_map(|s| s.detail(connect_stage::FED_AUTH_REQUIRED))
-            {
-                check
-                    .fields
-                    .push(Field::plain("fedAuthRequired", required.to_string()));
+        if let Some((required, choice)) = integrated {
+            if let Some(required) = required {
+                check.fields.push(Field::plain("fedAuthRequired", required));
             }
-            if let Some(choice) = latest(Stage::Login).find_map(|s| IntegratedChoice::recorded(s)) {
+            if let Some(choice) = choice {
                 check
                     .fields
                     .push(Field::plain("authenticationUsed", choice.name()));
@@ -15922,6 +15932,117 @@ pub(crate) mod tests {
         assert_eq!(attempt.field("authenticationUsed"), Some("entra"));
         assert_eq!(report.authentication, Some(AuthOutcome::NotEvaluated));
         assert_eq!(report.execution_status, ExecutionStatus::Partial);
+    }
+
+    /// A routed `ActiveDirectoryIntegrated` login chooses again where it was
+    /// sent, so the connection attempt reports the pre-login answer and the
+    /// choice of that connection, never the gateway's, and neither when that
+    /// connection ended before the server answered.
+    #[test]
+    fn a_routed_integrated_login_reports_the_choice_made_where_it_was_sent() {
+        let refused = if cfg!(windows) {
+            10061
+        } else if cfg!(target_os = "macos") {
+            61
+        } else {
+            111
+        };
+        // The gateway does not require Microsoft Entra, so its login used
+        // SSPI, and it routed the login to node7.
+        let gateway = || {
+            Stages::new()
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    0,
+                    1,
+                    &[(cs::HOST, "db01.contoso.com"), (cs::ADDRESSES, "10.0.0.1")],
+                )
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    1,
+                    2,
+                    &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+                )
+                .add(
+                    Stage::Prelogin,
+                    Some(true),
+                    2,
+                    3,
+                    &[(cs::FED_AUTH_REQUIRED, "false")],
+                )
+                .add(
+                    Stage::Login,
+                    None,
+                    3,
+                    6,
+                    &[
+                        (cs::AUTHENTICATION, cs::AUTHENTICATION_SSPI),
+                        (cs::REDIRECTED, "true"),
+                    ],
+                )
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    7,
+                    8,
+                    &[(cs::HOST, "node7.contoso.com"), (cs::ADDRESSES, "10.0.0.9")],
+                )
+        };
+        let mut integrated = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+        integrated.authentication = Authentication::EntraIntegrated;
+
+        let routed = gateway()
+            .add(
+                Stage::Tcp,
+                Some(true),
+                8,
+                9,
+                &[(cs::ADDRESS, "10.0.0.9"), (cs::PORT, "11000")],
+            )
+            .add(
+                Stage::Prelogin,
+                Some(true),
+                9,
+                10,
+                &[(cs::FED_AUTH_REQUIRED, "true")],
+            )
+            .add(Stage::Tls, Some(true), 11, 12, &[])
+            .add(
+                Stage::Login,
+                Some(true),
+                10,
+                20,
+                &[(cs::AUTHENTICATION, cs::AUTHENTICATION_ENTRA)],
+            );
+        let report = observed(integrated.clone(), routed, Ended::Connected);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("redirected"), Some("true"), "{attempt:#?}");
+        assert_eq!(attempt.field("fedAuthRequired"), Some("true"));
+        assert_eq!(attempt.field("authenticationUsed"), Some("entra"));
+
+        let refused_route = gateway().add(
+            Stage::Tcp,
+            Some(false),
+            8,
+            9,
+            &[
+                (cs::ADDRESS, "10.0.0.9"),
+                (cs::PORT, "11000"),
+                (cs::OS_ERROR, &refused.to_string()),
+                (cs::ERROR, "Connection refused"),
+            ],
+        );
+        let report = observed(
+            integrated,
+            refused_route,
+            Ended::Failed(Error::Io(std::io::Error::from_raw_os_error(refused))),
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("redirected"), Some("true"), "{attempt:#?}");
+        assert_eq!(attempt.field("fedAuthRequired"), None, "{attempt:#?}");
+        assert_eq!(attempt.field("authenticationUsed"), None, "{attempt:#?}");
     }
 
     /// When the server asked for a token diagnose does not acquire, the

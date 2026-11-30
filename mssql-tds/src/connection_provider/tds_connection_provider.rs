@@ -1697,19 +1697,25 @@ mod tests {
             );
         }
 
-        /// Counts the SSPI contexts an attempt creates.
+        /// Records the endpoint of each SSPI context an attempt creates.
         #[derive(Default)]
-        struct CountingSspi(std::sync::atomic::AtomicUsize);
+        struct RecordingSspi(std::sync::Mutex<Vec<(String, u16)>>);
 
-        impl crate::security::SecurityContextProvider for CountingSspi {
+        impl RecordingSspi {
+            fn endpoints(&self) -> Vec<(String, u16)> {
+                self.0.lock().unwrap().clone()
+            }
+        }
+
+        impl crate::security::SecurityContextProvider for RecordingSspi {
             fn create_context(
                 &self,
                 _config: &crate::security::IntegratedAuthConfig,
-                _server: &str,
-                _port: u16,
+                server: &str,
+                port: u16,
             ) -> Result<Box<dyn crate::security::SecurityContext>, crate::security::SecurityError>
             {
-                self.0.fetch_add(1, Ordering::Relaxed);
+                self.0.lock().unwrap().push((server.to_string(), port));
                 Ok(Box::new(
                     crate::security::mock::MockSecurityContext::single_round(b"t".to_vec()),
                 ))
@@ -1741,7 +1747,7 @@ mod tests {
         #[test]
         fn active_directory_integrated_falls_back_to_sspi_as_the_odbc_driver_does() {
             for fallback in [true, false] {
-                let sspi = Arc::new(CountingSspi::default());
+                let sspi = Arc::new(RecordingSspi::default());
                 let tokens = CountingTokens::default();
                 let (attempt_sspi, attempt_tokens) = (sspi.clone(), tokens.clone());
                 let (result, log) = observe(|| async move {
@@ -1773,10 +1779,7 @@ mod tests {
                 let prelogin = &log.named(stage::PRELOGIN)[0];
                 assert_eq!(prelogin.field(stage::FED_AUTH_REQUIRED), Some("true"));
                 let login = &log.named(stage::LOGIN)[0];
-                let (contexts, asked) = (
-                    sspi.0.load(Ordering::Relaxed),
-                    tokens.0.load(Ordering::Relaxed),
-                );
+                let (contexts, asked) = (sspi.endpoints().len(), tokens.0.load(Ordering::Relaxed));
                 if fallback {
                     assert_eq!((contexts, asked), (1, 0));
                     assert_eq!(
@@ -1788,6 +1791,167 @@ mod tests {
                     assert_eq!(login.field(stage::AUTHENTICATION), None);
                 }
             }
+        }
+
+        /// A mock server that encrypts the session, with the test certificates
+        /// that `scripts/generate_mock_tds_server_certs.*` generates.
+        #[cfg(not(target_os = "windows"))]
+        async fn encrypting_server() -> mssql_mock_tds::MockTdsServer {
+            let certificates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("test_certificates");
+            let identity = mssql_mock_tds::create_test_identity(
+                &std::fs::read(certificates.join("valid_cert.pem")).unwrap(),
+                &std::fs::read(certificates.join("key.pem")).unwrap(),
+            )
+            .unwrap();
+            mssql_mock_tds::MockTdsServer::new_with_tls("127.0.0.1:0", Some(identity))
+                .await
+                .unwrap()
+        }
+
+        /// What a routed `ActiveDirectoryIntegrated` login did.
+        struct RoutedLogin {
+            log: StageLog,
+            gateway: (String, u16),
+            destination: (String, u16),
+            /// The endpoint of each SSPI context the login created.
+            sspi: Vec<(String, u16)>,
+            /// The Microsoft Entra tokens the login asked for.
+            tokens: usize,
+        }
+
+        /// Logs in with `ActiveDirectoryIntegrated`, falling back to SSPI as
+        /// the ODBC driver does, through a gateway that does not encrypt and
+        /// routes with Enhanced Routing to the server `destination` starts.
+        /// The gateway gets an SSPI login, and the routed database reaches
+        /// the server it routes to.
+        fn routed_integrated_login<S>(destination: impl FnOnce() -> S) -> RoutedLogin
+        where
+            S: Future<Output = mssql_mock_tds::MockTdsServer>,
+        {
+            let sspi = Arc::new(RecordingSspi::default());
+            let tokens = CountingTokens::default();
+            let (attempt_sspi, attempt_tokens) = (sspi.clone(), tokens.clone());
+            let ((result, ports, databases), log) = observe(|| async move {
+                let destination = destination().await;
+                let destination_port = destination.local_addr().port();
+                let logins = destination.connection_store();
+                let gateway = mssql_mock_tds::MockTdsServer::new_with_redirection_config(
+                    "127.0.0.1:0",
+                    mssql_mock_tds::RedirectionConfig::enhanced(
+                        "127.0.0.1",
+                        destination_port,
+                        "routed",
+                    ),
+                )
+                .await
+                .unwrap();
+                let gateway_port = gateway.local_addr().port();
+                let mut running = Vec::new();
+                for server in [gateway, destination] {
+                    let (stop, stopped) = tokio::sync::oneshot::channel();
+                    let task = tokio::spawn(async move {
+                        let _ = server.run_with_shutdown(stopped).await;
+                    });
+                    running.push((stop, task));
+                }
+                let mut context = context();
+                // Room for two connections and a TLS handshake.
+                context.connect_timeout = 10;
+                context.login_timeout = Some(10);
+                context.encryption_options.trust_server_certificate = true;
+                let method = TdsAuthenticationMethod::ActiveDirectoryIntegrated;
+                context.tds_authentication_method = method.clone();
+                context.entra_integrated_sspi_fallback = true;
+                context.security_context_provider = Some(attempt_sspi);
+                context
+                    .auth_method_map
+                    .insert(method, Box::new(attempt_tokens));
+                let result = TdsConnectionProvider::new()
+                    .create_client(context, &format!("tcp:127.0.0.1,{gateway_port}"), None)
+                    .await
+                    .map(drop);
+                let databases: Vec<Option<String>> = logins
+                    .lock()
+                    .await
+                    .all()
+                    .values()
+                    .map(|login| login.received_database.clone())
+                    .collect();
+                for (stop, task) in running {
+                    let _ = stop.send(());
+                    let _ = task.await;
+                }
+                (result, (gateway_port, destination_port), databases)
+            });
+            assert!(result.is_ok(), "{result:?}");
+            let (prelogins, logins) = (log.named(stage::PRELOGIN), log.named(stage::LOGIN));
+            assert_eq!(
+                (prelogins.len(), logins.len()),
+                (2, 2),
+                "{:#?}",
+                log.stages()
+            );
+            assert_eq!(prelogins[0].field(stage::ENCRYPTION), Some("NoEncryption"));
+            assert_eq!(
+                logins[0].field(stage::AUTHENTICATION),
+                Some(stage::AUTHENTICATION_SSPI)
+            );
+            assert_eq!(logins[0].field(stage::REDIRECTED), Some("true"));
+            assert_eq!(databases, [Some("routed".to_string())]);
+            let at = |port| ("127.0.0.1".to_string(), port);
+            RoutedLogin {
+                gateway: at(ports.0),
+                destination: at(ports.1),
+                sspi: sspi.endpoints(),
+                tokens: tokens.0.load(Ordering::Relaxed),
+                log,
+            }
+        }
+
+        /// A routed `ActiveDirectoryIntegrated` login chooses again from the
+        /// pre-login answer of the server it was sent to, as the ODBC driver
+        /// does for the new connection it opens for each route
+        /// (`OpenOrRedirectConnection`), and logs in there with a context of
+        /// its own: a server that does not encrypt gets an SSPI login for its
+        /// own endpoint, not the SSPI context of the login at the gateway.
+        #[test]
+        fn a_routed_integrated_login_chooses_again_where_it_is_sent() {
+            let routed = routed_integrated_login(|| async {
+                mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
+                    .await
+                    .unwrap()
+            });
+            let prelogin = &routed.log.named(stage::PRELOGIN)[1];
+            assert_eq!(prelogin.field(stage::ENCRYPTION), Some("NoEncryption"));
+            let login = &routed.log.named(stage::LOGIN)[1];
+            assert_eq!(
+                login.field(stage::AUTHENTICATION),
+                Some(stage::AUTHENTICATION_SSPI)
+            );
+            assert_eq!(routed.sspi, [routed.gateway, routed.destination]);
+            assert_eq!(routed.tokens, 0);
+        }
+
+        /// A routed `ActiveDirectoryIntegrated` login to a server that
+        /// encrypts, and requires Microsoft Entra, logs in there with a
+        /// Microsoft Entra token, though it logged in at the gateway with SSPI.
+        // Disabled on Windows: TDS 7.4 mock server TLS fails there (Bug #42534)
+        #[cfg(not(target_os = "windows"))]
+        #[test]
+        fn a_routed_integrated_login_uses_microsoft_entra_where_it_is_required() {
+            let routed = routed_integrated_login(encrypting_server);
+            let prelogin = &routed.log.named(stage::PRELOGIN)[1];
+            assert_eq!(prelogin.field(stage::ENCRYPTION), Some("Mandatory"));
+            assert_eq!(prelogin.field(stage::FED_AUTH_REQUIRED), Some("true"));
+            let login = &routed.log.named(stage::LOGIN)[1];
+            assert_eq!(
+                login.field(stage::AUTHENTICATION),
+                Some(stage::AUTHENTICATION_ENTRA)
+            );
+            assert_eq!(routed.sspi, [routed.gateway]);
+            assert_eq!(routed.tokens, 1);
         }
     }
 
