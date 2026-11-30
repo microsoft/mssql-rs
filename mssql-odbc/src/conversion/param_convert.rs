@@ -1224,7 +1224,7 @@ fn incomplete_utf8_tail(buf: &[u8]) -> usize {
 /// Length of the trailing bytes of `buf` that begin a UTF-16LE character which
 /// is not finished yet: half a code unit, and a high surrogate still waiting for
 /// its low half.
-fn incomplete_utf16_tail(buf: &[u8]) -> usize {
+pub(crate) fn incomplete_utf16_tail(buf: &[u8]) -> usize {
     let odd = buf.len() % 2;
     let units_end = buf.len() - odd;
     if units_end >= 2 {

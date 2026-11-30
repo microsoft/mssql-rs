@@ -1284,6 +1284,7 @@ impl From<&SqlType> for TdsDataType {
 mod tests {
     use std::borrow::Cow;
 
+    use super::PLP_UNKNOWN_LEN;
     use crate::datatypes::sql_string::{EncodingType, SqlString};
     use crate::datatypes::sqltypes::SqlType;
     use crate::error::Error;
@@ -2253,6 +2254,34 @@ mod tests {
         expected.extend_from_slice(&type_info_bytes(&SqlType::Udt(type_name, None)));
 
         assert_eq!(streamed_header_bytes(&param, false), expected);
+    }
+
+    #[test]
+    fn serialize_empty_json_preserves_following_parameter_framing() {
+        let parameters = [
+            RpcParameter::new(
+                None,
+                StatusFlags::NONE,
+                SqlType::Json(Some(String::new().into())),
+            ),
+            RpcParameter::new(None, StatusFlags::NONE, SqlType::Int(Some(42))),
+        ];
+        let mut mock = MockNetworkWriter::new(256);
+        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+        for parameter in &parameters {
+            block_on(parameter.serialize(
+                &mut writer,
+                &SqlCollation::default(),
+                true,
+                &GenericEncoder {},
+            ))
+            .unwrap();
+        }
+        let mut expected = vec![0, 0, 0xf4];
+        expected.extend_from_slice(&PLP_UNKNOWN_LEN.to_le_bytes());
+        expected.extend_from_slice(&0u32.to_le_bytes());
+        expected.extend_from_slice(&[0, 0, 0x26, 4, 4, 42, 0, 0, 0]);
+        assert_eq!(payload(&writer), expected);
     }
 
     #[test]
