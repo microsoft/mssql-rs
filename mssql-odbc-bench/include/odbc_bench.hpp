@@ -218,7 +218,8 @@ enum class OrmWorkload {
     /// `Model.objects.get(pk=...)` on an autocommit connection: prepare per
     /// execute and the release of the prepared handle on cursor close.
     django_get_by_pk,
-    /// `mssql_python.connect()` and `close()` on a new connection handle.
+    /// `mssql_python.connect()` and `close()` with `pooling(enabled=False)`, on a
+    /// new connection handle.
     connect_close,
 };
 

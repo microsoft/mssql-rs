@@ -4657,6 +4657,12 @@ private:
     }
 
     void expect_world_row(const std::vector<PyBoundColumn>& columns, std::int64_t id) {
+        constexpr auto kIntLength = static_cast<SQLLEN>(sizeof(SQLINTEGER));
+        if (columns[0].indicators[0] != kIntLength || columns[1].indicators[0] != kIntLength) {
+            fail("world " + std::to_string(id) + " returned indicators (" +
+                 std::to_string(columns[0].indicators[0]) + ", " +
+                 std::to_string(columns[1].indicators[0]) + ")");
+        }
         SQLINTEGER actual_id = 0;
         SQLINTEGER number = 0;
         std::memcpy(&actual_id, columns[0].at(0), sizeof(actual_id));
@@ -4668,8 +4674,9 @@ private:
     }
 
     void expect_scalar(PyCursor& cursor, std::int64_t expected) {
-        if (!cursor.fetchone(row_) || row_.size() != 1 || row_[0].indicator == SQL_NULL_DATA) {
-            fail("expected one non-NULL value");
+        if (!cursor.fetchone(row_) || row_.size() != 1 ||
+            row_[0].indicator != static_cast<SQLLEN>(sizeof(SQLINTEGER))) {
+            fail("expected one INT value");
         }
         const auto actual = static_cast<std::int64_t>(row_[0].as<SQLINTEGER>());
         if (actual != expected) {
@@ -4677,8 +4684,10 @@ private:
         }
     }
 
-    // `mssql_python.connect()` then `close()`: AUTOCOMMIT is set before connecting
-    // and read back twice; close rolls back, disconnects, and frees.
+    // `mssql_python.connect()` then `close()` with `pooling(enabled=False)` (or a
+    // pool miss): AUTOCOMMIT is set before connecting and read back twice; close
+    // rolls back, disconnects, and frees. A pooled close instead resets the
+    // connection with SQL_ATTR_RESET_CONNECTION, which this does not replay.
     void connect_close() {
         SQLHDBC dbc = SQL_NULL_HDBC;
         require_exact_success(SQLAllocHandle(SQL_HANDLE_DBC, session_.environment(), &dbc),

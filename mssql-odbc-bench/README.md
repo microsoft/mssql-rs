@@ -112,7 +112,7 @@ After both legs:
 Twenty-nine measurements, all of them C++ calls into the driver: sixteen over
 eleven tables, two `latency` ones that need no table, eight `params`/
 `lobwrite`/`cursorfetch` ones, three of them on temporary tables of the
-measuring connection, two `orm` ones (one on a temporary table), and one`
+measuring connection, two `orm` ones (one on a temporary table), and one
 `connect` one.
 Every id encodes the data shape, the row and column counts, and the access shape,
 and is identical on all three driver legs. The shapes are drawn from what
@@ -379,14 +379,17 @@ the listed driver path dominates the timed cost:
 |---|---|---|---|
 | `orm/select1_4b/sqlalchemy_checkout_rollback` | pool checkout, `conn.execute(text("SELECT 1")).scalar()`, checkin | new cursor, `SQLExecDirectW("SELECT 1")`, `fetchone`, `SQLFreeHandle`, `SQLEndTran(SQL_ROLLBACK)` | `SQLEndTran` on a manual-commit connection, and the transaction the next statement begins; statement allocate and free per execute |
 | `orm/get_by_pk_1_row_c2_8b/django_get` | `World.objects.get(id=...)` | new cursor, `SQLPrepareW` of `SELECT TOP 21 ... WHERE id = ?`, one narrowed `int` key, `SQLExecute`, `fetchmany(100)` until empty, `SQLFreeHandle`; autocommit | prepare per execute, and `SQLFreeHandle` of a prepared statement, which sends `sp_unprepare`; `write/insert_1000_rows_*` also does this, once per 1,000-row array insert |
-| `connect/sql_login_tls/connect_close` | `mssql_python.connect()` + `close()` | `SQLAllocHandle(SQL_HANDLE_DBC)`, `SQL_ATTR_AUTOCOMMIT` off, `SQLDriverConnectW`, two `SQLGetConnectAttrW(SQL_ATTR_AUTOCOMMIT)`, `SQL_ROLLBACK`, `SQLDisconnect`, `SQLFreeHandle` | login, TLS, and disconnect |
+| `connect/sql_login_tls/connect_close` | `mssql_python.connect()` + `close()` with `pooling(enabled=False)` | `SQLAllocHandle(SQL_HANDLE_DBC)`, `SQL_ATTR_AUTOCOMMIT` off, `SQLDriverConnectW`, two `SQLGetConnectAttrW(SQL_ATTR_AUTOCOMMIT)`, `SQL_ROLLBACK`, `SQLDisconnect`, `SQLFreeHandle` | login, TLS, and disconnect |
 
 A framework cursor close is a bare `SQLFreeHandle`. SQLAlchemy connections run
 with autocommit off, as `mssql-python` connects by default, so the rollback is a
 real request; Django switches its connection to autocommit. The connect workload
 uses the measuring configuration's connection string but, as `mssql-python`
 does, sets no packet size attribute; the driver stays loaded because the
-measuring connection is open.
+measuring connection is open. It replays a physical connect and disconnect,
+which `mssql-python` makes only with pooling off or on a pool miss; a pooled
+`close()` resets the connection with `SQL_ATTR_RESET_CONNECTION` instead, and
+that path is not replayed.
 
 Other common framework operations reach paths that other benchmarks already
 time, so they are not repeated here:
