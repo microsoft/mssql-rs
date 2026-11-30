@@ -278,11 +278,8 @@ impl ExecuteFailure {
         }
     }
 
-    fn breaks_session(&self, has_open_batch: bool, connection_dead: bool) -> bool {
-        // Provider cancellation leaves idle recovery retryable on the next request.
-        has_open_batch
-            || (!matches!(self.error, Error::TokenAcquisitionCancelled)
-                && (self.break_connection || connection_dead))
+    fn breaks_session(&self, has_open_batch: bool) -> bool {
+        has_open_batch || self.break_connection
     }
 }
 
@@ -295,10 +292,15 @@ impl From<Error> for ExecuteFailure {
     }
 }
 
-fn control_command_failure(client: &TdsClient, error: Error) -> ExecuteFailure {
-    if matches!(error, Error::OperationCancelledError(_))
-        && !client.has_open_batch()
-        && !client.is_connection_dead()
+fn control_command_failure(
+    client: &TdsClient,
+    error: Error,
+    request_admitted: bool,
+) -> ExecuteFailure {
+    if !request_admitted
+        || (matches!(error, Error::OperationCancelledError(_))
+            && !client.has_open_batch()
+            && !client.is_connection_dead())
     {
         error.into()
     } else {
@@ -332,6 +334,7 @@ async fn execute_on_client(
         ..Default::default()
     };
     if !autocommit && !client.has_active_transaction() {
+        let requests_admitted = client.requests_admitted();
         client
             .begin_transaction_with_options(
                 TransactionIsolationLevel::ReadCommitted,
@@ -339,7 +342,13 @@ async fn execute_on_client(
                 options.clone(),
             )
             .await
-            .map_err(|error| control_command_failure(client, error))?;
+            .map_err(|error| {
+                control_command_failure(
+                    client,
+                    error,
+                    client.requests_admitted() != requests_admitted,
+                )
+            })?;
     }
 
     let first = if use_prepare {
@@ -521,7 +530,7 @@ async fn execute_many_on_client(
         client
             .close_query()
             .await
-            .map_err(|error| control_command_failure(client, error))
+            .map_err(|error| control_command_failure(client, error, true))
             .map_err(|failure| ExecuteManyFailure {
                 failure,
                 row_index: 0,
@@ -836,7 +845,7 @@ pub(crate) fn execute<'py>(
             request.reset_cursor
         );
 
-        let (result, info_messages, has_open_batch, connection_dead) = {
+        let (result, info_messages, has_open_batch) = {
             let mut client = client.lock_operation(operation_id).await.map_err(|error| {
                 operation_guard.settle(false);
                 map_claim_error(error)
@@ -854,12 +863,7 @@ pub(crate) fn execute<'py>(
                 Vec::new()
             };
             let has_open_batch = client.has_open_batch();
-            (
-                result,
-                info_messages,
-                has_open_batch,
-                client.is_connection_dead(),
-            )
+            (result, info_messages, has_open_batch)
         };
 
         match result {
@@ -930,7 +934,7 @@ pub(crate) fn execute<'py>(
             }
             Err(error) => {
                 record_result_set_status("error");
-                operation_guard.settle(error.breaks_session(has_open_batch, connection_dead));
+                operation_guard.settle(error.breaks_session(has_open_batch));
                 worker_control.complete_if_released();
                 Err(map_execute_error(error.error, info_messages))
             }
@@ -1071,7 +1075,7 @@ pub(crate) fn executemany<'py>(
             );
 
             let execution_started = Instant::now();
-            let (result, info_messages, has_open_batch, connection_dead) = {
+            let (result, info_messages, has_open_batch) = {
                 let mut client = client.lock_operation(operation_id).await.map_err(|error| {
                     operation_guard.settle(false);
                     interruption_guard.complete();
@@ -1086,12 +1090,7 @@ pub(crate) fn executemany<'py>(
                     Vec::new()
                 };
                 let has_open_batch = client.has_open_batch();
-                (
-                    result,
-                    info_messages,
-                    has_open_batch,
-                    client.is_connection_dead(),
-                )
+                (result, info_messages, has_open_batch)
             };
             let execution_ms = execution_started.elapsed().as_millis();
 
@@ -1195,9 +1194,7 @@ pub(crate) fn executemany<'py>(
                 }
                 Err(error) => {
                     record_result_set_status("error");
-                    let connection_marked_broken = error
-                        .failure
-                        .breaks_session(has_open_batch, connection_dead);
+                    let connection_marked_broken = error.failure.breaks_session(has_open_batch);
                     operation_guard.settle(connection_marked_broken);
                     interruption_guard.complete();
                     fetch_state.set(FetchStatus::NoResultSet);
@@ -1253,9 +1250,9 @@ mod tests {
 
     use super::{
         EXECUTEMANY_BUFFER_YIELD_INTERVAL, EXECUTEMANY_EXECUTION_YIELD_INTERVAL, ExecuteFailure,
-        ParameterMetadata, PreparedState, accumulate_rowcount, get_or_create_binding_plan,
-        rowcount_from_rows_affected, settle_cancelled_execute, should_replace_prepared_statement,
-        yield_at_interval,
+        ParameterMetadata, PreparedState, accumulate_rowcount, control_command_failure,
+        get_or_create_binding_plan, rowcount_from_rows_affected, settle_cancelled_execute,
+        should_replace_prepared_statement, yield_at_interval,
     };
     use crate::async_handle::LogicalConnection;
     use crate::async_query_recovery::QueryControl;
@@ -1264,12 +1261,43 @@ mod tests {
     };
 
     #[test]
-    fn provider_cancellation_preserves_idle_recovery_but_not_an_open_batch() {
-        let failure = ExecuteFailure::broken(Error::TokenAcquisitionCancelled);
-        assert!(!failure.breaks_session(false, true));
-        assert!(failure.breaks_session(true, true));
-        let failure = ExecuteFailure::from(Error::OperationCancelledError("cancelled".into()));
-        assert!(failure.breaks_session(false, true));
+    fn pre_submission_failures_preserve_idle_recovery_but_not_an_open_batch() {
+        for error in [
+            Error::TokenAcquisitionCancelled,
+            Error::OperationCancelledError("cancelled".into()),
+            Error::SessionRecoveryFailed {
+                attempts: 3,
+                message: "retries exhausted".into(),
+            },
+            Error::ConnectionError("provider failed".into()),
+        ] {
+            let failure = ExecuteFailure::from(error);
+            assert!(!failure.breaks_session(false));
+            assert!(failure.breaks_session(true));
+        }
+        assert!(ExecuteFailure::broken(Error::TokenAcquisitionCancelled).breaks_session(false));
+    }
+
+    #[test]
+    fn control_failure_only_retires_dead_transport_after_request_admission() {
+        let (mut client, _) = tds_client_from_tokens_capturing(Vec::new());
+        client.mark_connection_dead();
+        assert!(client.is_connection_dead());
+        for admitted in [false, true] {
+            for error in [
+                Error::OperationCancelledError("cancelled".into()),
+                Error::SessionRecoveryFailed {
+                    attempts: 3,
+                    message: "retries exhausted".into(),
+                },
+                Error::ConnectionError("provider failed".into()),
+            ] {
+                assert_eq!(
+                    control_command_failure(&client, error, admitted).breaks_session(false),
+                    admitted
+                );
+            }
+        }
     }
 
     #[tokio::test]

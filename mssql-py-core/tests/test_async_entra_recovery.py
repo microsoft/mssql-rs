@@ -14,7 +14,7 @@ import pytest
 @pytest.mark.parametrize("operation", ["execute", "executemany"])
 @pytest.mark.parametrize("retry_count", [1, 3])
 @pytest.mark.parametrize(
-    "outcome", ["cancel-once", "cancel-always", "provider-failure", "success"]
+    "outcome", ["cancel-once", "cancel-always", "provider-failure", "provider-failure-once", "success"]
 )
 @pytest.mark.parametrize("owned", [False, True])
 @pytest.mark.parametrize("use_prepare", [False, True])
@@ -60,7 +60,10 @@ def test_provider_cancellation_stops_recovery_before_query_submission(
             async def get_token(self, scope, **kwargs):
                 assert kwargs == ({"tenant_id": "test-tenant"} if owned else {})
                 calls.append(scope)
-                if outcome == "provider-failure" and len(calls) > 1:
+                if (
+                    outcome == "provider-failure" and len(calls) > 1
+                    or outcome == "provider-failure-once" and len(calls) == 2
+                ):
                     raise RuntimeError("Controlled recovery acquisition failure")
                 elif outcome != "success" and (
                     len(calls) == 2 or (outcome == "cancel-always" and len(calls) > 2)
@@ -111,7 +114,7 @@ def test_provider_cancellation_stops_recovery_before_query_submission(
                     )
                 if outcome == "success":
                     await asyncio.wait_for(pending, 5)
-                elif outcome == "provider-failure":
+                elif outcome in ("provider-failure", "provider-failure-once"):
                     with pytest.raises(
                         mssql_py_core.OperationalError,
                         match="Async Entra token acquisition failed",
@@ -125,7 +128,7 @@ def test_provider_cancellation_stops_recovery_before_query_submission(
                 if owned:
                     assert len({id(credential) for credential in closed}) == expected_calls
 
-                if outcome in ("cancel-once", "cancel-always"):
+                if outcome in ("cancel-once", "cancel-always", "provider-failure-once"):
                     await asyncio.wait_for(wait_for_recovery_logins(), 3)
                     connections = mock_tds_server.get_connections()
                     recovery = [info for info in connections if info.recovery_login]
@@ -140,7 +143,7 @@ def test_provider_cancellation_stops_recovery_before_query_submission(
                     )
 
                     follow_up = cursor.execute("SELECT 1", use_prepare=use_prepare)
-                    if outcome == "cancel-once":
+                    if outcome in ("cancel-once", "provider-failure-once"):
                         await asyncio.wait_for(follow_up, 5)
                         assert await cursor.fetchone() == (1,)
                         assert await cursor.fetchone() is None
@@ -161,7 +164,7 @@ def test_provider_cancellation_stops_recovery_before_query_submission(
         connections = mock_tds_server.get_connections()
         recovery = [info for info in connections if info.recovery_login]
         assert len(recovery) == expected_calls - 1
-        if outcome not in ("success", "cancel-once"):
+        if outcome not in ("success", "cancel-once", "provider-failure-once"):
             assert sum(info.request_count for info in connections) == 1
             assert all(info.request_count == 0 and not info.authenticated for info in recovery)
             assert not mock_tds_server.has_received_token(
@@ -169,7 +172,7 @@ def test_provider_cancellation_stops_recovery_before_query_submission(
             )
         else:
             await asyncio.wait_for(wait_for_request(True), 3)
-            if outcome == "cancel-once":
+            if outcome in ("cancel-once", "provider-failure-once"):
                 assert sum(info.request_count for info in connections) == 2
                 cancelled_recovery = [
                     info for info in recovery if not info.authenticated

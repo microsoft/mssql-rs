@@ -89,6 +89,9 @@ For SDK authors integrating the native runtime:
   Credential-provider cancellation during idle session recovery propagates
   `CancelledError` without permanently breaking the logical connection when no
   batch is open; a later query can retry recovery.
+  Provider failures and exhausted reconnect attempts before request admission
+  likewise preserve retryability. Failed recovery of an admitted control command
+  still retires an unsafe session.
 - Concurrent async connection closes await one teardown outcome. Cancelling a
   close waiter does not stop cleanup. Direct close uses one five-second budget
   to settle operations, drain results, finalize transactions and close the
