@@ -43,6 +43,9 @@ textual `null`, but SQL JSON requires an object or array. Those values fail at
 the server through normal bulk error cleanup; they are not converted or wrapped.
 An Arrow null cell remains SQL NULL, not the JSON text `null`. Arrow fetching is
 unchanged; accepting `pa.json_()` on input does not require extension-typed output.
+Use PyArrow 21.0.0 or newer for JSON input. This is the qualified minimum for
+the Rust importer; availability of `pa.json_()` alone does not establish
+compatibility. Older versions can fail importing JSON over `string_view()`.
 
 ### Source failures and integration
 
@@ -74,12 +77,13 @@ Arrow JSON output remain separate `mssql-python` integration work.
 
 ### Contributor checks
 
-The Rust cursor importer tests exercise real PyArrow (19.0.1 or newer), not a replacement importer.
+The Rust cursor importer tests exercise real PyArrow (21.0.0 or newer), not a replacement importer.
 Install the `dev` extra in the Python environment used by `PYO3_PYTHON`; when
 embedding a virtual environment, also set `PYTHONPATH` to its site-packages
 directory (`Lib\site-packages` on Windows, or the result of
 `python -c 'import sysconfig; print(sysconfig.get_path("purelib"))'` on Linux).
-The Linux native-test pipeline provisions this environment before running Cargo.
+The Linux native-test pipeline pins PyArrow to 21.0.0 before running Cargo so
+the native importer tests exercise the supported minimum, not a newer release.
 Run `cargo nextest run --manifest-path mssql-py-core/Cargo.toml
 --frozen --lib` for native tests. Build/install the local wheel with maturin before running
 the JSON and source-failure Python tests. Live tests require the normal
