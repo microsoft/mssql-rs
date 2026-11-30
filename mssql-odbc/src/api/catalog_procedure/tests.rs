@@ -23,7 +23,7 @@ struct Server {
     task: tokio::task::JoinHandle<()>,
     address: std::net::SocketAddr,
     requests: Arc<Mutex<Vec<String>>>,
-    responses: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    responses: Arc<Mutex<VecDeque<Option<Vec<u8>>>>>,
 }
 
 fn packet(body: &[u8]) -> Vec<u8> {
@@ -50,7 +50,7 @@ impl Server {
     ) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let responses = Arc::new(Mutex::new(VecDeque::<Vec<u8>>::new()));
+        let responses = Arc::new(Mutex::new(VecDeque::<Option<Vec<u8>>>::new()));
         let (address, task) = runtime.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -84,7 +84,7 @@ impl Server {
                                 continue;
                             }
                             let response = match header[0] {
-                                0x12 => build_prelogin_response().to_vec(),
+                                0x12 => Some(build_prelogin_response().to_vec()),
                                 0x10 => {
                                     let mut login = build_login_ack().to_vec();
                                     let mut features = vec![(0x01, Vec::new())];
@@ -107,7 +107,7 @@ impl Server {
                                         );
                                     }
                                     login.extend_from_slice(&build_done_token(0));
-                                    packet(&login)
+                                    Some(packet(&login))
                                 }
                                 0x03 => {
                                     let all_headers = usize::try_from(u32::from_le_bytes(
@@ -134,12 +134,26 @@ impl Server {
                                         .expect("unexpected catalog RPC")
                                 }
                                 0x06 => {
-                                    mssql_mock_tds::protocol::build_attention_ack_packet().to_vec()
+                                    requests.lock().unwrap().push("ATTENTION".into());
+                                    Some(
+                                        mssql_mock_tds::protocol::build_attention_ack_packet()
+                                            .to_vec(),
+                                    )
                                 }
-                                _ => packet(&build_done_token(0)),
+                                0x01 => {
+                                    requests.lock().unwrap().push("SQL batch".into());
+                                    responses
+                                        .lock()
+                                        .unwrap()
+                                        .pop_front()
+                                        .expect("unexpected SQL batch")
+                                }
+                                _ => Some(packet(&build_done_token(0))),
                             };
-                            socket.write_all(&response).await.unwrap();
                             body.clear();
+                            if let Some(response) = response {
+                                socket.write_all(&response).await.unwrap();
+                            }
                         }
                     });
                 }
@@ -185,7 +199,7 @@ impl Server {
         self.responses
             .lock()
             .unwrap()
-            .push_back(build_query_result(&response).to_vec());
+            .push_back(Some(build_query_result(&response).to_vec()));
     }
 
     fn queue_database_change(&self, database: &str, response: QueryResponse) {
@@ -197,7 +211,10 @@ impl Server {
         body.extend_from_slice(&u16::try_from(change.len()).unwrap().to_le_bytes());
         body.extend_from_slice(&change);
         body.extend_from_slice(&build_query_result(&response)[8..]);
-        self.responses.lock().unwrap().push_back(packet(&body));
+        self.responses
+            .lock()
+            .unwrap()
+            .push_back(Some(packet(&body)));
     }
 
     fn calls(&self) -> Vec<String> {
@@ -597,5 +614,89 @@ fn recovery_login_info_survives_reselection_and_missing_procedure_fallback() {
         let state = stmt.inner.lock().unwrap();
         assert_eq!(state.diag_records.len(), 1);
         assert_eq!(state.diag_records[0].native_error, 5701);
+    }
+}
+#[test]
+fn delayed_catalog_timeout_drains_attention_before_sql_on_the_same_connection() {
+    for type_info in [false, true] {
+        let server = Server::start(true, true);
+        let h = TestHandles::with_env_dbc_stmt();
+        server.connect(&h);
+        let dbc = unsafe { crate::handles::handle_from_raw::<DbcHandle>(h.dbc) };
+        let connection = || {
+            dbc.inner
+                .lock()
+                .unwrap()
+                .wire
+                .client_mut_for_test()
+                .unwrap()
+                .client_connection_id()
+        };
+        let original_connection = connection();
+        assert_eq!(
+            unsafe {
+                crate::api::SQLSetStmtAttrW(h.stmt, SQL_ATTR_QUERY_TIMEOUT, 1usize as SqlPointer, 0)
+            },
+            SQL_SUCCESS
+        );
+        // Withhold the catalog response until the client sends ATTENTION.
+        server.responses.lock().unwrap().push_back(None);
+        let started = Instant::now();
+        assert_eq!(
+            if type_info {
+                unsafe { SQLGetTypeInfoW(h.stmt, SQL_SS_JSON) }
+            } else {
+                columns(&h, None)
+            },
+            SQL_ERROR
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+        {
+            let stmt =
+                unsafe { crate::handles::handle_from_raw::<crate::handles::StmtHandle>(h.stmt) };
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.diag_records[0].sql_state, *b"HYT00");
+        }
+        server.queue(QueryResponse::new(
+            vec![ColumnDefinition::new("answer", SqlDataType::Int)],
+            vec![Row::new(vec![ColumnValue::Int(42)])],
+        ));
+        let sql = "SELECT 42".encode_utf16().collect::<Vec<_>>();
+        assert_eq!(
+            unsafe { crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len() as i32) },
+            SQL_SUCCESS
+        );
+        assert_eq!(unsafe { SQLFetch(h.stmt) }, SQL_SUCCESS);
+        let mut answer = 0i32;
+        let mut length = 0;
+        assert_eq!(
+            unsafe {
+                SQLGetData(
+                    h.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&mut answer as *mut i32).cast(),
+                    4,
+                    &mut length,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(answer, 42);
+        assert_eq!(length, 4);
+        assert_eq!(unsafe { SQLFetch(h.stmt) }, SQL_NO_DATA);
+        assert_eq!(connection(), original_connection);
+        assert_eq!(
+            server.calls(),
+            [
+                if type_info {
+                    "[sys].sp_datatype_info_170"
+                } else {
+                    "[sys].sp_columns_170"
+                },
+                "ATTENTION",
+                "SQL batch",
+            ]
+        );
     }
 }
