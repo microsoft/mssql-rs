@@ -39,6 +39,15 @@ impl Server {
     }
 
     fn start_recoverable(vector: bool, json: bool, recovered_vector: bool) -> Self {
+        Self::start_with_recovery_info(vector, json, recovered_vector, false)
+    }
+
+    fn start_with_recovery_info(
+        vector: bool,
+        json: bool,
+        recovered_vector: bool,
+        recovery_info: bool,
+    ) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let responses = Arc::new(Mutex::new(VecDeque::<Vec<u8>>::new()));
@@ -51,6 +60,7 @@ impl Server {
                 let mut connection = 0;
                 loop {
                     let (mut socket, _) = listener.accept().await.unwrap();
+                    let recovered = connection != 0;
                     let vector = if connection == 0 {
                         vector
                     } else {
@@ -85,6 +95,17 @@ impl Server {
                                         features.push((0x0D, vec![1]));
                                     }
                                     login.extend_from_slice(&build_feature_ext_ack(&features));
+                                    if recovered && recovery_info {
+                                        login.extend_from_slice(
+                                            &mssql_mock_tds::protocol::build_info_token(
+                                                &mssql_mock_tds::InfoMessage::new(
+                                                    5701,
+                                                    10,
+                                                    "recovered login warning",
+                                                ),
+                                            ),
+                                        );
+                                    }
                                     login.extend_from_slice(&build_done_token(0));
                                     packet(&login)
                                 }
@@ -502,4 +523,79 @@ fn missing_modern_with_database_change_still_retries_legacy() {
             "[sys].sp_columns_170",
         ]
     );
+}
+
+#[test]
+fn empty_catalog_tracks_the_effective_database_after_envchange() {
+    let server = Server::start(true, true);
+    let h = TestHandles::with_env_dbc_stmt();
+    server.connect(&h);
+    server.queue(failure(2812));
+    server.queue(empty(18));
+    assert_eq!(columns(&h, Some("")), SQL_SUCCESS);
+    close(&h);
+    server.queue_database_change("db_b", empty(18));
+    assert_eq!(columns(&h, Some("")), SQL_SUCCESS);
+    close(&h);
+    server.queue(empty(18));
+    assert_eq!(columns(&h, Some("")), SQL_SUCCESS);
+    assert_eq!(
+        server.calls(),
+        [
+            "[sys].sp_columns_170",
+            "[sys].sp_columns_100",
+            "[sys].sp_columns_100",
+            "[sys].sp_columns_170",
+        ]
+    );
+}
+
+#[test]
+fn escaped_and_literal_catalog_names_share_the_effective_database_cache() {
+    let server = Server::start(true, true);
+    let h = TestHandles::with_env_dbc_stmt();
+    server.connect(&h);
+    server.queue(failure(2812));
+    server.queue(empty(18));
+    assert_eq!(columns(&h, Some(r"db\_a")), SQL_SUCCESS);
+    close(&h);
+    server.queue(empty(18));
+    assert_eq!(columns(&h, Some("db_a")), SQL_SUCCESS);
+    assert_eq!(
+        server.calls(),
+        [
+            "[db_a].sys.sp_columns_170",
+            "[db_a].sys.sp_columns_100",
+            "[db_a].sys.sp_columns_100",
+        ]
+    );
+}
+
+#[test]
+fn recovery_login_info_survives_reselection_and_missing_procedure_fallback() {
+    for missing in [false, true] {
+        let server = Server::start_with_recovery_info(true, true, true, true);
+        let h = TestHandles::with_env_dbc_stmt();
+        server.connect(&h);
+        let dbc = unsafe { crate::handles::handle_from_raw::<DbcHandle>(h.dbc) };
+        dbc.inner
+            .lock()
+            .unwrap()
+            .wire
+            .client_mut_for_test()
+            .unwrap()
+            .mark_connection_dead();
+        if missing {
+            server.queue(failure(2812));
+        }
+        server.queue(empty(19));
+        assert_eq!(
+            unsafe { SQLGetTypeInfoW(h.stmt, SQL_SS_JSON) },
+            SQL_SUCCESS_WITH_INFO
+        );
+        let stmt = unsafe { crate::handles::handle_from_raw::<crate::handles::StmtHandle>(h.stmt) };
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(state.diag_records.len(), 1);
+        assert_eq!(state.diag_records[0].native_error, 5701);
+    }
 }

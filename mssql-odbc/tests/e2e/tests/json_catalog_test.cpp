@@ -123,7 +123,14 @@ ODBC_TEST_F_MODES(JsonCatalogLiveTest, ColumnsEqualServerRowsThroughAnsiUnicodeA
         for (bool qualified : {false, true}) {
             SCOPED_TRACE(wide ? "Unicode" : "ANSI");
             SCOPED_TRACE(qualified ? "qualified" : "current database");
-            const std::string database = ODBCTestConfig::Instance().Database();
+            SQLCHAR database_buffer[1024] = {};
+            SQLINTEGER database_length = 0;
+            ASSERT_EQ(SQL_SUCCESS, SQLGetConnectAttrA(dbc_, SQL_ATTR_CURRENT_CATALOG,
+                database_buffer, sizeof(database_buffer), &database_length));
+            ASSERT_GE(database_length, 0);
+            ASSERT_LT(static_cast<size_t>(database_length), sizeof(database_buffer));
+            const std::string database(reinterpret_cast<const char*>(database_buffer),
+                                       static_cast<size_t>(database_length));
             SQLRETURN rc;
             if (wide) {
                 auto table = Wide(table_);

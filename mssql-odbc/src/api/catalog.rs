@@ -608,11 +608,15 @@ fn run_catalog_operation(
     }
 
     let pending = super::ird::clear_for_send(stmt, &client);
+    let cache_database = catalog
+        .as_deref()
+        .filter(|database| !database.is_empty())
+        .map(unescape_search_pattern);
     let mut exec_result = super::catalog_procedure::execute(
         dbc,
         &mut client,
         proc,
-        catalog.as_deref(),
+        cache_database.as_deref(),
         || build_params(false),
         |proc| qualified_proc_name(catalog, proc),
         budget,

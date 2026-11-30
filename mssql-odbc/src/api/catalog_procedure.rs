@@ -82,7 +82,8 @@ pub(super) fn execute(
     cancel: &CancelHandle,
 ) -> TdsResult<StatementResult> {
     let mut retry_legacy = false;
-    loop {
+    let mut recovery_info = Vec::new();
+    let result = (|| loop {
         let session = client.client_connection_id();
         let procedure = Procedure::from_legacy(legacy);
         let effective_database = database.unwrap_or_else(|| client.database());
@@ -123,6 +124,7 @@ pub(super) fn execute(
         if matches!(&result, Err(TdsError::UsageError(_)))
             && client.client_connection_id() != session
         {
+            recovery_info.extend(client.take_info_messages());
             retry_legacy = false;
             continue;
         }
@@ -142,7 +144,12 @@ pub(super) fn execute(
             continue;
         }
         return result;
+    })();
+    if !recovery_info.is_empty() {
+        recovery_info.extend(client.take_info_messages());
+        client.extend_info_messages(recovery_info);
     }
+    result
 }
 
 #[cfg(test)]

@@ -80,7 +80,10 @@ A missing modern procedure (server error 2812) retries its `_100` counterpart.
 The negative cache is independent for columns and type information, keyed by
 the exact effective database name and physical session. Switching databases
 selects that database's entry; reconnect and recovery discard old-session
-entries. Permission errors, transport failures, timeouts, and empty results
+entries. Empty catalog arguments use the current database, and escaped catalog
+names use the same unescaping as procedure qualification. Recovery login
+warnings remain attached to the caller-visible catalog operation.
+Permission errors, transport failures, timeouts, and empty results
 are not cached as missing procedures. Internal retries share the query timeout
 budget.
 
