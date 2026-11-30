@@ -9,10 +9,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <functional>
 #include <optional>
+#include <stdexcept>
 
 #ifndef SQL_SS_JSON
 #define SQL_SS_JSON (-157)
@@ -140,6 +142,17 @@ std::string MismatchCount(const std::string& jsonColumn, const std::string& text
            " AS json) AS nvarchar(max)) AS varbinary(max))))";
 }
 } // namespace
+
+TEST(JsonTvpOracleTest, ClientBytesDecodeIndependentlyOfDriverAndDatabase) {
+    if (!ODBCTestUtils::HasCodePageConverter(932) || !ODBCTestUtils::HasCodePageConverter(1252))
+        GTEST_SKIP() << "CP932/CP1252 converters unavailable";
+    EXPECT_EQ(std::string("{\"k\":\"\xe3\x81\x82?\"}"),
+              ODBCTestUtils::ClientBytesToUtf8("{\"k\":\"\x82\xa0?\"}", 932));
+    EXPECT_EQ(std::string("{\"k\":\"\xe2\x82\xac\"}"),
+              ODBCTestUtils::ClientBytesToUtf8("{\"k\":\"\x80\"}", 1252));
+    EXPECT_EQ(std::string("A\0B", 3), ODBCTestUtils::ClientBytesToUtf8(std::string("A\0B", 3), 65001));
+    EXPECT_THROW(ODBCTestUtils::ClientBytesToUtf8("\x82", 932), std::runtime_error);
+}
 
 class JsonTvpTest : public ODBCTest {
 protected:
@@ -424,17 +437,22 @@ TEST_F(JsonTvpTest, Utf8MadeInvalidOnlyAcrossPiecesIsRefused) {
 TEST_F(JsonTvpTest, ClientCodePageTextStreamedOneByteAtATime) {
     const auto type = CreateType("id int NOT NULL, j json NULL");
     ASSERT_SQL_OK(ExecText(stmt_, "CREATE TABLE #sink (id int NOT NULL, j json NULL)"), SQL_HANDLE_STMT, stmt_);
-    ASSERT_SQL_OK(ExecText(stmt_, "SELECT CONVERT(varchar(100), N'{\"k\":\"' + NCHAR(233) + NCHAR(8364) + N'\"}'), "
-                                  "CONVERT(nvarchar(100), CONVERT(varchar(100), N'{\"k\":\"' + NCHAR(233) + "
-                                  "NCHAR(8364) + N'\"}'))"), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(ExecText(stmt_, "SELECT CONVERT(varchar(100), N'{\"k\":\"' + NCHAR(233) + NCHAR(8364) + N'\"}')"),
+                  SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
     char clientText[128]{};
     SQLLEN clientLength = 0;
     ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_CHAR, clientText, sizeof(clientText), &clientLength),
                   SQL_HANDLE_STMT, stmt_);
     ASSERT_GT(clientLength, 0);
-    const auto expected = ReadWideColumn(2);
-    ASSERT_TRUE(expected.has_value());
+    ASSERT_LT(clientLength, static_cast<SQLLEN>(sizeof(clientText)));
+    unsigned codePage = 0;
+    const char* override = std::getenv("MSSQL_ODBC_TEST_CLIENT_CODE_PAGE");
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    if (override != nullptr && !(target != nullptr && std::string(target) == "msodbcsql"))
+        codePage = static_cast<unsigned>(std::stoul(override));
+    const auto expected = ODBCTestUtils::ClientBytesToUtf8(
+        std::string(clientText, static_cast<size_t>(clientLength)), codePage);
     Reset();
     ColumnBuffer ids(1, sizeof(SQLINTEGER)), j(1, 16);
     const SQLINTEGER one = 1;
@@ -447,7 +465,9 @@ TEST_F(JsonTvpTest, ClientCodePageTextStreamedOneByteAtATime) {
     }));
     ASSERT_EQ(SQL_NEED_DATA, ExecText(stmt_, "INSERT INTO #sink SELECT id, j FROM ?"));
     ASSERT_SQL_OK(StreamCells({Pieces(Bytes(clientText, clientText + clientLength), 1)}), SQL_HANDLE_STMT, stmt_);
-    EXPECT_EQ(*expected, ScalarText("SELECT CAST(j AS nvarchar(max)) FROM #sink"));
+    const auto actual = ScalarText("SELECT CAST(j AS nvarchar(max)) FROM #sink");
+    ASSERT_TRUE(actual.has_value());
+    EXPECT_EQ(expected, Utf8(*actual));
 }
 
 TEST_F(JsonTvpTest, DescribesTableTypeJsonColumn) {

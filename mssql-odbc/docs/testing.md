@@ -34,6 +34,11 @@ The C++ `json_tvp_test` target adapts JSON TVP cases from
 `/testsrc/ntdbms/sqlncli/ODBC/gtests/tests/`. It uses SQL Server's
 `CAST(text AS json)` as the value oracle and covers bindings, DAE, metadata,
 large values, invalid encoding, and statement reuse.
+The client-code-page streaming case decodes the actual fetched client bytes
+through the test harness's platform codec before sending them one at a time as
+a TVP cell. Its Unicode-content oracle includes client-side substitution when
+the client and database code pages differ and does not share the driver's JSON
+decoder. A server-independent case pins known CP932 and CP1252 byte mappings.
 
 Reference source: `sqlccmd.cpp`, `PutParamData`, maps a JSON TVP column to
 `SQL_WVARCHAR` with unlimited precision and converts binary input as UTF-8;
