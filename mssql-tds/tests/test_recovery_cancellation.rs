@@ -16,7 +16,7 @@ use mssql_tds::core::{CancelHandle, EncryptionSetting, TdsResult};
 use mssql_tds::error::Error;
 use tokio::sync::{Notify, oneshot};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum RecoveryFailure {
     ProviderCancellation,
     FactoryCancellation,
@@ -80,7 +80,7 @@ async fn recovery_stops_on_cancellation_but_retries_connection_errors() {
         for retry_count in [1, 3] {
             let failure_call =
                 if matches!(failure, RecoveryFailure::FinalAttemptCommandCancellation) {
-                    retry_count as usize + 1
+                    retry_count as usize
                 } else {
                     1
                 };
@@ -137,6 +137,8 @@ async fn recovery_stops_on_cancellation_but_retries_connection_errors() {
             })
             .await
             .unwrap();
+            // Exercise recovery cancellation independently of when the OS exposes the peer's FIN.
+            client.mark_connection_dead();
 
             let cancel = CancelHandle::new();
             let requests_admitted = client.requests_admitted();
@@ -153,23 +155,36 @@ async fn recovery_stops_on_cancellation_but_retries_connection_errors() {
                     | RecoveryFailure::FinalAttemptCommandCancellation
             ) {
                 let (result, ()) = tokio::join!(execute, async {
-                    recovery_started.notified().await;
+                    tokio::time::timeout(Duration::from_secs(15), recovery_started.notified())
+                        .await
+                        .expect("recovery did not reach the token factory");
                     cancel.cancel();
                 });
                 result
             } else {
                 execute.await
             };
-            let retried = matches!(failure, RecoveryFailure::ConnectionError);
+            let retried = matches!(failure, RecoveryFailure::ConnectionError) && retry_count > 1;
             if retried {
                 result.unwrap();
                 client.close_query().await.unwrap();
             } else {
                 let error = result.unwrap_err();
-                if matches!(failure, RecoveryFailure::ProviderCancellation) {
-                    assert!(matches!(error, Error::TokenAcquisitionCancelled));
+                if matches!(failure, RecoveryFailure::ConnectionError) {
+                    assert!(
+                        matches!(error, Error::SessionRecoveryFailed { attempts: 1, .. }),
+                        "{failure:?}, retry_count={retry_count}: {error:?}"
+                    );
+                } else if matches!(failure, RecoveryFailure::ProviderCancellation) {
+                    assert!(
+                        matches!(error, Error::TokenAcquisitionCancelled),
+                        "{failure:?}, retry_count={retry_count}: {error:?}"
+                    );
                 } else {
-                    assert!(matches!(error, Error::OperationCancelledError(_)));
+                    assert!(
+                        matches!(error, Error::OperationCancelledError(_)),
+                        "{failure:?}, retry_count={retry_count}: {error:?}"
+                    );
                 }
             }
 

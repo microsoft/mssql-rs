@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -200,11 +201,108 @@ def test_rust_coverage_publishes_only_cobertura():
         assert "--cobertura" in content, path
 
 
+def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
+    steps = next(
+        step["${{ if eq(parameters.enableTests, true) }}"]
+        for step in load_template("build-template.yml")["steps"]
+        if "${{ if eq(parameters.enableTests, true) }}" in step
+    )
+    run = next(
+        step for step in steps
+        if isinstance(step, dict)
+        and step.get("displayName") == "Run pool contracts, stack regression and live SQL tests (mssql-py-core)"
+    )
+    assert steps.index(run) > steps.index("${{ parameters.beforeTestSteps }}")
+    command = run["script"]
+    assert command.startswith("cargo fetch && cargo nextest run --frozen ")
+    assert '--lib -E "test(pool::)" --profile ci' in command
+    assert " && cargo nextest run " in command
+    assert (
+        '--test pool_sql -E "test(live_) | test(mock_recovery_keeps)" '
+        '--run-ignored all --profile pool-sql'
+    ) in command
+    assert run["workingDirectory"] == "$(Build.SourcesDirectory)/mssql-py-core"
+    assert run["condition"] == _PR
+    assert run["env"] == {
+        "SQL_PASSWORD": "$(SQL_PASSWORD)",
+        "DB_HOST": "localhost",
+        "DB_PORT": "1433",
+        "DB_USERNAME": "sa",
+        "TRUST_SERVER_CERTIFICATE": "true",
+    }
+    publish = next(
+        step for step in steps
+        if isinstance(step, dict)
+        and step.get("displayName") == "Publish pool test results (mssql-py-core)"
+    )
+    assert publish["condition"] == _PR.replace("succeeded()", "succeededOrFailed()")
+    assert publish["inputs"]["failTaskOnFailedTests"] is True
+    for profile in ("ci", "pool-sql"):
+        assert f"/target/nextest/{profile}/junit.xml" in publish["inputs"]["testResultsFiles"]
+
+
+def test_container_pool_validation_receives_sql_and_preserves_unit_results():
+    steps = load_template("build-template-container.yml")["steps"]
+    run = next(
+        step for step in steps if step.get("displayName") == "Run Rust unit tests (mssql-py-core)"
+    )
+    assert "--network testnet" in run["script"]
+    for setting in (
+        "-e SQL_PASSWORD",
+        '-e DB_HOST="sql1"',
+        '-e DB_USERNAME="sa"',
+        '-e TRUST_SERVER_CERTIFICATE="true"',
+    ):
+        assert setting in run["script"]
+    assert run["env"]["SQL_PASSWORD"] == "$(SQL_PASSWORD)"
+    script = (_ROOT / ".pipeline" / "scripts" / "containerized-pycore-rust-test.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "set -e\n" in script
+    assert "--test pool_sql -E 'test(live_)'" in script
+    assert "--run-ignored only --profile pool-sql" in script
+    assert script.index("--profile ci") < script.index("--profile pool-sql")
+    assert script.index("--profile pool-sql") < script.index("cargo llvm-cov report")
+    publish = next(
+        step for step in steps
+        if step.get("displayName") == "Publish mssql-py-core Rust test results"
+    )
+    for profile in ("ci", "pool-sql"):
+        assert f"/target/nextest/{profile}/junit.xml" in publish["inputs"]["testResultsFiles"]
+
+
 def test_kerberos_archive_flag_matches_bash_comparison():
     template = (_TEMPLATES / "kerberos-test-template.yml").read_text(encoding="utf-8")
     # Template expressions render booleans as True/False.
     assert "USE_ARCHIVE: '${{ lower(parameters.useArchive) }}'" in template
     assert 'if [ "$USE_ARCHIVE" = "true" ]; then' in template
+
+
+@pytest.mark.skipif(
+    any(shutil.which(tool) is None for tool in ("cargo", "cargo-nextest")),
+    reason="needs Cargo and nextest",
+)
+def test_nextest_config_works_without_driver_crate(tmp_path):
+    (tmp_path / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["mssql-tds"]\nresolver = "2"\n', encoding="utf-8"
+    )
+    crate = tmp_path / "mssql-tds"
+    (crate / "src").mkdir(parents=True)
+    (crate / "Cargo.toml").write_text(
+        '[package]\nname = "mssql-tds"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    (crate / "src" / "lib.rs").write_text(
+        "#[test]\nfn kerberos_fixture() {}\n", encoding="utf-8"
+    )
+    (tmp_path / ".config").mkdir()
+    shutil.copyfile(_ROOT / ".config" / "nextest.toml", tmp_path / ".config" / "nextest.toml")
+    result = subprocess.run(
+        ["cargo", "nextest", "list", "--offline", "--profile", "ci"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "kerberos_fixture" in result.stdout
 
 
 # Stands in for docker against one fake container whose filesystem is
@@ -234,6 +332,10 @@ case "$cmd" in
           echo "error: workspace root manifest at /workspace/Cargo.toml does not exist" >&2
           exit 101
         fi
+        if [[ "$*" == *"--archive-file"* ]] && [ ! -d "$root/workspace/mssql-rs" ]; then
+          echo "error: for mssql-rs, current directory /workspace/mssql-rs is not a directory" >&2
+          exit 101
+        fi
         if [ ! -f "$root/workspace/.config/nextest.toml" ]; then
           echo "error: profile ci not found" >&2
           exit 101
@@ -253,7 +355,7 @@ def _kerberos_runner(tmp_path, *, lockfile=False, archive=True, config=True):
     shutil.copyfile(_ROOT / "kerberos-test" / "run-kerberos-tests.sh", runner)
     (runner.parent / ".env").write_text("KERBEROS_TEST_USER_PASSWORD=pw\n", newline="\n")
     (repo / "Cargo.toml").write_text("# full workspace manifest\n")
-    for crate in ("mssql-tds", "mssql-tds-cli", "mssql-mock-tds"):
+    for crate in ("mssql-tds", "mssql-tds-cli", "mssql-mock-tds", "mssql-rs"):
         (repo / crate / "target").mkdir(parents=True)
         (repo / crate / "Cargo.toml").write_text(f'[package]\nname = "{crate}"\n')
         (repo / crate / "target" / "stale").write_text("")
@@ -298,9 +400,11 @@ def test_kerberos_runner_stages_workspace_before_tests(tmp_path, args, runs, loc
     assert result.returncode == 0, result.stdout + result.stderr
     assert test_runs == runs
     manifest = (workspace / "Cargo.toml").read_text()
-    assert '"mssql-tds",' in manifest and "full workspace manifest" not in manifest
+    assert '"mssql-tds",' in manifest and '"mssql-rs",' in manifest
+    assert "full workspace manifest" not in manifest
     assert (workspace / ".config" / "nextest.toml").is_file()
     assert (workspace / "mssql-tds" / "Cargo.toml").is_file()
+    assert (workspace / "mssql-rs" / "Cargo.toml").is_file()
     assert not (workspace / "mssql-tds" / "target").exists()
     # CI checkouts have no Cargo.lock (it is gitignored); tar must not fail on it.
     assert (workspace / "Cargo.lock").exists() == lockfile
@@ -979,6 +1083,13 @@ def test_pipeline_tests_run_in_shared_validation(selector):
     assert not step.get("continueOnError", False)
 
 
+def test_windows_validation_has_room_for_driver_test_suite():
+    stages = load_template("validation-stages.yml")["stages"]
+    build = next(stage for stage in stages if stage["stage"] == "Build")
+    windows = next(job for job in build["jobs"] if job.get("job") == "Build_Windows")
+    assert windows["timeoutInMinutes"] == 90
+
+
 def test_release_automation_bash_oracles_run_on_linux():
     stages = load_template("validation-stages.yml")["stages"]
     build = next(stage for stage in stages if stage["stage"] == "Build")
@@ -1110,52 +1221,24 @@ def test_cross_repo_jobs_share_the_pinned_checkout(template):
     assert "mssql-python-branch" not in text
 
 
-def test_macos_docker_condition_preserves_other_callers():
+def test_macos_docker_setup_only_downloads_toolchain():
     template = load_template("macos-docker-steps.yml")
-    condition = next(p for p in template["parameters"] if p["name"] == "condition")
-    assert condition == {"name": "condition", "type": "string", "default": "succeeded()"}
-    start_colima = "${{ if eq(parameters.startColima, true) }}"
-    steps = []
-    for step in template["steps"]:
-        steps.extend(step.get(start_colima, [step]))
-    assert any("start-colima-macos.sh" in step.get("script", "") for step in steps)
-    for step in steps:
-        assert step["condition"] == "${{ parameters.condition }}"
-        assert not step.get("continueOnError", False)
-
-    sql_steps = load_template("sql-setup-template.yml")["steps"]
-    foreground = (
-        "${{ if and(eq(parameters.buildTarget, 'MacOS'), "
-        "eq(parameters.startMacOSSqlInBackground, false)) }}"
-    )
-    macos = next(step[foreground] for step in sql_steps if foreground in step)
-    docker = next(step for step in macos if step.get("template") == "macos-docker-steps.yml")
-    assert "condition" not in docker.get("parameters", {})
-    sql = next(step for step in macos if "start-sql-server-macos.sh" in step.get("script", ""))
-    assert sql.get("condition", "succeeded()") == "succeeded()"
+    assert [parameter["name"] for parameter in template["parameters"]] == ["toolchainVersion"]
+    assert all("start-colima-macos.sh" not in str(step) for step in template["steps"])
+    assert all("Install and start Colima" not in str(step) for step in template["steps"])
 
 
-def test_macos_sql_setup_can_start_in_the_background():
+def test_macos_sql_setup_always_starts_in_the_background():
     template = load_template("sql-setup-template.yml")
-    parameter = next(
-        p for p in template["parameters"] if p["name"] == "startMacOSSqlInBackground"
-    )
-    assert parameter == {
-        "name": "startMacOSSqlInBackground", "type": "boolean", "default": False,
-    }
-    background = (
-        "${{ if and(eq(parameters.buildTarget, 'MacOS'), "
-        "eq(parameters.startMacOSSqlInBackground, true)) }}"
-    )
+    assert all(p["name"] != "startMacOSSqlInBackground" for p in template["parameters"])
+    background = "${{ if eq(parameters.buildTarget, 'MacOS') }}"
     steps = next(step[background] for step in template["steps"] if background in step)
     docker, start = steps
-    assert docker == {
-        "template": "macos-docker-steps.yml", "parameters": {"startColima": False},
-    }
+    assert docker == {"template": "macos-docker-steps.yml"}
     script = start["script"]
-    assert script.startswith(
+    assert (
         'bash .pipeline/scripts/background-step.sh start "$(Agent.TempDirectory)/macos-sql"'
-    )
+    ) in script
     colima = script.index("start-colima-macos.sh &&")
     assert script.index('PATH="$TOOLCHAIN_DIR/bin:$PATH" bash .pipeline/scripts/'
                         "start-sql-server-macos.sh") > colima
@@ -1164,6 +1247,52 @@ def test_macos_sql_setup_can_start_in_the_background():
         "SQL_PASSWORD": "$(SQL_PASSWORD)",
     }
     assert start.get("condition", "succeeded()") == "succeeded()"
+    assert script.index("macosSqlStarted]true") > colima
+    assert (
+        'background-step.sh wait \\"$(Agent.TempDirectory)/macos-sql\\" 3300'
+    ) in script
+
+
+def test_macos_startup_budgets_allow_a_full_retry_and_fit_outer_limits():
+    def default(script, name):
+        text = (_ROOT / ".pipeline" / "scripts" / script).read_text(encoding="utf-8")
+        return int(re.search(rf"{name}=\$\{{{name}:-([0-9]+)\}}", text).group(1))
+
+    attempt = default("start-colima-macos.sh", "COLIMA_START_TIMEOUT_SECONDS")
+    attempts = default("start-colima-macos.sh", "COLIMA_START_ATTEMPTS")
+    colima = default("start-colima-macos.sh", "COLIMA_BUDGET_SECONDS")
+    sql = default("start-sql-server-macos.sh", "SETUP_BUDGET_SECONDS")
+    assert attempt >= 900
+    assert attempts >= 2
+    assert colima >= 2 * attempt + 120
+
+    stages = load_template("validation-stages.yml")["stages"]
+    build = next(stage for stage in stages if stage["stage"] == "Build")
+    tests = next(job for job in build["jobs"] if job.get("job") == "Test_MacOS")
+    rust = next(step for step in tests["steps"] if step.get("template") == "build-template.yml")
+    python = load_template("test-mssql-python-macos-template.yml")["steps"]
+    before_test_steps = rust["parameters"]["beforeTestSteps"]
+    cancellation_tests = next(
+        step for step in before_test_steps
+        if step.get("displayName") == "Run deterministic transport cancellation tests (macOS, pre-SQL)"
+    )
+    assert cancellation_tests["displayName"] == (
+        "Run deterministic transport cancellation tests (macOS, pre-SQL)"
+    )
+    assert cancellation_tests["timeoutInMinutes"] == 15
+    assert "cancellation_preserves_a_parser_paused_mid_row" in cancellation_tests["script"]
+    assert (
+        "attention_timeout_while_draining_after_a_partial_row_retires_the_connection"
+        in cancellation_tests["script"]
+    )
+    joins = [
+        next(step for step in before_test_steps if step.get("displayName") == "Wait for Colima and SQL Server"),
+        next(step for step in python if step.get("displayName") == "Wait for Colima and SQL Server"),
+    ]
+    for join in joins:
+        timeout = int(join["script"].rsplit(" ", 1)[1])
+        assert timeout >= colima + sql + 180
+        assert join["timeoutInMinutes"] * 60 > timeout
 
 
 def _background_step(tmp_path, *args, timeout=30):
@@ -1212,7 +1341,8 @@ def test_background_step_timeout_counts_from_start(tmp_path, ignore_term):
 
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
-def test_background_step_timeout_stops_nested_run_bounded(tmp_path):
+@pytest.mark.parametrize("action", ["wait", "stop"])
+def test_background_step_stops_nested_run_bounded(tmp_path, action):
     shutil.copyfile(_ROOT / ".pipeline" / "scripts" / "run-bounded.sh",
                     tmp_path / "run-bounded.sh")
     started = _background_step(
@@ -1229,7 +1359,8 @@ def test_background_step_timeout_stops_nested_run_bounded(tmp_path):
     assert pid_file.exists()
     child_pid = pid_file.read_text(encoding="utf-8").strip()
     assert child_pid.isdecimal()
-    joined = _background_step(tmp_path, "wait", "state", "1")
+    args = ("wait", "state", "1") if action == "wait" else ("stop", "state")
+    joined = _background_step(tmp_path, *args)
     probe = subprocess.run(
         [_BASH, "-c", 'kill -0 "$1" 2>/dev/null', "_", child_pid],
         capture_output=True, text=True, timeout=10,
@@ -1240,8 +1371,11 @@ def test_background_step_timeout_stops_nested_run_bounded(tmp_path):
             capture_output=True, text=True, timeout=10,
         )
         assert cleanup.returncode == 0, cleanup.stderr
-    assert joined.returncode == 1
-    assert "did not finish within 1s of starting" in joined.stdout
+    assert joined.returncode == (1 if action == "wait" else 0), joined.stdout + joined.stderr
+    if action == "wait":
+        assert "did not finish within 1s of starting" in joined.stdout
+    else:
+        assert "Stopped background process group" in joined.stdout
     assert probe.returncode != 0, "Nested bounded process survived the timeout"
     assert not (tmp_path / "escaped").exists()
 
@@ -1283,6 +1417,56 @@ def test_run_bounded_still_returns_timeout_status(tmp_path):
 
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
+def test_run_bounded_counts_elapsed_time_instead_of_poll_iterations(tmp_path):
+    shutil.copyfile(_ROOT / ".pipeline" / "scripts" / "run-bounded.sh",
+                    tmp_path / "run-bounded.sh")
+    result = subprocess.run(
+        [_BASH, "-c", """
+set -euo pipefail
+. ./run-bounded.sh
+echo 100 > clock
+date() { cat clock; }
+sleep() {
+  if [ "$1" = 2 ]; then
+    echo 200 > clock
+    echo poll >> polls
+  else
+    command sleep 0.1
+  fi
+}
+run_bounded 60 bash -c 'sleep 30'
+"""],
+        cwd=tmp_path, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 124, result.stdout + result.stderr
+    assert (tmp_path / "polls").read_text(encoding="utf-8").splitlines() == ["poll"]
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize("finished", [False, True])
+def test_background_step_stop_handles_missing_or_completed_work(tmp_path, finished):
+    if finished:
+        result = _background_step(tmp_path, "start", "state", "bash", "-c", "echo done")
+        assert result.returncode == 0, result.stdout + result.stderr
+        result = _background_step(tmp_path, "wait", "state", "20")
+        assert result.returncode == 0, result.stdout + result.stderr
+    result = _background_step(tmp_path, "stop", "state")
+    assert result.returncode == 0, result.stdout + result.stderr
+    expected = "already finished" if finished else "No background command was started"
+    assert expected in result.stdout
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+def test_background_step_stop_rejects_invalid_process_id(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "pid").write_text("0", encoding="utf-8")
+    result = _background_step(tmp_path, "stop", "state")
+    assert result.returncode == 1
+    assert "Invalid background process ID" in result.stdout
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
 def test_background_step_rejects_late_completion_before_wait(tmp_path):
     started = _background_step(tmp_path, "start", "state", "bash", "-c", "echo finished")
     assert started.returncode == 0, started.stdout + started.stderr
@@ -1299,7 +1483,7 @@ def test_background_step_rejects_late_completion_before_wait(tmp_path):
 @pytest.mark.parametrize(
     "args",
     [(), ("start",), ("start", "state"), ("wait", "state"), ("wait", "state", "x"),
-     ("join", "state", "1")],
+     ("join", "state", "1"), ("stop", "state", "extra")],
 )
 def test_background_step_rejects_bad_usage(tmp_path, args):
     result = _background_step(tmp_path, *args)
@@ -1338,13 +1522,15 @@ def test_build_template_test_overlap_parameters():
     prebuild = steps[keys.index(prebuild_key)][prebuild_key][0]
     assert prebuild["script"] == (
         "cargo llvm-cov nextest -E 'none()' --no-tests=pass --frozen --no-report "
-        "--all-targets --package mssql-tds --package mssqlodbc --package mssql-sqlcmd "
+        "--all-targets --package mssql-tds --package mssql-rs --package mssqlodbc "
+        "--package mssql-sqlcmd --features "
+        "mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time "
         "--profile ci"
     )
     assert prebuild["condition"] == _PR
     run = next(
         step for step in steps if isinstance(step, dict)
-        and step.get("displayName") == "Run tests (mssql-tds and mssqlodbc packages)"
+        and step.get("displayName") == "Run tests (Rust workspace driver packages)"
     )
     before = keys.index("${{ parameters.beforeTestSteps }}")
     assert keys.index(prebuild_key) < before < steps.index(run)
@@ -1364,17 +1550,23 @@ def test_build_template_test_overlap_parameters():
     assert start["workingDirectory"] == "$(Build.SourcesDirectory)"
 
 
-def test_mssql_python_macos_readiness_gates_provisioning():
+def test_mssql_python_macos_build_overlaps_startup_and_readiness_gates_tests():
     steps = load_template("test-mssql-python-macos-template.yml")["steps"]
     named = {step["displayName"]: step for step in steps if "displayName" in step}
     ready = "and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))"
-    docker = next(step for step in steps if step.get("template") == "macos-docker-steps.yml")
-    assert docker["parameters"]["condition"] == ready
-    sql = named["Start SQL Server (Docker, no TLS certs)"]
+    sql = next(step for step in steps if step.get("template") == "sql-setup-template.yml")
+    assert sql["parameters"] == {"buildTarget": "MacOS"}
+    build = named["Build ddbc_bindings and mssql-py-core"]
+    join = named["Wait for Colima and SQL Server"]
     tests = named["Run mssql-python tests"]
-    assert sql["condition"] == tests["condition"] == ready
+    assert join["condition"] == tests["condition"] == ready
     smoke = named["Verify installed mssql-python runtime"]
-    assert steps.index(smoke) < steps.index(docker) < steps.index(sql) < steps.index(tests)
+    order = [steps.index(step) for step in (sql, build, smoke, join, tests)]
+    assert order == sorted(order)
+    assert join["script"].startswith(
+        'bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" '
+    )
+    assert not any(step.get("template") == "generate-sql-password-template.yml" for step in steps)
     assert smoke.get("condition", "succeeded()") == "succeeded()"
     for step in steps:
         assert not step.get("continueOnError", False)
@@ -1387,9 +1579,13 @@ def test_mssql_python_macos_readiness_gates_provisioning():
     )
     for publish in (setup_results, test_results):
         assert publish["inputs"]["failTaskOnMissingResultsFile"] is True
-    assert named["Cleanup SQL Server"]["condition"] == (
-        "and(always(), eq(variables['mssqlPythonReady'], 'true'))"
+    cleanup = named["Cleanup SQL Server"]
+    assert cleanup["condition"] == (
+        "and(always(), eq(variables['macosSqlStarted'], 'true'))"
     )
+    stop = cleanup["script"].index('background-step.sh stop "$(Agent.TempDirectory)/macos-sql"')
+    assert stop < cleanup["script"].index("docker rm --force sqlserver")
+    assert cleanup["env"]["TOOLCHAIN_DIR"] == "$(Agent.TempDirectory)/docker-toolchain"
     assert named["Cleanup"]["condition"] == "always()"
 
 
@@ -1546,7 +1742,67 @@ def test_alpine_gssapi_compilation_still_runs_on_prs():
         encoding="utf-8"
     )
     assert "cargo nextest archive" in script
-    assert "--features gssapi" in script
+    assert "--features mssql-tds/gssapi," in script
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "command", "expected_count"),
+    [
+        (".pipeline/scripts/containerized-build.sh", "cargo nextest archive", 1),
+        ("scripts/dockerentry/alpine-build.sh", "cargo nextest archive", 1),
+        (".pipeline/scripts/containerized-test.sh", "cargo llvm-cov nextest", 1),
+        (".pipeline/scripts/containerized-test.sh", "cargo llvm-cov report", 1),
+        (".pipeline/templates/build-template.yml", "cargo llvm-cov nextest", 2),
+        (".pipeline/templates/build-template.yml", "cargo llvm-cov report", 2),
+    ],
+)
+def test_rust_driver_is_included_in_ci_archives_and_pr_tests(
+    relative_path, command, expected_count
+):
+    source = (_ROOT / relative_path).read_text(encoding="utf-8")
+    commands = [line for line in source.splitlines() if command in line]
+    assert len(commands) == expected_count
+    for selected in commands:
+        assert "--package mssql-tds" in selected
+        assert "--package mssql-rs" in selected
+        if command == "cargo llvm-cov report":
+            assert "--features" not in selected
+        else:
+            for feature in ("arrow", "jiff", "serde", "time"):
+                assert f"mssql-rs/{feature}" in selected
+        if command == "cargo nextest archive":
+            # Archive filtersets require a newer nextest than the pipeline pins.
+            assert not re.search(r"(?:^|\s)(?:-E|--filterset)(?:\s|=)", selected)
+
+
+@pytest.mark.parametrize(
+    "entrypoint", ["alpine.sh", "azlinux3.sh", "deb-bookworm.sh", "rhel.sh", "sles.sh"]
+)
+def test_archive_consumers_exclude_compile_fixtures(entrypoint):
+    script = (_ROOT / "scripts" / "dockerentry" / entrypoint).read_text(encoding="utf-8")
+    command = next(line for line in script.splitlines() if "cargo nextest run" in line)
+    assert '--archive-file "$ARCHIVE_NAME"' in command
+    assert "-E 'not (test(connectivity) | (package(mssql-rs) & binary(data_api_compile)))'" in command
+
+
+def test_compile_fixtures_run_in_build_container_for_non_pr_builds():
+    script = (_ROOT / ".pipeline" / "scripts" / "containerized-build.sh").read_text(
+        encoding="utf-8"
+    )
+    match = re.search(r'if \[ "\$IS_PR_BUILD" != "true" \]; then\n(.*?)\nfi', script, re.S)
+    assert match
+    command = match.group(1)
+    assert "cargo nextest run" in command
+    assert "--package mssql-rs" in command
+    assert "--test data_api_compile" in command
+    for feature in ("arrow", "jiff", "serde", "time"):
+        assert f"mssql-rs/{feature}" in command
+
+
+def test_standalone_driver_forwards_core_default_features():
+    manifest = tomllib.loads((_ROOT / "mssql-rs" / "Cargo.toml").read_text(encoding="utf-8"))
+    assert manifest["dependencies"]["mssql-tds"]["default-features"] is False
+    assert "mssql-tds/default" in manifest["features"]["default"]
 
 
 def test_mssql_python_odbc_failures_are_advisory_only_in_ci():
@@ -1865,16 +2121,37 @@ def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
     assert job["pool"]["vmImage"] == "macOS-latest"
     steps = job["steps"]
     sql = next(step for step in steps if step.get("template") == "sql-setup-template.yml")
-    assert sql["parameters"] == {"buildTarget": "MacOS", "startMacOSSqlInBackground": True}
+    assert sql["parameters"] == {"buildTarget": "MacOS"}
     rust = next(step for step in steps if step.get("template") == "build-template.yml")
     assert rust["parameters"].get("enableTests", True) is True
     assert rust["parameters"]["prebuildTests"] is True
     assert rust["parameters"]["backgroundCoverageReport"] is True
-    join_sql, verify = rust["parameters"]["beforeTestSteps"]
-    assert join_sql["script"] == (
-        'bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 2400'
+    before_test_steps = rust["parameters"]["beforeTestSteps"]
+    cancellation_tests = next(
+        step for step in before_test_steps
+        if step.get("displayName") == "Run deterministic transport cancellation tests (macOS, pre-SQL)"
     )
-    assert join_sql["timeoutInMinutes"] * 60 > 2400
+    join_sql = next(
+        step for step in before_test_steps
+        if step.get("displayName") == "Wait for Colima and SQL Server"
+    )
+    verify = next(
+        step for step in before_test_steps
+        if step.get("displayName") == "Verify macOS SQL Server before tests"
+    )
+    assert cancellation_tests["displayName"] == (
+        "Run deterministic transport cancellation tests (macOS, pre-SQL)"
+    )
+    assert cancellation_tests["condition"] == _PR
+    assert "cancellation_preserves_a_parser_paused_mid_row" in cancellation_tests["script"]
+    assert (
+        "attention_timeout_while_draining_after_a_partial_row_retires_the_connection"
+        in cancellation_tests["script"]
+    )
+    assert join_sql["script"] == (
+        'bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300'
+    )
+    assert join_sql["timeoutInMinutes"] * 60 > 3300
     assert verify["displayName"] == "Verify macOS SQL Server before tests"
     install = next(
         step for step in steps
@@ -1947,6 +2224,71 @@ def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
         "failTaskOnFailedTests": True,
         "failTaskOnMissingResultsFile": True,
     }
+
+
+def test_windows_and_macos_run_python_lifecycle_tests():
+    stages = load_template("validation-stages.yml")["stages"]
+    build = next(stage for stage in stages if stage["stage"] == "Build")
+    jobs = {job.get("job"): job for job in build["jobs"]}
+
+    for job_name, display_name, publish_name, command_key in (
+        (
+            "Build_Windows",
+            "Run Python lifecycle tests (Windows)",
+            "Publish Python lifecycle test results (Windows)",
+            "pwsh",
+        ),
+        (
+            "Test_MacOS",
+            "Run Python lifecycle tests (macOS)",
+            "Publish Python lifecycle test results (macOS)",
+            "script",
+        ),
+    ):
+        step = next(
+            item for item in jobs[job_name]["steps"]
+            if item.get("displayName") == display_name
+        )
+        publish = next(
+            item for item in jobs[job_name]["steps"]
+            if item.get("displayName") == publish_name
+        )
+        assert command_key in step
+        assert "tests/run_platform_lifecycle_tests.py" in step[command_key]
+        assert step["condition"] == _PR
+        assert step["timeoutInMinutes"] == 20
+        assert step["env"] == {
+            "SQL_SERVER": "localhost,1433",
+            "SQL_DATABASE": "master",
+            "DB_USERNAME": "sa",
+            "SQL_PASSWORD": "$(SQL_PASSWORD)",
+            "TRUST_SERVER_CERTIFICATE": "true",
+        }
+        assert jobs[job_name]["steps"].index(step) < jobs[job_name]["steps"].index(publish)
+        assert publish["task"] == "PublishTestResults@2"
+        assert publish["condition"] == (
+            "and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))"
+        )
+        assert publish["inputs"] == {
+            "testResultsFormat": "JUnit",
+            "testResultsFiles": (
+                "$(Build.SourcesDirectory)/mssql-py-core/pytest-platform-lifecycle-results.xml"
+            ),
+            "testRunTitle": "$(System.PhaseName)-PythonLifecycle",
+            "failTaskOnFailedTests": True,
+            "failTaskOnMissingResultsFile": False,
+        }
+
+    runner_path = _ROOT / "mssql-py-core" / "tests" / "run_platform_lifecycle_tests.py"
+    runner_spec = importlib.util.spec_from_file_location("platform_lifecycle_runner", runner_path)
+    assert runner_spec and runner_spec.loader
+    runner = importlib.util.module_from_spec(runner_spec)
+    runner_spec.loader.exec_module(runner)
+    available_tests = set()
+    for file in runner.TEST_FILES:
+        source = (_ROOT / "mssql-py-core" / "tests" / file).read_text(encoding="utf-8")
+        available_tests.update(re.findall(r"^\s*def\s+(test_\w+)\s*\(", source, re.MULTILINE))
+    assert set(runner.TEST_NAMES) <= available_tests
 
 
 def test_non_windows_format_installs_rustfmt_first():

@@ -21,7 +21,8 @@ MSF off attempts the complete address list sequentially, respecting
 `IPAddressPreference`. Parallel mode does not prioritize an address family.
 Parallel attempts share the TCP-connect budget, including DNS; sequential
 attempts retain their per-address budgets. Both remain inside the existing
-login deadline. Cancelling a parallel race aborts its remaining socket tasks.
+login deadline. Cancelling a parallel race synchronously drops its remaining
+caller-owned connection attempts before releasing the caller's resources.
 
 Precedence is **explicit connection > application startup default > deployment
 environment > built-in true**. Set `MSSQL_RS_MULTISUBNET_FAILOVER_DEFAULT` to
@@ -212,12 +213,14 @@ every non-Strict mode) stay on a socket with Secure Transport.
   `TrustServerCertificate` is ignored in Strict mode, as on every platform.
   `server_certificate` pinning skips the chain and name checks, so it also
   accepts X.509 v1 certificates.
-- **Shutdown.** Closing the connection sends `close_notify` once earlier writes
-  have gone out. If the server stops reading, the connection is cancelled after
-  a second, whether it was closed or dropped, and `close_connection` fails with
-  `Error::Io` (`TimedOut`). Closing also fails if earlier writes failed or were
-  still unsent when the connection ended. Closing a connection that has already
-  ended with all writes sent succeeds, as on the socket path. A peer that
+- **Shutdown.** Explicitly awaited `close_connection()` sends `close_notify` once
+  earlier writes have gone out. If the server stops reading during that close,
+  the connection is cancelled after a second, and `close_connection` fails with
+  `Error::Io` (`TimedOut`). Dropping the connection instead force-cancels it
+  immediately without draining queued writes. Closing also fails if earlier
+  writes failed or were still unsent when the connection ended. Closing a
+  connection that has already ended with all writes sent succeeds, as on the
+  socket path. A peer that
   closes the transport without `close_notify` reads as a clean end of stream,
   as with Secure Transport; TDS framing catches a truncated response. A hard
   abort after an interrupted request write instead force-cancels the connection
@@ -230,6 +233,51 @@ every non-Strict mode) stay on a socket with Secure Transport.
 `default-features = false` removes the Network.framework path and its `block2`
 dependency, which hands Objective-C blocks to Network.framework, so Strict
 connections use a socket and Secure Transport (TLS 1.2 maximum).
+
+## Abandoned connection teardown
+
+On macOS Network.framework, dropping a connection force-cancels it before Drop
+returns instead of scheduling a graceful drain of queued TLS writes. This applies
+to both ordinary and pooled connections, including interrupted handshakes,
+redirected login and recovered transports. No disposal option is required.
+Other backends' disposal behavior is unchanged.
+
+Explicitly awaited `close_connection()` remains graceful: it drains queued writes
+before negotiating the TLS close. Drop abandons the connection instead and does
+not guarantee delivery of pending writes.
+Local cancellation does not guarantee immediate removal of a server-side session.
+
+## Idle session recovery
+
+`connect_retry_count` is the total number of reconnection attempts: zero disables
+recovery and one permits one attempt. `connect_retry_interval` applies between
+attempts, not before the first. Recovery is a pre-send check on an eligible idle
+session; it never replays an interrupted statement, result fetch or commit.
+Recovery and the subsequent request share the command timeout. Without one,
+recovery uses the connection timeout.
+
+The dead local transport is synchronously aborted before opening a replacement.
+Failed recovery logins also abort their replacement transport without awaiting
+graceful shutdown, so cleanup cannot consume the budget and replace a terminal
+authentication/configuration error or provider cancellation with a timeout.
+Recovery uses the same transient-error classification as initial connection
+opening. Cancellation and permanent login, TLS or configuration errors propagate
+without further retries or retry-exhaustion wrapping. Successful recovery invalidates
+session-bound prepared handles and restores only protocol-supported state.
+
+Pool-owned initialization, reset and return cleanup do not reconnect instead of
+validating the existing session. A dead session or missing reset acknowledgement
+requires discard. Application recovery retains its original pool slot and
+exclusive ownership through completion or discard. Applications do not need a
+separate maintenance or recovery API.
+
+Low-level pool implementers use `TdsClient::initialize_session` to apply a
+concrete isolation level and fully drain its response without reconnecting.
+Arm `prepare_reset_connection(false)` before that call on reuse; reset
+acknowledgement is mandatory. The operation does not alter recovery policy for
+later application commands. Any initialization error or interruption requires
+the pool to discard the client. Return draining and rollback already do not
+reconnect. There is no public recovery-suppression switch or guard.
 
 ## Execution stack usage
 

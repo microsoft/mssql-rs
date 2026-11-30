@@ -474,7 +474,8 @@ alone proves these properties.
 ```mermaid
 flowchart TD
     PY["mssql-python async_query API"] --> B["PyO3 adapter and logical lease cell"]
-    B --> M["mssql-py-core pool manager"]
+    B --> P["Rust effective-spec preparation and canonical HMAC key"]
+    P --> M["mssql-py-core pool manager"]
     M --> K["Per-key adapter: lifecycle, generation and queue policy"]
     K --> D["Deadpool managed slots: capacity, fair wait and storage"]
     D --> L["Driver PoolLease: slot guard and unique TdsClient"]
@@ -747,11 +748,12 @@ For a reusable candidate, while holding exclusive client access:
 
 2. Call `prepare_reset_connection(false)`.
 
-3. Execute `SET TRANSACTION ISOLATION LEVEL <validated level>` with an operation
-   `CancelHandle` and remaining timeout.
+3. Call `initialize_session` with the validated isolation level, an operation
+   `CancelHandle` and remaining timeout. It issues the fixed isolation SET without
+   reconnecting.
 
-4. Call `close_query().await` to consume the complete carrier response. An
-   `execute()` result alone is not proof that all tokens/results were consumed.
+4. The operation fully drains the carrier response through `close_query().await`.
+   An initial `execute()` result alone is not proof that all tokens/results were consumed.
 
 5. Require success, `!reset_pending()`, `!is_connection_dead()`, no open batch,
    and `!has_active_transaction()` before publication.
@@ -828,18 +830,44 @@ destruction is not a hard deadline guarantee.
 re-invoke an old credential callback, change token expiry or SPID, and recreate a session
 outside the pool's accounting.
 
-**V1 pooled physical sessions disable transparent session recovery**
-(`connect_retry_count = 0` in the effective pooled context). The opt-in API must document this
-difference; failures are returned, not retried as user statements. Reject an explicitly
-requested nonzero recovery count when pooling is selected; when omitted, the pooled adapter
-supplies zero rather than inheriting TDS's nonzero default. Login routing/redirect within a
-single physical-open attempt still uses the current attempt's factory and deadline.
-Direct/unpooled behavior retains its existing recovery policy for already-supported SQL/trusted
-flows.
+**Approved session-recovery revision (2026-11-25):** candidate replacement at checkout and
+transparent recovery of an eligible checked-out session coexist. Reuse the TDS recovery
+engine, not a second pool reconnect loop. Pool-owned initialization and reset use the fixed
+TDS `initialize_session` operation, whose private per-operation path never reconnects or changes
+the client's application recovery policy. Return drains and rolls back without reconnecting:
+failed candidates are discarded, and return never reconnects merely to cache a client.
+Reset acknowledgement remains mandatory.
 
-Newly added credential-backed async Entra flows also disable recovery in v1, including direct
-opens: their per-open Python bridge cannot be reused after login (Doc 2 section 6.5). A future
-credential-aware recovery design is separate work.
+Application recovery occurs only before a request is sent, with negotiated recovery, no active
+transaction or unread batch, recoverable server state and valid authentication. Never replay
+uncertain execution, fetches or transaction completion. Restore protocol-supported session state;
+do not replace failed restoration with a plain login or reapply checkout defaults mid-lease.
+SPID may change; invalidate session-bound prepared handles and caches.
+
+Recovery retains the same exclusive lease and capacity slot. Abort the old local transport before
+opening its replacement. The lease supplies TDS options with the remaining command budget,
+rounded up to whole seconds while retaining the original absolute outer timer. A
+failed operation is reusable only for a SQL-server error whose TDS response is synchronized
+or remains explicitly open for return-time draining, and only while the client stays live.
+Other execution errors force discard even if the cached dead flag and open-batch marker
+are clear: these flags do not prove that the initial response was consumed. This conservative
+private-pool policy also discards non-server preflight errors rather than adding public TDS
+synchronization state or guessing from error text. Direct TDS execution and recovery are unchanged.
+One operation deadline covers recovery and execution; absent a command
+timeout, recovery still has a finite connection-timeout budget. Cancellation stops retry/auth
+work. Interrupted or failed recovery makes the logical connection unusable and forces discard.
+Close/shutdown must settle the operation before releasing its client and capacity.
+
+Use the existing effective `ConnectRetryCount` and `ConnectRetryInterval`, including both in
+canonical keying. Zero disables recovery; the count is the total number of reconnection attempts,
+not retries in addition to an initial attempt. Reference: Microsoft's
+[ODBC connection-resiliency contract](https://learn.microsoft.com/en-us/sql/connect/odbc/connection-resiliency),
+source revision `b327fa345801101e505260268af60a60ca2ab4bb`.
+
+Delivery is split into AB#50758 (foundation and SQL-password pooling), AB#50759 (authentication)
+and AB#50757 (AQE/Python integration). Authentication includes operation-scoped credential bridges,
+identity/expiry validation and successful-login metadata. SQL-only implementation does not prove
+authentication parity, and neither native slice proves user-visible AQE parity.
 
 Reset invalidates prepared handles and per-handle Always Encrypted metadata, but the current
 `clear_session_bound_caches` does not clear every query metadata cache. Do not claim otherwise.
@@ -854,20 +882,59 @@ exists.
 
 ### 7.1 Key contract
 
-Doc 2 is the sole owner of canonical key construction. The pool receives an opaque `PoolKey`
-plus an immutable effective `ConnectSpec`; it must not infer identity by parsing labels such as
-`msi:` or `acct:`.
+**Approved ownership revision (2026-11-17):** Rust in `mssql-py-core` is the sole
+authority for effective connection settings and canonical key construction. This
+supersedes the earlier Python-owned key scheme. Doc 2 defines the Python boundary
+and authentication integration, not a second key builder.
+
+Python keeps the existing connection-string parser and supported-option adaptation,
+including alias, escaping and duplicate-option semantics. Rust prepares one
+immutable effective spec and authentication binding before keying, using backend
+validation/default resolution, including inherited `MultiSubnetFailover`. The
+physical-open path must use that same snapshot without re-resolving defaults.
+This layer is separate from Deadpool slot scheduling and does not add Python
+types or a second connection-string parser to the pool core.
+
+The internal Rust pool receives an opaque `PoolKey` and the matching effective
+`ConnectSpec`; it must not infer identity by parsing labels such as `msi:` or
+`acct:`. The Python-facing binding accepts supported options/authentication
+inputs, not arbitrary customer keys. No settings round trip to Python solely
+for fingerprinting is required.
 
 A key partitions all effective login/transport/security settings and the intended principal
 **and credential version**. Removing SQL username/password without an equivalent authentication
 discriminator is incorrect: a caller with a wrong password must not obtain a previous caller's
 authenticated SQL session.
 
-Use a versioned, unambiguous canonical serialization and process-private keyed fingerprint; no
-plaintext password/token in key bytes or diagnostics. Do not use a sanitized logging string,
+Use versioned, structured or length-delimited canonical serialization and a
+process-private randomly keyed HMAC fingerprint. Preserve exact credential and
+case-sensitive value semantics. No plaintext credentials belong in key bytes;
+no secret-bearing descriptor belongs in logs, Debug/repr, exceptions or diagnostics.
+Do not use a sanitized logging string,
 delimiter concatenation of unescaped fields, or a public hash of a low-entropy password as the
 canonical scheme. The factory must not change endpoint, database, TLS policy, principal, or
 credential binding under the supplied key.
+
+Every accepted option needs explicit partition/equivalence/rejection tests,
+including aliases/order/defaults, inherited MSF, Unicode/escaping/empty and
+delimiter-like inputs, credential rotation, process-key isolation and diagnostic
+redaction. Exclude lease settings only where reapplication/reset and absence of
+physical effects are established.
+
+The private SQL-auth preparation in `connection_key.rs` implements this key
+authority without exporting a Python API or enabling pooled connect. It reuses
+the existing native context adaptation and TDS endpoint-policy preparation.
+Packet size follows Rust ODBC: zero/omission retains the TDS default (8000),
+nonzero values clamp to 512-32768, and invalid unsigned integers are rejected.
+Unknown IP preference follows Rust ODBC's IPv4First fallback. Existing direct
+async/sync context conversion is unchanged. Effective retry values partition
+keys; SQL-password recovery uses the same effective retry settings.
+
+The direct PyCore adapter still defaults packet size to 4096 and falls back,
+rather than clamping out-of-range values. Reconcile or explicitly gate/document
+this application-visible default difference before enabling pooled connect.
+Factories must use the prepared context, not re-adapt the original options after
+fingerprinting.
 
 Stable identity keys require a trusted caller binding that is valid before lookup. A miss-only
 provider cannot detect an account change on a hit. On sign-out, account switch, or credential
@@ -903,8 +970,10 @@ trait ConnectionFactory: Send + Sync {
 ```
 
 The pool reserves capacity first and invokes `open` only for a physical open. The production
-adapter calls `TdsConnectionProvider::create_client(context, &datasource, Some(cancel))`. The
-pool owns isolation/reset/return policy, not the factory. Deterministic tests inject a Rust
+adapter calls `TdsConnectionProvider::create_client`, passing the context,
+datasource and cancellation handle explicitly. macOS Network.framework always
+force-cancels on Drop; no pool-specific disposal option is required. The pool owns
+isolation/reset/return policy, not the factory. Deterministic tests inject a Rust
 factory returning scripted clients.
 
 The factory supports SQL/trusted auth, a raw pre-acquired token, or the public async
@@ -932,8 +1001,9 @@ or "refresh in place" of the socket, and no token string comparison optimization
 
 For **exact-token** binding, the prepared request carries that same token on a miss. A different
 token requires a different key. If a known-expiry token is already ineligible, fail with
-`TokenExpired`; do not call a rotating provider under the old key. The Python layer resolves a
-current token/key once per logical connect as needed, within the total acquisition deadline.
+`TokenExpired`; do not call a rotating provider under the old key. Python
+credential adapters capture the current token once where needed, and Rust keys
+that token/binding with the effective spec, within the total acquisition deadline.
 
 Expiry is a conservative reuse policy, not a claim that SQL Server disconnects an established
 session exactly when its login token expires. An already published lease is not forcibly
@@ -944,9 +1014,15 @@ identity or authoritative expiry.
 
 Idle clients must not retain strong Python callable, event-loop, or credential references
 through their cloned TDS contexts. Doc 2's factory adapter installs a Rust callback with a
-**weak per-open bridge reference**, keeps that bridge alive only during login, and disables
-pooled session recovery. Unexpected later callback invocation fails explicitly; it cannot target
-a closed Python loop.
+**weak operation-scoped bridge reference**, keeping the bridge alive only during the login or
+application operation that can recover. Recovery captures the active caller's loop/context,
+preserves the original identity/credential binding and records successful-login expiry.
+The active scope owns a trusted binding reader, checked before and after token
+acquisition and before each tracked application-work poll. A binding change
+blocks resumption; completion-only detection is insufficient.
+Outside an active operation, callback invocation fails explicitly; it cannot target a stale loop.
+Raw caller tokens are reused as supplied, with no automatic refresh guarantee. Trusted recovery
+is enabled only with verified stable identity and platform-specific evidence.
 
 The pool stores expiry/binding metadata, not duplicate raw tokens for comparison. The TDS client
 may retain authentication material internally; minimize lifetime and never derive Debug/log
@@ -966,6 +1042,9 @@ dependency where needed; a transitive dependency is not an import contract.
 be awaited externally. A per-operation guard owns the root, passes children to TDS, and calls
 `cancel()` on timeout/cancellation. Do not claim that receiving `CancelHandle` alone cancels a
 FIFO handoff wait.
+Normally settled application work disarms this guard because TDS retains its
+child for later result reads and return-time draining. Abandonment still cancels
+and discards.
 
 Race all acquisition stages against the **same** deadline and cancellation signals. On
 cancellation, stop retrying immediately. Drop/abort and join any supervised Rust I/O task before
@@ -1021,6 +1100,9 @@ response to a pool error.
 ## 9. API and idle management
 
 ### 9.1 Authoritative interface shape
+
+This is the internal Rust interface. Rust preparation constructs the matching
+key/spec pair; the Python-facing binding must not accept caller-supplied keys.
 
 ```rust
 impl AsyncPoolManager {
@@ -1191,10 +1273,12 @@ reject booleans, negative/non-finite values and conversion overflow.
 
 `PoolKey` and `AuthBinding` accept opaque fingerprints only. This foundation
 does not canonicalize connection strings, select a fingerprint algorithm,
-verify a real login principal or implement token refresh. Doc 2 remains the
-key authority; authentication adapters must supply verified login metadata.
-`ConnectSpec` receives already-validated effective options, including the
-pooled recovery restriction. No concrete physical factory is enabled yet.
+verify a real login principal or implement token refresh. The separate Rust
+SQL-auth key authority is `connection_key.rs` under section 7.1; authentication
+adapters must supply verified login metadata.
+`ConnectSpec` receives already-validated effective options. A3 adds the
+SQL-password physical factory below; section 6.5 records the subsequent approved
+recovery revision.
 
 `AcquireControl::run` drops its caller-owned future on cancellation/timeout.
 It does not cancel a TDS `CancelHandle`, supervise detached transport work, or
@@ -1210,10 +1294,9 @@ for the compiled lifecycle adapter.
 
 The core developer can build A2's manager and lifecycle behind these contracts.
 The AQE developer can work on B2/B3's logical ownership and close coordination
-on the existing direct path. There is no placeholder `PoolLease`, `ConnHandle` or Python `AsyncPool`.
-A2's compiled manager is described below; ready SQL acquisition, the full
-reset/return protocol, real SQL validation and platform matrix remain
-subsequent approved slices.
+on the existing direct path. There is no `ConnHandle` or Python `AsyncPool`.
+A2's compiled manager and A3's private SQL checkout are described below.
+Safe return, AQE integration and platform certification remain separate slices.
 
 ### 10.3 A2 compiled lifecycle
 
@@ -1297,6 +1380,149 @@ check causes the corresponding regression test to fail.
 
 These tests are lifecycle and scripted-client evidence, not live pooled SQL,
 transport-child-task settlement, Python bridge or performance certification.
+
+### 10.4 A3 private SQL checkout
+
+`pool/session.rs` implements `AsyncPoolManager::acquire` and a uniquely owned
+`PoolLease`. The current-call factory opens only after slot reservation. Fresh
+and cached clients execute and fully drain a concrete isolation SET before
+publication, including READ COMMITTED. Cached checkout arms full reset and
+requires the TDS reset acknowledgement and a quiescent, live session afterward.
+Dead, dirty or reset-invalid candidates are discarded. Retries are bounded by
+the initial cached-candidate snapshot, surrender capacity and rejoin FIFO;
+the final replacement may retain its empty reservation for one fresh open.
+Fresh login and initialization failures propagate without retry.
+
+All stages retain the original absolute acquisition deadline, cancellation
+signal and pool generation. Operation guards cancel TDS handles on interruption;
+caller-owned parallel TCP attempts drop synchronously before slot release.
+Network.framework connections always force-cancel on Drop, including interrupted
+opens and initialization, rather than draining TLS asynchronously after capacity
+has been released. This behavior applies to ordinary and pooled connections
+without changing connection configuration. Explicitly awaited close remains
+graceful.
+No application SQL is replayed.
+
+The original A3 slice enabled SQL-password login only, rejected nonzero session-recovery
+counts and Always Encrypted, and checked the caller/factory authentication binding.
+The recovery revision in section 6.5 supersedes the zero-retry restriction.
+It does not construct canonical keys or add token/trusted-auth pooling.
+`PoolLease` Drop discards; the unchecked quiescent-return seam remains test-only.
+Safe return is implemented in A4 below. There is no Python pool API or change to
+AQE's direct path.
+
+The deterministic suite uses scripted TDS clients and gated reads. The native
+live-SQL harness compiles the private pool modules without exporting them from
+the cdylib and reuses `mssql-tds/tests/common` environment/SQL helpers:
+
+```powershell
+cargo nextest run --manifest-path .\mssql-py-core\Cargo.toml --frozen --lib -E 'test(pool::)' --no-fail-fast
+cargo nextest run --manifest-path .\mssql-py-core\Cargo.toml --frozen --test pool_sql -E 'test(live_)' --run-ignored only
+```
+
+Live tests require `DB_HOST`, `DB_USERNAME`, `SQL_PASSWORD` and the existing
+`DB_PORT`/TLS settings. They cover all five isolation levels on fresh and
+same-SPID cached checkout, reset of session settings/temp tables, and rejection
+of a fault-injected active transaction. Additional A4 live tests are described
+below; test implementation alone does not establish live execution,
+authentication parity, or support for untested platforms/server topologies.
+
+The dead-idle-socket test uses a second connection to `KILL` the successfully
+returned session, guarded by a unique `CONTEXT_INFO` marker. It requires
+permission to view other sessions and kill the test session (CI uses `sa`).
+Checkout must replace that connection, restore isolation and permit subsequent
+reuse of the replacement. A live socket failure is not evidence of a successful
+carrier response with a deliberately omitted acknowledgement.
+
+The live missing-reset-ACK tests use a `test-util`-only, per-client injector.
+After real network/TLS parsing, it withholds exactly one reset ENVCHANGE from
+the batch response reader, before normal reset verification. Other tokens and
+the remaining request budget are preserved. The tests require evidence that a
+real ACK was intercepted, the normal `ConnectionResetNotAcknowledged` error,
+and destruction of the failed client before one replacement login. A healthy
+control reuses its session, and the replacement must itself remain reusable.
+The injection cannot be installed on a scripted transport or an active client,
+and is absent from production builds.
+
+This is live SQL-backed fault injection, not evidence that SQL Server naturally
+omits the acknowledgement. The existing Windows/macOS native and Linux container
+CI selectors include these `live_` tests; their platform-specific execution
+results must be verified separately.
+
+### 10.5 A4 private safe return
+
+AB#50052 adds `PoolLease::release`, `release_with_deadline` and irreversible
+`mark_discard`. Explicit release drains unread results, then rolls back any
+remaining transaction, and requires a live, quiescent client before check-in.
+An unfinished streamed parameter write is busy even without an open result batch;
+release reports a cleanup error and discards before rollback, rather than
+completing the application's RPC or caching the client.
+One deadline covers drain, rollback and return: the earlier of the caller's
+original close deadline and now plus configured `cleanup_timeout`.
+Acquisition deadlines and cancellation tokens do not become cleanup budgets.
+The owning runtime is checked before each cleanup poll and before return.
+
+The slot guard owns the client throughout cleanup. Failure, timeout or dropping
+the release future destroys the client before making its empty slot available.
+Successful transfer and generation validation occur synchronously under the pool
+state lock; cancellation after transfer cannot reclaim the next owner's client.
+Old-generation returns discard, including across disable/re-enable.
+Bare Drop and marked-discard release perform local destruction without draining,
+rollback, commit, detached cleanup or a graceful-logout guarantee.
+
+Callers must mark interrupted or indeterminate client I/O for discard before
+release; a later successful drain does not prove that operation safe.
+AQE close barriers, Python result delivery and DB-API mapping remain separate
+integration work and do not yet call these APIs.
+
+Scripted tests cover multi-result drain before transaction discovery/rollback,
+delayed server and transport errors, missing rollback acknowledgement,
+cancellation and timeout during drain/rollback, shared and capped deadlines,
+unpolled release, sticky discard, runtime migration, generation changes and
+post-transfer cancellation. The native live harness adds a transaction-owned
+application lock observed from a second session to prove rollback *before*
+checkout reset, same-SPID reuse/isolation, and discard after a delayed drain
+error. These live tests require the same SQL-password environment above.
+
+PR validation runs the pool contracts and live harness on native Windows/macOS,
+and the live harness alongside Python-core Rust tests in the Linux build
+container. The `pool-sql` nextest profile keeps live JUnit results separate from
+the `ci` unit-test results. Only the explicitly selected live tests are unignored;
+unrelated ignored compatibility tests remain excluded. Native pool validation
+fetches Python-core dependencies before frozen runs, independently of optional
+formatting and Clippy steps.
+
+Local Windows evidence (SQL Server 2019 Developer, 15.0.2210.4, TCP/TLS with
+certificate trust enabled, SQL-password authentication): all four live harness
+tests passed, including pre-reset rollback observation and delayed-error discard.
+The run used a temporary low-privilege login, removed afterward.
+[PR validation build 193984](https://dev.azure.com/SqlClientDrivers/904996cc-6198-4d39-8540-eca72bdf0b7b/_build/results?buildId=193984)
+verified this Rust slice on Linux, macOS and Windows: each executed and published
+all four live tests. Linux also passed 530 Python-core Rust tests; native macOS
+and Windows each passed 133 pool contracts. This does not verify the deferred
+Python/AQE integration or other authentication/topology combinations.
+
+#### Pool-core acceptance (AB#50003)
+
+The compiled core's acceptance evidence is separate from the test-only A1
+experiment and from Python integration. Run the focused command in section 10.3
+against the current checkout; earlier results do not validate subsequent changes.
+
+| Criterion | Deterministic evidence |
+|---|---|
+| Strict per-key capacity | [Manager tests](../mssql-py-core/src/pool/manager/tests.rs) instrument live clients under contention, preserve one allowance across disable/re-enable, and attempt acquisition from inside client destruction. [Lifecycle tests](../mssql-py-core/src/pool/lifecycle/tests.rs) retain assigned-client capacity through off-lock retirement and shutdown. |
+| FIFO without newcomer or retry bypass | Manager tests resume waiters out of order and admit newcomers after assignment. [Session tests](../mssql-py-core/src/pool/session/tests.rs) force a failed reset to surrender its slot to an older waiter before retrying. |
+| Exact queued-only `max_waiting` | Manager tests distinguish assigned-but-unpolled grants from queued requests, enforce per-key limits, reclaim cancelled/expired entries, and exercise the actual `SlotGuard::retry` when a newcomer fills the queue during handoff. The retry returns `WaitQueueFull`; it cannot claim capacity ahead of the older grant. |
+| Cancellation and native publication | Manager/lifecycle tests cover queued, assigned and claimed owners, final publication, and generation closure. Session tests interrupt opening, reset and isolation drain, including dropping interrupted futures. |
+| One original acquisition deadline | [Control tests](../mssql-py-core/src/pool/control.rs) cover exact deadline/final-poll boundaries. Session tests spend one budget across caller preparation, failed reset, retry waiting, fresh open and isolation; publication and lazy pruning have their own original-deadline assertions in the manager/lifecycle tests. |
+| Destroy before slot reuse | Manager tests poll a waiter from inside a client's destructor. Session tests observe scripted-client destruction after interrupted login/reset, before another capacity owner proceeds. Bare lease Drop never caches the client. |
+
+These are instrumented Rust and scripted-token transport tests, not mock TCP,
+live SQL, Python result-delivery or performance evidence. Awaited return and its
+release-cancellation evidence are covered by A4/AB#50052 in section 10.5; this
+mapping does not itself close AB#50003 or verify the merged implementation.
+Logical ownership, close barriers and Python cancellation remain with
+AB#50008/AB#50053. Windows execution alone does not establish Linux/macOS parity.
 
 ### Upstream contracts reviewed
 

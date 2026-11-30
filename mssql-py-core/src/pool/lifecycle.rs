@@ -637,6 +637,11 @@ pub(crate) struct SlotGuard<C: Send + 'static> {
 }
 
 impl<C: Send + 'static> SlotGuard<C> {
+    pub(super) fn runtime(&self) -> PoolResult<Id> {
+        self.pool.check_runtime()?;
+        Ok(self.pool.runtime)
+    }
+
     fn load(&mut self) -> PoolResult<()> {
         self.cached = lock(&self.slot.as_ref().expect("owned slot").cached)?.take();
         if self.cached.as_ref().is_some_and(|entry| {
@@ -651,6 +656,41 @@ impl<C: Send + 'static> SlotGuard<C> {
 
     pub(super) fn value_mut(&mut self) -> Option<&mut C> {
         self.cached.as_mut().map(|entry| &mut entry.value)
+    }
+
+    pub(super) fn take_value(&mut self) -> Option<C> {
+        self.cached.take().map(|entry| entry.value)
+    }
+
+    pub(super) fn candidate_limit(&self) -> PoolResult<usize> {
+        let _state = lock(&self.pool.state)?;
+        let mut count = usize::from(self.cached.is_some());
+        let mut failed = false;
+        self.pool.slots.retain(|slot, _| {
+            match lock(&slot.cached) {
+                Ok(cached) => count += usize::from(cached.is_some()),
+                Err(_) => failed = true,
+            }
+            true
+        });
+        if failed {
+            return Err(PoolError::Internal {
+                reason: "poisoned idle slot",
+            });
+        }
+        Ok(count)
+    }
+
+    pub(super) async fn retry(self) -> PoolResult<Self> {
+        let request = self.pool.request(AcquireControl::new(
+            self.control.deadline(),
+            self.control.cancellation().clone(),
+        ))?;
+        if request.generation != self.generation {
+            return Err(PoolError::Closed);
+        }
+        drop(self);
+        request.await
     }
 
     pub(super) fn install(&mut self, value: C) -> PoolResult<()> {
@@ -730,13 +770,30 @@ impl<C: Send + 'static> SlotGuard<C> {
         Ok(())
     }
 
-    // A4 will call this only after its awaited quiescence proof; there is no
-    // production clean-return entry point in A2.
+    pub(super) fn cleanup_deadline(&self) -> PoolResult<Instant> {
+        self.pool.check_runtime()?;
+        Instant::now()
+            .checked_add(self.pool.config.cleanup_timeout())
+            .ok_or(PoolError::CleanupTimeout)
+    }
+
     #[cfg(test)]
-    pub(super) fn return_quiescent(mut self) -> PoolResult<()> {
+    pub(super) fn return_quiescent(self) -> PoolResult<()> {
+        let deadline = self.cleanup_deadline()?;
+        self.return_before(deadline)
+    }
+
+    pub(super) fn return_before(mut self, deadline: Instant) -> PoolResult<()> {
+        self.pool.check_runtime()?;
         let mut state = lock(&self.pool.state)?;
+        if Instant::now() >= deadline {
+            return Err(PoolError::CleanupTimeout);
+        }
         if state.accepting && state.generation == self.generation {
             let mut shelf = lock(&self.slot.as_ref().expect("owned slot").cached)?;
+            if Instant::now() >= deadline {
+                return Err(PoolError::CleanupTimeout);
+            }
             if let Some(mut cached) = self.cached.take() {
                 cached.returned = Instant::now();
                 *shelf = Some(cached);

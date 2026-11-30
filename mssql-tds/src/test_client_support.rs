@@ -1,13 +1,13 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Test-only helpers for driving a [`TdsClient`] against a scripted sequence of
-//! TDS tokens, without a live server. Gated behind the `test-util` feature so
+//! Test-only helpers for scripted TDS clients and faults in live network clients.
+//! Scripted constructors need no live server. Gated behind the `test-util` feature so
 //! downstream crates (e.g. `mssqlodbc`) can unit-test the code paths that
 //! require a positioned client — statement-wise navigation, no-row results,
 //! end-of-batch — which otherwise are only reachable through end-to-end tests.
 //!
-//! The transport replays the queued tokens for both `receive_token` (result
+//! The scripted transport replays the queued tokens for both `receive_token` (result
 //! boundaries) and `receive_row_into` (row draining, where every queued token
 //! is surfaced as a control token, so a `DONE` terminates the current result
 //! set exactly as it does on the wire). It has no row bytes, so it cannot yield
@@ -192,6 +192,94 @@ use crate::token::tokens::{
     EnvChangeTokenSubType, ErrorToken, InfoToken, Tokens,
 };
 
+#[cfg(feature = "test-util")]
+pub(crate) use reset_ack_fault::ResetAckFilter;
+#[cfg(feature = "test-util")]
+pub use reset_ack_fault::{ResetAckInjection, inject_missing_reset_ack};
+
+#[cfg(feature = "test-util")]
+mod reset_ack_fault {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct Evidence {
+        suppressed: AtomicUsize,
+        clients_dropped: AtomicUsize,
+    }
+
+    /// Evidence from withholding one decoded ACK from a real network client.
+    #[derive(Debug)]
+    pub struct ResetAckInjection(Arc<Evidence>);
+
+    impl ResetAckInjection {
+        /// Number of real parsed ACKs withheld; at most one per installation.
+        pub fn suppressed(&self) -> usize {
+            self.0.suppressed.load(Ordering::SeqCst)
+        }
+
+        /// Number of owning clients destroyed, recorded after their other fields.
+        pub fn clients_dropped(&self) -> usize {
+            self.0.clients_dropped.load(Ordering::SeqCst)
+        }
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct ResetAckFilter {
+        evidence: Arc<Evidence>,
+        armed: bool,
+    }
+
+    impl ResetAckFilter {
+        pub(crate) fn suppress(&mut self, token: &Tokens) -> bool {
+            if self.armed
+                && matches!(token, Tokens::EnvChange(change)
+                    if change.sub_type == EnvChangeTokenSubType::ResetConnection)
+            {
+                self.armed = false;
+                self.evidence.suppressed.fetch_add(1, Ordering::SeqCst);
+                return true;
+            }
+            false
+        }
+    }
+
+    impl Drop for ResetAckFilter {
+        fn drop(&mut self) {
+            self.evidence.clients_dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Arms one omission at the batch token boundary, after real parsing/TLS.
+    ///
+    /// The server response is otherwise unchanged. The client keeps its normal
+    /// reset verification; the observer outlives it to prove local retirement.
+    pub fn inject_missing_reset_ack(client: &mut TdsClient) -> TdsResult<ResetAckInjection> {
+        if !matches!(client.transport, AnyTransport::Network(_))
+            || client.command_is_busy()
+            || client.has_active_transaction()
+            || client.reset_pending()
+            || client.is_connection_dead()
+            || client.reset_ack_filter.is_some()
+        {
+            return Err(crate::error::Error::UsageError(
+                "reset ACK injection requires a quiet network client without an existing injector"
+                    .into(),
+            ));
+        }
+        let evidence = Arc::new(Evidence::default());
+        client.reset_ack_filter = Some(Box::new(ResetAckFilter {
+            evidence: evidence.clone(),
+            armed: true,
+        }));
+        Ok(ResetAckInjection(evidence))
+    }
+}
+
 /// An opaque, scripted TDS token produced by the constructor helpers in this
 /// module and consumed by [`tds_client_from_tokens`]. It wraps the crate's
 /// internal token representation so the token type itself stays sealed.
@@ -212,6 +300,8 @@ pub(crate) struct TokenReplayTransport {
     known_dead: bool,
     /// Packets written to the wire, headers included, when capture is on.
     sent: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
+    read_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    dropped: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     /// Queued-token count at which the response stalls past the request's
     /// timeout: a read there times out, while a short wait for more of it finds
     /// nothing, after which the rest has arrived.
@@ -230,7 +320,18 @@ impl TokenReplayTransport {
             reset_dispatched: false,
             known_dead: false,
             sent: None,
+            read_gate: None,
+            dropped: None,
             pause_at: None,
+        }
+    }
+
+    async fn wait_for_read(&self) {
+        if let Some(gate) = &self.read_gate {
+            gate.acquire()
+                .await
+                .expect("scripted read gate open")
+                .forget();
         }
     }
 
@@ -292,6 +393,14 @@ pub(crate) fn scripted_token_type(token: &Tokens) -> u8 {
     }
 }
 
+impl Drop for TokenReplayTransport {
+    fn drop(&mut self) {
+        if let Some(dropped) = &self.dropped {
+            dropped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 #[async_trait]
 impl TdsTokenStreamReader for TokenReplayTransport {
     fn try_receive_row_header(
@@ -338,6 +447,7 @@ impl TdsTokenStreamReader for TokenReplayTransport {
         _remaining_request_timeout: Option<Duration>,
         _cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<Tokens> {
+        self.wait_for_read().await;
         if self.stalled() {
             return Err(Self::stall_timeout());
         }
@@ -360,6 +470,7 @@ impl TdsTokenStreamReader for TokenReplayTransport {
         _plan: ColumnPolicy,
         _writer: &mut (dyn RowWriter + Send),
     ) -> TdsResult<RowReadResult> {
+        self.wait_for_read().await;
         if self.stalled() {
             return Err(Self::stall_timeout());
         }
@@ -378,6 +489,7 @@ impl TdsTokenStreamReader for TokenReplayTransport {
         _remaining_request_timeout: Option<Duration>,
         _cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<RowHeader> {
+        self.wait_for_read().await;
         if let Some(row) = self.position_int_row(context)? {
             return Ok(RowHeader::Positioned(row));
         }
@@ -540,6 +652,19 @@ pub fn tds_client_from_tokens_capturing(
     let mut transport = TokenReplayTransport::new(tokens.into_iter().map(|t| t.0).collect());
     transport.sent = Some(std::sync::Arc::clone(&sent));
     (client_over(transport), sent)
+}
+
+/// Consumes one permit per token read and counts synchronous transport destruction.
+pub fn tds_client_from_tokens_gated(
+    tokens: Vec<ScriptedToken>,
+    gate: std::sync::Arc<tokio::sync::Semaphore>,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> TdsClient {
+    let mut transport =
+        TokenReplayTransport::new(tokens.into_iter().map(|token| token.0).collect());
+    transport.read_gate = Some(gate);
+    transport.dropped = Some(dropped);
+    client_over(transport)
 }
 
 fn client_over(transport: TokenReplayTransport) -> TdsClient {

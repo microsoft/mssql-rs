@@ -22,15 +22,49 @@ string and maps supported options into the core context. The preview currently
 allows SQL password/trusted authentication and rejects other `Authentication=`
 modes. Token-provider/Entra parity is **new work**, not existing async behavior.
 
-`PyAsyncConnection::connect` directly creates a TDS client. Cursors hold cloned
-`Arc<Mutex<TdsClient>>` references. `AsyncConnectionState` has operation claims and
-Open/Closing/Closed/Broken states; `begin_close` only changes lifecycle and is
-**not** a barrier that joins all operations. Some cursor/fetch finalization uses
-background work. The shared Tokio runtime already exists.
+`PyAsyncConnection::connect` directly creates a TDS client. Connections and
+cursors retain one revocable logical cell with a uniquely owned direct handle.
+Connection I/O, cursor I/O and cursor finalizers register native tasks before
+running. Close stops admission, settles those tasks, then removes the physical
+handle. Dormant unread results are drained by close rather than treated as
+running operations. Cursor finalizers register before scheduling; close can
+settle or supersede their cleanup without treating an unstarted finalizer as
+indeterminate I/O. Failed drains still prevent clean-exit commit.
 
-Current connection-level error mapping still includes `RuntimeError`, and
-explicit close logs/swallows some cleanup errors. The required mapping and
-error-reporting below are intentional preview improvements, not verified parity.
+Direct connections implement the B3 close coordinator: concurrent close callers
+observe one outcome, and cancelling a waiter does not cancel teardown. One
+five-second direct-close budget covers operation settlement, drain, transaction
+finalization and transport close. Forced task abortion is joined before client
+destruction; scheduling/destruction can outlast the deadline and is reported as
+a timeout, not success. The original deadline is checked between cleanup phases
+and before reporting success, including when a future is immediately ready.
+Transaction authorization rechecks that deadline after acquiring the session
+mutex; time spent waiting for the mutex cannot authorize expired cleanup.
+This direct-connection limit does not select the future
+pool's configuration defaults.
+
+Connection lifecycle errors use `InterfaceError`; transaction and cleanup
+failures use the shared DB-API mapper with available server diagnostics. An
+admitted cursor close that encounters a broken session while waiting for client
+access also reports `InterfaceError`, not a programming error. An
+existing block exception stays primary. Interrupted/indeterminate work prevents
+commit on close and reports failure if clean exit required commit. Successfully
+settled cooperative fetch cancellation preserves direct-session recovery and
+transaction intent, but keeps sticky discard eligibility for future pool reuse.
+`executemany` preflight cancellation preserves the session only before that task
+claims execution. Cancellation after its claim and before result delivery breaks
+the session, even after native execution finishes. Close rechecks broken state
+after draining, authorizing transaction finalization under the session mutex.
+Cancellation before that authorization prevents commit. Cancellation afterward
+but before atomic close-outcome publication reports failure with a potentially
+unknown transaction outcome; commit is never retried. Publication and cancellation
+are ordered by the same session mutex, without holding it during network I/O.
+Explicit commit/rollback also recheck broken state after draining. Transaction
+claim release and the completion interruption check share the session mutex.
+Interruption after authorization but before that completion check reports a
+potentially unknown outcome without replaying the request.
+Pool leases, production clean return and Python pool APIs remain
+separate implementation slices.
 
 ### 1.2 Required compatibility
 
@@ -132,14 +166,15 @@ replacement customer-facing API. The complete flow is:
 
 ```text
 customer connection string + supported options
-  -> existing parser and async option validation
-  -> immutable effective context + authentication binding
-  -> canonical opaque pool key + current-call physical-open factory
+  -> Python's existing parser and supported-option adaptation
+  -> Rust validation/default resolution + immutable effective spec/auth binding
+  -> Rust canonical opaque pool key + current-call physical-open factory
   -> native acquire or direct open
 ```
 
 When configured, `acquire_timeout` applies to the complete async connect,
-including Python credential/key preparation, capacity wait, login and isolation
+including Python credential preparation, Rust option resolution/key construction,
+capacity wait, login and isolation
 initialization. With an explicit pool and no per-call override, use that manager's
 configured acquisition budget; its numeric default is TBD in Doc 1 section 4.1.
 Disabling that pool does not restart or remove an already-established deadline.
@@ -272,10 +307,15 @@ reliable awaited cleanup path.
 
 1. Validate options and owning loop; establish the applicable configured
    acquisition deadline under section 2.2.
-2. Resolve authentication binding and immutable effective context. Token-derived
-   keys require a current token before lookup; stable bindings do not.
-3. Build the key in Python exactly once and construct the per-call factory.
-4. Call native `acquire(key, spec, factory, isolation, control)`.
+2. Python parses/adapts supported connection options and supplies the supported
+   authentication inputs. Token-derived keys require a current token before
+   lookup; stable bindings do not.
+3. Rust validates the options and authentication binding, resolves effective
+   defaults, and constructs the immutable spec and per-call factory. It builds
+   the canonical key exactly once from that same spec/binding.
+4. Inside Rust, call `acquire(key, spec, factory, isolation, control)`.
+   The Python-facing native entry point accepts options/authentication inputs,
+   not a caller-supplied key.
    The native adapter checks out a Deadpool slot under the original deadline and
    generation cancellation. It must meet Doc 1 section 5.3's FIFO grant/claim
    contract and exact per-pool `max_waiting`; these are prototype acceptance gates,
@@ -316,12 +356,15 @@ window.
 sequenceDiagram
     participant App
     participant Wrapper as async_query wrapper
+    participant Native as Rust option/key adapter
     participant Pool as native pool
     participant Slots as Deadpool managed slots
     participant Factory as per-call physical factory
     App->>Wrapper: await AsyncConnection.connect(..., pool=pool)
-    Wrapper->>Wrapper: deadline, context, auth binding, key
-    Wrapper->>Pool: acquire
+    Wrapper->>Wrapper: deadline, parsed options, supported auth inputs
+    Wrapper->>Native: connect with options/auth inputs, not a key
+    Native->>Native: validate, resolve defaults, freeze spec, build HMAC key
+    Native->>Pool: acquire(key, spec, factory, isolation, control)
     Pool->>Slots: await capacity slot under deadline/cancellation
     Slots-->>Pool: clean idle client or empty slot
     alt reusable idle client
@@ -331,7 +374,8 @@ sequenceDiagram
         Factory-->>Pool: client + successful-login auth metadata
         Pool->>Pool: isolation SET + complete drain
     end
-    Pool-->>Wrapper: ready unique lease
+    Pool-->>Native: ready unique lease
+    Native-->>Wrapper: logical connection owning lease
     Wrapper-->>App: new logical AsyncConnection
 ```
 
@@ -386,20 +430,40 @@ Closed state prevents reuse regardless of which error is propagated.
 
 ### 5.1 One key authority
 
-Python's async context/key adapter is the **only** key builder; remove the
-conflicting second Rust `build_pool_key` scheme from the earlier design.
-The private native seam accepts a validated opaque key paired with its effective
-spec; do not expose arbitrary keys as a new customer-facing bypass.
+**Approved ownership revision (2026-11-17):** Rust in `mssql-py-core` is the
+**only** authority for effective connection settings and canonical pool keys,
+as specified in Doc 1 section 7.1. This supersedes Python-side key construction;
+there must not be competing Python and Rust builders.
 
-Canonical serialization must be versioned and length-delimited/structured. Parse
-aliases, defaults, escaping, and duplicate-key semantics with the existing
-parser; normalize only fields whose semantics permit it. Do not lowercase
-passwords, database names, tokens, or case-sensitive application values.
+Python retains the customer connection-string entry point, existing parsing and
+supported-option adaptation, Python API compatibility, and exception translation.
+Reuse its alias, escaping, and duplicate-option semantics; do not add a competing
+connection-string parser in Rust for this flow. Rust reuses the backend's
+validation and default-resolution rules to prepare one immutable effective spec
+and authentication binding before pool lookup. Resolve inherited policies such
+as `MultiSubnetFailover` before keying rather than guessing defaults in Python.
+
+Rust constructs the key from that prepared snapshot and supplies the same spec
+to the physical-open factory. Defaults must not be resolved differently after
+keying. The Python-facing native seam accepts parsed options and supported
+authentication inputs, not arbitrary customer keys. No round trip returning
+effective settings to Python solely for fingerprinting is required.
+
+Canonical serialization in Rust must be versioned and
+length-delimited/structured; normalize only fields whose semantics permit it.
+Do not lowercase passwords, database names, tokens, or case-sensitive application
+values.
 
 Use a process-private random HMAC key to fingerprint the canonical descriptor.
-No full descriptor or secret-bearing connection string may be logged. This is a
-new internal key representation, not a statement that the existing sync pool
-already strips credentials safely.
+No plaintext credentials belong in key bytes; no full descriptor or secret-bearing
+connection string may appear in logs, repr/Debug, exceptions, or diagnostics.
+This is a new internal key representation, not a statement that the existing
+sync pool already strips credentials safely.
+
+This is a design requirement, not evidence that native preparation/keying is
+already implemented or exported by a pinned package. Verify the consuming native
+version's contract before integration; any required dependency update is a
+separately approved change. Sync pooling is unchanged.
 
 ### 5.2 Fields that partition reuse
 
@@ -409,8 +473,10 @@ intent/name, encryption/trust/certificate validation, packet size, language and
 other supported login/session defaults, authentication method, principal binding,
 credential version, and any supported `attrs_before` influencing those settings.
 Include authentication authority/cloud and credential-provider configuration.
-The implementation must have an explicit field-to-key test for every accepted
-connection option; this prose list is not a license to ignore newly added fields.
+The implementation must have explicit Rust field-to-key tests for every accepted
+connection option, with Python boundary tests covering parser/adaptation parity.
+Classify every option as partitioning, equivalent, or rejected; this prose list is
+not a license to ignore newly added fields.
 
 Autocommit, requested isolation, query timeout, and logger are per-logical-lease
 settings if they are reliably reapplied/reset and have no hidden physical
@@ -458,8 +524,9 @@ sentinel `0` conflates this case with SQL auth.
 
 Use `azure.identity.aio` for supported async credential flows. Keep the sync
 `auth.py` contract intact; it currently rejects awaitables intentionally.
-Add dedicated async adapters and reuse safe parsing/key helpers, not the
-synchronous `get_token` call path.
+Add dedicated async adapters and reuse safe parsing/authentication helpers, not
+the synchronous `get_token` call path. Forward supported authentication material
+and bindings to Rust; do not fingerprint them in a second Python key builder.
 
 A blocking Python call made on the asyncio loop blocks that loop even if its
 network library releases the GIL. Conversely, not every synchronous HTTP call
@@ -499,23 +566,46 @@ Do not change the caller's allowed principal/authority under an existing key.
 
 ### 6.3 Bridge shape and lifetime
 
-The bridge owns an async callable and `pyo3_async_runtimes::TaskLocals` captured
+The operation bridge owns an async callable and `pyo3_async_runtimes::TaskLocals` captured
 while executing on the caller's running Python loop, including required
-contextvars. It uses `into_future_with_locals`, not bare `into_future` from an
-arbitrary Tokio worker.
+contextvars. The existing native async credential adapter explicitly schedules
+tracked Python Tasks on that loop with the captured context; it does not call bare
+`into_future` from an arbitrary Tokio worker or introduce a second task dispatcher.
 
 Only short callable construction/result extraction runs under the GIL. Awaiting
 credential/network work runs without it. Require an awaitable result from the
 async adapter and validate token/expiry types before use.
 
-For a TDS-retained callback, store only a weak reference to the per-open bridge.
-The physical-open future holds the strong reference until login and metadata
-extraction finish. The resulting idle client must not retain a strong Python
-callable/credential/loop reference. Pooled transparent recovery is disabled per
-Doc 1, so a later callback would be an invariant failure, not a reason to call
-into a stale loop.
+**Approved recovery revision (AB#50759):** a TDS-retained callback stores only a
+weak reference to the active operation bridge. Each physical open or application
+operation owns a new strong scope built on the current caller's running loop and
+context. Scope drop deactivates the callback; invocation outside a scope fails
+explicitly. An idle client retains no strong Python callable/credential/loop
+reference. Never install a mutable current provider on a per-key manager.
 
-Authentication metadata is per open, not a global mutable "last expiry". If login
+The private native seam is `RecoveryAuth::activate` / `OperationAuth`. Its
+`ConnectionFactory` implementation installs only the weak callback in the cloned
+TDS context. The opened connection retains the Rust callback handle (no Python
+references); `PoolLease::activate_auth` activates that same handle on a cache hit
+or subsequent operation. `run_authenticated` rejects a scope belonging to a
+different physical context and retains the operation scope through
+tracked execution. The scope owns the trusted identity/credential binding reader
+and checks it before/after token acquisition, before each work poll and at result
+publication. Callers must supply a real binding-epoch reader,
+not decoded JWT claims or a constant standing in for account-switch detection.
+The reader runs synchronously on the native polling path and must read cheap,
+nonblocking identity/epoch metadata. Production integration must not invoke
+Python or credential/network I/O from this reader on each poll.
+Authority, concrete tenant and Azure Public SQL resource are validated before
+credential use. Credential-backed results require integer UTC `expires_on`;
+invalid/near-expiry results fail closed. Both UTC and conservative monotonic
+validity are checked before metadata publication.
+Expiry detected after application work completes makes the session ineligible
+for reuse; discard it with a redacted diagnostic without converting an already
+completed write into an apparent failure. Identity/credential-epoch mismatch
+still prevents successful result delivery. Preserve original operation failures.
+
+Authentication metadata is per operation/login attempt, not a global mutable "last expiry". If login
 routes/retries internally, the returned metadata must belong to the successful
 physical login. Provider errors preserve cause for the caller but are redacted
 in telemetry; raw Python exception strings can themselves contain secrets.
@@ -556,13 +646,24 @@ Driver-created credentials are closed by `pool.aclose()` after their tracked aut
 tasks settle. Caller-owned credentials/providers are never closed implicitly.
 Direct opens use scoped driver-owned credentials and close them after login;
 for an explicit disabled pool, its owned cache may be used instead and is closed
-by that pool. **New credential-backed async Entra flows disable transparent
-session recovery in v1 even when direct.** They retain only the same weak per-open
-callback, never a strong bridge to an expired login task. Reject an explicitly
-requested nonzero recovery count for these flows; when omitted, supply zero.
-Already-supported direct SQL/trusted flows keep their existing recovery policy.
-This is a definite v1 restriction, not an unspecified fallback. Raw caller tokens
-have no automatic token-refresh guarantee.
+by that pool. The approved recovery revision replaces the earlier blanket
+nonzero-retry rejection: credential-backed recovery may use the supported async
+adapter under the **same verified binding**, recording the successful login's
+expiry. The active application operation, not the idle client, owns its bridge.
+SQL-password recovery uses the validated retained lease configuration; trusted
+recovery must preserve its bound identity and remains platform-gated until
+nonblocking-login and identity evidence exists. Raw caller tokens are reused
+exactly as supplied under exact-token binding, with no automatic refresh guarantee.
+No recovery path may switch principal or silently acquire a new token under an
+old exact-token key.
+
+AB#50759 provides the private operation bridge, expiry capture and tracked-lease
+seam, not public AQE wiring or canonical key preparation. Native pooled admission
+still explicitly permits SQL-password authentication only. Trusted, raw-token
+and credential-backed Entra pooling stay gated until their preparation, caller
+binding contract, AQE operation activation and relevant live/platform evidence
+exist. Existing direct async authentication behavior is unchanged; it does not
+become proof of pooled recovery support.
 
 There is no general automatic async "event loop teardown" callback that the
 design can rely on. Explicit closure is required. A cancelled/timed-out aclose
@@ -624,7 +725,7 @@ reuse; B2/B3 and the credential gates remain mandatory.
 | B1 | Extend existing async_query wrapper and preserve connection-string/positional compatibility; add explicit AsyncPool and optional per-pool max_waiting |
 | B2 | Replace raw client Arcs with strongly owned logical lease cells across every cursor/transaction/finalizer path; parent tracks cursors weakly |
 | B3 | Add tracked operation/close coordination, deadline composition, result-delivery cleanup and DB-API mapping |
-| B4 | Implement canonical complete keying and SQL/trusted/raw-token policy with proven encoding |
+| B4 | Implement Rust-owned effective-option preparation and canonical complete keying, Python parser/adaptation parity, and SQL/trusted/raw-token policy with proven encoding; retain per-mode rollout gates |
 | B5 | Implement per-mode aio credential/factory bridges, authority validation, expiry capture and explicit cache close |
 | B6 | Demonstrate end-to-end correctness and topology support before enabling each capability |
 
@@ -643,6 +744,7 @@ claim model and a new stored PoolLease alone do not eliminate stale cursor I/O.
 | Ownership | Retained cursor remains usable after del conn; explicit connection close invalidates old cursors; cursor close does not close siblings; final logical-owner Drop discards; no strong reference cycles; old cursor/finalizer cannot touch next borrower's SPID |
 | Cancellation | Before capacity, after assignment before claim, during credential/open/reset/drain, after acquisition before Python delivery, during shutdown; exact capacity, no lost grants and no pool-owned continuation of a cancelled caller's open |
 | Auth/keying | Different SQL usernames/passwords, TLS/database/intent/attrs partition, account switch on hit, token rotation, unknown expiry, credential changes |
+| Canonicalization | Rust key/factory consume the same resolved spec; every accepted option has partition/equivalence/rejection coverage; aliases/order/defaults, inherited MSF, escaping, Unicode and empty/delimiter-like inputs; exact secret semantics, process-private HMAC isolation and diagnostic redaction; Python parsing/adaptation parity |
 | Bridge | Contextvars propagation, callback from Tokio worker, FEDAUTHINFO expiry, ODBC-versus-TDS token encoding, malicious/unexpected authority rejected |
 | Event loops | Cross-loop use rejected, repeated asyncio.run, manager/credential collection, no strong loop references in idle clients |
 | Sync providers | Executor saturation, timed-out callbacks still running, no over-submission after cancellation, late results ignored |
@@ -659,11 +761,18 @@ do not claim reset is free or piggybacks on the first user statement.
 
 ### 8.3 Developer ownership checklist
 
+The bounded SQL-auth key slice uses the real consumer parser/adaptation through
+a test-only callback in the Rust unit-test executable. It exports no preparation
+API and does not connect through a pool. The cross-platform key-contract CI legs
+and existing live-SQL direct-path regression jobs provide separate evidence;
+adding these jobs is not a claim that they passed. This slice does not complete
+B4's other authentication modes, B1/B2/B3 integration, or AB#50009.
+
 | Owner | Implementation responsibility |
 |---|---|
-| Rust pool developers | Deadpool slot adapter, per-key lifecycle/generations, exact admission policy, deadline/cancellation guards, physical accounting, reset/isolation/ACK, idle timestamps and shutdown evidence |
+| Rust pool developers | Effective-option validation/default resolution and the sole canonical HMAC key builder; key/factory spec consistency; Deadpool slot adapter, per-key lifecycle/generations, exact admission policy, deadline/cancellation guards, physical accounting, reset/isolation/ACK, idle timestamps and shutdown evidence |
 | AQE/PyO3 developers | Revocable logical lease cells; update every execute/fetch/transaction/cursor/finalizer path; close barrier and tracked tasks; result-delivery cleanup; no escaped raw client owners |
-| Python API/auth developers | Existing async_query API compatibility, canonical complete key, current-call factory/TaskLocals, per-mode aio bridges, authority/binding validation, credential cache ownership and cancellation |
+| Python API/auth developers | Existing async_query API and parser/adaptation compatibility; supported options/authentication inputs forwarded to Rust without a Python key builder; current-call factory/TaskLocals, per-mode aio bridges, authority/binding validation, credential cache ownership and cancellation |
 | Validation/release developers | Dependency/license review, pinned-version contract tests, Rust/mock/live-SQL evidence, Python event-loop tests, platform/topology gates and workload measurements |
 
 These are areas of responsibility, not independent ownership silos: a release

@@ -62,6 +62,19 @@ before connecting; certificate validation remains enabled.
 cancellation, and other per-command settings. Use `advance()` for subsequent
 results in a batch. See the [API reference](https://docs.rs/mssql-tds).
 
+`command_is_busy()` includes unfinished streamed parameter writes, unlike
+`has_open_batch()`. Draining results with `close_query()` does not complete such
+a write; finish its parameters or cancel it before issuing another command.
+
+Idle session recovery uses `connect_retry_count` as the total attempt limit
+(`0` disables it); interrupted commands are never replayed. See
+[recovery behavior](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/docs/connection-behavior.md#idle-session-recovery)
+for eligibility, timeouts and pool maintenance.
+
+Low-level pool implementers use `TdsClient::initialize_session` for the fixed
+isolation SET and complete response drain without reconnecting. It does not
+expose a recovery switch or change recovery for later application commands.
+
 ## Feature flags
 
 | Feature | Default | Purpose |
@@ -87,7 +100,8 @@ Disabling `tls-network-framework` removes this added minimum.
 - [Client guide](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/docs/client-guide.md)
   for request timeouts, response cleanup, vectors, and LOB parameters.
 - [Connection and decoding behavior](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/docs/connection-behavior.md)
-  for connection policy, TLS, DNS caching, encoding, and runtime details.
+  for connection policy, TLS, macOS connection disposal,
+  DNS caching, encoding, and runtime details.
 
 ## License
 
