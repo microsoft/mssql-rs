@@ -1693,8 +1693,21 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<Duration> {
-        self.check_connection(timeout_sec, cancel_handle, true)
+        self.check_connection(timeout_sec, cancel_handle, true, None)
             .await
+    }
+
+    fn bulk_copy_time_remaining(deadline: Option<Instant>) -> TdsResult<Option<Duration>> {
+        let Some(deadline) = deadline else {
+            return Ok(None);
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now().into_std());
+        if remaining.is_zero() {
+            return Err(crate::error::Error::TimeoutError(
+                crate::error::TimeoutErrorType::String("bulk copy timeout exhausted".to_string()),
+            ));
+        }
+        Ok(Some(remaining))
     }
 
     async fn check_connection(
@@ -1702,7 +1715,9 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
         allow_recovery: bool,
+        operation_deadline: Option<Instant>,
     ) -> TdsResult<Duration> {
+        Self::bulk_copy_time_remaining(operation_deadline)?;
         // Request boundary. `begin_command` misses the cursor RPCs (they never
         // call it) and this misses the transaction ops (they deliberately skip
         // recovery), so the settle lives in both; it is idempotent, so a path
@@ -1775,6 +1790,10 @@ impl TdsClient {
                 Duration::from_secs(connect_timeout as u64)
             }
         };
+        let reconnect_timeout = Self::bulk_copy_time_remaining(operation_deadline)?
+            .map_or(reconnect_timeout, |remaining| {
+                reconnect_timeout.min(remaining)
+            });
 
         let start = Instant::now();
         // Keep the login/recovery state out of every command's future. Allocate
@@ -2025,7 +2044,7 @@ impl TdsClient {
 
         self.begin_command();
         let reconnect_elapsed = self
-            .check_connection(timeout, cancel, allow_recovery)
+            .check_connection(timeout, cancel, allow_recovery, None)
             .await?;
         // After the request boundary, which puts the mode back to `Abort`.
         self.batch_error_mode = on_error;
@@ -3730,7 +3749,6 @@ impl TdsClient {
     /// count changes from triggers on the destination table.
     #[instrument(skip(self, rows), level = "info")]
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_bulk_load_streaming_zerocopy<R>(
         &mut self,
         table_name: String,
@@ -3750,7 +3768,9 @@ impl TdsClient {
         }
 
         self.begin_command();
-        let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
+        let reconnect_elapsed = self
+            .check_connection(timeout_sec, cancel_handle, true, operation_deadline)
+            .await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
         let timeout_sec = resolved.seconds();
@@ -3763,11 +3783,7 @@ impl TdsClient {
                 .and_then(|timeout| now.checked_add(timeout))
                 .map_or(deadline, |request_deadline| deadline.min(request_deadline))
         });
-        if operation_deadline.is_some_and(|deadline| deadline <= now) {
-            return Err(crate::error::Error::TimeoutError(
-                crate::error::TimeoutErrorType::String("bulk copy timeout exhausted".to_string()),
-            ));
-        }
+        Self::bulk_copy_time_remaining(operation_deadline)?;
 
         self.remaining_request_timeout = request_timeout;
         self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
@@ -18151,6 +18167,48 @@ mod tests {
         assert!(matches!(
             recovered,
             Err(crate::error::Error::SessionRecoveryFailed { attempts: 3, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn bulk_load_recovery_uses_remaining_lookahead_budget() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = create_test_client();
+        client.transport.close_transport().await.unwrap();
+        client.recovery_context.session_recovery_negotiated = true;
+        let context = client.recovery_context.client_context.as_mut().unwrap();
+        context
+            .prepare_datasource(&format!("tcp:{},{}", address.ip(), address.port()))
+            .unwrap();
+        context.connect_retry_count = 1;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        // Keep the accepted socket open without responding to PRELOGIN.
+        let server = async {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::time::timeout(Duration::from_millis(750), async {
+            tokio::select! {
+                result = client.check_connection(Some(1), None, true, Some(deadline)) => result,
+                _ = server => unreachable!(),
+            }
+        })
+        .await
+        .expect("recovery must finish within the remaining subsecond budget");
+        assert!(matches!(
+            result,
+            Err(crate::error::Error::SessionRecoveryFailed { attempts: 1, .. })
+        ));
+        assert!(Instant::now() >= deadline);
+
+        assert!(matches!(
+            client
+                .check_connection(Some(1), None, true, Some(deadline))
+                .await,
+            Err(crate::error::Error::TimeoutError(_))
         ));
     }
 

@@ -12,7 +12,7 @@ use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList, PyTuple};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 use tracing::{error, info};
@@ -380,6 +380,7 @@ impl PyCoreCursor {
             // Peek at first row from Python iterator to determine source column count for auto-mapping
             // This enables true streaming without collecting all rows upfront
             let mut py_iter = data_source.into_iter();
+            let first_read_started = Instant::now();
             let first_row_result = py_iter.next();
 
             // Capture first row's column count for row consistency validation
@@ -484,8 +485,8 @@ impl PyCoreCursor {
                 .map(|(index, _)| index)
                 .collect();
             if !pending.is_empty() {
-                // Rows read ahead count toward the bulk copy timeout, which the write keeps.
-                bulk_copy.start_timeout();
+                bulk_copy.start_timeout_at(first_read_started);
+                bulk_copy.check_timeout().map_err(convert_tds_error)?;
             }
             while !pending.is_empty() && buffered_rows.len() < VECTOR_BULK_INPUT_LOOKAHEAD_ROWS {
                 let next = first_row.take().or_else(|| py_iter.next());

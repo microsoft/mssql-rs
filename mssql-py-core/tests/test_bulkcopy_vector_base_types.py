@@ -152,6 +152,21 @@ def test_row_bulkcopy_lookahead_counts_toward_timeout(cursor):
 
 
 @pytest.mark.integration
+def test_row_bulkcopy_first_row_counts_toward_timeout(cursor):
+    cursor.execute(f"IF OBJECT_ID('{TABLE}', 'U') IS NOT NULL DROP TABLE {TABLE}")
+    cursor.execute(f"CREATE TABLE {TABLE} (id INT, a VECTOR(3) NULL)")
+
+    def rows():
+        time.sleep(2)
+        yield (1, [1.0, 2.0, 3.0])
+
+    with pytest.raises(TimeoutError, match="(?i)timed out"):
+        cursor.bulkcopy(TABLE, rows(), timeout=1)
+    cursor.execute(f"SELECT COUNT(*) FROM {TABLE}")
+    assert cursor.fetchall()[0][0] == 0
+
+
+@pytest.mark.integration
 def test_row_bulkcopy_lookahead_timeout_at_end_of_input(cursor):
     cursor.execute(f"IF OBJECT_ID('{TABLE}', 'U') IS NOT NULL DROP TABLE {TABLE}")
     cursor.execute(f"CREATE TABLE {TABLE} (id INT, a VECTOR(3) NULL)")

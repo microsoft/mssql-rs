@@ -89,7 +89,10 @@ impl BulkCopyTimeoutState {
     /// let infinite_state = BulkCopyTimeoutState::new(None);
     /// ```
     pub fn new(timeout: Option<Duration>) -> Self {
-        let deadline = timeout.map(|t| Instant::now() + t);
+        Self::with_deadline(timeout.map(|t| Instant::now() + t))
+    }
+
+    pub(crate) fn with_deadline(deadline: Option<Instant>) -> Self {
         Self {
             deadline,
             attention_sent: false,

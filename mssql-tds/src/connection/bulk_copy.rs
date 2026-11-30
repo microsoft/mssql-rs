@@ -1173,8 +1173,10 @@ impl<'a> BulkCopy<'a> {
                         Some("Bulk copy operation timed out".to_string()),
                     )))
                 };
-                // Look-ahead can exhaust the deadline before the first request.
+                // Any previous batch has finished and its response was drained.
+                // There is no active batch to cancel, even after the first batch.
                 if started_early {
+                    self.client.extend_info_messages(accumulated_info);
                     return Err(timeout_error());
                 }
                 state.mark_bulk_copy_write_timeout();
@@ -1367,7 +1369,16 @@ impl<'a> BulkCopy<'a> {
     /// the time spent producing them counts toward the timeout. The next write
     /// keeps this deadline instead of starting a new one.
     pub fn start_timeout(&mut self) {
-        self.timeout_state = Some(BulkCopyTimeoutState::from_seconds(self.options.timeout_sec));
+        self.start_timeout_at(Instant::now());
+    }
+
+    /// Like [`Self::start_timeout`], but includes time already spent reading a
+    /// source whose first row was needed to determine whether look-ahead applies.
+    pub fn start_timeout_at(&mut self, started_at: Instant) {
+        let seconds = self.options.timeout_sec;
+        self.timeout_state = Some(BulkCopyTimeoutState::with_deadline(
+            (seconds != 0).then(|| started_at + Duration::from_secs(u64::from(seconds))),
+        ));
         self.timeout_started = true;
     }
 
@@ -1576,6 +1587,51 @@ mod tests {
     #[tokio::test]
     async fn bulk_conversion_loss_survives_rollback_after_batch_failure() {
         assert_conversion_loss_survives_internal_transaction_error(false).await;
+    }
+
+    #[tokio::test]
+    async fn started_timeout_between_batches_leaves_connection_usable() {
+        use crate::datatypes::bulk_copy_metadata::TypeLength;
+        use crate::datatypes::sqldatatypes::TdsDataType;
+        use crate::test_client_support::{done_no_more, tds_client_from_tokens};
+        use crate::token::tokens::SqlCollation;
+
+        let mut client =
+            tds_client_from_tokens(vec![done_no_more(), done_no_more(), done_no_more()]);
+        let mut bulk_copy = BulkCopy::new(&mut client, "#bulk_deadline")
+            .batch_size(1)
+            .timeout(Duration::from_secs(1));
+        bulk_copy.destination_metadata = Some(vec![
+            BulkCopyColumnMetadata::new("v", SqlDbType::VarChar, TdsDataType::BigVarChar as u8)
+                .with_length(8, TypeLength::Variable(8))
+                .with_collation(SqlCollation {
+                    info: 0x0409,
+                    lcid_language_id: 0,
+                    col_flags: 0,
+                    sort_id: 0,
+                }),
+        ]);
+        bulk_copy.start_timeout();
+        let rows = (0..2).map(|row| {
+            if row == 1 {
+                std::thread::sleep(Duration::from_millis(1100));
+            }
+            LossyTextRow
+        });
+        let result = bulk_copy.write_to_server_zerocopy(rows).await;
+        drop(bulk_copy);
+        assert!(matches!(
+            result,
+            Err(Error::BulkCopyError(BulkCopyError::Timeout(error))) if error.rows_copied == 1
+        ));
+        assert!(!client.is_connection_dead());
+        client
+            .execute(
+                "SELECT 1".to_string(),
+                crate::connection::tds_client::ExecuteOptions::new(),
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
