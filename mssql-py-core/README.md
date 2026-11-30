@@ -90,8 +90,9 @@ For SDK authors integrating the native runtime:
   `CancelledError` without permanently breaking the logical connection when no
   batch is open; a later query can retry recovery.
   Provider failures and exhausted reconnect attempts before request admission
-  likewise preserve retryability. Failed recovery of an admitted control command
-  still retires an unsafe session.
+  likewise preserve retryability. Failed recovery that leaves the transport dead
+  after request admission or a previous-batch drain retires the session before
+  signalling settlement, including buffered `executemany()` reads.
 - Concurrent async connection closes await one teardown outcome. Cancelling a
   close waiter does not stop cleanup. Direct close uses one five-second budget
   to settle operations, drain results, finalize transactions and close the
