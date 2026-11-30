@@ -312,6 +312,10 @@ pub(super) enum SecuritySignal {
     /// A key did not match: the service could not read the ticket, or the
     /// client could not verify the service's answer.
     KeyMismatch,
+    /// Windows's mutual authentication failed: the principal that answered is
+    /// not the one the client targeted. Kerberos reports it when a key did
+    /// not match, and NTLM can report it too.
+    WrongPrincipal,
     /// The Kerberos library could not be loaded.
     LibraryMissing,
 }
@@ -373,7 +377,7 @@ impl SecuritySignal {
             SEC_E_KDC_UNKNOWN_ETYPE => Self::NoCommonEncryptionType,
             SEC_E_NO_CREDENTIALS => Self::NoCredentials,
             SEC_E_NO_AUTHENTICATING_AUTHORITY => Self::NoAuthenticatingAuthority,
-            SEC_E_WRONG_PRINCIPAL => Self::KeyMismatch,
+            SEC_E_WRONG_PRINCIPAL => Self::WrongPrincipal,
             _ => return None,
         })
     }
@@ -388,7 +392,8 @@ impl SecuritySignal {
 
     /// How conclusively the signal explains the failed attempt, and the
     /// specialist domain it points to: Kerberos's, unless SSPI reported no
-    /// credentials, which is the selected package's (`auth_domain`).
+    /// credentials or a wrong principal, which are the selected package's
+    /// (`auth_domain`).
     pub(super) fn coverage(
         self,
         codes: SecurityCodes,
@@ -404,6 +409,7 @@ impl SecuritySignal {
                 Domain::undetermined(&[auth_domain, "connectivity.network"]),
             ),
             Self::KeyMismatch => (Coverage::Inconclusive, Domain::specific(KERBEROS_DOMAIN)),
+            Self::WrongPrincipal => (Coverage::Inconclusive, Domain::specific(auth_domain)),
             Self::LibraryMissing => (Coverage::Diagnosed, Domain::specific("client.driver")),
             Self::NoCredentials if codes.sspi.is_some() => {
                 (Coverage::Diagnosed, Domain::specific(auth_domain))
@@ -497,6 +503,16 @@ impl SecuritySignal {
                     "A Kerberos key did not match ({code}): the SPN may be registered on an \
                      account other than the one SQL Server runs as, or that account's key may \
                      have changed; this signal alone does not establish which."
+                ),
+            ),
+            Self::WrongPrincipal => (
+                "diagnose.finding.sspi_wrong_principal",
+                format!(
+                    "Windows reported that the principal that answered is not the one the client \
+                     targeted ({code}). With Kerberos, the SPN may be registered on an account \
+                     other than the one SQL Server runs as, or that account's key may have \
+                     changed; NTLM can report this too, so this signal alone does not establish \
+                     which."
                 ),
             ),
             Self::LibraryMissing => (
@@ -818,7 +834,7 @@ mod tests {
             signal(0x8009_0311),
             Some(SecuritySignal::NoAuthenticatingAuthority)
         );
-        assert_eq!(signal(0x8009_0322), Some(SecuritySignal::KeyMismatch));
+        assert_eq!(signal(0x8009_0322), Some(SecuritySignal::WrongPrincipal));
         // Generic: internal error, logon denied, invalid token.
         for generic in [0x8009_0304, 0x8009_030C, 0x8009_0308] {
             assert_eq!(signal(generic), None, "{generic:#x}");
@@ -827,7 +843,8 @@ mod tests {
 
     /// A signal that leaves the cause open never reads as diagnosed, and the
     /// network is a candidate only where the KDC could not be reached; SSPI's
-    /// missing credentials are Windows authentication's, not Kerberos's.
+    /// missing credentials and wrong principal, which NTLM can also report, are
+    /// Windows authentication's, not Kerberos's.
     #[test]
     fn only_specific_signals_are_diagnosed() {
         let none = SecurityCodes::default();
@@ -835,6 +852,9 @@ mod tests {
         let (coverage, domain) = SecuritySignal::KeyMismatch.coverage(none, windows);
         assert_eq!(coverage, Coverage::Inconclusive);
         assert_eq!(domain, Domain::specific(KERBEROS_DOMAIN));
+        let (coverage, domain) = SecuritySignal::WrongPrincipal.coverage(none, windows);
+        assert_eq!(coverage, Coverage::Inconclusive);
+        assert_eq!(domain, Domain::specific(windows));
         let (coverage, domain) = SecuritySignal::KdcUnreachable.coverage(none, windows);
         assert_eq!(coverage, Coverage::Diagnosed);
         assert_eq!(
@@ -875,6 +895,13 @@ mod tests {
         let text = SecuritySignal::KeyMismatch
             .finding("KRB5KRB_AP_ERR_MODIFIED")
             .render("en-US");
+        assert!(text.contains("does not establish which"), "{text}");
+        let text = SecuritySignal::WrongPrincipal
+            .finding("SEC_E_WRONG_PRINCIPAL")
+            .render("en-US");
+        assert!(text.contains("(SEC_E_WRONG_PRINCIPAL)"), "{text}");
+        assert!(!text.contains("Kerberos key did not match"), "{text}");
+        assert!(text.contains("NTLM can report this too"), "{text}");
         assert!(text.contains("does not establish which"), "{text}");
         let text = SecuritySignal::ClockSkew
             .finding("SEC_E_TIME_SKEW")

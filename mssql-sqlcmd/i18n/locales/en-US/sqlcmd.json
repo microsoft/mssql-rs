@@ -3897,6 +3897,21 @@
           "expr": "spn"
         }
       ]
+    },
+    {
+      "id": "diagnose.finding.sspi_wrong_principal",
+      "message": "Windows reported that the principal that answered is not the one the client targeted ({code}). With Kerberos, the SPN may be registered on an account other than the one SQL Server runs as, or that account's key may have changed; NTLM can report this too, so this signal alone does not establish which.",
+      "translation": "Windows reported that the principal that answered is not the one the client targeted ({code}). With Kerberos, the SPN may be registered on an account other than the one SQL Server runs as, or that account's key may have changed; NTLM can report this too, so this signal alone does not establish which.",
+      "placeholders": [
+        {
+          "id": "code",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "code"
+        }
+      ]
     }
   ]
 }

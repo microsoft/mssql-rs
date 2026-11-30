@@ -210,7 +210,10 @@ unknown or unreachable, clock skew, no common encryption type, credentials that
 are missing, expired, unreadable or of a type the client's configuration does
 not allow, an unreachable KDC (area `undetermined` between Kerberos and the
 network) or a realm with no KDC are `diagnosed`; a key mismatch, whose causes
-the client cannot tell apart, SSPI's `SEC_E_NO_AUTHENTICATING_AUTHORITY` (a
+the client cannot tell apart, SSPI's `SEC_E_WRONG_PRINCIPAL` (the principal
+that answered is not the one targeted, which Kerberos reports for a key that
+did not match and NTLM can report too; area Windows authentication), SSPI's
+`SEC_E_NO_AUTHENTICATING_AUTHORITY` (a
 domain controller not reached, a wrong domain name or a failed trust, which the
 status does not tell apart; area `undetermined` between Windows authentication
 and the network), and a failure without a specific code are
