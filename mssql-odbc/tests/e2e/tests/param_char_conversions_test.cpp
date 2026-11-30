@@ -112,11 +112,11 @@ protected:
 
     // Streams the first five bytes of UTF-16 "abc" -- two whole code units and
     // half of the third -- as a data-at-execution SQL_C_WCHAR value, split into
-    // |pieces|, and expects the trailing half unit to be dropped. A temporary
+    // |pieces|, and expects SQLParamData to reject it with HY090. A temporary
     // table created first proves the session survived: losing the connection
     // would also lose the table, and session recovery cannot restore it.
-    void ExpectOddStreamedWideValueIsFloored(SQLULEN column_size,
-                                             const std::vector<SQLLEN>& pieces) {
+    void ExpectOddStreamedWideValueIsRejected(SQLULEN column_size,
+                                              const std::vector<SQLLEN>& pieces) {
         ExecDirect("CREATE TABLE #odd_put_data_session (i int)");
         ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
@@ -138,18 +138,14 @@ protected:
             offset += piece;
         }
         ASSERT_EQ(5, offset);
-        SQLRETURN rc = SQLParamData(stmt_, &value_ptr);
-        EXPECT_EQ(SQL_SUCCESS, rc) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
-        if (SQL_SUCCEEDED(rc)) {
-            EXPECT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
-            EXPECT_EQ("ab", GetColumnChar(1));
-        }
+        EXPECT_EQ(SQL_ERROR, SQLParamData(stmt_, &value_ptr));
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HY090");
         SQLFreeStmt(stmt_, SQL_CLOSE);
         SQLFreeStmt(stmt_, SQL_RESET_PARAMS);
 
         SCOPED_TRACE("session check: the temporary table must still exist");
         SqlTString check = ODBCTestUtils::ToSqlTStr("SELECT COUNT(*) FROM #odd_put_data_session");
-        rc = SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(check.c_str()), SQL_NTS);
+        SQLRETURN rc = SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(check.c_str()), SQL_NTS);
         EXPECT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
         if (SQL_SUCCEEDED(rc)) {
             EXPECT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -1047,23 +1043,27 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountOnWideBufferIsFloored,
 }
 
 // The SQLPutData counterpart: a streamed value whose total length ends part-way
-// through a UTF-16 unit. Measured on msodbcsql 18: the half unit is dropped and
-// the session is kept. Sending it instead makes the server reject the RPC as a
-// malformed TDS stream (42000) and close the connection. Single mode only,
-// because a closed connection would cascade into tests that share it.
-ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedInOnePieceIsFloored,
+// through a UTF-16 unit is rejected with HY090, and the session survives. Sending
+// the half unit would make the server reject the RPC as a malformed TDS stream
+// (42000) and close the connection. msodbcsql drops the byte and succeeds instead
+// (parity-deviations entry 46), so the comparison leg skips. Single mode only:
+// a regression would close the connection, cascading into tests that share it.
+ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedInOnePieceIsRejected,
                   odbc_concurrency::kSingle) {
-    ExpectOddStreamedWideValueIsFloored(0, {5});
+    SKIP_IF_COMPARING_MSODBCSQL();
+    ExpectOddStreamedWideValueIsRejected(0, {5});
 }
 
-ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedInTwoPiecesIsFloored,
+ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedInTwoPiecesIsRejected,
                   odbc_concurrency::kSingle) {
-    ExpectOddStreamedWideValueIsFloored(0, {3, 2});
+    SKIP_IF_COMPARING_MSODBCSQL();
+    ExpectOddStreamedWideValueIsRejected(0, {3, 2});
 }
 
-ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedToBoundedWideIsFloored,
+ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedToBoundedWideIsRejected,
                   odbc_concurrency::kSingle) {
-    ExpectOddStreamedWideValueIsFloored(10, {5});
+    SKIP_IF_COMPARING_MSODBCSQL();
+    ExpectOddStreamedWideValueIsRejected(10, {5});
 }
 
 // Truncation cuts on a UTF-16 unit boundary, which could split a surrogate pair

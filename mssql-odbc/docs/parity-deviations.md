@@ -1597,3 +1597,42 @@ msodbcsql build is measured.
     and a CP932 locale would close it. Chosen by the change author for
     [AB#49106](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/49106);
     maintainer sign-off is pending review.
+
+46. **A streamed `SQL_C_WCHAR` value with an odd byte total is rejected with
+    `HY090`.** When the `SQLPutData` pieces of a data-at-execution
+    `SQL_C_WCHAR` parameter add up to an odd number of bytes, the value ends
+    part-way through a UTF-16 code unit. msodbcsql floors wide lengths to an
+    even count (`odbc/sqlcfunc.cpp:2871-2877`) and so stores the complete
+    units only, returning `SQL_SUCCESS` with no diagnostic: five bytes of
+    `abc` arrive as `ab`. Its `ProcessDAEParam` already refuses the same
+    shape for `SQL_C_BINARY` data bound to a wide type
+    (`odbc/sqlccmd.cpp:6017-6026`, `IDS_S1_090_01`, commented "For Wide
+    character types length should always be even, otherwise TDS would throw
+    error"). This driver applies that rule to `SQL_C_WCHAR` as well:
+    `SQLParamData` returns `SQL_ERROR` with `HY090` and that message, and
+    unwinds the sequence, cancelling the open request so the session
+    survives.
+
+    A streamed value can reach the wire before it closes, so the odd byte is
+    already sent when `SQLParamData` runs; closing the value instead would
+    hand the server an odd-length UTF-16 payload, which it rejects (`42000`,
+    "The incoming tabular data stream (TDS) remote procedure call (RPC)
+    protocol stream is incorrect") by closing the connection. An odd total
+    is an application error, typically a length given in characters rather
+    than bytes, and reporting it is preferred over silently discarding part
+    of a character. Bound `SQL_C_WCHAR` parameters keep msodbcsql's flooring
+    (`OddByteCountOnWideBufferIsFloored`), because their bytes are never
+    streamed. Odd splits whose total is even are unaffected and reassemble
+    intact in this driver; msodbcsql corrupts them (msodbcsql bug
+    [50590](https://sqlclientdrivers.visualstudio.com/msodbcsql/_workitems/edit/50590)).
+
+    **Evidence level: measured.** msodbcsql 18 against SQL Server 2022
+    (`16.0.1220`) on Windows, and msodbcsql 18.6.2.1 on Linux in CI.
+    `OddByteCountStreamedInOnePieceIsRejected`,
+    `OddByteCountStreamedInTwoPiecesIsRejected` and
+    `OddByteCountStreamedToBoundedWideIsRejected`
+    (`mssql-odbc/tests/e2e/tests/param_char_conversions_test.cpp`) assert the
+    rejection and the surviving session, and skip the msodbcsql leg;
+    `odd_streamed_wide_total_is_rejected_with_hy090`
+    (`mssql-odbc/src/api/param_data.rs`) pins the close-time check. Chosen
+    by the change author; maintainer sign-off is pending review.

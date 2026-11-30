@@ -579,9 +579,9 @@ impl DaeLengthLimit {
     /// would reassemble as `U+0061 U+6300`. Carrying it keeps the sequence
     /// aligned and the value intact.
     ///
-    /// Returns the bytes to keep and the units they consumed. The caller
-    /// releases anything still carried when the value ends, so a value that
-    /// genuinely ends mid-unit still reaches the wire rather than vanishing.
+    /// Returns the bytes to keep and the units they consumed. A value whose
+    /// total ends mid-unit never reaches the wire: `SQLParamData` rejects it
+    /// with `HY090` before closing the value.
     pub(crate) fn fit_chunk(
         &self,
         carry: &mut Vec<u8>,
@@ -635,10 +635,9 @@ impl DaeLengthLimit {
         // the mask below a defensive no-op there.
         //
         // It floors what a single-call caller is *measured* against, mirroring
-        // msodbcsql's `cbValue &= ~(SQLULEN)1` in `ValidatePutDataLength` --
-        // which masks a local copy governing the length check, and runs after
-        // the bytes have already been pushed. That floors the measurement, not
-        // the payload: msodbcsql streams the odd byte.
+        // msodbcsql's `cbValue &= ~(SQLULEN)1` in `ValidatePutDataLength`. A
+        // streamed wide value whose total stays odd is rejected at close with
+        // `HY090` (parity-deviations entry 46); msodbcsql drops the byte.
         let unit = self.pad_unit.len();
         let chunk = match unit {
             0 | 1 => chunk,
