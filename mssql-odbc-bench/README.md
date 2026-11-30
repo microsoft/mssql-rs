@@ -384,9 +384,11 @@ the listed driver path dominates the timed cost:
 A framework cursor close is a bare `SQLFreeHandle`. SQLAlchemy connections run
 with autocommit off, as `mssql-python` connects by default, so the rollback is a
 real request; Django switches its connection to autocommit. The connect workload
-uses the measuring configuration's connection string but, as `mssql-python`
-does, sets no packet size attribute; the driver stays loaded because the
-measuring connection is open. It replays a physical connect and disconnect,
+uses the measuring configuration's connection string without the packet-size
+keyword and sets no `SQL_ATTR_PACKET_SIZE`, so each driver logs in with its own
+default packet size, as a default `mssql_python.connect()` does; preflight logs
+the negotiated size. The driver stays loaded because the measuring connection
+is open. It replays a physical connect and disconnect,
 which `mssql-python` makes only with pooling off or on a pool miss; a pooled
 `close()` resets the connection with `SQL_ATTR_RESET_CONNECTION` instead, and
 that path is not replayed.

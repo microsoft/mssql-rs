@@ -4547,7 +4547,18 @@ public:
             }
             break;
         case OrmWorkload::connect_close: {
-            const auto wide = utf8_to_utf16(config.connection_string());
+            // A default `mssql_python.connect()` names no packet size, so each driver
+            // leg logs in with its own default; drop the measuring keyword.
+            auto connection = config.connection_string();
+            const std::string packet_suffix =
+                config.packet_size_keyword + "=" + config.packet_size + ";";
+            if (connection.size() < packet_suffix.size() ||
+                connection.compare(connection.size() - packet_suffix.size(),
+                                   packet_suffix.size(), packet_suffix) != 0) {
+                throw std::logic_error("connection string does not end with the packet size");
+            }
+            connection.resize(connection.size() - packet_suffix.size());
+            const auto wide = utf8_to_utf16(connection);
             connection_string_.assign(wide.begin(), wide.end());
             connection_string_.push_back(0);
             break;
@@ -4561,7 +4572,9 @@ public:
 
     void preflight() {
         create_table();
+        log_packet_size_ = spec_.kind == OrmWorkload::connect_close;
         run(1);
+        log_packet_size_ = false;
         const std::size_t warmup = std::clamp<std::size_t>(operations_ / 10, 1, 200);
         const auto metrics = run(warmup);
         std::cerr << "Preflight passed for " << name() << ": " << warmup
@@ -4706,6 +4719,15 @@ private:
                 throw_odbc_error("SQLDriverConnectW", rc, SQL_HANDLE_DBC, dbc);
             }
             connected = true;
+            if (log_packet_size_) {
+                SQLUINTEGER negotiated = 0;
+                require_exact_success(SQLGetConnectAttrW(dbc, SQL_ATTR_PACKET_SIZE, &negotiated,
+                                                         sizeof(negotiated), nullptr),
+                                      "SQLGetConnectAttrW(SQL_ATTR_PACKET_SIZE)",
+                                      SQL_HANDLE_DBC, dbc);
+                std::cerr << name() << " logs in with the driver's default packet size "
+                          << negotiated << '\n';
+            }
             for (int read = 0; read < 2; ++read) {
                 SQLUINTEGER autocommit = SQL_AUTOCOMMIT_ON;
                 SQLINTEGER length = 0;
@@ -4742,6 +4764,7 @@ private:
     std::string table_;
     std::vector<SQLWCHAR> sql_;
     std::vector<SQLWCHAR> connection_string_;
+    bool log_packet_size_ = false;
     std::vector<PyParameter> params_;
     std::vector<PyParameter> no_params_;
     std::vector<std::int64_t> ids_;
