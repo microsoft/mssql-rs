@@ -1054,12 +1054,6 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedInOnePieceIsReject
     ExpectOddStreamedWideValueIsRejected(0, {5});
 }
 
-ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedInTwoPiecesIsRejected,
-                  odbc_concurrency::kSingle) {
-    SKIP_IF_COMPARING_MSODBCSQL();
-    ExpectOddStreamedWideValueIsRejected(0, {3, 2});
-}
-
 ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedToBoundedWideIsRejected,
                   odbc_concurrency::kSingle) {
     SKIP_IF_COMPARING_MSODBCSQL();

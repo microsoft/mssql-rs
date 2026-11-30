@@ -1628,8 +1628,7 @@ msodbcsql build is measured.
 
     **Evidence level: measured.** msodbcsql 18 against SQL Server 2022
     (`16.0.1220`) on Windows, and msodbcsql 18.6.2.1 on Linux in CI.
-    `OddByteCountStreamedInOnePieceIsRejected`,
-    `OddByteCountStreamedInTwoPiecesIsRejected` and
+    `OddByteCountStreamedInOnePieceIsRejected` and
     `OddByteCountStreamedToBoundedWideIsRejected`
     (`mssql-odbc/tests/e2e/tests/param_char_conversions_test.cpp`) assert the
     rejection and the surviving session, and skip the msodbcsql leg;
