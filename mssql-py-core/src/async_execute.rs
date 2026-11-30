@@ -1007,6 +1007,7 @@ pub(crate) fn executemany<'py>(
         let preflight = tokio::select! {
             result = bind_parameter_sets(operation, seq_of_parameters, input_sizes) => result,
             () = worker_control.cancelled() => {
+                worker_control.complete();
                 return Err(cancelled_execute_error());
             }
         };
