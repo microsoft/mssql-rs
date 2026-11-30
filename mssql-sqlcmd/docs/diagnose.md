@@ -62,8 +62,8 @@ The library request can describe settings resolved from an ODBC data source
 (DSN), including `dsn` source labels and local findings for a missing DSN,
 a DSN without a server, or a login ignored by `Trusted_Connection=yes`.
 The caller must supply those resolved settings; the library does not read
-`odbc.ini` itself. **Native sqlcmd rejects
-`diagnose -D` on Linux and macOS**; native DSN resolution is separate work.
+`odbc.ini` itself. On Linux and macOS, native sqlcmd resolves the DSN given
+with `diagnose -D -S <dsn>` and passes its settings to the library.
 DSN connections outside `diagnose` are unaffected. On Windows, native
 sqlcmd treats `-D` as obsolete. Native diagnosis also refuses `-J`,
 and `-G` without `-U` or `-P`. Command-line `-K` and `-M` are supported through the request fields
