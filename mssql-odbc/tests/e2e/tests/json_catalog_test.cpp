@@ -24,6 +24,36 @@ std::basic_string<SQLWCHAR> Wide(const std::string& text) {
     return std::basic_string<SQLWCHAR>(text.begin(), text.end());
 }
 
+template <typename GetAttribute>
+void ReadWideCatalog(SQLHDBC dbc, std::basic_string<SQLWCHAR>& catalog,
+                     GetAttribute get_attribute) {
+    SQLWCHAR buffer[1024] = {};
+    SQLINTEGER bytes = 0;
+    ASSERT_EQ(SQL_SUCCESS, get_attribute(dbc, SQL_ATTR_CURRENT_CATALOG,
+        buffer, sizeof(buffer), &bytes));
+    ASSERT_GE(bytes, 0);
+    ASSERT_LT(static_cast<size_t>(bytes), sizeof(buffer));
+    ASSERT_EQ(0u, static_cast<size_t>(bytes) % sizeof(SQLWCHAR));
+    catalog.assign(buffer, static_cast<size_t>(bytes) / sizeof(SQLWCHAR));
+}
+
+TEST(JsonCatalogEncodingTest, WideCatalogPreservesNonAsciiCodeUnits) {
+    std::basic_string<SQLWCHAR> catalog;
+    ASSERT_NO_FATAL_FAILURE(ReadWideCatalog(nullptr, catalog,
+        [](SQLHDBC, SQLINTEGER attribute, SQLPOINTER value, SQLINTEGER capacity,
+           SQLINTEGER* bytes) -> SQLRETURN {
+            const SQLWCHAR expected[] = {'c', 'a', 't', '_', 0x00e9, 0x4e2d, 0};
+            EXPECT_EQ(SQL_ATTR_CURRENT_CATALOG, attribute);
+            EXPECT_GE(capacity, static_cast<SQLINTEGER>(sizeof(expected)));
+            std::copy(std::begin(expected), std::end(expected),
+                      static_cast<SQLWCHAR*>(value));
+            *bytes = sizeof(expected) - sizeof(SQLWCHAR);
+            return SQL_SUCCESS;
+        }));
+    const SQLWCHAR expected[] = {'c', 'a', 't', '_', 0x00e9, 0x4e2d, 0};
+    EXPECT_EQ(std::basic_string<SQLWCHAR>(expected), catalog);
+}
+
 void ReadRows(SQLHSTMT stmt, Rows& rows) {
     SQLSMALLINT count = 0;
     ASSERT_SQL_OK(SQLNumResultCols(stmt, &count), SQL_HANDLE_STMT, stmt);
@@ -123,25 +153,23 @@ ODBC_TEST_F_MODES(JsonCatalogLiveTest, ColumnsEqualServerRowsThroughAnsiUnicodeA
         for (bool qualified : {false, true}) {
             SCOPED_TRACE(wide ? "Unicode" : "ANSI");
             SCOPED_TRACE(qualified ? "qualified" : "current database");
-            SQLCHAR database_buffer[1024] = {};
-            SQLINTEGER database_length = 0;
-            ASSERT_EQ(SQL_SUCCESS, SQLGetConnectAttrA(dbc_, SQL_ATTR_CURRENT_CATALOG,
-                database_buffer, sizeof(database_buffer), &database_length));
-            ASSERT_GE(database_length, 0);
-            ASSERT_LT(static_cast<size_t>(database_length), sizeof(database_buffer));
-            const std::string database(reinterpret_cast<const char*>(database_buffer),
-                                       static_cast<size_t>(database_length));
             SQLRETURN rc;
             if (wide) {
                 auto table = Wide(table_);
                 auto schema = Wide("dbo");
-                auto catalog = Wide(database);
+                std::basic_string<SQLWCHAR> catalog;
+                ASSERT_NO_FATAL_FAILURE(ReadWideCatalog(dbc_, catalog, SQLGetConnectAttrW));
                 rc = SQLColumnsW(stmt_, qualified ? const_cast<SQLWCHAR*>(catalog.c_str()) : nullptr,
                     qualified ? SQL_NTS : 0, const_cast<SQLWCHAR*>(schema.c_str()), SQL_NTS,
                     const_cast<SQLWCHAR*>(table.c_str()), SQL_NTS, nullptr, 0);
             } else {
-                rc = SQLColumnsA(stmt_, qualified ? reinterpret_cast<SQLCHAR*>(
-                    const_cast<char*>(database.c_str())) : nullptr, qualified ? SQL_NTS : 0,
+                SQLCHAR catalog[1024] = {};
+                SQLINTEGER bytes = 0;
+                ASSERT_EQ(SQL_SUCCESS, SQLGetConnectAttrA(dbc_, SQL_ATTR_CURRENT_CATALOG,
+                    catalog, sizeof(catalog), &bytes));
+                ASSERT_GE(bytes, 0);
+                ASSERT_LT(static_cast<size_t>(bytes), sizeof(catalog));
+                rc = SQLColumnsA(stmt_, qualified ? catalog : nullptr, qualified ? SQL_NTS : 0,
                     reinterpret_cast<SQLCHAR*>(const_cast<char*>("dbo")), SQL_NTS,
                     reinterpret_cast<SQLCHAR*>(table_.data()), SQL_NTS, nullptr, 0);
             }
