@@ -266,6 +266,13 @@ and the replacement is one: as on msodbcsql, a session killed after `SQLEndTran`
 fails the next execute with `08S01` instead of reconnecting. With the attribute
 off it reconnects.
 
+`SQL_COPT_SS_RESET_CONNECTION` rolls back only user work before arming the
+reset; the replacement is left for the reset to discard. msodbcsql rolls back
+any active transaction there (`FIsLocalTranActive`, `sqlcmisc.cpp:2394`), so
+it spends one more round trip, and only the server's session views show the
+empty transaction until the next request. This was already the case for the
+transaction the autocommit switch begins.
+
 ### 4.3 Autocommit transitions
 
 | Transition | Action |

@@ -520,9 +520,15 @@ pub(super) fn set_autocommit(dbc: &DbcHandle, value: u64) -> SqlReturn {
 ///
 /// Mirrors msodbcsql's `SQL_COPT_SS_RESET_CONNECTION` handler
 /// (`sqlcmisc.cpp:2373-2461`): reject any value but `SQL_RESET_CONNECTION_YES`
-/// with HY024 (D7), roll back a live local transaction first (D4), then arm the
+/// with HY024 (D7), roll back a live user transaction first (D4), then arm the
 /// session reset. Pool checkout does not preserve transactions, so this never
 /// uses RESETCONNECTIONSKIPTRAN.
+///
+/// A driver-begun transaction (autocommit switch or `SQLEndTran`) carries no
+/// user work and is left for the reset to discard. msodbcsql rolls back any
+/// active transaction here (`FIsLocalTranActive`, `sqlcmisc.cpp:2394`); the
+/// difference is one round trip and is visible only in the server's session
+/// views until the next request.
 ///
 /// The reset is armed without I/O. RESETCONNECTION is a TDS packet-header bit
 /// (MS-TDS 2.2.3.1.2), and the server resets the session before executing the
