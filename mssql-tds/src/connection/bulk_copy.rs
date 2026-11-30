@@ -998,7 +998,12 @@ impl<'a> BulkCopy<'a> {
 
         // Initialize timeout state for this operation, unless `start_timeout`
         // already started it. A timeout of 0 means infinite (no timeout).
-        if !std::mem::take(&mut self.timeout_started) {
+        let started_early = std::mem::take(&mut self.timeout_started);
+        if started_early {
+            // No request is active yet, so report an expired deadline locally
+            // instead of sending ATTENTION.
+            self.check_timeout()?;
+        } else {
             self.timeout_state = Some(BulkCopyTimeoutState::from_seconds(self.options.timeout_sec));
         }
 
@@ -1087,6 +1092,7 @@ impl<'a> BulkCopy<'a> {
                 dest_column_metadata,
                 &mut total_rows,
                 start_time,
+                started_early,
             )
             .await?;
         }
@@ -1108,6 +1114,7 @@ impl<'a> BulkCopy<'a> {
         dest_column_metadata: Vec<BulkCopyColumnMetadata>,
         total_rows: &mut u64,
         start_time: Instant,
+        started_early: bool,
     ) -> TdsResult<()>
     where
         I: Iterator<Item = R>,
@@ -1155,43 +1162,37 @@ impl<'a> BulkCopy<'a> {
                 break;
             }
 
-            // Check timeout before starting next batch
             if let Some(ref mut state) = self.timeout_state
                 && state.is_expired()
                 && !state.is_attention_sent()
             {
-                // Mark that we're sending attention due to timeout
-                state.mark_bulk_copy_write_timeout();
-                state.begin_sending_attention();
-
-                // Send attention and wait for ACK with ATTENTION_TIMEOUT_SECONDS timeout
-                // per SqlClient behavior
-                let attention_timeout = Duration::from_secs(ATTENTION_TIMEOUT_SECONDS);
-                let ack_received = self
-                    .client
-                    .send_attention_with_timeout(attention_timeout)
-                    .await
-                    .unwrap_or(false);
-
-                state.mark_attention_sent();
-
-                if ack_received {
-                    state.mark_attention_received();
-                    // Attention acknowledged - return timeout error
-                    let err = BulkCopyTimeoutError::new(
+                let timeout_error = || {
+                    Error::BulkCopyError(BulkCopyError::Timeout(BulkCopyTimeoutError::new(
                         *total_rows,
                         self.options.timeout_sec,
                         Some("Bulk copy operation timed out".to_string()),
-                    );
-                    return Err(Error::BulkCopyError(BulkCopyError::Timeout(err)));
-                } else {
-                    // No attention ACK within 5 seconds - connection is broken
-                    // Close the connection to ensure it can't be reused
-                    let _ = self.client.close_connection().await;
-
-                    let err = BulkCopyAttentionTimeoutError::new(true);
-                    return Err(Error::BulkCopyError(BulkCopyError::AttentionTimeout(err)));
+                    )))
+                };
+                // Look-ahead can exhaust the deadline before the first request.
+                if started_early {
+                    return Err(timeout_error());
                 }
+                state.mark_bulk_copy_write_timeout();
+                state.begin_sending_attention();
+                let ack_received = self
+                    .client
+                    .send_attention_with_timeout(Duration::from_secs(ATTENTION_TIMEOUT_SECONDS))
+                    .await
+                    .unwrap_or(false);
+                state.mark_attention_sent();
+                if ack_received {
+                    state.mark_attention_received();
+                    return Err(timeout_error());
+                }
+                let _ = self.client.close_connection().await;
+                return Err(Error::BulkCopyError(BulkCopyError::AttentionTimeout(
+                    BulkCopyAttentionTimeoutError::new(true),
+                )));
             }
 
             // Create a batch iterator that yields up to batch_size rows
@@ -1221,6 +1222,10 @@ impl<'a> BulkCopy<'a> {
                     dest_column_metadata.clone(),
                     self.options.clone(),
                     timeout_sec,
+                    self.timeout_state
+                        .as_ref()
+                        .filter(|_| started_early)
+                        .and_then(BulkCopyTimeoutState::deadline),
                     None,
                     batch_iter,
                     resolved_mappings,
@@ -1590,17 +1595,28 @@ mod tests {
             Err(Error::BulkCopyError(BulkCopyError::Timeout(_)))
         ));
 
-        // The write keeps the deadline started before it, then later writes start fresh.
-        bulk_copy
-            .write_to_server_zerocopy(Vec::<LossyTextRow>::new())
-            .await
-            .unwrap();
-        assert!(bulk_copy.is_timed_out());
+        // A write after an early-started deadline expired fails locally; the next
+        // write starts a fresh deadline.
+        assert!(matches!(
+            bulk_copy
+                .write_to_server_zerocopy(Vec::<LossyTextRow>::new())
+                .await,
+            Err(Error::BulkCopyError(BulkCopyError::Timeout(_)))
+        ));
         bulk_copy
             .write_to_server_zerocopy(Vec::<LossyTextRow>::new())
             .await
             .unwrap();
         assert!(!bulk_copy.is_timed_out());
+
+        // A write keeps an unexpired deadline started before it.
+        bulk_copy.start_timeout();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        bulk_copy
+            .write_to_server_zerocopy(Vec::<LossyTextRow>::new())
+            .await
+            .unwrap();
+        assert!(bulk_copy.remaining_timeout_ms().unwrap() <= 400);
     }
 
     struct UnreachableMetadataRetriever;

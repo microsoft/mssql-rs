@@ -151,6 +151,22 @@ def test_row_bulkcopy_lookahead_counts_toward_timeout(cursor):
         cursor.bulkcopy(TABLE, rows(), batch_size=1, timeout=1)
 
 
+@pytest.mark.integration
+def test_row_bulkcopy_lookahead_timeout_at_end_of_input(cursor):
+    cursor.execute(f"IF OBJECT_ID('{TABLE}', 'U') IS NOT NULL DROP TABLE {TABLE}")
+    cursor.execute(f"CREATE TABLE {TABLE} (id INT, a VECTOR(3) NULL)")
+
+    def rows():
+        yield (1, None)
+        time.sleep(2)
+
+    with pytest.raises(TimeoutError, match="(?i)timed out"):
+        cursor.bulkcopy(TABLE, rows(), batch_size=1, timeout=1)
+    # The timeout is reported before INSERT BULK starts, so the connection stays usable.
+    cursor.execute(f"SELECT COUNT(*) FROM {TABLE}")
+    assert cursor.fetchall()[0][0] == 0
+
+
 def _vector_field(pa, name, tag):
     metadata = None if tag is None else {"mssql.vector.base_type": tag}
     return pa.field(name, pa.list_(pa.float32(), 3), metadata=metadata)

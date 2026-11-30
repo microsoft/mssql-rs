@@ -124,6 +124,10 @@ impl BulkCopyTimeoutState {
         self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
     /// Get the remaining time in milliseconds until the deadline.
     ///
     /// Returns `None` if no deadline is set (infinite timeout).

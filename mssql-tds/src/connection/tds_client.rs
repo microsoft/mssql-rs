@@ -3639,12 +3639,14 @@ impl TdsClient {
     /// count changes from triggers on the destination table.
     #[instrument(skip(self, rows), level = "info")]
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_bulk_load_streaming_zerocopy<R>(
         &mut self,
         table_name: String,
         column_metadata: Vec<BulkCopyColumnMetadata>,
         options: BulkCopyOptions,
         timeout_sec: Option<u32>,
+        operation_deadline: Option<Instant>,
         cancel_handle: Option<&CancelHandle>,
         rows: impl Iterator<Item = R>,
         resolved_mappings: &[ResolvedColumnMapping],
@@ -3663,7 +3665,19 @@ impl TdsClient {
         let timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
-        // Store timeout and cancel handle for this operation
+        // Keep the shorter recovery-adjusted budget, if any.
+        let now = tokio::time::Instant::now().into_std();
+        let operation_deadline = operation_deadline.map(|deadline| {
+            request_timeout
+                .and_then(|timeout| now.checked_add(timeout))
+                .map_or(deadline, |request_deadline| deadline.min(request_deadline))
+        });
+        if operation_deadline.is_some_and(|deadline| deadline <= now) {
+            return Err(crate::error::Error::TimeoutError(
+                crate::error::TimeoutErrorType::String("bulk copy timeout exhausted".to_string()),
+            ));
+        }
+
         self.remaining_request_timeout = request_timeout;
         self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
 
@@ -3704,8 +3718,13 @@ impl TdsClient {
         }
         let insert_bulk_command =
             build_insert_bulk_command(&table_name, &mapped_column_metadata, &options)?;
-        self.send_batch_and_consume_response(insert_bulk_command, timeout_sec, cancel_handle)
-            .await?;
+        self.send_batch_and_consume_response(
+            insert_bulk_command,
+            timeout_sec,
+            operation_deadline,
+            cancel_handle,
+        )
+        .await?;
 
         // STEP 3: Create streaming writer and begin
         let default_collation = self.get_collation();
@@ -3773,6 +3792,7 @@ impl TdsClient {
             timeout_sec,
             cancel_handle,
         );
+        packet_writer.set_operation_deadline(operation_deadline);
 
         let mut writer = StreamingBulkLoadWriter::new(
             &mut packet_writer,
@@ -3828,6 +3848,10 @@ impl TdsClient {
         };
 
         // STEP 5: Drain the server response for error handling and INFO capture.
+        if let Some(deadline) = operation_deadline {
+            self.remaining_request_timeout =
+                Some(deadline.saturating_duration_since(tokio::time::Instant::now().into_std()));
+        }
         // Its returned count is informational only; callers receive the client-side
         // `rows_written` (see the `# Returns` doc and `consume_done_token`).
         self.consume_done_token().await?;
@@ -3923,16 +3947,22 @@ impl TdsClient {
         &mut self,
         sql_command: String,
         timeout_sec: Option<u32>,
+        operation_deadline: Option<Instant>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<u64> {
         let batch = SqlBatch::new(sql_command, &self.execution_context);
         let mut packet_writer =
             batch.create_packet_writer(self.transport.as_writer(), timeout_sec, cancel_handle);
+        packet_writer.set_operation_deadline(operation_deadline);
         let serialize_result = batch.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
         self.finish_send(serialize_result, message).await?;
 
         // Consume the response
+        if let Some(deadline) = operation_deadline {
+            self.remaining_request_timeout =
+                Some(deadline.saturating_duration_since(tokio::time::Instant::now().into_std()));
+        }
         self.consume_done_token().await
     }
 
@@ -11879,6 +11909,7 @@ mod tests {
                             BulkCopyOptions::default(),
                             None,
                             None,
+                            None,
                             std::iter::empty::<IntRow>(),
                             &mappings,
                         )
@@ -17207,6 +17238,7 @@ mod tests {
                 BulkCopyOptions::default(),
                 None,
                 None,
+                None,
                 rows.into_iter(),
                 &[],
             )
@@ -17224,7 +17256,12 @@ mod tests {
         use crate::datatypes::bulk_copy_metadata::{SqlDbType, TypeLength};
         use crate::datatypes::sqldatatypes::TdsDataType;
 
-        for phase in ["metadata", "rows", "finalize"] {
+        for (phase, lookahead_ms) in [
+            ("metadata", 800),
+            ("rows", 800),
+            ("finalize", 800),
+            ("finalize", 0),
+        ] {
             let mut transport = TestTransport::with_tokens(vec![done_no_more()]);
             transport.close_should_hang = true;
             transport
@@ -17253,6 +17290,9 @@ mod tests {
                 "finalize" => 1,
                 _ => unreachable!(),
             };
+            let deadline = (lookahead_ms != 0)
+                .then(|| (tokio::time::Instant::now() + Duration::from_secs(1)).into_std());
+            tokio::time::advance(Duration::from_millis(lookahead_ms)).await;
             let started = tokio::time::Instant::now();
             let result = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -17261,6 +17301,7 @@ mod tests {
                     columns,
                     BulkCopyOptions::default(),
                     Some(1),
+                    deadline,
                     None,
                     (0..row_count).map(IntRow),
                     &[],
@@ -17272,7 +17313,11 @@ mod tests {
                 matches!(result, Err(crate::error::Error::TimeoutError(_))),
                 "{phase}"
             );
-            assert_eq!(started.elapsed(), Duration::from_secs(1), "{phase}");
+            assert_eq!(
+                started.elapsed(),
+                Duration::from_millis(1000 - lookahead_ms),
+                "{phase}",
+            );
             assert!(client.is_connection_dead(), "{phase}");
             assert_eq!(
                 attentions.load(std::sync::atomic::Ordering::SeqCst),
@@ -17337,6 +17382,7 @@ mod tests {
                 columns,
                 BulkCopyOptions::default(),
                 Some(1),
+                None,
                 None,
                 [IntRow(1)].into_iter(),
                 &[],
