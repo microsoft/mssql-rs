@@ -37,7 +37,7 @@ use super::exec_common::{
 use super::sqlstate::*;
 use super::util::write_if_some;
 use crate::api::odbc_types::{
-    SQL_C_WCHAR, SQL_ERROR, SQL_INVALID_HANDLE, SQL_NEED_DATA, SqlHandle, SqlPointer, SqlReturn,
+    SQL_ERROR, SQL_INVALID_HANDLE, SQL_NEED_DATA, SqlHandle, SqlPointer, SqlReturn,
 };
 use crate::error::free_errors;
 use crate::handles::stmt::{DaeTarget, STMT_STATE_EXEC_STARTED};
@@ -261,21 +261,9 @@ fn sql_param_data_operation(
         if !dae.progress.put_data_called {
             Some(ERR_FUNCTION_SEQUENCE)
         } else if !dae.progress.is_null {
-            let param = dae.current_param();
-            match param.and_then(|param| param.expected_len) {
+            match dae.current_param().and_then(|param| param.expected_len) {
                 Some(expected) if expected != dae.progress.bytes_sent => {
                     Some(ERR_DAE_LENGTH_MISMATCH)
-                }
-                // A wide value that ends part-way through a code unit has no
-                // representation on the wire: an unbounded one has already
-                // streamed the half unit, and closing the value would hand the
-                // server an odd-length UTF-16 payload, which it rejects by
-                // closing the connection. Unwinding cancels the open request
-                // instead (parity-deviations entry 46).
-                _ if param.is_some_and(|param| param.binding.c_type == SQL_C_WCHAR)
-                    && dae.progress.bytes_sent % 2 != 0 =>
-                {
-                    Some(ERR_ODD_WIDE_LENGTH)
                 }
                 _ => None,
             }
@@ -485,9 +473,10 @@ fn sql_param_data_operation(
         // carry that no further chunk will complete. Flush them before the
         // terminator so they reach the wire lossily rather than vanishing.
         //
-        // The length bound's own carry is released first so a held tail rejoins
-        // the value before the transcoder sees it. A wide value cannot end
-        // mid-code-unit here: close-time validation rejects that with `HY090`.
+        // The length bound's own carry is released first: a value whose last
+        // chunk ended mid-code-unit has that half unit held there, and it has to
+        // rejoin the value before the transcoder sees it, or the tail character
+        // is silently lost.
         let mut trailing = stmt_state
             .dae
             .as_mut()
@@ -1802,60 +1791,5 @@ mod tests {
             ERR_DAE_LENGTH_MISMATCH.state
         );
         assert!(!state.needs_data());
-    }
-
-    /// Closes a single streamed parameter of `c_type` after `bytes_sent` bytes
-    /// and returns the first diagnostic's SQLSTATE and whether the sequence is
-    /// still open. The fixture parks no client, so a close that passes
-    /// validation fails at checkout with `HY010` instead.
-    fn close_after(c_type: i16, sql_type: i16, bytes_sent: usize) -> ([u8; 5], bool) {
-        let h = TestHandles::with_env_dbc_stmt();
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        {
-            let mut state = stmt.inner.lock().unwrap();
-            let param = DaeParam::unbounded(0, std::ptr::null_mut(), None)
-                .with_binding_types(c_type, sql_type);
-            let mut dae = DaeState::for_test(vec![param], Some(0));
-            dae.progress.put_data_called = true;
-            dae.progress.bytes_sent = bytes_sent;
-            state.dae = Some(dae);
-        }
-        let mut p: SqlPointer = std::ptr::null_mut();
-        assert_eq!(unsafe { sql_param_data(h.stmt, &mut p) }, SQL_ERROR);
-        let state = stmt.inner.lock().unwrap();
-        (state.diag_records[0].sql_state, state.needs_data())
-    }
-
-    #[test]
-    fn odd_streamed_wide_total_is_rejected_with_hy090() {
-        use crate::api::odbc_types::{SQL_C_WCHAR, SQL_WVARCHAR};
-        for sql_type in [SQL_WVARCHAR, SQL_VARCHAR] {
-            let (state, open) = close_after(SQL_C_WCHAR, sql_type, 5);
-            assert_eq!(state, ERR_ODD_WIDE_LENGTH.state, "sql_type {sql_type}");
-            assert!(
-                !open,
-                "the sequence is unwound, cancelling the open request"
-            );
-        }
-    }
-
-    #[test]
-    fn even_wide_and_odd_narrow_totals_pass_the_close_check() {
-        use crate::api::odbc_types::{SQL_C_WCHAR, SQL_WVARCHAR};
-        for (c_type, sql_type, bytes) in [
-            (SQL_C_WCHAR, SQL_WVARCHAR, 6),
-            (SQL_C_CHAR, SQL_VARCHAR, 5),
-            (
-                crate::api::odbc_types::SQL_C_BINARY,
-                crate::api::odbc_types::SQL_VARBINARY,
-                5,
-            ),
-        ] {
-            let (state, _) = close_after(c_type, sql_type, bytes);
-            assert_eq!(
-                state, ERR_FUNCTION_SEQUENCE.state,
-                "c_type {c_type} with {bytes} bytes reaches checkout"
-            );
-        }
     }
 }

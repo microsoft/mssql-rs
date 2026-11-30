@@ -322,14 +322,6 @@ diag_msgs! {
     );
     WARN_CANCEL_TREATED_AS_CLOSE = (SQLSTATE_01S05, "Cancel treated as FreeStmt/Close");
     ERR_INVALID_STRING_OR_BUFFER_LENGTH = (SQLSTATE_HY090, "Invalid string or buffer length");
-    /// A streamed `SQL_C_WCHAR` value whose total length ends part-way through a
-    /// UTF-16 code unit. The text is msodbcsql's `IDS_S1_090_01`
-    /// (`dll/res/local.rc:250`), which it posts for an odd-length wide value;
-    /// for this one msodbcsql drops the byte instead (parity-deviations entry 46).
-    ERR_ODD_WIDE_LENGTH = (
-        SQLSTATE_HY090,
-        "Invalid string or buffer length. The length in bytes for SQL_WCHAR, SQL_WVARCHAR or SQL_WLONGVARCHAR data type should be even."
-    );
     ERR_INVALID_INFO_TYPE = (SQLSTATE_HY096, "Information type out of range");
     /// Reported when a requested login timeout is larger than the driver accepts
     /// and is clamped. Mirrors msodbcsql's `IDS_01_S02_05` (`dll/res/local.rc:45`),
