@@ -3304,9 +3304,7 @@ mod tests {
 
     mod auto_begin {
         use super::*;
-        use crate::api::odbc_types::{
-            SQL_CLOSE, SQL_COPT_SS_AUTOBEGINTXN, SQL_HANDLE_ENV,
-        };
+        use crate::api::odbc_types::{SQL_CLOSE, SQL_COPT_SS_AUTOBEGINTXN, SQL_HANDLE_ENV};
         use mssql_mock_tds::protocol::{
             BEGIN_NEXT_XACT_DESCRIPTOR, TM_BEGIN_NEW_XACT, TM_BEGIN_XACT, TM_COMMIT_XACT,
             TM_ROLLBACK_XACT,

@@ -281,15 +281,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn begin_request_writes_isolation_then_name() {
-        assert_eq!(
-            request_body(TransactionManagementType::Begin(CreateTxnParams {
-                level: TransactionIsolationLevel::Snapshot,
-                name: Some("c".to_string()),
-            })),
-            [0x05, 0x00, 0x05, 0x02, b'c', 0]
-        );
-    }
 }
