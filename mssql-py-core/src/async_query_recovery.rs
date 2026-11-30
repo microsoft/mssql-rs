@@ -19,9 +19,10 @@ use crate::async_description::DescriptionState;
 use crate::async_errors::{OperationalError, map_tds_error};
 use crate::async_fetch::{BufferedResults, FetchState, FetchStatus};
 use crate::async_handle::LogicalConnection;
-use crate::async_session::{AsyncConnectionState, FetchId, OperationId};
+use crate::async_session::{
+    AsyncConnectionState, FetchId, OperationId, SETTLEMENT_TIMEOUT_SECONDS,
+};
 
-pub(crate) const SETTLEMENT_TIMEOUT_SECONDS: u32 = 5;
 const SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(SETTLEMENT_TIMEOUT_SECONDS as u64);
 
 #[derive(Clone, Copy)]

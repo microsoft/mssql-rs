@@ -5,7 +5,6 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::async_query_recovery::SETTLEMENT_TIMEOUT_SECONDS;
 use mssql_tds::core::CancelHandle;
 use pyo3::prelude::*;
 use tokio::sync::{oneshot, watch};
@@ -14,6 +13,8 @@ use tokio::time::Instant;
 
 use crate::async_errors::{OperationalError, map_connection_claim, map_tds_error};
 use crate::async_handle::{CloseMode, CloseResult, check_cleanup_deadline};
+
+pub(crate) const SETTLEMENT_TIMEOUT_SECONDS: u32 = 5;
 
 pub(crate) type CursorId = u64;
 pub(crate) type FetchId = u64;
