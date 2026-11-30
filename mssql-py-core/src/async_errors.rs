@@ -65,13 +65,17 @@ pub(crate) fn map_tds_error(
             diagnostics.info_messages.extend(statement_info_messages);
             database_error_with_diagnostics(message, diagnostics)
         }
-        TdsError::UsageError(_) => ProgrammingError::new_err(message),
+        TdsError::UsageError(_) | TdsError::VectorVersionUnsupported { .. } => {
+            ProgrammingError::new_err(message)
+        }
         TdsError::TypeConversionError(_)
         | TdsError::EncodedValueTooLong { .. }
         | TdsError::UnsupportedEncoding { .. }
         | TdsError::ColumnEncryptionError(_) => DataError::new_err(message),
         TdsError::TvpCellSerialization { source, .. } => match *source {
-            TdsError::UsageError(_) => ProgrammingError::new_err(message),
+            TdsError::UsageError(_) | TdsError::VectorVersionUnsupported { .. } => {
+                ProgrammingError::new_err(message)
+            }
             TdsError::TypeConversionError(_)
             | TdsError::EncodedValueTooLong { .. }
             | TdsError::UnsupportedEncoding { .. }
@@ -237,6 +241,13 @@ mod tests {
                 Vec::new(),
             );
             assert!(usage.is_instance_of::<ProgrammingError>(py));
+
+            let vector = map_tds_error(
+                "operation failed",
+                TdsError::VectorVersionUnsupported { version: 1 },
+                Vec::new(),
+            );
+            assert!(vector.is_instance_of::<ProgrammingError>(py));
 
             let conversion = map_tds_error(
                 "operation failed",

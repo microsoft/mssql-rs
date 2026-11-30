@@ -5,7 +5,8 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use crate::api::odbc_types::{
-    SQL_BIND_BY_COLUMN, SQL_C_DEFAULT, SQL_PARAM_INPUT, SqlLen, SqlPointer, SqlSmallInt, SqlULen,
+    SQL_BIND_BY_COLUMN, SQL_C_BINARY, SQL_C_DEFAULT, SQL_PARAM_INPUT, SQL_SS_VECTOR, SqlLen,
+    SqlPointer, SqlSmallInt, SqlULen,
 };
 use crate::api::set_desc_field::datetime_interval_code_for;
 use crate::api::type_rules::{parameter_size_is_precision, resolve_default_c_type};
@@ -139,7 +140,12 @@ impl BoundParam {
             return Ok(positioned);
         }
         let (value_stride, indicator_stride) = if param_bind_type == SQL_BIND_BY_COLUMN {
-            let Some(value_stride) = parameter_value_stride(self.c_type, self.buffer_length) else {
+            let value_stride = if self.c_type == SQL_C_BINARY && self.sql_type == SQL_SS_VECTOR {
+                Some(size_of::<crate::api::odbc_types::SqlSsVectorLayout>())
+            } else {
+                parameter_value_stride(self.c_type, self.buffer_length)
+            };
+            let Some(value_stride) = value_stride else {
                 return Err(ParamArrayLayoutError::InvalidValueStride {
                     c_type: self.c_type,
                     buffer_length: self.buffer_length,

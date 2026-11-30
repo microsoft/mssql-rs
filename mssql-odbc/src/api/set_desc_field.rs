@@ -25,16 +25,17 @@ use tracing::{debug, error};
 use crate::api::odbc_types::{
     SQL_C_DEFAULT, SQL_C_NUMERIC, SQL_CA_SS_CATALOG_NAME, SQL_CA_SS_SCHEMA_NAME,
     SQL_CA_SS_TYPE_NAME, SQL_CA_SS_UDT_ASSEMBLY_TYPE_NAME, SQL_CA_SS_UDT_CATALOG_NAME,
-    SQL_CA_SS_UDT_SCHEMA_NAME, SQL_CA_SS_UDT_TYPE_NAME, SQL_CODE_DATE, SQL_CODE_TIME,
-    SQL_CODE_TIMESTAMP, SQL_DATETIME, SQL_DECIMAL, SQL_DESC_ARRAY_SIZE, SQL_DESC_ARRAY_STATUS_PTR,
-    SQL_DESC_BIND_OFFSET_PTR, SQL_DESC_BIND_TYPE, SQL_DESC_CONCISE_TYPE, SQL_DESC_COUNT,
-    SQL_DESC_DATA_PTR, SQL_DESC_DATETIME_INTERVAL_CODE, SQL_DESC_INDICATOR_PTR, SQL_DESC_LENGTH,
-    SQL_DESC_NAME, SQL_DESC_OCTET_LENGTH, SQL_DESC_OCTET_LENGTH_PTR, SQL_DESC_PARAMETER_TYPE,
-    SQL_DESC_PRECISION, SQL_DESC_ROWS_PROCESSED_PTR, SQL_DESC_SCALE, SQL_DESC_TYPE,
-    SQL_DESC_UNNAMED, SQL_ERROR, SQL_INVALID_HANDLE, SQL_NTS, SQL_PARAM_INPUT,
-    SQL_PARAM_INPUT_OUTPUT, SQL_PARAM_OUTPUT, SQL_PREC_NUMERIC, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO,
-    SQL_TYPE_DATE, SQL_TYPE_TIME, SQL_TYPE_TIMESTAMP, SQL_UNNAMED, SqlHandle, SqlInteger, SqlLen,
-    SqlPointer, SqlReturn, SqlSmallInt, SqlULen, SqlUSmallInt, SqlWChar,
+    SQL_CA_SS_UDT_SCHEMA_NAME, SQL_CA_SS_UDT_TYPE_NAME, SQL_CA_SS_VECTOR_DIMENSION, SQL_CODE_DATE,
+    SQL_CODE_TIME, SQL_CODE_TIMESTAMP, SQL_DATETIME, SQL_DECIMAL, SQL_DESC_ARRAY_SIZE,
+    SQL_DESC_ARRAY_STATUS_PTR, SQL_DESC_BIND_OFFSET_PTR, SQL_DESC_BIND_TYPE, SQL_DESC_CONCISE_TYPE,
+    SQL_DESC_COUNT, SQL_DESC_DATA_PTR, SQL_DESC_DATETIME_INTERVAL_CODE, SQL_DESC_INDICATOR_PTR,
+    SQL_DESC_LENGTH, SQL_DESC_NAME, SQL_DESC_OCTET_LENGTH, SQL_DESC_OCTET_LENGTH_PTR,
+    SQL_DESC_PARAMETER_TYPE, SQL_DESC_PRECISION, SQL_DESC_ROWS_PROCESSED_PTR, SQL_DESC_SCALE,
+    SQL_DESC_TYPE, SQL_DESC_UNNAMED, SQL_ERROR, SQL_INVALID_HANDLE, SQL_NTS, SQL_PARAM_INPUT,
+    SQL_PARAM_INPUT_OUTPUT, SQL_PARAM_OUTPUT, SQL_PREC_NUMERIC, SQL_SS_VECTOR, SQL_SUCCESS,
+    SQL_SUCCESS_WITH_INFO, SQL_TYPE_DATE, SQL_TYPE_TIME, SQL_TYPE_TIMESTAMP, SQL_UNNAMED,
+    SqlHandle, SqlInteger, SqlLen, SqlPointer, SqlReturn, SqlSmallInt, SqlULen, SqlUSmallInt,
+    SqlWChar,
 };
 use crate::api::sqlstate::{
     ERR_CANNOT_MODIFY_IRD, ERR_FUNCTION_SEQUENCE, ERR_INCONSISTENT_DESCRIPTOR_INFO,
@@ -217,6 +218,7 @@ fn sql_set_desc_field_w_safe(
                 && matches!(
                     field,
                     SQL_DESC_LENGTH
+                        | SQL_CA_SS_VECTOR_DIMENSION
                         | SQL_DESC_UNNAMED
                         | SQL_DESC_PARAMETER_TYPE
                         | SQL_DESC_OCTET_LENGTH
@@ -235,6 +237,7 @@ fn sql_set_desc_field_w_safe(
                 | SQL_DESC_OCTET_LENGTH_PTR
                 | SQL_DESC_OCTET_LENGTH
                 | SQL_DESC_LENGTH
+                | SQL_CA_SS_VECTOR_DIMENSION
                 | SQL_DESC_CONCISE_TYPE
                 | SQL_DESC_DATETIME_INTERVAL_CODE
                 | SQL_DESC_PRECISION
@@ -288,6 +291,16 @@ fn sql_set_desc_field_w_safe(
                 Some(super::set_desc_rec::focused_tvp_initial_binding()),
                 focused_lengths,
                 |binding| {
+                    if field == SQL_CA_SS_VECTOR_DIMENSION {
+                        if binding.sql_type != SQL_SS_VECTOR {
+                            validation_diagnostic.set(Some(ERR_INVALID_DESCRIPTOR_FIELD));
+                            return false;
+                        }
+                        if u16::try_from(value_ptr as usize).is_err() {
+                            validation_diagnostic.set(Some(ERR_INVALID_ATTRIBUTE_VALUE));
+                            return false;
+                        }
+                    }
                     if field == SQL_DESC_UNNAMED && value_ptr as SqlLen != SQL_UNNAMED {
                         validation_diagnostic.set(Some(ERR_INVALID_DESCRIPTOR_FIELD));
                         return false;
@@ -395,6 +408,10 @@ fn sql_set_desc_field_w_safe(
                             }
                             SQL_DESC_LENGTH => {
                                 binding.column_size = value_ptr as SqlULen;
+                            }
+                            SQL_CA_SS_VECTOR_DIMENSION => {
+                                binding.column_size =
+                                    crate::conversion::vector::buffer_size(value_ptr as usize);
                             }
                             SQL_DESC_CONCISE_TYPE | SQL_DESC_TYPE => {
                                 if let Some((sql_type, precision, scale, code)) = focused_type.get()
@@ -924,6 +941,23 @@ fn set_record_field(
     buffer_length: SqlInteger,
 ) -> SqlReturn {
     match field {
+        crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION => {
+            if !state
+                .record(record_number)
+                .is_some_and(|record| record.concise_type == crate::api::odbc_types::SQL_SS_VECTOR)
+            {
+                post_diag(state, ERR_INVALID_DESCRIPTOR_FIELD);
+                return SQL_ERROR;
+            }
+            let Ok(dimensions) = u16::try_from(value_ptr as usize) else {
+                post_diag(state, ERR_INVALID_ATTRIBUTE_VALUE);
+                return SQL_ERROR;
+            };
+            write_record_field(state, record_number, |record| {
+                record.length = crate::conversion::vector::buffer_size(usize::from(dimensions));
+                record.explicitly_bound = true;
+            })
+        }
         SQL_DESC_CONCISE_TYPE | SQL_DESC_TYPE => {
             set_type(state, kind, record_number, field, value_ptr)
         }

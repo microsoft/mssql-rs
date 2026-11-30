@@ -150,6 +150,7 @@ fn sql_get_desc_field_w_safe(
                 | SQL_DESC_OCTET_LENGTH_PTR
                 | SQL_DESC_OCTET_LENGTH
                 | SQL_DESC_LENGTH
+                | crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION
                 | SQL_DESC_NULLABLE
                 | SQL_DESC_CONCISE_TYPE
                 | SQL_DESC_DATETIME_INTERVAL_CODE
@@ -277,6 +278,12 @@ fn sql_get_desc_field_w_safe(
                 // size, missing record returns SQL_NO_DATA_FOUND).
                 return SQL_NO_DATA;
             };
+            if field == crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION
+                && record.concise_type != crate::api::odbc_types::SQL_SS_VECTOR
+            {
+                post_diag(&mut state, ERR_INVALID_DESCRIPTOR_FIELD);
+                return SQL_ERROR;
+            }
             match record_field_value(record, field) {
                 Some(v) => v,
                 None => {
@@ -452,6 +459,13 @@ fn header_field_value(header: &DescHeader, field: SqlUSmallInt) -> Option<FieldV
 /// sync with [`classify_field`].
 fn record_field_value(record: &DescRecord, field: SqlUSmallInt) -> Option<FieldValue> {
     let value = match field {
+        crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION => {
+            let dimensions = record
+                .length
+                .saturating_sub(size_of::<crate::api::odbc_types::SqlSsVectorLayout>())
+                / size_of::<f32>();
+            FieldValue::SmallInt(SqlSmallInt::try_from(dimensions).ok()?)
+        }
         SQL_DESC_CONCISE_TYPE => FieldValue::SmallInt(record.concise_type),
         SQL_DESC_TYPE => FieldValue::SmallInt(record.verbose_type()),
         SQL_DESC_DATETIME_INTERVAL_CODE => FieldValue::SmallInt(record.datetime_interval_code),

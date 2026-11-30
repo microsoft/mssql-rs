@@ -64,6 +64,9 @@ pub(crate) struct DbcHandle {
     /// `Sql2CDefault` reads only that copy (`sqlcprot.h:1823`), so a later
     /// `SQLSetEnvAttr` does not reach an existing connection.
     odbc_version: OdbcVersion,
+    /// Vector feature version the server acknowledged, `0` when disabled.
+    /// Atomic so `SQLBindParameter` can validate without the DBC lock.
+    vector_version: AtomicU8,
     pub(crate) inner: Mutex<DbcState>,
 }
 
@@ -113,6 +116,8 @@ pub(crate) struct VendorConnOverrides {
     /// Raw pointer-sized attribute; only SQL_XL_ON enables MAX. Get returns
     /// its low SQLUINTEGER, matching msodbcsql's dwOptions/GetParamValue pair.
     pub(crate) long_as_max: Option<usize>,
+    /// Selected vector option, separate from the server's FEATUREEXTACK.
+    pub(crate) vector_type_support: Option<mssql_tds::connection::client_context::VectorVersion>,
 }
 
 /// Mutable state within a connection handle, protected by `inner`.
@@ -463,6 +468,14 @@ impl DbcHandle {
         self.odbc_version
     }
 
+    pub(crate) fn negotiated_vector_version(&self) -> u8 {
+        self.vector_version.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn publish_vector_version(&self, version: u8) {
+        self.vector_version.store(version, Ordering::Relaxed);
+    }
+
     pub(crate) fn new(
         parent_env: *mut c_void,
         runtime: Arc<SharedRuntime>,
@@ -477,6 +490,7 @@ impl DbcHandle {
             connection_timeout: AtomicU32::new(0),
             data_classification_version: AtomicU8::new(0),
             odbc_version,
+            vector_version: AtomicU8::new(0),
             inner: Mutex::new(DbcState {
                 diag_records: Default::default(),
                 client_encoding,
@@ -557,10 +571,12 @@ impl DbcHandle {
         how: LeaseReturn,
     ) -> bool {
         let version = lease.negotiated_data_classification_version();
+        let vector_version = lease.negotiated_vector_version();
         if !state.wire.restore(lease, how) {
             return false;
         }
         self.publish_data_classification_version(version);
+        self.publish_vector_version(vector_version);
         true
     }
 }

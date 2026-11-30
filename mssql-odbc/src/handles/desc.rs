@@ -1521,6 +1521,7 @@ pub(crate) fn classify_field(kind: DescKind, field: SqlUSmallInt) -> Option<Fiel
         // matching SQL_DESC_NAME's own IRD/IPD split above.
         SQL_DESC_UNNAMED if is_ird || is_ipd => (Record, is_ipd),
         SQL_DESC_PARAMETER_TYPE if is_ipd => (Record, true),
+        crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION if is_ird || is_ipd => (Record, is_ipd),
         // The server type identity. The UDT trio (1218-1220) is UDT-specific;
         // the un-prefixed trio (`SQL_CA_SS_CATALOG_NAME`/`SCHEMA_NAME`/
         // `TYPE_NAME`, 1225-1227) is what a TVP uses for its three-part table

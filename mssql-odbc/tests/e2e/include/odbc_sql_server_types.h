@@ -59,6 +59,27 @@ typedef struct tagSS_TIMESTAMPOFFSET_STRUCT {
 #define SQL_SS_TIMESTAMPOFFSET (-155)
 #endif
 
+#ifndef SQL_SS_VECTOR
+#define SQL_SS_VECTOR (-156)
+#endif
+#ifndef SQL_C_SS_VECTOR
+#define SQL_C_SS_VECTOR (0x04000L + 2)
+typedef struct tagSS_VECTOR_STRUCT {
+    SQLSMALLINT dimension;
+    SQLINTEGER type;
+    union {
+        float* f32;
+        float* f16;
+    } data;
+} SQL_SS_VECTOR_STRUCT;
+#endif
+#ifndef SQL_COPT_SS_VECTOR_TYPE_SUPPORT
+#define SQL_COPT_SS_VECTOR_TYPE_SUPPORT 1405
+#endif
+#ifndef SQL_CA_SS_VECTOR_DIMENSION
+#define SQL_CA_SS_VECTOR_DIMENSION 1239
+#endif
+
 #ifndef SQL_CA_SS_VARIANT_TYPE
 #define SQL_CA_SS_VARIANT_TYPE (1215)
 #endif

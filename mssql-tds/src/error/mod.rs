@@ -257,6 +257,15 @@ pub enum Error {
     #[error("Usage Error: {0}")]
     UsageError(String),
 
+    /// FLOAT16 parameters require the server's vector v2 acknowledgment.
+    #[error(
+        "Vector float16 parameters require negotiated vector version 2; current version is {version}."
+    )]
+    VectorVersionUnsupported {
+        /// Negotiated vector feature version, or zero when disabled.
+        version: u8,
+    },
+
     /// Internal logic error that should not occur.
     #[error("Unexpected Implementation Error: {0}")]
     ImplementationError(String),
@@ -398,6 +407,7 @@ impl Error {
         if !matches!(
             &self,
             Self::UsageError(_)
+                | Self::VectorVersionUnsupported { .. }
                 | Self::TypeConversionError(_)
                 | Self::EncodedValueTooLong { .. }
                 | Self::UnsupportedEncoding { .. }

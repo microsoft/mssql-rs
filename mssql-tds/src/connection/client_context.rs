@@ -82,7 +82,7 @@ impl std::fmt::Display for DriverVersion {
 }
 
 /// Specifies the Vector feature version support level.
-#[derive(PartialEq, Copy, Clone, Debug)]
+#[derive(PartialEq, Eq, Copy, Clone, Debug)]
 pub enum VectorVersion {
     /// Vector support is disabled
     Off,

@@ -272,6 +272,14 @@ fn column_attribute(
     alias_type_name: Option<&str>,
 ) -> Option<Attr> {
     let attr = match field_identifier {
+        crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION
+            if meta.data_type == TdsDataType::Vector =>
+        {
+            Attr::Numeric(
+                crate::conversion::vector::metadata_dimensions(meta)
+                    .and_then(|dimensions| SqlLen::try_from(dimensions).ok())?,
+            )
+        }
         SQL_DESC_CONCISE_TYPE => Attr::Numeric(SqlLen::from(concise_type(meta))),
         SQL_DESC_TYPE => Attr::Numeric(SqlLen::from(verbose_type(meta))),
         SQL_DESC_DATETIME_INTERVAL_CODE => Attr::Numeric(datetime_interval_code(meta)),
@@ -417,6 +425,10 @@ fn display_size(meta: &ColumnMetadata) -> SqlLen {
         return 0;
     }
     let size: u64 = match meta.data_type {
+        // msodbcsql: dimensions * VECTOR_FLOAT32_TO_CHAR_JSON_MAX_SIZE (18).
+        TdsDataType::Vector => {
+            crate::conversion::vector::metadata_dimensions(meta).map_or(0, |d| d as u64 * 18)
+        }
         TdsDataType::Bit | TdsDataType::BitN => 1,
         TdsDataType::Int1 => 3,
         TdsDataType::Int2 => 6,
@@ -494,6 +506,7 @@ pub(super) fn octet_length(meta: &ColumnMetadata) -> SqlLen {
         return 0;
     }
     match meta.data_type {
+        TdsDataType::Vector => desc_length(meta),
         // SQL_DATE_STRUCT.
         TdsDataType::DateN => 6,
         // SQL_SS_TIME2_STRUCT.

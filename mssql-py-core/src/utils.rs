@@ -24,6 +24,9 @@ pub fn convert_tds_error(error: TdsError) -> PyErr {
             // - Out of range values
             pyo3::exceptions::PyValueError::new_err(msg)
         }
+        TdsError::VectorVersionUnsupported { .. } => {
+            pyo3::exceptions::PyValueError::new_err(error.to_string())
+        }
         TdsError::TypeConversionError(msg) => {
             // Type conversion errors (e.g., decimal parsing, type mismatches)
             pyo3::exceptions::PyValueError::new_err(msg)

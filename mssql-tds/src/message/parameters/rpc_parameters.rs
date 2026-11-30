@@ -292,9 +292,7 @@ pub(crate) fn contains_float16(value: &SqlType) -> bool {
 }
 
 pub(crate) fn float16_vector_version_error(version: u8) -> Error {
-    Error::UsageError(format!(
-        "Vector float16 parameters require negotiated vector version 2; current version is {version}."
-    ))
+    Error::VectorVersionUnsupported { version }
 }
 
 #[derive(Debug, Clone, Copy)]

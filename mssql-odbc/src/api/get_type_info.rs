@@ -41,11 +41,14 @@ use crate::handles::stmt::{
 };
 use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 
-/// Catalog procedure returning the ODBC `SQLGetTypeInfo` result set. This
-/// driver targets SQL Server 2016+, so the Katmai (`_100`) form is always
-/// available; selecting `_90`/`_170` by negotiated server version and vector
-/// support is deferred until that version is surfaced to the ODBC layer.
-const DATATYPE_INFO_PROC: &str = "[sys].sp_datatype_info_100";
+fn datatype_info_proc(vector_version: u8) -> &'static str {
+    // sqlcdd.cpp:2049 selects Kauai only when FEATUREEXTACK enabled vectors.
+    if vector_version > 0 {
+        "[sys].sp_datatype_info_170"
+    } else {
+        "[sys].sp_datatype_info_100"
+    }
+}
 
 /// `@ODBCVer` value sent for ODBC 3.x applications against a Katmai+ server.
 // Classic SQLGetTypeInfoW sends this pseudo-version 4 on Yukon-or-newer servers
@@ -239,9 +242,10 @@ fn sql_get_type_info_w_operation(
     };
 
     let pending = super::ird::clear_for_send(stmt, &client);
+    let procedure = datatype_info_proc(client.negotiated_vector_version());
     let exec_result = dbc.runtime.block_on(
         client.execute_stored_procedure(
-            DATATYPE_INFO_PROC.to_string(),
+            procedure.to_string(),
             Some(positional),
             named,
             ExecuteOptions::new()
@@ -317,9 +321,6 @@ enum TypeClass {
 /// 3. `IsValidSqlType` runs last, but only its HY004 verdict aborts: line 2042
 ///    discards a HYC00 from it, so the interval types reach the RPC and come
 ///    back as an empty result set rather than an error.
-///
-/// `SQL_SS_VECTOR` is the one id that deliberately does not follow msodbcsql
-/// yet; see its arm below.
 fn classify_sql_type(data_type: SqlSmallInt) -> TypeClass {
     match data_type {
         SQL_ALL_TYPES
@@ -352,7 +353,8 @@ fn classify_sql_type(data_type: SqlSmallInt) -> TypeClass {
         | SQL_SS_TIME2
         | SQL_SS_TIMESTAMPOFFSET
         | SQL_SS_VARIANT
-        | SQL_SS_XML => TypeClass::Valid,
+        | SQL_SS_XML
+        | SQL_SS_VECTOR => TypeClass::Valid,
         // Step 3: `IsValidSqlType` calls these HYC00, which `SQLGetTypeInfoW`
         // then discards, so the caller gets an empty result set.
         SQL_INTERVAL_YEAR..=SQL_INTERVAL_MINUTE_TO_SECOND => TypeClass::Valid,
@@ -363,18 +365,6 @@ fn classify_sql_type(data_type: SqlSmallInt) -> TypeClass {
         // (13-19) and the `SQL_NATIVE_*` ids are -21/-22, so all of them reach
         // the final `Invalid` arm and get HY004 without special-casing.
         SQL_SS_TABLE => TypeClass::Invalid,
-        // Deliberately not msodbcsql's answer. msodbcsql accepts this id, but
-        // only because it also switches the catalog proc: `sp_datatype_info_170`
-        // when the connection negotiated vector support, `sp_datatype_info_100`
-        // otherwise (`sqlcdd.cpp:1931`, selected at lines 2049-2056). This
-        // driver always calls `_100`, which has no vector row, so accepting the
-        // id would report success while telling the application the type does
-        // not exist. HYC00 says "not implemented", which is true until the
-        // negotiated vector capability is surfaced from `mssql-tds` to this
-        // layer and `_170` can be selected; accept it in the arm above at that
-        // point. Tracked by AB#48326 (P9g: Vector parameter binding and the
-        // SQL_SS_VECTOR client struct).
-        SQL_SS_VECTOR => TypeClass::NotAnOdbcType,
         // Step 2: unlike the SS types above, `SQL_SS_UDT` has no internal
         // "MAPPED" form, so it — and every other unmapped id in the driver
         // range — falls through to the HYC00 bound.
@@ -715,16 +705,32 @@ mod tests {
         }
     }
 
-    /// The deliberate exception: msodbcsql accepts `SQL_SS_VECTOR`, but only
-    /// together with the `sp_datatype_info_170` selection this driver does not
-    /// have yet. Flip this to `Valid` when that lands.
     #[test]
-    fn vector_is_deferred_until_the_170_catalog_proc_is_selectable() {
-        assert!(matches!(
-            classify_sql_type(SQL_SS_VECTOR),
-            TypeClass::NotAnOdbcType
-        ));
-        assert_eq!(DATATYPE_INFO_PROC, "[sys].sp_datatype_info_100");
+    fn vector_type_info_routes_by_negotiated_support() {
+        assert!(matches!(classify_sql_type(SQL_SS_VECTOR), TypeClass::Valid));
+        assert_eq!(datatype_info_proc(0), "[sys].sp_datatype_info_100");
+        for version in [1, 2] {
+            assert_eq!(datatype_info_proc(version), "[sys].sp_datatype_info_170");
+        }
+        let (positional, _) = type_info_rpc_params(SQL_SS_VECTOR);
+        assert!(
+            format!("{:?}", positional[0]).contains(&format!("SmallInt(Some({SQL_SS_VECTOR}))"))
+        );
+    }
+
+    #[test]
+    fn vector_type_info_is_accepted_without_negotiated_support() {
+        use crate::handles::dbc::DbcHandle;
+        use mssql_mock_tds::QueryResponse;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let _server =
+            crate::test_support::connect_mock_server(dbc, "SELECT 1", QueryResponse::select_one());
+        assert_eq!(
+            unsafe { crate::api::exports::SQLGetTypeInfoW(h.stmt, SQL_SS_VECTOR) },
+            crate::api::odbc_types::SQL_SUCCESS
+        );
     }
 
     /// `SQLGetTypeInfo` sends the Yukon pseudo-version, not the 3 the catalog

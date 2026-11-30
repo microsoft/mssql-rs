@@ -23,9 +23,10 @@ use crate::api::odbc_types::{
     SQL_CD_FALSE, SQL_CD_TRUE, SQL_COPT_SS_CLIENT_CONNECTION_ID,
     SQL_COPT_SS_DATACLASSIFICATION_VERSION, SQL_COPT_SS_ENCRYPT, SQL_COPT_SS_INTEGRATED_SECURITY,
     SQL_COPT_SS_LONGASMAX, SQL_COPT_SS_MULTISUBNET_FAILOVER, SQL_COPT_SS_TNIR,
-    SQL_COPT_SS_TRUST_SERVER_CERTIFICATE, SQL_COPT_SS_TXN_ISOLATION, SQL_COPT_SS_WARN_ON_CP_ERROR,
-    SQL_EN_ON, SQL_ERROR, SQL_INVALID_HANDLE, SQL_SUCCESS, SQL_WARN_NO, SQL_WARN_YES, SqlHandle,
-    SqlInteger, SqlPointer, SqlReturn,
+    SQL_COPT_SS_TRUST_SERVER_CERTIFICATE, SQL_COPT_SS_TXN_ISOLATION,
+    SQL_COPT_SS_VECTOR_TYPE_SUPPORT, SQL_COPT_SS_WARN_ON_CP_ERROR, SQL_EN_ON, SQL_ERROR,
+    SQL_INVALID_HANDLE, SQL_SUCCESS, SQL_WARN_NO, SQL_WARN_YES, SqlHandle, SqlInteger, SqlPointer,
+    SqlReturn,
 };
 use crate::api::util::write_if_some;
 use crate::error::{free_errors, post_sql_error};
@@ -144,6 +145,22 @@ fn sql_get_connect_attr_w_safe(
     free_errors(&mut state);
 
     match attribute {
+        SQL_COPT_SS_VECTOR_TYPE_SUPPORT => {
+            use mssql_tds::connection::client_context::VectorVersion;
+            let version = (state.connection_state == ConnectionState::Connected)
+                .then_some(state.effective_vendor_settings.as_ref())
+                .flatten()
+                .and_then(|settings| settings.vector_type_support)
+                .or(state.vendor_overrides.vector_type_support)
+                .unwrap_or(VectorVersion::Off);
+            let value = match version {
+                VectorVersion::Off => 0,
+                VectorVersion::V1 => 1,
+                VectorVersion::V2 => 2,
+            };
+            unsafe { write_u32_attr(value_ptr, string_length_ptr, value) };
+            SQL_SUCCESS
+        }
         SQL_COPT_SS_CLIENT_CONNECTION_ID => {
             if state.connection_state != ConnectionState::Connected {
                 post_diag(&mut state, ERR_CONNECTION_DOES_NOT_EXIST);
@@ -945,6 +962,7 @@ mod tests {
                 integrated_security: Some(1),
                 multi_subnet_failover: Some(1),
                 long_as_max: None,
+                vector_type_support: None,
             });
             state.connection_state = ConnectionState::Connected;
         }
@@ -1142,6 +1160,72 @@ mod tests {
         assert_eq!(get_u32(h.dbc, SQL_COPT_SS_LONGASMAX), 1);
         dbc.inner.lock().unwrap().connection_state = ConnectionState::Disconnected;
         assert_eq!(get_u32(h.dbc, SQL_COPT_SS_LONGASMAX), 0);
+    }
+
+    #[test]
+    fn vector_getter_defaults_and_reconnect_do_not_promote_keywords() {
+        use mssql_tds::connection::client_context::VectorVersion;
+        let h = TestHandles::with_env_dbc();
+        assert_eq!(get_u32(h.dbc, SQL_COPT_SS_VECTOR_TYPE_SUPPORT), 0);
+        let mut length = -1;
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetConnectAttrW(
+                    h.dbc,
+                    SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut length,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(length, 4);
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetConnectAttrW(
+                    h.dbc,
+                    SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.connection_state = ConnectionState::Connected;
+            state.effective_vendor_settings = Some(VendorConnOverrides {
+                vector_type_support: Some(VectorVersion::V2),
+                ..Default::default()
+            });
+        }
+        assert_eq!(get_u32(h.dbc, SQL_COPT_SS_VECTOR_TYPE_SUPPORT), 2);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLDisconnect(h.dbc) },
+            SQL_SUCCESS
+        );
+        assert_eq!(get_u32(h.dbc, SQL_COPT_SS_VECTOR_TYPE_SUPPORT), 0);
+        dbc.inner
+            .lock()
+            .unwrap()
+            .vendor_overrides
+            .vector_type_support = Some(VectorVersion::V1);
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.connection_state = ConnectionState::Connected;
+            state.effective_vendor_settings = Some(VendorConnOverrides {
+                vector_type_support: Some(VectorVersion::V1),
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            unsafe { crate::api::exports::SQLDisconnect(h.dbc) },
+            SQL_SUCCESS
+        );
+        assert_eq!(get_u32(h.dbc, SQL_COPT_SS_VECTOR_TYPE_SUPPORT), 1);
     }
 
     /// msodbcsql writes `sizeof(UDWORD)` for every integer connection attribute
