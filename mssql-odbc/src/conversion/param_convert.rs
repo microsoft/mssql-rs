@@ -903,10 +903,11 @@ pub(crate) fn buffered_dae_to_value(
             let complete = if client_encoding.is_utf8() {
                 !std::str::from_utf8(buffer).is_err_and(|error| error.error_len().is_none())
             } else {
-                client_encoding
-                    .prefix_len(buffer, buffer.len())
-                    .map_err(ParamBuildError::Value)?
-                    == buffer.len()
+                match client_encoding.prefix_len(buffer, buffer.len()) {
+                    Ok(length) => length == buffer.len(),
+                    Err(ConvError::InvalidCharacterValue) => false,
+                    Err(error) => return Err(ParamBuildError::Value(error)),
+                }
             };
             if !complete {
                 return Err(ParamBuildError::IncompleteTvpDaeCharacter);
@@ -5302,6 +5303,43 @@ mod tests {
                 ClientEncoding::UTF8
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn json_tvp_cp932_dae_close_preserves_length_and_internal_errors() {
+        use crate::conversion::client_encoding::test_support::{Call, with_failure};
+
+        let encoding = ClientEncoding::for_code_page(932).unwrap();
+        let mut column = param(SQL_C_CHAR, std::ptr::null_mut(), std::ptr::null_mut());
+        column.sql_type = SQL_SS_JSON;
+        for bytes in [b"\x82".as_slice(), b"{\"k\":\"\x82\xa0\x82".as_slice()] {
+            let mut buffer = bytes.to_vec();
+            let error = buffered_dae_to_value(&column, &mut buffer, false, encoding).unwrap_err();
+            assert_eq!(error, ParamBuildError::IncompleteTvpDaeCharacter);
+            assert_eq!(error.diag(), ERR_DAE_LENGTH_MISMATCH);
+            assert_eq!(buffer, bytes);
+        }
+
+        let mut buffer = b"{\"k\":\"\x82\xa0\"}".to_vec();
+        let error = with_failure(Call::Prefix, 0, || {
+            buffered_dae_to_value(&column, &mut buffer, false, encoding)
+        })
+        .unwrap_err();
+        assert_eq!(error, ParamBuildError::Value(ConvError::Internal));
+        assert_eq!(buffer, b"{\"k\":\"\x82\xa0\"}");
+
+        assert_eq!(
+            buffered_dae_to_value(&column, &mut buffer, false, encoding)
+                .unwrap()
+                .0,
+            SqlType::NVarcharMax(Some(SqlString::new(
+                "{\"k\":\"\u{3042}\"}"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+                EncodingType::Utf16,
+            )))
         );
     }
 
