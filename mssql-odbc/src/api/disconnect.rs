@@ -87,8 +87,8 @@ fn sql_disconnect_safe(dbc: &DbcHandle) -> SqlReturn {
     }
 
     // Manual-commit mode leaves a driver-begun transaction open between
-    // statements. It holds no user work, so, like msodbcsql, the driver leaves
-    // it to the server's rollback when the socket closes.
+    // statements. Like msodbcsql, leave it to the server's rollback at socket
+    // close; only user work another thread started since is rolled back here.
     rollback_before_disconnect(dbc);
 
     let Ok(mut state) = dbc.inner.lock() else {

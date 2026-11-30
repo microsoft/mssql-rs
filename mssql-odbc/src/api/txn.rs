@@ -326,13 +326,8 @@ pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlRet
     // request would fail. msodbcsql guards the same way via FIsLocalTranActive.
     //
     // With `SQL_COPT_SS_AUTOBEGINTXN` on, the same request begins the next
-    // transaction (`sqlctran.cpp:345-351`): unnamed, `NoChange` isolation, so it
-    // inherits the session level. The server answers with the end ENVCHANGE and
-    // then the begin ENVCHANGE, leaving the new descriptor for the next request.
-    // `local_tran_started` is still cleared below, as msodbcsql does: the new
-    // transaction holds no user work until a statement runs in it. If the begin
-    // half fails, no descriptor survives and the next statement's
-    // `begin_transaction_if_manual` begins one, as it does after a server abort.
+    // transaction (`sqlctran.cpp:345-351`). `local_tran_started` is still
+    // cleared below: the new transaction holds no user work yet.
     let result = if client.has_active_transaction() {
         let begin = begin_next.then_some(CreateTxnParams {
             level: TransactionIsolationLevel::NoChange,
@@ -876,13 +871,11 @@ pub(super) mod test_hooks {
 ///
 /// The eager begin is deliberate parity with msodbcsql rather than an
 /// optimization, and it is not free: it costs a round trip at the switch and
-/// leaves an empty transaction open until the application commits, rolls back,
-/// or disconnects. On a pooled connection that can be the life of the pool
-/// entry. `set_txn_isolation` disposes of an open transaction with
-/// `local_tran_started == false` before changing the level; `end_transaction`
-/// leaves it in place, since msodbcsql issues no transaction-manager request
-/// when nothing was started; and disconnect leaves it to the server, as
-/// msodbcsql does.
+/// leaves an empty transaction pinning the log and version store until the
+/// application commits, rolls back, or disconnects. On a pooled connection that
+/// can be the life of the pool entry. `set_txn_isolation` disposes of an open
+/// transaction with `local_tran_started == false`; `end_transaction` and
+/// disconnect leave it in place, as msodbcsql does.
 fn switch_to_manual_commit(dbc: &DbcHandle, op: &str) -> SqlReturn {
     if close_all_cursors(dbc) == SQL_ERROR {
         return fail_cursor_close(dbc, op);
@@ -1002,14 +995,10 @@ pub(super) fn set_txn_isolation(dbc: &DbcHandle, value: u64) -> SqlReturn {
     };
 
     // `local_tran_started` was false above, so any transaction open here was
-    // begun by the driver, at the autocommit switch or by `SQLEndTran`, and
-    // carries no user work. SQL Server accepts SET TRANSACTION ISOLATION LEVEL
-    // SNAPSHOT inside it but then fails the next data access with 3951, because
-    // the transaction did not start under SNAPSHOT. msodbcsql sends only the SET
-    // and so reports that 3951 on the next statement (measured on 18.7.1); this
-    // driver closes the empty transaction, applies the change, and reopens it so
-    // manual-commit mode is left with a transaction pending under the new level
-    // (parity entry 46). Rolling back loses nothing because there is nothing in it.
+    // begun by the driver (autocommit switch or `SQLEndTran`) and carries no
+    // user work. A SET to SNAPSHOT inside it makes the next data access fail
+    // with 3951, so close it, apply the change, and reopen it under the new
+    // level (parity entry 46). Rolling back loses nothing.
     let reopen = client.has_active_transaction();
     let mut result = if reopen {
         debug!("{OP}: rolling back empty driver-begun transaction to apply isolation");
@@ -1061,15 +1050,12 @@ pub(super) fn set_txn_isolation(dbc: &DbcHandle, value: u64) -> SqlReturn {
     .unwrap_or_else(|ret| ret)
 }
 
-/// Closes cursors before teardown and, only if user work started after
-/// `SQLDisconnect`'s 25000 check (another thread's statement), rolls it back.
-/// A driver-begun transaction with no user work — from the autocommit switch or
-/// `SQLEndTran` — is left to the server, which rolls it back when the socket
-/// closes; it holds no locks. msodbcsql sends nothing at disconnect either
-/// (`sqlcconn.cpp`, `SQLDisconnect`: "all server side resources associated with
-/// the connection will be released by server"). Best-effort: every failure is
-/// logged and swallowed, and no diagnostic is posted, because the caller is
-/// already tearing the connection down.
+/// Closes cursors and rolls back user work another thread started after
+/// `SQLDisconnect`'s 25000 check. A driver-begun transaction is left to the
+/// server's rollback at socket close, as msodbcsql does (`sqlcconn.cpp`,
+/// `SQLDisconnect`). Best-effort: every failure is logged and swallowed, and no
+/// diagnostic is posted, because the caller is already tearing the connection
+/// down.
 ///
 /// Skipped entirely once the process is exiting — see the round-trip guard
 /// below. `SQLDisconnect` sits between `SQLFreeHandle(SQL_HANDLE_STMT)` and
@@ -1115,9 +1101,9 @@ fn rollback_before_disconnect_inner(dbc: &DbcHandle, process_is_shutting_down: b
     // drive the socket — and that worker is gone if the host is disconnecting
     // from a static destructor or `onexit` handler during
     // `DLL_PROCESS_DETACH`, where `block_on` would park this thread forever
-    // (AB#47510). Skipping costs nothing the exit does not already cost: this
-    // transaction carries no user work, and the server rolls it back when the
-    // socket closes — the same fallback the cursor-sweep bail-out above takes.
+    // (AB#47510). Skipping costs nothing the exit does not already cost: the
+    // server rolls the transaction back when the socket closes — the same
+    // fallback the cursor-sweep bail-out above takes.
     if !user_work {
         debug!("{OP}: no user work — the server will roll back on disconnect");
     } else if process_is_shutting_down {
@@ -1603,8 +1589,7 @@ mod tests {
             let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
             assert!(!dbc.inner.lock().unwrap().local_tran_started);
             server.set_tm_end_delay(commit, Duration::ZERO);
-            // The connection carries new work after the timed-out end request,
-            // whatever became of the transaction it asked the server to begin.
+            // The next statement and EndTran still work after the timed-out end.
             server.register_query("SELECT 1", QueryResponse::select_one());
             let sql: Vec<u16> = "SELECT 1".encode_utf16().collect();
             assert_eq!(SQL_SUCCESS, unsafe {
@@ -1703,9 +1688,8 @@ mod tests {
         assert!(!dbc.inner.lock().unwrap().server_isolation_unknown);
     }
 
-    /// Only user work that started after `SQLDisconnect`'s 25000 check is
-    /// rolled back at disconnect, so this drives that path directly; a plain
-    /// disconnect sends nothing (`auto_begin::disconnect_*`).
+    /// Disconnect rolls back only user work started after its 25000 check, so
+    /// drive that path directly.
     #[test]
     fn connection_timeout_bounds_disconnect_rollback() {
         let h = TestHandles::with_env_dbc();
@@ -3321,7 +3305,7 @@ mod tests {
     mod auto_begin {
         use super::*;
         use crate::api::odbc_types::{
-            SQL_CLOSE, SQL_COPT_SS_AUTOBEGINTXN, SQL_HANDLE_ENV, SQL_SUCCESS_WITH_INFO,
+            SQL_CLOSE, SQL_COPT_SS_AUTOBEGINTXN, SQL_HANDLE_ENV,
         };
         use mssql_mock_tds::protocol::{
             BEGIN_NEXT_XACT_DESCRIPTOR, TM_BEGIN_NEW_XACT, TM_BEGIN_XACT, TM_COMMIT_XACT,
@@ -3481,7 +3465,6 @@ mod tests {
             assert_eq!(end_tran(&h, true), SQL_SUCCESS);
             let from = server.transaction_manager_requests().len();
             let rc = set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_ON);
-            assert_ne!(rc, SQL_SUCCESS_WITH_INFO);
             assert_eq!(rc, SQL_SUCCESS);
             assert_eq!(
                 requests_since(&server, from),

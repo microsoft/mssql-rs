@@ -467,8 +467,7 @@ impl MockServer {
         );
     }
 
-    /// Every TransactionManager request the server has received, as
-    /// `(RequestType, XACT_FLAGS)`, in connection order.
+    /// `(RequestType, XACT_FLAGS)` of every TransactionManager request.
     pub(crate) fn transaction_manager_requests(&self) -> Vec<(u16, Option<u8>)> {
         self.server_runtime.block_on(async {
             let store = self.connection_store.lock().await;
@@ -480,8 +479,7 @@ impl MockServer {
         })
     }
 
-    /// The ALL_HEADERS transaction descriptor of every batch and RPC the
-    /// server has received, in connection order.
+    /// The ALL_HEADERS transaction descriptor of every batch and RPC.
     pub(crate) fn request_transaction_descriptors(&self) -> Vec<u64> {
         self.server_runtime.block_on(async {
             let store = self.connection_store.lock().await;

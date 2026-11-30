@@ -377,9 +377,8 @@ unsafe fn sql_set_connect_attr_w_impl(
             // msodbcsql. New executions snapshot this setting for their values.
             SQL_SUCCESS
         }
-        // Unchecked, any time, no I/O (msodbcsql `sqlcmisc.cpp`, "Options which
-        // have no checking"). `SQLEndTran` reads it as `(BOOL)` of the stored
-        // `UINT_PTR` (`sqlctran.cpp:43,50`), so only the low 32 bits count.
+        // Unchecked, as on msodbcsql. `SQLEndTran` reads it as a `BOOL`
+        // (`sqlctran.cpp:43,50`), so only the low 32 bits count.
         SQL_COPT_SS_AUTOBEGINTXN => {
             state.auto_begin_txn = value_ptr.addr() as u32 != 0;
             SQL_SUCCESS

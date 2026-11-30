@@ -234,10 +234,8 @@ pub(crate) struct DbcState {
     /// driver-begun *piggyback* transactions that carry no user work. Only this
     /// flag blocks `SQLDisconnect` (25000) and `SQL_ATTR_TXN_ISOLATION` (HY011).
     pub(crate) local_tran_started: bool,
-    /// `SQL_COPT_SS_AUTOBEGINTXN`: `SQLEndTran` asks the server to begin the
-    /// next transaction in the same request (`TM_BEGIN_NEW_XACT`). On by
-    /// default and kept across disconnect, as msodbcsql's explicitly set
-    /// options are (`sqlcconn.cpp`, `ResetOptions`).
+    /// `SQL_COPT_SS_AUTOBEGINTXN`: `SQLEndTran` also begins the next
+    /// transaction. On by default; survives disconnect, as on msodbcsql.
     pub(crate) auto_begin_txn: bool,
     /// `SQL_ATTR_CURRENT_CATALOG`. Before connecting this holds the requested
     /// initial database (the connection string's `Database=` keyword wins if

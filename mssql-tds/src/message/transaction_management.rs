@@ -94,9 +94,7 @@ pub enum TransactionIsolationLevel {
     Snapshot = 0x05,
 }
 
-/// `fBeginXact`, bit 0 of a commit/rollback request's `XACT_FLAGS` (MS-TDS
-/// 2.2.6.9); msodbcsql's `TM_BEGIN_NEW_XACT`. SQL Server 2022 treats any
-/// non-zero byte as a begin request, but the other bits are reserved.
+/// `fBeginXact`, bit 0 of `XACT_FLAGS` (MS-TDS 2.2.6.9); the other bits are reserved.
 const TM_BEGIN_NEW_XACT: u8 = 0x01;
 
 pub(crate) struct TransactionManagementRequest {

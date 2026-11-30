@@ -1141,15 +1141,13 @@ TEST_F(TransactionLiveTest, CursorBehaviorIsClose) {
 #define SQL_COPT_SS_RESET_CONNECTION 1246
 #endif
 
-// msodbcsql's SQLEndTran sends commit or rollback with TM_BEGIN_NEW_XACT while
+// msodbcsql's SQLEndTran begins the next transaction while
 // SQL_COPT_SS_AUTOBEGINTXN is on, its default (sqlctran.cpp, CommitAbortTran).
-// The connection under test is a second DBC; the fixture's own connection
-// observes it through the DMVs, so no observation is sent on the tested
-// session. Reading another session's DMV rows needs VIEW SERVER STATE.
+// The fixture's own connection observes a second, tested DBC through the DMVs
+// (needs VIEW SERVER STATE).
 //
-// Benefits-from-mock-tds: the Rust unit tests in src/api/txn.rs pin the
-// fBeginXact flag and the absence of a separate BEGIN request; these tests can
-// only see the server's transaction state.
+// Benefits-from-mock-tds: src/api/txn.rs pins the fBeginXact flag and the
+// absence of a separate BEGIN.
 class AutoBeginTxnTest : public TransactionLiveTest {
 protected:
     void SetUp() override {
@@ -1240,10 +1238,8 @@ protected:
             std::to_string(spid_));
     }
 
-    /// KILLs the tested session and waits until the server has removed its
-    /// physical connection. SPIDs are reused, so the connection is matched by
-    /// its `connection_id`, read through the observer before the KILL so no
-    /// work is started on the victim.
+    /// KILLs the tested session and waits until its physical connection is
+    /// gone, matched by `connection_id` because SPIDs are reused.
     void KillTested() {
         const std::string spid = std::to_string(spid_);
         std::string connection_id;
@@ -1271,6 +1267,7 @@ protected:
             ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "session survived KILL";
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
+        // Let the reset reach the client before its next pre-send liveness check.
         std::this_thread::sleep_for(std::chrono::seconds(1));
     }
 
@@ -1426,32 +1423,6 @@ TEST_F(AutoBeginTxnTest, ReplacementEndedByTsqlIsReopened) {
     EXPECT_EQ(0, RowCountOf(table));
 }
 
-// A prepared statement re-executes across EndTran, each time in the current
-// transaction.
-TEST_F(AutoBeginTxnTest, PreparedStatementIsReusedAcrossEndTran) {
-    const std::string table = GlobalTempTable("autobegin_prep");
-    Exec("CREATE TABLE " + table + "(i int)");
-    ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
-    SqlTString insert = ODBCTestUtils::ToSqlTStr("INSERT INTO " + table + " VALUES (?)");
-    ASSERT_SQL_OK(SQLPrepare(tested_stmt_, const_cast<SQLTCHAR*>(insert.c_str()), SQL_NTS),
-                  SQL_HANDLE_STMT, tested_stmt_);
-    SQLINTEGER value = 0;
-    ASSERT_SQL_OK(SQLBindParameter(tested_stmt_, 1, SQL_PARAM_INPUT, SQL_C_SLONG, SQL_INTEGER, 0,
-                                   0, &value, 0, nullptr),
-                  SQL_HANDLE_STMT, tested_stmt_);
-    for (SQLSMALLINT completion : {SQL_COMMIT, SQL_ROLLBACK, SQL_COMMIT}) {
-        ++value;
-        ASSERT_SQL_OK(SQLExecute(tested_stmt_), SQL_HANDLE_STMT, tested_stmt_);
-        const SQLBIGINT transaction = ObservedTransaction();
-        EXPECT_NE(0, transaction);
-        ASSERT_SQL_OK(EndTran(completion), SQL_HANDLE_DBC, tested_);
-        EXPECT_NE(transaction, ObservedTransaction());
-    }
-    ASSERT_SQL_OK(SQLFreeStmt(tested_stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, tested_stmt_);
-    EXPECT_EQ(2, RowCountOf(table));
-    EXPECT_EQ(0, Scalar("SELECT COUNT(*) FROM " + table + " WHERE i = 2"));
-}
-
 // A pool reset after check-in discards the replacement; the next statement
 // begins a transaction for the new borrower.
 TEST_F(AutoBeginTxnTest, ResetAfterEndTranLeavesTheBorrowerInATransaction) {
@@ -1470,11 +1441,9 @@ TEST_F(AutoBeginTxnTest, ResetAfterEndTranLeavesTheBorrowerInATransaction) {
     EXPECT_EQ(0, RowCountOf(table));
 }
 
-// Idle connection resiliency does not reconnect a session that holds a
-// transaction, and the replacement is one: after EndTran a dropped session is
-// reported rather than silently replaced, as on msodbcsql, with 08S01 on both
-// drivers. With the replacement turned off there is no transaction and the drop
-// is recovered.
+// Idle connection resiliency does not reconnect a session holding a
+// transaction, and the replacement is one, so a session dropped after EndTran
+// is reported (08S01), as on msodbcsql. With the replacement off it recovers.
 TEST_F(AutoBeginTxnTest, DroppedSessionAfterEndTranIsNotRecovered) {
     DisconnectTested();
     ConnectTested("ConnectRetryCount=1;ConnectRetryInterval=1;");

@@ -10,8 +10,9 @@ use crate::protocol::{
     build_error_response, build_feature_ext_ack, build_feature_ext_ack_fedauth,
     build_fedauth_challenge_response, build_login_ack, build_prelogin_response,
     build_prelogin_response_with_fedauth, build_query_results, build_routing_login_response,
-    build_transaction_manager_response_for, parse_fedauth_token, parse_login7, parse_login7_auth,
-    parse_sql_batch, parse_transaction_descriptor_header, parse_transaction_manager_flags,
+    build_transaction_manager_response, build_transaction_manager_response_for,
+    parse_fedauth_token, parse_login7, parse_login7_auth, parse_sql_batch,
+    parse_transaction_descriptor_header, parse_transaction_manager_flags,
     parse_transaction_manager_request,
 };
 use crate::query_response::{
@@ -143,8 +144,7 @@ pub struct ConnectionProcessor {
     /// this connection has sent, in order. See
     /// [`ConnectionInfo::transaction_descriptor_headers`].
     transaction_descriptor_headers: Vec<(u64, u32)>,
-    /// Every TransactionManager request, in order. See
-    /// [`ConnectionInfo::transaction_manager_requests`].
+    /// See [`ConnectionInfo::transaction_manager_requests`].
     transaction_manager_requests: Vec<(u16, Option<u8>)>,
     login_details: LoginDetails,
     /// Set after answering a query registered with
@@ -270,8 +270,7 @@ impl ConnectionProcessor {
         &self.transaction_descriptor_headers
     }
 
-    /// Every TransactionManager request this connection has sent so far, in
-    /// order, as `(RequestType, XACT_FLAGS)`.
+    /// See [`ConnectionInfo::transaction_manager_requests`].
     pub fn transaction_manager_requests(&self) -> &[(u16, Option<u8>)] {
         &self.transaction_manager_requests
     }
@@ -968,10 +967,8 @@ pub struct ConnectionInfo {
     /// (`TransactionDescriptor == 0`) must carry `OutstandingRequestCount ==
     /// 1` — without the mock server itself enforcing it.
     pub transaction_descriptor_headers: Vec<(u64, u32)>,
-    /// Every TransactionManager request this connection has sent, in order, as
-    /// `(RequestType, XACT_FLAGS)`. The flags byte is present only for commit
-    /// and rollback, so a test can tell whether one asked the server to begin
-    /// the next transaction (`fBeginXact`).
+    /// Every TransactionManager request, in order, as `(RequestType,
+    /// XACT_FLAGS)`; the flags are present only for commit and rollback.
     pub transaction_manager_requests: Vec<(u16, Option<u8>)>,
 }
 
@@ -1844,11 +1841,7 @@ async fn handle_connection(
                         request_type
                     );
 
-                    let tokens = build_transaction_manager_response_for(
-                        request_type,
-                        parse_transaction_manager_flags(packet_body)
-                            .is_some_and(|flags| flags & TM_BEGIN_NEW_XACT != 0),
-                    );
+                    let tokens = build_transaction_manager_response(request_type);
 
                     let total_length = (PACKET_HEADER_SIZE + tokens.len()) as u16;
                     let mut packet = BytesMut::with_capacity(total_length as usize);

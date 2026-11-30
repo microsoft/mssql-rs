@@ -844,17 +844,13 @@ pub fn build_transaction_manager_response(request_type: u16) -> BytesMut {
     build_transaction_manager_response_for(request_type, false)
 }
 
-/// Transaction descriptor of a transaction begun by a commit or rollback that
-/// set `fBeginXact`. Distinct from the one a plain begin hands out, so a test can
-/// tell which transaction a later request's ALL_HEADERS names.
+/// Descriptor of the transaction a commit or rollback with `fBeginXact` begins.
 pub const BEGIN_NEXT_XACT_DESCRIPTOR: u64 = 2;
 
-/// `fBeginXact` (MS-TDS 2.2.6.9), bit 0 of a commit or rollback request's
-/// `XACT_FLAGS`.
+/// `fBeginXact` (MS-TDS 2.2.6.9).
 pub const TM_BEGIN_NEW_XACT: u8 = 0x01;
 
-/// The `XACT_FLAGS` byte of a commit or rollback TransactionManager request, or
-/// `None` for any other request type or a truncated body.
+/// The `XACT_FLAGS` byte of a commit or rollback request; `None` otherwise.
 pub fn parse_transaction_manager_flags(packet_body: &[u8]) -> Option<u8> {
     let request_type = parse_transaction_manager_request(packet_body)?;
     if request_type != TM_COMMIT_XACT && request_type != TM_ROLLBACK_XACT {
@@ -866,9 +862,8 @@ pub fn parse_transaction_manager_flags(packet_body: &[u8]) -> Option<u8> {
     packet_body.get(name_at + 1 + name_len).copied()
 }
 
-/// [`build_transaction_manager_response`], followed for a commit or rollback
-/// with `begin_next` set by the begin EnvChange SQL Server sends after the end
-/// one, carrying [`BEGIN_NEXT_XACT_DESCRIPTOR`].
+/// [`build_transaction_manager_response`]; with `begin_next`, a commit or
+/// rollback is followed by a begin EnvChange for [`BEGIN_NEXT_XACT_DESCRIPTOR`].
 pub fn build_transaction_manager_response_for(request_type: u16, begin_next: bool) -> BytesMut {
     let mut tokens = BytesMut::new();
 
