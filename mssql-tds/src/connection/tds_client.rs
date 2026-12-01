@@ -6573,7 +6573,7 @@ impl TdsClient {
                 .any(|column| column.data_type == TdsDataType::Json)
         {
             return Err(
-                self.end_walk_on_read_error(crate::error::Error::ProtocolError(
+                self.abandon_failed_statement(crate::error::Error::ProtocolError(
                     "Native JSON result received without JSON feature negotiation".to_string(),
                 )),
             );
@@ -11562,6 +11562,35 @@ mod tests {
             } else {
                 assert!(matches!(result, Err(crate::error::Error::ProtocolError(_))));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn unnegotiated_json_retires_the_connection_in_both_error_modes() {
+        for mode in [BatchErrorMode::Abort, BatchErrorMode::Continue] {
+            let mut client = create_test_client();
+            client.batch_error_mode = mode;
+            client.execution_context.set_has_open_batch(true);
+            client.recovery_context.session_recovery_negotiated = true;
+            let mut columns = crate::test_client_support::int_columns(1);
+            columns[0].data_type = TdsDataType::Json;
+            let error = client
+                .accept_response_token(
+                    None,
+                    Ok(Tokens::ColMetadata(ColMetadataToken {
+                        columns,
+                        ..Default::default()
+                    })),
+                )
+                .unwrap_err();
+            assert!(matches!(error, crate::error::Error::ProtocolError(_)));
+            assert!(client.is_connection_dead(), "{mode:?}");
+            assert!(!client.has_open_batch(), "{mode:?}");
+            assert!(!client.is_session_recovery_enabled(), "{mode:?}");
+            assert!(matches!(
+                client.check_and_reconnect(None, None).await,
+                Err(crate::error::Error::ConnectionClosed(_))
+            ));
         }
     }
 

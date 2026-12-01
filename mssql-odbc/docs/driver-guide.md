@@ -56,7 +56,8 @@ unlimited length (`0`), quoted literals, and `SQL_PRED_NONE` searchability.
 `SQLGetData` and bound fetch accept narrow text, wide text, and raw UTF-8 binary
 delivery, including PLP chunking and NULL indicators; other C targets report
 `07006` without consuming the row or value. A native JSON result without a
-current-session JSON acknowledgement is a protocol error.
+current-session JSON acknowledgement is a protocol error that retires the
+physical connection, so its unread response cannot contaminate another request.
 
 JSON-specific parameter bindings are separate from result support. Native
 parity testing requires a JSON-enabled msodbcsql build and a JSON-capable server;
