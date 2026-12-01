@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -31,6 +32,26 @@ protected:
         ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
         if (indicator == SQL_NULL_DATA) {
             GTEST_SKIP() << "Server has no native JSON type";
+        }
+        SQLCHAR version[256] = {};
+        ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                      SQL_HANDLE_DBC, dbc_);
+        const auto* driverVersion = reinterpret_cast<const char*>(version);
+        RecordProperty("SQL_DRIVER_VER", driverVersion);
+        Log("SQL_DRIVER_VER=" + std::string(driverVersion));
+
+        const char* target = std::getenv("ODBC_TEST_TARGET");
+        if (target && std::strcmp(target, "msodbcsql") == 0) {
+            ASSERT_SQL_OK(Exec("SELECT CAST(NULL AS json) AS j"), SQL_HANDLE_STMT, stmt_);
+            SQLSMALLINT type = 0;
+            ASSERT_SQL_OK(SQLDescribeCol(stmt_, 1, nullptr, 0, nullptr, &type, nullptr,
+                                        nullptr, nullptr), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+            if (type != SQL_SS_JSON) {
+                GTEST_SKIP() << "Reference SQL_DRIVER_VER=" << driverVersion
+                             << " exposes JSON as SQL type " << type
+                             << "; native parity needs a JSON-enabled reference build (ADO 50718/50719)";
+            }
         }
     }
 
@@ -164,7 +185,11 @@ ODBC_TEST_F(JsonResultTest, ChunkedReadsAndLengthProbesPreserveValues) {
         SCOPED_TRACE(target);
         Select("N'[\"" + token + "' + REPLICATE(CAST(N'x' AS nvarchar(max)),12000) + N'\"]'");
         SQLLEN length = -99;
-        EXPECT_EQ(SQL_SUCCESS_WITH_INFO, SQLGetData(stmt_, 1, target, nullptr, 0, &length));
+        SQLWCHAR probe = 0xCDCD;
+        // Windows DM requires a non-null buffer; text probes hold only the terminator.
+        const SQLLEN probeSize = target == SQL_C_BINARY ? 0
+                                : target == SQL_C_CHAR ? 1 : sizeof(probe);
+        EXPECT_EQ(SQL_SUCCESS_WITH_INFO, SQLGetData(stmt_, 1, target, &probe, probeSize, &length));
         EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
         EXPECT_TRUE(length >= 0 || length == SQL_NO_TOTAL);
         const auto actual = Drain(target, 24);
