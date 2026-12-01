@@ -42,9 +42,18 @@ TEST_F(VectorTest, NativeRoundTripBothBaseTypesAndBinaryDelivery) {
                                        SQL_SS_VECTOR, size, static_cast<SQLSMALLINT>(base),
                                        &source, size, &size),
                       SQL_HANDLE_STMT, stmt_);
-        ExecDirect(base == 0 ? "SELECT CAST(? AS VECTOR(3))"
-                             : "SELECT CAST(? AS VECTOR(3, FLOAT16))");
-        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+        const char* query = base == 0 ? "SELECT CAST(? AS VECTOR(3))"
+                                      : "SELECT CAST(? AS VECTOR(3, FLOAT16))";
+        auto sql = ODBCTestUtils::ToSqlTStr(query);
+        SQLRETURN rc = SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS);
+        if (base == 1 && rc == SQL_ERROR && StmtDiagState() == "22031") {
+            // The server acknowledged vector v1 only; both drivers refuse FLOAT16
+            // before sending it.
+            Log("Server negotiated vector v1; FLOAT16 round trip not applicable");
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+            continue;
+        }
+        ASSERT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
         SQLSMALLINT type = 0, scale = -1;
         SQLULEN column_size = 0;
         ASSERT_SQL_OK(SQLDescribeCol(stmt_, 1, nullptr, 0, nullptr, &type,
