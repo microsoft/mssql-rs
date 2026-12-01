@@ -1775,6 +1775,50 @@ def test_rust_driver_is_included_in_ci_archives_and_pr_tests(
             assert not re.search(r"(?:^|\s)(?:-E|--filterset)(?:\s|=)", selected)
 
 
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize("fetch_status", [0, 37])
+def test_container_tests_prepare_dependencies_before_frozen_run(tmp_path, fetch_status):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    certs = scripts / "generate_mock_tds_server_certs.sh"
+    certs.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    certs.chmod(0o755)
+    script = (_ROOT / ".pipeline" / "scripts" / "containerized-test.sh").read_text(
+        encoding="utf-8"
+    )
+    prelude = f"""
+source() {{ :; }}
+update-ca-certificates() {{ :; }}
+cached=0
+cargo() {{
+    printf 'cargo %s\\n' "$*"
+    if [ "$*" = "fetch --locked" ]; then
+        cached=1
+        return {fetch_status}
+    fi
+    if [ "$cached" != 1 ]; then
+        echo 'dependency missing in this container' >&2
+        return 42
+    fi
+}}
+set -- -E 'not (test(connectivity))'
+"""
+    result = subprocess.run(
+        [_BASH, "-s"], cwd=tmp_path, capture_output=True, text=True,
+        input=prelude + script.replace("/workspace", "$PWD"),
+    )
+    assert result.returncode == fetch_status, result.stdout + result.stderr
+    commands = [line for line in result.stdout.splitlines() if line.startswith("cargo ")]
+    assert commands[0] == "cargo fetch --locked"
+    if fetch_status:
+        assert len(commands) == 1
+    else:
+        assert len(commands) == 3
+        assert commands[1].startswith("cargo llvm-cov nextest -E not (test(connectivity)) ")
+        assert " --frozen " in commands[1]
+        assert commands[2].startswith("cargo llvm-cov report ")
+
+
 @pytest.mark.parametrize(
     "entrypoint", ["alpine.sh", "azlinux3.sh", "deb-bookworm.sh", "rhel.sh", "sles.sh"]
 )

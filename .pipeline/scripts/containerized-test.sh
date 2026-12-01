@@ -8,6 +8,10 @@ update-ca-certificates
 echo '==> Generating test certificates for mock TDS server...'
 /workspace/scripts/generate_mock_tds_server_certs.sh
 
+# Prepare this container's cache without changing the build's resolved dependencies.
+echo '==> Fetching locked test dependencies...'
+cargo fetch --locked
+
 echo '==> Running tests...'
 mkdir -p /workspace/target/nextest/ci
 # mssql-odbc is a workspace member but was excluded by the mssql-tds-only filter.
