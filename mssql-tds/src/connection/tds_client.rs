@@ -1784,6 +1784,17 @@ impl TdsClient {
             ));
         }
 
+        // Allocate only after detecting a dead connection, keeping recovery
+        // timing and login state out of the ordinary command future.
+        Box::pin(self.reconnect_for_command(timeout_sec, cancel_handle, operation_deadline)).await
+    }
+
+    async fn reconnect_for_command(
+        &mut self,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+        operation_deadline: Option<Instant>,
+    ) -> TdsResult<Duration> {
         // Use the command timeout as the reconnection budget. If no command
         // timeout is set, fall back to connect_timeout so reconnection is
         // still bounded.
@@ -1804,9 +1815,7 @@ impl TdsClient {
             });
 
         let start = Instant::now();
-        // Keep the login/recovery state out of every command's future. Allocate
-        // only after detecting a dead connection, not on the healthy hot path.
-        Box::pin(self.reconnect(reconnect_timeout, cancel_handle)).await?;
+        self.reconnect(reconnect_timeout, cancel_handle).await?;
         Ok(self.admit(start.elapsed()))
     }
 

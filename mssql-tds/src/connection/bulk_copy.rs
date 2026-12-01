@@ -1065,6 +1065,9 @@ impl<'a> BulkCopy<'a> {
             .as_ref()
             .ok_or_else(|| Error::UsageError("Destination metadata not available".to_string()))?;
         check_source_error(&mut rows)?;
+        if started_early {
+            self.check_timeout()?;
+        }
 
         // If no column mappings are configured, peek at first row to determine source column count
         // and create ordinal mappings for min(source_columns, destination_columns)
@@ -1775,6 +1778,26 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn started_timeout_checks_slow_initial_eof() {
+        let mut client = crate::test_client_support::tds_client_from_tokens(Vec::new());
+        let mut bulk_copy =
+            BulkCopy::with_retriever(&mut client, "dbo.t", Box::new(UnreachableMetadataRetriever))
+                .timeout(Duration::from_secs(1));
+        bulk_copy.destination_metadata = Some(Vec::new());
+        bulk_copy.start_timeout();
+        let rows = std::iter::from_fn(|| {
+            std::thread::sleep(Duration::from_millis(1100));
+            None::<LossyTextRow>
+        });
+        assert!(matches!(
+            bulk_copy.write_to_server_zerocopy(rows).await,
+            Err(Error::BulkCopyError(BulkCopyError::Timeout(error))) if error.rows_copied == 0
+        ));
+        drop(bulk_copy);
+        assert!(!client.is_connection_dead());
     }
 
     #[tokio::test]
