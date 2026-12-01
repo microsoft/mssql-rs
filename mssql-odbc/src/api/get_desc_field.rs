@@ -227,6 +227,9 @@ fn sql_get_desc_field_w_safe(
         && let Some(attr) = json_attribute(field)
     {
         let Some(record) = state.record(record_number) else {
+            if record_number >= 1 {
+                return SQL_NO_DATA;
+            }
             post_diag(&mut state, ERR_INVALID_DESCRIPTOR_INDEX);
             return SQL_ERROR;
         };
@@ -770,6 +773,63 @@ mod tests {
             )
         };
         assert_eq!(ret, SQL_NO_DATA);
+    }
+
+    #[test]
+    fn get_desc_field_json_attributes_preserve_record_bounds() {
+        use crate::api::exports::SQLGetDescFieldW;
+        use crate::api::odbc_types::{
+            SQL_DESC_CASE_SENSITIVE, SQL_DESC_LITERAL_PREFIX, SQL_DESC_LITERAL_SUFFIX,
+            SQL_DESC_LOCAL_TYPE_NAME, SQL_DESC_SEARCHABLE, SQL_DESC_TYPE_NAME, SQL_INTEGER,
+        };
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let desc = unsafe { handle_from_raw::<DescHandle>(h.ird()) };
+        for concise_type in [None, Some(SQL_INTEGER), Some(SQL_SS_JSON)] {
+            {
+                let mut state = desc.inner.lock().unwrap();
+                state.records.clear();
+                if let Some(concise_type) = concise_type {
+                    state.records.push(DescRecord {
+                        concise_type,
+                        ..DescRecord::default_for(DescKind::ImpRow)
+                    });
+                }
+            }
+            for field in [
+                SQL_DESC_TYPE_NAME,
+                SQL_DESC_LOCAL_TYPE_NAME,
+                SQL_DESC_LITERAL_PREFIX,
+                SQL_DESC_LITERAL_SUFFIX,
+                SQL_DESC_SEARCHABLE,
+                SQL_DESC_CASE_SENSITIVE,
+                SQL_DESC_DISPLAY_SIZE,
+            ] {
+                for record_number in [-1, 0, if concise_type.is_some() { 2 } else { 1 }] {
+                    let mut output = [0xCDCDu16; 16];
+                    let mut length = -99;
+                    let ret = unsafe {
+                        SQLGetDescFieldW(
+                            h.ird(),
+                            record_number,
+                            SqlSmallInt::try_from(field).unwrap(),
+                            output.as_mut_ptr().cast(),
+                            SqlInteger::try_from(size_of_val(&output)).unwrap(),
+                            &mut length,
+                        )
+                    };
+                    assert_eq!(output, [0xCDCD; 16]);
+                    assert_eq!(length, -99);
+                    if record_number < 1 {
+                        assert_eq!(ret, SQL_ERROR);
+                        assert_last_diag(&desc_diags(h.ird()), ERR_INVALID_DESCRIPTOR_INDEX);
+                    } else {
+                        assert_eq!(ret, SQL_NO_DATA, "field {field}, type {concise_type:?}");
+                        assert!(desc_diags(h.ird()).is_empty());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
