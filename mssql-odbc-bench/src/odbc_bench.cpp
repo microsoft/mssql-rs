@@ -16,7 +16,6 @@
 #include <iterator>
 #include <limits>
 #include <map>
-#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -4603,16 +4602,32 @@ private:
     RetrievalMetrics run(std::size_t operations) {
         // SQLAlchemy connections run with mssql-python's default autocommit=False;
         // Django switches its connection to autocommit.
-        std::optional<AutocommitOffScope> manual_commit;
-        if (spec_.kind == OrmWorkload::sqlalchemy_checkout_select1) {
-            manual_commit.emplace(session_);
+        const bool manual_commit = spec_.kind == OrmWorkload::sqlalchemy_checkout_select1;
+        if (manual_commit) {
+            session_.set_autocommit(false);
         }
         double timed = 0.0;
         std::uint64_t rows = 0;
-        for (std::size_t operation = 0; operation < operations; ++operation) {
-            const auto start = std::chrono::steady_clock::now();
-            rows += run_one(operation);
-            timed += seconds_between(start, std::chrono::steady_clock::now());
+        try {
+            for (std::size_t operation = 0; operation < operations; ++operation) {
+                const auto start = std::chrono::steady_clock::now();
+                rows += run_one(operation);
+                timed += seconds_between(start, std::chrono::steady_clock::now());
+            }
+        } catch (...) {
+            if (manual_commit) {
+                try {
+                    session_.set_autocommit(true);
+                } catch (...) {
+                    // The sample has already failed; its error is the one to report.
+                }
+            }
+            throw;
+        }
+        // Later workloads share this connection and assume autocommit, so a
+        // failed restore must abort the run rather than change their semantics.
+        if (manual_commit) {
+            session_.set_autocommit(true);
         }
         RetrievalMetrics metrics;
         metrics.rows = rows;

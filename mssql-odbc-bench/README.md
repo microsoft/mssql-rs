@@ -558,9 +558,12 @@ prior `_NO_DEBUG_HEAP` environment state.
 
 Connection-churn network tuning is deliberately **not** applied. The
 `mssql-tds` runner widens the ephemeral port range and enables TIME_WAIT reuse
-for its `concurrent_connects` benchmark; this harness opens one connection in
-`OdbcSession`, holds it for the whole process, and measures only statement
-execution and fetching, so there is no port pressure to relieve.
+for its `concurrent_connects` benchmark, which opens tens of thousands of
+short-lived connections. This harness holds one `OdbcSession` connection for
+the whole process; only `connect/sql_login_tls/connect_close` opens more, one
+for validation, 10 for warm-up and 100 per sample, so 511 short-lived
+connections per process at five repetitions. That is far below the ephemeral
+port range, so there is still no port pressure to relieve.
 
 ### Report
 
