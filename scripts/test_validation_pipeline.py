@@ -201,6 +201,45 @@ def test_rust_coverage_publishes_only_cobertura():
         assert "--cobertura" in content, path
 
 
+@pytest.mark.skipif(_BASH is None, reason="needs Bash")
+@pytest.mark.parametrize("fetch_exit", [0, 1])
+def test_container_tests_fetch_locked_dependencies_before_frozen_run(tmp_path, fetch_exit):
+    script = (_ROOT / ".pipeline" / "scripts" / "containerized-test.sh").read_text(
+        encoding="utf-8"
+    )
+    script = script.replace("source ~/.cargo/env", ":")
+    script = script.replace("update-ca-certificates", ":")
+    script = script.replace("/workspace/scripts/generate_mock_tds_server_certs.sh", ":")
+    script = script.replace("/workspace", ".")
+    (tmp_path / "run.sh").write_text(
+        f"""cargo() {{
+    printf '%s\\n' "$*" >> calls
+    if [ "$1" = fetch ]; then
+        [ "$*" = "fetch --locked" ] || return 90
+        [ {fetch_exit} -eq 0 ] || return {fetch_exit}
+        touch fetched
+    elif [ "$2" = nextest ]; then
+        [ -f fetched ] || return 91
+        case " $* " in *" --frozen "*) ;; *) return 92 ;; esac
+    fi
+}}
+{script}""",
+        encoding="utf-8", newline="\n",
+    )
+    result = subprocess.run(
+        [_BASH, "run.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == fetch_exit, result.stdout + result.stderr
+    calls = (tmp_path / "calls").read_text(encoding="utf-8").splitlines()
+    assert calls[0] == "fetch --locked"
+    if fetch_exit:
+        assert calls == ["fetch --locked"]
+    else:
+        assert len(calls) == 3
+        assert calls[1].startswith("llvm-cov nextest ")
+        assert calls[2].startswith("llvm-cov report ")
+
+
 def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
     steps = next(
         step["${{ if eq(parameters.enableTests, true) }}"]
@@ -1773,50 +1812,6 @@ def test_rust_driver_is_included_in_ci_archives_and_pr_tests(
         if command == "cargo nextest archive":
             # Archive filtersets require a newer nextest than the pipeline pins.
             assert not re.search(r"(?:^|\s)(?:-E|--filterset)(?:\s|=)", selected)
-
-
-@pytest.mark.skipif(_BASH is None, reason="Bash is required")
-@pytest.mark.parametrize("fetch_status", [0, 37])
-def test_container_tests_prepare_dependencies_before_frozen_run(tmp_path, fetch_status):
-    scripts = tmp_path / "scripts"
-    scripts.mkdir()
-    certs = scripts / "generate_mock_tds_server_certs.sh"
-    certs.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-    certs.chmod(0o755)
-    script = (_ROOT / ".pipeline" / "scripts" / "containerized-test.sh").read_text(
-        encoding="utf-8"
-    )
-    prelude = f"""
-source() {{ :; }}
-update-ca-certificates() {{ :; }}
-cached=0
-cargo() {{
-    printf 'cargo %s\\n' "$*"
-    if [ "$*" = "fetch --locked" ]; then
-        cached=1
-        return {fetch_status}
-    fi
-    if [ "$cached" != 1 ]; then
-        echo 'dependency missing in this container' >&2
-        return 42
-    fi
-}}
-set -- -E 'not (test(connectivity))'
-"""
-    result = subprocess.run(
-        [_BASH, "-s"], cwd=tmp_path, capture_output=True, text=True,
-        input=prelude + script.replace("/workspace", "$PWD"),
-    )
-    assert result.returncode == fetch_status, result.stdout + result.stderr
-    commands = [line for line in result.stdout.splitlines() if line.startswith("cargo ")]
-    assert commands[0] == "cargo fetch --locked"
-    if fetch_status:
-        assert len(commands) == 1
-    else:
-        assert len(commands) == 3
-        assert commands[1].startswith("cargo llvm-cov nextest -E not (test(connectivity)) ")
-        assert " --frozen " in commands[1]
-        assert commands[2].startswith("cargo llvm-cov report ")
 
 
 @pytest.mark.parametrize(

@@ -8,7 +8,7 @@ update-ca-certificates
 echo '==> Generating test certificates for mock TDS server...'
 /workspace/scripts/generate_mock_tds_server_certs.sh
 
-# Prepare this container's cache without changing the build's resolved dependencies.
+# A prior build container does not guarantee a complete cache for frozen metadata.
 echo '==> Fetching locked test dependencies...'
 cargo fetch --locked
 
