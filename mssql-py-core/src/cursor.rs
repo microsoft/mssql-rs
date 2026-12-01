@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 use mssql_tds::connection::bulk_copy::{
-    BulkCopy, BulkLoadRow, ColumnMapping as TdsColumnMapping, ColumnMappingSource,
+    BulkCopy, ColumnMapping as TdsColumnMapping, ColumnMappingSource,
 };
 use mssql_tds::connection::tds_client::{ExecuteOptions, ResultSet, StatementResult, TdsClient};
 use mssql_tds::datatypes::bulk_copy_metadata::{SqlDbType, VectorBulkInput};
@@ -18,7 +18,7 @@ use tokio::sync::Mutex;
 use tracing::{error, info};
 
 use crate::arrow_bulkcopy::{
-    ArrowBatchRowAdapter, ColumnPlan, ColumnPlanKind, build_column_plans,
+    ArrowBatchRowAdapter, ColumnPlan, ColumnPlanKind, build_column_plans, validate_batch_schema,
     validate_batch_vector_metadata,
 };
 use crate::bulkcopy::{PythonBulkRow, PythonRowAdapter, vector_bulk_input_for};
@@ -381,16 +381,16 @@ impl PyCoreCursor {
             // This enables true streaming without collecting all rows upfront
             let mut py_iter = data_source.into_iter();
             let first_read_started = Instant::now();
-            let first_row_result = py_iter.next();
+            let first_row_result = py_iter.next().transpose()?;
 
             // Capture first row's column count for row consistency validation
             let first_row_col_count = match &first_row_result {
-                Some(Ok(first_tuple)) => first_tuple.cast::<PyTuple>().map(|t| t.len()).ok(),
+                Some(first_tuple) => first_tuple.cast::<PyTuple>().map(|t| t.len()).ok(),
                 _ => None,
             };
 
             let column_mappings = if auto_generate_mappings {
-                if let Some(Ok(_first_tuple)) = &first_row_result {
+                if first_row_result.is_some() {
                     let src_col_count = first_row_col_count.unwrap_or(0);
 
                     info!(
@@ -411,13 +411,9 @@ impl PyCoreCursor {
                     }
                     info!("bulkcopy: Auto-generated {} column mappings", mapping_count);
                     mappings
-                } else if first_row_result.is_none() {
+                } else {
                     info!("bulkcopy: Empty data source, no rows to copy");
                     Vec::new()
-                } else {
-                    return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                        "Failed to read first row for auto-mapping",
-                    ));
                 }
             } else {
                 options.column_mappings
@@ -489,21 +485,14 @@ impl PyCoreCursor {
                 bulk_copy.check_timeout().map_err(convert_tds_error)?;
             }
             while !pending.is_empty() && buffered_rows.len() < VECTOR_BULK_INPUT_LOOKAHEAD_ROWS {
-                let next = first_row.take().or_else(|| py_iter.next());
+                let next = first_row.take().map(Ok).or_else(|| py_iter.next());
                 // Check before branching on EOF, so a slow end of input also times out here,
                 // before any INSERT BULK is active.
                 bulk_copy.check_timeout().map_err(convert_tds_error)?;
                 let Some(row) = next else {
                     break;
                 };
-                // An iterator error ends the look-ahead; replay preserves existing handling.
-                let row = match row {
-                    Ok(row) => row,
-                    Err(e) => {
-                        buffered_rows.push(Err(e));
-                        break;
-                    }
-                };
+                let row = row?;
                 if let Ok(tuple) = row.cast::<PyTuple>() {
                     let mut still_pending = Vec::with_capacity(pending.len());
                     for mapping_index in pending {
@@ -548,40 +537,30 @@ impl PyCoreCursor {
             }
             let metadata_arc = Arc::new(incoming_metadata);
 
-            // Build iterator: converted look-ahead rows + remaining rows from Python iterator
-            let live_rows = first_row
+            let live_rows = first_row.into_iter().map(Ok).chain(py_iter).map(|row| {
+                row.map(|row| {
+                    PythonBulkRow::Live(PythonRowAdapter::with_metadata(
+                        row.unbind(),
+                        Arc::clone(&metadata_arc),
+                        Some(Arc::clone(&resolved_mappings_arc)),
+                        first_row_col_count,
+                    ))
+                })
+            });
+            let mut source_error = None;
+            let row_adapters = buffered_rows
                 .into_iter()
-                .chain(py_iter)
-                .map(|result| result.map(|bound| bound.unbind()))
-                .map(move |result| {
-                    result.map(|row| {
-                        PythonBulkRow::Live(PythonRowAdapter::with_metadata(
-                            row,
-                            Arc::clone(&metadata_arc),
-                            Some(Arc::clone(&resolved_mappings_arc)),
-                            first_row_col_count,
-                        ))
-                    })
-                });
-            let row_adapters = buffered_rows.into_iter().chain(live_rows).filter_map(
-                |result: PyResult<PythonBulkRow>| match result {
-                    Ok(row) => Some(row),
-                    Err(e) => {
-                        // TODO: This only logs the error, should we propagate it instead?
-                        error!("bulkcopy: Error reading row from Python iterator: {:?}", e);
-                        None
-                    }
-                },
-            );
+                .chain(live_rows)
+                .map(|row| capture_source_error(row, &mut source_error));
 
             // Execute bulk copy with zero-copy streaming
             info!("bulkcopy: Calling write_to_server_zerocopy");
             let bulk_result = bulk_copy
-                .write_to_server_zerocopy(row_adapters)
+                .try_write_to_server_zerocopy(row_adapters)
                 .await
                 .map_err(|e| {
                     error!("bulkcopy: write_to_server_zerocopy failed: {}", e);
-                    convert_tds_error(e)
+                    source_error.take().unwrap_or_else(|| convert_tds_error(e))
                 })?;
             info!(
                 "bulkcopy: write_to_server_zerocopy completed successfully, rows_affected={}",
@@ -788,25 +767,17 @@ impl PyCoreCursor {
                 let plans_arc = Arc::new(plans);
                 let dest_arc = Arc::new(destination_metadata);
 
-                let read_error = Arc::new(std::sync::Mutex::new(None::<String>));
-                let row_iter =
-                    ArrowRowIter::new(reader, schema, plans_arc, dest_arc, read_error.clone());
+                let mut source_error = None;
+                let row_iter = ArrowRowIter::new(reader, plans_arc, dest_arc, schema)
+                    .map(|row| capture_source_error(row, &mut source_error));
 
-                let bulk_result =
-                    bulk_copy
-                        .write_to_server_zerocopy(row_iter)
-                        .await
-                        .map_err(|e| {
-                            error!("bulkcopy_arrow: write_to_server_zerocopy failed: {}", e);
-                            convert_tds_error(e)
-                        })?;
-
-                // A batch read/import error is captured out-of-band because the
-                // iterator cannot return a Result; surface it rather than
-                // reporting a partial (silently truncated) success.
-                if let Some(msg) = read_error.lock().unwrap().take() {
-                    return Err(pyo3::exceptions::PyRuntimeError::new_err(msg));
-                }
+                let bulk_result = bulk_copy
+                    .try_write_to_server_zerocopy(row_iter)
+                    .await
+                    .map_err(|e| {
+                        error!("bulkcopy_arrow: write_to_server_zerocopy failed: {}", e);
+                        source_error.take().unwrap_or_else(|| convert_tds_error(e))
+                    })?;
 
                 Ok::<_, PyErr>(bulk_result)
             })
@@ -1339,15 +1310,17 @@ impl PyCoreCursor {
         })?;
         let rbr_cls = pyarrow.getattr("RecordBatchReader")?;
 
+        // Re-exporting a reader as a C stream replaces each batch's schema with
+        // the stream schema, hiding later field annotations from validation.
+        if source.is_instance(&rbr_cls)? {
+            return Ok(source.clone().unbind());
+        }
+
         if source.hasattr("__arrow_c_stream__")? && rbr_cls.hasattr("from_stream")? {
             // Covers pyarrow.Table, pandas.DataFrame (≥2.2), polars.DataFrame,
             // duckdb results, and anything else implementing the C-stream PCI.
             let reader = rbr_cls.call_method1("from_stream", (source,))?;
             return Ok(reader.unbind());
-        }
-
-        if source.is_instance(&rbr_cls)? {
-            return Ok(source.clone().unbind());
         }
 
         let table_cls = pyarrow.getattr("Table")?;
@@ -1439,6 +1412,16 @@ fn read_schema_from_capsule(reader: &Py<PyAny>) -> PyResult<SchemaRef> {
     })
 }
 
+fn capture_source_error<T>(
+    result: PyResult<T>,
+    source_error: &mut Option<PyErr>,
+) -> mssql_tds::core::TdsResult<T> {
+    result.map_err(|error| {
+        *source_error = Some(error);
+        mssql_tds::error::Error::UsageError("Bulk copy source failed".into())
+    })
+}
+
 /// Iterator over the Arrow source, yielding one [`ArrowBatchRowAdapter`] per
 /// row. Pulls a fresh `RecordBatch` from the Python reader whenever the
 /// current batch is exhausted; the per-batch import is the only Python touch
@@ -1452,43 +1435,14 @@ struct ArrowRowIter {
     current: Option<Arc<RecordBatch>>,
     row_idx: usize,
     finished: bool,
-    /// Captures a batch read/import failure. The `Iterator` cannot return a
-    /// `Result`, so on error the iterator stops and the caller checks this cell
-    /// after the write to surface the error instead of reporting a partial
-    /// (silently truncated) success.
-    read_error: Arc<std::sync::Mutex<Option<String>>>,
-    /// A batch rejected by validation. It is yielded as a failing row so the
-    /// in-flight bulk-copy batch is rolled back rather than committed.
-    rejected: Option<String>,
-}
-
-/// A row from [`ArrowRowIter`].
-enum ArrowRow {
-    Row(ArrowBatchRowAdapter),
-    Rejected(String),
-}
-
-#[async_trait::async_trait]
-impl BulkLoadRow for ArrowRow {
-    async fn write_to_packet(
-        &self,
-        writer: &mut mssql_tds::message::bulk_load::StreamingBulkLoadWriter<'_>,
-        column_index: &mut usize,
-    ) -> mssql_tds::core::TdsResult<()> {
-        match self {
-            Self::Row(row) => row.write_to_packet(writer, column_index).await,
-            Self::Rejected(message) => Err(mssql_tds::error::Error::UsageError(message.clone())),
-        }
-    }
 }
 
 impl ArrowRowIter {
     fn new(
         reader: Py<PyAny>,
-        schema: SchemaRef,
         plans: Arc<Vec<ColumnPlan>>,
         dest_metadata: Arc<Vec<mssql_tds::datatypes::bulk_copy_metadata::BulkCopyColumnMetadata>>,
-        read_error: Arc<std::sync::Mutex<Option<String>>>,
+        schema: SchemaRef,
     ) -> Self {
         Self {
             reader,
@@ -1498,14 +1452,12 @@ impl ArrowRowIter {
             current: None,
             row_idx: 0,
             finished: false,
-            read_error,
-            rejected: None,
         }
     }
 
     /// Pull the next non-empty `RecordBatch` from the Python reader. Returns
     /// `Ok(false)` when the reader is exhausted.
-    fn pump_next_batch(&mut self) -> Result<bool, String> {
+    fn pump_next_batch(&mut self) -> PyResult<bool> {
         loop {
             if self.finished {
                 return Ok(false);
@@ -1518,22 +1470,29 @@ impl ArrowRowIter {
                     Err(e) if e.is_instance_of::<pyo3::exceptions::PyStopIteration>(py) => Ok(None),
                     Err(e) => Err(e),
                 }
-            })
-            .map_err(|e| format!("Failed to read next Arrow batch: {e}"))?;
+            })?;
 
             match next {
                 None => {
                     self.finished = true;
                     return Ok(false);
                 }
-                Some(batch) if batch.num_rows() == 0 => continue,
                 Some(batch) => {
-                    if let Err(e) =
-                        validate_batch_vector_metadata(&self.schema, &batch.schema(), &self.plans)
-                    {
-                        self.rejected = Some(e.to_string());
-                        self.finished = true;
-                        return Ok(false);
+                    validate_batch_schema(
+                        &self.schema,
+                        batch.schema().as_ref(),
+                        &self.plans,
+                        &self.dest_metadata,
+                    )
+                    .map_err(convert_tds_error)?;
+                    validate_batch_vector_metadata(
+                        &self.schema,
+                        batch.schema().as_ref(),
+                        &self.plans,
+                    )
+                    .map_err(convert_tds_error)?;
+                    if batch.num_rows() == 0 {
+                        continue;
                     }
                     self.current = Some(batch);
                     self.row_idx = 0;
@@ -1545,7 +1504,7 @@ impl ArrowRowIter {
 }
 
 impl Iterator for ArrowRowIter {
-    type Item = ArrowRow;
+    type Item = PyResult<ArrowBatchRowAdapter>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -1559,16 +1518,14 @@ impl Iterator for ArrowRowIter {
                     dest_metadata: Arc::clone(&self.dest_metadata),
                 };
                 self.row_idx += 1;
-                return Some(ArrowRow::Row(adapter));
+                return Some(Ok(adapter));
             }
             match self.pump_next_batch() {
                 Ok(true) => continue,
-                Ok(false) => return self.rejected.take().map(ArrowRow::Rejected),
+                Ok(false) => return None,
                 Err(e) => {
-                    error!("ArrowRowIter::next: {}", e);
-                    *self.read_error.lock().unwrap() = Some(e);
                     self.finished = true;
-                    return None;
+                    return Some(Err(e));
                 }
             }
         }
@@ -1644,6 +1601,219 @@ mod tests {
     use pyo3::prelude::*;
 
     use super::PyCoreCursor;
+
+    fn json_arrow_rows(reader: Py<PyAny>) -> super::ArrowRowIter {
+        use mssql_tds::connection::bulk_copy::ResolvedColumnMapping;
+        use mssql_tds::datatypes::bulk_copy_metadata::{BulkCopyColumnMetadata, SqlDbType};
+        let schema = super::read_schema_from_capsule(&reader).unwrap();
+        let dest = std::sync::Arc::new(vec![
+            BulkCopyColumnMetadata::new("doc", SqlDbType::Json, SqlDbType::Json.to_tds_type())
+                .with_nullable(true),
+        ]);
+        let mappings = [ResolvedColumnMapping {
+            source_index: 0,
+            destination_index: 0,
+            destination_name: "doc".into(),
+            destination_type: SqlDbType::Json,
+        }];
+        let plans =
+            std::sync::Arc::new(super::build_column_plans(&schema, &dest, &mappings).unwrap());
+        super::ArrowRowIter::new(reader, plans, dest, schema)
+    }
+
+    #[test]
+    fn json_arrow_real_importers_preserve_slices_nulls_and_text() {
+        Python::attach(|py| {
+            let globals = pyo3::types::PyDict::new(py);
+            globals
+                .set_item("pa", py.import("pyarrow").unwrap())
+                .unwrap();
+            for ty in [
+                "pa.string()",
+                "pa.large_string()",
+                "pa.string_view()",
+                "pa.json_(pa.string())",
+                "pa.json_(pa.large_string())",
+                "pa.json_(pa.string_view())",
+            ] {
+                let code = std::ffi::CString::new(format!(
+                    "pa.record_batch([pa.array(['discard', ' {{\"x\":1,\"x\":2}} ', None, '123', 'true', 'null', 'not JSON'], type={ty}).slice(1)], names=['doc'])"
+                )).unwrap();
+                let batch = py.eval(&code, Some(&globals), None).unwrap();
+                globals.set_item("batch", &batch).unwrap();
+                for producer in [
+                    "batch",
+                    "pa.Table.from_batches([batch])",
+                    "pa.RecordBatchReader.from_batches(batch.schema, [batch])",
+                    "[batch]",
+                    "type('ArraySource', (), {'__arrow_c_array__': lambda self, requested_schema=None: batch.__arrow_c_array__()})()",
+                    "type('StreamSource', (), {'__arrow_c_stream__': lambda self, requested_schema=None: pa.RecordBatchReader.from_batches(batch.schema, [batch]).__arrow_c_stream__()})()",
+                ] {
+                    let source = py
+                        .eval(
+                            &std::ffi::CString::new(producer).unwrap(),
+                            Some(&globals),
+                            None,
+                        )
+                        .unwrap();
+                    let reader = PyCoreCursor::resolve_arrow_reader(&source).unwrap();
+                    let mut rows = json_arrow_rows(reader);
+                    for expected in [
+                        ColumnValues::Json(mssql_tds::datatypes::sql_json::SqlJson::from(
+                            " {\"x\":1,\"x\":2} ".to_string(),
+                        )),
+                        ColumnValues::Null,
+                        ColumnValues::Json(mssql_tds::datatypes::sql_json::SqlJson::from(
+                            "123".to_string(),
+                        )),
+                        ColumnValues::Json(mssql_tds::datatypes::sql_json::SqlJson::from(
+                            "true".to_string(),
+                        )),
+                        ColumnValues::Json(mssql_tds::datatypes::sql_json::SqlJson::from(
+                            "null".to_string(),
+                        )),
+                        ColumnValues::Json(mssql_tds::datatypes::sql_json::SqlJson::from(
+                            "not JSON".to_string(),
+                        )),
+                    ] {
+                        let row = rows.next().unwrap().unwrap();
+                        assert_eq!(
+                            row.plans[0]
+                                .extract_value(
+                                    row.batch.column(0).as_ref(),
+                                    row.row_idx,
+                                    &row.dest_metadata[0]
+                                )
+                                .unwrap(),
+                            expected
+                        );
+                    }
+                    assert!(rows.next().is_none());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn json_arrow_reader_keeps_later_logical_annotations() {
+        Python::attach(|py| {
+            let globals = pyo3::types::PyDict::new(py);
+            globals
+                .set_item("pa", py.import("pyarrow").unwrap())
+                .unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    "schema = pa.schema([('doc', pa.string())])\n\
+                     first = pa.record_batch([pa.array(['{}'])], schema=schema)\n\
+                     tagged_schema = pa.schema([pa.field('doc', pa.string(), metadata={'ARROW:extension:name':'unknown.extension'})])\n\
+                     tagged = pa.record_batch([pa.array([], type=pa.string())], schema=tagged_schema)\n\
+                     reader = pa.RecordBatchReader.from_batches(schema, [first, tagged])\n"
+                ),
+                Some(&globals), None,
+            ).unwrap();
+            let source = globals.get_item("reader").unwrap().unwrap();
+            let reader = PyCoreCursor::resolve_arrow_reader(&source).unwrap();
+            let mut rows = json_arrow_rows(reader);
+            assert!(rows.next().unwrap().is_ok());
+            assert!(
+                rows.next().is_some_and(|row| row.is_err()),
+                "later annotations were erased"
+            );
+        });
+    }
+
+    #[test]
+    fn json_arrow_import_validates_empty_batch_annotations_and_physical_drift() {
+        Python::attach(|py| {
+            let globals = pyo3::types::PyDict::new(py);
+            globals
+                .set_item("pa", py.import("pyarrow").unwrap())
+                .unwrap();
+            py.run(
+                pyo3::ffi::c_str!(
+                    "schema = pa.schema([('doc', pa.string())])\n\
+                 first = pa.record_batch([pa.array(['{}'])], schema=schema)\n"
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            for fields in [
+                "[pa.field('doc', pa.string(), metadata={'ARROW:extension:name': 'unknown.extension'})]",
+                "[pa.field('doc', pa.string(), metadata={'ARROW:extension:metadata': 'bad'})]",
+                "[pa.field('doc', pa.int32())]",
+                "[pa.field('renamed', pa.string())]",
+                "[]",
+            ] {
+                let code = std::ffi::CString::new(format!(
+                    "later_schema = pa.schema({fields})\n\
+                     later = pa.record_batch([pa.array([], type=f.type) for f in later_schema], schema=later_schema)\n\
+                     batches = iter([first, later])\n\
+                     reader = type('Reader', (), {{'schema': schema, 'read_next_batch': lambda self: next(batches)}})()\n"
+                )).unwrap();
+                py.run(&code, Some(&globals), None).unwrap();
+                let reader = globals.get_item("reader").unwrap().unwrap().unbind();
+                let mut rows = json_arrow_rows(reader);
+                assert!(rows.next().unwrap().is_ok());
+                assert!(rows.next().unwrap().is_err(), "{fields}");
+                assert!(rows.next().is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn arrow_batch_import_error_is_not_eof() {
+        Python::attach(|py| {
+            let reader = py
+                .eval(
+                    pyo3::ffi::c_str!(
+                        "type('Reader', (), {'read_next_batch': lambda self: type('BadBatch', (), {'_export_to_c': lambda *args: (_ for _ in ()).throw(ValueError('batch import failed'))})()})()"
+                    ),
+                    None,
+                    None,
+                )
+                .unwrap()
+                .unbind();
+            let mut rows = super::ArrowRowIter::new(
+                reader,
+                std::sync::Arc::new(Vec::new()),
+                std::sync::Arc::new(Vec::new()),
+                std::sync::Arc::new(arrow::datatypes::Schema::empty()),
+            );
+            let error = rows
+                .next()
+                .expect("import error was treated as EOF")
+                .err()
+                .unwrap();
+            assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            assert!(error.to_string().contains("batch import failed"));
+            assert!(rows.next().is_none());
+        });
+    }
+
+    #[test]
+    fn arrow_source_error_is_not_eof() {
+        Python::attach(|py| {
+            let reader = py.eval(
+                pyo3::ffi::c_str!("type('Reader', (), {'read_next_batch': lambda self: (_ for _ in ()).throw(ValueError('producer failed'))})()"),
+                None, None,
+            ).unwrap().unbind();
+            let mut rows = super::ArrowRowIter::new(
+                reader,
+                std::sync::Arc::new(Vec::new()),
+                std::sync::Arc::new(Vec::new()),
+                std::sync::Arc::new(arrow::datatypes::Schema::empty()),
+            );
+            let error = rows
+                .next()
+                .expect("producer error was treated as EOF")
+                .err()
+                .unwrap();
+            assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            assert!(error.to_string().contains("producer failed"));
+            assert!(rows.next().is_none());
+        });
+    }
 
     #[test]
     fn datetimeoffset_lower_bound_overflow_is_reported() {

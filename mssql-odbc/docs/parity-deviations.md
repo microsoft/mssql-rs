@@ -1597,3 +1597,42 @@ msodbcsql build is measured.
     and a CP932 locale would close it. Chosen by the change author for
     [AB#49106](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/49106);
     maintainer sign-off is pending review.
+
+46. **Setting isolation while a driver-begun transaction is open reopens it
+    under the new level.** In manual-commit mode that empty transaction is open
+    after the autocommit OFF switch and, with `SQL_COPT_SS_AUTOBEGINTXN`, after
+    every `SQLEndTran`. msodbcsql (`sqlcmisc.cpp`, `SQL_ATTR_TXN_ISOLATION`)
+    sends only the SET inside it; for SNAPSHOT, SQL Server accepts the SET and
+    then fails the next data access with 3951 (`42000`). This driver's
+    `set_txn_isolation` rolls the empty transaction back, sends the SET, and
+    begins again, so the next statement succeeds. The four ODBC-standard levels
+    behave the same on both drivers. The deviation predates the `SQLEndTran`
+    fold, via the autocommit switch; the fold makes it reachable after every
+    `SQLEndTran`.
+
+    **Evidence level: measured.** msodbcsql 18.07.0001 against SQL Server 2022
+    with `ALLOW_SNAPSHOT_ISOLATION ON`: autocommit OFF, SNAPSHOT, then `SELECT`
+    returns `42000`/3951 there and succeeds here; the same after an insert and
+    `SQLEndTran(SQL_COMMIT)`. Not in e2e, which cannot assume a
+    snapshot-enabled database. Recorded by user decision for
+    [AB#50902](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50902);
+    maintainer sign-off is pending review.
+
+47. **A commit or rollback that loses the connection reports `08007`;
+    msodbcsql reports `08S01`.** This covers `SQLEndTran`, and enabling
+    `SQL_ATTR_AUTOCOMMIT` while the application's transaction is open.
+    msodbcsql has no `08007` resource. Its request fails in the network
+    layer, which posts `IDS_08_S01` (`tds/TdsSend.cpp:1246`,
+    `tds/Parse.cpp:1449`). ODBC defines `08007` as a connection failure
+    during a transaction, so it tells the application that the transaction's
+    outcome is unknown; `08S01` does not.
+
+    **Evidence level: measured.** Windows msodbcsql 18.07.0001 against SQL
+    Server 2022 (`16.0.1220.3`), `ConnectRetryCount=0`, after the session was
+    `KILL`ed from another connection: commit, rollback, and enabling
+    autocommit each returned `08S01` there and `08007` here.
+    `failed_autocommit_commit_does_not_strand_the_local_transaction_flag`
+    (`mssql-odbc/src/api/txn.rs`) pins this driver's state. Retained
+    pre-existing behaviour by the change author for
+    [AB#50903](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50903);
+    maintainer sign-off is pending review.
