@@ -770,6 +770,13 @@ impl BulkCopyColumnMetadata {
         let mut incoming = self.clone();
         match input {
             VectorBulkInput::Native(base_type) => {
+                let maximum = base_type.max_dimensions();
+                if dimensions > usize::from(maximum) {
+                    return Err(crate::error::Error::UsageError(format!(
+                        "Vector column '{}' has {dimensions} dimensions, but incoming {base_type:?} supports at most {maximum}",
+                        self.column_name
+                    )));
+                }
                 let length =
                     (VECTOR_HEADER_SIZE + dimensions * base_type.element_size_bytes()) as i32;
                 incoming.scale = base_type as u8;
@@ -1619,6 +1626,19 @@ mod tests {
             .with_length(length, TypeLength::Variable(length))
             .with_scale(1)
             .with_nullable(false)
+    }
+
+    #[test]
+    fn vector_bulk_input_rejects_dimensions_over_source_limit() {
+        use crate::datatypes::sqldatatypes::VectorBaseType;
+        let destination = float16_vector_meta(3000);
+        assert_eq!(destination.vector_dimensions().unwrap(), 3000);
+        let error = destination
+            .with_vector_bulk_input(VectorBulkInput::Native(VectorBaseType::Float32))
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::error::Error::UsageError(message) if message.contains("1998"))
+        );
     }
 
     #[test]

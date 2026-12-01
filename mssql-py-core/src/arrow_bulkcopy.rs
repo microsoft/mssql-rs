@@ -179,9 +179,19 @@ pub fn build_column_plans(
             let kind = match kind {
                 // Tagged Arrow vectors are sent with their source base type and
                 // SQL Server converts them; untagged ones use the destination's.
-                ColumnPlanKind::Vector { base_type } => ColumnPlanKind::Vector {
-                    base_type: arrow_vector_base_type(field)?.unwrap_or(base_type),
-                },
+                ColumnPlanKind::Vector { base_type } => {
+                    let incoming = arrow_vector_base_type(field)?.unwrap_or(base_type);
+                    if incoming != base_type {
+                        dest_meta.with_vector_bulk_input(
+                            mssql_tds::datatypes::bulk_copy_metadata::VectorBulkInput::Native(
+                                incoming,
+                            ),
+                        )?;
+                    }
+                    ColumnPlanKind::Vector {
+                        base_type: incoming,
+                    }
+                }
                 other => other,
             };
             Ok(ColumnPlan {
@@ -1022,6 +1032,16 @@ mod tests {
             &mappings,
         )
         .map(|mut plans| plans.remove(0))
+    }
+
+    #[test]
+    fn vector_plan_rejects_dimensions_over_tagged_source_limit() {
+        let dest = vector_dest(VectorBaseType::Float16, 3000);
+        assert!(vector_plan(&dest, 3000, Some("float16")).is_ok());
+        assert!(matches!(
+            vector_plan(&dest, 3000, Some("float32")),
+            Err(Error::UsageError(message)) if message.contains("1998")
+        ));
     }
 
     #[test]

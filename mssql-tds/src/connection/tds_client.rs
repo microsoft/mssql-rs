@@ -3454,7 +3454,7 @@ impl TdsClient {
     /// Discards an incomplete write without TLS shutdown, including on later close.
     /// A completed send failure has already marked the transport dead and retains
     /// its recovery policy; interrupting a still-live send disables recovery.
-    fn retire_without_writing(&mut self) {
+    pub(super) fn retire_without_writing(&mut self) {
         if !self.transport.connection_known_dead() {
             self.recovery_context.session_recovery_negotiated = false;
         }
@@ -10098,6 +10098,7 @@ impl TdsClient {
                 name,
             }),
             options.into(),
+            None,
         )
         .await
     }
@@ -10162,6 +10163,7 @@ impl TdsClient {
                 create_txn_params,
             },
             options.into(),
+            None,
         )
         .await
     }
@@ -10201,15 +10203,24 @@ impl TdsClient {
                 create_txn_params,
             },
             options.into(),
+            None,
         )
         .await
     }
 
-    async fn execute_transaction_request(
+    pub(super) async fn execute_transaction_request(
         &mut self,
         transaction_params: TransactionManagementType,
         options: ExecuteOptions<'_>,
+        operation_deadline: Option<Instant>,
     ) -> TdsResult<()> {
+        if self.command_is_busy() {
+            return Err(UsageError(
+                "Cannot execute a transaction request while another batch is executing."
+                    .to_string(),
+            ));
+        }
+        Self::bulk_copy_time_remaining(operation_deadline)?;
         let ExecuteOptions {
             timeout,
             cancel,
@@ -10221,7 +10232,8 @@ impl TdsClient {
         self.begin_command();
         let reconnect_elapsed = if matches!(transaction_params, TransactionManagementType::Begin(_))
         {
-            self.check_and_reconnect(timeout, cancel).await?
+            self.check_connection(timeout, cancel, true, operation_deadline)
+                .await?
         } else {
             if self.is_connection_dead() {
                 return Err(crate::error::Error::ConnectionClosed(
@@ -10231,7 +10243,8 @@ impl TdsClient {
             Duration::ZERO
         };
         let resolved = Self::deduct_timeout(timeout, reconnect_elapsed).into_timeout()?;
-        self.remaining_request_timeout = resolved.duration();
+        self.remaining_request_timeout =
+            Self::bulk_copy_time_remaining(operation_deadline)?.or(resolved.duration());
         self.cancel_handle = cancel.map(|handle| handle.child_handle());
         let prior_conversion_loss = matches!(
             transaction_params,
@@ -10248,11 +10261,16 @@ impl TdsClient {
                 resolved.seconds(),
                 cancel,
             );
+            packet_writer.set_operation_deadline(operation_deadline);
             let sent = transaction.serialize(&mut packet_writer).await;
             let message = packet_writer.suspend();
             drop(transaction);
             self.finish_send(sent, message).await?;
-            if let Some(start) = send_started {
+            if let Some(deadline) = operation_deadline {
+                self.remaining_request_timeout = Some(
+                    deadline.saturating_duration_since(tokio::time::Instant::now().into_std()),
+                );
+            } else if let Some(start) = send_started {
                 self.update_remaining_timeout(start);
             }
             self.consume_transaction_response().await
@@ -24248,6 +24266,36 @@ mod tests {
                 "{operation}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bulk_transaction_requests_use_subsecond_response_deadline() {
+        let transport = TestTransport::with_tokens(vec![done_no_more(), done_no_more()]);
+        let timeouts = Arc::clone(&transport.receive_timeouts);
+        let mut client = create_test_client_with_transport(transport);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        for request in [
+            TransactionManagementType::Begin(CreateTxnParams {
+                level: TransactionIsolationLevel::ReadCommitted,
+                name: None,
+            }),
+            TransactionManagementType::Commit {
+                name: None,
+                create_txn_params: None,
+            },
+        ] {
+            client
+                .execute_transaction_request(request, ().into(), Some(deadline))
+                .await
+                .unwrap();
+        }
+        let timeouts = timeouts.lock().unwrap();
+        assert_eq!(timeouts.len(), 2);
+        assert!(
+            timeouts.iter().all(|timeout| timeout
+                .is_some_and(|remaining| remaining > Duration::ZERO
+                    && remaining <= Duration::from_millis(200)))
+        );
     }
 
     #[tokio::test]

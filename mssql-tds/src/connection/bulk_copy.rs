@@ -69,7 +69,9 @@ use crate::error::SqlInfoMessage;
 use crate::error::bulk_copy_errors::{
     BulkCopyAttentionTimeoutError, BulkCopyError, BulkCopyTimeoutError,
 };
-use crate::message::transaction_management::TransactionIsolationLevel;
+use crate::message::transaction_management::{
+    CreateTxnParams, TransactionIsolationLevel, TransactionManagementType,
+};
 use crate::sql_identifier::parse_bulk_copy_target_identifier;
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -1158,7 +1160,8 @@ impl<'a> BulkCopy<'a> {
         let mut accumulated_cp_loss = false;
 
         loop {
-            if rows.peek().is_none() {
+            let at_eof = rows.peek().is_none();
+            if at_eof && !started_early {
                 break;
             }
 
@@ -1187,6 +1190,7 @@ impl<'a> BulkCopy<'a> {
                     .await
                     .unwrap_or(false);
                 state.mark_attention_sent();
+                self.client.extend_info_messages(accumulated_info);
                 if ack_received {
                     state.mark_attention_received();
                     return Err(timeout_error());
@@ -1196,10 +1200,18 @@ impl<'a> BulkCopy<'a> {
                     BulkCopyAttentionTimeoutError::new(true),
                 )));
             }
+            if at_eof {
+                break;
+            }
 
             // Create a batch iterator that yields up to batch_size rows
             // The take() adaptor just sets an upper bound, but the actual iteration ends when the input is finished.
             let batch_iter = (&mut rows).take(batch_size);
+            let operation_deadline = self
+                .timeout_state
+                .as_ref()
+                .filter(|_| started_early)
+                .and_then(BulkCopyTimeoutState::deadline);
 
             // ═══════════════════════════════════════════════════════════════════
             // BEGIN TRANSACTION: Start internal transaction before each batch
@@ -1209,11 +1221,26 @@ impl<'a> BulkCopy<'a> {
             if use_internal_transaction {
                 let result = self
                     .client
-                    .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+                    .execute_transaction_request(
+                        TransactionManagementType::Begin(CreateTxnParams {
+                            level: TransactionIsolationLevel::ReadCommitted,
+                            name: None,
+                        }),
+                        ().into(),
+                        operation_deadline,
+                    )
                     .await;
                 self.client
                     .set_code_page_conversion_loss(accumulated_cp_loss);
-                result?;
+                if let Err(error) = result {
+                    if operation_deadline.is_some() {
+                        accumulated_info.extend(self.client.take_info_messages());
+                        self.rollback_internal_batch(operation_deadline).await;
+                        let _ = self.client.take_info_messages();
+                    }
+                    self.client.extend_info_messages(accumulated_info);
+                    return Err(error);
+                }
             }
 
             // Execute streaming bulk load with zero-copy path
@@ -1224,10 +1251,7 @@ impl<'a> BulkCopy<'a> {
                     dest_column_metadata.clone(),
                     self.options.clone(),
                     timeout_sec,
-                    self.timeout_state
-                        .as_ref()
-                        .filter(|_| started_early)
-                        .and_then(BulkCopyTimeoutState::deadline),
+                    operation_deadline,
                     None,
                     batch_iter,
                     resolved_mappings,
@@ -1249,11 +1273,23 @@ impl<'a> BulkCopy<'a> {
                     // This mirrors .NET SqlBulkCopy.CommitTransaction() behavior
                     // ═══════════════════════════════════════════════════════════
                     let commit_result = if use_internal_transaction {
-                        self.client.commit_transaction(None, None).await
+                        self.client
+                            .execute_transaction_request(
+                                TransactionManagementType::Commit {
+                                    name: None,
+                                    create_txn_params: None,
+                                },
+                                ().into(),
+                                operation_deadline,
+                            )
+                            .await
                     } else {
                         Ok(())
                     };
                     if let Err(e) = commit_result {
+                        if operation_deadline.is_some() {
+                            self.rollback_internal_batch(operation_deadline).await;
+                        }
                         // The commit itself failed. Restore the INFO accumulated up to
                         // and including this batch before propagating the error, so it
                         // stays retrievable via `client.info_messages()` — consistent
@@ -1281,9 +1317,8 @@ impl<'a> BulkCopy<'a> {
                     // This mirrors .NET SqlBulkCopy.AbortTransaction() behavior
                     // Note: Only rollback if we have an active internal transaction
                     // ═══════════════════════════════════════════════════════════
-                    if use_internal_transaction && self.client.has_active_transaction() {
-                        // Attempt rollback, but don't mask the original error
-                        let _ = self.client.rollback_transaction(None, None).await;
+                    if use_internal_transaction {
+                        self.rollback_internal_batch(operation_deadline).await;
                     }
 
                     // Restore the INFO accumulated up to the failure so a mid-stream
@@ -1348,6 +1383,31 @@ impl<'a> BulkCopy<'a> {
         self.timeout_state
             .as_ref()
             .is_some_and(|state| state.is_expired())
+    }
+
+    async fn rollback_internal_batch(&mut self, operation_deadline: Option<Instant>) {
+        if !self.client.has_active_transaction() {
+            return;
+        }
+        let cleanup_deadline = operation_deadline
+            .map(|_| Instant::now() + Duration::from_secs(ATTENTION_TIMEOUT_SECONDS));
+        let result = self
+            .client
+            .execute_transaction_request(
+                TransactionManagementType::Rollback {
+                    name: None,
+                    create_txn_params: None,
+                },
+                ().into(),
+                cleanup_deadline,
+            )
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "Internal bulk-copy rollback failed");
+            if cleanup_deadline.is_some() {
+                self.client.retire_without_writing();
+            }
+        }
     }
 
     /// Get the remaining timeout in milliseconds.
@@ -1591,13 +1651,26 @@ mod tests {
 
     #[tokio::test]
     async fn started_timeout_between_batches_leaves_connection_usable() {
+        assert_started_timeout_after_batch(false).await;
+    }
+
+    #[tokio::test]
+    async fn started_timeout_checks_slow_eof_after_completed_batch() {
+        assert_started_timeout_after_batch(true).await;
+    }
+
+    async fn assert_started_timeout_after_batch(eof: bool) {
         use crate::datatypes::bulk_copy_metadata::TypeLength;
         use crate::datatypes::sqldatatypes::TdsDataType;
-        use crate::test_client_support::{done_no_more, tds_client_from_tokens};
+        use crate::test_client_support::{done_no_more, info, tds_client_from_tokens};
         use crate::token::tokens::SqlCollation;
 
-        let mut client =
-            tds_client_from_tokens(vec![done_no_more(), done_no_more(), done_no_more()]);
+        let mut client = tds_client_from_tokens(vec![
+            done_no_more(),
+            info(50001, 0, "first batch"),
+            done_no_more(),
+            done_no_more(),
+        ]);
         let mut bulk_copy = BulkCopy::new(&mut client, "#bulk_deadline")
             .batch_size(1)
             .timeout(Duration::from_secs(1));
@@ -1612,11 +1685,14 @@ mod tests {
                 }),
         ]);
         bulk_copy.start_timeout();
-        let rows = (0..2).map(|row| {
-            if row == 1 {
+        let mut first = true;
+        let rows = std::iter::from_fn(|| {
+            if std::mem::take(&mut first) {
+                Some(LossyTextRow)
+            } else {
                 std::thread::sleep(Duration::from_millis(1100));
+                (!eof).then_some(LossyTextRow)
             }
-            LossyTextRow
         });
         let result = bulk_copy.write_to_server_zerocopy(rows).await;
         drop(bulk_copy);
@@ -1625,6 +1701,8 @@ mod tests {
             Err(Error::BulkCopyError(BulkCopyError::Timeout(error))) if error.rows_copied == 1
         ));
         assert!(!client.is_connection_dead());
+        assert_eq!(client.info_messages().len(), 1);
+        assert_eq!(client.info_messages()[0].message, "first batch");
         client
             .execute(
                 "SELECT 1".to_string(),
