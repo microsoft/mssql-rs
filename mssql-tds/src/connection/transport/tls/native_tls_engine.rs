@@ -17,6 +17,7 @@ use tokio_native_tls::TlsStream;
 use tracing::{debug, error, info};
 
 use super::{TlsConnectParams, TlsEngine};
+use crate::connection::connect_stage;
 use crate::connection::transport::certificate_validator;
 use crate::connection::transport::network_transport::Stream;
 use crate::core::{TDS_8_ALPN_PROTOCOL, TdsResult};
@@ -109,6 +110,28 @@ impl TlsEngine for NativeTlsEngine {
                     }
                 }
 
+                // For a diagnostic connection: the certificate the server
+                // presented, whether or not the stack validated it. The stage
+                // is disabled, and the certificate not fetched, unless
+                // something listens.
+                let certificate_stage = connect_stage::certificate_stage(
+                    params.host_name,
+                    !params.validation.accept_invalid_certs,
+                    !params.validation.accept_invalid_hostnames,
+                );
+                let diagnosing = !certificate_stage.is_disabled();
+                if diagnosing
+                    && params.server_certificate_path.is_none()
+                    && let Some(der) = stream
+                        .get_ref()
+                        .peer_certificate()
+                        .ok()
+                        .flatten()
+                        .and_then(|certificate| certificate.to_der().ok())
+                {
+                    connect_stage::record_certificate(&certificate_stage, params.host_name, &der);
+                }
+
                 if let Some(cert_path) = params.server_certificate_path {
                     info!("Validating server certificate using: {cert_path:?}",);
 
@@ -120,6 +143,13 @@ impl TlsEngine for NativeTlsEngine {
 
                     let server_cert_der =
                         peer_cert.to_der().map_err(crate::error::Error::TlsError)?;
+
+                    // Recorded before the comparison, so a mismatch has it.
+                    connect_stage::record_certificate(
+                        &certificate_stage,
+                        params.host_name,
+                        &server_cert_der,
+                    );
 
                     certificate_validator::validate_server_certificate(
                         cert_path,

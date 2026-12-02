@@ -99,6 +99,34 @@ reported as given to `-S`.
 
 An explicitly empty `-H` remains empty, distinct from an omitted workstation
 name; callers preserve that distinction with `workstation_name_source`.
+
+A data source (`-D`, Linux and macOS) can also supply `ServerSPN`,
+`AttachDBFileName`, `ServerCertificate` (sqlcmd's `-J` is the same setting),
+`Failover_Partner`, `IpAddressPreference` and `TransparentNetworkIPResolution`.
+They are part of the request (`server_spn`, `attach_db_file`,
+`server_certificate`, `failover_partner`, `ip_address_preference` and
+`transparent_network_ip_resolution`, each with its `*_source`), appended to the
+C request struct like the options above. The diagnostic client applies the
+first three and `ip_address_preference` as the driver does (its SPN for
+Kerberos, the database file in its login, the certificate file it must match,
+the order it tries addresses in); without them it keeps its own defaults.
+`Failover_Partner` and `TransparentNetworkIPResolution` are reported but not
+modeled: `mssql-tds` does not fail over to a partner, and omits
+TransparentNetworkIPResolution on purpose (`mssql-odbc` parity decision 35), so
+a limitation says the diagnostic client's evidence differs from the driver's,
+which honors both in sqlcmd's own connection. File paths (`AttachDBFileName`,
+`ServerCertificate`) are shown as `file-1`, `file-2` unless `--local-detail` is
+given. The text report's depth line names each (`; SPN <spn>`,
+`; database file <file>`, `; server certificate file <file>`,
+`; failover partner <name>`, `; IP address preference <value>`,
+`; transparent network IP resolution enabled|disabled`); the JSON `target`
+carries `serverSpn`, `attachDbFile`, `serverCertificate`, `failoverPartner`,
+`ipAddressPreference` and `transparentNetworkIpResolution`, left out when not
+given, and connection input's `sources` their origins.
+`RegPrecedence` and `ClientCertificate` remain refused by native diagnosis,
+as approved release exceptions: `RegPrecedence=Yes` lets data source keywords
+override sqlcmd's own connection settings, which diagnose does not reproduce;
+`mssql-tds` has no client-certificate (mutual TLS) support.
 ODBC error-chain entries retain nonzero signed native codes as `nativeError`;
 `number` remains the unsigned SQL Server number when available. The clock
 offset uses the minimal query's midpoint derived from callback entry and its

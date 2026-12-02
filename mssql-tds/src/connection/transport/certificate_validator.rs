@@ -158,9 +158,199 @@ pub fn validate_server_certificate(user_cert_path: &Path, server_cert_der: &[u8]
     Ok(())
 }
 
+/// What a server certificate says about itself, for a diagnostic report: who
+/// it names and when it is valid. Nothing here is a secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CertificateSummary {
+    /// The subject's distinguished name.
+    pub(crate) subject: String,
+    /// The subject's common name, which names the host only when the
+    /// certificate has no subject alternative name.
+    common_name: Option<String>,
+    /// The DNS names of the subject alternative name.
+    pub(crate) dns_names: Vec<String>,
+    /// The IP addresses of the subject alternative name.
+    pub(crate) ip_addresses: Vec<std::net::IpAddr>,
+    /// The start of the validity, in seconds since the Unix epoch.
+    pub(crate) not_before: i64,
+    /// The end of the validity, in seconds since the Unix epoch.
+    pub(crate) not_after: i64,
+}
+
+impl CertificateSummary {
+    /// Reads a DER certificate; `None` when it does not parse.
+    pub(crate) fn from_der(der: &[u8]) -> Option<Self> {
+        use x509_parser::prelude::*;
+
+        let (_, cert) = X509Certificate::from_der(der).ok()?;
+        let mut dns_names = Vec::new();
+        let mut ip_addresses = Vec::new();
+        if let Ok(Some(san)) = cert.subject_alternative_name() {
+            for name in &san.value.general_names {
+                match name {
+                    GeneralName::DNSName(name) => dns_names.push((*name).to_string()),
+                    GeneralName::IPAddress(bytes) => match bytes.len() {
+                        4 => {
+                            let octets: [u8; 4] = (*bytes).try_into().ok()?;
+                            ip_addresses.push(std::net::IpAddr::from(octets));
+                        }
+                        16 => {
+                            let octets: [u8; 16] = (*bytes).try_into().ok()?;
+                            ip_addresses.push(std::net::IpAddr::from(octets));
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+        let common_name = cert
+            .subject()
+            .iter_common_name()
+            .next()
+            .and_then(|name| name.as_str().ok())
+            .map(str::to_string);
+        Some(Self {
+            subject: cert.subject().to_string(),
+            common_name,
+            dns_names,
+            ip_addresses,
+            not_before: cert.validity().not_before.timestamp(),
+            not_after: cert.validity().not_after.timestamp(),
+        })
+    }
+
+    /// Whether the certificate names `host`: an IP address by its subject
+    /// alternative name; a DNS name by it, a wildcard standing for exactly one
+    /// leading label, or by the common name when there is no subject
+    /// alternative name (RFC 6125).
+    pub(crate) fn names(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.');
+        if let Ok(address) = host.parse::<std::net::IpAddr>() {
+            return self.ip_addresses.contains(&address);
+        }
+        if self.dns_names.is_empty() && self.ip_addresses.is_empty() {
+            return self
+                .common_name
+                .as_deref()
+                .is_some_and(|name| dns_name_matches(name, host));
+        }
+        self.dns_names
+            .iter()
+            .any(|name| dns_name_matches(name, host))
+    }
+}
+
+/// Whether a certificate's DNS `pattern` matches `host`, ignoring case. A
+/// pattern `*.example.com` matches one label before `example.com`, no more
+/// and no fewer.
+fn dns_name_matches(pattern: &str, host: &str) -> bool {
+    let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
+    match pattern.strip_prefix("*.") {
+        Some(rest) => host
+            .split_once('.')
+            .is_some_and(|(label, tail)| !label.is_empty() && tail == rest),
+        None => pattern == host,
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A test-only EC certificate: subject `O=Contoso Test, CN=db01.contoso.com`,
+    /// valid 2020-01-01 to 2030-01-01, with the subject alternative names
+    /// `db01.contoso.com`, `*.wild.example.net` and `10.1.2.3`. Its private key
+    /// was discarded.
+    pub(crate) const TEST_CERTIFICATE: &[u8] = &[
+        0x30, 0x82, 0x01, 0x8e, 0x30, 0x82, 0x01, 0x33, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x02,
+        0x12, 0x67, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30,
+        0x32, 0x31, 0x15, 0x30, 0x13, 0x06, 0x03, 0x55, 0x04, 0x0a, 0x0c, 0x0c, 0x43, 0x6f, 0x6e,
+        0x74, 0x6f, 0x73, 0x6f, 0x20, 0x54, 0x65, 0x73, 0x74, 0x31, 0x19, 0x30, 0x17, 0x06, 0x03,
+        0x55, 0x04, 0x03, 0x0c, 0x10, 0x64, 0x62, 0x30, 0x31, 0x2e, 0x63, 0x6f, 0x6e, 0x74, 0x6f,
+        0x73, 0x6f, 0x2e, 0x63, 0x6f, 0x6d, 0x30, 0x1e, 0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30,
+        0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x17, 0x0d, 0x33, 0x30, 0x30, 0x31, 0x30,
+        0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x30, 0x32, 0x31, 0x15, 0x30, 0x13, 0x06,
+        0x03, 0x55, 0x04, 0x0a, 0x0c, 0x0c, 0x43, 0x6f, 0x6e, 0x74, 0x6f, 0x73, 0x6f, 0x20, 0x54,
+        0x65, 0x73, 0x74, 0x31, 0x19, 0x30, 0x17, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x10, 0x64,
+        0x62, 0x30, 0x31, 0x2e, 0x63, 0x6f, 0x6e, 0x74, 0x6f, 0x73, 0x6f, 0x2e, 0x63, 0x6f, 0x6d,
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0x8a, 0xde, 0xa9,
+        0xc7, 0x29, 0xbd, 0x84, 0xf0, 0xba, 0x9f, 0xd7, 0x47, 0x17, 0x8d, 0x62, 0x75, 0x5f, 0xbf,
+        0xcb, 0x79, 0xb5, 0xd2, 0xaf, 0x08, 0x81, 0x17, 0xb8, 0x3e, 0xc5, 0x9f, 0x04, 0x53, 0xdf,
+        0x6f, 0xee, 0x9c, 0x5e, 0xda, 0x94, 0xc3, 0x80, 0x76, 0x31, 0x1d, 0x55, 0x24, 0xdd, 0x3d,
+        0x44, 0x9d, 0x1d, 0x40, 0xef, 0x3c, 0xb2, 0xeb, 0x09, 0xa6, 0x59, 0xe7, 0x0c, 0x60, 0x64,
+        0x20, 0xa3, 0x39, 0x30, 0x37, 0x30, 0x35, 0x06, 0x03, 0x55, 0x1d, 0x11, 0x04, 0x2e, 0x30,
+        0x2c, 0x82, 0x10, 0x64, 0x62, 0x30, 0x31, 0x2e, 0x63, 0x6f, 0x6e, 0x74, 0x6f, 0x73, 0x6f,
+        0x2e, 0x63, 0x6f, 0x6d, 0x82, 0x12, 0x2a, 0x2e, 0x77, 0x69, 0x6c, 0x64, 0x2e, 0x65, 0x78,
+        0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x6e, 0x65, 0x74, 0x87, 0x04, 0x0a, 0x01, 0x02, 0x03,
+        0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x49, 0x00,
+        0x30, 0x46, 0x02, 0x21, 0x00, 0x90, 0x19, 0xb1, 0xd5, 0xfe, 0xaf, 0x0c, 0x54, 0x76, 0xf3,
+        0x64, 0x71, 0xc9, 0x43, 0x9d, 0xb5, 0xcd, 0x64, 0x9f, 0x5a, 0x5e, 0x71, 0x2b, 0x96, 0x80,
+        0xc0, 0x22, 0xf6, 0x5e, 0x13, 0x39, 0x8c, 0x02, 0x21, 0x00, 0xaf, 0xf1, 0x86, 0xda, 0xaa,
+        0xc3, 0xb7, 0xa8, 0xb8, 0x43, 0xfa, 0xf2, 0x88, 0x72, 0xe0, 0x2d, 0x72, 0xcf, 0xce, 0xa8,
+        0x25, 0x54, 0x7b, 0x8e, 0x79, 0x8b, 0x41, 0xbe, 0xdd, 0x43, 0x93, 0x58,
+    ];
+
+    #[test]
+    fn a_certificate_is_summarized_with_its_names_and_validity() {
+        let summary = CertificateSummary::from_der(TEST_CERTIFICATE).unwrap();
+        assert!(
+            summary.subject.contains("CN=db01.contoso.com"),
+            "{summary:?}"
+        );
+        assert!(summary.subject.contains("O=Contoso Test"), "{summary:?}");
+        assert_eq!(
+            summary.dns_names,
+            ["db01.contoso.com", "*.wild.example.net"]
+        );
+        assert_eq!(
+            summary.ip_addresses,
+            ["10.1.2.3".parse::<std::net::IpAddr>().unwrap()]
+        );
+        // 2020-01-01T00:00:00Z and 2030-01-01T00:00:00Z.
+        assert_eq!(summary.not_before, 1_577_836_800);
+        assert_eq!(summary.not_after, 1_893_456_000);
+        assert!(CertificateSummary::from_der(b"not a certificate").is_none());
+    }
+
+    #[test]
+    fn a_certificate_names_its_hosts_by_san_wildcard_and_address() {
+        let summary = CertificateSummary::from_der(TEST_CERTIFICATE).unwrap();
+        for named in [
+            "db01.contoso.com",
+            "DB01.Contoso.COM",
+            "db01.contoso.com.",
+            "a.wild.example.net",
+            "10.1.2.3",
+        ] {
+            assert!(summary.names(named), "{named}");
+        }
+        for other in [
+            "db02.contoso.com",
+            "contoso.com",
+            "wild.example.net",
+            "a.b.wild.example.net",
+            "10.1.2.4",
+            "",
+        ] {
+            assert!(!summary.names(other), "{other}");
+        }
+    }
+
+    /// Without a subject alternative name the common name names the host; with
+    /// one it does not (RFC 6125).
+    #[test]
+    fn the_common_name_names_a_host_only_without_a_san() {
+        let mut summary = CertificateSummary::from_der(TEST_CERTIFICATE).unwrap();
+        summary.dns_names.clear();
+        summary.ip_addresses.clear();
+        assert!(summary.names("db01.contoso.com"));
+        assert!(!summary.names("db02.contoso.com"));
+        summary.dns_names.push("other.contoso.com".to_string());
+        assert!(!summary.names("db01.contoso.com"));
+    }
 
     #[test]
     fn test_constant_time_compare_equal() {

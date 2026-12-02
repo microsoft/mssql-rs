@@ -76,14 +76,16 @@ pub const PRELOGIN: &str = "prelogin";
 pub const TLS: &str = "tls";
 
 /// LOGIN7 and the server's response, up to a successful login. Fields:
-/// [`REDIRECTED`] when the server routed the login elsewhere; [`SPN`] with
-/// integrated authentication; on failure [`OS_ERROR`] and [`ERROR`].
+/// [`REDIRECTED`] when the server routed the login elsewhere, with [`HOST`]
+/// and [`PORT`] naming where it sent the client; [`SPN`] with integrated
+/// authentication; on failure [`OS_ERROR`] and [`ERROR`].
 pub const LOGIN: &str = "login";
 
 /// The field the login stage records, as `true`, when the server ended the
 /// login with a routing redirect: the client then connects again to the
 /// server it names, so the stage ended without failing. It closes without
-/// [`OK`].
+/// [`OK`]. The stage's [`HOST`] and [`PORT`] are then the server and port
+/// the redirect names, not the ones the login was sent to.
 pub const REDIRECTED: &str = "redirected";
 
 /// The field a stage records when it ends: `true` when it succeeded, `false`
@@ -228,6 +230,87 @@ pub(crate) fn record_error(stage: &tracing::Span, error: &crate::error::Error) {
     }
     stage.record(ERROR, tracing::field::display(error));
     stage.record(OK, false);
+}
+
+/// The certificate the server presented in the TLS handshake, as far as the
+/// TLS stack gave it up: recorded after a handshake that completed, whether
+/// the stack validated it or the connection accepted it unvalidated, and when a
+/// pinned certificate (`ServerCertificate`) is compared. A handshake the stack
+/// rejected before it exposed the certificate has no such stage. Fields:
+/// [`SUBJECT`], [`SAN`], [`NOT_BEFORE`] and [`NOT_AFTER`] (the validity, in
+/// seconds since the Unix epoch), [`EXPECTED_NAME`] (the name the certificate
+/// had to carry), [`NAME_MATCHES`] (whether it carries it), [`CHAIN_VALIDATED`]
+/// and [`NAME_VALIDATED`] (whether the TLS stack checked the trust chain and the
+/// name, or the connection accepted any), and [`OK`]: `false` when the
+/// certificate could not be read. It opens and closes at once.
+pub const CERTIFICATE: &str = "certificate";
+/// The certificate's subject distinguished name.
+pub const SUBJECT: &str = "subject";
+/// The DNS names and IP addresses of the certificate's subject alternative
+/// name, comma-separated.
+pub const SAN: &str = "san";
+/// The start of the certificate's validity, in seconds since the Unix epoch.
+pub const NOT_BEFORE: &str = "not_before";
+/// The end of the certificate's validity, in seconds since the Unix epoch.
+pub const NOT_AFTER: &str = "not_after";
+/// The name the certificate had to carry: the server's, or `-F`'s.
+pub const EXPECTED_NAME: &str = "expected_name";
+/// `true` when the certificate names [`EXPECTED_NAME`], whether or not the
+/// connection checked it.
+pub const NAME_MATCHES: &str = "name_matches";
+/// `true` when the TLS stack validated the certificate's trust chain.
+pub const CHAIN_VALIDATED: &str = "chain_validated";
+/// `true` when the TLS stack validated that the certificate names the server.
+pub const NAME_VALIDATED: &str = "name_validated";
+
+/// Opens the `certificate` stage for the certificate the server presents, to
+/// be validated against `expected_name`. Disabled (and so cheap) unless
+/// something listens: check [`tracing::Span::is_disabled`] before fetching the
+/// certificate, then give it to [`record_certificate`].
+pub(crate) fn certificate_stage(
+    expected_name: &str,
+    chain_validated: bool,
+    name_validated: bool,
+) -> tracing::Span {
+    tracing::info_span!(
+        target: TARGET,
+        CERTIFICATE,
+        subject = tracing::field::Empty,
+        san = tracing::field::Empty,
+        not_before = tracing::field::Empty,
+        not_after = tracing::field::Empty,
+        expected_name = %expected_name,
+        name_matches = tracing::field::Empty,
+        chain_validated = chain_validated,
+        name_validated = name_validated,
+        ok = tracing::field::Empty
+    )
+}
+
+/// Records what the DER certificate `der` says on its [`certificate_stage`]
+/// `stage`.
+pub(crate) fn record_certificate(stage: &tracing::Span, expected_name: &str, der: &[u8]) {
+    if stage.is_disabled() {
+        return;
+    }
+    let Some(certificate) =
+        crate::connection::transport::certificate_validator::CertificateSummary::from_der(der)
+    else {
+        stage.record(OK, false);
+        return;
+    };
+    stage.record(SUBJECT, certificate.subject.as_str());
+    let names: Vec<String> = certificate
+        .dns_names
+        .iter()
+        .cloned()
+        .chain(certificate.ip_addresses.iter().map(ToString::to_string))
+        .collect();
+    stage.record(SAN, names.join(", ").as_str());
+    stage.record(NOT_BEFORE, certificate.not_before);
+    stage.record(NOT_AFTER, certificate.not_after);
+    stage.record(NAME_MATCHES, certificate.names(expected_name));
+    stage.record(OK, true);
 }
 
 #[cfg(test)]
@@ -403,5 +486,50 @@ pub(crate) mod tests {
             super::address_list(&[plain, scoped]),
             "10.0.0.1, fe80::1%12"
         );
+    }
+
+    /// The server's certificate is a stage of its own, with what it names and
+    /// when it is valid, and whether the TLS stack checked it; an unreadable
+    /// one fails the stage; and with nothing listening it costs nothing.
+    #[test]
+    fn the_certificate_stage_records_what_the_certificate_says() {
+        use crate::connection::transport::certificate_validator::tests::TEST_CERTIFICATE;
+
+        let log = StageLog::default();
+        tracing::subscriber::with_default(log.clone(), || {
+            let stage = super::certificate_stage("db01.contoso.com", true, false);
+            super::record_certificate(&stage, "db01.contoso.com", TEST_CERTIFICATE);
+            let wrong = super::certificate_stage("db02.contoso.com", false, false);
+            super::record_certificate(&wrong, "db02.contoso.com", TEST_CERTIFICATE);
+            let broken = super::certificate_stage("db01.contoso.com", true, true);
+            super::record_certificate(&broken, "db01.contoso.com", b"not a certificate");
+        });
+        let stages = log.named(super::CERTIFICATE);
+        assert_eq!(stages.len(), 3, "{stages:#?}");
+        let named = &stages[0];
+        assert_eq!(named.field(super::OK), Some("true"), "{named:#?}");
+        assert!(
+            named
+                .field(super::SUBJECT)
+                .unwrap()
+                .contains("CN=db01.contoso.com")
+        );
+        assert_eq!(
+            named.field(super::SAN),
+            Some("db01.contoso.com, *.wild.example.net, 10.1.2.3")
+        );
+        assert_eq!(named.field(super::NOT_BEFORE), Some("1577836800"));
+        assert_eq!(named.field(super::NOT_AFTER), Some("1893456000"));
+        assert_eq!(named.field(super::EXPECTED_NAME), Some("db01.contoso.com"));
+        assert_eq!(named.field(super::NAME_MATCHES), Some("true"));
+        assert_eq!(named.field(super::CHAIN_VALIDATED), Some("true"));
+        assert_eq!(named.field(super::NAME_VALIDATED), Some("false"));
+        assert_eq!(stages[1].field(super::NAME_MATCHES), Some("false"));
+        assert_eq!(stages[2].field(super::OK), Some("false"));
+        assert_eq!(stages[2].field(super::SUBJECT), None);
+
+        // Whatever is listening, an unreadable certificate is not a panic.
+        let stage = super::certificate_stage("db01.contoso.com", true, true);
+        super::record_certificate(&stage, "db01.contoso.com", b"not a certificate");
     }
 }

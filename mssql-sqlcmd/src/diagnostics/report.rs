@@ -174,6 +174,18 @@ fn redactor(report: &Report) -> Redactor {
     if let Some(name) = &report.request.workstation_name {
         r.name(Category::Host, name);
     }
+    if let Some(spn) = &report.request.server_spn {
+        r.name(Category::Spn, spn);
+    }
+    if let Some(file) = &report.request.attach_db_file {
+        r.name(Category::File, file);
+    }
+    if let Some(file) = &report.request.server_certificate {
+        r.name(Category::File, file);
+    }
+    if let Some(partner) = &report.request.failover_partner {
+        r.name(Category::Server, partner);
+    }
     if let Some(user) = report.request.authentication.user() {
         r.name(Category::User, user);
     }
@@ -483,6 +495,24 @@ fn settings_text(sources: &SettingSources, locale: &str) -> Option<String> {
         &sources.dedicated_admin,
     );
     add("diagnose.settings.workstation", &sources.workstation_name);
+    add("diagnose.settings.server_spn", &sources.server_spn);
+    add("diagnose.settings.attach_db_file", &sources.attach_db_file);
+    add(
+        "diagnose.settings.server_certificate",
+        &sources.server_certificate,
+    );
+    add(
+        "diagnose.settings.failover_partner",
+        &sources.failover_partner,
+    );
+    add(
+        "diagnose.settings.ip_address_preference",
+        &sources.ip_address_preference,
+    );
+    add(
+        "diagnose.settings.transparent_network_ip_resolution",
+        &sources.transparent_network_ip_resolution,
+    );
     Some(parts.join(&tr(locale, "diagnose.list.separator", &[])))
 }
 
@@ -703,13 +733,78 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                 });
             }
             if check.field("redirected") == Some("true") {
-                parts.push(tr(locale, "diagnose.detail.redirected", &[]));
+                parts.push(match named(r, "redirectTarget").first() {
+                    Some(target) => tr(
+                        locale,
+                        "diagnose.detail.redirected_to",
+                        &[("target", target)],
+                    ),
+                    None => tr(locale, "diagnose.detail.redirected", &[]),
+                });
             }
             if let Some(encryption) = check.field("encryption") {
                 parts.push(tr(
                     locale,
                     "diagnose.detail.encryption",
                     &[("encryption", &encryption)],
+                ));
+            }
+            if let Some(validity) = check.field("certificateValidity") {
+                let date = |key: &str| {
+                    check
+                        .field(key)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(10)
+                        .collect::<String>()
+                };
+                parts.push(match validity {
+                    "expired" => tr(
+                        locale,
+                        "diagnose.detail.certificate_expired",
+                        &[("date", &date("certificateNotAfter"))],
+                    ),
+                    "notYetValid" => tr(
+                        locale,
+                        "diagnose.detail.certificate_not_yet_valid",
+                        &[("date", &date("certificateNotBefore"))],
+                    ),
+                    _ => tr(
+                        locale,
+                        "diagnose.detail.certificate_valid",
+                        &[
+                            ("date", &date("certificateNotAfter")),
+                            ("days", &field("certificateExpiresInDays")),
+                        ],
+                    ),
+                });
+            }
+            if let Some(matches) = check.field("certificateNameMatches") {
+                let name = named(r, "certificateExpectedName").join("");
+                parts.push(tr(
+                    locale,
+                    if matches == "true" {
+                        "diagnose.detail.certificate_names"
+                    } else {
+                        "diagnose.detail.certificate_does_not_name"
+                    },
+                    &[("name", &name)],
+                ));
+            }
+            let subject = named(r, "certificateSubject");
+            if !subject.is_empty() {
+                parts.push(tr(
+                    locale,
+                    "diagnose.detail.certificate_subject",
+                    &[("subject", &subject.join(""))],
+                ));
+            }
+            let alternative_names = named(r, "certificateSan");
+            if !alternative_names.is_empty() {
+                parts.push(tr(
+                    locale,
+                    "diagnose.detail.certificate_alternative_names",
+                    &[("names", &alternative_names.join(""))],
                 ));
             }
             if let Some(tls) = check.field("tlsFailure") {
@@ -902,6 +997,46 @@ pub fn text_in(report: &Report, locale: &str) -> String {
                 "diagnose.depth.workstation",
                 &[("name", &r.name(Category::Host, name))],
             ));
+        }
+        if let Some(spn) = &request.server_spn {
+            depth_line.push_str(&tr(
+                locale,
+                "diagnose.depth.server_spn",
+                &[("spn", &r.name(Category::Spn, spn))],
+            ));
+        }
+        if let Some(file) = &request.attach_db_file {
+            depth_line.push_str(&tr(
+                locale,
+                "diagnose.depth.attach_db_file",
+                &[("file", &r.name(Category::File, file))],
+            ));
+        }
+        if let Some(file) = &request.server_certificate {
+            depth_line.push_str(&tr(
+                locale,
+                "diagnose.depth.server_certificate",
+                &[("file", &r.name(Category::File, file))],
+            ));
+        }
+        if let Some(partner) = &request.failover_partner {
+            depth_line.push_str(&tr(
+                locale,
+                "diagnose.depth.failover_partner",
+                &[("name", &r.name(Category::Server, partner))],
+            ));
+        }
+        if request.ip_address_preference != super::IpAddressPreference::Default {
+            depth_line.push_str(&tr(
+                locale,
+                "diagnose.depth.ip_address_preference",
+                &[("preference", &request.ip_address_preference.name())],
+            ));
+        }
+        match request.transparent_network_ip_resolution {
+            Some(true) => depth_line.push_str(&tr(locale, "diagnose.depth.tnir_enabled", &[])),
+            Some(false) => depth_line.push_str(&tr(locale, "diagnose.depth.tnir_disabled", &[])),
+            None => {}
         }
         let _ = writeln!(out, "{depth_line}");
         let _ = writeln!(
@@ -1320,6 +1455,28 @@ pub fn json_in(report: &Report, version: &str, locale: &str) -> Result<String, s
                 .workstation_name
                 .as_deref()
                 .map(|name| r.name(Category::Host, name)),
+            server_spn: request
+                .server_spn
+                .as_deref()
+                .map(|spn| r.name(Category::Spn, spn)),
+            attach_db_file: request
+                .attach_db_file
+                .as_deref()
+                .map(|file| r.name(Category::File, file)),
+            server_certificate: request
+                .server_certificate
+                .as_deref()
+                .map(|file| r.name(Category::File, file)),
+            failover_partner: request
+                .failover_partner
+                .as_deref()
+                .map(|partner| r.name(Category::Server, partner)),
+            ip_address_preference: (request.ip_address_preference
+                != super::IpAddressPreference::Default)
+                .then(|| request.ip_address_preference.name()),
+            transparent_network_ip_resolution: request
+                .transparent_network_ip_resolution
+                .map(|enabled| if enabled { "enabled" } else { "disabled" }),
         },
         client: ClientView {
             os: os_family(),
@@ -1508,6 +1665,18 @@ struct TargetView {
     dedicated_admin_connection: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     workstation_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_spn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attach_db_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_certificate: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failover_partner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ip_address_preference: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transparent_network_ip_resolution: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -1539,6 +1708,18 @@ struct SourcesView {
     dedicated_admin_connection: Option<SettingSourceView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workstation_name: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_spn: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attach_db_file: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_certificate: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failover_partner: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ip_address_preference: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transparent_network_ip_resolution: Option<SettingSourceView>,
 }
 
 impl SourcesView {
@@ -1564,6 +1745,12 @@ impl SourcesView {
             packet_size: view(&sources.packet_size),
             dedicated_admin_connection: view(&sources.dedicated_admin),
             workstation_name: view(&sources.workstation_name),
+            server_spn: view(&sources.server_spn),
+            attach_db_file: view(&sources.attach_db_file),
+            server_certificate: view(&sources.server_certificate),
+            failover_partner: view(&sources.failover_partner),
+            ip_address_preference: view(&sources.ip_address_preference),
+            transparent_network_ip_resolution: view(&sources.transparent_network_ip_resolution),
         }
     }
 
@@ -1585,6 +1772,12 @@ impl SourcesView {
             && self.packet_size.is_none()
             && self.dedicated_admin_connection.is_none()
             && self.workstation_name.is_none()
+            && self.server_spn.is_none()
+            && self.attach_db_file.is_none()
+            && self.server_certificate.is_none()
+            && self.failover_partner.is_none()
+            && self.ip_address_preference.is_none()
+            && self.transparent_network_ip_resolution.is_none()
     }
 }
 
@@ -1782,14 +1975,26 @@ impl CheckView {
                 .collect();
             let value = if field.key == "addresses" {
                 FieldValue::List(values)
-            } else if let (true, Ok(flag)) =
-                (field.key == "loginCompleted", values[0].parse::<bool>())
-            {
+            } else if let (true, Ok(flag)) = (
+                matches!(
+                    field.key,
+                    "loginCompleted"
+                        | "certificateNameMatches"
+                        | "certificateChainValidated"
+                        | "certificateNameValidated"
+                ),
+                values[0].parse::<bool>(),
+            ) {
                 FieldValue::Flag(flag)
             } else if let (true, Ok(number)) = (
                 matches!(
                     field.key,
-                    "port" | "engineEdition" | "clockOffsetMs" | "retries" | "osError"
+                    "port"
+                        | "engineEdition"
+                        | "clockOffsetMs"
+                        | "retries"
+                        | "osError"
+                        | "certificateExpiresInDays"
                 ),
                 values[0].parse::<i64>(),
             ) {

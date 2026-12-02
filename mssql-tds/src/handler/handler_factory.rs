@@ -361,7 +361,9 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
             io_kind = tracing::field::Empty,
             error = tracing::field::Empty,
             ok = tracing::field::Empty,
-            redirected = tracing::field::Empty
+            redirected = tracing::field::Empty,
+            host = tracing::field::Empty,
+            port = tracing::field::Empty
         );
         let mut login_result = self
             .factory
@@ -370,9 +372,11 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
             .await
             .inspect_err(|error| {
                 // A routing redirect is not a failed login: the provider
-                // follows it and logs in again there.
-                if matches!(error, Error::Redirection { .. }) {
+                // follows it and logs in again there. The stage names where.
+                if let Error::Redirection { host, port, .. } = error {
                     login_stage.record(connect_stage::REDIRECTED, true);
+                    login_stage.record(connect_stage::HOST, host.as_str());
+                    login_stage.record(connect_stage::PORT, *port);
                 } else {
                     connect_stage::record_error(&login_stage, error);
                 }
