@@ -2448,11 +2448,13 @@ mod tests {
     }
 
     /// The recorded version belongs to one session: a login replaces it,
-    /// leasing the client away keeps it answering, and `SQLDisconnect` clears
-    /// it. The mock server always acknowledges 16.0.0, so a stale 15.0.4000
-    /// seeded first stands in for "a previous session on another server".
+    /// leasing the client away keeps it answering, returning a lease refreshes
+    /// it, and `SQLDisconnect` clears it. The mock server always acknowledges
+    /// 16.0.0, so a stale 15.0.4000 seeded before login stands in for "a
+    /// previous session on another server", and a 16.0.1000 seeded while the
+    /// lease is out for "recovery logged in to a different build".
     #[test]
-    fn dbms_ver_follows_the_session_across_connect_lease_and_disconnect() {
+    fn dbms_ver_follows_the_session_across_connect_lease_recovery_and_disconnect() {
         use crate::api::exports::{SQLDisconnect, SQLDriverConnectW};
         use crate::api::odbc_types::{SQL_DRIVER_NOPROMPT, SQL_NTS, SQL_SUCCESS_WITH_INFO};
         use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
@@ -2509,6 +2511,22 @@ mod tests {
             get_wide_str(h.dbc, SQL_DBMS_VER).1,
             "16.00.0000",
             "answered while the client is leased away"
+        );
+        dbc_ref.inner.lock().unwrap().server_version =
+            Some(mssql_tds::core::Version::new(16, 0, 1000, 0));
+        assert!(dbc_ref.return_lease(lease, LeaseReturn::Release));
+
+        let lease = dbc_ref
+            .inner
+            .lock()
+            .unwrap()
+            .wire
+            .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+            .expect("the returned lease leaves the client idle");
+        assert_eq!(
+            get_wide_str(h.dbc, SQL_DBMS_VER).1,
+            "16.00.0000",
+            "a returned lease refreshes the recorded version"
         );
         assert!(dbc_ref.return_lease(lease, LeaseReturn::Release));
 

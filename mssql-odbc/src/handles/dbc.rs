@@ -300,9 +300,12 @@ pub(crate) struct DbcState {
     /// collation connections never allocate here). Cleared on disconnect.
     pub(crate) last_char_set: Option<String>,
     /// Server version from the login acknowledgement, recorded when the
-    /// session's client is installed. Answers `SQL_DBMS_VER` while a statement
-    /// holds the client, as msodbcsql's DBC-owned `SrvMajor`/`SrvMinor`/`SrvBuild`
-    /// do (`sqlcinfo.cpp:985-1002`). Cleared on disconnect.
+    /// session's client is installed and refreshed whenever a lease returns,
+    /// since transparent recovery may log in to a different minor or build.
+    /// Answers `SQL_DBMS_VER` while a statement holds the client, as msodbcsql's
+    /// DBC-owned `SrvMajor`/`SrvMinor`/`SrvBuild` do (`sqlcinfo.cpp:985-1002`),
+    /// which its `OnLoginAck` also rewrites on a recovery login
+    /// (`sqlctokn.cpp:3296-3298`). Cleared on disconnect.
     pub(crate) server_version: Option<mssql_tds::core::Version>,
 }
 
@@ -554,8 +557,9 @@ impl DbcHandle {
     }
 
     /// Returns `lease` to the wire. Every hand-back goes through here so the
-    /// Data Classification version the IRD reports follows a session that
-    /// recovery replaced while the lease was out.
+    /// Data Classification version the IRD reports, and the server version
+    /// `SQL_DBMS_VER` falls back to, follow a session that recovery replaced
+    /// while the lease was out.
     pub(crate) fn restore_lease(
         &self,
         state: &mut DbcState,
@@ -563,10 +567,12 @@ impl DbcHandle {
         how: LeaseReturn,
     ) -> bool {
         let version = lease.negotiated_data_classification_version();
+        let server_version = lease.server_version();
         if !state.wire.restore(lease, how) {
             return false;
         }
         self.publish_data_classification_version(version);
+        state.server_version = server_version;
         true
     }
 }
