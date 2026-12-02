@@ -299,6 +299,11 @@ pub(crate) struct DbcState {
     /// only when the code page needs it to name `SQL_COLLATION_SEQ` (so modern
     /// collation connections never allocate here). Cleared on disconnect.
     pub(crate) last_char_set: Option<String>,
+    /// Server version from the login acknowledgement, recorded when the
+    /// session's client is installed. Answers `SQL_DBMS_VER` while a statement
+    /// holds the client, as msodbcsql's DBC-owned `SrvMajor`/`SrvMinor`/`SrvBuild`
+    /// do (`sqlcinfo.cpp:985-1002`). Cleared on disconnect.
+    pub(crate) server_version: Option<mssql_tds::core::Version>,
 }
 
 impl DbcState {
@@ -508,6 +513,7 @@ impl DbcHandle {
                 alias_types: None,
                 last_collation_code_page: None,
                 last_char_set: None,
+                server_version: None,
             }),
         }
     }
