@@ -296,14 +296,20 @@ ODBC_TEST_F(JsonResultTest, RestrictedConversionsDoNotConsumeThePendingRow) {
                                 [](unsigned char byte) { return byte == 0xCD; }));
         ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
         ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
-        output.fill(0xCD);
-        EXPECT_SQL_ERROR(SQLGetData(stmt_, 1, target, output.data(), output.size(), &indicator));
-        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07006");
-        EXPECT_EQ(-99, indicator);
-        EXPECT_TRUE(std::all_of(payload, output.end(),
-                                [](unsigned char byte) { return byte == 0xCD; }));
+        const auto expectRestricted = [&] {
+            output.fill(0xCD);
+            indicator = -99;
+            EXPECT_SQL_ERROR(SQLGetData(stmt_, 1, target, output.data(), output.size(), &indicator));
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07006");
+            EXPECT_EQ(-99, indicator);
+            EXPECT_TRUE(std::all_of(payload, output.end(),
+                                    [](unsigned char byte) { return byte == 0xCD; }));
+        };
+        expectRestricted();
         EXPECT_EQ(std::vector<unsigned char>(expected.begin(), expected.end()), Drain(SQL_C_CHAR, 24));
+        expectRestricted();
         Following();
+        expectRestricted();
         ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
     }
 }

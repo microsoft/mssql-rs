@@ -246,16 +246,10 @@ fn sql_get_data_operation(
         None => target_type,
     };
 
-    if stmt_state.row_positioned
-        && (col_index > stmt_state.current_row_last_col
-            || stmt_state
-                .active_plp
-                .as_ref()
-                .is_some_and(|stream| stream.column == col_index))
-        && stmt_state
-            .column_metadata
-            .get(col_index - 1)
-            .is_some_and(|meta| meta.data_type == TdsDataType::Json)
+    if stmt_state
+        .column_metadata
+        .get(col_index - 1)
+        .is_some_and(|meta| meta.data_type == TdsDataType::Json)
         && !matches!(target_type, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY)
     {
         post_diag(
@@ -12862,9 +12856,69 @@ mod tests {
                         &mut ind,
                     )
                 },
-                SQL_NO_DATA
+                SQL_ERROR
+            );
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
             );
         }
+    }
+
+    #[test]
+    fn json_restricted_targets_precede_row_position_checks() {
+        let (h, _server) = open_json_mock(mssql_mock_tds::ColumnValue::Json(vec![b"{}".to_vec()]));
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let assert_restricted = || {
+            let mut output = [0xcc_u8; 32];
+            let mut indicator = -99;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        SQL_C_DOUBLE,
+                        output.as_mut_ptr().cast(),
+                        32,
+                        &mut indicator,
+                    )
+                },
+                SQL_ERROR
+            );
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
+            );
+            assert_eq!(output, [0xcc; 32]);
+            assert_eq!(indicator, -99);
+        };
+        assert_restricted();
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_CHAR, &mut [0; 8]),
+            (SQL_SUCCESS, 2)
+        );
+        assert_restricted();
+        let mut following = 0_i32;
+        let mut indicator = -99;
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    2,
+                    SQL_C_SLONG,
+                    (&raw mut following).cast(),
+                    4,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(following, 42);
+        assert_restricted();
     }
 
     #[test]
@@ -12956,6 +13010,7 @@ mod tests {
 
     #[test]
     fn unnegotiated_json_result_fails_exported_execution() {
+        use crate::api::odbc_types::{SQL_ATTR_CONNECTION_DEAD, SQL_CD_TRUE};
         use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
         let h = TestHandles::with_env_dbc_stmt();
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
@@ -12976,7 +13031,29 @@ mod tests {
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         assert_eq!(
             stmt.inner.lock().unwrap().diag_records[0].sql_state,
-            *b"HY000"
+            *b"08S01"
+        );
+        let mut dead = 0_u32;
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetConnectAttrW(
+                    h.dbc,
+                    SQL_ATTR_CONNECTION_DEAD,
+                    (&raw mut dead).cast(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(dead, SQL_CD_TRUE);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
+            SQL_ERROR
+        );
+        assert_eq!(
+            stmt.inner.lock().unwrap().diag_records[0].sql_state,
+            *b"08S01"
         );
     }
 

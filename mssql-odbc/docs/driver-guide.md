@@ -57,9 +57,12 @@ unlimited length (`0`), quoted literals, and `SQL_PRED_NONE` searchability.
 `SQL_C_DEFAULT` resolves to `SQL_C_WCHAR` at both supported ODBC versions.
 `SQLGetData` and bound fetch accept narrow text, wide text, and raw UTF-8 binary
 delivery, including PLP chunking and NULL indicators; other C targets report
-`07006` without consuming the row or value. A native JSON result without a
-current-session JSON acknowledgement is a protocol error that retires the
+`07006` without consuming the row or value, including before fetch, after the
+value is consumed, or after advancing to a later column. A native JSON result
+without a current-session JSON acknowledgement reports `08S01` and retires the
 physical connection, so its unread response cannot contaminate another request.
+`SQL_ATTR_CONNECTION_DEAD` then reports `SQL_CD_TRUE`, and subsequent execution
+also reports `08S01`.
 
 JSON-specific parameter bindings are separate from result support. Native
 parity testing requires a JSON-enabled msodbcsql build and a JSON-capable server;

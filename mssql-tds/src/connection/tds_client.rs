@@ -6572,8 +6572,10 @@ impl TdsClient {
                 .iter()
                 .any(|column| column.data_type == TdsDataType::Json)
         {
+            // Session recovery cannot repair a protocol violation.
+            self.recovery_context.session_recovery_negotiated = false;
             return Err(
-                self.abandon_failed_statement(crate::error::Error::ProtocolError(
+                self.abandon_failed_statement(crate::error::Error::ConnectionClosed(
                     "Native JSON result received without JSON feature negotiation".to_string(),
                 )),
             );
@@ -11560,7 +11562,10 @@ mod tests {
             if version == Some(1) {
                 assert!(result.is_ok());
             } else {
-                assert!(matches!(result, Err(crate::error::Error::ProtocolError(_))));
+                assert!(matches!(
+                    result,
+                    Err(crate::error::Error::ConnectionClosed(_))
+                ));
             }
         }
     }
@@ -11583,7 +11588,7 @@ mod tests {
                     })),
                 )
                 .unwrap_err();
-            assert!(matches!(error, crate::error::Error::ProtocolError(_)));
+            assert!(matches!(error, crate::error::Error::ConnectionClosed(_)));
             assert!(client.is_connection_dead(), "{mode:?}");
             assert!(!client.has_open_batch(), "{mode:?}");
             assert!(!client.is_session_recovery_enabled(), "{mode:?}");
