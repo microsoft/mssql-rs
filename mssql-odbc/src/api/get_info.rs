@@ -484,7 +484,7 @@ const STATIC_INFO: &[InfoEntry] = &[
         value: InfoValue::String("Y"),
     },
     // Deprecated ODBC 2.x identifier; msodbcsql's static table answers
-    // `SQL_OSCC_NOT_COMPLIANT` (`sqlcinfo.cpp:288`).
+    // `SQL_OSCC_NOT_COMPLIANT` (`sqlcinfo.cpp:289`).
     InfoEntry {
         info_type: odbc::SQL_ODBC_SAG_CLI_CONFORMANCE,
         value: InfoValue::U16(odbc::SQL_OSCC_NOT_COMPLIANT),
@@ -2411,7 +2411,7 @@ mod tests {
     }
 
     // AB#49811: the deprecated ODBC 2.x identifier is answered, not HY096, matching
-    // msodbcsql's static `SQL_OSCC_NOT_COMPLIANT` (`sqlcinfo.cpp:288`). The DBC is
+    // msodbcsql's static `SQL_OSCC_NOT_COMPLIANT` (`sqlcinfo.cpp:289`). The DBC is
     // unconnected, as msodbcsql answers it before login too.
     #[test]
     fn sag_cli_conformance_is_not_compliant_through_export() {
