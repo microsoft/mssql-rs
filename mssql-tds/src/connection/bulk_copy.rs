@@ -1642,7 +1642,10 @@ mod tests {
         }
     }
 
-    async fn assert_conversion_loss_survives_internal_transaction_error(commit_fails: bool) {
+    async fn assert_conversion_loss_survives_internal_transaction_error(
+        commit_fails: bool,
+        rollback_fails: bool,
+    ) {
         use crate::datatypes::bulk_copy_metadata::{SqlDbType, TypeLength};
         use crate::datatypes::sqldatatypes::TdsDataType;
         use crate::test_client_support::{
@@ -1663,16 +1666,21 @@ mod tests {
                 done_no_more(),
             ]);
         } else {
-            tokens.extend([
-                sql_error(50002, 16, "bulk batch failed"),
-                done_no_more(),
-                env_change_rollback_transaction(),
-                done_no_more(),
-            ]);
+            tokens.extend([sql_error(50002, 16, "bulk batch failed"), done_no_more()]);
+            if rollback_fails {
+                tokens.push(sql_error(50003, 16, "internal rollback failed"));
+            } else {
+                tokens.push(env_change_rollback_transaction());
+            }
+            tokens.push(done_no_more());
         }
         let mut client = tds_client_from_tokens(tokens);
         let result = {
             let mut copy = BulkCopy::new(&mut client, "#cp_loss").use_internal_transaction(true);
+            if rollback_fails {
+                copy = copy.timeout(Duration::from_secs(30));
+                copy.start_timeout();
+            }
             copy.destination_metadata = Some(vec![
                 BulkCopyColumnMetadata::new("v", SqlDbType::VarChar, TdsDataType::BigVarChar as u8)
                     .with_length(8, TypeLength::Variable(8))
@@ -1694,7 +1702,12 @@ mod tests {
             }),
             "{error}"
         );
-        if !commit_fails {
+        if rollback_fails {
+            assert!(
+                client.is_connection_dead(),
+                "failed cleanup must retire the client"
+            );
+        } else if !commit_fails {
             assert!(
                 !client.has_active_transaction(),
                 "the internal rollback must run"
@@ -1709,12 +1722,34 @@ mod tests {
 
     #[tokio::test]
     async fn bulk_conversion_loss_survives_a_failed_internal_commit() {
-        assert_conversion_loss_survives_internal_transaction_error(true).await;
+        assert_conversion_loss_survives_internal_transaction_error(true, false).await;
     }
 
     #[tokio::test]
     async fn bulk_conversion_loss_survives_rollback_after_batch_failure() {
-        assert_conversion_loss_survives_internal_transaction_error(false).await;
+        assert_conversion_loss_survives_internal_transaction_error(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn bulk_failed_bounded_rollback_retires_connection_and_preserves_batch_error() {
+        assert_conversion_loss_survives_internal_transaction_error(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn bulk_rollback_can_finish_after_operation_deadline_expires() {
+        use crate::test_client_support::{
+            done_no_more, env_change_rollback_transaction, tds_client_from_tokens_in_transaction,
+        };
+        let mut client = tds_client_from_tokens_in_transaction(
+            vec![env_change_rollback_transaction(), done_no_more()],
+            1,
+        );
+        assert!(client.has_active_transaction());
+        BulkCopy::new(&mut client, "#cleanup")
+            .rollback_internal_batch(Some(Instant::now() - Duration::from_secs(1)))
+            .await;
+        assert!(!client.has_active_transaction());
+        assert!(!client.is_connection_dead());
     }
 
     #[tokio::test]
