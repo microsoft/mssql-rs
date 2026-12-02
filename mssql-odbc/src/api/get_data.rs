@@ -12776,68 +12776,95 @@ mod tests {
 
     #[test]
     fn json_restricted_targets_leave_the_row_available_for_retry() {
-        let (h, _server) = open_json_mock(mssql_mock_tds::ColumnValue::Json(vec![b"{}".to_vec()]));
-        let mut value = -123_i32;
-        let mut ind = -99;
-        assert_eq!(
-            unsafe {
-                crate::api::exports::SQLBindCol(
-                    h.stmt,
-                    1,
-                    SQL_C_SLONG,
-                    (&raw mut value).cast(),
-                    4,
-                    &mut ind,
-                )
-            },
-            SQL_SUCCESS
-        );
-        assert_eq!(unsafe { crate::api::exports::SQLFetch(h.stmt) }, SQL_ERROR);
-        assert_eq!((value, ind), (-123, -99));
-        assert_eq!(
-            unsafe { crate::api::exports::SQLFreeStmt(h.stmt, crate::api::odbc_types::SQL_UNBIND) },
-            SQL_SUCCESS
-        );
-        assert_eq!(
-            unsafe { crate::api::exports::SQLFetch(h.stmt) },
-            SQL_SUCCESS
-        );
-        assert_eq!(
-            unsafe {
-                crate::api::exports::SQLGetData(
-                    h.stmt,
-                    1,
-                    SQL_C_SLONG,
-                    (&raw mut value).cast(),
-                    4,
-                    &mut ind,
-                )
-            },
-            SQL_ERROR
-        );
-        assert_eq!((value, ind), (-123, -99));
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        assert_eq!(
-            stmt.inner.lock().unwrap().diag_records[0].sql_state,
-            *b"07006"
-        );
-        assert_eq!(
-            read_plp_test_chunk(&h, SQL_C_CHAR, &mut [0xcc; 8]),
-            (SQL_SUCCESS, 2)
-        );
-        assert_eq!(
-            unsafe {
-                crate::api::exports::SQLGetData(
-                    h.stmt,
-                    1,
-                    SQL_C_SLONG,
-                    (&raw mut value).cast(),
-                    4,
-                    &mut ind,
-                )
-            },
-            SQL_NO_DATA
-        );
+        use crate::api::odbc_types::{
+            SQL_C_NUMERIC, SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET, SQL_C_TYPE_DATE,
+            SQL_C_TYPE_TIME, SQL_UNBIND,
+        };
+
+        for target in [
+            SQL_C_SLONG,
+            SQL_C_DOUBLE,
+            SQL_C_NUMERIC,
+            SQL_C_GUID,
+            SQL_C_TYPE_DATE,
+            SQL_C_TYPE_TIME,
+            SQL_C_TYPE_TIMESTAMP,
+            SQL_C_SS_TIME2,
+            SQL_C_SS_TIMESTAMPOFFSET,
+        ] {
+            let (h, _server) =
+                open_json_mock(mssql_mock_tds::ColumnValue::Json(vec![b"{}".to_vec()]));
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut output = [0xcc_u8; 32];
+            let mut ind = -99;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLBindCol(
+                        h.stmt,
+                        1,
+                        target,
+                        output.as_mut_ptr().cast(),
+                        32,
+                        &mut ind,
+                    )
+                },
+                SQL_SUCCESS,
+                "target {target}"
+            );
+            assert_eq!(unsafe { crate::api::exports::SQLFetch(h.stmt) }, SQL_ERROR);
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
+            );
+            assert_eq!(output, [0xcc; 32], "target {target}");
+            assert_eq!(ind, -99, "target {target}");
+            assert_eq!(
+                unsafe { crate::api::exports::SQLFreeStmt(h.stmt, SQL_UNBIND) },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe { crate::api::exports::SQLFetch(h.stmt) },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        target,
+                        output.as_mut_ptr().cast(),
+                        32,
+                        &mut ind,
+                    )
+                },
+                SQL_ERROR,
+                "target {target}"
+            );
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
+            );
+            assert_eq!(output, [0xcc; 32], "target {target}");
+            assert_eq!(ind, -99, "target {target}");
+            assert_eq!(
+                read_plp_test_chunk(&h, SQL_C_CHAR, &mut output),
+                (SQL_SUCCESS, 2)
+            );
+            assert_eq!(&output[..3], b"{}\0", "target {target}");
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        target,
+                        output.as_mut_ptr().cast(),
+                        32,
+                        &mut ind,
+                    )
+                },
+                SQL_NO_DATA
+            );
+        }
     }
 
     #[test]

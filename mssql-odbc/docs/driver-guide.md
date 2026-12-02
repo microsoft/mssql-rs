@@ -52,6 +52,8 @@ renegotiate it. Connection tracing includes `json_version`.
 
 Native JSON result columns report `SQL_SS_JSON` (`-157`) with type name `json`,
 unlimited length (`0`), quoted literals, and `SQL_PRED_NONE` searchability.
+`SQLGetDescFieldW` returns `SQL_DESC_CASE_SENSITIVE` as false in a four-byte
+`SQLINTEGER`, with an output length of `4`.
 `SQL_C_DEFAULT` resolves to `SQL_C_WCHAR` at both supported ODBC versions.
 `SQLGetData` and bound fetch accept narrow text, wide text, and raw UTF-8 binary
 delivery, including PLP chunking and NULL indicators; other C targets report

@@ -20,10 +20,10 @@ use crate::api::odbc_types::{
     SQL_CA_SS_SCHEMA_NAME, SQL_CA_SS_TYPE_NAME, SQL_CA_SS_UDT_ASSEMBLY_TYPE_NAME,
     SQL_CA_SS_UDT_CATALOG_NAME, SQL_CA_SS_UDT_SCHEMA_NAME, SQL_CA_SS_UDT_TYPE_NAME,
     SQL_DESC_ALLOC_TYPE, SQL_DESC_ARRAY_SIZE, SQL_DESC_ARRAY_STATUS_PTR, SQL_DESC_BIND_OFFSET_PTR,
-    SQL_DESC_BIND_TYPE, SQL_DESC_CONCISE_TYPE, SQL_DESC_COUNT, SQL_DESC_DATA_PTR,
-    SQL_DESC_DATETIME_INTERVAL_CODE, SQL_DESC_DISPLAY_SIZE, SQL_DESC_INDICATOR_PTR,
-    SQL_DESC_LENGTH, SQL_DESC_NAME, SQL_DESC_NULLABLE, SQL_DESC_OCTET_LENGTH,
-    SQL_DESC_OCTET_LENGTH_PTR, SQL_DESC_PARAMETER_TYPE, SQL_DESC_PRECISION,
+    SQL_DESC_BIND_TYPE, SQL_DESC_CASE_SENSITIVE, SQL_DESC_CONCISE_TYPE, SQL_DESC_COUNT,
+    SQL_DESC_DATA_PTR, SQL_DESC_DATETIME_INTERVAL_CODE, SQL_DESC_DISPLAY_SIZE,
+    SQL_DESC_INDICATOR_PTR, SQL_DESC_LENGTH, SQL_DESC_NAME, SQL_DESC_NULLABLE,
+    SQL_DESC_OCTET_LENGTH, SQL_DESC_OCTET_LENGTH_PTR, SQL_DESC_PARAMETER_TYPE, SQL_DESC_PRECISION,
     SQL_DESC_ROWS_PROCESSED_PTR, SQL_DESC_SCALE, SQL_DESC_TYPE, SQL_DESC_UNNAMED, SQL_ERROR,
     SQL_INVALID_HANDLE, SQL_NO_DATA, SQL_SS_JSON, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SqlHandle,
     SqlInteger, SqlLen, SqlPointer, SqlReturn, SqlSmallInt, SqlULen, SqlUSmallInt, SqlWChar,
@@ -237,6 +237,19 @@ fn sql_get_desc_field_w_safe(
             let value = match attr {
                 Attr::Text(text) => FieldValue::Text(text),
                 Attr::Numeric(value) if field == SQL_DESC_DISPLAY_SIZE => FieldValue::Len(value),
+                Attr::Numeric(value) if field == SQL_DESC_CASE_SENSITIVE => {
+                    match SqlInteger::try_from(value) {
+                        Ok(value) => FieldValue::Integer(value),
+                        Err(_) => {
+                            error!(
+                                field,
+                                value, "SQLGetDescFieldW: JSON attribute exceeds field width"
+                            );
+                            post_diag(&mut state, ERR_INVALID_DESCRIPTOR_FIELD);
+                            return SQL_ERROR;
+                        }
+                    }
+                }
                 Attr::Numeric(value) => match SqlSmallInt::try_from(value) {
                     Ok(value) => FieldValue::SmallInt(value),
                     Err(_) => {

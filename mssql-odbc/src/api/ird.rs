@@ -289,6 +289,7 @@ mod tests {
             (SQL_DESC_PRECISION, 0),
             (SQL_DESC_SCALE, 0),
             (SQL_DESC_SEARCHABLE, 0),
+            (SQL_DESC_CASE_SENSITIVE, 0),
         ] {
             let mut actual = -99;
             assert_eq!(
@@ -313,6 +314,7 @@ mod tests {
             (SQL_DESC_SEARCHABLE, 0),
         ] {
             let mut actual: SqlSmallInt = -99;
+            let mut length: SqlInteger = -99;
             assert_eq!(
                 unsafe {
                     SQLGetDescFieldW(
@@ -321,13 +323,47 @@ mod tests {
                         SqlSmallInt::try_from(field).unwrap(),
                         (&raw mut actual).cast(),
                         0,
-                        std::ptr::null_mut(),
+                        &mut length,
                     )
                 },
                 SQL_SUCCESS
             );
             assert_eq!(actual, expected);
+            assert_eq!(length, 2, "field {field}");
         }
+        let mut case_sensitive: SqlInteger = -99;
+        let mut length: SqlInteger = -99;
+        assert_eq!(
+            unsafe {
+                SQLGetDescFieldW(
+                    h.ird(),
+                    1,
+                    SqlSmallInt::try_from(SQL_DESC_CASE_SENSITIVE).unwrap(),
+                    (&raw mut case_sensitive).cast(),
+                    0,
+                    &mut length,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!((case_sensitive, length), (0, 4));
+        let mut display_size: SqlLen = -99;
+        length = -99;
+        assert_eq!(
+            unsafe {
+                SQLGetDescFieldW(
+                    h.ird(),
+                    1,
+                    SqlSmallInt::try_from(SQL_DESC_DISPLAY_SIZE).unwrap(),
+                    (&raw mut display_size).cast(),
+                    0,
+                    &mut length,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(display_size, 0);
+        assert_eq!(length, SqlInteger::try_from(size_of::<SqlLen>()).unwrap());
         for (field, expected) in [
             (SQL_DESC_TYPE_NAME, "json"),
             (SQL_DESC_LITERAL_PREFIX, "'"),
