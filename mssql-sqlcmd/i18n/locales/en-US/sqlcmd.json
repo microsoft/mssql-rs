@@ -3912,6 +3912,36 @@
           "expr": "code"
         }
       ]
+    },
+    {
+      "id": "diagnose.finding.kerberos_client_lacks_etype",
+      "message": "The client's Kerberos library lacks support for an encryption type the request used ({code}); this signal alone does not establish which type, or that the KDC or the service account shares no encryption type with the client.",
+      "translation": "The client's Kerberos library lacks support for an encryption type the request used ({code}); this signal alone does not establish which type, or that the KDC or the service account shares no encryption type with the client.",
+      "placeholders": [
+        {
+          "id": "code",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "code"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.kerberos_mutual_auth_failed",
+      "message": "Kerberos mutual authentication failed ({code}): the client could not confirm the service's identity; this signal alone does not establish why.",
+      "translation": "Kerberos mutual authentication failed ({code}): the client could not confirm the service's identity; this signal alone does not establish why.",
+      "placeholders": [
+        {
+          "id": "code",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "code"
+        }
+      ]
     }
   ]
 }

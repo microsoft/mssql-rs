@@ -4928,10 +4928,12 @@ impl Diagnosis {
         if let Some(last) = last {
             self.transport = Some(last.protocol());
         }
+        // The SPN and security context are the login's on that transport too:
+        // a gateway's login before a routing redirect is not the target's.
         let login = all
             .iter()
             .rev()
-            .filter(|s| s.stage == Stage::Login)
+            .filter(|s| s.stage == Stage::Login && from.is_none_or(|f| s.started >= f))
             .find(|s| s.detail(connect_stage::SPN).is_some())
             .copied();
         self.spn = login
@@ -5088,8 +5090,8 @@ impl Diagnosis {
 
     /// What the diagnostic client's security context negotiated, when its
     /// attempt is the one reported: a retry without an SPN, and Negotiate's
-    /// choice of NTLM, whose reason Windows does not give unless that retry
-    /// was it.
+    /// choice of NTLM once the negotiation completed, whose reason Windows
+    /// does not give unless that retry was it.
     fn note_negotiation(&mut self) {
         if self.request.driver.is_some() {
             return;
@@ -6207,7 +6209,7 @@ fn classify_connection_error(
                 let codes = kerberos::SecurityCodes::of(security);
                 let (coverage, domain) = signal.coverage(codes, auth_domain);
                 let code = codes
-                    .most_specific()
+                    .establishing()
                     .or_else(|| errors.iter().find_map(|record| record.code.clone()))
                     .unwrap_or_default();
                 Classified {
@@ -12180,8 +12182,9 @@ pub(crate) mod tests {
 
     /// What the security context negotiated is reported: the package asked
     /// for, the one negotiated and whether it completed. Negotiate's choice
-    /// of NTLM is a finding; why it chose NTLM is a limitation, unless the
-    /// retry without an SPN explains it.
+    /// of NTLM, once the negotiation completed, is a finding; why it chose
+    /// NTLM is a limitation, unless the retry without an SPN explains it.
+    /// Before it completed, NTLM is only the package being tried.
     #[test]
     fn what_negotiate_chose_is_reported() {
         let refused = || {
@@ -12209,14 +12212,14 @@ pub(crate) mod tests {
                 (cs::SPN, "MSSQLSvc/db01.contoso.com:1433"),
                 (cs::PACKAGE, "Negotiate"),
                 (cs::NEGOTIATED_PACKAGE, "NTLM"),
-                (cs::NEGOTIATION_COMPLETE, "false"),
+                (cs::NEGOTIATION_COMPLETE, "true"),
             ],
             refused(),
         );
         let attempt = checked(&report, CheckId::ConnectionAttempt);
         assert_eq!(attempt.field("securityPackage"), Some("Negotiate"));
         assert_eq!(attempt.field("negotiatedPackage"), Some("NTLM"));
-        assert_eq!(attempt.field("negotiationComplete"), Some("false"));
+        assert_eq!(attempt.field("negotiationComplete"), Some("true"));
         assert_eq!(attempt.field("retriedWithoutSpn"), None);
         assert!(chose_ntlm(&report), "{:#?}", report.findings);
         assert!(reason_unknown(&report), "{:#?}", report.limitations);
@@ -12227,12 +12230,43 @@ pub(crate) mod tests {
             report.limitations
         );
 
+        // NTLM tried before the negotiation completed, then the next
+        // exchange failed: the package is shown as the one tried, and the
+        // failed exchange, not a choice of NTLM, is what the report says.
+        let report = integrated_login(
+            &[
+                (cs::SPN, "MSSQLSvc/db01.contoso.com:1433"),
+                (cs::PACKAGE, "Negotiate"),
+                (cs::NEGOTIATED_PACKAGE, "NTLM"),
+                (cs::NEGOTIATION_COMPLETE, "false"),
+            ],
+            Ended::Failed(Error::Security(
+                mssql_tds::security::SecurityError::InitContextFailed {
+                    code: 0x8009_0308,
+                    message: "The token supplied to the function is invalid".to_string(),
+                },
+            )),
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("negotiatedPackage"), Some("NTLM"));
+        assert_eq!(attempt.field("negotiationComplete"), Some("false"));
+        assert_eq!(attempt.coverage, Coverage::Inconclusive, "{attempt:#?}");
+        assert!(!chose_ntlm(&report), "{:#?}", report.findings);
+        assert!(!reason_unknown(&report), "{:#?}", report.limitations);
+        assert!(
+            report.findings.iter().any(|f| {
+                f.certainty == Certainty::Confirmed && f.text.contains("failed on the client")
+            }),
+            "{:#?}",
+            report.findings
+        );
+
         let report = integrated_login(
             &[
                 (cs::SPN, "MSSQLSvc/localhost:1433"),
                 (cs::PACKAGE, "Negotiate"),
                 (cs::NEGOTIATED_PACKAGE, "NTLM"),
-                (cs::NEGOTIATION_COMPLETE, "false"),
+                (cs::NEGOTIATION_COMPLETE, "true"),
                 (cs::SPN_RETRY, "true"),
             ],
             refused(),
@@ -12267,6 +12301,90 @@ pub(crate) mod tests {
         );
         assert!(!chose_ntlm(&report), "{:#?}", report.findings);
         assert!(!reason_unknown(&report), "{:#?}", report.limitations);
+    }
+
+    /// After a routing redirect, the SPN and security context reported are
+    /// the login's where the client was sent: a target whose security context
+    /// could not be created reports none, not the gateway's.
+    #[test]
+    fn a_redirect_does_not_report_the_gateways_security_context_as_the_targets() {
+        let mut integrated = request("tcp:db01,1433", Depth::ConnectionAttempt);
+        integrated.authentication = Authentication::Integrated;
+        let stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                2,
+                &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+            )
+            .add(Stage::Prelogin, Some(true), 2, 3, &[])
+            .add(
+                Stage::Login,
+                None,
+                3,
+                6,
+                &[
+                    (cs::REDIRECTED, "true"),
+                    (cs::SPN, "MSSQLSvc/db01.contoso.com:1433"),
+                    (cs::PACKAGE, "Negotiate"),
+                    (cs::NEGOTIATED_PACKAGE, "NTLM"),
+                    (cs::NEGOTIATION_COMPLETE, "true"),
+                ],
+            )
+            .add(
+                Stage::Dns,
+                Some(true),
+                7,
+                8,
+                &[(cs::HOST, "node7"), (cs::ADDRESSES, "10.0.0.9")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                8,
+                9,
+                &[(cs::ADDRESS, "10.0.0.9"), (cs::PORT, "11000")],
+            )
+            .add(Stage::Prelogin, Some(true), 9, 10, &[])
+            .add(Stage::Login, Some(false), 10, 11, &[]);
+        let report = observed_with(
+            integrated,
+            stages,
+            Ended::Failed(Error::Security(
+                mssql_tds::security::SecurityError::AcquireCredentialsFailed {
+                    code: 0x8009_0304,
+                    message: "The Local Security Authority cannot be contacted".to_string(),
+                },
+            )),
+            |diagnosis| diagnosis.ticket_cache = None,
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("redirected"), Some("true"));
+        for key in [
+            "spn",
+            "spnSource",
+            "securityPackage",
+            "negotiatedPackage",
+            "negotiationComplete",
+        ] {
+            assert_eq!(attempt.field(key), None, "{key}: {attempt:#?}");
+        }
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.text.contains("chose NTLM")),
+            "{:#?}",
+            report.findings
+        );
     }
 
     /// 18452 is the server's rejection of a login it could not authenticate
@@ -12309,14 +12427,16 @@ pub(crate) mod tests {
     /// said Negotiate chose it. The clock offset is not the KDC's time.
     #[test]
     fn the_server_confirms_the_scheme_of_an_integrated_login() {
-        let probed = |scheme: &str, client_said_ntlm: bool| {
+        // `client_ntlm`: the client reported NTLM, with whether its
+        // negotiation completed.
+        let probed = |scheme: &str, client_ntlm: Option<bool>| {
             let mut integrated = request("tcp:db01,1433", Depth::SessionValidation);
             integrated.authentication = Authentication::Integrated;
             let mut diagnosis = Diagnosis::new(integrated);
-            if client_said_ntlm {
+            if let Some(complete) = client_ntlm {
                 diagnosis.login_security = Some(kerberos::LoginSecurity {
                     package: "Negotiate".to_string(),
-                    negotiated: Some(("NTLM".to_string(), true)),
+                    negotiated: Some(("NTLM".to_string(), complete)),
                     retried_without_spn: false,
                 });
             }
@@ -12338,7 +12458,7 @@ pub(crate) mod tests {
                 .iter()
                 .any(|f| f.check == CheckId::SessionValidation && f.text.contains("used NTLM"))
         };
-        let report = probed("KERBEROS", false);
+        let report = probed("KERBEROS", None);
         let session = checked(&report, CheckId::SessionValidation);
         assert_eq!(session.coverage, Coverage::Passed);
         assert_eq!(session.field("authScheme"), Some("KERBEROS"));
@@ -12352,13 +12472,16 @@ pub(crate) mod tests {
             report.limitations
         );
 
-        let report = probed("NTLM", false);
+        let report = probed("NTLM", None);
         assert_eq!(
             checked(&report, CheckId::SessionValidation).field("authScheme"),
             Some("NTLM")
         );
         assert!(server_said_ntlm(&report), "{:#?}", report.findings);
-        assert!(!server_said_ntlm(&probed("NTLM", true)));
+        assert!(!server_said_ntlm(&probed("NTLM", Some(true))));
+        // NTLM the client tried before its negotiation completed is not the
+        // client saying that Negotiate chose it.
+        assert!(server_said_ntlm(&probed("NTLM", Some(false))));
 
         // A SQL login: no scheme was asked for, and the clock offset is not
         // read as Kerberos evidence.

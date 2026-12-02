@@ -188,7 +188,8 @@ resolver's failure, with `"source": "fallbackCache"` and the cached
 addresses, and `tcpConnect` is still checked with those addresses.
 
 With `-E`, the connection attempt reports `spn` with `spnSource`: `requested`,
-as the client recorded requesting it at login; `derived` from the endpoint
+as the client recorded requesting it at login (after a routing redirect, at
+the login where the client was sent); `derived` from the endpoint
 when sqlcmd's own driver made the attempt; or `diagnosticClient` when the
 driver failed and the diagnostic client then logged in for evidence and
 requested it. The driver forms its own SPN and reports neither it nor the
@@ -198,8 +199,11 @@ package asked for (`Negotiate` on Windows, `Kerberos` elsewhere), and, once the
 security context reports them, `negotiatedPackage` (Negotiate's choice of
 `Kerberos` or `NTLM`), `negotiationComplete`, and `retriedWithoutSpn` when it
 retried a connection to this computer without an SPN; off Windows, whether a
-ticket cache exists. Negotiate choosing NTLM is a confirmed finding, with a
-limitation that Windows does not say why unless that retry explains it. A
+ticket cache exists. Negotiate choosing NTLM is a confirmed finding once the
+negotiation completed, with a limitation that Windows does not say why unless
+that retry explains it; until it completed, `negotiatedPackage` is only the
+package being tried (`negotiated NTLM (incomplete)` in text), and no finding
+says Negotiate chose it. A
 security package's failure keeps its codes in the error chain, outer first:
 SSPI's `SECURITY_STATUS` (`"source": "sspi"`), or GSSAPI's major status
 (`gssapi`) and the Kerberos library's code beneath it (`kerberos`), each with
@@ -210,7 +214,11 @@ unknown or unreachable, clock skew, no common encryption type, credentials that
 are missing, expired, unreadable or of a type the client's configuration does
 not allow, an unreachable KDC (area `undetermined` between Kerberos and the
 network) or a realm with no KDC are `diagnosed`; a key mismatch, whose causes
-the client cannot tell apart, SSPI's `SEC_E_WRONG_PRINCIPAL` (the principal
+the client cannot tell apart, the client's own Kerberos library lacking
+support for an encryption type (`KRB5_PROG_ETYPE_NOSUPP`: not the KDC's
+answer, so it does not establish that no type is shared), Kerberos mutual
+authentication failing (`KRB5KRB_AP_ERR_MUT_FAIL`, which does not establish a
+key mismatch), SSPI's `SEC_E_WRONG_PRINCIPAL` (the principal
 that answered is not the one targeted, which Kerberos reports for a key that
 did not match and NTLM can report too; area Windows authentication), SSPI's
 `SEC_E_NO_AUTHENTICATING_AUTHORITY` (a
@@ -222,10 +230,10 @@ does not establish one cause.
 Session validation of an integrated login reads `authScheme`, the scheme SQL
 Server authenticated the login with (`CONNECTIONPROPERTY('auth_scheme')`:
 `KERBEROS`, `NTLM`), in the same query, so it costs no round trip; NTLM is a
-confirmed finding unless the client already reported it. sqlcmd's own driver
-connection runs native's fixed three-column query, so it reports no scheme. The
-clock offset compares SQL Server's clock with this computer's: a limitation
-says it is not the KDC's time. The report adds:
+confirmed finding unless the client already reported that Negotiate chose it.
+sqlcmd's own driver connection runs native's fixed three-column query, so it
+reports no scheme. The clock offset compares SQL Server's clock with this
+computer's: a limitation says it is not the KDC's time. The report adds:
 
 - `executionStatus` (`completed`, `partial`, `canceled`, `failed`,
   `invalidInvocation`) and `diagnosticOutcome` (`passed`, `issueDetected`,

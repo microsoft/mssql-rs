@@ -206,10 +206,15 @@ impl SecurityCodes {
         }
     }
 
-    /// The code that says the most: the Kerberos library's, then GSSAPI's
-    /// or SSPI's, as its symbolic name or, when it has none, in hex.
-    pub(super) fn most_specific(self) -> Option<String> {
-        if let Some(minor) = self.gss_minor {
+    /// The code that established the codes' signal, which its finding cites,
+    /// as its symbolic name or, when it has none, in hex: the Kerberos
+    /// library's error when it gave the signal, otherwise SSPI's or GSSAPI's
+    /// status. A Kerberos error that gave none stays in the error chain only.
+    pub(super) fn establishing(self) -> Option<String> {
+        if let Some(minor) = self
+            .gss_minor
+            .filter(|minor| SecuritySignal::from_krb5(*minor).is_some())
+        {
             return Some(krb5_error_name(minor).map_or_else(|| hex(minor), str::to_string));
         }
         if let Some(status) = self.sspi {
@@ -292,6 +297,9 @@ pub(super) enum SecuritySignal {
     ClockSkew,
     /// No encryption type is supported on both sides.
     NoCommonEncryptionType,
+    /// The client's own Kerberos library lacks support for an encryption type
+    /// the request used: not the KDC's answer that no type is shared.
+    ClientLacksEncryptionType,
     /// The client's credentials use an encryption type its configuration
     /// does not allow for the request.
     CredentialsEncryptionTypeNotAllowed,
@@ -312,6 +320,10 @@ pub(super) enum SecuritySignal {
     /// A key did not match: the service could not read the ticket, or the
     /// client could not verify the service's answer.
     KeyMismatch,
+    /// Kerberos mutual authentication failed: the client could not confirm
+    /// the service's identity. The code does not say why, and does not
+    /// establish a key mismatch.
+    MutualAuthenticationFailed,
     /// Windows's mutual authentication failed: the principal that answered is
     /// not the one the client targeted. Kerberos reports it when a key did
     /// not match, and NTLM can report it too.
@@ -345,7 +357,8 @@ impl SecuritySignal {
             KRB5KDC_ERR_S_PRINCIPAL_UNKNOWN => Self::ServicePrincipalUnknown,
             KRB5KDC_ERR_PRINCIPAL_NOT_UNIQUE => Self::ServicePrincipalNotUnique,
             KRB5KRB_AP_ERR_SKEW | KRB5_KDCREP_SKEW => Self::ClockSkew,
-            KRB5KDC_ERR_ETYPE_NOSUPP | KRB5_PROG_ETYPE_NOSUPP => Self::NoCommonEncryptionType,
+            KRB5KDC_ERR_ETYPE_NOSUPP => Self::NoCommonEncryptionType,
+            KRB5_PROG_ETYPE_NOSUPP => Self::ClientLacksEncryptionType,
             KRB5_CC_NOT_KTYPE => Self::CredentialsEncryptionTypeNotAllowed,
             KRB5_FCC_NOFILE | KRB5_CC_NOTFOUND => Self::NoCredentials,
             KRB5KRB_AP_ERR_TKT_EXPIRED => Self::CredentialsExpired,
@@ -364,8 +377,8 @@ impl SecuritySignal {
             KRB5KRB_AP_ERR_MODIFIED
             | KRB5KRB_AP_ERR_BAD_INTEGRITY
             | KRB5KRB_AP_ERR_BADKEYVER
-            | KRB5KRB_AP_ERR_NOKEY
-            | KRB5KRB_AP_ERR_MUT_FAIL => Self::KeyMismatch,
+            | KRB5KRB_AP_ERR_NOKEY => Self::KeyMismatch,
+            KRB5KRB_AP_ERR_MUT_FAIL => Self::MutualAuthenticationFailed,
             _ => return None,
         })
     }
@@ -408,7 +421,11 @@ impl SecuritySignal {
                 Coverage::Inconclusive,
                 Domain::undetermined(&[auth_domain, "connectivity.network"]),
             ),
-            Self::KeyMismatch => (Coverage::Inconclusive, Domain::specific(KERBEROS_DOMAIN)),
+            Self::KeyMismatch
+            | Self::ClientLacksEncryptionType
+            | Self::MutualAuthenticationFailed => {
+                (Coverage::Inconclusive, Domain::specific(KERBEROS_DOMAIN))
+            }
             Self::WrongPrincipal => (Coverage::Inconclusive, Domain::specific(auth_domain)),
             Self::LibraryMissing => (Coverage::Diagnosed, Domain::specific("client.driver")),
             Self::NoCredentials if codes.sspi.is_some() => {
@@ -459,6 +476,15 @@ impl SecuritySignal {
                      service account ({code})."
                 ),
             ),
+            Self::ClientLacksEncryptionType => (
+                "diagnose.finding.kerberos_client_lacks_etype",
+                format!(
+                    "The client's Kerberos library lacks support for an encryption type the \
+                     request used ({code}); this signal alone does not establish which type, or \
+                     that the KDC or the service account shares no encryption type with the \
+                     client."
+                ),
+            ),
             Self::CredentialsEncryptionTypeNotAllowed => (
                 "diagnose.finding.kerberos_credentials_etype_not_allowed",
                 format!(
@@ -503,6 +529,13 @@ impl SecuritySignal {
                     "A Kerberos key did not match ({code}): the SPN may be registered on an \
                      account other than the one SQL Server runs as, or that account's key may \
                      have changed; this signal alone does not establish which."
+                ),
+            ),
+            Self::MutualAuthenticationFailed => (
+                "diagnose.finding.kerberos_mutual_auth_failed",
+                format!(
+                    "Kerberos mutual authentication failed ({code}): the client could not \
+                     confirm the service's identity; this signal alone does not establish why."
                 ),
             ),
             Self::WrongPrincipal => (
@@ -664,13 +697,15 @@ impl LoginSecurity {
         })
     }
 
-    /// Whether Negotiate chose NTLM.
+    /// Whether Negotiate chose NTLM: the package it reports once the
+    /// negotiation completed. Until then, that package is only the one being
+    /// tried.
     pub(super) fn negotiate_chose_ntlm(&self) -> bool {
         self.package.eq_ignore_ascii_case("Negotiate")
             && self
                 .negotiated
                 .as_ref()
-                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("NTLM"))
+                .is_some_and(|(name, complete)| *complete && name.eq_ignore_ascii_case("NTLM"))
     }
 }
 
@@ -815,6 +850,84 @@ mod tests {
         assert_eq!(signal(codes(13, -1_765_328_324)), None);
     }
 
+    /// The finding cites the code that established its signal: GSSAPI's
+    /// status when the Kerberos error beneath it gave none.
+    #[test]
+    fn the_finding_cites_the_code_that_established_its_signal() {
+        let no_credentials = |minor: i32| SecurityCodes {
+            gss_major: Some(GSS_S_NO_CRED << 16),
+            gss_minor: Some(minor),
+            ..SecurityCodes::default()
+        };
+        // An unknown Kerberos error, and a known one that gives no signal
+        // (KRB5_KT_NOTFOUND).
+        for minor in [0x1234, -1_765_328_203] {
+            let codes = no_credentials(minor);
+            assert_eq!(
+                SecuritySignal::from_codes(codes),
+                Some(SecuritySignal::NoCredentials)
+            );
+            assert_eq!(
+                codes.establishing().as_deref(),
+                Some("GSS_S_NO_CRED"),
+                "{minor:#x}"
+            );
+        }
+        // A Kerberos error that gave the signal is the one cited.
+        assert_eq!(
+            no_credentials(-1_765_328_189).establishing().as_deref(),
+            Some("KRB5_FCC_NOFILE")
+        );
+    }
+
+    /// The signal of a GSSAPI failure with the Kerberos library's error
+    /// `minor`, and its finding as a report renders it.
+    fn kerberos_finding(minor: i32) -> (SecuritySignal, String) {
+        let codes = SecurityCodes {
+            gss_major: Some(13 << 16),
+            gss_minor: Some(minor),
+            ..SecurityCodes::default()
+        };
+        let signal = SecuritySignal::from_codes(codes).expect("the code gives a signal");
+        let code = codes.establishing().expect("a code established the signal");
+        (signal, signal.finding(&code).render("en-US"))
+    }
+
+    /// The client's own Kerberos library lacking an encryption type is not
+    /// the KDC's answer that none is shared with the client.
+    #[test]
+    fn a_local_encryption_type_failure_is_not_the_kdcs() {
+        let (signal, text) = kerberos_finding(-1_765_328_370);
+        assert_eq!(signal, SecuritySignal::NoCommonEncryptionType);
+        assert!(text.contains("(KRB5KDC_ERR_ETYPE_NOSUPP)"), "{text}");
+        let (signal, text) = kerberos_finding(-1_765_328_234);
+        assert_eq!(signal, SecuritySignal::ClientLacksEncryptionType);
+        assert!(text.contains("(KRB5_PROG_ETYPE_NOSUPP)"), "{text}");
+        assert!(
+            text.contains("client's Kerberos library lacks support"),
+            "{text}"
+        );
+        assert!(!text.contains("supported by both"), "{text}");
+        assert!(text.contains("does not establish which type"), "{text}");
+    }
+
+    /// Mutual authentication failing does not establish a key mismatch;
+    /// Kerberos's own key codes still do.
+    #[test]
+    fn mutual_authentication_failing_is_not_a_key_mismatch() {
+        let (signal, text) = kerberos_finding(-1_765_328_338);
+        assert_eq!(signal, SecuritySignal::MutualAuthenticationFailed);
+        assert!(
+            text.contains("mutual authentication failed (KRB5KRB_AP_ERR_MUT_FAIL)"),
+            "{text}"
+        );
+        assert!(!text.contains("key did not match"), "{text}");
+        assert!(text.contains("does not establish why"), "{text}");
+        let (signal, text) = kerberos_finding(-1_765_328_343);
+        assert_eq!(signal, SecuritySignal::KeyMismatch);
+        assert!(text.contains("key did not match"), "{text}");
+    }
+
     #[test]
     fn sspi_statuses_give_their_signal() {
         let signal = |status: u32| {
@@ -849,9 +962,17 @@ mod tests {
     fn only_specific_signals_are_diagnosed() {
         let none = SecurityCodes::default();
         let windows = "security.authentication.windows";
-        let (coverage, domain) = SecuritySignal::KeyMismatch.coverage(none, windows);
-        assert_eq!(coverage, Coverage::Inconclusive);
-        assert_eq!(domain, Domain::specific(KERBEROS_DOMAIN));
+        // A key mismatch, the client's own library lacking an encryption
+        // type, and mutual authentication failing each leave the cause open.
+        for open in [
+            SecuritySignal::KeyMismatch,
+            SecuritySignal::ClientLacksEncryptionType,
+            SecuritySignal::MutualAuthenticationFailed,
+        ] {
+            let (coverage, domain) = open.coverage(none, windows);
+            assert_eq!(coverage, Coverage::Inconclusive, "{open:?}");
+            assert_eq!(domain, Domain::specific(KERBEROS_DOMAIN), "{open:?}");
+        }
         let (coverage, domain) = SecuritySignal::WrongPrincipal.coverage(none, windows);
         assert_eq!(coverage, Coverage::Inconclusive);
         assert_eq!(domain, Domain::specific(windows));
@@ -965,7 +1086,7 @@ mod tests {
             Some(SecuritySignal::ServicePrincipalUnknown)
         );
         assert_eq!(
-            SecurityCodes::of(&error).most_specific().as_deref(),
+            SecurityCodes::of(&error).establishing().as_deref(),
             Some("KRB5KDC_ERR_S_PRINCIPAL_UNKNOWN")
         );
     }
