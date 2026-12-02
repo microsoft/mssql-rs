@@ -23,7 +23,9 @@
 //! ```
 
 use crate::{EntraIdTokenFactory, TdsAuthenticationMethod, TdsResult};
-use mssql_tds::connection::client_context::{ClientContext, DriverVersion};
+use mssql_tds::connection::client_context::{
+    ClientContext, DEFAULT_CONNECT_TIMEOUT_SECS, DriverVersion,
+};
 use mssql_tds::core::EncryptionSetting;
 use std::fmt;
 use std::path::PathBuf;
@@ -235,7 +237,7 @@ impl AuthMethod {
 /// | Encryption | [`On`](EncryptionLevel::On) |
 /// | Trust cert | `false` |
 /// | Connect timeout | Native default (15 seconds) |
-/// | Login timeout | Falls back to connect timeout |
+/// | Login timeout | 15 seconds, independent of connect timeout |
 /// | Connect retry count | Native default (1 retry) |
 /// | Connect retry interval | Native default (10 seconds) |
 #[derive(Debug, Clone)]
@@ -255,8 +257,8 @@ pub struct Config {
     send_string_parameters_as_unicode: bool,
     multi_subnet_failover: bool,
     transport: Transport,
-    connect_timeout: Option<u32>,
-    login_timeout: Option<u32>,
+    connect_timeout: u32,
+    login_timeout: u32,
     connect_retry_count: Option<u32>,
     connect_retry_interval: Option<u32>,
 }
@@ -283,8 +285,8 @@ impl Config {
             send_string_parameters_as_unicode: true,
             multi_subnet_failover: false,
             transport: Transport::Tcp,
-            connect_timeout: None,
-            login_timeout: None,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT_SECS,
+            login_timeout: DEFAULT_CONNECT_TIMEOUT_SECS,
             connect_retry_count: None,
             connect_retry_interval: None,
         }
@@ -317,19 +319,22 @@ impl Config {
     /// Set the timeout for each TCP connect attempt, in seconds.
     ///
     /// A value of `0` uses the native per-attempt timeout (15 seconds).
-    /// If the login timeout is unset, `0` also disables the overall login deadline.
+    /// Changing this setting does not change the overall login deadline.
     pub fn connect_timeout(&mut self, seconds: u32) -> &mut Self {
-        self.connect_timeout = Some(seconds);
+        self.connect_timeout = match seconds {
+            0 => DEFAULT_CONNECT_TIMEOUT_SECS,
+            seconds => seconds,
+        };
         self
     }
 
     /// Set the overall login timeout, in seconds, including network connect,
     /// the TDS handshake, and token acquisition.
     ///
-    /// `None` falls back to the connect timeout. `Some(0)` disables the overall
+    /// `None` restores the default of 15 seconds. `Some(0)` disables the overall
     /// deadline without changing the per-attempt timeout.
     pub fn login_timeout(&mut self, seconds: Option<u32>) -> &mut Self {
-        self.login_timeout = seconds;
+        self.login_timeout = seconds.unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
         self
     }
 
@@ -610,8 +615,8 @@ impl Config {
             }
         }
 
-        ctx.connect_timeout = self.connect_timeout.unwrap_or(ctx.connect_timeout);
-        ctx.login_timeout = self.login_timeout;
+        ctx.connect_timeout = self.connect_timeout;
+        ctx.login_timeout = Some(self.login_timeout);
         ctx.connect_retry_count = self.connect_retry_count.unwrap_or(ctx.connect_retry_count);
         ctx.connect_retry_interval = self
             .connect_retry_interval
@@ -684,7 +689,7 @@ mod tests {
         let native = ClientContext::default();
         let ctx = cfg.to_client_context();
         assert_eq!(ctx.connect_timeout, native.connect_timeout);
-        assert_eq!(ctx.login_timeout, native.login_timeout);
+        assert_eq!(ctx.login_timeout, Some(15));
         assert_eq!(ctx.connect_retry_count, native.connect_retry_count);
         assert_eq!(ctx.connect_retry_interval, native.connect_retry_interval);
 
@@ -699,7 +704,12 @@ mod tests {
         assert_eq!(ctx.connect_retry_interval, 2);
 
         cfg.login_timeout(None);
-        assert_eq!(cfg.to_client_context().login_timeout, None);
+        let ctx = cfg.to_client_context();
+        assert_eq!((ctx.connect_timeout, ctx.login_timeout), (3, Some(15)));
+
+        cfg.login_timeout(Some(60)).connect_timeout(0);
+        let ctx = cfg.to_client_context();
+        assert_eq!((ctx.connect_timeout, ctx.login_timeout), (15, Some(60)));
     }
 
     #[test]
