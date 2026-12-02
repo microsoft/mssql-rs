@@ -1760,6 +1760,12 @@
       ]
     },
     {
+      "id": "diagnose.limitation.admin_named_instance_dac_unsupported",
+      "message": "The dedicated administrator connection to a named instance gets its port from SQL Server Browser's DAC request, which the diagnostic client does not make. Its endpoint evidence is unavailable; sqlcmd's own driver, when supplied, still checks the connection.",
+      "translation": "The dedicated administrator connection to a named instance gets its port from SQL Server Browser's DAC request, which the diagnostic client does not make. Its endpoint evidence is unavailable; sqlcmd's own driver, when supplied, still checks the connection.",
+      "placeholders": []
+    },
+    {
       "id": "diagnose.limitation.async_runtime",
       "message": "The diagnosis could not start its async runtime: {error}.",
       "translation": "The diagnosis could not start its async runtime: {error}.",
