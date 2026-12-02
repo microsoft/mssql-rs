@@ -2171,16 +2171,21 @@ impl Diagnosis {
             .map(|i| i + looked_up_after);
         let tcp = tcp_at.map(|i| &groups[i]);
         let tcp_superseded = tcp_at.is_some_and(|i| Some(i) != primary_at);
-        // Port 1434's name did not resolve and the DAC lookup resolved it
-        // again: name resolution is the lookup's, port 1434's failure kept,
-        // superseded, and no TCP path is left. When the lookup could not
-        // resolve the name either, name resolution still reports it.
-        let unresolved_dac_port = tcp.and_then(|t| t.dns).filter(|dns| {
+        // Port 1434's resolver failed (its name did not resolve, or the
+        // client went on with addresses its DNS cache kept), and the DAC
+        // lookup, which resolves without that cache, resolved the name: name
+        // resolution is the lookup's, port 1434's failure kept, superseded.
+        // Without addresses no TCP path is left; cached ones were connected
+        // to, and are still checked. When the lookup could not resolve the
+        // name either, name resolution still reports port 1434's.
+        let superseded_dns = tcp.and_then(|t| t.dns).filter(|dns| {
             dac_replaced
-                && dns.failed()
+                && (dns.failed()
+                    || dns.detail(connect_stage::SOURCE)
+                        == Some(connect_stage::SOURCE_FALLBACK_CACHE))
                 && lookup.is_some_and(|l| l.detail(connect_stage::ADDRESSES).is_some())
         });
-        let tcp = tcp.filter(|_| unresolved_dac_port.is_none());
+        let tcp = tcp.filter(|_| !superseded_dns.is_some_and(Step::failed));
         // Without any stage the client was about to open a pipe (shared
         // memory first, without a prefix) when it stopped.
         let first_pipe = match groups.first() {
@@ -2198,7 +2203,7 @@ impl Diagnosis {
         });
 
         self.moved_past(target, &groups, primary_at, &all);
-        if let Some(dns) = unresolved_dac_port {
+        if let Some(dns) = superseded_dns {
             self.superseded_resolver_failure(dns);
         }
         let pipe_used = primary.and_then(|g| g.pipe).filter(|p| p.ok == Some(true));
@@ -2208,7 +2213,7 @@ impl Diagnosis {
         let (status, limitations) = (self.status, self.limitations.len());
         let name_failed = self.name_resolution(
             target,
-            tcp,
+            tcp.filter(|_| superseded_dns.is_none()),
             lookup,
             not_tcp.clone(),
             timed_out,
@@ -10699,6 +10704,108 @@ pub(crate) mod tests {
                 .is_some_and(|l| l.contains("A network-related")),
             "{text}"
         );
+        assert!(!text.contains("TCP Provider"), "{text}");
+    }
+
+    /// Port 1434's resolver failed and the client went on with the address
+    /// its DNS cache kept, which refused; the DAC lookup, which resolves
+    /// without that cache, then resolved the name, and SQL Server Browser
+    /// gave no DAC port: name resolution is the lookup's, port 1434's
+    /// resolver error is kept, superseded, and its refused connect is still
+    /// checked. The lookup's failure is the report's and blocks the checks
+    /// after it.
+    #[test]
+    fn a_default_dac_lookup_that_resolved_the_name_supersedes_port_1434s_cache_fallback() {
+        let cached = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[
+                    (cs::HOST, "db01"),
+                    (cs::ADDRESSES, "10.0.0.1"),
+                    (cs::SOURCE, cs::SOURCE_FALLBACK_CACHE),
+                    (cs::OS_ERROR, "11001"),
+                    (cs::IO_KIND, "Uncategorized"),
+                    (cs::ERROR, "No such host is known. (os error 11001)"),
+                ],
+            )
+            .add(
+                Stage::Tcp,
+                Some(false),
+                1,
+                2,
+                &[
+                    (cs::ADDRESS, "10.0.0.1"),
+                    (cs::PORT, "1434"),
+                    (cs::OS_ERROR, "10061"),
+                    (cs::IO_KIND, "ConnectionRefused"),
+                    (cs::ERROR, "refused"),
+                ],
+            );
+        let report = observed(
+            request("admin:db01", Depth::SessionValidation),
+            then_default_dac_lookup(
+                cached,
+                2,
+                Some(false),
+                &[RESOLVED, (cs::RESULT, "noAnswer")],
+            ),
+            Ended::Failed(Error::ConnectionError("no answer".to_string())),
+        );
+        let name = checked(&report, CheckId::NameResolution);
+        assert_eq!(name.coverage, Coverage::Passed, "{report:#?}");
+        assert_eq!(name.field("result"), Some("resolved"));
+        assert_eq!(name.field("source"), None);
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| f.check != CheckId::NameResolution),
+            "{:#?}",
+            report.findings
+        );
+        let tcp = checked(&report, CheckId::TcpConnect);
+        assert_eq!(tcp.coverage, Coverage::Diagnosed, "{report:#?}");
+        assert_eq!(tcp.field("port"), Some("1434"));
+        let results: Vec<TcpResult> = tcp.attempts.iter().map(|a| a.result).collect();
+        assert_eq!(results, [TcpResult::Refused], "{tcp:#?}");
+        assert_eq!(
+            report.domain,
+            Some(Domain::undetermined(&[
+                "connectivity.instanceResolution",
+                "connectivity.network"
+            ])),
+            "{report:#?}"
+        );
+        for id in [CheckId::ConnectionAttempt, CheckId::SessionValidation] {
+            assert_eq!(
+                checked(&report, id).skip,
+                Some(Skip::BlockedBy(CheckId::InstanceResolution)),
+                "{id:?}: {report:#?}"
+            );
+        }
+        let resolver: Vec<&ErrorRecord> = report
+            .errors
+            .iter()
+            .filter(|e| e.check == CheckId::NameResolution)
+            .collect();
+        assert_eq!(resolver.len(), 1, "{:#?}", report.errors);
+        assert!(resolver[0].superseded && resolver[0].text.is_none());
+        assert_eq!(resolver[0].os_error, Some(11001));
+        assert_eq!(resolver[0].code.as_deref(), Some("notFound"));
+        assert!(
+            report
+                .errors
+                .iter()
+                .filter(|e| e.check == CheckId::TcpConnect)
+                .all(|e| e.superseded),
+            "{:#?}",
+            report.errors
+        );
+        let text = report::text(&report);
+        assert_eq!(error_lines(&text).len(), 3, "{text}");
         assert!(!text.contains("TCP Provider"), "{text}");
     }
 
