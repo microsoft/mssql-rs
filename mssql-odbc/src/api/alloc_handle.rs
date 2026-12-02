@@ -3,6 +3,8 @@
 
 //! Implementation of SQLAllocHandle — the ODBC handle allocation entry point.
 
+use std::sync::Arc;
+
 use tracing::{debug, error};
 
 use crate::api::odbc_types::{
@@ -133,6 +135,10 @@ unsafe fn alloc_dbc_with_encoding(
         "SQLAllocHandle(DBC): input_handle is not an ENV handle"
     );
 
+    // Built before the ENV lock is taken: runtime setup is several syscalls,
+    // and concurrent DBC allocations on one ENV would serialize behind it.
+    let runtime = crate::handles::new_connection_runtime(Arc::downgrade(&env.reaper));
+
     let Ok(mut env_state) = env.inner.lock() else {
         error!("SQLAllocHandle(DBC): env mutex poisoned");
         return SQL_ERROR;
@@ -172,7 +178,7 @@ unsafe fn alloc_dbc_with_encoding(
             return SQL_ERROR;
         }
     };
-    let runtime = match crate::handles::new_connection_runtime() {
+    let runtime = match runtime {
         Ok(runtime) => runtime,
         Err(e) => {
             post_sql_error(
