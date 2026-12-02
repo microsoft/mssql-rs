@@ -39,6 +39,8 @@ use super::util::write_if_some;
 use crate::api::odbc_types::{
     SQL_ERROR, SQL_INVALID_HANDLE, SQL_NEED_DATA, SqlHandle, SqlPointer, SqlReturn,
 };
+use crate::conversion::error::ConvError;
+use crate::conversion::param_convert::{ParamBuildError, incomplete_utf16_tail};
 use crate::error::free_errors;
 use crate::handles::stmt::{DaeTarget, STMT_STATE_EXEC_STARTED};
 use crate::handles::{HandleType, StmtHandle, handle_from_raw};
@@ -281,11 +283,43 @@ fn sql_param_data_operation(
         if !dae.progress.put_data_called {
             Some(ERR_FUNCTION_SEQUENCE)
         } else if !dae.progress.is_null {
-            match dae.current_param().and_then(|param| param.expected_len) {
-                Some(expected) if expected != dae.progress.bytes_sent => {
-                    Some(ERR_DAE_LENGTH_MISMATCH)
-                }
-                _ => None,
+            let encoded_tail_error = dae
+                .current_param()
+                .filter(|param| {
+                    param.binding.sql_type == crate::api::odbc_types::SQL_SS_JSON
+                        && param.binding.c_type == crate::api::odbc_types::SQL_C_CHAR
+                        && !param.client_encoding.is_utf8()
+                        && param.is_buffered()
+                })
+                .and_then(|param| {
+                    match param
+                        .client_encoding
+                        .prefix_len(&dae.progress.buffer, dae.progress.buffer.len())
+                    {
+                        Ok(length) if length == dae.progress.buffer.len() => None,
+                        Ok(_) | Err(ConvError::InvalidCharacterValue) => {
+                            Some(ERR_DAE_LENGTH_MISMATCH)
+                        }
+                        Err(error) => Some(ParamBuildError::Value(error).diag()),
+                    }
+                });
+            if dae.current_param().is_some_and(|param| {
+                param.binding.sql_type == crate::api::odbc_types::SQL_SS_JSON
+                    && (!dae.progress.carry.is_empty()
+                        || (dae.deferred
+                            && param.binding.c_type == crate::api::odbc_types::SQL_C_WCHAR
+                            && incomplete_utf16_tail(&dae.progress.buffer) != 0))
+            }) {
+                Some(ERR_DAE_LENGTH_MISMATCH)
+            } else {
+                encoded_tail_error.or_else(|| {
+                    match dae.current_param().and_then(|param| param.expected_len) {
+                        Some(expected) if expected != dae.progress.bytes_sent => {
+                            Some(ERR_DAE_LENGTH_MISMATCH)
+                        }
+                        _ => None,
+                    }
+                })
             }
         } else {
             None
@@ -1897,6 +1931,129 @@ mod tests {
         let ret = unsafe { sql_param_data(h.stmt, &mut p) };
         assert_eq!(ret, SQL_ERROR);
 
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(
+            state.diag_records[0].sql_state,
+            ERR_DAE_LENGTH_MISMATCH.state
+        );
+        assert!(!state.needs_data());
+    }
+
+    #[test]
+    fn json_incomplete_character_at_param_data_aborts_and_clears_carry() {
+        use crate::api::odbc_types::SQL_SS_JSON;
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            let param = DaeParam::unbounded(0, std::ptr::null_mut(), None)
+                .with_binding_types(crate::api::odbc_types::SQL_C_WCHAR, SQL_SS_JSON);
+            let mut dae = DaeState::for_test(vec![param], Some(0));
+            dae.progress.put_data_called = true;
+            dae.progress.carry = vec![0x3d, 0xd8];
+            state.dae = Some(dae);
+        }
+        let mut token = std::ptr::null_mut();
+        assert_eq!(unsafe { sql_param_data(h.stmt, &mut token) }, SQL_ERROR);
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(
+            state.diag_records[0].sql_state,
+            ERR_DAE_LENGTH_MISMATCH.state
+        );
+        assert!(!state.needs_data());
+    }
+
+    #[test]
+    fn json_deferred_wide_tail_is_validated_before_the_next_buffered_parameter() {
+        use crate::api::exports::{SQLParamData, SQLPutData};
+        use crate::api::odbc_types::{SQL_C_WCHAR, SQL_INTEGER, SQL_SS_JSON, SQL_SUCCESS};
+
+        for (bytes, incomplete) in [
+            (vec![0x5b], true),
+            (vec![0x5b, 0, 0x3d, 0xd8], true),
+            (vec![0x5b, 0, 0x3d, 0xd8, 0], true),
+            (vec![0x5b, 0, 0x3d, 0xd8, 0, 0xde], false),
+            (vec![0x5b, 0, 0x5d, 0], false),
+            (vec![], false),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut json = DaeParam::unbounded(0, 1usize as SqlPointer, None)
+                .with_binding_types(SQL_C_WCHAR, SQL_SS_JSON);
+            json.transcode = Some(crate::conversion::param_convert::DaeTranscode::new(
+                SQL_C_WCHAR,
+                SQL_SS_JSON,
+                mssql_tds::token::tokens::SqlCollation::default(),
+            ));
+            let mut trailing = DaeParam::unbounded(1, 2usize as SqlPointer, None)
+                .with_binding_types(SQL_C_CHAR, SQL_INTEGER);
+            trailing.set_buffered(true);
+            let dae = DaeState::new(
+                crate::handles::wire::WireLease::detached_for_test(
+                    mssql_tds::test_client_support::tds_client_from_tokens(Vec::new()),
+                    h.stmt,
+                ),
+                None,
+                None,
+                vec![json, trailing],
+            )
+            .deferred(Vec::new(), Some("SELECT ?, ?".into()), 0);
+            stmt.inner.lock().unwrap().dae = Some(dae);
+            let mut token = std::ptr::null_mut();
+            assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_NEED_DATA);
+            let mut bytes = bytes;
+            if bytes.is_empty() {
+                assert_eq!(
+                    unsafe { SQLPutData(h.stmt, bytes.as_mut_ptr().cast(), 0) },
+                    SQL_SUCCESS
+                );
+            }
+            for byte in &mut bytes {
+                assert_eq!(
+                    unsafe { SQLPutData(h.stmt, (byte as *mut u8).cast(), 1) },
+                    SQL_SUCCESS
+                );
+            }
+            let result = unsafe { SQLParamData(h.stmt, &mut token) };
+            let state = stmt.inner.lock().unwrap();
+            if incomplete {
+                assert_eq!(result, SQL_ERROR, "{bytes:?}");
+                assert_eq!(
+                    state.diag_records[0].sql_state, ERR_DAE_LENGTH_MISMATCH.state,
+                    "{bytes:?}"
+                );
+                assert!(!state.needs_data());
+            } else {
+                assert_eq!(result, SQL_NEED_DATA, "{bytes:?}");
+                assert_eq!(token, 2usize as SqlPointer);
+                assert_eq!(state.dae.as_ref().unwrap().buffered[0].1, bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn json_buffered_cp932_partial_character_is_rejected_before_substitution() {
+        use crate::api::odbc_types::{SQL_SS_JSON, SQL_SUCCESS};
+        use crate::api::put_data::sql_put_data;
+        use crate::conversion::client_encoding::ClientEncoding;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            let mut param = DaeParam::unbounded(0, std::ptr::null_mut(), None)
+                .with_binding_types(SQL_C_CHAR, SQL_SS_JSON);
+            param.client_encoding = ClientEncoding::for_code_page(932).unwrap();
+            param.set_buffered(true);
+            state.dae = Some(DaeState::for_test(vec![param], Some(0)));
+        }
+        let mut bytes = [b'[', b'"', 0x82];
+        assert_eq!(
+            unsafe { sql_put_data(h.stmt, bytes.as_mut_ptr().cast(), 3) },
+            SQL_SUCCESS
+        );
+        let mut token = std::ptr::null_mut();
+        assert_eq!(unsafe { sql_param_data(h.stmt, &mut token) }, SQL_ERROR);
         let state = stmt.inner.lock().unwrap();
         assert_eq!(
             state.diag_records[0].sql_state,
