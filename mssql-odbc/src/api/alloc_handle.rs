@@ -3,8 +3,6 @@
 
 //! Implementation of SQLAllocHandle — the ODBC handle allocation entry point.
 
-use std::sync::Arc;
-
 use tracing::{debug, error};
 
 use crate::api::odbc_types::{
@@ -174,9 +172,21 @@ unsafe fn alloc_dbc_with_encoding(
             return SQL_ERROR;
         }
     };
+    let runtime = match crate::handles::new_connection_runtime() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            post_sql_error(
+                &mut env_state,
+                SQLSTATE_HY000,
+                0,
+                format!("failed to create connection runtime: {e}"),
+            );
+            return SQL_ERROR;
+        }
+    };
     let dbc = Box::new(DbcHandle::new(
         input_handle,
-        Arc::clone(&env.runtime),
+        runtime,
         client_encoding,
         env_state.odbc_version,
     ));
