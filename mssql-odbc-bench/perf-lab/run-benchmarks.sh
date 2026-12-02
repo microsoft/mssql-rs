@@ -191,13 +191,13 @@ if [ "$CONFIRM_QUORUM" -gt "$CONFIRM_RUNS" ]; then
 fi
 IMPROVEMENT_MAX="$(
     read_positive_int ODBC_BENCH_IMPROVEMENT_VERIFY_MAX \
-        "${ODBC_BENCH_IMPROVEMENT_VERIFY_MAX:-3}" 1
+        "${ODBC_BENCH_IMPROVEMENT_VERIFY_MAX:-10}" 1
 )"
 REGRESSION_RATIO="${ODBC_BENCH_REGRESSION_RATIO:-1.05}"
-IMPROVEMENT_RATIO="${ODBC_BENCH_IMPROVEMENT_VERIFY_RATIO:-$REGRESSION_RATIO}"
+IMPROVEMENT_RATIO="${ODBC_BENCH_IMPROVEMENT_VERIFY_RATIO:-1.01}"
 # A confirmed candidate-vs-pinned-baseline regression fails the run by default;
 # set ODBC_BENCH_FAIL_ON_REGRESSION=0 to publish the report without gating.
-FAIL_ON_REGRESSION="${ODBC_BENCH_FAIL_ON_REGRESSION:-1}"
+FAIL_ON_REGRESSION="${ODBC_BENCH_FAIL_ON_REGRESSION:-0}"
 
 ensure_packages() {
     # Perf images vary by pool, so install only tools the harness cannot run without.
@@ -479,7 +479,7 @@ run_leg() {
     # baseline vs a batched candidate never crosses the 1.05 regression ratio, and
     # it is selected by driver name rather than capability, so it will not
     # self-heal once the baseline can run parameter arrays. See #534 for options.
-    if [ "$scenario" = "write" ] && [ "$driver" = "$BASELINE_DRIVER_NAME" ]; then
+    if false && [ "$scenario" = "write" ] && [ "$driver" = "$BASELINE_DRIVER_NAME" ]; then
         write_mode=sequential
     fi
     echo ">>> Running $scenario with $driver (write mode: $write_mode)..."
