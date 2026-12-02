@@ -221,6 +221,9 @@ pub(crate) struct EnvHandle {
     /// DBCs can hold a reference without lifetime issues. Shutdown is handled
     /// by `SharedRuntime`'s own `Drop`, so this handle needs no `Drop` of its
     /// own and the field is never vacated while the ENV is live.
+    // ADO 50014 prototype: connections now own their runtimes; removing this
+    // one (and its idle worker) is production follow-up.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) runtime: Arc<SharedRuntime>,
 }
 
@@ -254,6 +257,19 @@ fn new_runtime() -> io::Result<Runtime> {
         .inspect_err(|e| {
             error!(%e, "failed to create Tokio runtime");
         })
+}
+
+/// Builds the runtime a DBC owns. `current_thread` lets the thread inside
+/// `block_on` drive the reactor itself, so a round trip that has to wait
+/// costs one wakeup instead of a worker hop (ADO 50014 prototype).
+pub(crate) fn new_connection_runtime() -> io::Result<Arc<SharedRuntime>> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .inspect_err(|e| {
+            error!(%e, "failed to create connection Tokio runtime");
+        })
+        .map(|runtime| Arc::new(SharedRuntime::new(runtime)))
 }
 
 impl EnvHandle {
