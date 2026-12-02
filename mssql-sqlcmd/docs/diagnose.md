@@ -153,16 +153,20 @@ Browser gives none (no answer, or an answer that is not a DAC port,
 `invalidResponse`); the checks after it are `blockedByPrerequisite`. A
 default instance's connects to port 1434 and, when that does not connect,
 asks the DAC request for `MSSQLServer` (reported without an `instance`):
-another port is the TCP path, with port 1434's errors (its connects', or its
-name's when it did not resolve) kept, superseded; port 1434 again ends the
-attempt, with a confirmed finding. A request that gave no port ends it as
-well: the connection attempt and the checks after it are
-`blockedByPrerequisite`, with `"blockedBy": "instanceResolution"`, and
-`tcpConnect` reports port 1434's connects. When port 1434's resolver failed
-and the request, which resolves without the DNS cache, resolved the name,
-`nameResolution` is the request's, port 1434's failed resolving kept,
-superseded; `tcpConnect` is then blocked too, unless the client went on with
-addresses its DNS cache kept, whose connects it still reports.
+another port is the TCP path, with port 1434's errors (its connects', and its
+resolver's when it failed, whether or not the DNS cache then gave addresses)
+kept, superseded; port 1434 again ends the attempt, with a confirmed finding.
+A request that gave no port ends it as well: the connection attempt and the
+checks after it are `blockedByPrerequisite`, with
+`"blockedBy": "instanceResolution"`, and `tcpConnect` reports port 1434's
+connects. When port 1434's resolver failed (its name did not resolve, or the
+client went on with addresses its DNS cache kept) and the request, which
+resolves without the DNS cache, resolved the name, that failure is kept,
+superseded, and `nameResolution` is the request's, or on another port that
+port's own; `tcpConnect` still reports the connects made with cached
+addresses. Without them, a request that gave no port blocks `tcpConnect` too,
+and one that gave 1434 again leaves the name that did not resolve as port
+1434's failure, which `nameResolution` reports.
 Their errors read as the driver words them: a DAC request that gave no port as
 SNI's error 43, port 1434's failure, refused or a name that did not resolve,
 as its error 42 with that failure's code. A DAC refused away from the loopback
@@ -211,7 +215,8 @@ failed (`login completed; last successful operation: login; retries: 0;
 transport loss: reset (OS error 10054)`). When the resolver fails and the client goes on with addresses its
 DNS cache kept from an earlier resolution, `nameResolution` reports the
 resolver's failure, with `"source": "fallbackCache"` and the cached
-addresses, and `tcpConnect` is still checked with those addresses. The report adds:
+addresses (unless a default instance's DAC request then resolved the name, as
+described above), and `tcpConnect` is still checked with those addresses. The report adds:
 
 - `executionStatus` (`completed`, `partial`, `canceled`, `failed`,
   `invalidInvocation`) and `diagnosticOutcome` (`passed`, `issueDetected`,

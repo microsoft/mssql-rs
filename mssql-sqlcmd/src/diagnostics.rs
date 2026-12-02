@@ -2173,17 +2173,21 @@ impl Diagnosis {
         let tcp_superseded = tcp_at.is_some_and(|i| Some(i) != primary_at);
         // Port 1434's resolver failed (its name did not resolve, or the
         // client went on with addresses its DNS cache kept), and the DAC
-        // lookup, which resolves without that cache, resolved the name: name
-        // resolution is the lookup's, port 1434's failure kept, superseded.
-        // Without addresses no TCP path is left; cached ones were connected
-        // to, and are still checked. When the lookup could not resolve the
-        // name either, name resolution still reports port 1434's.
+        // lookup, which resolves without that cache, then resolved the name:
+        // name resolution is the lookup's, port 1434's failure kept,
+        // superseded. Without addresses no TCP path is left; cached ones were
+        // connected to, and are still checked. But a name that gave no
+        // address is the failure the client reports when SQL Server Browser
+        // gave 1434 again (SNI's error 42), and name resolution still reports
+        // it, as it does when the lookup could not resolve the name either.
+        // Another port moved past port 1434 (`dac_default_port_moved_past`).
         let superseded_dns = tcp.and_then(|t| t.dns).filter(|dns| {
-            dac_replaced
-                && (dns.failed()
-                    || dns.detail(connect_stage::SOURCE)
-                        == Some(connect_stage::SOURCE_FALLBACK_CACHE))
+            target.protocol == Protocol::Admin
+                && target.instance.is_none()
+                && !other_dac_port
                 && lookup.is_some_and(|l| l.detail(connect_stage::ADDRESSES).is_some())
+                && resolver_failed(dns)
+                && (dac_replaced || !dns.failed())
         });
         let tcp = tcp.filter(|_| !superseded_dns.is_some_and(Step::failed));
         // Without any stage the client was about to open a pipe (shared
@@ -3611,12 +3615,13 @@ impl Diagnosis {
     /// A default instance's dedicated administrator connection did not
     /// connect on port 1434 (`group`); as the client does, sqlcmd then asked
     /// SQL Server Browser for its DAC port and connected there, checked
-    /// below. Its errors, a name that did not resolve or connects that
-    /// failed, are kept, superseded: the driver reports none of them.
+    /// below. Its errors, a resolver that failed (whether or not the DNS
+    /// cache then gave addresses) or connects that failed, are kept,
+    /// superseded: the driver reports none of them.
     fn dac_default_port_moved_past(&mut self, group: &Transport) {
         let unresolved = group
             .dns
-            .filter(|d| d.ok == Some(false))
+            .filter(|d| resolver_failed(d))
             .map(|dns| self.superseded_resolver_failure(dns));
         let mut reason = None;
         for step in group.tcp.iter().filter(|s| s.ok != Some(true)) {
@@ -5628,6 +5633,12 @@ fn aggregate(checks: &[Check]) -> DiagnosticOutcome {
 #[cfg(test)]
 fn dns_result(error: &std::io::Error) -> (&'static str, bool) {
     dns_result_from(error.raw_os_error(), &error.to_string())
+}
+
+/// Whether the resolver failed for `dns`, a `dns` stage: the name did not
+/// resolve, or the client went on with addresses its DNS cache kept.
+fn resolver_failed(dns: &Step) -> bool {
+    dns.failed() || dns.detail(connect_stage::SOURCE) == Some(connect_stage::SOURCE_FALLBACK_CACHE)
 }
 
 /// A resolving that gave no address (a `dns` stage, or an instance lookup's
@@ -9919,27 +9930,49 @@ pub(crate) mod tests {
     /// ended (`ok`) with `lookup`'s details. A lookup that resolved the name
     /// lists its addresses there (see [`RESOLVED`]).
     fn default_dac_stages(ok: Option<bool>, lookup: &[(&'static str, &'static str)]) -> Stages {
-        let refused = Stages::new()
-            .add(
-                Stage::Dns,
-                Some(true),
-                0,
-                1,
-                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
-            )
-            .add(
-                Stage::Tcp,
-                Some(false),
-                1,
-                2,
-                &[
-                    (cs::ADDRESS, "10.0.0.1"),
-                    (cs::PORT, "1434"),
-                    (cs::OS_ERROR, "10061"),
-                    (cs::IO_KIND, "ConnectionRefused"),
-                    (cs::ERROR, "refused"),
-                ],
-            );
+        refused_default_dac_stages(&[], ok, lookup)
+    }
+
+    /// [`default_dac_stages`], with port 1434's resolver failing and the
+    /// client going on with the address its DNS cache kept, which refused.
+    fn cached_default_dac_stages(
+        ok: Option<bool>,
+        lookup: &[(&'static str, &'static str)],
+    ) -> Stages {
+        refused_default_dac_stages(
+            &[
+                (cs::SOURCE, cs::SOURCE_FALLBACK_CACHE),
+                (cs::OS_ERROR, "11001"),
+                (cs::IO_KIND, "Uncategorized"),
+                (cs::ERROR, "No such host is known. (os error 11001)"),
+            ],
+            ok,
+            lookup,
+        )
+    }
+
+    /// [`default_dac_stages`], with `resolving`'s details added to port
+    /// 1434's resolving.
+    fn refused_default_dac_stages(
+        resolving: &[(&'static str, &'static str)],
+        ok: Option<bool>,
+        lookup: &[(&'static str, &'static str)],
+    ) -> Stages {
+        let mut dns = vec![(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")];
+        dns.extend_from_slice(resolving);
+        let refused = Stages::new().add(Stage::Dns, Some(true), 0, 1, &dns).add(
+            Stage::Tcp,
+            Some(false),
+            1,
+            2,
+            &[
+                (cs::ADDRESS, "10.0.0.1"),
+                (cs::PORT, "1434"),
+                (cs::OS_ERROR, "10061"),
+                (cs::IO_KIND, "ConnectionRefused"),
+                (cs::ERROR, "refused"),
+            ],
+        );
         then_default_dac_lookup(refused, 2, ok, lookup)
     }
 
@@ -10432,60 +10465,99 @@ pub(crate) mod tests {
     }
 
     /// Port 1434 refused and SQL Server Browser gave 1434 again: the client
-    /// stops there, and reports port 1434's failure as SNI's error 42.
+    /// stops there, and reports port 1434's failure as SNI's error 42. When
+    /// the client went on with the address its DNS cache kept after the
+    /// resolver failed, the lookup resolved the name: name resolution is the
+    /// lookup's, the resolver's error is kept, superseded, and the report is
+    /// the same, with the refused connect's error 42 alone.
     #[test]
     fn a_default_dac_port_given_again_is_port_1434s_failure() {
-        let report = observed(
-            request("admin:db01", Depth::SessionValidation),
-            default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1434")]),
-            Ended::Failed(Error::ConnectionError(
-                "Could not establish dedicated administrator connection (DAC) on default port."
-                    .to_string(),
-            )),
-        );
-        let lookup = checked(&report, CheckId::InstanceResolution);
-        assert_eq!(lookup.coverage, Coverage::Passed, "{report:#?}");
-        assert_eq!(lookup.field("port"), Some("1434"));
-        assert_eq!(lookup.field("instance"), None);
-        assert!(
-            report
-                .findings
-                .iter()
-                .any(|f| f.certainty == Certainty::Confirmed
-                    && f.check == CheckId::InstanceResolution
-                    && f.text.render("en-US")
-                        == "Port 1434 did not connect, and SQL Server Browser on db01 gave 1434 as \
-                        the default instance's dedicated administrator connection (DAC) port: \
-                        as the client does, sqlcmd does not try it again."),
-            "{:#?}",
-            report.findings
-        );
-        let tcp = checked(&report, CheckId::TcpConnect);
-        assert_eq!(tcp.coverage, Coverage::Diagnosed, "{report:#?}");
-        assert!(
-            report
+        for (stages, resolver_errors) in [
+            (
+                default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1434")]),
+                0,
+            ),
+            (
+                cached_default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1434")]),
+                1,
+            ),
+        ] {
+            let report = observed(
+                request("admin:db01", Depth::SessionValidation),
+                stages,
+                Ended::Failed(Error::ConnectionError(
+                    "Could not establish dedicated administrator connection (DAC) on default port."
+                        .to_string(),
+                )),
+            );
+            assert_eq!(
+                checked(&report, CheckId::NameResolution).coverage,
+                Coverage::Passed,
+                "{report:#?}"
+            );
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .all(|f| f.check != CheckId::NameResolution),
+                "{:#?}",
+                report.findings
+            );
+            let resolver: Vec<&ErrorRecord> = report
                 .errors
                 .iter()
-                .any(|e| e.check == CheckId::TcpConnect && !e.superseded),
-            "{:#?}",
-            report.errors
-        );
-        assert_eq!(
-            checked(&report, CheckId::ConnectionAttempt).skip,
-            Some(Skip::BlockedBy(CheckId::TcpConnect))
-        );
-        let text = report::text(&report);
-        assert!(text.contains("db01: DAC port 1434"), "{text}");
-        let errors = error_lines(&text);
-        assert_eq!(errors.len(), 2, "{text}");
-        assert!(
-            errors[0].contains(
-                "SQL Server Network Interfaces: Could not establish dedicated administrator \
-                 connection (DAC) on default port. Make sure that DAC is enabled [10061]."
-            ),
-            "{text}"
-        );
-        assert!(errors[1].contains("A network-related"), "{text}");
+                .filter(|e| e.check == CheckId::NameResolution)
+                .collect();
+            assert_eq!(resolver.len(), resolver_errors, "{:#?}", report.errors);
+            assert!(
+                resolver.iter().all(|e| e.superseded && e.text.is_none()),
+                "{:#?}",
+                report.errors
+            );
+            let lookup = checked(&report, CheckId::InstanceResolution);
+            assert_eq!(lookup.coverage, Coverage::Passed, "{report:#?}");
+            assert_eq!(lookup.field("port"), Some("1434"));
+            assert_eq!(lookup.field("instance"), None);
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.certainty == Certainty::Confirmed
+                        && f.check == CheckId::InstanceResolution
+                        && f.text.render("en-US")
+                            == "Port 1434 did not connect, and SQL Server Browser on db01 gave \
+                            1434 as the default instance's dedicated administrator connection \
+                            (DAC) port: as the client does, sqlcmd does not try it again."),
+                "{:#?}",
+                report.findings
+            );
+            let tcp = checked(&report, CheckId::TcpConnect);
+            assert_eq!(tcp.coverage, Coverage::Diagnosed, "{report:#?}");
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.check == CheckId::TcpConnect && !e.superseded),
+                "{:#?}",
+                report.errors
+            );
+            assert_eq!(
+                checked(&report, CheckId::ConnectionAttempt).skip,
+                Some(Skip::BlockedBy(CheckId::TcpConnect))
+            );
+            let text = report::text(&report);
+            assert!(text.contains("db01: DAC port 1434"), "{text}");
+            let errors = error_lines(&text);
+            assert_eq!(errors.len(), 2, "{text}");
+            assert!(
+                errors[0].contains(
+                    "SQL Server Network Interfaces: Could not establish dedicated administrator \
+                     connection (DAC) on default port. Make sure that DAC is enabled [10061]."
+                ),
+                "{text}"
+            );
+            assert!(errors[1].contains("A network-related"), "{text}");
+        }
     }
 
     /// Port 1434 refused and SQL Server Browser gave another DAC port, which
@@ -10543,58 +10615,77 @@ pub(crate) mod tests {
         );
     }
 
-    /// Port 1434's name did not resolve, and SQL Server Browser gave another
-    /// DAC port, which connected: port 1434 was moved past, its resolver
-    /// error kept, superseded, and given as the reason.
+    /// Port 1434's resolver failed, and SQL Server Browser gave another DAC
+    /// port, which connected: port 1434 was moved past, its resolver error
+    /// kept, superseded, whether its name did not resolve, given as the
+    /// reason, or the client went on with the address its DNS cache kept,
+    /// whose refused connect is then the reason.
     #[test]
     fn a_default_dac_port_1434_whose_name_did_not_resolve_is_moved_past_with_its_error() {
-        let stages = unresolved_default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1500")])
-            .add(
-                Stage::Dns,
-                Some(true),
-                5,
-                6,
-                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
-            )
-            .add(
-                Stage::Tcp,
-                Some(true),
-                6,
-                7,
-                &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1500")],
+        for (stages, reason) in [
+            (
+                unresolved_default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1500")]),
+                "No such host is known. (os error 11001)",
+            ),
+            (
+                cached_default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1500")]),
+                "refused",
+            ),
+        ] {
+            let stages = stages
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    5,
+                    6,
+                    &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+                )
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    6,
+                    7,
+                    &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1500")],
+                );
+            let report = observed(
+                request("admin:db01", Depth::NetworkReachability),
+                stages,
+                Ended::Stopped,
             );
-        let report = observed(
-            request("admin:db01", Depth::NetworkReachability),
-            stages,
-            Ended::Stopped,
-        );
-        assert!(
-            report.checks.iter().all(|c| !c.coverage.failed()),
-            "{report:#?}"
-        );
-        assert_eq!(
-            checked(&report, CheckId::TcpConnect).field("port"),
-            Some("1500")
-        );
-        let unresolved: Vec<&ErrorRecord> = report
-            .errors
-            .iter()
-            .filter(|e| e.check == CheckId::NameResolution)
-            .collect();
-        assert_eq!(unresolved.len(), 1, "{:#?}", report.errors);
-        assert!(unresolved[0].superseded && unresolved[0].text.is_none());
-        assert_eq!(unresolved[0].os_error, Some(11001));
-        assert_eq!(unresolved[0].code.as_deref(), Some("notFound"));
-        assert!(
-            report.findings.iter().any(|f| f.certainty == Certainty::Informational
-                && f.text.render("en-US")
-                    == "Port 1434, a default instance's dedicated administrator connection (DAC) \
-                        port, did not connect (No such host is known. (os error 11001)); as the \
-                        client does, sqlcmd then asked SQL Server Browser for the DAC port, \
-                        checked below."),
-            "{:#?}",
-            report.findings
-        );
+            assert!(
+                report.checks.iter().all(|c| !c.coverage.failed()),
+                "{reason}: {report:#?}"
+            );
+            assert_eq!(
+                checked(&report, CheckId::TcpConnect).field("port"),
+                Some("1500")
+            );
+            let unresolved: Vec<&ErrorRecord> = report
+                .errors
+                .iter()
+                .filter(|e| e.check == CheckId::NameResolution)
+                .collect();
+            assert_eq!(unresolved.len(), 1, "{reason}: {:#?}", report.errors);
+            assert!(unresolved[0].superseded && unresolved[0].text.is_none());
+            assert_eq!(unresolved[0].os_error, Some(11001));
+            assert_eq!(unresolved[0].code.as_deref(), Some("notFound"));
+            assert!(
+                report.errors.iter().all(|e| e.superseded),
+                "{reason}: {:#?}",
+                report.errors
+            );
+            assert!(
+                report.findings.iter().any(|f| f.certainty == Certainty::Informational
+                    && f.text.render("en-US")
+                        == format!(
+                            "Port 1434, a default instance's dedicated administrator connection \
+                             (DAC) port, did not connect ({reason}); as the client does, sqlcmd \
+                             then asked SQL Server Browser for the DAC port, checked below."
+                        )),
+                "{reason}: {:#?}",
+                report.findings
+            );
+        }
     }
 
     /// Port 1434's name did not resolve, and SQL Server Browser gave 1434
@@ -10716,42 +10807,9 @@ pub(crate) mod tests {
     /// after it.
     #[test]
     fn a_default_dac_lookup_that_resolved_the_name_supersedes_port_1434s_cache_fallback() {
-        let cached = Stages::new()
-            .add(
-                Stage::Dns,
-                Some(true),
-                0,
-                1,
-                &[
-                    (cs::HOST, "db01"),
-                    (cs::ADDRESSES, "10.0.0.1"),
-                    (cs::SOURCE, cs::SOURCE_FALLBACK_CACHE),
-                    (cs::OS_ERROR, "11001"),
-                    (cs::IO_KIND, "Uncategorized"),
-                    (cs::ERROR, "No such host is known. (os error 11001)"),
-                ],
-            )
-            .add(
-                Stage::Tcp,
-                Some(false),
-                1,
-                2,
-                &[
-                    (cs::ADDRESS, "10.0.0.1"),
-                    (cs::PORT, "1434"),
-                    (cs::OS_ERROR, "10061"),
-                    (cs::IO_KIND, "ConnectionRefused"),
-                    (cs::ERROR, "refused"),
-                ],
-            );
         let report = observed(
             request("admin:db01", Depth::SessionValidation),
-            then_default_dac_lookup(
-                cached,
-                2,
-                Some(false),
-                &[RESOLVED, (cs::RESULT, "noAnswer")],
-            ),
+            cached_default_dac_stages(Some(false), &[RESOLVED, (cs::RESULT, "noAnswer")]),
             Ended::Failed(Error::ConnectionError("no answer".to_string())),
         );
         let name = checked(&report, CheckId::NameResolution);
