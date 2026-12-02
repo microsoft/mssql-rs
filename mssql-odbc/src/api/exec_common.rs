@@ -254,6 +254,7 @@ pub(super) fn park_dae_client(
     fractional_truncated: bool,
     op: &str,
 ) -> SqlReturn {
+    stmt.parent_dbc().publish_parked_lease(&client);
     // The wire encoding of a narrow target comes from the database collation,
     // which is only knowable with the connection in hand — `write_streamed_chunk`
     // writes bytes verbatim, so the re-encoding has to happen before them
@@ -296,6 +297,7 @@ pub(super) fn park_deferred_dae(
     fractional_truncated: bool,
     op: &str,
 ) -> SqlReturn {
+    stmt.parent_dbc().publish_parked_lease(&client);
     set_dae_transcodes(&mut dae_params, client.get_collation(), false);
     let Ok(mut stmt_state) = stmt.inner.lock() else {
         error!("{op}: stmt mutex poisoned while parking deferred DAE state");
@@ -5044,5 +5046,148 @@ mod tests {
             None,
             "the connection must be released, or it stays busy forever"
         );
+    }
+
+    fn dbms_ver(dbc: SqlHandle) -> String {
+        use crate::api::odbc_types::{SqlPointer, SqlSmallInt};
+
+        let mut buf = [0u16; 32];
+        let mut len: SqlSmallInt = 0;
+        let rc = unsafe {
+            crate::api::get_info::sql_get_info_w(
+                dbc,
+                crate::api::odbc_types::SQL_DBMS_VER,
+                buf.as_mut_ptr() as SqlPointer,
+                (buf.len() * 2) as SqlSmallInt,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, crate::api::odbc_types::SQL_SUCCESS);
+        String::from_utf16_lossy(&buf[..len as usize / 2])
+    }
+
+    /// AB#49809: recovery inside the call that returns `SQL_NEED_DATA` replaces
+    /// the session before the lease parks, and the DBC answers `SQL_DBMS_VER`
+    /// for the whole sequence. The mock acknowledges 16.0.0; a 16.0.1000 seeded
+    /// after login stands in for the version recovery replaced.
+    #[test]
+    fn parking_publishes_the_lease_server_version() {
+        use crate::api::exports::{SQLDisconnect, SQLDriverConnectW};
+        use crate::api::odbc_types::{
+            SQL_DRIVER_NOPROMPT, SQL_NTS, SQL_SUCCESS_WITH_INFO, SqlSmallInt,
+        };
+        use crate::handles::wire::{ClaimPolicy, WireOwner};
+        use mssql_mock_tds::MockTdsServer;
+        use mssql_tds::core::Version;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (address, shutdown, server_task) = runtime.block_on(async {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            let (shutdown, receiver) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move { server.run_with_shutdown(receiver).await });
+            (address, shutdown, task)
+        });
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let input: Vec<u16> = crate::test_support::cs(&format!(
+            "Server=tcp:{},{};UID=sa;<PW>=unused;Encrypt=no;TrustServerCertificate=yes;",
+            address.ip(),
+            address.port()
+        ))
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+        let rc = unsafe {
+            SQLDriverConnectW(
+                h.dbc,
+                std::ptr::null_mut(),
+                input.as_ptr(),
+                SQL_NTS as SqlSmallInt,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                SQL_DRIVER_NOPROMPT,
+            )
+        };
+        assert!(
+            matches!(rc, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO),
+            "connect: {rc}"
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+
+        for deferred in [false, true] {
+            let lease = {
+                let mut state = dbc.inner.lock().unwrap();
+                state.server_version = Some(Version::new(16, 0, 1000, 0));
+                state
+                    .wire
+                    .claim(WireOwner::Statement(h.stmt), ClaimPolicy::IdleOnly)
+                    .expect("connect installs an idle client")
+            };
+            let rc = if deferred {
+                park_deferred_dae(
+                    stmt,
+                    lease,
+                    None,
+                    None,
+                    Vec::new(),
+                    BTreeMap::new(),
+                    Vec::new(),
+                    None,
+                    0,
+                    false,
+                    "test",
+                )
+            } else {
+                park_dae_client(
+                    stmt,
+                    lease,
+                    None,
+                    None,
+                    Vec::new(),
+                    BTreeMap::new(),
+                    false,
+                    "test",
+                )
+            };
+            assert_eq!(rc, SQL_NEED_DATA);
+            assert_eq!(dbms_ver(h.dbc), "16.00.0000", "deferred: {deferred}");
+            unwind_dae_inner(dbc, stmt, h.stmt, None, true);
+        }
+
+        assert_eq!(unsafe { SQLDisconnect(h.dbc) }, SQL_SUCCESS);
+        shutdown.send(()).unwrap();
+        runtime.block_on(server_task).unwrap().unwrap();
+    }
+
+    /// A lease the wire no longer has out belongs to a torn-down session, so
+    /// parking it must not overwrite the version the connection recorded.
+    #[test]
+    fn parking_a_stale_lease_keeps_the_recorded_server_version() {
+        use mssql_tds::core::Version;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let recorded = Some(Version::new(16, 0, 1210, 1));
+        dbc.inner.lock().unwrap().server_version = recorded;
+
+        let rc = park_dae_client(
+            stmt,
+            WireLease::detached_for_test(tds_client_from_tokens(Vec::new()), h.stmt),
+            None,
+            None,
+            Vec::new(),
+            BTreeMap::new(),
+            false,
+            "test",
+        );
+
+        assert_eq!(rc, SQL_NEED_DATA);
+        assert_eq!(dbc.inner.lock().unwrap().server_version, recorded);
+        assert_eq!(dbms_ver(h.dbc), "16.00.1210");
     }
 }

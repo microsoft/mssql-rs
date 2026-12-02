@@ -575,6 +575,24 @@ impl DbcHandle {
         state.server_version = server_version;
         true
     }
+
+    /// Publishes a lease's session as [`restore_lease`](Self::restore_lease)
+    /// does, for a lease that stays out on a statement instead of returning:
+    /// recovery inside the call that parks a data-at-execution sequence may
+    /// have replaced the session, and the DBC answers for it until the
+    /// sequence ends. A lease this connection no longer has out (the session
+    /// was torn down meanwhile) publishes nothing.
+    pub(crate) fn publish_parked_lease(&self, lease: &WireLease) {
+        let Ok(mut state) = self.inner.lock() else {
+            error!(owner = ?lease.owner(), "dbc mutex poisoned publishing a parked lease");
+            return;
+        };
+        if !state.wire.is_current(lease) {
+            return;
+        }
+        self.publish_data_classification_version(lease.negotiated_data_classification_version());
+        state.server_version = lease.server_version();
+    }
 }
 
 impl HasObjectType for DbcHandle {
