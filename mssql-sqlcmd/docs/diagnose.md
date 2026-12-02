@@ -132,10 +132,18 @@ These are unresolved limitations, tracked under work item 50978, not approved
 exceptions: `RegPrecedence=Yes` lets data source keywords
 override sqlcmd's own connection settings, which diagnose does not reproduce;
 `mssql-tds` has no client-certificate (mutual TLS) support.
-Evidence of a redirect or a certificate is collected only from the diagnostic
-client's own connection, so it is absent when the ODBC driver connects
-successfully: the driver reports its result, not the endpoint it was sent to or
-the certificate it saw.
+Certificate and redirect evidence comes from the diagnostic client (`mssql-tds`),
+never from the ODBC driver, which reports only its result. When the driver
+fails after its transport opened, the client's own attempt provides it. When
+the driver connects, the client makes one more connection that goes only as
+far as the TLS handshake (`DiagnosticStop::Tls`) and never logs in, so no
+credentials are sent, and the certificate it sees is reported on the
+connection attempt, with a limitation that it is that handshake's: a server
+that routes logins elsewhere, as an Azure SQL gateway does, may have ended
+sqlcmd's connection on a server with another certificate, and redirect
+evidence needs a login, so a driver success has none. A server that does not
+encrypt has no certificate to report. This connection is evidence beyond the
+driver's own attempt (spec FR-065, pending approval under 49434).
 ODBC error-chain entries retain nonzero signed native codes as `nativeError`;
 `number` remains the unsigned SQL Server number when available. The clock
 offset uses the minimal query's midpoint derived from callback entry and its

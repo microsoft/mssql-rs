@@ -38,7 +38,9 @@
 //! ([`driver`]), the connection attempt and session validation are made
 //! through it and decide the result, as sqlcmd connects for a query: the
 //! diagnostic connection then stops once its transport is open, and logs in
-//! only to add evidence where the driver's errors leave the cause open. The
+//! only to add evidence where the driver's errors leave the cause open. When
+//! the driver connects, one more connection goes only as far as the TLS
+//! handshake, never logging in, to read the server's certificate. The
 //! password is used to log in and is never part of the report.
 
 pub mod driver;
@@ -3938,6 +3940,11 @@ impl Diagnosis {
             }
             self.enrich_driver_check(driver_check, endpoint.as_ref())
                 .await;
+            // The driver reports its result, not the certificate it saw: read
+            // the server's certificate with a handshake of our own, over TCP.
+            if endpoint.is_some() && !matches!(transport, Some("namedPipe" | "sharedMemory")) {
+                self.certificate_attempt(driver_check).await;
+            }
             return;
         }
 
@@ -4269,6 +4276,49 @@ impl Diagnosis {
             server_ms,
             probe_midpoint_unix_ms,
         );
+    }
+
+    /// After sqlcmd's own driver connected: `mssql-tds` connects once more,
+    /// only as far as the TLS handshake and never to log in, so the
+    /// certificate the server presents can be reported. It is a connection
+    /// of its own, which the driver's does not stand for; a failure of it
+    /// is not the driver's result, so it adds nothing but the certificate.
+    async fn certificate_attempt(&mut self, index: usize) {
+        if cancel_requested() {
+            return;
+        }
+        self.recorder.clear();
+        let context = self.client_context();
+        let server = self.client_server.clone();
+        let _ = bounded(
+            self.request.timeout() + Duration::from_secs(1),
+            self.request.timeout().as_secs(),
+            // Boxed: the client's connect future is large.
+            Box::pin(TdsConnectionProvider::new().diagnose_client(
+                context,
+                &server,
+                Some(DiagnosticStop::Tls),
+            )),
+        )
+        .await;
+        let steps = self.recorder.steps();
+        self.certificate_from_steps(index, &steps);
+    }
+
+    /// Adds the certificate the handshake of [`Self::certificate_attempt`]
+    /// recorded (`steps`) to the driver's connection attempt check, `index`.
+    fn certificate_from_steps(&mut self, index: usize, steps: &[Step]) {
+        let all: Vec<&Step> = steps.iter().collect();
+        let from = transports(&all).last().and_then(Transport::started);
+        let mut check = self.checks[index].clone();
+        if self.certificate_evidence(&mut check, &all, from, &Ended::Connected) {
+            self.checks[index] = check;
+            self.limitation_text(LocalizedText::new(
+                "diagnose.limitation.certificate_before_login",
+                "The certificate is the one the diagnostic client (mssql-tds) saw in a TLS handshake of its own, before login. If the server routes logins elsewhere, as an Azure SQL gateway does, sqlcmd's connection may have ended on a server with another certificate.",
+                vec![],
+            ));
+        }
     }
 
     /// `mssql-tds` logs in, for evidence, after sqlcmd's own driver failed:
@@ -15263,6 +15313,117 @@ pub(crate) mod tests {
         assert_eq!(
             diagnosis.spn.as_deref(),
             Some("MSSQLSvc/alias.contoso.com:1433")
+        );
+    }
+
+    /// After sqlcmd's own driver connected, the certificate the diagnostic
+    /// client's handshake recorded is added to the driver's check, with a
+    /// limitation that it is of a handshake of its own; without a
+    /// certificate (the server does not encrypt) nothing is added.
+    #[test]
+    fn a_certificate_seen_after_a_driver_success_is_added_to_its_check() {
+        let now = unix_ms_now() / 1000;
+        let (not_before, not_after) = ((now - 86_400).to_string(), (now + 86_400 * 10).to_string());
+        let handshake = |with_certificate: bool| {
+            let mut stages = Stages::new()
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    0,
+                    1,
+                    &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+                )
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    1,
+                    2,
+                    &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+                )
+                .add(Stage::Prelogin, Some(true), 2, 3, &[])
+                .add(Stage::Tls, Some(true), 3, 5, &[]);
+            if with_certificate {
+                stages = stages.add(
+                    Stage::Certificate,
+                    Some(true),
+                    5,
+                    5,
+                    &[
+                        (cs::NOT_BEFORE, not_before.as_str()),
+                        (cs::NOT_AFTER, not_after.as_str()),
+                        (cs::EXPECTED_NAME, "db01"),
+                        (cs::NAME_MATCHES, "true"),
+                        (cs::CHAIN_VALIDATED, "true"),
+                        (cs::NAME_VALIDATED, "true"),
+                    ],
+                );
+            }
+            let mut diagnosis = Diagnosis::new(request("tcp:db01,1433", Depth::ConnectionAttempt));
+            diagnosis
+                .checks
+                .push(Check::new(CheckId::ConnectionAttempt, Coverage::Passed));
+            diagnosis.certificate_from_steps(0, &stages.list);
+            diagnosis
+        };
+        let seen = handshake(true);
+        let check = &seen.checks[0];
+        assert_eq!(check.field("certificateValidity"), Some("valid"));
+        assert_eq!(check.field("certificateNameMatches"), Some("true"));
+        assert!(
+            seen.limitations
+                .iter()
+                .any(|l| l.render("en-US").starts_with("The certificate is the one")),
+            "{:#?}",
+            seen.limitations
+        );
+        assert!(
+            seen.findings.iter().any(|f| f
+                .text
+                .render("en-US")
+                .starts_with("The server certificate expires in ")),
+            "{:#?}",
+            seen.findings
+        );
+
+        let none = handshake(false);
+        assert_eq!(none.checks[0].field("certificateValidity"), None);
+        assert!(none.limitations.is_empty(), "{:#?}", none.limitations);
+    }
+
+    /// The handshake after a driver success never logs in: against a server
+    /// that does not encrypt it stops after pre-login, adds nothing, and the
+    /// driver's result stands.
+    #[test]
+    fn the_handshake_after_a_driver_success_does_not_log_in() {
+        let server = EntraServer::start();
+        let (hook, calls) = fake_driver(driver::DriverOutcome {
+            connected: true,
+            row: driver_row("TCP"),
+            ..driver::DriverOutcome::default()
+        });
+        let mut request = server.request(Depth::SessionValidation, sql_login());
+        request.driver = Some(hook);
+        let report = run(request);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(report.outcome, DiagnosticOutcome::Passed, "{report:#?}");
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("certificateValidity"), None);
+        assert!(
+            report
+                .limitations
+                .iter()
+                .all(|l| !l.render("en-US").starts_with("The certificate is the one")),
+            "{:#?}",
+            report.limitations
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        let store = server.store.blocking_lock();
+        // One connection reached pre-login, the handshake's, and none logged in.
+        assert_eq!(store.all().len(), 1, "{:#?}", store.all());
+        assert!(
+            store.all().values().all(|c| !c.authenticated),
+            "{:#?}",
+            store.all()
         );
     }
 

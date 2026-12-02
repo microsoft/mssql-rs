@@ -724,7 +724,7 @@ where
 
     // No address was reached, so we need to return the last error.
     if let Some(outcome) = outcome {
-        if let Some(diagnosis) = diagnosis {
+        if let Some(diagnosis) = diagnosis.filter(|d| d.tries_the_other_addresses()) {
             spawn_extra_connects(
                 remaining,
                 keep_alive_in_ms,

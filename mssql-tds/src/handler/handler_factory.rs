@@ -25,6 +25,7 @@ use crate::message::prelogin::{
 use crate::token::data_classification::DataClassificationVersion;
 use crate::token::login_ack::LoginAckToken;
 use crate::token::tokens::{SessionStateToken, SqlCollation};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -36,6 +37,9 @@ pub(crate) struct HandlerFactory {
     /// What the transport resolved a TCP host to; the login's DNS caching
     /// verdict publishes or removes it.
     pub(crate) dns_resolution: Option<Resolution>,
+    /// Set for a diagnostic attempt that stops before login: the login
+    /// handler sets it to `true` when it stops there.
+    pub(crate) stop_before_login: Option<AtomicBool>,
 }
 
 impl HandlerFactory {
@@ -641,6 +645,15 @@ impl LoginHandler<'_> {
             tls_stage.record(connect_stage::OK, true);
             // Closed here, so the span times the handshake only, not the login.
             drop(tls_stage);
+        }
+
+        // A diagnostic attempt that stops before login has what it came for:
+        // the handshake, and so the certificate. No credentials are sent.
+        if let Some(stopped) = &self.factory.stop_before_login {
+            stopped.store(true, Ordering::Relaxed);
+            return Err(
+                crate::connection_provider::tds_connection_provider::Diagnosis::stop_error(),
+            );
         }
 
         let (request_model, mut sspi_handler) = self

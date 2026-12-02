@@ -81,6 +81,10 @@ pub enum DiagnosticStop {
     /// pre-login. With strict encryption (TDS 8.0) the TLS handshake is part
     /// of opening the transport.
     Transport,
+    /// After pre-login and, when the server encrypts, the TLS handshake;
+    /// before login, so no credentials are sent. The attempt connects to the
+    /// first address that answers only, not to the others after it.
+    Tls,
 }
 
 /// What a diagnostic connection attempt does beyond a normal one, and whether
@@ -131,6 +135,17 @@ impl Diagnosis {
 
     fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
+    }
+
+    /// Whether the attempt stops before login, after the handshake.
+    pub(crate) fn stops_before_login(&self) -> bool {
+        self.stop_after == Some(DiagnosticStop::Tls)
+    }
+
+    /// Whether the connects to the addresses after the one used are made, so
+    /// that each is reported.
+    pub(crate) fn tries_the_other_addresses(&self) -> bool {
+        !self.stops_before_login()
     }
 
     /// Runs the connect to an address after the one used, kept to wait for.
@@ -861,11 +876,20 @@ impl TdsConnectionProvider {
             context: context.clone(),
             recovery_data,
             dns_resolution,
+            stop_before_login: diagnosis
+                .is_some_and(Diagnosis::stops_before_login)
+                .then(|| AtomicBool::new(false)),
         };
         let session_result = factory
             .session_handler(transport_context)
             .execute(&mut transport)
             .await;
+
+        if let (Some(diagnosis), Some(stopped)) = (diagnosis, &factory.stop_before_login)
+            && stopped.load(Ordering::Relaxed)
+        {
+            diagnosis.stops_at(DiagnosticStop::Tls);
+        }
 
         match session_result {
             Ok((negotiated_settings, info_messages, session_state_tokens)) => {
@@ -912,6 +936,7 @@ impl TdsConnectionProvider {
             context: context.clone(),
             recovery_data: None,
             dns_resolution: None,
+            stop_before_login: None,
         };
         let session_result = factory
             .session_handler(transport_context)

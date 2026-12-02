@@ -14,9 +14,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   status and, with local detail, subject and alternative names; and the data
   source settings `ServerSPN`, `AttachDBFileName`, `ServerCertificate`,
   `Failover_Partner`, `IpAddressPreference` and `TransparentNetworkIPResolution`
-  with their sources. `mssql-tds` adds a `certificate` connect stage and the
-  redirect's `host` and `port` on the `login` stage, as trace fields only; no
-  connection behavior changes. The C request struct gains appended fields
+  with their sources. `mssql-tds` adds a `certificate` connect stage, the
+  redirect's `host` and `port` on the `login` stage, and a
+  `DiagnosticStop::Tls` diagnostic stop (after the TLS handshake, before
+  login), as trace fields and a diagnostic option only; no connection
+  behavior changes. sqlcmd uses that stop for one extra handshake after its
+  own driver connected, to report the certificate. The C request struct gains appended fields
   (AB#49439, AB#49441, AB#50978).
 
 - `mssql-tds`: `SecurityContextProvider` trait and
