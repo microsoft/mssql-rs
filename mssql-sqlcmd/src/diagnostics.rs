@@ -4133,6 +4133,9 @@ impl Diagnosis {
         let evidence = transport_opened
             && !missing_driver
             && (choice_open || !(refused_login || refused_database));
+        // Whether the diagnostic client's login followed a routing redirect:
+        // the SPN made for the endpoint is then the gateway's.
+        let mut evidence_redirected = false;
         if evidence && !cancel_requested() {
             let (checks, errors) = (self.checks.len(), self.errors.len());
             // The driver's check keeps its own transport. Its SPN is the one
@@ -4163,6 +4166,7 @@ impl Diagnosis {
             self.authentication = Some(auth);
             self.server = None;
             if let Some(tds) = tds {
+                evidence_redirected = tds.field("redirected") == Some("true");
                 check.subphases = tds.subphases;
                 for key in ["failedPhase", "tlsFailure", "fedAuthRequired"] {
                     if let Some(field) = tds.fields.iter().find(|f| f.key == key) {
@@ -4272,10 +4276,12 @@ impl Diagnosis {
                 .push(Field::plain("entraStage", "serverRejection"));
         }
         self.checks[driver_check] = check;
-        // The Kerberos evidence of a login found to use SSPI only now.
+        // The Kerberos evidence of a login found to use SSPI only now. After a
+        // routing redirect the SPN is the one the client requested where it
+        // was sent, if it got that far, never one made for the gateway.
         if choice_open && self.logs_in_with_sspi() {
-            self.enrich_driver_check(driver_check, endpoint.as_ref())
-                .await;
+            let endpoint = endpoint.as_ref().filter(|_| !evidence_redirected);
+            self.enrich_driver_check(driver_check, endpoint).await;
         }
     }
 
@@ -15824,6 +15830,69 @@ pub(crate) mod tests {
         }
     }
 
+    /// [`MockCredentials`], except at the port given: there, as with
+    /// [`NoCredentials`], no context can be made.
+    struct NoCredentialsAt(u16);
+
+    impl mssql_tds::security::SecurityContextProvider for NoCredentialsAt {
+        fn create_context(
+            &self,
+            config: &mssql_tds::security::IntegratedAuthConfig,
+            server: &str,
+            port: u16,
+        ) -> Result<Box<dyn mssql_tds::security::SecurityContext>, mssql_tds::security::SecurityError>
+        {
+            if port == self.0 {
+                NoCredentials.create_context(config, server, port)
+            } else {
+                MockCredentials.create_context(config, server, port)
+            }
+        }
+    }
+
+    /// With sqlcmd's own driver connection, a refused ActiveDirectoryIntegrated
+    /// login that the diagnostic client follows through a routing redirect to
+    /// a server where its SSPI context cannot be made shows no SPN: neither
+    /// the one it requested at the gateway nor one made for the gateway's
+    /// endpoint.
+    #[test]
+    fn a_routed_driver_check_shows_no_spn_made_for_the_gateway() {
+        let destination = EntraServer::start();
+        let gateway = EntraServer::start_routing(Some(destination.port));
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'CONTOSO\\alice'.",
+        ));
+        let mut request =
+            gateway.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
+        request.driver = Some(hook);
+        let failing = destination.port;
+        let report = run_with(request, |diagnosis| {
+            diagnosis.security_context_provider =
+                Some(std::sync::Arc::new(NoCredentialsAt(failing)));
+        });
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(
+            attempt.field("diagnosticClient"),
+            Some("failed"),
+            "{report:#?}"
+        );
+        assert_eq!(attempt.field("spn"), None, "{attempt:#?}");
+        let findings: Vec<String> = report
+            .findings
+            .iter()
+            .map(|f| f.text.render("en-US"))
+            .collect();
+        assert!(
+            findings.iter().any(|f| f.starts_with(
+                "The diagnostic client (mssql-tds) found that the server does not require \
+                 Microsoft Entra"
+            )),
+            "{findings:#?}"
+        );
+    }
+
     /// When the diagnostic client logs a refused ActiveDirectoryIntegrated
     /// login in with Windows authentication (Kerberos elsewhere), the driver's
     /// check shows the SPN the client requested and the login's Kerberos
@@ -16140,6 +16209,12 @@ pub(crate) mod tests {
 
     impl EntraServer {
         fn start() -> Self {
+            Self::start_routing(None)
+        }
+
+        /// [`start`](Self::start), routing every login with Enhanced Routing
+        /// to the server on 127.0.0.1 at `port`, when one is given.
+        fn start_routing(to: Option<u16>) -> Self {
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
             let thread = std::thread::spawn(move || {
@@ -16148,9 +16223,21 @@ pub(crate) mod tests {
                     .build()
                     .unwrap();
                 runtime.block_on(async move {
-                    let server = mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
+                    let server = match to {
+                        Some(port) => mssql_mock_tds::MockTdsServer::new_with_redirection_config(
+                            "127.0.0.1:0",
+                            mssql_mock_tds::RedirectionConfig::enhanced(
+                                "127.0.0.1",
+                                port,
+                                "routed",
+                            ),
+                        )
                         .await
-                        .unwrap();
+                        .unwrap(),
+                        None => mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
+                            .await
+                            .unwrap(),
+                    };
                     ready_tx
                         .send((server.local_addr().port(), server.connection_store()))
                         .unwrap();
