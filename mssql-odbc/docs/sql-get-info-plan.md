@@ -14,6 +14,7 @@ the behavior is tested. The owning user story is
 | [AB#48149](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48149) | Active | 61 mssql-python payload names representing 59 distinct information IDs. `SQL_OWNER_USAGE` aliases `SQL_SCHEMA_USAGE`; `SQL_QUALIFIER_USAGE` aliases `SQL_CATALOG_USAGE`. |
 | [AB#47996](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47996) | Active | The remaining ODBC 3.x public information types: 25 conversion masks, the supported-SQL / SQL-92 / driver capability masks, the SQL limits, `SQL_COLLATION_SEQ`, and the deprecated `SQL_LOCK_TYPES` / `SQL_POS_OPERATIONS`. |
 | [AB#49637](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/49637) | New | Report the single concurrent activity accurately; retain and document unknown-length long-data support. |
+| [AB#49811](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/49811) | Active | Answer the deprecated `SQL_ODBC_SAG_CLI_CONFORMANCE` (12) and cross-check msodbcsql's table for other identifiers it answers that this driver rejects. |
 
 [AB#46406](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/46406),
 `SQLGetTypeInfoW`, is another closed child of AB#46381. It is deliberately
@@ -35,11 +36,20 @@ verified reason:
   Driver Manager never sees that for the handle types because the DM answers
   them first; a consumer that loads the driver and resolves `SQLGetInfoW`
   directly (mssql-python) bypasses the DM and does observe the `HY096`.
-- The driver-specific reserved band (`SQL_INFO_SS_RESERVED_FIRST`..`LAST`)
-  returns `HYC00` rather than `HY096` in msodbcsql. That refinement is deferred:
-  the exact band constants are internal to the msodbcsql build and not in any
-  published header, and no in-scope information type falls in the band, so the
-  `HY096` fallthrough is correct for everything AB#47996 covers.
+- The driver-specific reserved band returns `HYC00` rather than `HY096` in
+  msodbcsql (`sqlcinfo.cpp:699-708`). Measured against retail msodbcsql18
+  18.7.1.1 (`SQL_DRIVER_VER=18.07.0001`), the band is 1151..1198; 1150 and
+  1201 and above answer `HY096`. The band bounds are internal to the msodbcsql
+  build, not in a published header, and no in-scope information type falls in
+  it, so this driver's `HY096` fallthrough stays. Within the band, msodbcsql
+  answers only `SQL_INFO_SS_NETLIB_NAMEW` (1199) and `SQL_INFO_SS_NETLIB_NAMEA`
+  (1200); see [Other SQLGetInfo differences](#other-sqlgetinfo-differences).
+
+AB#49811 swept identifiers 0..220, 1150..1300 and 10000..10050 through
+`SQLGetInfoW` on both drivers, skipping the five handle types the Driver
+Manager answers. `SQL_ODBC_SAG_CLI_CONFORMANCE` (12) was the only ODBC-defined
+identifier msodbcsql answered that this driver rejected; it now answers
+`SQL_OSCC_NOT_COMPLIANT`. No identifier went the other way.
 
 ## Compatibility evidence
 
@@ -207,6 +217,7 @@ a durable owner:
 | `SQL_ATTR_CONNECTION_TIMEOUT` coverage | Connection-scoped batches, transaction completion, pooled reset, and internal metadata lookups honor the timeout. Secondary metadata logins share its deadline (deviation 32); cancellation settlement and replacement login can add time beyond the request timeout. | AB#47996 owns residual parity; the reference timeout is `GetNetIOTimeOut` (`sqlcprot.h:1605`). See the [connection-operation timeout contract](driver-guide.md#connection-operation-timeouts); this is not an end-to-end pool-checkout deadline. |
 | `SQL_PARAM_ARRAY_ROW_COUNTS` | This driver reports `SQL_PARC_NO_BATCH`; retail msodbcsql reports `SQL_PARC_BATCH`. | Execution semantics and measurement are recorded in `docs/parameters_plan.md`. |
 | Invalid/reserved ID `65000` | Both driver cores return `HY096`. The Windows Driver Manager instead answers `SQL_SUCCESS` before exposing either driver's result; Unix forwards `HY096`. | Residual validation belongs to AB#47996; the Rust unit test pins the driver core and `ReservedInfoTypeFollowsDriverManagerContract` pins the public surface. |
+| `SQL_INFO_SS_NETLIB_NAMEW` (1199), `SQL_INFO_SS_NETLIB_NAMEA` (1200) | msodbcsql answers the legacy network-library module name, `"DBNETLIB"` (`sqlcinfo.cpp:481-482`, the narrow variant converted to the ANSI code page at `:929`); this driver returns `HY096`. The name describes SQL Server Native Client's network library, which this driver does not have, and the narrow variant returns ANSI bytes through the wide entry point. | Found by the AB#49811 sweep and left unimplemented; AB#46381 owns the decision if a consumer needs it. |
 | `SQL_MAX_STATEMENT_LEN`, `SQL_MAX_CHAR_LITERAL_LEN`, `SQL_MAX_BINARY_LITERAL_LEN` with an explicit `PacketSize=` over an encrypted connection | Measured against retail msodbcsql18 18.6.2.1: requesting `PacketSize=16384` reports back 16192 (`SQLGetConnectAttr(SQL_ATTR_PACKET_SIZE)` and the derived `128*x` limits both reflect the reduced number), a TLS-driven reduction not visible in the static source reading above. mssql-odbc always reports the requested/configured size, never a negotiated one. | AB#47996 owns residual SQLGetInfo parity; `MaxLengthsUseTheConnectionStringPacketSize` is skipped on the msodbcsql comparison leg (`SKIP_IF_COMPARING_MSODBCSQL`) rather than asserting a value retail doesn't guarantee. |
 
 `SQL_CURSOR_COMMIT_BEHAVIOR` predates the pipeline slices. Its deliberate
