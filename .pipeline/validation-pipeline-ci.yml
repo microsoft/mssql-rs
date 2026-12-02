@@ -162,3 +162,21 @@ stages:
           testRunTitle: Native JSON parity (reference build 196395)
           failTaskOnFailedTests: true
           failTaskOnMissingResultsFile: true
+    - job: Native_Json_Parity_Linux
+      timeoutInMinutes: 120
+      pool:
+        name: Azure Pipelines
+        vmImage: ubuntu-24.04
+      steps:
+      - template: templates/native-json-parity-unix-template.yml
+        parameters:
+          osType: Linux
+    - job: Native_Json_Parity_MacOS
+      timeoutInMinutes: 120
+      pool:
+        name: Azure Pipelines
+        vmImage: macOS-latest
+      steps:
+      - template: templates/native-json-parity-unix-template.yml
+        parameters:
+          osType: MacOS

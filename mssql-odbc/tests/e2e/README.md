@@ -110,9 +110,11 @@ the Windows Driver Manager rejects null target pointers.
 
 For private manual validation, queue **GH-CI Build and Test** in the `mssql-rs`
 Azure DevOps project on the desired Rust branch with `nativeJsonParity: true`.
-This runs only Windows JSON parity against development driver build **196395**
+This runs Windows, Linux x64, and macOS JSON parity against development driver build **196395**
 (`feature/JsonFeature`, commit `f112bcf703ff64cd2e46c9bee606e50289980ea5`),
-including every concurrent mode, and rejects skipped CTest entries. It records
+using the matching package for the macOS agent architecture. It includes the
+concurrent variants (all modes on Windows; the existing unixODBC exclusion of
+`SharedStmt` on Linux/macOS) and rejects skipped CTest entries. It records
 the Rust revision, reference file version, and `SQL_DRIVER_VER`. The private
 reference binaries are not published; ordinary CI and retail **18.6.2.1**
 comparisons are unchanged. Link this separate run as evidence, not as a
