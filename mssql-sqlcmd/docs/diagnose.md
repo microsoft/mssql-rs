@@ -180,7 +180,8 @@ resolved, the operating system's result for every TCP connect (`refused`,
 `timedOut`, `hostUnreachable`, ...), the connection's phases (each `passed`,
 `failed`, or `abandoned` when the attempt ended elsewhere before it answered;
 a phase that ran out of time is the `failedPhase`, and failed), and with `-E` the
-SPN the client requests and, off Windows, whether a Kerberos ticket cache
+SPN the client requests (after a routing redirect, the one it requests where it
+was sent, never the gateway's) and, off Windows, whether a Kerberos ticket cache
 exists. Session validation reports how far the server's clock is from the
 client's, that the login completed (`loginCompleted`), the last operation that
 succeeded (`lastSuccessfulOperation`: `login`, or `query` once the query

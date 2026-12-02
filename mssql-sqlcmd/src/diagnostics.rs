@@ -5180,10 +5180,12 @@ impl Diagnosis {
         if let Some(last) = last {
             self.transport = Some(last.protocol());
         }
+        // The SPN is the login's on that transport too: a gateway's login
+        // before a routing redirect is not the target's.
         self.spn = all
             .iter()
             .rev()
-            .filter(|s| s.stage == Stage::Login)
+            .filter(|s| s.stage == Stage::Login && from.is_none_or(|f| s.started >= f))
             .find_map(|s| s.detail(connect_stage::SPN))
             .map(str::to_string);
         if let Some((required, choice)) = integrated {
@@ -15935,9 +15937,10 @@ pub(crate) mod tests {
     }
 
     /// A routed `ActiveDirectoryIntegrated` login chooses again where it was
-    /// sent, so the connection attempt reports the pre-login answer and the
-    /// choice of that connection, never the gateway's, and neither when that
-    /// connection ended before the server answered.
+    /// sent, so the connection attempt reports the pre-login answer, the
+    /// choice and the SPN of that connection, never the gateway's, and
+    /// neither when that connection ended before the server answered or
+    /// before it requested an SPN.
     #[test]
     fn a_routed_integrated_login_reports_the_choice_made_where_it_was_sent() {
         let refused = if cfg!(windows) {
@@ -15948,7 +15951,7 @@ pub(crate) mod tests {
             111
         };
         // The gateway does not require Microsoft Entra, so its login used
-        // SSPI, and it routed the login to node7.
+        // SSPI, requesting its SPN, and it routed the login to node7.
         let gateway = || {
             Stages::new()
                 .add(
@@ -15979,6 +15982,7 @@ pub(crate) mod tests {
                     6,
                     &[
                         (cs::AUTHENTICATION, cs::AUTHENTICATION_SSPI),
+                        (cs::SPN, "MSSQLSvc/db01.contoso.com:1433"),
                         (cs::REDIRECTED, "true"),
                     ],
                 )
@@ -16035,7 +16039,7 @@ pub(crate) mod tests {
             ],
         );
         let report = observed(
-            integrated,
+            integrated.clone(),
             refused_route,
             Ended::Failed(Error::Io(std::io::Error::from_raw_os_error(refused))),
         );
@@ -16043,6 +16047,51 @@ pub(crate) mod tests {
         assert_eq!(attempt.field("redirected"), Some("true"), "{attempt:#?}");
         assert_eq!(attempt.field("fedAuthRequired"), None, "{attempt:#?}");
         assert_eq!(attempt.field("authenticationUsed"), None, "{attempt:#?}");
+
+        // node7 does not require Microsoft Entra either, and the login there
+        // failed to create its SSPI context, before it requested an SPN.
+        let sspi_failed = gateway()
+            .add(
+                Stage::Tcp,
+                Some(true),
+                8,
+                9,
+                &[(cs::ADDRESS, "10.0.0.9"), (cs::PORT, "11000")],
+            )
+            .add(
+                Stage::Prelogin,
+                Some(true),
+                9,
+                10,
+                &[(cs::FED_AUTH_REQUIRED, "false")],
+            )
+            .add(
+                Stage::Login,
+                Some(false),
+                10,
+                11,
+                &[
+                    (cs::AUTHENTICATION, cs::AUTHENTICATION_SSPI),
+                    (cs::ERROR, "No credentials are available"),
+                ],
+            );
+        let report = observed(
+            integrated,
+            sspi_failed,
+            Ended::Failed(Error::Security(
+                mssql_tds::security::SecurityError::AcquireCredentialsFailed {
+                    code: 0x8009_030E,
+                    message: "No credentials are available in the security package".to_string(),
+                },
+            )),
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("redirected"), Some("true"), "{attempt:#?}");
+        assert_eq!(
+            attempt.field("authenticationUsed"),
+            Some(IntegratedChoice::Sspi.name())
+        );
+        assert_eq!(attempt.field("spn"), None, "{attempt:#?}");
     }
 
     /// When the server asked for a token diagnose does not acquire, the
