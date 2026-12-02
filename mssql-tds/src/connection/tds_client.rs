@@ -3299,9 +3299,9 @@ impl TdsClient {
     /// Withdraws with `EOM | IGNORE`. A configured cancellation budget covers
     /// the write and drain together; otherwise the historical TDS limits apply.
     async fn withdraw_sent_message(&mut self, message: SuspendedMessage) -> Withdrawal {
-        // Cached read, not `is_connection_dead`: that one consumes a byte,
-        // which here could swallow the server's answer to the half-written
-        // request. msodbcsql's `FIsConnectionDead` is likewise a cached flag.
+        // Cached read, not a live socket probe, which would see the server's
+        // answer to the half-written request as pending data and report alive.
+        // msodbcsql's `FIsConnectionDead` is likewise a cached flag.
         if self.transport.connection_known_dead() {
             // Dead or not, opening this message took the connection's one-shot
             // reset arm; hand it back rather than swallowing it in a plain drop.

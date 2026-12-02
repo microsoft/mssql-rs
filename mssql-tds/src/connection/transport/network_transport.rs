@@ -1126,12 +1126,13 @@ impl Stream for TcpStream {
         // No-op for plain TCP streams
     }
 
-    /// Non-blocking 1-byte read on an idle connection: WouldBlock is alive, EOF
-    /// or an error is dead. Any unsolicited byte is consumed and reported alive;
-    /// it would be raw (possibly TLS) stream data, so the session is already
-    /// invalid. This differs from msodbcsql, whose probe never consumes data.
+    /// Non-blocking 1-byte `MSG_PEEK` on an idle connection: EOF or an error is
+    /// dead; WouldBlock or pending data is alive, and the data stays for the
+    /// next read. Like msodbcsql's `SNICheckConnection`, it never consumes
+    /// data; on Unix it uses the same peek, on Windows msodbcsql polls for
+    /// writability instead.
     fn is_connection_dead(&self) -> bool {
-        match probe_one_byte(self) {
+        match peek_one_byte(self) {
             Err(ref e) if e.kind() == ErrorKind::WouldBlock => false,
             Ok(0) => true,
             Err(_) => true,
@@ -1140,20 +1141,14 @@ impl Stream for TcpStream {
     }
 }
 
-/// Bypasses tokio/mio on Windows: a WouldBlock through `try_read` makes mio
-/// cancel and re-arm the socket's AFD poll on the calling thread, which puts
-/// that cost ahead of every send. The next real read pays it instead, while
-/// the server is working. Tokio and mio readiness state is not touched.
-#[cfg(windows)]
-fn probe_one_byte(stream: &TcpStream) -> std::io::Result<usize> {
-    socket2::SockRef::from(stream).recv(&mut [std::mem::MaybeUninit::uninit(); 1])
-}
-
-/// Unix `try_read` skips the syscall while tokio readiness is clear, which is
-/// the common idle case after a response has been fully read.
-#[cfg(not(windows))]
-fn probe_one_byte(stream: &TcpStream) -> std::io::Result<usize> {
-    stream.try_read(&mut [0u8; 1])
+/// Peeks the kernel socket rather than going through tokio's `try_read`, whose
+/// cached readiness costs twice. When readiness is clear it returns WouldBlock
+/// without a syscall, so on a `current_thread` runtime whose driver has not
+/// turned since the peer closed, a dead socket reads as alive. On Windows its
+/// WouldBlock makes mio cancel and re-arm the socket's AFD poll on the calling
+/// thread, ahead of every send. Tokio and mio readiness state is not touched.
+fn peek_one_byte(stream: &TcpStream) -> std::io::Result<usize> {
+    socket2::SockRef::from(stream).peek(&mut [std::mem::MaybeUninit::uninit(); 1])
 }
 
 impl Stream for Box<dyn Stream> {
@@ -5851,10 +5846,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// The Windows probe reads the socket outside tokio and mio, so these pin
-    /// that it neither loses a read wakeup nor changes the probe's verdicts.
-    #[cfg(windows)]
-    mod windows_liveness_probe_tests {
+    /// The probe peeks the socket outside tokio and mio, so these pin that it
+    /// neither loses a read wakeup, consumes data, nor depends on the runtime
+    /// having turned its I/O driver since the peer acted.
+    mod liveness_probe_tests {
         use super::*;
         use std::io::{Read, Write};
         use std::time::Instant;
@@ -5877,6 +5872,12 @@ pub(crate) mod tests {
             while start.elapsed() < delay {
                 std::hint::spin_loop();
             }
+        }
+
+        /// Blocks the test's thread instead of awaiting, so a `current_thread`
+        /// runtime cannot turn its I/O driver and refresh readiness meanwhile.
+        fn let_peer_act() {
+            std::thread::sleep(Duration::from_millis(50));
         }
 
         /// Readiness left clear by a WouldBlock, as after a fully drained reply.
@@ -5941,7 +5942,7 @@ pub(crate) mod tests {
 
             drain_tokio_readiness(&client);
             drop(server);
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let_peer_act();
             assert!(client.is_connection_dead());
         }
 
@@ -5955,26 +5956,54 @@ pub(crate) mod tests {
             probe_with_cleared_readiness().await;
         }
 
-        async fn unsolicited_byte_consumed_once() {
+        async fn unsolicited_bytes_stay_unread() {
             let (mut client, mut server) = connected_pair().await;
             server.write_all(&[0xAB, 0xCD]).unwrap();
             client.readable().await.unwrap();
 
             assert!(!client.is_connection_dead());
-            let mut byte = [0u8; 1];
-            client.read_exact(&mut byte).await.unwrap();
-            assert_eq!(byte, [0xCD], "probe must consume exactly one byte");
             assert!(!client.is_connection_dead());
+            let mut bytes = [0u8; 2];
+            tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut bytes))
+                .await
+                .expect("probe consumed data")
+                .unwrap();
+            assert_eq!(bytes, [0xAB, 0xCD]);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn unsolicited_byte_consumed_once_multi_thread() {
-            unsolicited_byte_consumed_once().await;
+        async fn unsolicited_bytes_stay_unread_multi_thread() {
+            unsolicited_bytes_stay_unread().await;
         }
 
         #[tokio::test(flavor = "current_thread")]
-        async fn unsolicited_byte_consumed_once_current_thread() {
-            unsolicited_byte_consumed_once().await;
+        async fn unsolicited_bytes_stay_unread_current_thread() {
+            unsolicited_bytes_stay_unread().await;
+        }
+
+        /// Pending data reads as alive until it is consumed, as with
+        /// msodbcsql's Unix peek; the close is reported once it is reached.
+        async fn data_before_fin_reads_alive_until_drained() {
+            let (mut client, mut server) = connected_pair().await;
+            server.write_all(&[0xEE]).unwrap();
+            drop(server);
+            let_peer_act();
+
+            assert!(!client.is_connection_dead());
+            let mut byte = [0u8; 1];
+            client.read_exact(&mut byte).await.unwrap();
+            assert_eq!(byte, [0xEE]);
+            assert!(client.is_connection_dead());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn data_before_fin_reads_alive_until_drained_multi_thread() {
+            data_before_fin_reads_alive_until_drained().await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn data_before_fin_reads_alive_until_drained_current_thread() {
+            data_before_fin_reads_alive_until_drained().await;
         }
 
         async fn peer_states_give_same_verdicts() {
@@ -5982,7 +6011,7 @@ pub(crate) mod tests {
             assert!(!client.is_connection_dead(), "idle");
             assert!(!client.is_connection_dead(), "idle, repeated");
             drop(server);
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let_peer_act();
             assert!(client.is_connection_dead(), "FIN");
             assert!(client.is_connection_dead(), "FIN, repeated");
 
@@ -5991,7 +6020,7 @@ pub(crate) mod tests {
                 .set_linger(Some(Duration::ZERO))
                 .unwrap();
             drop(server);
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let_peer_act();
             assert!(client.is_connection_dead(), "RST");
         }
 
