@@ -8836,7 +8836,16 @@ mod network_framework_stage_tests {
             } else {
                 vec![connect_stage::DNS, connect_stage::TCP, connect_stage::TLS]
             };
-            assert_eq!(names(&log), expected);
+            // The pinned certificate is read for the diagnostic report: one
+            // `certificate` stage, which is not part of the handshake's order.
+            let stages: Vec<_> = names(&log)
+                .into_iter()
+                .filter(|name| *name != connect_stage::CERTIFICATE)
+                .collect();
+            assert_eq!(stages, expected);
+            let certificate = log.named(connect_stage::CERTIFICATE);
+            assert_eq!(certificate.len(), 1, "{certificate:#?}");
+            assert_eq!(certificate[0].field(connect_stage::PINNED), Some("true"));
             let tcp = &log.named(connect_stage::TCP)[0];
             assert_eq!(tcp.field(connect_stage::ADDRESS), Some("127.0.0.1"));
             assert_eq!(tcp.field(connect_stage::OK), Some("true"));
