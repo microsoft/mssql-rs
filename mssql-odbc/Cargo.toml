@@ -27,7 +27,10 @@ async-trait = "0.1"
 # The azure SDK only ships a rustls-based reqwest transport (its `reqwest_rustls`
 # default), which drags in the vulnerable `ring` crate. Disable those defaults and
 # force reqwest onto native-tls (OpenSSL/Schannel), matching mssql-tds's TLS stack.
-azure_identity = { version = "1.0", default-features = false, features = ["tokio"] }
+# No `tokio` feature: it only selects azure_identity's process executor (for the
+# CLI credentials, which this driver does not use) and enables `tokio/process`,
+# which on Unix adds a dup'd signal pipe to every connection runtime.
+azure_identity = { version = "1.0", default-features = false }
 azure_core = { version = "1.1", default-features = false, features = [
     "reqwest",
     "reqwest_deflate",

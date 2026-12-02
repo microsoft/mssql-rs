@@ -4,7 +4,8 @@
 use std::ffi::c_void;
 use std::io;
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::thread;
 
 use tokio::runtime::Runtime;
 use tracing::{debug, error};
@@ -169,19 +170,30 @@ fn release(runtime: Runtime, policy: ReleasePolicy) {
 /// and the OS reclaims its threads moments later. The unload hazard above does
 /// not apply: the process is not going to run any more of this module's code.
 ///
-/// This lives on the shared value rather than on `EnvHandle` so the guarantee
-/// holds for whichever owner happens to release the last reference. A DBC that
-/// outlives its ENV — which a non-conformant caller can produce, since
-/// `SQLFreeHandle(ENV)` only `debug_assert!`s that the connection list is empty
-/// — would otherwise pick the policy for neither state.
+/// **Where the join happens.** Each DBC owns one of these, and joining it
+/// inline would make `SQLFreeHandle(DBC)` wait for any `spawn_blocking` work
+/// still running on it — a `getaddrinfo` or Kerberos call abandoned by a login
+/// timeout, or hyper's resolver under Entra token acquisition, which mssql-tds
+/// cannot redirect. A live DBC runtime is therefore handed to its ENV's
+/// [`RuntimeReaper`], which drops it on its own thread; `SQLFreeHandle(ENV)`
+/// joins the reaper, so the unload guarantee above still holds when the ENV
+/// goes. Without a live ENV (a non-conformant caller freed it first; the free
+/// only `debug_assert!`s that the connection list is empty) the runtime is
+/// joined inline.
 ///
 /// [`#459`]: https://github.com/microsoft/mssql-rs/pull/459
 #[derive(Debug)]
-pub(crate) struct SharedRuntime(ManuallyDrop<Runtime>);
+pub(crate) struct SharedRuntime {
+    runtime: ManuallyDrop<Runtime>,
+    reaper: Weak<RuntimeReaper>,
+}
 
 impl SharedRuntime {
-    fn new(runtime: Runtime) -> Self {
-        Self(ManuallyDrop::new(runtime))
+    fn new(runtime: Runtime, reaper: Weak<RuntimeReaper>) -> Self {
+        Self {
+            runtime: ManuallyDrop::new(runtime),
+            reaper,
+        }
     }
 }
 
@@ -189,18 +201,103 @@ impl std::ops::Deref for SharedRuntime {
     type Target = Runtime;
 
     fn deref(&self) -> &Runtime {
-        &self.0
+        &self.runtime
     }
 }
 
 impl Drop for SharedRuntime {
     fn drop(&mut self) {
-        // SAFETY: `drop` runs at most once and nothing reads `self.0` after
-        // this, so taking ownership out of the `ManuallyDrop` is sound. Taking
-        // it by value is what lets `release` choose between dropping the
+        // SAFETY: `drop` runs at most once and nothing reads `self.runtime`
+        // after this, so taking ownership out of the `ManuallyDrop` is sound.
+        // Taking it by value is what lets `release` choose between dropping the
         // `Runtime` and forgetting it; the default drop glue would always join.
-        let runtime = unsafe { ManuallyDrop::take(&mut self.0) };
-        release(runtime, release_policy(process_is_shutting_down()));
+        let runtime = unsafe { ManuallyDrop::take(&mut self.runtime) };
+        let policy = release_policy(process_is_shutting_down());
+        // Checked first: upgrading touches the reaper's reference count and
+        // retiring takes its lock, neither of which `Leak` may do.
+        if policy == ReleasePolicy::Join
+            && let Some(reaper) = self.reaper.upgrade()
+        {
+            match reaper.retire(runtime) {
+                Ok(()) => return,
+                Err(runtime) => return release(runtime, policy),
+            }
+        }
+        release(runtime, policy);
+    }
+}
+
+/// Drops retired DBC runtimes on a thread of its own, so freeing a connection
+/// never waits for blocking work, and joins that thread when the ENV is freed.
+///
+/// The thread starts with the first retirement. Dropping the reaper closes the
+/// channel and joins the thread after it has dropped — and so joined — every
+/// runtime queued before it, which is what lets `SQLFreeHandle(ENV)` keep the
+/// [`ReleasePolicy::Join`] guarantee for every connection it owned.
+#[derive(Debug, Default)]
+pub(crate) struct RuntimeReaper {
+    state: Mutex<ReaperState>,
+}
+
+#[derive(Debug, Default)]
+struct ReaperState {
+    sender: Option<mpsc::Sender<Runtime>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl RuntimeReaper {
+    /// Gives the runtime back when it cannot be retired, for the caller to join.
+    fn retire(&self, runtime: Runtime) -> Result<(), Runtime> {
+        let Ok(mut state) = self.state.lock() else {
+            error!("RuntimeReaper: mutex poisoned; joining the runtime inline");
+            return Err(runtime);
+        };
+        if state.sender.is_none() {
+            let (sender, receiver) = mpsc::channel::<Runtime>();
+            let spawned = thread::Builder::new()
+                .name("mssql-odbc-runtime-reaper".to_owned())
+                .spawn(move || receiver.into_iter().for_each(drop));
+            match spawned {
+                Ok(thread) => {
+                    state.sender = Some(sender);
+                    state.thread = Some(thread);
+                }
+                Err(e) => {
+                    error!(%e, "RuntimeReaper: failed to start; joining the runtime inline");
+                    return Err(runtime);
+                }
+            }
+        }
+        match state.sender.as_ref() {
+            Some(sender) => sender
+                .send(runtime)
+                .map_err(|mpsc::SendError(runtime)| runtime),
+            None => Err(runtime),
+        }
+    }
+}
+
+impl Drop for RuntimeReaper {
+    fn drop(&mut self) {
+        // `get_mut` rather than `lock`: `&mut self` already rules out other
+        // users, and the `Leak` arm must not take a lock.
+        let state = std::mem::take(
+            self.state
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        match release_policy(process_is_shutting_down()) {
+            ReleasePolicy::Join => {
+                drop(state.sender);
+                if let Some(thread) = state.thread {
+                    debug!("RuntimeReaper: joining retired connection runtimes");
+                    let _ = thread.join();
+                }
+            }
+            // Closing the channel would wake the reaper thread; the loader may
+            // already have terminated it, so nothing is signalled.
+            ReleasePolicy::Leak => std::mem::forget(state),
+        }
     }
 }
 
@@ -217,14 +314,9 @@ impl Drop for SharedRuntime {
 pub(crate) struct EnvHandle {
     pub(crate) object_type: HandleType,
     pub(crate) inner: Mutex<EnvState>,
-    /// Shared Tokio runtime for all connections on this ENV, in an `Arc` so
-    /// DBCs can hold a reference without lifetime issues. Shutdown is handled
-    /// by `SharedRuntime`'s own `Drop`, so this handle needs no `Drop` of its
-    /// own and the field is never vacated while the ENV is live.
-    // ADO 50014 prototype: connections now own their runtimes; removing this
-    // one (and its idle worker) is production follow-up.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) runtime: Arc<SharedRuntime>,
+    /// Receives this ENV's connection runtimes as they are freed. DBCs hold it
+    /// weakly, so freeing the ENV drops it and joins every runtime retired to it.
+    pub(crate) reaper: Arc<RuntimeReaper>,
 }
 
 /// Mutable state within an environment handle, protected by `inner`.
@@ -247,34 +339,23 @@ impl HasDiagnostics for EnvState {
     }
 }
 
-/// Builds the runtime an ENV owns. Extracted from `EnvHandle::new` so the
-/// release-policy tests can construct one without an ENV around it.
-fn new_runtime() -> io::Result<Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .inspect_err(|e| {
-            error!(%e, "failed to create Tokio runtime");
-        })
-}
-
 /// Builds the runtime a DBC owns. `current_thread` lets the thread inside
 /// `block_on` drive the reactor itself, so a round trip that has to wait
 /// costs one wakeup instead of a worker hop (ADO 50014 prototype).
-pub(crate) fn new_connection_runtime() -> io::Result<Arc<SharedRuntime>> {
+pub(crate) fn new_connection_runtime(
+    reaper: Weak<RuntimeReaper>,
+) -> io::Result<Arc<SharedRuntime>> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .inspect_err(|e| {
             error!(%e, "failed to create connection Tokio runtime");
         })
-        .map(|runtime| Arc::new(SharedRuntime::new(runtime)))
+        .map(|runtime| Arc::new(SharedRuntime::new(runtime, reaper)))
 }
 
 impl EnvHandle {
     pub(crate) fn new() -> io::Result<Self> {
-        let runtime = new_runtime()?;
         Ok(Self {
             object_type: HandleType::Env,
             inner: Mutex::new(EnvState {
@@ -283,7 +364,7 @@ impl EnvHandle {
                 output_nts: true, // SQL_ATTR_OUTPUT_NTS defaults to SQL_TRUE
                 connections: Vec::new(),
             }),
-            runtime: Arc::new(SharedRuntime::new(runtime)),
+            reaper: Arc::default(),
         })
     }
 }
@@ -307,6 +388,15 @@ mod tests {
     /// Long enough that a release which does not wait will observably return
     /// while the task is still running, short enough not to stall the suite.
     const WORK: Duration = Duration::from_millis(300);
+
+    /// A runtime with a worker, so a leaked one visibly keeps running tasks.
+    fn multi_thread_runtime() -> Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("failed to build runtime for test")
+    }
 
     /// Parks a blocking task that flips `finished` on its way out, and returns
     /// once the task is confirmed running so a later release has genuine
@@ -355,7 +445,7 @@ mod tests {
     /// [#459]: https://github.com/microsoft/mssql-rs/pull/459
     #[test]
     fn the_join_policy_waits_for_blocking_work_to_finish() {
-        let runtime = new_runtime().expect("failed to build runtime for test");
+        let runtime = multi_thread_runtime();
         let finished = Arc::new(AtomicBool::new(false));
         park_blocking_task(&runtime, Arc::clone(&finished));
 
@@ -368,45 +458,52 @@ mod tests {
         );
     }
 
-    /// The same guarantee through the real teardown path, so the policy cannot
-    /// be right while `Drop` fails to reach it.
+    /// Both halves of the per-connection contract through the real teardown
+    /// path: freeing a connection must not wait for blocking work its runtime
+    /// abandoned (a stuck `getaddrinfo` would hang `SQLFreeHandle(DBC)`), and
+    /// freeing the ENV must, or the host may unload the DLL under it (AB#47831).
     #[test]
-    fn dropping_env_handle_waits_for_blocking_work_to_finish() {
+    fn a_freed_connection_runtime_is_joined_by_its_env_not_by_the_free() {
         let env = EnvHandle::new().expect("failed to create EnvHandle for test");
+        let runtime = new_connection_runtime(Arc::downgrade(&env.reaper))
+            .expect("failed to create connection runtime for test");
         let finished = Arc::new(AtomicBool::new(false));
-        park_blocking_task(&env.runtime, Arc::clone(&finished));
+        park_blocking_task(&runtime, Arc::clone(&finished));
+
+        drop(runtime);
+        assert!(
+            !finished.load(Ordering::SeqCst),
+            "freeing a connection waited for its blocking work"
+        );
 
         drop(env);
-
         assert!(
             finished.load(Ordering::SeqCst),
-            "dropping EnvHandle returned while a blocking task was still running"
+            "freeing the ENV returned while a retired connection's blocking work was running"
         );
     }
 
-    /// The ENV is not always the last owner: `SQLFreeHandle(ENV)` only
-    /// `debug_assert!`s that the connection list is empty, so a non-conformant
-    /// caller can free the ENV while a DBC still holds a runtime reference. The
-    /// wait has to happen whenever the *last* reference goes, not whenever the
-    /// ENV does.
+    /// `SQLFreeHandle(ENV)` only `debug_assert!`s that the connection list is
+    /// empty, so a non-conformant caller can free the ENV first. With no reaper
+    /// left to hand the runtime to, the connection's own free has to wait.
     #[test]
-    fn dropping_a_dbc_that_outlived_its_env_waits_for_blocking_work_to_finish() {
+    fn a_connection_that_outlived_its_env_joins_its_runtime_inline() {
         let env = EnvHandle::new().expect("failed to create EnvHandle for test");
-        let dbc_runtime = Arc::clone(&env.runtime);
+        let runtime = new_connection_runtime(Arc::downgrade(&env.reaper))
+            .expect("failed to create connection runtime for test");
         let finished = Arc::new(AtomicBool::new(false));
-        park_blocking_task(&env.runtime, Arc::clone(&finished));
+        park_blocking_task(&runtime, Arc::clone(&finished));
 
         drop(env);
         assert!(
             !finished.load(Ordering::SeqCst),
-            "dropping the ENV must not have released the runtime; the DBC still holds a reference"
+            "freeing the ENV released a runtime it did not own yet"
         );
 
-        drop(dbc_runtime);
-
+        drop(runtime);
         assert!(
             finished.load(Ordering::SeqCst),
-            "dropping the last DBC runtime reference returned while a blocking task was running"
+            "a connection freed after its ENV returned while its blocking work was running"
         );
     }
 
@@ -445,7 +542,7 @@ mod tests {
     /// `Join` or `shutdown_background` flips it.
     #[test]
     fn the_leak_policy_touches_nothing_and_leaves_the_runtime_running() {
-        let runtime = new_runtime().expect("failed to build runtime for test");
+        let runtime = multi_thread_runtime();
         let handle = runtime.handle().clone();
 
         release(runtime, ReleasePolicy::Leak);
@@ -496,7 +593,7 @@ mod tests {
     fn the_leak_policy_does_not_enter_the_trace_subscriber() {
         let entered = Arc::new(AtomicBool::new(false));
         let observed = Arc::clone(&entered);
-        let runtime = new_runtime().expect("failed to build runtime for test");
+        let runtime = multi_thread_runtime();
 
         tracing::subscriber::with_default(EventSpy(observed), || {
             release(runtime, ReleasePolicy::Leak);
