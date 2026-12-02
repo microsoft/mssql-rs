@@ -47,13 +47,13 @@ impl HandlerFactory {
         &'a self,
         prelogin_fedauth_supported: bool,
         login_stage: &'a tracing::Span,
-        sspi_context: Option<Box<ClientContext>>,
+        integrated: Option<IntegratedLogin>,
     ) -> LoginHandler<'a> {
         LoginHandler {
             factory: self,
             prelogin_fedauth_supported,
             login_stage,
-            sspi_context,
+            integrated,
         }
     }
 
@@ -363,13 +363,13 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
             ok = tracing::field::Empty,
             redirected = tracing::field::Empty
         );
-        let sspi_context = self.integrated_choice(&pre_login_result, &login_stage);
+        let integrated = self.integrated_choice(&pre_login_result);
         let mut login_result = self
             .factory
             .login_handler(
                 pre_login_result.is_fed_auth_supported,
                 &login_stage,
-                sspi_context,
+                integrated,
             )
             .execute(reader_writer, self.transport_context)
             .await
@@ -413,13 +413,9 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
     /// `ActiveDirectoryIntegrated` login authenticates, as the ODBC driver
     /// decides it (`TdsSend.cpp`, `prelogin.cpp`): with Microsoft Entra only
     /// when the server's pre-login answer requires it and the connection is
-    /// encrypted, otherwise with SSPI. Records the choice on `login_stage`;
-    /// for SSPI, the context to log in with instead.
-    fn integrated_choice(
-        &self,
-        prelogin: &PreloginResult,
-        login_stage: &tracing::Span,
-    ) -> Option<Box<ClientContext>> {
+    /// encrypted, otherwise with SSPI, with the context to log in with
+    /// instead. The login records the choice once TLS is up.
+    fn integrated_choice(&self, prelogin: &PreloginResult) -> Option<IntegratedLogin> {
         let context = &self.factory.context;
         if !context.entra_integrated_sspi_fallback
             || context.tds_authentication_method
@@ -432,19 +428,11 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
             NegotiatedEncryptionSetting::Strict | NegotiatedEncryptionSetting::Mandatory
         );
         if prelogin.is_fed_auth_supported && encrypted {
-            login_stage.record(
-                connect_stage::AUTHENTICATION,
-                connect_stage::AUTHENTICATION_ENTRA,
-            );
-            return None;
+            return Some(IntegratedLogin::Entra);
         }
-        login_stage.record(
-            connect_stage::AUTHENTICATION,
-            connect_stage::AUTHENTICATION_SSPI,
-        );
         let mut sspi = Box::new(context.clone());
         sspi.tds_authentication_method = TdsAuthenticationMethod::SSPI;
-        Some(sspi)
+        Some(IntegratedLogin::Sspi(sspi))
     }
 
     fn validate_prelogin_result(&self, _result: &PreloginResult) -> TdsResult<()> {
@@ -646,23 +634,44 @@ struct LoginResult {
     session_state_tokens: Vec<SessionStateToken>,
 }
 
+/// How an `ActiveDirectoryIntegrated` login that falls back as the ODBC driver
+/// does authenticates, chosen from the server's pre-login answer.
+pub(crate) enum IntegratedLogin {
+    /// With Microsoft Entra, as the factory's context does.
+    Entra,
+    /// With SSPI: the factory's context switched to it. Boxed: the handler
+    /// lives in the connection's future.
+    Sspi(Box<ClientContext>),
+}
+
+impl IntegratedLogin {
+    /// As the login's connect stage records it.
+    fn name(&self) -> &'static str {
+        match self {
+            IntegratedLogin::Entra => connect_stage::AUTHENTICATION_ENTRA,
+            IntegratedLogin::Sspi(_) => connect_stage::AUTHENTICATION_SSPI,
+        }
+    }
+}
+
 pub struct LoginHandler<'a> {
     factory: &'a HandlerFactory,
     prelogin_fedauth_supported: bool,
-    /// The login's connect stage, which records the SPN requested.
+    /// The login's connect stage, which records how an
+    /// `ActiveDirectoryIntegrated` login authenticates and the SPN requested.
     login_stage: &'a tracing::Span,
-    /// The factory's context switched to SSPI, when an
-    /// `ActiveDirectoryIntegrated` login falls back to it. Boxed: the handler
-    /// lives in the connection's future.
-    sspi_context: Option<Box<ClientContext>>,
+    /// How an `ActiveDirectoryIntegrated` login authenticates, when it falls
+    /// back as the ODBC driver does.
+    integrated: Option<IntegratedLogin>,
 }
 
 impl LoginHandler<'_> {
     /// The context the login is made with.
     fn context(&self) -> &ClientContext {
-        self.sspi_context
-            .as_deref()
-            .unwrap_or(&self.factory.context)
+        match &self.integrated {
+            Some(IntegratedLogin::Sspi(context)) => context,
+            _ => &self.factory.context,
+        }
     }
 
     async fn execute<T: TdsTokenStreamReader + NetworkReaderWriter>(
@@ -693,6 +702,12 @@ impl LoginHandler<'_> {
             drop(tls_stage);
         }
 
+        // Recorded only now: a login whose TLS handshake failed sent nothing
+        // to authenticate with.
+        if let Some(integrated) = &self.integrated {
+            self.login_stage
+                .record(connect_stage::AUTHENTICATION, integrated.name());
+        }
         let (request_model, mut sspi_handler) = self
             .send_login7_request(reader_writer, transport_context)
             .await?;
@@ -995,10 +1010,11 @@ mod tests {
     /// other methods, the login is left as it is.
     #[test]
     fn active_directory_integrated_uses_entra_only_when_required_and_encrypted() {
-        use super::{HandlerFactory, PreloginResult};
+        use super::{HandlerFactory, IntegratedLogin, PreloginResult};
         use crate::connection::client_context::{
             ClientContext, TdsAuthenticationMethod, TransportContext,
         };
+        use crate::connection::connect_stage::{AUTHENTICATION_ENTRA, AUTHENTICATION_SSPI};
         use crate::core::NegotiatedEncryptionSetting::{
             self, LoginOnly, Mandatory, NoEncryption, Strict,
         };
@@ -1026,15 +1042,21 @@ mod tests {
                 encryption_setting: encryption,
                 is_fed_auth_supported: required,
             };
-            factory
+            let choice = factory
                 .session_handler(&transport)
-                .integrated_choice(&prelogin, &tracing::Span::none())
-                .map(|context| context.tds_authentication_method)
+                .integrated_choice(&prelogin)?;
+            if let IntegratedLogin::Sspi(context) = &choice {
+                assert_eq!(
+                    context.tds_authentication_method,
+                    TdsAuthenticationMethod::SSPI
+                );
+            }
+            Some(choice.name())
         };
         let integrated = TdsAuthenticationMethod::ActiveDirectoryIntegrated;
-        let sspi = Some(TdsAuthenticationMethod::SSPI);
-        assert_eq!(choice(&integrated, true, true, Mandatory), None);
-        assert_eq!(choice(&integrated, true, true, Strict), None);
+        let (entra, sspi) = (Some(AUTHENTICATION_ENTRA), Some(AUTHENTICATION_SSPI));
+        assert_eq!(choice(&integrated, true, true, Mandatory), entra);
+        assert_eq!(choice(&integrated, true, true, Strict), entra);
         assert_eq!(choice(&integrated, true, true, LoginOnly), sspi);
         assert_eq!(choice(&integrated, true, true, NoEncryption), sspi);
         assert_eq!(choice(&integrated, true, false, Mandatory), sspi);

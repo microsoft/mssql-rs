@@ -1793,6 +1793,69 @@ mod tests {
             }
         }
 
+        /// Reads one TDS packet: its header, then the rest its length gives.
+        fn read_packet(stream: &mut std::net::TcpStream) -> std::io::Result<()> {
+            use std::io::Read;
+            let mut header = [0; 8];
+            stream.read_exact(&mut header)?;
+            let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+            stream.read_exact(&mut vec![0; length.saturating_sub(header.len())])
+        }
+
+        /// An `ActiveDirectoryIntegrated` login whose TLS handshake fails sends
+        /// nothing to authenticate with: it records no choice, creates no SSPI
+        /// context and asks for no Microsoft Entra token, whichever the
+        /// server's pre-login answer chose.
+        #[test]
+        fn an_integrated_login_whose_tls_handshake_fails_records_no_choice() {
+            use std::io::Write;
+            for required in [true, false] {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                // Answers the pre-login as a server that encrypts, then closes
+                // the connection on the client's first TLS message.
+                let server = std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    read_packet(&mut stream).unwrap();
+                    stream
+                        .write_all(
+                            &mssql_mock_tds::protocol::build_prelogin_response_with_fedauth(
+                                true, required,
+                            ),
+                        )
+                        .unwrap();
+                    let _ = read_packet(&mut stream);
+                });
+                let sspi = Arc::new(RecordingSspi::default());
+                let tokens = CountingTokens::default();
+                let mut context = context();
+                let method = TdsAuthenticationMethod::ActiveDirectoryIntegrated;
+                context.tds_authentication_method = method.clone();
+                context.entra_integrated_sspi_fallback = true;
+                context.security_context_provider = Some(sspi.clone());
+                context
+                    .auth_method_map
+                    .insert(method, Box::new(tokens.clone()));
+                let (result, log) = diagnose_with(context, &format!("tcp:127.0.0.1,{port}"), None);
+                server.join().unwrap();
+                assert!(result.is_err(), "{required}");
+                let prelogin = &log.named(stage::PRELOGIN)[0];
+                assert_eq!(prelogin.field(stage::ENCRYPTION), Some("Mandatory"));
+                assert_eq!(
+                    prelogin.field(stage::FED_AUTH_REQUIRED),
+                    Some(required.to_string().as_str())
+                );
+                let tls = log.named(stage::TLS);
+                assert_eq!(tls.len(), 1, "{:#?}", log.stages());
+                assert_eq!(tls[0].field(stage::OK), Some("false"));
+                let login = &log.named(stage::LOGIN)[0];
+                assert_eq!(login.field(stage::AUTHENTICATION), None, "{login:#?}");
+                assert_eq!(login.field(stage::SPN), None);
+                assert!(sspi.endpoints().is_empty(), "{:?}", sspi.endpoints());
+                assert_eq!(tokens.0.load(Ordering::Relaxed), 0);
+            }
+        }
+
         /// A mock server that encrypts the session, with the test certificates
         /// that `scripts/generate_mock_tds_server_certs.*` generates.
         #[cfg(not(target_os = "windows"))]

@@ -32,14 +32,17 @@ Entra when the server's pre-login answer requires it on an encrypted
 connection, and otherwise with Windows authentication (Kerberos elsewhere).
 The report keeps the selected method apart from how the login authenticated:
 the connection attempt's `authenticationUsed` (`entra`, or `windows` or
-`kerberos`). sqlcmd's driver shows it only by its own error getting a
-Microsoft Entra token (`FA004`): ODBC Driver 18 does not report how such a
-login authenticated, so a login it made says so in a limitation. When the
-driver's attempt fails without showing it, the diagnostic client's attempt,
-which chooses the same way, gives the server's answer (`fedAuthRequired`)
-and an informational finding names the choice; it is made after a refused
-login too, as it sends no password. Without sqlcmd's driver, the client
-makes that choice itself: with Windows authentication it logs in as for
+`kerberos`), set only by the attempt that decides the result, and only once
+the login goes on to authenticate: a login whose TLS handshake failed sent
+nothing to authenticate with, and has none. sqlcmd's driver shows it only by
+its own error getting a Microsoft Entra token (`FA004`): ODBC Driver 18 does
+not report how such a login authenticated, so a login it made says so in a
+limitation. When the driver's attempt fails without showing it, the
+diagnostic client's attempt, which chooses the same way, gives the server's
+answer (`fedAuthRequired`) and an informational finding names the choice, as
+evidence, without `authenticationUsed`; it is the one login the client makes
+after a refused login, as it sends no password. Without sqlcmd's driver, the
+client makes that choice itself: with Windows authentication it logs in as for
 `-E`, with the same Kerberos evidence, and with Microsoft Entra it goes as
 far as the server's request for a token, as for `ActiveDirectoryPassword`.
 Connection input reads the access token file as sqlcmd
@@ -340,9 +343,13 @@ and decides the result, even if a preliminary name or TCP check failed.
 `mssql-tds` still makes its diagnostic connection for
 the name, instance and transport checks, stopping once the transport is open,
 without logging in; it logs in, as a normal run does, only when the driver
-failed and its errors leave the cause open (not for a refused login or
-database, so a wrong password is never tried twice), and its findings are then
-evidence. The driver's records are the chain's `driver` errors: in text, those
+failed and its errors leave the cause open, and its findings are then
+evidence. After a refused login or database it does not log in, so a wrong
+password is never tried twice; the one exception is an
+`ActiveDirectoryIntegrated` login whose choice between Microsoft Entra and
+Windows authentication the driver did not show, as described for `-G` above,
+which sends no password. The driver's records are the chain's `driver`
+errors: in text, those
 sqlcmd prints appear as sqlcmd printed them (`Sqlcmd: Error: <ODBC driver
 name> : ...`); the JSON report keeps every one, with its `sqlState`. They
 include the driver's own summaries, so diagnose adds none.

@@ -5139,8 +5139,8 @@ impl Diagnosis {
         // the connection these phases are of. A routed login chooses again
         // where it was sent, so the gateway's answer and choice never stand for
         // that connection, even when it ended before the server answered.
-        // Read before a failed login around a failed TLS handshake is dropped:
-        // the choice is recorded on the login.
+        // The client records the choice once TLS is up, so a login whose TLS
+        // handshake failed, having sent nothing to authenticate with, has none.
         let integrated =
             (self.request.authentication == Authentication::EntraIntegrated).then(|| {
                 let latest = |stage| phases.iter().rev().filter(move |s| s.stage == stage);
