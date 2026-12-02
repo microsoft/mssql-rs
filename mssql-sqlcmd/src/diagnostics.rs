@@ -2156,15 +2156,11 @@ impl Diagnosis {
             before_lookup
         };
         // A default instance's DAC lookup that failed: the client reports
-        // that failure (SNI's error 43), not port 1434's.
+        // that failure (SNI's error 43), not port 1434's, and it blocks the
+        // checks after it.
         let dac_replaced = target.protocol == Protocol::Admin
             && target.instance.is_none()
             && lookup.is_some_and(|l| l.ok != Some(true));
-        // The lookup resolved the name port 1434's resolving did not: that
-        // failure is superseded too. When the lookup could not resolve it
-        // either, name resolution still reports it.
-        let dac_resolved_again =
-            dac_replaced && lookup.is_some_and(|l| l.detail(connect_stage::ADDRESSES).is_some());
         // The transport the attempt ended on, and the TCP path it tried (the
         // last one), which a later transport may have replaced.
         let primary_at = (groups.len() > looked_up_after).then(|| groups.len() - 1);
@@ -2175,6 +2171,16 @@ impl Diagnosis {
             .map(|i| i + looked_up_after);
         let tcp = tcp_at.map(|i| &groups[i]);
         let tcp_superseded = tcp_at.is_some_and(|i| Some(i) != primary_at);
+        // Port 1434's name did not resolve and the DAC lookup resolved it
+        // again: name resolution is the lookup's, port 1434's failure kept,
+        // superseded, and no TCP path is left. When the lookup could not
+        // resolve the name either, name resolution still reports it.
+        let unresolved_dac_port = tcp.and_then(|t| t.dns).filter(|dns| {
+            dac_replaced
+                && dns.failed()
+                && lookup.is_some_and(|l| l.detail(connect_stage::ADDRESSES).is_some())
+        });
+        let tcp = tcp.filter(|_| unresolved_dac_port.is_none());
         // Without any stage the client was about to open a pipe (shared
         // memory first, without a prefix) when it stopped.
         let first_pipe = match groups.first() {
@@ -2192,6 +2198,9 @@ impl Diagnosis {
         });
 
         self.moved_past(target, &groups, primary_at, &all);
+        if let Some(dns) = unresolved_dac_port {
+            self.superseded_resolver_failure(dns);
+        }
         let pipe_used = primary.and_then(|g| g.pipe).filter(|p| p.ok == Some(true));
         // A pipe the protocol order moved to opened: the TCP path it moved
         // past is not the connection's, so what failed there does not count.
@@ -2203,7 +2212,7 @@ impl Diagnosis {
             lookup,
             not_tcp.clone(),
             timed_out,
-            tcp_superseded || dac_resolved_again,
+            tcp_superseded,
         );
         // Without a prefix the client tries a local named instance over
         // shared memory before it asks SQL Server Browser, and a stop after
@@ -2309,8 +2318,10 @@ impl Diagnosis {
             return;
         }
         // The attempt never got a transport to the target: the check that
-        // failed blocks it.
+        // failed blocks it. After port 1434, a default instance's DAC lookup
+        // that failed is that check.
         let blocked = match primary {
+            _ if dac_replaced => lookup_blocks.or(tcp_blocks),
             Some(group) if group.is_tcp() && !group.opened() && redirect_at.is_none() => {
                 Some(if group.dns.is_some_and(|d| d.ok != Some(true)) {
                     Skip::BlockedBy(CheckId::NameResolution)
@@ -3598,17 +3609,10 @@ impl Diagnosis {
     /// below. Its errors, a name that did not resolve or connects that
     /// failed, are kept, superseded: the driver reports none of them.
     fn dac_default_port_moved_past(&mut self, group: &Transport) {
-        let unresolved = group.dns.filter(|d| d.ok == Some(false)).map(|dns| {
-            let (code, from_text, message) = resolver_failure(dns);
-            let mut record = ErrorRecord::new("os", CheckId::NameResolution, "");
-            record.message = message.clone();
-            record.os_error = dns.os_error();
-            record.code = Some(code.to_string());
-            record.from_message_text = from_text;
-            record.superseded = true;
-            self.errors.push(record);
-            message
-        });
+        let unresolved = group
+            .dns
+            .filter(|d| d.ok == Some(false))
+            .map(|dns| self.superseded_resolver_failure(dns));
         let mut reason = None;
         for step in group.tcp.iter().filter(|s| s.ok != Some(true)) {
             let address = step.detail(connect_stage::ADDRESS).unwrap_or_default();
@@ -3645,6 +3649,21 @@ impl Diagnosis {
             ),
             &reason,
         );
+    }
+
+    /// Keeps the failure of port 1434's resolving (`dns`), which a default
+    /// instance's DAC lookup moved past, as evidence, superseded. What it
+    /// failed with.
+    fn superseded_resolver_failure(&mut self, dns: &Step) -> LocalizedText {
+        let (code, from_text, message) = resolver_failure(dns);
+        let mut record = ErrorRecord::new("os", CheckId::NameResolution, "");
+        record.message = message.clone();
+        record.os_error = dns.os_error();
+        record.code = Some(code.to_string());
+        record.from_message_text = from_text;
+        record.superseded = true;
+        self.errors.push(record);
+        message
     }
 
     /// The transports the client moved past (shared memory that did not
@@ -9761,23 +9780,53 @@ pub(crate) mod tests {
     }
     /// The dedicated administrator connection goes over TCP to port 1434, so
     /// its name resolution and TCP connect run against that port. Where port
-    /// 1434 does not connect (no DAC listening here), the client then asks
-    /// SQL Server Browser for the default instance's DAC port, which no
-    /// Browser here gives: port 1434 stays the TCP path.
+    /// 1434 does not connect, the client then asks SQL Server Browser for the
+    /// default instance's DAC port: when the Browser gives none, port 1434
+    /// stays the TCP path.
     #[test]
     fn the_admin_connection_is_checked_on_port_1434() {
-        let report = run(request("admin:127.0.0.1", Depth::NetworkReachability));
-        let check = |id: CheckId| report.checks.iter().find(|c| c.id == id).unwrap();
-        assert_eq!(check(CheckId::NameResolution).coverage, Coverage::Passed);
-        let tcp = check(CheckId::TcpConnect);
-        assert_eq!(tcp.field("port"), Some("1434"), "{report:#?}");
-        assert!(tcp.attempts.iter().all(|a| a.port == 1434));
-        let lookup = check(CheckId::InstanceResolution);
-        if tcp.coverage == Coverage::Passed {
-            assert_eq!(lookup.coverage, Coverage::NotApplicable, "{report:#?}");
-        } else {
-            assert_eq!(lookup.field(BROWSER_REQUEST), Some("dac"), "{report:#?}");
-            assert_eq!(lookup.field("instance"), None);
+        let connected = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                2,
+                &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1434")],
+            );
+        let no_dac_port = default_dac_stages(Some(false), &[RESOLVED, (cs::RESULT, "noAnswer")]);
+        let failed = Ended::Failed(Error::ConnectionError("no answer".to_string()));
+        for (stages, ended, tcp_coverage) in [
+            (connected, Ended::Stopped, Coverage::Passed),
+            (no_dac_port, failed, Coverage::Diagnosed),
+        ] {
+            let report = observed(
+                request("admin:db01", Depth::NetworkReachability),
+                stages,
+                ended,
+            );
+            assert_eq!(
+                checked(&report, CheckId::NameResolution).coverage,
+                Coverage::Passed,
+                "{report:#?}"
+            );
+            let tcp = checked(&report, CheckId::TcpConnect);
+            assert_eq!(tcp.coverage, tcp_coverage, "{report:#?}");
+            assert_eq!(tcp.field("port"), Some("1434"), "{report:#?}");
+            assert!(tcp.attempts.iter().all(|a| a.port == 1434), "{tcp:#?}");
+            let lookup = checked(&report, CheckId::InstanceResolution);
+            if tcp_coverage == Coverage::Passed {
+                assert_eq!(lookup.coverage, Coverage::NotApplicable, "{report:#?}");
+            } else {
+                assert_eq!(lookup.field(BROWSER_REQUEST), Some("dac"), "{report:#?}");
+                assert_eq!(lookup.field("instance"), None);
+            }
         }
     }
     /// A named instance whose port SQL Server Browser does not give: nothing
@@ -10152,8 +10201,9 @@ pub(crate) mod tests {
 
     /// Port 1434 refused and SQL Server Browser gave no DAC port: SNI
     /// reports the lookup's failure (error 43), not port 1434's, whose
-    /// error is kept, superseded. Refused away from the loopback address,
-    /// the DAC may be accepted only on it.
+    /// error is kept, superseded, and the lookup blocks the checks after it.
+    /// Refused away from the loopback address, the DAC may be accepted only
+    /// on it.
     #[test]
     fn a_default_dac_lookup_that_fails_is_reported_instead_of_port_1434() {
         let report = observed(
@@ -10170,6 +10220,13 @@ pub(crate) mod tests {
         let tcp = checked(&report, CheckId::TcpConnect);
         assert_eq!(tcp.coverage, Coverage::Diagnosed, "{report:#?}");
         assert_eq!(tcp.field("port"), Some("1434"));
+        for id in [CheckId::ConnectionAttempt, CheckId::SessionValidation] {
+            assert_eq!(
+                checked(&report, id).skip,
+                Some(Skip::BlockedBy(CheckId::InstanceResolution)),
+                "{id:?}: {report:#?}"
+            );
+        }
         let port_1434: Vec<&ErrorRecord> = report
             .errors
             .iter()
@@ -10568,9 +10625,11 @@ pub(crate) mod tests {
     }
 
     /// Port 1434's name did not resolve, the DAC lookup resolved it again,
-    /// and SQL Server Browser gave no DAC port: SNI reports the lookup's
-    /// failure (error 43), with the time-limit line, and port 1434's resolver
-    /// error is kept, superseded.
+    /// and SQL Server Browser gave no DAC port: name resolution is the
+    /// lookup's, which passed, and port 1434's resolver error is kept,
+    /// superseded. The lookup's failure is the report's, blocks the checks
+    /// after it, and is what SNI reports (error 43), with the time-limit
+    /// line.
     #[test]
     fn a_default_dac_lookup_that_resolved_the_name_again_is_reported_instead_of_it() {
         const NOT_OBTAINED: &str = "SQL Server Network Interfaces: An error occurred while \
@@ -10580,21 +10639,51 @@ pub(crate) mod tests {
             unresolved_default_dac_stages(Some(false), &[RESOLVED, (cs::RESULT, "noAnswer")]),
             Ended::Failed(Error::ConnectionError("no answer".to_string())),
         );
+        let name = checked(&report, CheckId::NameResolution);
+        assert_eq!(name.coverage, Coverage::Passed, "{report:#?}");
+        assert_eq!(name.field("result"), Some("resolved"));
+        assert_eq!(name.field("addresses"), Some("10.0.0.1"));
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| f.check != CheckId::NameResolution),
+            "{:#?}",
+            report.findings
+        );
         assert_eq!(
             checked(&report, CheckId::InstanceResolution).field("result"),
             Some("noAnswer"),
             "{report:#?}"
         );
+        assert_eq!(
+            report.domain,
+            Some(Domain::undetermined(&[
+                "connectivity.instanceResolution",
+                "connectivity.network"
+            ])),
+            "{report:#?}"
+        );
+        for id in [
+            CheckId::TcpConnect,
+            CheckId::ConnectionAttempt,
+            CheckId::SessionValidation,
+        ] {
+            assert_eq!(
+                checked(&report, id).skip,
+                Some(Skip::BlockedBy(CheckId::InstanceResolution)),
+                "{id:?}: {report:#?}"
+            );
+        }
         let unresolved: Vec<&ErrorRecord> = report
             .errors
             .iter()
             .filter(|e| e.check == CheckId::NameResolution)
             .collect();
-        assert!(
-            !unresolved.is_empty() && unresolved.iter().all(|e| e.superseded),
-            "{:#?}",
-            report.errors
-        );
+        assert_eq!(unresolved.len(), 1, "{:#?}", report.errors);
+        assert!(unresolved[0].superseded && unresolved[0].text.is_none());
+        assert_eq!(unresolved[0].os_error, Some(11001));
+        assert_eq!(unresolved[0].code.as_deref(), Some("notFound"));
         let text = report::text(&report);
         let errors = error_lines(&text);
         assert_eq!(errors.len(), 3, "{text}");
