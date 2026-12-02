@@ -201,6 +201,115 @@ def test_rust_coverage_publishes_only_cobertura():
         assert "--cobertura" in content, path
 
 
+@pytest.mark.skipif(_BASH is None, reason="needs Bash")
+@pytest.mark.parametrize("fetch_exit", [0, 1])
+def test_container_tests_fetch_locked_dependencies_before_frozen_run(tmp_path, fetch_exit):
+    script = (_ROOT / ".pipeline" / "scripts" / "containerized-test.sh").read_text(
+        encoding="utf-8"
+    )
+    script = script.replace("source ~/.cargo/env", ":")
+    script = script.replace("update-ca-certificates", ":")
+    script = script.replace("/workspace/scripts/generate_mock_tds_server_certs.sh", ":")
+    script = script.replace("/workspace", ".")
+    (tmp_path / "run.sh").write_text(
+        f"""cargo() {{
+    printf '%s\\n' "$*" >> calls
+    if [ "$1" = fetch ]; then
+        [ "$*" = "fetch --locked" ] || return 90
+        [ {fetch_exit} -eq 0 ] || return {fetch_exit}
+        touch fetched
+    elif [ "$2" = nextest ]; then
+        [ -f fetched ] || return 91
+        case " $* " in *" --frozen "*) ;; *) return 92 ;; esac
+    fi
+}}
+{script}""",
+        encoding="utf-8", newline="\n",
+    )
+    result = subprocess.run(
+        [_BASH, "run.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == fetch_exit, result.stdout + result.stderr
+    calls = (tmp_path / "calls").read_text(encoding="utf-8").splitlines()
+    assert calls[0] == "fetch --locked"
+    if fetch_exit:
+        assert calls == ["fetch --locked"]
+    else:
+        assert len(calls) == 3
+        assert calls[1].startswith("llvm-cov nextest ")
+        assert calls[2].startswith("llvm-cov report ")
+
+
+def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
+    steps = next(
+        step["${{ if eq(parameters.enableTests, true) }}"]
+        for step in load_template("build-template.yml")["steps"]
+        if "${{ if eq(parameters.enableTests, true) }}" in step
+    )
+    run = next(
+        step for step in steps
+        if isinstance(step, dict)
+        and step.get("displayName") == "Run pool contracts, stack regression and live SQL tests (mssql-py-core)"
+    )
+    assert steps.index(run) > steps.index("${{ parameters.beforeTestSteps }}")
+    command = run["script"]
+    assert command.startswith("cargo fetch && cargo nextest run --frozen ")
+    assert '--lib -E "test(pool::)" --profile ci' in command
+    assert " && cargo nextest run " in command
+    assert (
+        '--test pool_sql -E "test(live_) | test(mock_recovery_keeps)" '
+        '--run-ignored all --profile pool-sql'
+    ) in command
+    assert run["workingDirectory"] == "$(Build.SourcesDirectory)/mssql-py-core"
+    assert run["condition"] == _PR
+    assert run["env"] == {
+        "SQL_PASSWORD": "$(SQL_PASSWORD)",
+        "DB_HOST": "localhost",
+        "DB_PORT": "1433",
+        "DB_USERNAME": "sa",
+        "TRUST_SERVER_CERTIFICATE": "true",
+    }
+    publish = next(
+        step for step in steps
+        if isinstance(step, dict)
+        and step.get("displayName") == "Publish pool test results (mssql-py-core)"
+    )
+    assert publish["condition"] == _PR.replace("succeeded()", "succeededOrFailed()")
+    assert publish["inputs"]["failTaskOnFailedTests"] is True
+    for profile in ("ci", "pool-sql"):
+        assert f"/target/nextest/{profile}/junit.xml" in publish["inputs"]["testResultsFiles"]
+
+
+def test_container_pool_validation_receives_sql_and_preserves_unit_results():
+    steps = load_template("build-template-container.yml")["steps"]
+    run = next(
+        step for step in steps if step.get("displayName") == "Run Rust unit tests (mssql-py-core)"
+    )
+    assert "--network testnet" in run["script"]
+    for setting in (
+        "-e SQL_PASSWORD",
+        '-e DB_HOST="sql1"',
+        '-e DB_USERNAME="sa"',
+        '-e TRUST_SERVER_CERTIFICATE="true"',
+    ):
+        assert setting in run["script"]
+    assert run["env"]["SQL_PASSWORD"] == "$(SQL_PASSWORD)"
+    script = (_ROOT / ".pipeline" / "scripts" / "containerized-pycore-rust-test.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "set -e\n" in script
+    assert "--test pool_sql -E 'test(live_)'" in script
+    assert "--run-ignored only --profile pool-sql" in script
+    assert script.index("--profile ci") < script.index("--profile pool-sql")
+    assert script.index("--profile pool-sql") < script.index("cargo llvm-cov report")
+    publish = next(
+        step for step in steps
+        if step.get("displayName") == "Publish mssql-py-core Rust test results"
+    )
+    for profile in ("ci", "pool-sql"):
+        assert f"/target/nextest/{profile}/junit.xml" in publish["inputs"]["testResultsFiles"]
+
+
 def test_kerberos_archive_flag_matches_bash_comparison():
     template = (_TEMPLATES / "kerberos-test-template.yml").read_text(encoding="utf-8")
     # Template expressions render booleans as True/False.
@@ -1201,8 +1310,22 @@ def test_macos_startup_budgets_allow_a_full_retry_and_fit_outer_limits():
     tests = next(job for job in build["jobs"] if job.get("job") == "Test_MacOS")
     rust = next(step for step in tests["steps"] if step.get("template") == "build-template.yml")
     python = load_template("test-mssql-python-macos-template.yml")["steps"]
+    before_test_steps = rust["parameters"]["beforeTestSteps"]
+    cancellation_tests = next(
+        step for step in before_test_steps
+        if step.get("displayName") == "Run deterministic transport cancellation tests (macOS, pre-SQL)"
+    )
+    assert cancellation_tests["displayName"] == (
+        "Run deterministic transport cancellation tests (macOS, pre-SQL)"
+    )
+    assert cancellation_tests["timeoutInMinutes"] == 15
+    assert "cancellation_preserves_a_parser_paused_mid_row" in cancellation_tests["script"]
+    assert (
+        "attention_timeout_while_draining_after_a_partial_row_retires_the_connection"
+        in cancellation_tests["script"]
+    )
     joins = [
-        rust["parameters"]["beforeTestSteps"][0],
+        next(step for step in before_test_steps if step.get("displayName") == "Wait for Colima and SQL Server"),
         next(step for step in python if step.get("displayName") == "Wait for Colima and SQL Server"),
     ]
     for join in joins:
@@ -2042,7 +2165,28 @@ def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
     assert rust["parameters"].get("enableTests", True) is True
     assert rust["parameters"]["prebuildTests"] is True
     assert rust["parameters"]["backgroundCoverageReport"] is True
-    join_sql, verify = rust["parameters"]["beforeTestSteps"]
+    before_test_steps = rust["parameters"]["beforeTestSteps"]
+    cancellation_tests = next(
+        step for step in before_test_steps
+        if step.get("displayName") == "Run deterministic transport cancellation tests (macOS, pre-SQL)"
+    )
+    join_sql = next(
+        step for step in before_test_steps
+        if step.get("displayName") == "Wait for Colima and SQL Server"
+    )
+    verify = next(
+        step for step in before_test_steps
+        if step.get("displayName") == "Verify macOS SQL Server before tests"
+    )
+    assert cancellation_tests["displayName"] == (
+        "Run deterministic transport cancellation tests (macOS, pre-SQL)"
+    )
+    assert cancellation_tests["condition"] == _PR
+    assert "cancellation_preserves_a_parser_paused_mid_row" in cancellation_tests["script"]
+    assert (
+        "attention_timeout_while_draining_after_a_partial_row_retires_the_connection"
+        in cancellation_tests["script"]
+    )
     assert join_sql["script"] == (
         'bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300'
     )
@@ -2119,6 +2263,71 @@ def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
         "failTaskOnFailedTests": True,
         "failTaskOnMissingResultsFile": True,
     }
+
+
+def test_windows_and_macos_run_python_lifecycle_tests():
+    stages = load_template("validation-stages.yml")["stages"]
+    build = next(stage for stage in stages if stage["stage"] == "Build")
+    jobs = {job.get("job"): job for job in build["jobs"]}
+
+    for job_name, display_name, publish_name, command_key in (
+        (
+            "Build_Windows",
+            "Run Python lifecycle tests (Windows)",
+            "Publish Python lifecycle test results (Windows)",
+            "pwsh",
+        ),
+        (
+            "Test_MacOS",
+            "Run Python lifecycle tests (macOS)",
+            "Publish Python lifecycle test results (macOS)",
+            "script",
+        ),
+    ):
+        step = next(
+            item for item in jobs[job_name]["steps"]
+            if item.get("displayName") == display_name
+        )
+        publish = next(
+            item for item in jobs[job_name]["steps"]
+            if item.get("displayName") == publish_name
+        )
+        assert command_key in step
+        assert "tests/run_platform_lifecycle_tests.py" in step[command_key]
+        assert step["condition"] == _PR
+        assert step["timeoutInMinutes"] == 20
+        assert step["env"] == {
+            "SQL_SERVER": "localhost,1433",
+            "SQL_DATABASE": "master",
+            "DB_USERNAME": "sa",
+            "SQL_PASSWORD": "$(SQL_PASSWORD)",
+            "TRUST_SERVER_CERTIFICATE": "true",
+        }
+        assert jobs[job_name]["steps"].index(step) < jobs[job_name]["steps"].index(publish)
+        assert publish["task"] == "PublishTestResults@2"
+        assert publish["condition"] == (
+            "and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))"
+        )
+        assert publish["inputs"] == {
+            "testResultsFormat": "JUnit",
+            "testResultsFiles": (
+                "$(Build.SourcesDirectory)/mssql-py-core/pytest-platform-lifecycle-results.xml"
+            ),
+            "testRunTitle": "$(System.PhaseName)-PythonLifecycle",
+            "failTaskOnFailedTests": True,
+            "failTaskOnMissingResultsFile": False,
+        }
+
+    runner_path = _ROOT / "mssql-py-core" / "tests" / "run_platform_lifecycle_tests.py"
+    runner_spec = importlib.util.spec_from_file_location("platform_lifecycle_runner", runner_path)
+    assert runner_spec and runner_spec.loader
+    runner = importlib.util.module_from_spec(runner_spec)
+    runner_spec.loader.exec_module(runner)
+    available_tests = set()
+    for file in runner.TEST_FILES:
+        source = (_ROOT / "mssql-py-core" / "tests" / file).read_text(encoding="utf-8")
+        available_tests.update(re.findall(r"^\s*def\s+(test_\w+)\s*\(", source, re.MULTILINE))
+    assert set(runner.TEST_NAMES) <= available_tests
 
 
 def test_non_windows_format_installs_rustfmt_first():
