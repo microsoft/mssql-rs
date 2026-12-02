@@ -3417,6 +3417,21 @@
       "placeholders": []
     },
     {
+      "id": "diagnose.limitation.server_certificate_file_unread",
+      "message": "The server certificate file was not read within the {seconds} s time limit, or is not a regular file, so the diagnostic client did not use it: its handshake is not compared with that certificate.",
+      "translation": "The server certificate file was not read within the {seconds} s time limit, or is not a regular file, so the diagnostic client did not use it: its handshake is not compared with that certificate.",
+      "placeholders": [
+        {
+          "id": "seconds",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "seconds"
+        }
+      ]
+    },
+    {
       "id": "diagnose.limitation.certificate_before_login",
       "message": "The certificate is the one the diagnostic client (mssql-tds) saw in a TLS handshake of its own, before login. If the server routes logins elsewhere, as an Azure SQL gateway does, sqlcmd's connection may have ended on a server with another certificate.",
       "translation": "The certificate is the one the diagnostic client (mssql-tds) saw in a TLS handshake of its own, before login. If the server routes logins elsewhere, as an Azure SQL gateway does, sqlcmd's connection may have ended on a server with another certificate.",

@@ -120,7 +120,9 @@ The native ODBC driver on Linux and macOS, where a data source is read, does
 not support `Failover_Partner` (database mirroring), so the limitation does not
 claim the driver fails over. File paths (`AttachDBFileName`,
 `ServerCertificate`) are shown as `file-1`, `file-2` unless `--local-detail` is
-given. The text report's depth line names each (`; SPN <spn>`,
+given. The certificate file is read first, off the attempt's thread and within
+the time limit; one that is not a regular file (a pipe, say) or does not
+answer in time is not given to the diagnostic client, and a limitation says so. The text report's depth line names each (`; SPN <spn>`,
 `; database file <file>`, `; server certificate file <file>`,
 `; failover partner <name>`, `; IP address preference <value>`,
 `; transparent network IP resolution enabled|disabled`); the JSON `target`

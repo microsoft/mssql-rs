@@ -1742,6 +1742,9 @@ struct Diagnosis {
     /// over TCP only, `tcp:` before a server given without a prefix. Set by
     /// connection input.
     client_server: String,
+    /// Whether the server certificate file could not be read in time or is
+    /// not a regular file, so the diagnostic client is not given it.
+    server_certificate_unusable: bool,
 }
 
 fn millis(since: Instant) -> u64 {
@@ -1907,6 +1910,7 @@ impl Diagnosis {
             limitations: Vec::new(),
             status: ExecutionStatus::Completed,
             client_server: String::new(),
+            server_certificate_unusable: false,
         }
     }
 
@@ -4375,6 +4379,46 @@ impl Diagnosis {
         }
     }
 
+    /// The diagnostic client reads the server certificate file itself, on the
+    /// thread that runs the attempt: a pipe nobody writes to, or a share that
+    /// does not answer, would stop it from seeing the time limit or a cancel.
+    /// The file is read here first, off that thread and within the time
+    /// limit, and the client is given it only if that works. A file that does
+    /// not exist is given to it, to report as the client does.
+    async fn check_server_certificate_file(&mut self) {
+        let Some(path) = self.request.server_certificate.clone() else {
+            return;
+        };
+        let readable = within(self.request.timeout(), move || {
+            use std::io::Read;
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                // Missing or not allowed: the client says so at once.
+                Err(_) => return true,
+            };
+            if !metadata.is_file() {
+                return false;
+            }
+            // A certificate is small; a file this large is not read whole.
+            let mut bytes = Vec::new();
+            let _ = std::fs::File::open(&path)
+                .and_then(|file| file.take(1 << 20).read_to_end(&mut bytes));
+            true
+        })
+        .await;
+        if readable != Some(true) {
+            self.server_certificate_unusable = true;
+            let seconds = self.request.timeout().as_secs();
+            self.limitation_text(LocalizedText::new(
+                "diagnose.limitation.server_certificate_file_unread",
+                format!(
+                    "The server certificate file was not read within the {seconds} s time limit, or is not a regular file, so the diagnostic client did not use it: its handshake is not compared with that certificate."
+                ),
+                vec![("seconds", seconds.to_string())],
+            ));
+        }
+    }
+
     async fn connection_input(&mut self) -> Option<Target> {
         let started = Instant::now();
         if let Some(dsn) = self.request.dsn.clone() {
@@ -4412,6 +4456,7 @@ impl Diagnosis {
             parsed = target::parse_for(&tcp, self.windows);
             self.client_server = tcp;
         }
+        self.check_server_certificate_file().await;
         let mut check = Check::new(CheckId::ConnectionInput, Coverage::Passed);
         check.duration_ms = Some(millis(started));
         if let Some(dsn) = &self.request.dsn {
@@ -4942,7 +4987,11 @@ impl Diagnosis {
             },
             trust_server_certificate: request.trust_server_certificate,
             host_name_in_cert: request.host_name_in_certificate.clone(),
-            server_certificate: request.server_certificate.as_ref().map(PathBuf::from),
+            server_certificate: request
+                .server_certificate
+                .as_ref()
+                .filter(|_| !self.server_certificate_unusable)
+                .map(PathBuf::from),
         };
         let seconds = u32::try_from(request.timeout().as_secs()).unwrap_or(u32::MAX);
         context.connect_timeout = seconds;
@@ -5023,12 +5072,22 @@ impl Diagnosis {
         ended: &Ended,
     ) -> bool {
         // Only the connection the attempt ended on: after a routing redirect,
-        // the gateway's certificate is not the backend's.
+        // the gateway's certificate is not the backend's, and when the client
+        // stopped following redirects, no connection was made to the last
+        // target at all.
+        let redirected_until = all
+            .iter()
+            .filter(|s| {
+                s.stage == Stage::Login && s.detail(connect_stage::REDIRECTED) == Some("true")
+            })
+            .map(|s| s.ended)
+            .max();
         let Some(step) = all
             .iter()
             .copied()
             .filter(|s| s.stage == Stage::Certificate && s.ok == Some(true))
             .filter(|s| from.is_none_or(|f| s.started >= f))
+            .filter(|s| redirected_until.is_none_or(|until| s.started >= until))
             .max_by_key(|s| s.ended)
         else {
             return false;
@@ -6213,6 +6272,14 @@ fn redirect_tcp_result(tcp: &[&Step]) -> Option<TcpResult> {
         .iter()
         .find(|s| s.ok == Some(true))
         .or_else(|| tcp.last())?;
+    // A connect that includes the TLS handshake (Strict on macOS) that timed
+    // out or was abandoned may have been accepted: TCP's result is unknown.
+    if step.ok != Some(true)
+        && step.detail(connect_stage::INCLUDES_TLS) == Some("true")
+        && (step.ok.is_none() || step.detail(connect_stage::TIMED_OUT) == Some("true"))
+    {
+        return None;
+    }
     Some(match step.ok {
         Some(true) => TcpResult::Connected,
         Some(false) if step.detail(connect_stage::TIMED_OUT) != Some("true") => {
@@ -11298,9 +11365,13 @@ pub(crate) mod tests {
     }
 
     /// When the client stops following redirects, no connection was made to
-    /// the last target: the connect reported is not credited to it.
+    /// the last target: the connect reported is not credited to it, and nor is
+    /// the certificate of the gateway that sent the client there.
     #[test]
     fn a_redirect_that_was_not_followed_reports_no_tcp_result() {
+        let now = unix_ms_now() / 1000;
+        let (not_before, not_after) =
+            ((now - 86_400).to_string(), (now + 86_400 * 100).to_string());
         let stages = Stages::new()
             .add(
                 Stage::Dns,
@@ -11317,6 +11388,20 @@ pub(crate) mod tests {
                 &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
             )
             .add(Stage::Prelogin, Some(true), 2, 3, &[])
+            .add(
+                Stage::Certificate,
+                Some(true),
+                3,
+                3,
+                &[
+                    (cs::NOT_BEFORE, not_before.as_str()),
+                    (cs::NOT_AFTER, not_after.as_str()),
+                    (cs::EXPECTED_NAME, "db01"),
+                    (cs::NAME_MATCHES, "true"),
+                    (cs::CHAIN_VALIDATED, "true"),
+                    (cs::NAME_VALIDATED, "true"),
+                ],
+            )
             .add(
                 Stage::Login,
                 None,
@@ -11339,12 +11424,117 @@ pub(crate) mod tests {
             Some("node7.example.net:11000")
         );
         assert_eq!(attempt.field("redirectTcp"), None);
+        assert_eq!(attempt.field("certificateValidity"), None);
         assert!(
             !finding_texts(&report)
                 .iter()
                 .any(|f| f.contains("the TCP connection there did not succeed")),
             "{:#?}",
             report.findings
+        );
+    }
+
+    /// A connect that includes the TLS handshake (Strict on macOS) and timed
+    /// out may have been accepted: the redirect target's TCP result is unknown,
+    /// not a failure. One that connected, or failed before TLS, still is one.
+    #[test]
+    fn a_combined_tcp_and_tls_timeout_gives_no_redirect_tcp_result() {
+        let timed_out = Stages::new().add(
+            Stage::Tcp,
+            Some(false),
+            0,
+            5,
+            &[
+                (cs::ADDRESS, "10.0.0.9"),
+                (cs::PORT, "11000"),
+                (cs::INCLUDES_TLS, "true"),
+                (cs::TIMED_OUT, "true"),
+            ],
+        );
+        assert_eq!(
+            redirect_tcp_result(&timed_out.list.iter().collect::<Vec<_>>()),
+            None
+        );
+        let abandoned = Stages::new().add(
+            Stage::Tcp,
+            None,
+            0,
+            5,
+            &[(cs::ADDRESS, "10.0.0.9"), (cs::INCLUDES_TLS, "true")],
+        );
+        assert_eq!(
+            redirect_tcp_result(&abandoned.list.iter().collect::<Vec<_>>()),
+            None
+        );
+        let plain = Stages::new().add(
+            Stage::Tcp,
+            Some(false),
+            0,
+            5,
+            &[(cs::ADDRESS, "10.0.0.9"), (cs::TIMED_OUT, "true")],
+        );
+        assert_eq!(
+            redirect_tcp_result(&plain.list.iter().collect::<Vec<_>>()),
+            Some(TcpResult::TimedOut)
+        );
+        let connected = Stages::new().add(
+            Stage::Tcp,
+            Some(true),
+            0,
+            5,
+            &[(cs::ADDRESS, "10.0.0.9"), (cs::INCLUDES_TLS, "true")],
+        );
+        assert_eq!(
+            redirect_tcp_result(&connected.list.iter().collect::<Vec<_>>()),
+            Some(TcpResult::Connected)
+        );
+    }
+
+    /// The server certificate file is read off the attempt's thread and
+    /// within the time limit: a file that is not a regular file is not given to
+    /// the diagnostic client, and a limitation says so; a regular file, or one
+    /// that does not exist (the client reports that at once), is.
+    #[test]
+    fn a_server_certificate_file_that_cannot_be_read_is_not_given_to_the_client() {
+        let file = entra::testing::file_with(b"certificate");
+        let missing = std::env::temp_dir().join("sqlcmd-diagnose-no-such-certificate.pem");
+        let directory = std::env::temp_dir();
+        let given = |path: &std::path::Path| {
+            let mut input = request("tcp:db01,1433", Depth::ConnectionInput);
+            input.server_certificate = Some(path.to_string_lossy().into_owned());
+            let mut diagnosis = Diagnosis::new(input);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(diagnosis.check_server_certificate_file());
+            diagnosis
+        };
+        for usable in [&file.0, &missing] {
+            let diagnosis = given(usable);
+            assert!(diagnosis.limitations.is_empty(), "{usable:?}");
+            assert_eq!(
+                diagnosis
+                    .client_context()
+                    .encryption_options
+                    .server_certificate,
+                Some(usable.clone())
+            );
+        }
+        let diagnosis = given(&directory);
+        assert_eq!(
+            diagnosis
+                .client_context()
+                .encryption_options
+                .server_certificate,
+            None
+        );
+        assert!(
+            diagnosis.limitations.iter().any(|l| l
+                .render("en-US")
+                .starts_with("The server certificate file was not read")),
+            "{:#?}",
+            diagnosis.limitations
         );
     }
 
