@@ -45,8 +45,6 @@ pub(crate) struct DbcHandle {
     /// Back-pointer to the parent ENV handle. Stored as opaque pointer because
     /// the ENV owns the DBC's lifetime, not the other way around.
     pub(crate) parent_env: *mut c_void,
-    /// Shared Tokio runtime from the parent ENV.
-    pub(crate) runtime: Arc<SharedRuntime>,
     /// `SQL_ATTR_CONNECTION_TIMEOUT`, shared by internal metadata queries and
     /// cancellation. Zero means unlimited for queries and 120 seconds for cancel.
     /// Native: GetNetIOTimeOut/GetCancelTimeoutValue (sqlcprot.h:1605,1625);
@@ -68,6 +66,9 @@ pub(crate) struct DbcHandle {
     /// Atomic so `SQLBindParameter` can validate without the DBC lock.
     vector_version: AtomicU8,
     pub(crate) inner: Mutex<DbcState>,
+    /// This connection's own `current_thread` runtime. Declared after `inner`
+    /// so the client's socket deregisters before its reactor is dropped.
+    pub(crate) runtime: Arc<SharedRuntime>,
 }
 
 // SAFETY: The raw pointer `parent_env` prevents auto-impl of Send/Sync.
