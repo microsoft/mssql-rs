@@ -26,6 +26,9 @@ steps:
 
 - ${{ if eq(parameters.osType, 'MacOS') }}:
   - bash: |
+      echo "##vso[task.setvariable variable=MACOSX_DEPLOYMENT_TARGET]${MACOSX_DEPLOYMENT_TARGET:-10.15}"
+    displayName: Set macOS deployment target
+  - bash: |
       set -euo pipefail
       brew install cmake unixodbc krb5 openssl@3
       bash .pipeline/scripts/install-rustup.sh
