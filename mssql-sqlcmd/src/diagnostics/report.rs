@@ -1982,6 +1982,7 @@ impl CheckView {
                         | "certificateNameMatches"
                         | "certificateChainValidated"
                         | "certificateNameValidated"
+                        | "certificatePinned"
                 ),
                 values[0].parse::<bool>(),
             ) {

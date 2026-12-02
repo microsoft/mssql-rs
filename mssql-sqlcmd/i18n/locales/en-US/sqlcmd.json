@@ -3418,8 +3418,8 @@
     },
     {
       "id": "diagnose.limitation.failover_partner",
-      "message": "The data source sets Failover_Partner. sqlcmd's own driver connection can fail over to the partner server; the diagnostic client (mssql-tds) does not, so its evidence is of the principal server only.",
-      "translation": "The data source sets Failover_Partner. sqlcmd's own driver connection can fail over to the partner server; the diagnostic client (mssql-tds) does not, so its evidence is of the principal server only.",
+      "message": "The data source sets Failover_Partner. The diagnostic client (mssql-tds) does not fail over to a partner server, and the native ODBC driver on Linux and macOS, where a data source is read, does not support database mirroring, so the evidence is of the principal server only.",
+      "translation": "The data source sets Failover_Partner. The diagnostic client (mssql-tds) does not fail over to a partner server, and the native ODBC driver on Linux and macOS, where a data source is read, does not support database mirroring, so the evidence is of the principal server only.",
       "placeholders": []
     },
     {

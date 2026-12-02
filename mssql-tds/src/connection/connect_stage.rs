@@ -241,7 +241,8 @@ pub(crate) fn record_error(stage: &tracing::Span, error: &crate::error::Error) {
 /// seconds since the Unix epoch), [`EXPECTED_NAME`] (the name the certificate
 /// had to carry), [`NAME_MATCHES`] (whether it carries it), [`CHAIN_VALIDATED`]
 /// and [`NAME_VALIDATED`] (whether the TLS stack checked the trust chain and the
-/// name, or the connection accepted any), and [`OK`]: `false` when the
+/// name, or the connection accepted any), [`PINNED`] (a pinned certificate is
+/// compared instead, which checks neither), and [`OK`]: `false` when the
 /// certificate could not be read. It opens and closes at once.
 pub const CERTIFICATE: &str = "certificate";
 /// The certificate's subject distinguished name.
@@ -262,6 +263,9 @@ pub const NAME_MATCHES: &str = "name_matches";
 pub const CHAIN_VALIDATED: &str = "chain_validated";
 /// `true` when the TLS stack validated that the certificate names the server.
 pub const NAME_VALIDATED: &str = "name_validated";
+/// `true` when the connection compares the certificate to a pinned one
+/// (`ServerCertificate`) instead of validating its chain and name.
+pub const PINNED: &str = "pinned";
 
 /// Opens the `certificate` stage for the certificate the server presents, to
 /// be validated against `expected_name`. Disabled (and so cheap) unless
@@ -271,6 +275,7 @@ pub(crate) fn certificate_stage(
     expected_name: &str,
     chain_validated: bool,
     name_validated: bool,
+    pinned: bool,
 ) -> tracing::Span {
     tracing::info_span!(
         target: TARGET,
@@ -283,6 +288,7 @@ pub(crate) fn certificate_stage(
         name_matches = tracing::field::Empty,
         chain_validated = chain_validated,
         name_validated = name_validated,
+        pinned = pinned,
         ok = tracing::field::Empty
     )
 }
@@ -497,11 +503,11 @@ pub(crate) mod tests {
 
         let log = StageLog::default();
         tracing::subscriber::with_default(log.clone(), || {
-            let stage = super::certificate_stage("db01.contoso.com", true, false);
+            let stage = super::certificate_stage("db01.contoso.com", true, false, true);
             super::record_certificate(&stage, "db01.contoso.com", TEST_CERTIFICATE);
-            let wrong = super::certificate_stage("db02.contoso.com", false, false);
+            let wrong = super::certificate_stage("db02.contoso.com", false, false, false);
             super::record_certificate(&wrong, "db02.contoso.com", TEST_CERTIFICATE);
-            let broken = super::certificate_stage("db01.contoso.com", true, true);
+            let broken = super::certificate_stage("db01.contoso.com", true, true, true);
             super::record_certificate(&broken, "db01.contoso.com", b"not a certificate");
         });
         let stages = log.named(super::CERTIFICATE);
@@ -524,12 +530,13 @@ pub(crate) mod tests {
         assert_eq!(named.field(super::NAME_MATCHES), Some("true"));
         assert_eq!(named.field(super::CHAIN_VALIDATED), Some("true"));
         assert_eq!(named.field(super::NAME_VALIDATED), Some("false"));
+        assert_eq!(named.field(super::PINNED), Some("true"));
         assert_eq!(stages[1].field(super::NAME_MATCHES), Some("false"));
         assert_eq!(stages[2].field(super::OK), Some("false"));
         assert_eq!(stages[2].field(super::SUBJECT), None);
 
         // Whatever is listening, an unreadable certificate is not a panic.
-        let stage = super::certificate_stage("db01.contoso.com", true, true);
+        let stage = super::certificate_stage("db01.contoso.com", true, true, false);
         super::record_certificate(&stage, "db01.contoso.com", b"not a certificate");
     }
 }

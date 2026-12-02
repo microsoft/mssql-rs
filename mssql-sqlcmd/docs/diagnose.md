@@ -108,13 +108,17 @@ They are part of the request (`server_spn`, `attach_db_file`,
 `transparent_network_ip_resolution`, each with its `*_source`), appended to the
 C request struct like the options above. The diagnostic client applies the
 first three and `ip_address_preference` as the driver does (its SPN for
-Kerberos, the database file in its login, the certificate file it must match,
-the order it tries addresses in); without them it keeps its own defaults.
+Kerberos, as given and not derived from the endpoint; the database file in its
+login; the certificate file it must match; the order it tries addresses in,
+IPv4 first when the data source gives none, as the driver does); without the
+others it keeps its own defaults.
 `Failover_Partner` and `TransparentNetworkIPResolution` are reported but not
 modeled: `mssql-tds` does not fail over to a partner, and omits
 TransparentNetworkIPResolution on purpose (`mssql-odbc` parity decision 35), so
-a limitation says the diagnostic client's evidence differs from the driver's,
-which honors both in sqlcmd's own connection. File paths (`AttachDBFileName`,
+a limitation says the diagnostic client's evidence differs from the driver's.
+The native ODBC driver on Linux and macOS, where a data source is read, does
+not support `Failover_Partner` (database mirroring), so the limitation does not
+claim the driver fails over. File paths (`AttachDBFileName`,
 `ServerCertificate`) are shown as `file-1`, `file-2` unless `--local-detail` is
 given. The text report's depth line names each (`; SPN <spn>`,
 `; database file <file>`, `; server certificate file <file>`,
@@ -123,10 +127,15 @@ given. The text report's depth line names each (`; SPN <spn>`,
 carries `serverSpn`, `attachDbFile`, `serverCertificate`, `failoverPartner`,
 `ipAddressPreference` and `transparentNetworkIpResolution`, left out when not
 given, and connection input's `sources` their origins.
-`RegPrecedence` and `ClientCertificate` remain refused by native diagnosis,
-as approved release exceptions: `RegPrecedence=Yes` lets data source keywords
+`RegPrecedence` and `ClientCertificate` remain refused by native diagnosis.
+These are unresolved limitations, tracked under work item 50978, not approved
+exceptions: `RegPrecedence=Yes` lets data source keywords
 override sqlcmd's own connection settings, which diagnose does not reproduce;
 `mssql-tds` has no client-certificate (mutual TLS) support.
+Evidence of a redirect or a certificate is collected only from the diagnostic
+client's own connection, so it is absent when the ODBC driver connects
+successfully: the driver reports its result, not the endpoint it was sent to or
+the certificate it saw.
 ODBC error-chain entries retain nonzero signed native codes as `nativeError`;
 `number` remains the unsigned SQL Server number when available. The clock
 offset uses the minimal query's midpoint derived from callback entry and its

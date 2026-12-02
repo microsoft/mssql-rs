@@ -113,11 +113,15 @@ impl TlsEngine for NativeTlsEngine {
                 // For a diagnostic connection: the certificate the server
                 // presented, whether or not the stack validated it. The stage
                 // is disabled, and the certificate not fetched, unless
-                // something listens.
+                // something listens. With certificate validation off (`-C`),
+                // OpenSSL verifies neither the chain nor the name, whatever the
+                // hostname setting says.
+                let verified = !params.validation.accept_invalid_certs;
                 let certificate_stage = connect_stage::certificate_stage(
                     params.host_name,
-                    !params.validation.accept_invalid_certs,
-                    !params.validation.accept_invalid_hostnames,
+                    verified,
+                    verified && !params.validation.accept_invalid_hostnames,
+                    params.server_certificate_path.is_some(),
                 );
                 let diagnosing = !certificate_stage.is_disabled();
                 if diagnosing

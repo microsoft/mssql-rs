@@ -104,8 +104,12 @@ impl TlsEngine for SchannelEngine {
         // the other kinds accepted whatever the server sent (or, pinned, compare
         // it below, after it is recorded). Disabled unless something listens.
         let validated = matches!(kind, CredKind::AutoValidate);
-        let certificate_stage =
-            connect_stage::certificate_stage(params.host_name, validated, validated);
+        let certificate_stage = connect_stage::certificate_stage(
+            params.host_name,
+            validated,
+            validated,
+            matches!(kind, CredKind::ManualValidate),
+        );
         if !certificate_stage.is_disabled()
             && let Ok(der) = validate::query_remote_cert_der(stream.ctx())
         {

@@ -2105,7 +2105,7 @@ impl Diagnosis {
         if self.request.failover_partner.is_some() {
             self.limitation_text(LocalizedText::new(
                 "diagnose.limitation.failover_partner",
-                "The data source sets Failover_Partner. sqlcmd's own driver connection can fail over to the partner server; the diagnostic client (mssql-tds) does not, so its evidence is of the principal server only.",
+                "The data source sets Failover_Partner. The diagnostic client (mssql-tds) does not fail over to a partner server, and the native ODBC driver on Linux and macOS, where a data source is read, does not support database mirroring, so the evidence is of the principal server only.",
                 vec![],
             ));
         }
@@ -4088,6 +4088,7 @@ impl Diagnosis {
                     "certificateNameMatches",
                     "certificateChainValidated",
                     "certificateNameValidated",
+                    "certificatePinned",
                 ] {
                     if let Some(field) = tds.fields.iter().find(|f| f.key == key) {
                         check.fields.push(field.clone());
@@ -4165,7 +4166,10 @@ impl Diagnosis {
         // The callback's result is already stored if optional evidence is canceled.
         let mut check = self.checks[index].clone();
         let budget = self.request.timeout();
-        if let Some((host, port)) = endpoint {
+        if let Some(spn) = &self.request.server_spn {
+            // The driver is given the SPN as written; it is not rebuilt.
+            self.spn = Some(spn.clone());
+        } else if let Some((host, port)) = endpoint {
             let spn = self.requested_spn(host, *port, budget).await;
             self.spn = Some(platform_spn(&spn));
         }
@@ -4912,20 +4916,15 @@ impl Diagnosis {
         if let Some(file) = &request.attach_db_file {
             context.attach_db_file = file.clone();
         }
-        // Only a preference the data source gives: without one, the client
-        // keeps its own order, as before.
-        match request.ip_address_preference {
-            IpAddressPreference::Default => {}
-            IpAddressPreference::IPv4First => {
-                context.ipaddress_preference = IPAddressPreference::IPv4First
+        // Without a preference the ODBC driver tries IPv4 addresses first, so
+        // the diagnostic client does too.
+        context.ipaddress_preference = match request.ip_address_preference {
+            IpAddressPreference::Default | IpAddressPreference::IPv4First => {
+                IPAddressPreference::IPv4First
             }
-            IpAddressPreference::IPv6First => {
-                context.ipaddress_preference = IPAddressPreference::IPv6First
-            }
-            IpAddressPreference::UsePlatformDefault => {
-                context.ipaddress_preference = IPAddressPreference::UsePlatformDefault
-            }
-        }
+            IpAddressPreference::IPv6First => IPAddressPreference::IPv6First,
+            IpAddressPreference::UsePlatformDefault => IPAddressPreference::UsePlatformDefault,
+        };
         context
     }
 
@@ -4966,11 +4965,20 @@ impl Diagnosis {
     /// subject and alternative names, which are shown only with local detail.
     /// True when the stack gave the certificate up. It does not when it rejects
     /// a certificate itself, so a failed handshake usually has none.
-    fn certificate_evidence(&mut self, check: &mut Check, all: &[&Step]) -> bool {
+    fn certificate_evidence(
+        &mut self,
+        check: &mut Check,
+        all: &[&Step],
+        from: Option<Instant>,
+        ended: &Ended,
+    ) -> bool {
+        // Only the connection the attempt ended on: after a routing redirect,
+        // the gateway's certificate is not the backend's.
         let Some(step) = all
             .iter()
             .copied()
             .filter(|s| s.stage == Stage::Certificate && s.ok == Some(true))
+            .filter(|s| from.is_none_or(|f| s.started >= f))
             .max_by_key(|s| s.ended)
         else {
             return false;
@@ -5082,13 +5090,26 @@ impl Diagnosis {
         for (key, detail) in [
             ("certificateChainValidated", connect_stage::CHAIN_VALIDATED),
             ("certificateNameValidated", connect_stage::NAME_VALIDATED),
+            ("certificatePinned", connect_stage::PINNED),
         ] {
             if let Some(value) = step.detail(detail) {
                 check.fields.push(Field::plain(key, value));
             }
         }
+        let pinned = step.detail(connect_stage::PINNED) == Some("true");
+        // Accepted without validation is only a fact if the handshake
+        // completed: a pinned certificate that does not match, or a
+        // certificate the stack went on to reject, did not connect.
+        let handshake_completed = !matches!(ended, Ended::Failed(_))
+            || !all.iter().any(|s| {
+                matches!(s.stage, Stage::Prelogin | Stage::Tls)
+                    && s.ok == Some(false)
+                    && from.is_none_or(|f| s.started >= f)
+            });
         if !name.is_empty()
             && !matches
+            && !pinned
+            && handshake_completed
             && step.detail(connect_stage::NAME_VALIDATED) == Some("false")
         {
             self.finding(
@@ -5133,9 +5154,24 @@ impl Diagnosis {
                 .push(Field::plain("redirects", hops.len().to_string()));
         }
         // The connect to the endpoint the last redirect named: the last
-        // transport tried, over TCP, whichever of its addresses answered.
+        // transport tried, over TCP, whichever of its addresses answered. When
+        // the client stopped following redirects, no transport was tried
+        // there, and the last one is the previous hop's.
+        let redirected_until = all
+            .iter()
+            .filter(|s| {
+                s.stage == Stage::Login && s.detail(connect_stage::REDIRECTED) == Some("true")
+            })
+            .map(|s| s.ended)
+            .max();
         let Some(result) = last
             .filter(|transport| transport.is_tcp())
+            .filter(|transport| {
+                transport
+                    .started()
+                    .zip(redirected_until)
+                    .is_none_or(|(started, until)| started >= until)
+            })
             .and_then(|transport| redirect_tcp_result(&transport.tcp))
         else {
             return;
@@ -5200,7 +5236,7 @@ impl Diagnosis {
             check.fields.push(Field::plain("redirected", "true"));
             self.redirect_evidence(&mut check, all, last);
         }
-        let has_certificate = self.certificate_evidence(&mut check, all);
+        let has_certificate = self.certificate_evidence(&mut check, all, from, ended);
         // Without a prefix, the protocol order may end on a pipe.
         if let Some(last) = last
             && target.protocol == Protocol::Default
@@ -11211,6 +11247,57 @@ pub(crate) mod tests {
         );
     }
 
+    /// When the client stops following redirects, no connection was made to
+    /// the last target: the connect reported is not credited to it.
+    #[test]
+    fn a_redirect_that_was_not_followed_reports_no_tcp_result() {
+        let stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                2,
+                &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+            )
+            .add(Stage::Prelogin, Some(true), 2, 3, &[])
+            .add(
+                Stage::Login,
+                None,
+                3,
+                6,
+                &[
+                    (cs::REDIRECTED, "true"),
+                    (cs::HOST, "node7.example.net"),
+                    (cs::PORT, "11000"),
+                ],
+            );
+        let report = observed(
+            request("tcp:db01,1433", Depth::ConnectionAttempt),
+            stages,
+            Ended::Failed(Error::ConnectionClosed("too many redirects".to_string())),
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(
+            attempt.field("redirectTarget"),
+            Some("node7.example.net:11000")
+        );
+        assert_eq!(attempt.field("redirectTcp"), None);
+        assert!(
+            !finding_texts(&report)
+                .iter()
+                .any(|f| f.contains("the TCP connection there did not succeed")),
+            "{:#?}",
+            report.findings
+        );
+    }
+
     /// Two redirects: the target is the last one, and the count is reported.
     #[test]
     fn the_last_of_several_redirects_is_the_target() {
@@ -11294,6 +11381,151 @@ pub(crate) mod tests {
                 report.errors
             );
         }
+    }
+
+    /// A pinned certificate is compared, not validated, so a name it does not
+    /// carry is not "accepted without validation"; and a certificate the
+    /// stack went on to reject was not accepted at all.
+    #[test]
+    fn a_name_mismatch_is_not_called_accepted_unless_the_connection_accepted_it() {
+        let now = unix_ms_now() / 1000;
+        let (not_before, not_after) =
+            ((now - 86_400).to_string(), (now + 86_400 * 100).to_string());
+        let report = |pinned: &str, tls_ok: bool, ended: Ended| {
+            let stages = Stages::new()
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    0,
+                    1,
+                    &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+                )
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    1,
+                    2,
+                    &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+                )
+                .add(Stage::Prelogin, Some(true), 2, 3, &[])
+                .add(
+                    Stage::Certificate,
+                    Some(true),
+                    4,
+                    4,
+                    &[
+                        (cs::NOT_BEFORE, not_before.as_str()),
+                        (cs::NOT_AFTER, not_after.as_str()),
+                        (cs::EXPECTED_NAME, "db01"),
+                        (cs::NAME_MATCHES, "false"),
+                        (cs::CHAIN_VALIDATED, "false"),
+                        (cs::NAME_VALIDATED, "false"),
+                        (cs::PINNED, pinned),
+                    ],
+                )
+                .add(Stage::Tls, Some(tls_ok), 3, 9, &[]);
+            observed(
+                request("tcp:db01,1433", Depth::ConnectionAttempt),
+                stages,
+                ended,
+            )
+        };
+        let accepted = |report: &Report| {
+            finding_texts(report)
+                .iter()
+                .any(|f| f.contains("does not name db01"))
+        };
+        assert!(accepted(&report("false", true, Ended::Connected)));
+
+        let pinned = report("true", true, Ended::Connected);
+        assert!(!accepted(&pinned), "{:#?}", pinned.findings);
+        assert_eq!(
+            checked(&pinned, CheckId::ConnectionAttempt).field("certificatePinned"),
+            Some("true")
+        );
+
+        let rejected = report("false", false, Ended::Failed(Error::CertificateMismatch));
+        assert!(!accepted(&rejected), "{:#?}", rejected.findings);
+    }
+
+    /// After a redirect the certificate is the backend's: the gateway's is
+    /// not reported for a connection whose handshake failed.
+    #[test]
+    fn the_gateways_certificate_is_not_reported_for_the_redirect_target() {
+        let now = unix_ms_now() / 1000;
+        let (not_before, not_after) =
+            ((now - 86_400).to_string(), (now + 86_400 * 100).to_string());
+        let stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                2,
+                &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+            )
+            .add(Stage::Prelogin, Some(true), 2, 3, &[])
+            .add(
+                Stage::Certificate,
+                Some(true),
+                4,
+                4,
+                &[
+                    (cs::NOT_BEFORE, not_before.as_str()),
+                    (cs::NOT_AFTER, not_after.as_str()),
+                    (cs::EXPECTED_NAME, "db01"),
+                    (cs::NAME_MATCHES, "true"),
+                    (cs::CHAIN_VALIDATED, "true"),
+                    (cs::NAME_VALIDATED, "true"),
+                ],
+            )
+            .add(
+                Stage::Login,
+                None,
+                3,
+                6,
+                &[
+                    (cs::REDIRECTED, "true"),
+                    (cs::HOST, "node7.example.net"),
+                    (cs::PORT, "11000"),
+                ],
+            )
+            .add(
+                Stage::Dns,
+                Some(true),
+                7,
+                8,
+                &[(cs::HOST, "node7.example.net"), (cs::ADDRESSES, "10.0.0.9")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                8,
+                9,
+                &[(cs::ADDRESS, "10.0.0.9"), (cs::PORT, "11000")],
+            )
+            .add(Stage::Prelogin, Some(true), 9, 10, &[])
+            .add(Stage::Tls, Some(false), 10, 12, &[]);
+        let report = observed(
+            request("tcp:db01,1433", Depth::ConnectionAttempt),
+            stages,
+            Ended::Failed(Error::CertificateMismatch),
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("certificateValidity"), None);
+        assert!(
+            report.limitations.iter().any(|l| l
+                .render("en-US")
+                .starts_with("The server certificate's subject")),
+            "{:#?}",
+            report.limitations
+        );
     }
 
     /// A routing redirect reconnects over TCP whatever the target's protocol:
@@ -14977,7 +15209,8 @@ pub(crate) mod tests {
 
     /// The data source's ServerSPN, AttachDBFileName, ServerCertificate and
     /// IpAddressPreference reach the diagnostic client as the driver would
-    /// use them; without them it keeps the client's defaults. Failover_Partner
+    /// use them (IPv4 first when none is given, as the driver does); without
+    /// the others it keeps the client's defaults. Failover_Partner
     /// and TransparentNetworkIPResolution are not given to it.
     #[test]
     fn the_data_source_settings_reach_the_diagnostic_client() {
@@ -14986,7 +15219,7 @@ pub(crate) mod tests {
             Diagnosis::new(request("tcp:db01,1433", Depth::ConnectionInput)).client_context();
         assert_eq!(defaults.server_spn, base.server_spn);
         assert_eq!(defaults.attach_db_file, base.attach_db_file);
-        assert!(defaults.ipaddress_preference == base.ipaddress_preference);
+        assert!(defaults.ipaddress_preference == IPAddressPreference::IPv4First);
         assert_eq!(defaults.encryption_options.server_certificate, None);
 
         let mut given = request("tcp:db01,1433", Depth::ConnectionInput);
@@ -15008,6 +15241,29 @@ pub(crate) mod tests {
         );
         assert!(context.ipaddress_preference == IPAddressPreference::IPv6First);
         assert_eq!(context.failover_partner, base.failover_partner);
+    }
+
+    /// The driver's SPN is the one the data source gave, verbatim, not the
+    /// one derived from the endpoint.
+    #[test]
+    fn a_given_server_spn_is_kept_for_the_driver_check() {
+        let mut given = request("tcp:db01,1433", Depth::ConnectionAttempt);
+        given.authentication = Authentication::Integrated;
+        given.server_spn = Some("MSSQLSvc/alias.contoso.com:1433".to_string());
+        let mut diagnosis = Diagnosis::new(given);
+        diagnosis
+            .checks
+            .push(Check::new(CheckId::ConnectionAttempt, Coverage::Passed));
+        let endpoint = ("db01".to_string(), 1433);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(diagnosis.enrich_driver_check(0, Some(&endpoint)));
+        assert_eq!(
+            diagnosis.spn.as_deref(),
+            Some("MSSQLSvc/alias.contoso.com:1433")
+        );
     }
 
     /// The settings are reported with where they came from, a file path only

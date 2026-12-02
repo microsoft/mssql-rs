@@ -158,7 +158,7 @@ impl Target {
                 .ok_or(AttemptError::Rejected(Error::NoServerCertificate))?;
             // Recorded before the comparison, so a mismatch has it. Disabled
             // unless something listens.
-            let stage = connect_stage::certificate_stage(&self.host_name, false, false);
+            let stage = connect_stage::certificate_stage(&self.host_name, false, false, true);
             connect_stage::record_certificate(&stage, &self.host_name, &leaf);
             certificate_validator::validate_server_certificate(cert_path, &leaf)
                 .map_err(AttemptError::Rejected)?;
