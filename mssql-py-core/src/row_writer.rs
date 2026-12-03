@@ -37,16 +37,12 @@ impl PyRowWriter {
     }
 
     pub fn to_py_tuple<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        self.to_async_py_tuple(py)
-    }
-
-    pub fn to_async_py_tuple<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let values = self
             .row
             .iter()
             .enumerate()
             .map(|(ordinal, col_val)| match col_val {
-                ColumnValues::String(value) => Ok(decode_async_string(value)
+                ColumnValues::String(value) => Ok(decode_string(value)
                     .map_err(|error| {
                         crate::async_errors::map_tds_error(
                             &format!("Failed to decode string column {ordinal} (zero-based)"),
@@ -63,7 +59,7 @@ impl PyRowWriter {
     }
 }
 
-fn decode_async_string(value: &SqlString) -> TdsResult<Cow<'_, str>> {
+pub(crate) fn decode_string(value: &SqlString) -> TdsResult<Cow<'_, str>> {
     let encoding = match *value.encoding_type() {
         EncodingType::LcidBased(collation) if collation.utf8() => EncodingType::Utf8,
         encoding => encoding,

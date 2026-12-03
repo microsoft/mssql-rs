@@ -419,7 +419,7 @@ async fn materialize_rows(output: FetchOutput, rows: Vec<PyRowWriter>) -> PyResu
     match output {
         FetchOutput::One => tokio::task::spawn_blocking(move || {
             Python::attach(|py| match rows.into_iter().next() {
-                Some(writer) => Ok(writer.to_async_py_tuple(py)?.into_any().unbind()),
+                Some(writer) => Ok(writer.to_py_tuple(py)?.into_any().unbind()),
                 None => Ok(py.None()),
             })
         })
@@ -444,7 +444,7 @@ async fn materialize_list_rows(rows: Vec<PyRowWriter>) -> PyResult<Py<PyAny>> {
                 Python::attach(|py| {
                     let converted = chunk
                         .into_iter()
-                        .map(|writer| writer.to_async_py_tuple(py).map(Bound::unbind))
+                        .map(|writer| writer.to_py_tuple(py).map(Bound::unbind))
                         .collect::<PyResult<Vec<_>>>()?;
                     let chunk = PyList::new(py, converted)?;
                     let list = match list {
