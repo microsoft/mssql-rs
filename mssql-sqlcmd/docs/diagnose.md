@@ -82,7 +82,8 @@ The diagnostic client applies them as sqlcmd's driver does: `-K ReadOnly` and
 `-H` go in its login, `-a` sets its packet size (512 to 32767 bytes, as `-a`
 takes it; another value is an invalid argument), and `-A` puts `admin:` before
 the server, as sqlcmd does, so the connection is checked as `admin:` is (port
-1434); with `-D`, whose data source names the server, sqlcmd does not add it.
+1434, or a named instance's DAC port from SQL Server Browser); with `-D`,
+whose data source names the server, sqlcmd does not add it.
 `-M` connects over TCP only, so a server without a prefix is checked over TCP
 (connection input reports `tcp`, not `auto`); the diagnostic client still
 connects to the addresses one at a time rather than all at once, which a
@@ -144,6 +145,43 @@ is `inconclusive`, with `"result": "notAttempted"` and the time-limit error;
 likewise for the pipe the Browser's answer pointed to (`np:`, or without a
 prefix an answer with only a pipe), named by `transport` and `pipe`.
 
+A request carries the instance name in the system code page (the ANSI code
+page on Windows, UTF-8 elsewhere), at most 32 bytes of it. A longer name, for
+a named instance or its dedicated administrator connection, is not sent:
+`instanceResolution` is `diagnosed`, with `"result": "instanceNameTooLong"`
+and `client.inputConfiguration`, its finding gives the limit and says no
+request was sent, no port is asked for, and the checks after it are
+`blockedByPrerequisite`. Its errors read as the driver words a failed lookup
+(SNI's error 26, or 43 for a dedicated administrator connection).
+
+A dedicated administrator connection (`admin:` or `-A`) to a named instance
+gets its port from SQL Server Browser's DAC request, as the client does:
+`instanceResolution` carries `"browserRequest": "dac"`, and the instance's
+own port is never used. `admin:` takes no port, so none is asked for when the
+Browser gives none (no answer, or an answer that is not a DAC port,
+`invalidResponse`); the checks after it are `blockedByPrerequisite`. A
+default instance's connects to port 1434 and, when that does not connect,
+asks the DAC request for `MSSQLServer` (reported without an `instance`):
+another port is the TCP path, with port 1434's errors (its connects', and its
+resolver's when it failed, whether or not the DNS cache then gave addresses)
+kept, superseded; port 1434 again ends the attempt, with a confirmed finding.
+A request that gave no port ends it as well: the connection attempt and the
+checks after it are `blockedByPrerequisite`, with
+`"blockedBy": "instanceResolution"`, and `tcpConnect` reports port 1434's
+connects. When port 1434's resolver failed (its name did not resolve, or the
+client went on with addresses its DNS cache kept) and the request, which
+resolves without the DNS cache, resolved the name, that failure is kept,
+superseded, and `nameResolution` is the request's, or on another port that
+port's own; `tcpConnect` still reports the connects made with cached
+addresses. Without them, a request that gave no port blocks `tcpConnect` too,
+and one that gave 1434 again leaves the name that did not resolve as port
+1434's failure, which `nameResolution` reports.
+Their errors read as the driver words them: a DAC request that gave no port as
+SNI's error 43, port 1434's failure, refused or a name that did not resolve,
+as its error 42 with that failure's code. A DAC refused away from the loopback
+address adds a suspected finding: unless the server's `remote admin
+connections` option is on, it accepts the DAC on the loopback address alone.
+
 A pipe given directly (`np:`, `lpc:`, LocalDB) that does not open is
 reported at `networkReachability` by `tcpConnect`, the reachability check,
 which names the transport (`transport`, `pipe`) instead of a port:
@@ -186,7 +224,8 @@ failed (`login completed; last successful operation: login; retries: 0;
 transport loss: reset (OS error 10054)`). When the resolver fails and the client goes on with addresses its
 DNS cache kept from an earlier resolution, `nameResolution` reports the
 resolver's failure, with `"source": "fallbackCache"` and the cached
-addresses, and `tcpConnect` is still checked with those addresses. The report adds:
+addresses (unless a default instance's DAC request then resolved the name, as
+described above), and `tcpConnect` is still checked with those addresses. The report adds:
 
 - `executionStatus` (`completed`, `partial`, `canceled`, `failed`,
   `invalidInvocation`) and `diagnosticOutcome` (`passed`, `issueDetected`,

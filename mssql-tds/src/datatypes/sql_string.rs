@@ -80,7 +80,7 @@ pub(crate) fn try_resolve_collation(collation: SqlCollation) -> Option<ResolvedE
         })
 }
 
-fn encoding_for_code_page(code_page: u16) -> Option<ResolvedEncoding> {
+pub(crate) fn encoding_for_code_page(code_page: u16) -> Option<ResolvedEncoding> {
     let encoding = match code_page {
         65001 => encoding_rs::UTF_8,
         437 => return Some(ResolvedEncoding::Oem437),
