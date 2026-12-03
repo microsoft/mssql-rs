@@ -2461,7 +2461,7 @@ impl Diagnosis {
                 .checks
                 .iter()
                 .position(|c| c.id == CheckId::ConnectionAttempt)
-                .filter(|&i| !off_the_tcp_path(self.checks[i].field("transport")))
+                .filter(|&i| on_the_tcp_path(self.checks[i].field("transport"), &all))
             {
                 self.certificate_from_steps(index, &all, matches!(ended, Ended::Failed(_)));
             }
@@ -3874,7 +3874,10 @@ impl Diagnosis {
     /// The connection attempt and session validation made by sqlcmd itself,
     /// with its own driver and settings: they decide the result. `endpoint`
     /// is the host and port the SPN is made from, when `mssql-tds`'s
-    /// diagnostic connection opened its transport. When the driver fails in a
+    /// diagnostic connection opened its transport; `preliminary` is the steps
+    /// of that diagnostic connection, read only with `endpoint`, which exists
+    /// only when the connection stopped where it was asked and so did not
+    /// fail. When the driver fails in a
     /// way its errors leave open (not a refused login or database, not a
     /// missing driver) and that transport opened, `mssql-tds` logs in too, for
     /// evidence only: phase timings, the TLS failure, Kerberos; or, when it
@@ -3964,7 +3967,7 @@ impl Diagnosis {
                 .await;
             // The driver reports its result, not the certificate it saw: read
             // the server's certificate with a handshake of our own, over TCP.
-            if endpoint.is_some() && !off_the_tcp_path(transport) {
+            if endpoint.is_some() && on_the_tcp_path(transport, preliminary) {
                 // With Strict encryption the preliminary transport included
                 // the handshake: no second one for what it already saw.
                 // The preliminary attempt stopped where it was asked, so it did
@@ -6277,6 +6280,18 @@ fn followed_redirect(steps: &mut Vec<Step>) -> bool {
 /// diagnostic client found on the TCP path is not its path.
 fn off_the_tcp_path(transport: Option<&str>) -> bool {
     matches!(transport, Some("namedPipe" | "sharedMemory"))
+}
+
+/// Whether what the diagnostic client found on the TCP path is sqlcmd's path:
+/// by the transport its driver reported, which is unknown when the session
+/// query did not run (below the session validation depth) or failed, and then
+/// by the transport the preliminary attempt (`preliminary`) ended on, which
+/// connected to the same server.
+fn on_the_tcp_path(transport: Option<&str>, preliminary: &[&Step]) -> bool {
+    match transport {
+        Some(_) => !off_the_tcp_path(transport),
+        None => transports(preliminary).last().is_none_or(Transport::is_tcp),
+    }
 }
 
 /// Whether `step` is a login the server answered with a routing redirect.
@@ -15731,6 +15746,68 @@ pub(crate) mod tests {
         }
     }
 
+    /// Below the session validation depth the driver's transport is unknown:
+    /// the preliminary attempt's own transport decides whether its certificate
+    /// is on sqlcmd's path, so a pipe it ended on gets none and TCP does.
+    #[test]
+    fn an_unknown_driver_transport_falls_back_to_the_preliminary_one() {
+        let now = unix_ms_now() / 1000;
+        let (not_before, not_after) =
+            ((now - 86_400).to_string(), (now + 86_400 * 100).to_string());
+        for (pipe, reused) in [(false, true), (true, false)] {
+            let mut stages = Stages::new();
+            stages = if pipe {
+                stages.add(
+                    Stage::Pipe,
+                    Some(true),
+                    0,
+                    5,
+                    &[
+                        (cs::KIND, cs::KIND_NAMED_PIPE),
+                        (cs::PIPE_PATH, r"\\db01\pipe\sql\query"),
+                    ],
+                )
+            } else {
+                stages.add(
+                    Stage::Tcp,
+                    Some(true),
+                    0,
+                    5,
+                    &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+                )
+            };
+            let stages = stages.add(
+                Stage::Certificate,
+                Some(true),
+                4,
+                4,
+                &[
+                    (cs::NOT_BEFORE, not_before.as_str()),
+                    (cs::NOT_AFTER, not_after.as_str()),
+                    (cs::EXPECTED_NAME, "db01"),
+                    (cs::NAME_MATCHES, "true"),
+                    (cs::CHAIN_VALIDATED, "true"),
+                    (cs::NAME_VALIDATED, "true"),
+                ],
+            );
+            let mut diagnosis = Diagnosis::new(request("tcp:db01,1433", Depth::ConnectionAttempt));
+            diagnosis
+                .checks
+                .push(Check::new(CheckId::ConnectionAttempt, Coverage::Passed));
+            let all: Vec<&Step> = stages.list.iter().collect();
+            if on_the_tcp_path(None, &all) {
+                diagnosis.certificate_from_steps(0, &all, false);
+            }
+            assert_eq!(
+                diagnosis.checks[0].field("certificateValidity"),
+                reused.then_some("valid"),
+                "pipe={pipe}"
+            );
+            // A reported transport still decides.
+            assert!(!on_the_tcp_path(Some("namedPipe"), &all));
+            assert!(on_the_tcp_path(Some("tcp"), &all));
+        }
+    }
     /// The driver's SPN is the one the data source gave, verbatim, not the
     /// one derived from the endpoint.
     #[test]
