@@ -1804,6 +1804,9 @@ impl TdsClient {
             if !dead {
                 return Ok(self.admit(Duration::ZERO));
             }
+            // Cache the verdict, as msodbcsql's `SetFIsDead`: a request inside
+            // the next interval skips the probe and must not reach this socket.
+            self.transport.mark_known_dead();
         }
 
         // Connection is dead. Check if recovery is possible.
@@ -18661,6 +18664,15 @@ mod tests {
             err.to_string().contains("Connection is dead"),
             "Expected ConnectionClosed, got: {err}"
         );
+        assert_eq!(client.requests_admitted(), 0);
+
+        // The next request falls inside the probe interval; the dead verdict
+        // must still reject it.
+        client.last_liveness_check = Instant::now() + Duration::from_secs(3600);
+        assert!(matches!(
+            client.check_and_reconnect(Some(5), None).await,
+            Err(crate::error::Error::ConnectionClosed(_))
+        ));
         assert_eq!(client.requests_admitted(), 0);
     }
 
