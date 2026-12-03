@@ -30,8 +30,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use crate::diagnostics::SettingOrigin;
 #[cfg(target_pointer_width = "64")]
 use crate::diagnostics::{
-    self, ApplicationIntent, Authentication, Depth, Dsn, DsnStatus, Encrypt, Request,
-    SettingSources,
+    self, ApplicationIntent, Authentication, Depth, Dsn, DsnStatus, Encrypt, IpAddressPreference,
+    Request, SettingSources,
 };
 use crate::formatter::json::{Column, Connection, JsonDocument, Message, RunEnd};
 use crate::i18n;
@@ -912,6 +912,18 @@ pub const MSSQL_SQLCMD_INTENT_DEFAULT: i32 = 0;
 pub const MSSQL_SQLCMD_INTENT_READ_WRITE: i32 = 1;
 pub const MSSQL_SQLCMD_INTENT_READ_ONLY: i32 = 2;
 
+/// `ip_address_preference` of [`MssqlSqlcmdDiagnosticsRequest`], as the data
+/// source's `IpAddressPreference` sets it; 0 when not given (IPv4 first).
+pub const MSSQL_SQLCMD_IP_PREFERENCE_DEFAULT: i32 = 0;
+pub const MSSQL_SQLCMD_IP_PREFERENCE_IPV4_FIRST: i32 = 1;
+pub const MSSQL_SQLCMD_IP_PREFERENCE_IPV6_FIRST: i32 = 2;
+pub const MSSQL_SQLCMD_IP_PREFERENCE_PLATFORM_DEFAULT: i32 = 3;
+
+/// `transparent_network_ip_resolution` of [`MssqlSqlcmdDiagnosticsRequest`], as
+/// the data source's `TransparentNetworkIPResolution` sets it; 0 when not given.
+pub const MSSQL_SQLCMD_TNIR_DEFAULT: i32 = 0;
+pub const MSSQL_SQLCMD_TNIR_ENABLED: i32 = 1;
+pub const MSSQL_SQLCMD_TNIR_DISABLED: i32 = 2;
 /// The packet sizes sqlcmd's `-a` takes, in bytes.
 const PACKET_SIZES: std::ops::RangeInclusive<i32> = 512..=32767;
 /// One diagnostic record of sqlcmd's own driver connection, as sqlcmd reads it.
@@ -1061,6 +1073,31 @@ pub struct MssqlSqlcmdDiagnosticsRequest {
     pub packet_size_source_name: MssqlSqlcmdText,
     pub dedicated_admin_source_name: MssqlSqlcmdText,
     pub workstation_name_source_name: MssqlSqlcmdText,
+    /// The data source's `ServerSPN`; null or empty when not given.
+    pub server_spn: MssqlSqlcmdText,
+    /// The data source's `AttachDBFileName`; null or empty when not given.
+    pub attach_db_file: MssqlSqlcmdText,
+    /// `-J` or the data source's `ServerCertificate`: a certificate file; null
+    /// or empty when not given.
+    pub server_certificate: MssqlSqlcmdText,
+    /// The data source's `Failover_Partner`; null or empty when not given.
+    pub failover_partner: MssqlSqlcmdText,
+    /// An `MSSQL_SQLCMD_IP_PREFERENCE_*` value.
+    pub ip_address_preference: i32,
+    /// An `MSSQL_SQLCMD_TNIR_*` value.
+    pub transparent_network_ip_resolution: i32,
+    pub server_spn_source: i32,
+    pub attach_db_file_source: i32,
+    pub server_certificate_source: i32,
+    pub failover_partner_source: i32,
+    pub ip_address_preference_source: i32,
+    pub transparent_network_ip_resolution_source: i32,
+    pub server_spn_source_name: MssqlSqlcmdText,
+    pub attach_db_file_source_name: MssqlSqlcmdText,
+    pub server_certificate_source_name: MssqlSqlcmdText,
+    pub failover_partner_source_name: MssqlSqlcmdText,
+    pub ip_address_preference_source_name: MssqlSqlcmdText,
+    pub transparent_network_ip_resolution_source_name: MssqlSqlcmdText,
 }
 
 /// Diagnoses the connection `request` describes, up to its depth, and renders
@@ -1123,6 +1160,12 @@ pub unsafe extern "C" fn mssql_sqlcmd_diagnostics_run(
         request.packet_size_source,
         request.dedicated_admin_source,
         request.workstation_name_source,
+        request.server_spn_source,
+        request.attach_db_file_source,
+        request.server_certificate_source,
+        request.failover_partner_source,
+        request.ip_address_preference_source,
+        request.transparent_network_ip_resolution_source,
     ];
     let Some(authentication) = AuthKind::from_c(request.authentication) else {
         return MSSQL_SQLCMD_INVALID_ARGUMENT;
@@ -1139,6 +1182,10 @@ pub unsafe extern "C" fn mssql_sqlcmd_diagnostics_run(
             .contains(&request.application_intent)
         // As sqlcmd's -a takes it.
         && (request.packet_size == 0 || PACKET_SIZES.contains(&request.packet_size))
+        && (MSSQL_SQLCMD_IP_PREFERENCE_DEFAULT..=MSSQL_SQLCMD_IP_PREFERENCE_PLATFORM_DEFAULT)
+            .contains(&request.ip_address_preference)
+        && (MSSQL_SQLCMD_TNIR_DEFAULT..=MSSQL_SQLCMD_TNIR_DISABLED)
+            .contains(&request.transparent_network_ip_resolution)
         && sources.into_iter().all(source_value_valid)
         && (MSSQL_SQLCMD_DSN_NONE..=MSSQL_SQLCMD_DSN_NO_SERVER).contains(&request.dsn_status)
         // Only a data source that was found supplies settings.
@@ -1275,6 +1322,48 @@ pub unsafe extern "C" fn mssql_sqlcmd_diagnostics_run(
                 Some("SQLCMDWORKSTATION"),
                 dsn_name,
             ),
+            server_spn: setting_origin(
+                request.server_spn_source,
+                "ServerSPN",
+                request.server_spn_source_name,
+                None,
+                dsn_name,
+            ),
+            attach_db_file: setting_origin(
+                request.attach_db_file_source,
+                "AttachDBFileName",
+                request.attach_db_file_source_name,
+                None,
+                dsn_name,
+            ),
+            server_certificate: setting_origin(
+                request.server_certificate_source,
+                "-J",
+                request.server_certificate_source_name,
+                None,
+                dsn_name,
+            ),
+            failover_partner: setting_origin(
+                request.failover_partner_source,
+                "Failover_Partner",
+                request.failover_partner_source_name,
+                None,
+                dsn_name,
+            ),
+            ip_address_preference: setting_origin(
+                request.ip_address_preference_source,
+                "IpAddressPreference",
+                request.ip_address_preference_source_name,
+                None,
+                dsn_name,
+            ),
+            transparent_network_ip_resolution: setting_origin(
+                request.transparent_network_ip_resolution_source,
+                "TransparentNetworkIPResolution",
+                request.transparent_network_ip_resolution_source_name,
+                None,
+                dsn_name,
+            ),
         };
         DiagnosticsInput {
             server,
@@ -1315,6 +1404,12 @@ pub unsafe extern "C" fn mssql_sqlcmd_diagnostics_run(
             } else {
                 read_optional_text(request.workstation_name)
             },
+            server_spn: read_optional_text(request.server_spn),
+            attach_db_file: read_optional_text(request.attach_db_file),
+            server_certificate: read_optional_text(request.server_certificate),
+            failover_partner: read_optional_text(request.failover_partner),
+            ip_address_preference: request.ip_address_preference,
+            transparent_network_ip_resolution: request.transparent_network_ip_resolution,
         }
     };
 
@@ -1367,6 +1462,14 @@ struct DiagnosticsInput {
     packet_size: Option<u16>,
     dedicated_admin: bool,
     workstation_name: Option<String>,
+    server_spn: Option<String>,
+    attach_db_file: Option<String>,
+    server_certificate: Option<String>,
+    failover_partner: Option<String>,
+    /// An `MSSQL_SQLCMD_IP_PREFERENCE_*` value.
+    ip_address_preference: i32,
+    /// An `MSSQL_SQLCMD_TNIR_*` value.
+    transparent_network_ip_resolution: i32,
 }
 
 /// The caller's context pointer, passed back to its callback as it is.
@@ -1542,8 +1645,24 @@ fn diagnose(input: DiagnosticsInput) -> Option<(String, i32)> {
         packet_size: input.packet_size,
         dedicated_admin: input.dedicated_admin,
         workstation_name: input.workstation_name,
+        server_spn: input.server_spn,
+        attach_db_file: input.attach_db_file,
+        server_certificate: input.server_certificate,
+        failover_partner: input.failover_partner,
+        ip_address_preference: match input.ip_address_preference {
+            MSSQL_SQLCMD_IP_PREFERENCE_IPV4_FIRST => IpAddressPreference::IPv4First,
+            MSSQL_SQLCMD_IP_PREFERENCE_IPV6_FIRST => IpAddressPreference::IPv6First,
+            MSSQL_SQLCMD_IP_PREFERENCE_PLATFORM_DEFAULT => IpAddressPreference::UsePlatformDefault,
+            _ => IpAddressPreference::Default,
+        },
+        transparent_network_ip_resolution: match input.transparent_network_ip_resolution {
+            MSSQL_SQLCMD_TNIR_ENABLED => Some(true),
+            MSSQL_SQLCMD_TNIR_DISABLED => Some(false),
+            _ => None,
+        },
     };
-    let report = diagnostics::run(request);
+    let mut report = diagnostics::run(request);
+    report.sqlcmd_version = Some(input.version.clone());
     let text = if input.json {
         // These view types cannot fail to serialize; if they did, the FFI
         // boundary reports the panic as an internal error.
@@ -2361,6 +2480,24 @@ mod tests {
             packet_size_source_name: NULL_TEXT,
             dedicated_admin_source_name: NULL_TEXT,
             workstation_name_source_name: NULL_TEXT,
+            server_spn: NULL_TEXT,
+            attach_db_file: NULL_TEXT,
+            server_certificate: NULL_TEXT,
+            failover_partner: NULL_TEXT,
+            ip_address_preference: MSSQL_SQLCMD_IP_PREFERENCE_DEFAULT,
+            transparent_network_ip_resolution: MSSQL_SQLCMD_TNIR_DEFAULT,
+            server_spn_source: MSSQL_SQLCMD_SOURCE_UNKNOWN,
+            attach_db_file_source: MSSQL_SQLCMD_SOURCE_UNKNOWN,
+            server_certificate_source: MSSQL_SQLCMD_SOURCE_UNKNOWN,
+            failover_partner_source: MSSQL_SQLCMD_SOURCE_UNKNOWN,
+            ip_address_preference_source: MSSQL_SQLCMD_SOURCE_UNKNOWN,
+            transparent_network_ip_resolution_source: MSSQL_SQLCMD_SOURCE_UNKNOWN,
+            server_spn_source_name: NULL_TEXT,
+            attach_db_file_source_name: NULL_TEXT,
+            server_certificate_source_name: NULL_TEXT,
+            failover_partner_source_name: NULL_TEXT,
+            ip_address_preference_source_name: NULL_TEXT,
+            transparent_network_ip_resolution_source_name: NULL_TEXT,
         }
     }
 
@@ -2617,12 +2754,9 @@ mod tests {
             utf16("alice@contoso.com"),
             utf16("Sentinel-Pa55word"),
         );
-        for (authentication, name) in [
-            (MSSQL_SQLCMD_AUTH_ENTRA_PASSWORD, "ActiveDirectoryPassword"),
-            (
-                MSSQL_SQLCMD_AUTH_ENTRA_ACCESS_TOKEN,
-                "ActiveDirectoryAccessToken",
-            ),
+        for authentication in [
+            MSSQL_SQLCMD_AUTH_ENTRA_PASSWORD,
+            MSSQL_SQLCMD_AUTH_ENTRA_ACCESS_TOKEN,
         ] {
             let mut request = diagnostics_request(&server, &user, &password);
             request.depth = MSSQL_SQLCMD_DEPTH_CONNECTION_INPUT;
@@ -2634,10 +2768,6 @@ mod tests {
             }
             let (status, rendered, exit_code) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
             assert_eq!((status, exit_code), (MSSQL_SQLCMD_OK, 0), "{rendered}");
-            assert!(
-                rendered.contains(&format!("\"authentication\": \"{name}\"")),
-                "{rendered}"
-            );
             assert!(
                 rendered.contains(
                     "\"authentication\": { \"source\": \"commandLine\", \"name\": \"-G\" }"
@@ -2730,6 +2860,84 @@ mod tests {
                     assert_eq!(json["target"]["workstationName"], "");
                 }
             }
+        }
+    }
+
+    /// The data source's ServerSPN, AttachDBFileName, ServerCertificate,
+    /// Failover_Partner, IpAddressPreference and TransparentNetworkIPResolution,
+    /// with where each came from, reach the report; values outside what the
+    /// header defines are refused.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn diagnose_reports_the_data_source_settings_it_was_given() {
+        let (server, user, password) = (utf16("127.0.0.1"), utf16("sa"), utf16("x"));
+        let (spn, file, certificate, partner, dsn) = (
+            utf16("MSSQLSvc/db01.contoso.com:1433"),
+            utf16("/data/sales.mdf"),
+            utf16("/etc/ssl/server.pem"),
+            utf16("dbmirror"),
+            utf16("Prod"),
+        );
+        let mut request = diagnostics_request(&server, &user, &password);
+        request.depth = MSSQL_SQLCMD_DEPTH_CONNECTION_INPUT;
+        let (status, plain, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
+        assert_eq!(status, MSSQL_SQLCMD_OK);
+        let plain: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        for key in [
+            "serverSpn",
+            "attachDbFile",
+            "serverCertificate",
+            "failoverPartner",
+            "ipAddressPreference",
+            "transparentNetworkIpResolution",
+        ] {
+            assert!(plain["target"].get(key).is_none(), "{key}: {plain}");
+        }
+
+        request.dsn = text(&dsn);
+        request.dsn_status = MSSQL_SQLCMD_DSN_FOUND;
+        request.server_spn = text(&spn);
+        request.attach_db_file = text(&file);
+        request.server_certificate = text(&certificate);
+        request.failover_partner = text(&partner);
+        request.ip_address_preference = MSSQL_SQLCMD_IP_PREFERENCE_IPV6_FIRST;
+        request.transparent_network_ip_resolution = MSSQL_SQLCMD_TNIR_ENABLED;
+        request.server_spn_source = MSSQL_SQLCMD_SOURCE_DSN;
+        request.attach_db_file_source = MSSQL_SQLCMD_SOURCE_DSN;
+        request.server_certificate_source = MSSQL_SQLCMD_SOURCE_COMMAND_LINE;
+        request.failover_partner_source = MSSQL_SQLCMD_SOURCE_DSN;
+        request.ip_address_preference_source = MSSQL_SQLCMD_SOURCE_DSN;
+        request.transparent_network_ip_resolution_source = MSSQL_SQLCMD_SOURCE_DSN;
+        let (status, rendered, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
+        assert_eq!(status, MSSQL_SQLCMD_OK);
+        let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        let target = &value["target"];
+        assert_eq!(target["serverSpn"], "MSSQLSvc/db01.contoso.com:1433");
+        assert_eq!(target["attachDbFile"], "file-1");
+        assert_eq!(target["serverCertificate"], "file-2");
+        assert_eq!(target["failoverPartner"], "dbmirror");
+        assert_eq!(target["ipAddressPreference"], "IPv6First");
+        assert_eq!(target["transparentNetworkIpResolution"], "enabled");
+        let dsn_source = serde_json::json!({ "source": "dsn", "name": "Prod" });
+        let sources = &value["checks"][0]["sources"];
+        assert_eq!(sources["serverSpn"], dsn_source, "{rendered}");
+        assert_eq!(sources["attachDbFile"], dsn_source);
+        assert_eq!(sources["failoverPartner"], dsn_source);
+        assert_eq!(
+            sources["serverCertificate"],
+            serde_json::json!({ "source": "commandLine", "name": "-J" })
+        );
+
+        for invalid in [-1, 4] {
+            request.ip_address_preference = invalid;
+            let (status, _, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
+            assert_eq!(status, MSSQL_SQLCMD_INVALID_ARGUMENT, "{invalid}");
+        }
+        request.ip_address_preference = MSSQL_SQLCMD_IP_PREFERENCE_DEFAULT;
+        for invalid in [-1, 3] {
+            request.transparent_network_ip_resolution = invalid;
+            let (status, _, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
+            assert_eq!(status, MSSQL_SQLCMD_INVALID_ARGUMENT, "{invalid}");
         }
     }
 
@@ -3217,6 +3425,25 @@ mod tests {
                 "MSSQL_SQLCMD_INTENT_READ_ONLY",
                 MSSQL_SQLCMD_INTENT_READ_ONLY,
             ),
+            (
+                "MSSQL_SQLCMD_IP_PREFERENCE_DEFAULT",
+                MSSQL_SQLCMD_IP_PREFERENCE_DEFAULT,
+            ),
+            (
+                "MSSQL_SQLCMD_IP_PREFERENCE_IPV4_FIRST",
+                MSSQL_SQLCMD_IP_PREFERENCE_IPV4_FIRST,
+            ),
+            (
+                "MSSQL_SQLCMD_IP_PREFERENCE_IPV6_FIRST",
+                MSSQL_SQLCMD_IP_PREFERENCE_IPV6_FIRST,
+            ),
+            (
+                "MSSQL_SQLCMD_IP_PREFERENCE_PLATFORM_DEFAULT",
+                MSSQL_SQLCMD_IP_PREFERENCE_PLATFORM_DEFAULT,
+            ),
+            ("MSSQL_SQLCMD_TNIR_DEFAULT", MSSQL_SQLCMD_TNIR_DEFAULT),
+            ("MSSQL_SQLCMD_TNIR_ENABLED", MSSQL_SQLCMD_TNIR_ENABLED),
+            ("MSSQL_SQLCMD_TNIR_DISABLED", MSSQL_SQLCMD_TNIR_DISABLED),
         ];
         let defines: Vec<(&str, i32)> = header
             .lines()
@@ -3301,6 +3528,24 @@ mod tests {
                     "packet_size_source_name",
                     "dedicated_admin_source_name",
                     "workstation_name_source_name",
+                    "server_spn",
+                    "attach_db_file",
+                    "server_certificate",
+                    "failover_partner",
+                    "ip_address_preference",
+                    "transparent_network_ip_resolution",
+                    "server_spn_source",
+                    "attach_db_file_source",
+                    "server_certificate_source",
+                    "failover_partner_source",
+                    "ip_address_preference_source",
+                    "transparent_network_ip_resolution_source",
+                    "server_spn_source_name",
+                    "attach_db_file_source_name",
+                    "server_certificate_source_name",
+                    "failover_partner_source_name",
+                    "ip_address_preference_source_name",
+                    "transparent_network_ip_resolution_source_name",
                 ]));
             }
         }

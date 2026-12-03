@@ -17,6 +17,7 @@ use super::alpn;
 use super::cred::{self, CredKind};
 use super::stream::SchannelTlsStream;
 use super::validate;
+use crate::connection::connect_stage;
 use crate::connection::transport::network_transport::Stream;
 use crate::connection::transport::tls::{TlsConnectParams, TlsEngine, TlsValidationConfig};
 use crate::core::{TDS_8_ALPN_PROTOCOL, TdsResult};
@@ -97,6 +98,26 @@ impl TlsEngine for SchannelEngine {
                 });
             }
         };
+
+        // For a diagnostic connection: the certificate the server presented.
+        // SChannel validated the chain and the name inline for `AutoValidate`;
+        // the other kinds accepted whatever the server sent (or, pinned, compare
+        // it below, after it is recorded). Disabled unless something listens.
+        let validated = matches!(kind, CredKind::AutoValidate);
+        let certificate_stage = connect_stage::certificate_stage(
+            params.host_name,
+            connect_stage::CertificateChecks {
+                chain_validated: validated,
+                name_validated: validated,
+                pinned: matches!(kind, CredKind::ManualValidate),
+            },
+        );
+        if !certificate_stage.is_disabled() {
+            match validate::query_remote_cert_der(stream.ctx()) {
+                Ok(der) => certificate_stage.record(&der),
+                Err(_) => certificate_stage.record_unreadable(),
+            }
+        }
 
         if let Err(e) = validate::validate_after_handshake(
             stream.ctx(),

@@ -50,7 +50,7 @@ use super::redact::{Category, Redactor};
 use super::stages::Step;
 use super::target::Protocol;
 use super::{Check, Coverage, Depth, LocalizedText, Report, SettingOrigin, SettingSources, Skip};
-use crate::formatter::json::{PLATFORM, to_json_string, utc_timestamp};
+use crate::formatter::json::{to_json_string, utc_timestamp};
 use crate::i18n;
 
 /// Version of the JSON report's contract, `major.minor`.
@@ -173,6 +173,18 @@ fn redactor(report: &Report) -> Redactor {
     }
     if let Some(name) = &report.request.workstation_name {
         r.name(Category::Host, name);
+    }
+    if let Some(spn) = &report.request.server_spn {
+        r.name(Category::Spn, spn);
+    }
+    if let Some(file) = &report.request.attach_db_file {
+        r.name(Category::File, file);
+    }
+    if let Some(file) = &report.request.server_certificate {
+        r.name(Category::File, file);
+    }
+    if let Some(partner) = &report.request.failover_partner {
+        r.name(Category::Server, partner);
     }
     if let Some(user) = report.request.authentication.user() {
         r.name(Category::User, user);
@@ -483,6 +495,24 @@ fn settings_text(sources: &SettingSources, locale: &str) -> Option<String> {
         &sources.dedicated_admin,
     );
     add("diagnose.settings.workstation", &sources.workstation_name);
+    add("diagnose.settings.server_spn", &sources.server_spn);
+    add("diagnose.settings.attach_db_file", &sources.attach_db_file);
+    add(
+        "diagnose.settings.server_certificate",
+        &sources.server_certificate,
+    );
+    add(
+        "diagnose.settings.failover_partner",
+        &sources.failover_partner,
+    );
+    add(
+        "diagnose.settings.ip_address_preference",
+        &sources.ip_address_preference,
+    );
+    add(
+        "diagnose.settings.transparent_network_ip_resolution",
+        &sources.transparent_network_ip_resolution,
+    );
     Some(parts.join(&tr(locale, "diagnose.list.separator", &[])))
 }
 
@@ -703,13 +733,78 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                 });
             }
             if check.field("redirected") == Some("true") {
-                parts.push(tr(locale, "diagnose.detail.redirected", &[]));
+                parts.push(match named(r, "redirectTarget").first() {
+                    Some(target) => tr(
+                        locale,
+                        "diagnose.detail.redirected_to",
+                        &[("target", target)],
+                    ),
+                    None => tr(locale, "diagnose.detail.redirected", &[]),
+                });
             }
             if let Some(encryption) = check.field("encryption") {
                 parts.push(tr(
                     locale,
                     "diagnose.detail.encryption",
                     &[("encryption", &encryption)],
+                ));
+            }
+            if let Some(validity) = check.field("certificateValidity") {
+                let date = |key: &str| {
+                    check
+                        .field(key)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(10)
+                        .collect::<String>()
+                };
+                parts.push(match validity {
+                    "expired" => tr(
+                        locale,
+                        "diagnose.detail.certificate_expired",
+                        &[("date", &date("certificateNotAfter"))],
+                    ),
+                    "notYetValid" => tr(
+                        locale,
+                        "diagnose.detail.certificate_not_yet_valid",
+                        &[("date", &date("certificateNotBefore"))],
+                    ),
+                    _ => tr(
+                        locale,
+                        "diagnose.detail.certificate_valid",
+                        &[
+                            ("date", &date("certificateNotAfter")),
+                            ("days", &field("certificateExpiresInDays")),
+                        ],
+                    ),
+                });
+            }
+            if let Some(matches) = check.field("certificateNameMatches") {
+                let name = named(r, "certificateExpectedName").join("");
+                parts.push(tr(
+                    locale,
+                    if matches == "true" {
+                        "diagnose.detail.certificate_names"
+                    } else {
+                        "diagnose.detail.certificate_does_not_name"
+                    },
+                    &[("name", &name)],
+                ));
+            }
+            let subject = named(r, "certificateSubject");
+            if !subject.is_empty() {
+                parts.push(tr(
+                    locale,
+                    "diagnose.detail.certificate_subject",
+                    &[("subject", &subject.join(""))],
+                ));
+            }
+            let alternative_names = named(r, "certificateSan");
+            if !alternative_names.is_empty() {
+                parts.push(tr(
+                    locale,
+                    "diagnose.detail.certificate_alternative_names",
+                    &[("names", &alternative_names.join(""))],
                 ));
             }
             if let Some(tls) = check.field("tlsFailure") {
@@ -771,7 +866,12 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                     ],
                 ));
             }
-            if let Some(offset) = check.field("clockOffsetMs") {
+            // Only a skew beyond what Kerberos tolerates is worth a line; the
+            // measured offset is always in the JSON.
+            if let Some(offset) = check.field("clockOffsetMs").filter(|o| {
+                o.parse::<i64>()
+                    .is_ok_and(|o| o.abs() > super::KERBEROS_CLOCK_TOLERANCE_MS)
+            }) {
                 parts.push(tr(
                     locale,
                     "diagnose.detail.clock_offset",
@@ -903,23 +1003,63 @@ pub fn text_in(report: &Report, locale: &str) -> String {
                 &[("name", &r.name(Category::Host, name))],
             ));
         }
-        let _ = writeln!(out, "{depth_line}");
-        let _ = writeln!(
-            out,
-            "{}",
-            tr(
+        if let Some(spn) = &request.server_spn {
+            depth_line.push_str(&tr(
                 locale,
-                "diagnose.client.line",
-                &[
-                    (
-                        "client",
-                        &os_version(locale).unwrap_or_else(|| os_family().to_string())
-                    ),
-                    ("seconds", &(request.timeout_ms() / 1000)),
-                    ("browser_seconds", &(super::BROWSER_TIMEOUT_MS / 1000)),
-                ],
-            )
+                "diagnose.depth.server_spn",
+                &[("spn", &r.name(Category::Spn, spn))],
+            ));
+        }
+        if let Some(file) = &request.attach_db_file {
+            depth_line.push_str(&tr(
+                locale,
+                "diagnose.depth.attach_db_file",
+                &[("file", &r.name(Category::File, file))],
+            ));
+        }
+        if let Some(file) = &request.server_certificate {
+            depth_line.push_str(&tr(
+                locale,
+                "diagnose.depth.server_certificate",
+                &[("file", &r.name(Category::File, file))],
+            ));
+        }
+        if let Some(partner) = &request.failover_partner {
+            depth_line.push_str(&tr(
+                locale,
+                "diagnose.depth.failover_partner",
+                &[("name", &r.name(Category::Server, partner))],
+            ));
+        }
+        if request.ip_address_preference != super::IpAddressPreference::Default {
+            depth_line.push_str(&tr(
+                locale,
+                "diagnose.depth.ip_address_preference",
+                &[("preference", &request.ip_address_preference.name())],
+            ));
+        }
+        match request.transparent_network_ip_resolution {
+            Some(true) => depth_line.push_str(&tr(locale, "diagnose.depth.tnir_enabled", &[])),
+            Some(false) => depth_line.push_str(&tr(locale, "diagnose.depth.tnir_disabled", &[])),
+            None => {}
+        }
+        let _ = writeln!(out, "{depth_line}");
+        let mut client = tr(
+            locale,
+            "diagnose.client.line",
+            &[(
+                "client",
+                &os_version(locale).unwrap_or_else(|| os_family().to_string()),
+            )],
         );
+        if let Some(version) = &report.sqlcmd_version {
+            client.push_str(&tr(
+                locale,
+                "diagnose.client.sqlcmd_version",
+                &[("version", version)],
+            ));
+        }
+        let _ = writeln!(out, "{client}");
         let _ = writeln!(
             out,
             "{}\n",
@@ -1026,33 +1166,35 @@ pub fn text_in(report: &Report, locale: &str) -> String {
         if let Some(name) = &server.name {
             let _ = write!(out, " ({})", r.name(Category::Server, name));
         }
+        // The database is named only when the evidence has it.
+        let has_database = !server.database.is_empty();
+        let database = r.name(Category::Database, &server.database);
         let _ = write!(
             out,
             "{}",
-            match server.encrypted {
-                Some(encrypted) => tr(
+            match (server.encrypted, has_database) {
+                (Some(encrypted), true) => tr(
                     locale,
                     "diagnose.server.detail_suffix",
                     &[
-                        ("database", &r.name(Category::Database, &server.database)),
+                        ("database", &database),
                         ("encryption", &encrypted_text(report, encrypted, locale)),
                     ],
                 ),
+                (Some(encrypted), false) => tr(
+                    locale,
+                    "diagnose.comma_value",
+                    &[("value", &encrypted_text(report, encrypted, locale))],
+                ),
                 // Not known: sqlcmd's own driver does not say.
-                None => tr(
+                (None, true) => tr(
                     locale,
                     "diagnose.server.database_suffix",
-                    &[("database", &r.name(Category::Database, &server.database))],
+                    &[("database", &database)],
                 ),
+                (None, false) => String::new(),
             }
         );
-        if let Some(target_type) = server.target_type() {
-            let _ = write!(
-                out,
-                "{}",
-                tr(locale, "diagnose.comma_value", &[("value", &target_type)])
-            );
-        }
         out.push('\n');
     }
 
@@ -1286,12 +1428,8 @@ pub fn json_in(report: &Report, version: &str, locale: &str) -> Result<String, s
     let observations = report.out_of_scope_observations();
     let document = ReportView {
         contract_version: CONTRACT_VERSION,
-        coverage_matrix_version: super::COVERAGE_MATRIX_VERSION,
         command: "diagnose",
-        sqlcmd: SqlcmdView {
-            version,
-            platform: PLATFORM,
-        },
+        sqlcmd: SqlcmdView { version },
         sharing_warning: tr(locale, "diagnose.sharing.warning", &[]),
         local_detail,
         requested_depth: request.depth.name(),
@@ -1303,7 +1441,6 @@ pub fn json_in(report: &Report, version: &str, locale: &str) -> Result<String, s
                 .database
                 .as_deref()
                 .map(|database| r.name(Category::Database, database)),
-            authentication: request.authentication.name(),
             user,
             encrypt: request.encrypt.name(),
             trust_server_certificate: request.trust_server_certificate,
@@ -1320,15 +1457,32 @@ pub fn json_in(report: &Report, version: &str, locale: &str) -> Result<String, s
                 .workstation_name
                 .as_deref()
                 .map(|name| r.name(Category::Host, name)),
+            server_spn: request
+                .server_spn
+                .as_deref()
+                .map(|spn| r.name(Category::Spn, spn)),
+            attach_db_file: request
+                .attach_db_file
+                .as_deref()
+                .map(|file| r.name(Category::File, file)),
+            server_certificate: request
+                .server_certificate
+                .as_deref()
+                .map(|file| r.name(Category::File, file)),
+            failover_partner: request
+                .failover_partner
+                .as_deref()
+                .map(|partner| r.name(Category::Server, partner)),
+            ip_address_preference: (request.ip_address_preference
+                != super::IpAddressPreference::Default)
+                .then(|| request.ip_address_preference.name()),
+            transparent_network_ip_resolution: request
+                .transparent_network_ip_resolution
+                .map(|enabled| if enabled { "enabled" } else { "disabled" }),
         },
         client: ClientView {
             os: os_family(),
             os_version: os_version(locale),
-            connection_client: if request.driver.is_some() {
-                "odbc"
-            } else {
-                "mssql-tds"
-            },
         },
         start_time: utc_timestamp(report.start_unix_ms),
         duration_ms: report.duration_ms,
@@ -1446,7 +1600,6 @@ fn quotes_messages(report: &Report) -> bool {
 #[serde(rename_all = "camelCase")]
 struct ReportView<'a> {
     contract_version: &'static str,
-    coverage_matrix_version: &'static str,
     command: &'static str,
     sqlcmd: SqlcmdView<'a>,
     sharing_warning: String,
@@ -1483,7 +1636,6 @@ struct ReportView<'a> {
 #[derive(Serialize)]
 struct SqlcmdView<'a> {
     version: &'a str,
-    platform: &'static str,
 }
 
 #[derive(Serialize)]
@@ -1491,7 +1643,6 @@ struct SqlcmdView<'a> {
 struct TargetView {
     server: String,
     database: Option<String>,
-    authentication: &'static str,
     user: Option<String>,
     encrypt: &'static str,
     trust_server_certificate: bool,
@@ -1508,6 +1659,18 @@ struct TargetView {
     dedicated_admin_connection: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     workstation_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_spn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attach_db_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_certificate: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failover_partner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ip_address_preference: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transparent_network_ip_resolution: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -1539,6 +1702,18 @@ struct SourcesView {
     dedicated_admin_connection: Option<SettingSourceView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workstation_name: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_spn: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attach_db_file: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_certificate: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failover_partner: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ip_address_preference: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transparent_network_ip_resolution: Option<SettingSourceView>,
 }
 
 impl SourcesView {
@@ -1564,6 +1739,12 @@ impl SourcesView {
             packet_size: view(&sources.packet_size),
             dedicated_admin_connection: view(&sources.dedicated_admin),
             workstation_name: view(&sources.workstation_name),
+            server_spn: view(&sources.server_spn),
+            attach_db_file: view(&sources.attach_db_file),
+            server_certificate: view(&sources.server_certificate),
+            failover_partner: view(&sources.failover_partner),
+            ip_address_preference: view(&sources.ip_address_preference),
+            transparent_network_ip_resolution: view(&sources.transparent_network_ip_resolution),
         }
     }
 
@@ -1585,6 +1766,12 @@ impl SourcesView {
             && self.packet_size.is_none()
             && self.dedicated_admin_connection.is_none()
             && self.workstation_name.is_none()
+            && self.server_spn.is_none()
+            && self.attach_db_file.is_none()
+            && self.server_certificate.is_none()
+            && self.failover_partner.is_none()
+            && self.ip_address_preference.is_none()
+            && self.transparent_network_ip_resolution.is_none()
     }
 }
 
@@ -1610,7 +1797,6 @@ struct ClientView {
     os: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     os_version: Option<String>,
-    connection_client: &'static str,
 }
 
 #[derive(Serialize)]
@@ -1782,14 +1968,27 @@ impl CheckView {
                 .collect();
             let value = if field.key == "addresses" {
                 FieldValue::List(values)
-            } else if let (true, Ok(flag)) =
-                (field.key == "loginCompleted", values[0].parse::<bool>())
-            {
+            } else if let (true, Ok(flag)) = (
+                matches!(
+                    field.key,
+                    "loginCompleted"
+                        | "certificateNameMatches"
+                        | "certificateChainValidated"
+                        | "certificateNameValidated"
+                        | "certificatePinned"
+                ),
+                values[0].parse::<bool>(),
+            ) {
                 FieldValue::Flag(flag)
             } else if let (true, Ok(number)) = (
                 matches!(
                     field.key,
-                    "port" | "engineEdition" | "clockOffsetMs" | "retries" | "osError"
+                    "port"
+                        | "engineEdition"
+                        | "clockOffsetMs"
+                        | "retries"
+                        | "osError"
+                        | "certificateExpiresInDays"
                 ),
                 values[0].parse::<i64>(),
             ) {
@@ -1965,9 +2164,20 @@ mod tests {
                 .join(&separator),
                 "{locale}"
             );
+            assert_eq!(check_text(&session, None, &mut r, locale), "", "{locale}");
+            let skewed = check(
+                CheckId::SessionValidation,
+                Coverage::Passed,
+                1,
+                vec![Field::plain("clockOffsetMs", "400000")],
+            );
             assert_eq!(
-                check_text(&session, None, &mut r, locale),
-                tr(locale, "diagnose.detail.clock_offset", &[("offset", &"12")]),
+                check_text(&skewed, None, &mut r, locale),
+                tr(
+                    locale,
+                    "diagnose.detail.clock_offset",
+                    &[("offset", &"400000")]
+                ),
                 "{locale}"
             );
         }
@@ -2032,17 +2242,23 @@ mod tests {
     }
 
     #[test]
-    fn connection_client_names_the_authoritative_driver_path() {
+    fn the_json_report_omits_what_the_specification_does_not_ask_for() {
+        let value: serde_json::Value =
+            serde_json::from_str(&json_in(&passing_report(), "v", "en-US").unwrap()).unwrap();
+        assert!(value.get("coverageMatrixVersion").is_none());
+        assert!(value["sqlcmd"].get("platform").is_none());
+        assert!(value["client"].get("connectionClient").is_none());
+        assert!(value["target"].get("authentication").is_none());
+    }
+
+    #[test]
+    fn the_client_line_names_the_sqlcmd_version_when_known() {
         let mut report = passing_report();
-        let document: serde_json::Value =
-            serde_json::from_str(&json_in(&report, "v", "en-US").unwrap()).unwrap();
-        assert_eq!(document["client"]["connectionClient"], "mssql-tds");
-        report.request.driver = Some(crate::diagnostics::driver::DriverHook::new(|_, _| {
-            unreachable!("rendering does not connect")
-        }));
-        let document: serde_json::Value =
-            serde_json::from_str(&json_in(&report, "v", "en-US").unwrap()).unwrap();
-        assert_eq!(document["client"]["connectionClient"], "odbc");
+        assert!(!text_in(&report, "en-US").contains("; sqlcmd "));
+        report.sqlcmd_version = Some("18.7.0002.1".to_string());
+        let text = text_in(&report, "en-US");
+        let client = text.lines().find(|l| l.starts_with("Client:")).unwrap();
+        assert!(client.ends_with("; sqlcmd 18.7.0002.1"), "{client}");
     }
 
     fn passing_report() -> Report {
@@ -2083,6 +2299,7 @@ mod tests {
             phase(Stage::Login, 130),
         ];
         Report {
+            sqlcmd_version: None,
             request,
             start_unix_ms: 1_791_000_000_123,
             duration_ms: 170,
@@ -2353,11 +2570,7 @@ mod tests {
             .lines()
             .find(|line| line.starts_with("Client: "))
             .unwrap_or_default();
-        let limit = format!(
-            "; time limit {} s per step (-l), 2 s for SQL Server Browser",
-            report.request.login_timeout_seconds
-        );
-        assert!(client.ends_with(&limit), "{full}");
+        assert!(!client.contains("time limit"), "{full}");
         let text = full.replacen(&format!("{client}\n"), "", 1);
         let expected = "\
 Diagnostic output may contain unobfuscated server names, host names, and IP addresses. Review the output before sharing it.
@@ -2377,7 +2590,7 @@ Database and user names are shown as labels (database-1, user-1); --local-detail
 Outcome:   passed (exit code 0: every check at the requested depth passed)
 Execution: completed; deepest phase evaluated: Session validation
 Login:     SqlPassword succeeded
-Server:    SQL Server 17.0.4085 (DB01), database database-1, encrypted, sqlServer
+Server:    SQL Server 17.0.4085 (DB01), database database-1, encrypted
 
 Limitations:
   - A limitation.
@@ -2704,9 +2917,9 @@ Limitations:
         let mut report = passing_report();
         report.server.as_mut().unwrap().encrypted = Some(false);
         for (negotiated, expected) in [
-            (Some("off"), ", not encrypted, "),
-            (Some("loginOnly"), ", only the login encrypted, "),
-            (None, ", not encrypted after login, "),
+            (Some("off"), ", not encrypted"),
+            (Some("loginOnly"), ", only the login encrypted"),
+            (None, ", not encrypted after login"),
         ] {
             let attempt = report
                 .checks
@@ -2719,7 +2932,7 @@ Limitations:
             }
             let text = text(&report);
             let server = text.lines().find(|l| l.starts_with("Server:")).unwrap();
-            assert!(server.contains(expected), "{negotiated:?}: {server}");
+            assert!(server.ends_with(expected), "{negotiated:?}: {server}");
         }
     }
 
@@ -2731,10 +2944,7 @@ Limitations:
         report.server.as_mut().unwrap().encrypted = None;
         let text = text(&report);
         let server = text.lines().find(|l| l.starts_with("Server:")).unwrap();
-        assert!(
-            server.ends_with("(DB01), database database-1, sqlServer"),
-            "{server}"
-        );
+        assert!(server.ends_with("(DB01), database database-1"), "{server}");
         let value: serde_json::Value = serde_json::from_str(&json(&report, "v").unwrap()).unwrap();
         assert!(value["server"].get("encrypted").is_none(), "{value:#}");
     }
@@ -3351,10 +3561,6 @@ Limitations:
             }
         }
         let json = json(&report, "v").unwrap();
-        assert!(
-            json.contains("\"coverageMatrixVersion\": \"1.5\""),
-            "{json}"
-        );
         assert!(
             json.contains("\"status\": \"passed\", \"durationMs\": 2, \"deadlineMs\": 8000,"),
             "{json}"
