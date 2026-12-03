@@ -18436,6 +18436,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let mut client = create_test_client();
         client.transport.close_transport().await.unwrap();
+        client.expire_liveness_check_for_test();
         client.recovery_context.session_recovery_negotiated = true;
         let context = client.recovery_context.client_context.as_mut().unwrap();
         context
