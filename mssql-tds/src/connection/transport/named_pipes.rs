@@ -38,6 +38,10 @@ const LOCAL_IPV6_LOOPBACK: &str = "::1";
 /// which often fails with "Access is denied"; `\\.\pipe\...` connects
 /// through the local IPC namespace instead. A path that is not
 /// `\\machine\...` is kept as listed.
+///
+/// Like SNI, `server` goes in as given: an IPv6 address is not rewritten
+/// as a UNC host (`2001-db8--1.ipv6-literal.net`), and Windows does not open
+/// a pipe named `\\2001:db8::1\pipe\...`, for this client or for ODBC.
 pub(crate) fn pipe_on_server(listed: &str, server: &str) -> String {
     let Some(rest) = listed
         .strip_prefix(r"\\")
@@ -270,6 +274,21 @@ mod tests {
         assert_eq!(
             pipe_on_server(r"\\.\pipe\custom\path", "db01"),
             r"\\db01\pipe\custom\path"
+        );
+    }
+
+    /// An IPv6 address goes into the pipe's UNC path as given, as SNI's
+    /// `ParseSsrpString` puts it (`\\%s%hs`), not as a UNC IPv6 literal:
+    /// neither client can open that pipe.
+    #[test]
+    fn an_ipv6_server_goes_into_the_pipe_path_as_given_as_sni_does() {
+        assert_eq!(
+            pipe_on_server(r"\\SQL01\pipe\custom\path", "2001:db8::1"),
+            r"\\2001:db8::1\pipe\custom\path"
+        );
+        assert_eq!(
+            pipe_on_server(LISTED, "fe80::1%4"),
+            r"\\fe80::1%4\pipe\MSSQL$INST\sql\query"
         );
     }
 

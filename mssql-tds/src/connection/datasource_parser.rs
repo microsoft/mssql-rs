@@ -1114,6 +1114,17 @@ mod tests {
         assert_eq!(parsed.server_name, "fe80::1");
     }
 
+    /// `np:` with an unbracketed IPv6 address and an instance, as SNI parses
+    /// it: the instance's pipe is then opened on that address as given.
+    #[test]
+    #[cfg(windows)]
+    fn an_np_prefixed_ipv6_named_instance_keeps_its_address() {
+        let parsed = ParsedDataSource::parse(r"np:2001:db8::1\INST", false).unwrap();
+        assert_eq!(parsed.protocol_name, "np");
+        assert_eq!(parsed.server_name, "2001:db8::1");
+        assert_eq!(parsed.instance_name, "INST");
+    }
+
     #[test]
     fn test_reserved_instance_name() {
         // "MSSQLSERVER" is reserved
