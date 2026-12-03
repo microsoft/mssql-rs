@@ -6,7 +6,9 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 
 class VectorTest : public ODBCTest {
 protected:
@@ -18,9 +20,16 @@ protected:
         ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc_), SQL_HANDLE_ENV, env_);
         auto connstr = ODBCTestUtils::BuildConnectionString();
         connstr += ODBCTestUtils::ToSqlTStr(";VectorTypeSupport=v2;");
-        ASSERT_SQL_OK(SQLDriverConnect(dbc_, nullptr, const_cast<SQLTCHAR*>(connstr.c_str()),
-                                       SQL_NTS, nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT),
-                      SQL_HANDLE_DBC, dbc_);
+        SQLRETURN rc = SQLDriverConnect(dbc_, nullptr, const_cast<SQLTCHAR*>(connstr.c_str()),
+                                        SQL_NTS, nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT);
+        const char* target = std::getenv("ODBC_TEST_TARGET");
+        if (rc == SQL_ERROR && target && std::string(target) == "msodbcsql") {
+            // msodbcsql added VectorTypeSupport in 18.7.1.1; an older pinned
+            // reference rejects the keyword, so it has no vector leg to compare.
+            GTEST_SKIP() << "Reference msodbcsql predates VectorTypeSupport: "
+                         << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc_);
+        }
+        ASSERT_SQL_OK(rc, SQL_HANDLE_DBC, dbc_);
         ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, dbc_, &stmt_), SQL_HANDLE_DBC, dbc_);
         SQLCHAR version[32] = {};
         ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
