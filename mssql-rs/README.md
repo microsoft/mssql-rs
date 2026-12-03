@@ -200,13 +200,15 @@ require a credential SDK. Keep TLS certificate validation enabled in production.
 
 To set separate network and login budgets, use
 `cfg.connect_timeout(5).login_timeout(Some(20))`. The first value limits each
-TCP connect attempt; the second covers the entire login, including token
-acquisition. Both default to 15 seconds. `connect_timeout(0)` restores the
+TCP connect attempt; the second bounds connection attempts, retries, TLS and
+authentication, including token acquisition. It does not interrupt SQL Browser
+instance discovery or LocalDB startup. Both timeouts default to 15 seconds.
+`connect_timeout(0)` restores the
 per-attempt default without changing the login deadline. `login_timeout(None)`
 restores the default login deadline; `login_timeout(Some(0))` disables only
-that deadline. The native retry
-settings are available through `connect_retry_count` and
-`connect_retry_interval` (seconds). Set the count to `0` to disable retries.
+that deadline. `connect_retry_interval` sets the delay in seconds between
+retries. `connect_retry_count` controls both initial login retries and recovery
+after an idle connection failure; setting it to `0` disables both.
 
 ### Integrated authentication (`AuthMethod::Integrated`) — Linux / macOS
 
