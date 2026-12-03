@@ -644,6 +644,7 @@ pub(crate) struct TvpColumnOverrides {
     pub(crate) ipd_octet_length: Option<SqlLen>,
     pub(crate) ipd_name: Option<Arc<String>>,
     pub(crate) ipd_vector_dimension: Option<u16>,
+    pub(crate) app_vector_dimension: Option<u16>,
 }
 
 impl DescHandle {
@@ -1070,6 +1071,9 @@ impl DescHandle {
                     if let Some(dimension) = lengths.ipd_vector_dimension {
                         target.ipd_vector_dimension = Some(dimension);
                     }
+                    if let Some(dimension) = lengths.app_vector_dimension {
+                        target.app_vector_dimension = Some(dimension);
+                    }
                 }
                 updated = true;
             }
@@ -1149,8 +1153,13 @@ impl DescHandle {
                     if let Some(dimension) = lengths.ipd_vector_dimension {
                         record.vector_dimension = dimension;
                     }
-                } else if let Some(length) = lengths.app_length {
-                    record.length = length;
+                } else {
+                    if let Some(length) = lengths.app_length {
+                        record.length = length;
+                    }
+                    if let Some(dimension) = lengths.app_vector_dimension {
+                        record.vector_dimension = dimension;
+                    }
                 }
             }
             let current = (count, record);

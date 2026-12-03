@@ -284,10 +284,18 @@ fn sql_set_desc_field_w_safe(
                     ipd_name: Some(std::sync::Arc::new(String::new())),
                     ..Default::default()
                 }),
-                (SQL_CA_SS_VECTOR_DIMENSION, false) => {
-                    Some(crate::handles::desc::TvpColumnOverrides {
-                        ipd_vector_dimension: u16::try_from(value_ptr as usize).ok(),
-                        ..Default::default()
+                (SQL_CA_SS_VECTOR_DIMENSION, is_application) => {
+                    let dimension = u16::try_from(value_ptr as usize).ok();
+                    Some(if is_application {
+                        crate::handles::desc::TvpColumnOverrides {
+                            app_vector_dimension: dimension,
+                            ..Default::default()
+                        }
+                    } else {
+                        crate::handles::desc::TvpColumnOverrides {
+                            ipd_vector_dimension: dimension,
+                            ..Default::default()
+                        }
                     })
                 }
                 _ => None,
@@ -493,7 +501,17 @@ fn sql_set_desc_field_w_safe(
                                 binding.parameter_value_ptr = std::ptr::null_mut();
                             }
                         }
-                        _ => unreachable!(),
+                        // The value lives in the column override; like msodbcsql's
+                        // AD setter (`sqlcdesc.cpp:4252`), the write unbinds.
+                        SQL_CA_SS_VECTOR_DIMENSION => {
+                            binding.parameter_value_ptr = std::ptr::null_mut();
+                        }
+                        other => {
+                            error!(
+                                field = other,
+                                "SQLSetDescFieldW: focused application field has no update"
+                            );
+                        }
                     }
                 },
             );
@@ -2997,6 +3015,61 @@ mod tests {
                 .unwrap()
                 .app_length,
             Some(20)
+        );
+    }
+
+    #[test]
+    fn focused_apd_vector_dimension_is_stored_and_unbinds_without_poisoning() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_CA_SS_VECTOR_DIMENSION};
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.inner.lock().unwrap().vendor_attrs.store_param_focus(1);
+        let set = |field: SqlSmallInt, value: usize| unsafe {
+            sql_set_desc_field_w(h.apd(), 1, field, value as SqlPointer, 0)
+        };
+        assert_eq!(
+            set(SQL_DESC_CONCISE_TYPE, SQL_C_SS_VECTOR as usize),
+            SQL_SUCCESS
+        );
+        assert_eq!(set(SQL_DESC_DATA_PTR, 0x1000), SQL_SUCCESS);
+        assert_eq!(
+            set(SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt, 6),
+            SQL_SUCCESS
+        );
+
+        let mut dimension: SqlSmallInt = -1;
+        assert_eq!(
+            unsafe {
+                crate::api::get_desc_field::sql_get_desc_field_w(
+                    h.apd(),
+                    1,
+                    SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                    (&raw mut dimension).cast(),
+                    0,
+                    ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(dimension, 6);
+        let mut data: SqlPointer = 1usize as SqlPointer;
+        assert_eq!(
+            unsafe {
+                crate::api::get_desc_field::sql_get_desc_field_w(
+                    h.apd(),
+                    1,
+                    SQL_DESC_DATA_PTR,
+                    (&raw mut data).cast(),
+                    0,
+                    ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert!(data.is_null(), "a dimension write unbinds the column");
+        assert!(
+            stmt.inner.lock().is_ok(),
+            "the statement lock must not be poisoned"
         );
     }
 
