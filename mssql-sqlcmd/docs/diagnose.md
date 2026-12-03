@@ -319,9 +319,10 @@ within one run only, in the text and JSON report alike, and in error text
 where they appear as whole words. `--local-detail` shows them as they are
 (JSON `localDetail: true`). Text sqlcmd cannot classify, such as error
 messages, is flagged for review before sharing (`errors[].message` and
-`errors[].text` in `reviewBeforeSharing`), with or without local detail. No
-check reports certificate subject or SAN names or file paths; they would be
-labelled the same way. The password is never part of the report.
+`errors[].text` in `reviewBeforeSharing`), with or without local detail.
+Certificate subject and SAN names and file paths (`AttachDBFileName`,
+`ServerCertificate`) are labelled the same way (`certificate-1`, `file-1`).
+The password is never part of the report.
 
 For transport evidence, `mssql-tds` makes one diagnostic connection attempt,
 through its diagnostic entry point (`TdsConnectionProvider::diagnose_client`):
