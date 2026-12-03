@@ -153,11 +153,8 @@ impl Target {
         if let Some(cert_path) = &self.server_certificate_path {
             info!("Validating server certificate using: {cert_path:?}");
 
-            let leaf = verifier
-                .take_leaf()
-                .ok_or(AttemptError::Rejected(Error::NoServerCertificate))?;
-            // Recorded before the comparison, so a mismatch has it. Disabled
-            // unless something listens.
+            // Opened before the certificate is fetched, so one that cannot
+            // be is recorded as unread. Disabled unless something listens.
             let stage = connect_stage::certificate_stage(
                 &self.host_name,
                 connect_stage::CertificateChecks {
@@ -166,6 +163,11 @@ impl Target {
                     pinned: true,
                 },
             );
+            let leaf = verifier.take_leaf().ok_or_else(|| {
+                stage.record_unreadable();
+                AttemptError::Rejected(Error::NoServerCertificate)
+            })?;
+            // Recorded before the comparison, so a mismatch has it.
             stage.record(&leaf);
             certificate_validator::validate_server_certificate(cert_path, &leaf)
                 .map_err(AttemptError::Rejected)?;

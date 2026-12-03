@@ -15662,8 +15662,14 @@ pub(crate) mod tests {
     #[test]
     fn a_strict_driver_success_reuses_the_preliminary_certificate() {
         // Over a pipe or shared memory the TCP path is not sqlcmd's path: its
-        // certificate does not count.
-        for (transport, reused) in [("TCP", true), ("Named pipe", false)] {
+        // certificate does not count. Below the session validation depth the
+        // driver reports no transport, and the preliminary attempt's decides.
+        for (depth, transport, pipe_preliminary, reused) in [
+            (Depth::SessionValidation, Some("TCP"), false, true),
+            (Depth::SessionValidation, Some("Named pipe"), false, false),
+            (Depth::ConnectionAttempt, None, false, true),
+            (Depth::ConnectionAttempt, None, true, false),
+        ] {
             let now = unix_ms_now() / 1000;
             let (not_before, not_after) =
                 ((now - 86_400).to_string(), (now + 86_400 * 100).to_string());
@@ -15671,45 +15677,58 @@ pub(crate) mod tests {
             // queue.
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port().to_string();
-            let stages = Stages::new()
-                .add(
-                    Stage::Dns,
+            let transport_stages = if pipe_preliminary {
+                Stages::new().add(
+                    Stage::Pipe,
                     Some(true),
                     0,
-                    1,
-                    &[(cs::HOST, "127.0.0.1"), (cs::ADDRESSES, "127.0.0.1")],
-                )
-                .add(
-                    Stage::Tcp,
-                    Some(true),
-                    1,
                     5,
                     &[
-                        (cs::ADDRESS, "127.0.0.1"),
-                        (cs::PORT, port.as_str()),
-                        (cs::INCLUDES_TLS, "true"),
+                        (cs::KIND, cs::KIND_NAMED_PIPE),
+                        (cs::PIPE_PATH, r"\\db01\pipe\sql\query"),
                     ],
                 )
-                .add(
-                    Stage::Certificate,
-                    Some(true),
-                    4,
-                    4,
-                    &[
-                        (cs::NOT_BEFORE, not_before.as_str()),
-                        (cs::NOT_AFTER, not_after.as_str()),
-                        (cs::EXPECTED_NAME, "127.0.0.1"),
-                        (cs::NAME_MATCHES, "true"),
-                        (cs::CHAIN_VALIDATED, "true"),
-                        (cs::NAME_VALIDATED, "true"),
-                    ],
-                );
-            let mut input = request(&format!("tcp:127.0.0.1,{port}"), Depth::SessionValidation);
+            } else {
+                Stages::new()
+                    .add(
+                        Stage::Dns,
+                        Some(true),
+                        0,
+                        1,
+                        &[(cs::HOST, "127.0.0.1"), (cs::ADDRESSES, "127.0.0.1")],
+                    )
+                    .add(
+                        Stage::Tcp,
+                        Some(true),
+                        1,
+                        5,
+                        &[
+                            (cs::ADDRESS, "127.0.0.1"),
+                            (cs::PORT, port.as_str()),
+                            (cs::INCLUDES_TLS, "true"),
+                        ],
+                    )
+            };
+            let stages = transport_stages.add(
+                Stage::Certificate,
+                Some(true),
+                4,
+                4,
+                &[
+                    (cs::NOT_BEFORE, not_before.as_str()),
+                    (cs::NOT_AFTER, not_after.as_str()),
+                    (cs::EXPECTED_NAME, "127.0.0.1"),
+                    (cs::NAME_MATCHES, "true"),
+                    (cs::CHAIN_VALIDATED, "true"),
+                    (cs::NAME_VALIDATED, "true"),
+                ],
+            );
+            let mut input = request(&format!("tcp:127.0.0.1,{port}"), depth);
             input.authentication = sql_login();
             input.encrypt = Encrypt::Strict;
             let (hook, calls) = fake_driver(driver::DriverOutcome {
                 connected: true,
-                row: driver_row(transport),
+                row: transport.map(driver_row).unwrap_or_default(),
                 ..driver::DriverOutcome::default()
             });
             input.driver = Some(hook.clone());
@@ -15736,12 +15755,12 @@ pub(crate) mod tests {
             assert_eq!(
                 attempt.field("certificateValidity"),
                 reused.then_some("valid"),
-                "{transport}: {attempt:#?}"
+                "{depth:?} {transport:?} pipe={pipe_preliminary}: {attempt:#?}"
             );
             listener.set_nonblocking(true).unwrap();
             assert!(
                 matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
-                "{transport}: no second handshake was made"
+                "{depth:?} {transport:?} pipe={pipe_preliminary}: no second handshake was made"
             );
         }
     }
