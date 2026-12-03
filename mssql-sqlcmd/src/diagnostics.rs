@@ -4335,6 +4335,39 @@ impl Diagnosis {
         let steps = self.recorder.steps();
         let all: Vec<&Step> = steps.iter().collect();
         self.certificate_from_steps(index, &all);
+        self.phases_from_steps(index, &all);
+    }
+
+    /// Adds the pre-login and TLS times the diagnostic client measured in its
+    /// own handshake (`all`) to the driver's connection attempt check, `index`:
+    /// not the driver's own phase times, which it does not expose, and not a
+    /// login, which the client does not make. Only when both completed, and
+    /// not after a redirect, whose connection this is not.
+    fn phases_from_steps(&mut self, index: usize, all: &[&Step]) {
+        if !self.checks[index].subphases.is_empty()
+            || self.checks[index].field("redirected").is_some()
+        {
+            return;
+        }
+        let from = transports(all).last().and_then(Transport::started);
+        let mut phases: Vec<Step> = all
+            .iter()
+            .filter(|s| matches!(s.stage, Stage::Prelogin | Stage::Tls))
+            .filter(|s| from.is_none_or(|f| s.started >= f))
+            .map(|s| (*s).clone())
+            .collect();
+        let both = [Stage::Prelogin, Stage::Tls]
+            .iter()
+            .all(|stage| phases.iter().any(|s| s.stage == *stage));
+        if !both || phases.iter().any(|s| s.ok != Some(true)) {
+            return;
+        }
+        phases.sort_by_key(|s| s.ended);
+        let check = &mut self.checks[index];
+        check.subphases = phases;
+        check
+            .fields
+            .push(Field::plain("phasesFrom", "diagnosticClient"));
     }
 
     /// Adds the certificate the diagnostic client's handshake recorded (`all`)
@@ -15776,11 +15809,16 @@ pub(crate) mod tests {
                 attempt.fields.push(Field::plain("redirected", "true"));
             }
             diagnosis.checks.push(attempt);
-            diagnosis.certificate_from_steps(0, &stages.list.iter().collect::<Vec<_>>());
+            let all = stages.list.iter().collect::<Vec<_>>();
+            diagnosis.certificate_from_steps(0, &all);
+            diagnosis.phases_from_steps(0, &all);
             diagnosis
         };
         let seen = handshake(true, false);
         let check = &seen.checks[0];
+        let phases: Vec<_> = check.subphases.iter().map(|s| s.stage).collect();
+        assert_eq!(phases, [Stage::Prelogin, Stage::Tls]);
+        assert_eq!(check.field("phasesFrom"), Some("diagnosticClient"));
         assert_eq!(check.field("certificateValidity"), Some("valid"));
         assert_eq!(check.field("certificateNameMatches"), Some("true"));
         assert!(
@@ -15799,6 +15837,7 @@ pub(crate) mod tests {
         // certificate is the gateway's and is not attached.
         let redirected = handshake(true, true);
         assert_eq!(redirected.checks[0].field("certificateValidity"), None);
+        assert!(redirected.checks[0].subphases.is_empty());
     }
 
     /// The handshake after a driver success never logs in: against a server
@@ -15819,6 +15858,8 @@ pub(crate) mod tests {
         assert_eq!(report.outcome, DiagnosticOutcome::Passed, "{report:#?}");
         let attempt = checked(&report, CheckId::ConnectionAttempt);
         assert_eq!(attempt.field("certificateValidity"), None);
+        // No TLS to time, so no phases are claimed.
+        assert!(attempt.subphases.is_empty());
         std::thread::sleep(Duration::from_millis(300));
         let store = server.store.blocking_lock();
         // One connection reached pre-login, the handshake's, and none logged in.

@@ -19,7 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   `DiagnosticStop::Tls` diagnostic stop (after the TLS handshake, before
   login), as trace fields and a diagnostic option only; no connection
   behavior changes. sqlcmd uses that stop for one extra handshake after its
-  own driver connected, to report the certificate. The C request struct gains appended fields
+  own driver connected, to report the certificate and the pre-login and TLS times. The C request struct gains appended fields
   (AB#49439, AB#49441, AB#50978).
 
 - `mssql-tds`: `SecurityContextProvider` trait and

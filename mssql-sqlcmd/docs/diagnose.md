@@ -151,7 +151,11 @@ driver success has none. A server that does not encrypt has no certificate to re
 Strict connection over TCP reports the certificate only when it is pinned
 (`ServerCertificate`),
 and when the driver connects over a named pipe or shared memory none is
-reported, since the TCP path is not its path. The extra connection is evidence
+reported, since the TCP path is not its path. The same extra connection supplies
+the connection attempt's pre-login and TLS times (`phasesFrom` is
+`diagnosticClient`, marking them as the client's measurement, not the driver's);
+they are omitted when the handshake did not complete, after a redirect, and with
+Strict encryption, where no extra connection is made. The extra connection is evidence
 beyond the driver's own attempt (spec FR-065, pending approval under 49434).
 ODBC error-chain entries retain nonzero signed native codes as `nativeError`;
 `number` remains the unsigned SQL Server number when available. The clock
