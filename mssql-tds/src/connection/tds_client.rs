@@ -579,6 +579,9 @@ struct StreamedWriteContext {
     /// Row position when the open parameter is a table-valued parameter. The
     /// PLP fields above then describe its open cell, if any.
     table: Option<Box<streamed_tvp::StreamedTableCursor>>,
+    /// The RPC is paused before a data-at-execution value that the ODBC layer
+    /// must convert from its collected chunks before serialization.
+    awaiting_deferred: bool,
 }
 
 #[derive(Debug)]
@@ -2847,6 +2850,15 @@ impl TdsClient {
             }
         }
 
+        if trailing
+            .front()
+            .is_some_and(RpcParameter::is_deferred_data_at_exec)
+        {
+            return Err(UsageError(
+                "The first data-at-execution parameter cannot be deferred.".to_string(),
+            ));
+        }
+
         Ok(StreamedParams { leading, trailing })
     }
 
@@ -2917,6 +2929,7 @@ impl TdsClient {
             timeout_sec,
             prepared: None,
             table: streamed_tvp::StreamedTableCursor::open(first),
+            awaiting_deferred: false,
         }));
 
         Ok(StreamedParamStatus::NeedData {
@@ -2990,6 +3003,7 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            awaiting_deferred,
         } = *ctx;
         self.remaining_request_timeout = timeout_sec.map(|s| Duration::from_secs(u64::from(s)));
 
@@ -3011,6 +3025,7 @@ impl TdsClient {
                     timeout_sec,
                     prepared,
                     table,
+                    awaiting_deferred,
                 }));
             return Err(UsageError(
                 "write_streamed_chunk called after the parameter was marked NULL.".to_string(),
@@ -3034,6 +3049,7 @@ impl TdsClient {
                     timeout_sec,
                     prepared,
                     table,
+                    awaiting_deferred,
                 }));
             return Ok(());
         }
@@ -3064,6 +3080,7 @@ impl TdsClient {
                         timeout_sec,
                         prepared,
                         table,
+                        awaiting_deferred,
                     }));
                 return Ok(());
             }
@@ -3124,6 +3141,7 @@ impl TdsClient {
                         timeout_sec,
                         prepared,
                         table,
+                        awaiting_deferred,
                     }));
                 Ok(())
             }
@@ -3495,7 +3513,28 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            awaiting_deferred,
         } = *ctx;
+
+        if awaiting_deferred {
+            self.streamed_write_state =
+                StreamedWriteState::Active(Box::new(StreamedWriteContext {
+                    message,
+                    pending,
+                    db_collation,
+                    value_binding,
+                    value_opened,
+                    xml_bom_state,
+                    null_signaled: false,
+                    timeout_sec,
+                    prepared,
+                    table,
+                    awaiting_deferred,
+                }));
+            return Err(UsageError(
+                "write_streamed_null cannot replace a deferred streamed parameter.".to_string(),
+            ));
+        }
 
         if value_opened || xml_bom_state.has_pending_bytes() {
             // Data was already supplied, so the value cannot become NULL. Re-park
@@ -3512,6 +3551,7 @@ impl TdsClient {
                     timeout_sec,
                     prepared,
                     table,
+                    awaiting_deferred,
                 }));
             return Err(UsageError(
                 "write_streamed_null called after value chunks were already written.".to_string(),
@@ -3529,6 +3569,7 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            awaiting_deferred,
         }));
         Ok(())
     }
@@ -3558,7 +3599,18 @@ impl TdsClient {
     /// Returns a usage error if no streamed parameter is currently open or a
     /// streamed table is mid-row, or an I/O error if sending fails.
     pub async fn end_streamed_param(&mut self) -> TdsResult<StreamedParamStatus> {
-        self.end_streamed_param_inner(None).await
+        self.end_streamed_param_inner(None, None).await
+    }
+
+    /// Supplies a collected value at a deferred point in an open streamed RPC.
+    ///
+    /// The deferred parameter's declaration was written before streaming began;
+    /// this call writes its converted value and resumes the RPC.
+    pub async fn end_streamed_param_with_deferred_value(
+        &mut self,
+        value: RpcParameter,
+    ) -> TdsResult<StreamedParamStatus> {
+        self.end_streamed_param_inner(None, Some(value)).await
     }
 
     /// Closes a parameter opened by [`begin_execute_prepared`](Self::begin_execute_prepared).
@@ -3572,14 +3624,34 @@ impl TdsClient {
         statement: &mut PreparedStatement,
         orphaned: &mut Option<StatementId>,
     ) -> TdsResult<StreamedParamStatus> {
-        self.end_streamed_param_inner(Some((statement, orphaned)))
+        self.end_streamed_param_inner(Some((statement, orphaned)), None)
+            .await
+    }
+
+    /// Closes a deferred value in a prepared streamed RPC and resumes the send.
+    pub async fn end_execute_prepared_param_with_deferred_value(
+        &mut self,
+        statement: &mut PreparedStatement,
+        orphaned: &mut Option<StatementId>,
+        value: RpcParameter,
+    ) -> TdsResult<StreamedParamStatus> {
+        self.end_streamed_param_inner(Some((statement, orphaned)), Some(value))
             .await
     }
 
     async fn end_streamed_param_inner(
         &mut self,
         prepared_target: Option<(&mut PreparedStatement, &mut Option<StatementId>)>,
+        deferred_value: Option<RpcParameter>,
     ) -> TdsResult<StreamedParamStatus> {
+        if let StreamedWriteState::Active(ctx) = &self.streamed_write_state
+            && ctx.awaiting_deferred != deferred_value.is_some()
+        {
+            return Err(UsageError(
+                "A deferred streamed parameter must be closed with its converted value."
+                    .to_string(),
+            ));
+        }
         if let StreamedWriteState::Active(ctx) = &self.streamed_write_state
             && ctx.prepared.is_some() != prepared_target.is_some()
         {
@@ -3619,6 +3691,7 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            awaiting_deferred,
         } = *ctx;
         self.remaining_request_timeout = timeout_sec.map(|s| Duration::from_secs(u64::from(s)));
 
@@ -3628,7 +3701,31 @@ impl TdsClient {
         // streamed one, then either open that one's header or finalize the
         // send. Anything that fails mid-message aborts the whole streamed write.
         let write_outcome = async {
-            if table.is_some() {
+            if awaiting_deferred {
+                let marker = pending.pop_front().ok_or_else(|| {
+                    UsageError("Deferred streamed parameter is missing from the RPC.".to_string())
+                })?;
+                let value = deferred_value.as_ref().ok_or_else(|| {
+                    UsageError("Deferred streamed parameter value is missing.".to_string())
+                })?;
+                if !marker.is_deferred_data_at_exec()
+                    || value.is_data_at_exec()
+                    || marker.name != value.name
+                {
+                    return Err(UsageError(
+                        "Converted value does not match the deferred streamed parameter."
+                            .to_string(),
+                    ));
+                }
+                value
+                    .serialize(
+                        &mut packet_writer,
+                        &db_collation,
+                        value_binding == ValueBinding::ByOrdinal,
+                        &GenericEncoder::new(),
+                    )
+                    .await?;
+            } else if table.is_some() {
                 // The rows are complete (checked above); end the row set.
                 packet_writer.write_byte_async(TVP_END_TOKEN).await?;
             } else if null_signaled {
@@ -3655,6 +3752,14 @@ impl TdsClient {
             }
             let encoder = GenericEncoder::new();
             while let Some(next) = pending.pop_front() {
+                if next.is_deferred_data_at_exec() {
+                    let next_name = next.name.clone().ok_or_else(|| {
+                        UsageError("Deferred streamed parameter has no name.".to_string())
+                    })?;
+                    let next_xml_bom_state = StreamedXmlBomState::for_param(&next);
+                    pending.push_front(next);
+                    return Ok(Some((next_name, next_xml_bom_state, None, true)));
+                }
                 if !next.is_data_at_exec() {
                     write_rpc_value(
                         &next,
@@ -3679,7 +3784,7 @@ impl TdsClient {
                 )
                 .await?;
                 let next_table = streamed_tvp::StreamedTableCursor::open(next);
-                return Ok(Some((next_name, next_xml_bom_state, next_table)));
+                return Ok(Some((next_name, next_xml_bom_state, next_table, false)));
             }
             packet_writer.finalize().await?;
             Ok(None)
@@ -3707,7 +3812,7 @@ impl TdsClient {
             write_outcome.and_then(|next| message.check_cancellation().map(|()| next));
         match write_outcome {
             // Another streamed parameter is now open for data.
-            Ok(Some((next_name, xml_bom_state, table))) => {
+            Ok(Some((next_name, xml_bom_state, table, awaiting_deferred))) => {
                 self.streamed_write_state =
                     StreamedWriteState::Active(Box::new(StreamedWriteContext {
                         message,
@@ -3722,6 +3827,7 @@ impl TdsClient {
                         timeout_sec,
                         prepared,
                         table,
+                        awaiting_deferred,
                     }));
                 Ok(StreamedParamStatus::NeedData {
                     param_name: next_name,
@@ -25886,6 +25992,87 @@ mod tests {
             &payload[v_pos + PLP_UNKNOWN_LEN_BYTES.len()..],
             expected.as_slice()
         );
+    }
+
+    #[tokio::test]
+    async fn streamed_write_resumes_after_deferred_value() {
+        let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+        let deferred = RpcParameter::new(
+            Some("@b".to_string()),
+            StatusFlags::NONE,
+            SqlType::Int(None),
+        )
+        .into_deferred_data_at_exec()
+        .unwrap();
+        let mut declaration = String::new();
+        deferred
+            .write_declaration_entry("@b", &mut declaration)
+            .unwrap();
+        assert_eq!(declaration, "@b int");
+        let status = client
+            .begin_sp_executesql(
+                "SELECT @a, @b".to_string(),
+                vec![streamed_varbinary("@a"), deferred],
+                (),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            &status,
+            StreamedParamStatus::NeedData { param_name } if param_name == "@a"
+        ));
+
+        client.write_streamed_chunk(&[0xAA, 0xBB]).await.unwrap();
+        assert!(matches!(
+            client.end_streamed_param().await.unwrap(),
+            StreamedParamStatus::NeedData { param_name } if param_name == "@b"
+        ));
+        assert!(matches!(
+            client
+                .end_streamed_param_with_deferred_value(RpcParameter::new(
+                    Some("@b".to_string()),
+                    StatusFlags::NONE,
+                    SqlType::Int(Some(123)),
+                ))
+                .await
+                .unwrap(),
+            StreamedParamStatus::Complete(_)
+        ));
+
+        let payload = reassemble_sent(&sent.lock().unwrap());
+        let streamed_name = utf16le("@a");
+        let deferred_name = utf16le("@b");
+        let streamed_pos = find_last(&payload, &streamed_name).unwrap();
+        let deferred_pos = find_last(&payload, &deferred_name).unwrap();
+        assert!(streamed_pos < deferred_pos);
+        assert!(
+            payload
+                .windows(utf16le("int").len())
+                .any(|window| window == utf16le("int")),
+            "deferred declaration uses its template's SQL type"
+        );
+        assert!(
+            payload
+                .windows(123i32.to_le_bytes().len())
+                .any(|window| window == 123i32.to_le_bytes()),
+            "the supplied value is serialized after the streamed parameter"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_value_cannot_start_streamed_rpc() {
+        let (mut client, _sent) = create_capturing_client(Vec::new());
+        let deferred = RpcParameter::new(
+            Some("@b".to_string()),
+            StatusFlags::NONE,
+            SqlType::Int(None),
+        )
+        .into_deferred_data_at_exec()
+        .unwrap();
+        let result = client
+            .begin_sp_executesql("SELECT @b".to_string(), vec![deferred], ())
+            .await;
+        assert!(result.is_err());
     }
 
     /// After `begin_sp_executesql` parks the message, the streamed state must

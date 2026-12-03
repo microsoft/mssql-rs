@@ -469,6 +469,22 @@ fn sql_param_data_operation(
         return run_deferred_execute(dbc, stmt, statement_handle);
     }
 
+    let interleaved_buffered = {
+        let Ok(stmt_state) = stmt.inner.lock() else {
+            error!("SQLParamData: stmt mutex poisoned checking buffered stream boundary");
+            return SQL_ERROR;
+        };
+        stmt_state.dae.as_ref().is_some_and(|dae| {
+            dae.streaming_buffered
+                && dae.current_param().is_some_and(|param| {
+                    param.target == DaeTarget::Parameter && param.is_buffered()
+                })
+        })
+    };
+    if interleaved_buffered {
+        return close_interleaved_buffered_param(dbc, stmt, statement_handle, value_ptr_ptr);
+    }
+
     // ── Streaming: the RPC is open ──────────────────────────────────────────
     // A TVP row count or a collected cell closes without a chunk tail; a
     // streamed TVP cell closes inside its still-open table.
@@ -609,7 +625,7 @@ fn sql_param_data_operation(
         );
     }
 
-    match end_open_param(dbc, stmt, statement_handle, client, true) {
+    match end_open_param(dbc, stmt, statement_handle, client, true, None) {
         CloseOutcome::NextOpen => {
             super::dae_tvp::drive_streaming(dbc, stmt, statement_handle, value_ptr_ptr, Vec::new())
         }
@@ -627,6 +643,91 @@ pub(super) enum CloseOutcome {
     Finished(SqlReturn),
 }
 
+fn close_interleaved_buffered_param(
+    dbc: &crate::handles::DbcHandle,
+    stmt: &StmtHandle,
+    statement_handle: SqlHandle,
+    value_ptr_ptr: *mut SqlPointer,
+) -> SqlReturn {
+    let (mut client, param, bytes, is_null) = {
+        let Ok(mut stmt_state) = stmt.inner.lock() else {
+            error!("SQLParamData: stmt mutex poisoned closing buffered stream parameter");
+            return SQL_ERROR;
+        };
+        let Some(dae) = stmt_state.dae.as_mut() else {
+            error!("SQLParamData: DAE sequence vanished closing buffered stream parameter");
+            return SQL_ERROR;
+        };
+        let Some(client) = dae.checkout_client() else {
+            error!("SQLParamData: DAE client is unavailable at buffered stream boundary");
+            post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
+            return SQL_ERROR;
+        };
+        let Some(param) = dae.current_param().cloned() else {
+            error!("SQLParamData: buffered stream parameter is missing");
+            dae.return_client(client);
+            return SQL_ERROR;
+        };
+        let bytes = std::mem::take(&mut dae.progress.buffer);
+        let is_null = dae.progress.is_null;
+        (client, param, bytes, is_null)
+    };
+
+    let converted = crate::conversion::param_convert::buffered_dae_to_rpc(
+        super::exec_common::parameter_name(param.bound_index),
+        &param.binding,
+        param.udt_names.as_deref(),
+        &bytes,
+        is_null,
+        param.long_as_max,
+    );
+    let (value, outcome) = match converted {
+        Ok(converted) => converted,
+        Err(source) => {
+            let error = super::exec_common::ParamRowBuildError::Conversion {
+                parameter: param.bound_index + 1,
+                source,
+            };
+            dbc.runtime.block_on(client.cancel_streamed_write());
+            if let Ok(mut stmt_state) = stmt.inner.lock() {
+                let parked = stmt_state.take_dae();
+                debug_assert!(parked.is_none(), "the client is checked out by this call");
+                stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
+                free_errors(&mut stmt_state);
+                super::exec_common::post_param_row_build_error(&mut stmt_state, &error, 0);
+            } else {
+                error!("SQLParamData: stmt mutex poisoned reporting buffered conversion failure");
+            }
+            return_client_idle(dbc, statement_handle, client);
+            return SQL_ERROR;
+        }
+    };
+
+    if outcome == crate::conversion::error::ConvOk::Truncated {
+        let Ok(mut stmt_state) = stmt.inner.lock() else {
+            error!("SQLParamData: stmt mutex poisoned recording buffered truncation");
+            dbc.runtime.block_on(client.cancel_streamed_write());
+            return_client_idle(dbc, statement_handle, client);
+            return SQL_ERROR;
+        };
+        let Some(dae) = stmt_state.dae.as_mut() else {
+            error!("SQLParamData: DAE sequence vanished recording buffered truncation");
+            drop(stmt_state);
+            dbc.runtime.block_on(client.cancel_streamed_write());
+            return_client_idle(dbc, statement_handle, client);
+            return SQL_ERROR;
+        };
+        dae.fractional_truncated = true;
+    }
+
+    match end_open_param(dbc, stmt, statement_handle, client, true, Some(value)) {
+        CloseOutcome::NextOpen => {
+            super::dae_tvp::drive_streaming(dbc, stmt, statement_handle, value_ptr_ptr, Vec::new())
+        }
+        CloseOutcome::Finished(rc) => rc,
+    }
+}
+
 /// Closes the streamed parameter the open RPC is writing, using the checked-out
 /// `client`, and writes the values up to the next streamed one. When another
 /// opens, the client goes back on the sequence and `advance` moves the cursor
@@ -637,6 +738,7 @@ pub(super) fn end_open_param(
     statement_handle: SqlHandle,
     mut client: crate::handles::wire::WireLease,
     advance: bool,
+    deferred_value: Option<mssql_tds::message::parameters::rpc_parameters::RpcParameter>,
 ) -> CloseOutcome {
     let (mut prepared, mut orphaned) = {
         let Ok(mut stmt_state) = stmt.inner.lock() else {
@@ -653,11 +755,22 @@ pub(super) fn end_open_param(
         (dae.take_prepared(), dae.take_orphaned())
     };
     let pending = super::ird::clear_for_send(stmt, &client);
-    let end_result = match prepared.as_mut() {
-        Some(plan) => dbc
+    let end_result = match (prepared.as_mut(), deferred_value) {
+        (Some(plan), None) => dbc
             .runtime
             .block_on(client.end_execute_prepared_param(&mut plan.stmt, &mut orphaned)),
-        None => dbc.runtime.block_on(client.end_streamed_param()),
+        (None, Some(value)) => dbc
+            .runtime
+            .block_on(client.end_streamed_param_with_deferred_value(value)),
+        (None, None) => dbc.runtime.block_on(client.end_streamed_param()),
+        (Some(plan), Some(value)) => {
+            dbc.runtime
+                .block_on(client.end_execute_prepared_param_with_deferred_value(
+                    &mut plan.stmt,
+                    &mut orphaned,
+                    value,
+                ))
+        }
     };
     // The send may have completed even when its response failed. Restore the
     // updated ownership before either completion or error tears down DAE.

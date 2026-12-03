@@ -1126,6 +1126,9 @@ pub(crate) struct DaeState {
     /// the execute runs from the last `SQLParamData`, because a buffered
     /// parameter's declaration is not known until its bytes are all in.
     pub(crate) deferred: bool,
+    /// Buffered scalar values that follow an already-open streamed RPC are
+    /// collected and inserted at their declared parameter boundaries.
+    pub(crate) streaming_buffered: bool,
     /// Collected values for buffered parameters as `(bound index, bytes,
     /// is_null)`, in close order.
     pub(crate) buffered: Vec<(usize, Vec<u8>, bool)>,
@@ -1192,6 +1195,7 @@ impl DaeState {
             cursor: None,
             progress: DaeProgress::default(),
             deferred: false,
+            streaming_buffered: false,
             buffered: Vec::new(),
             tvp_cells: Vec::new(),
             tvp_row_counts: BTreeMap::new(),
@@ -1217,6 +1221,11 @@ impl DaeState {
         self.prebuilt = prebuilt;
         self.sql = sql;
         self.timeout_secs = timeout_secs;
+        self
+    }
+
+    pub(crate) fn with_streaming_buffered(mut self) -> Self {
+        self.streaming_buffered = true;
         self
     }
 
@@ -1678,6 +1687,7 @@ impl DaeState {
             cursor,
             progress: DaeProgress::default(),
             deferred: false,
+            streaming_buffered: false,
             buffered: Vec::new(),
             tvp_cells: Vec::new(),
             tvp_row_counts: BTreeMap::new(),

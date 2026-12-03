@@ -266,9 +266,13 @@ pub(super) fn park_dae_client(
         error!("{op}: stmt mutex poisoned while parking DAE client");
         return SQL_ERROR;
     };
-    stmt_state.dae = Some(
-        DaeState::new(client, prepared, orphaned, dae_params).with_tvp_row_counts(tvp_row_counts),
-    );
+    let streaming_buffered = can_stream_before_buffered(&dae_params);
+    let mut dae =
+        DaeState::new(client, prepared, orphaned, dae_params).with_tvp_row_counts(tvp_row_counts);
+    if streaming_buffered {
+        dae = dae.with_streaming_buffered();
+    }
+    stmt_state.dae = Some(dae);
     if fractional_truncated {
         post_diag(&mut stmt_state, WARN_FRACTIONAL_TRUNCATION);
     }
@@ -1502,12 +1506,56 @@ pub(super) unsafe fn build_named_params_for_row(
         }
     }
 
+    let interleaved_buffered = can_stream_before_buffered(&dae_params);
+    if interleaved_buffered {
+        for dae in &dae_params {
+            if dae.target != DaeTarget::Parameter || !dae.is_buffered() {
+                continue;
+            }
+            let index = dae.bound_index;
+            let template = unsafe {
+                crate::conversion::param_convert::buffered_dae_template(
+                    Some(parameter_name(index)),
+                    &dae.binding,
+                    dae.udt_names.as_deref(),
+                    dae.long_as_max,
+                )
+            }
+            .map_err(|source| ParamRowBuildError::Conversion {
+                parameter: index + 1,
+                source,
+            })?;
+            let Some(slot) = params.get_mut(index) else {
+                return Err(ParamRowBuildError::Unbound {
+                    parameter: index + 1,
+                });
+            };
+            *slot = template;
+        }
+    }
+
     Ok(ParamsWithDae {
         params,
         dae_params,
         tvp_row_counts,
         fractional_truncated,
     })
+}
+
+/// Whether the first DAE token can stream before later buffered scalar values.
+/// Buffered TVP tokens still require the existing fully deferred path.
+pub(super) fn can_stream_before_buffered(dae_params: &[DaeParam]) -> bool {
+    let Some(first) = dae_params.first() else {
+        return false;
+    };
+    first.target == DaeTarget::Parameter
+        && !first.is_buffered()
+        && dae_params
+            .iter()
+            .any(|param| param.target == DaeTarget::Parameter && param.is_buffered())
+        && dae_params
+            .iter()
+            .all(|param| !param.is_buffered() || param.target == DaeTarget::Parameter)
 }
 
 pub(super) fn validate_parameter_focus(state: &mut StmtState, op: &str) -> Result<(), SqlReturn> {
@@ -1662,7 +1710,7 @@ pub(super) fn build_tvp_dae_params(
     Ok(staged)
 }
 
-fn parameter_name(index: usize) -> String {
+pub(super) fn parameter_name(index: usize) -> String {
     format!("@P{}", index + 1)
 }
 
@@ -3842,6 +3890,54 @@ mod tests {
         assert_eq!(dae.dae_params.len(), 1);
         assert_eq!(dae.dae_params[0].bound_index, 1);
         assert_eq!(dae.dae_params[0].expected_len, None);
+    }
+
+    #[test]
+    fn build_named_params_declares_later_buffered_dae_with_its_target_type() {
+        use crate::api::odbc_types::{
+            SQL_C_BINARY, SQL_DATA_AT_EXEC, SQL_INTEGER, SQL_LONGVARBINARY,
+        };
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut streamed_ind: SqlLen = SQL_DATA_AT_EXEC;
+        let mut buffered_ind: SqlLen = SQL_DATA_AT_EXEC;
+        let mut state = stmt.inner.lock().unwrap();
+        state.bound_params.push(snap(BoundParam {
+            input_output_type: SQL_PARAM_INPUT,
+            c_type: SQL_C_BINARY,
+            sql_type: SQL_LONGVARBINARY,
+            column_size: 0,
+            decimal_digits: 0,
+            app_datetime_interval_code: None,
+            sql_datetime_interval_code: None,
+            app_precision: 0,
+            app_scale: 0,
+            parameter_value_ptr: std::ptr::null_mut(),
+            buffer_length: 0,
+            strlen_or_ind_ptr: &mut streamed_ind,
+            octet_length_ptr: &mut streamed_ind,
+        }));
+        state.bound_params.push(snap(BoundParam {
+            input_output_type: SQL_PARAM_INPUT,
+            c_type: SQL_C_CHAR,
+            sql_type: SQL_INTEGER,
+            column_size: 10,
+            decimal_digits: 0,
+            app_datetime_interval_code: None,
+            sql_datetime_interval_code: None,
+            app_precision: 0,
+            app_scale: 0,
+            parameter_value_ptr: std::ptr::null_mut(),
+            buffer_length: 0,
+            strlen_or_ind_ptr: &mut buffered_ind,
+            octet_length_ptr: &mut buffered_ind,
+        }));
+
+        let built = unsafe { build_named_params(&mut state, 2, 0, "test") }.unwrap();
+        assert!(can_stream_before_buffered(&built.dae_params));
+        assert_eq!(built.dae_params.len(), 2);
+        assert_eq!(built.params.len(), 2);
     }
 
     #[test]

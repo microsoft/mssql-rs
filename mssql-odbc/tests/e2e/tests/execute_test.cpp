@@ -219,6 +219,202 @@ ODBC_TEST_F_MODES(PrepareExecuteLiveTest, DataAtExecutionInterleavesWithBoundPar
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
+// Benefits-from-mock-tds: the result proves that both bindings reach the
+// correct SQL parameters, but cannot prove the LOB packets are sent before the
+// later integer is supplied. A mock could assert that wire ordering directly.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
+                  DataAtExecutionStreamsBeforeLaterBufferedParameter,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(20), DATALENGTH(?)) + ':' + "
+                          "CONVERT(VARCHAR(20), ?) AS v"),
+                  SQL_HANDLE_STMT, stmt_);
+
+    std::vector<SQLCHAR> payload(1024 * 1024, 0xAB);
+    SQLCHAR streamed_token = 0;
+    SQLCHAR buffered_token = 0;
+    SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
+    SQLLEN buffered_ind = SQL_DATA_AT_EXEC;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY,
+                                   SQL_LONGVARBINARY, 0, 0, &streamed_token, 0,
+                                   &streamed_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_CHAR,
+                                   SQL_INTEGER, 10, 0, &buffered_token, 0,
+                                   &buffered_ind),
+                  SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    SQLPOINTER value_ptr = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&streamed_token, value_ptr);
+    for (size_t offset = 0; offset < payload.size(); offset += 8192) {
+        const auto count = std::min<size_t>(8192, payload.size() - offset);
+        ASSERT_SQL_OK(SQLPutData(stmt_, payload.data() + offset,
+                                 static_cast<SQLLEN>(count)),
+                      SQL_HANDLE_STMT, stmt_);
+    }
+
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&buffered_token, value_ptr);
+    const char integer[] = "123";
+    ASSERT_SQL_OK(SQLPutData(stmt_, const_cast<char*>(integer), 3),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLParamData(stmt_, &value_ptr), SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("1048576:123", GetColumnChar(1));
+    EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+}
+
+// Benefits-from-mock-tds: the result proves SQLExecDirect binds both values
+// correctly, but cannot prove the earlier LOB streams before the later
+// buffered parameter's payload is available.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
+                  ExecDirectStreamsBeforeLaterBufferedParameter,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> payload(1024 * 1024, 0xAB);
+    SQLCHAR streamed_token = 0;
+    SQLCHAR buffered_token = 0;
+    SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
+    SQLLEN buffered_ind = SQL_DATA_AT_EXEC;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY,
+                                   SQL_LONGVARBINARY, 0, 0, &streamed_token, 0,
+                                   &streamed_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_CHAR,
+                                   SQL_INTEGER, 10, 0, &buffered_token, 0,
+                                   &buffered_ind),
+                  SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_EQ(SQL_NEED_DATA,
+              ExecDirect("SELECT CONVERT(VARCHAR(20), DATALENGTH(?)) + ':' + "
+                         "CONVERT(VARCHAR(20), ?) AS v"));
+    SQLPOINTER value_ptr = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&streamed_token, value_ptr);
+    for (size_t offset = 0; offset < payload.size(); offset += 8192) {
+        const auto count = std::min<size_t>(8192, payload.size() - offset);
+        ASSERT_SQL_OK(SQLPutData(stmt_, payload.data() + offset,
+                                 static_cast<SQLLEN>(count)),
+                      SQL_HANDLE_STMT, stmt_);
+    }
+
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&buffered_token, value_ptr);
+    const char integer[] = "123";
+    ASSERT_SQL_OK(SQLPutData(stmt_, const_cast<char*>(integer), 3),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLParamData(stmt_, &value_ptr), SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("1048576:123", GetColumnChar(1));
+    EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+}
+
+// Benefits-from-mock-tds: the app-visible error and reuse prove recovery, but a
+// mock could verify the request withdrawal after the early LOB bytes were sent.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
+                  BufferedConversionFailureAfterStreamingKeepsConnectionUsable,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(20), DATALENGTH(?)) + ':' + "
+                          "CONVERT(VARCHAR(20), ?) AS v"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLCHAR streamed_token = 0;
+    SQLCHAR buffered_token = 0;
+    SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
+    SQLLEN buffered_ind = SQL_DATA_AT_EXEC;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY,
+                                   SQL_LONGVARBINARY, 0, 0, &streamed_token, 0,
+                                   &streamed_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_CHAR,
+                                   SQL_INTEGER, 10, 0, &buffered_token, 0,
+                                   &buffered_ind),
+                  SQL_HANDLE_STMT, stmt_);
+
+    std::vector<SQLCHAR> payload(20000, 0xAB);
+    SQLPOINTER value_ptr = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&streamed_token, value_ptr);
+    ASSERT_SQL_OK(SQLPutData(stmt_, payload.data(),
+                             static_cast<SQLLEN>(payload.size())),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&buffered_token, value_ptr);
+    const char invalid_integer[] = "xyz";
+    ASSERT_SQL_OK(SQLPutData(stmt_, const_cast<char*>(invalid_integer), 3),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(SQL_ERROR, SQLParamData(stmt_, &value_ptr));
+    EXPECT_TRUE(ODBCTestUtils::HasDiagState(SQL_HANDLE_STMT, stmt_, "22018"));
+
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&streamed_token, value_ptr);
+    ASSERT_SQL_OK(SQLPutData(stmt_, payload.data(),
+                             static_cast<SQLLEN>(payload.size())),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&buffered_token, value_ptr);
+    const char valid_integer[] = "123";
+    ASSERT_SQL_OK(SQLPutData(stmt_, const_cast<char*>(valid_integer), 3),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLParamData(stmt_, &value_ptr), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("20000:123", GetColumnChar(1));
+    EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+}
+
+// Benefits-from-mock-tds: reuse proves the cancellation drained the request;
+// a mock could assert the withdrawal after the earlier LOB was streamed.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
+                  CancelAtBufferedBoundaryAfterStreamingCanBeReused,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(20), DATALENGTH(?)) + ':' + "
+                          "CONVERT(VARCHAR(20), ?) AS v"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLCHAR streamed_token = 0;
+    SQLCHAR buffered_token = 0;
+    SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
+    SQLLEN buffered_ind = SQL_DATA_AT_EXEC;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY,
+                                   SQL_LONGVARBINARY, 0, 0, &streamed_token, 0,
+                                   &streamed_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_CHAR,
+                                   SQL_INTEGER, 10, 0, &buffered_token, 0,
+                                   &buffered_ind),
+                  SQL_HANDLE_STMT, stmt_);
+
+    std::vector<SQLCHAR> payload(20000, 0xAB);
+    SQLPOINTER value_ptr = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&streamed_token, value_ptr);
+    ASSERT_SQL_OK(SQLPutData(stmt_, payload.data(),
+                             static_cast<SQLLEN>(payload.size())),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&buffered_token, value_ptr);
+    ASSERT_SQL_OK(SQLCancel(stmt_), SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&streamed_token, value_ptr);
+    ASSERT_SQL_OK(SQLPutData(stmt_, payload.data(),
+                             static_cast<SQLLEN>(payload.size())),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&buffered_token, value_ptr);
+    const char valid_integer[] = "123";
+    ASSERT_SQL_OK(SQLPutData(stmt_, const_cast<char*>(valid_integer), 3),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLParamData(stmt_, &value_ptr), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("20000:123", GetColumnChar(1));
+    EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+}
+
 ODBC_TEST_F_MODES(PrepareExecuteLiveTest, NumericTruncationBeforeDataAtExecutionIsReported,
                   odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?) + ':' + ? AS v"),
