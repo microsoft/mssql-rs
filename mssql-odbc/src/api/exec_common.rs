@@ -13,9 +13,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::MutexGuard;
 use std::time::Duration;
 
-use mssql_tds::connection::tds_client::{
-    CursorPoll, ExecuteOptions, ResultSet, StatementId, TdsClient,
-};
+use mssql_tds::connection::tds_client::{ExecuteOptions, ResultSet, StatementId, TdsClient};
 use mssql_tds::core::CancelHandle;
 use mssql_tds::error::{Error as TdsError, TimeoutErrorType};
 use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StreamedSqlType};
@@ -500,6 +498,22 @@ pub(super) fn try_claim_idle_client(
         .ok()
 }
 
+/// [`TdsClient::peek_past_current_row`] from the read buffer when it can be,
+/// entering the runtime only for what needs I/O or the async parsers.
+fn peek_past_current_row(dbc: &DbcHandle, client: &mut TdsClient) -> Result<bool, TdsError> {
+    client
+        .try_peek_past_current_row()?
+        .resolve(|| dbc.runtime.block_on(client.peek_past_current_row()))
+}
+
+/// [`TdsClient::complete_current_result`] without entering the runtime when
+/// the RPC tail is already buffered or there is none to read.
+fn complete_current_result(dbc: &DbcHandle, client: &mut TdsClient) -> Result<bool, TdsError> {
+    client
+        .try_complete_current_result()?
+        .resolve(|| dbc.runtime.block_on(client.complete_current_result()))
+}
+
 /// Peeks whether another row follows the one just fully consumed, and
 /// releases the DBC's busy claim once both the peek and
 /// `client.has_open_batch()` agree nothing remains for this statement to
@@ -583,11 +597,7 @@ pub(super) fn release_busy_if_row_exhausted(
     post_preceding: impl FnOnce(&mut StmtState) -> bool,
 ) -> Result<(bool, bool, bool, bool), SqlReturn> {
     debug_assert_eq!(client.owner(), WireOwner::Statement(statement_handle));
-    let peek_result = match client.try_peek_past_current_row() {
-        Ok(CursorPoll::Ready(has_row)) => Ok(has_row),
-        Ok(CursorPoll::Pending) => dbc.runtime.block_on(client.peek_past_current_row()),
-        Err(error) => Err(error),
-    };
+    let peek_result = peek_past_current_row(dbc, &mut client);
 
     // `Ok(true)`: another row, already parked for the next fetch — never
     // exhausted. `Ok(false)`: the current result set's own DONE token was
@@ -610,7 +620,7 @@ pub(super) fn release_busy_if_row_exhausted(
     // TdsClient, so SQLMoreResults still observes it in order. Plain batch DONE
     // tokens return immediately without probing the next result.
     let completion_result = if result_set_exhausted && peek_result.is_ok() {
-        Some(dbc.runtime.block_on(client.complete_current_result()))
+        Some(complete_current_result(dbc, &mut client))
     } else {
         None
     };
@@ -2004,7 +2014,7 @@ pub(super) fn finish_execute(
     // first row. Wait for that row, end-of-set, or an ERROR token so execution
     // errors surface from SQLExecDirect/SQLExecute instead of a later SQLFetch.
     // A row is only positioned and parked; SQLFetch still receives it normally.
-    let has_row = match dbc.runtime.block_on(client.peek_past_current_row()) {
+    let has_row = match peek_past_current_row(dbc, &mut client) {
         Ok(has_row) => has_row,
         Err(error) => {
             error!(%error, "{op}: failed before the first result row");
@@ -2015,7 +2025,7 @@ pub(super) fn finish_execute(
     let batch_exhausted = if has_row {
         false
     } else {
-        match dbc.runtime.block_on(client.complete_current_result()) {
+        match complete_current_result(dbc, &mut client) {
             Ok(batch_done) => batch_done,
             Err(error) => {
                 error!(%error, "{op}: failed to complete the empty result");

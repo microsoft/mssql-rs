@@ -7086,6 +7086,85 @@ impl TdsClient {
         Ok(!self.execution_context.has_open_batch())
     }
 
+    /// [`complete_current_result`](Self::complete_current_result) without
+    /// entering an async runtime, when it needs no I/O.
+    ///
+    /// The RPC tail is settled here only when every token of it — RETURNSTATUS
+    /// tokens and the terminal DONEPROC — is already in the current packet.
+    /// Anything else the async look-ahead would park or process (RETURNVALUE,
+    /// ENVCHANGE, the next result, a DONEPROC with MORE or ERROR) returns
+    /// [`CursorPoll::Pending`], which consumes nothing.
+    pub fn try_complete_current_result(&mut self) -> TdsResult<CursorPoll<bool>> {
+        if !self.current_result_set_has_been_read_till_end {
+            return Ok(CursorPoll::Ready(false));
+        }
+        if !self.execution_context.has_open_batch() {
+            return Ok(CursorPoll::Ready(true));
+        }
+        if !self.current_result_ended_with_done_in_proc {
+            return Ok(CursorPoll::Ready(false));
+        }
+        if self.prepared_batch.is_some()
+            || self.parked_token.is_some()
+            || self
+                .cancel_handle
+                .as_ref()
+                .is_some_and(|handle| handle.cancel_token.is_cancelled())
+        {
+            return Ok(CursorPoll::Pending);
+        }
+        #[cfg(feature = "test-util")]
+        if self.reset_ack_filter.is_some() {
+            return Ok(CursorPoll::Pending);
+        }
+
+        let mut offset = 0;
+        loop {
+            match self.transport.peek_buffered_tail_token(offset) {
+                Some((Tokens::ReturnStatus(_), length)) => offset += length,
+                Some((Tokens::DoneProc(done), _)) if !done.has_more() && !done.has_error() => {
+                    break;
+                }
+                _ => return Ok(CursorPoll::Pending),
+            }
+        }
+
+        // Mirrors `settle_rpc_terminator` reading these tokens one at a time
+        // through `next_response_token`.
+        while let Some((token, length)) = self.transport.peek_buffered_tail_token(0) {
+            let start = self.request_timeout_start();
+            let consumed = self
+                .transport
+                .consume_buffered_token(length)
+                .map_err(Self::buffered_read_error);
+            if let Some(start) = start {
+                self.update_remaining_timeout(start);
+            }
+            if let Err(error) = consumed.and_then(|()| self.observe_response_token(&token)) {
+                let error = self.end_walk_on_read_error(error);
+                self.fail_rpc_terminator_look_ahead(&error);
+                self.current_metadata = None;
+                self.abort_pending_prepare_capture();
+                return Err(error);
+            }
+            match token {
+                Tokens::ReturnStatus(return_status) => {
+                    self.last_return_status = ReturnStatus::Received(return_status.value);
+                }
+                Tokens::DoneProc(_) => {
+                    self.remaining_request_timeout = None;
+                    self.cancel_handle = None;
+                    self.execution_context.set_has_open_batch(false);
+                    return Ok(CursorPoll::Ready(true));
+                }
+                _ => break,
+            }
+        }
+        Err(crate::error::Error::ImplementationError(
+            "Buffered RPC tail changed between its scan and its read".to_string(),
+        ))
+    }
+
     /// This functions returns to the next row in the result set.
     /// If there are no more rows, it returns None.
     // Not instrumented: the span pushes ResultSet::next_row over the 4 KiB
@@ -8153,13 +8232,70 @@ impl TdsClient {
             .try_receive_row_header(&context)
             .map_err(Self::buffered_read_error)?;
         let Some(pause_state) = pause_state else {
-            return Ok(CursorPoll::Pending);
+            return self.try_end_row_set_from_buffer();
         };
         if let Some(start) = start {
             self.update_remaining_timeout(start);
         }
         self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
         Ok(CursorPoll::Ready(true))
+    }
+
+    /// Reads the INFO tokens and the DONE that end the current row set, as
+    /// [`handle_row_read_token`](Self::handle_row_read_token) would, when all of
+    /// them are already in the current packet.
+    ///
+    /// [`CursorPoll::Pending`] consumes nothing. It is returned for any other
+    /// token, a DONE flagged ERROR, ATTN or SRVERROR, a token split across
+    /// packets, a prepared batch, and a row set whose statement errors are being
+    /// collected, all of which keep the async path.
+    fn try_end_row_set_from_buffer(&mut self) -> TdsResult<CursorPoll<bool>> {
+        if self.prepared_batch.is_some() || !self.row_set_errors.is_empty() {
+            return Ok(CursorPoll::Pending);
+        }
+        let mut infos = Vec::new();
+        let mut offset = 0;
+        let (done, done_length, in_proc) = loop {
+            let Some((token, length)) = self.transport.peek_buffered_tail_token(offset) else {
+                return Ok(CursorPoll::Pending);
+            };
+            offset += length;
+            match token {
+                Tokens::Info(info_token) => infos.push((info_token, length)),
+                Tokens::DoneInProc(done) if Self::is_plain_done(&done) => {
+                    break (done, length, true);
+                }
+                Tokens::DoneProc(done) | Tokens::Done(done) if Self::is_plain_done(&done) => {
+                    break (done, length, false);
+                }
+                _ => return Ok(CursorPoll::Pending),
+            }
+        };
+
+        let start = self.request_timeout_start();
+        for (info_token, length) in infos {
+            self.transport
+                .consume_buffered_token(length)
+                .map_err(Self::buffered_read_error)?;
+            info!(?info_token);
+            self.capture_info_message(&info_token);
+        }
+        self.transport
+            .consume_buffered_token(done_length)
+            .map_err(Self::buffered_read_error)?;
+        if let Some(start) = start {
+            self.update_remaining_timeout(start);
+        }
+        let handled = self.handle_row_done(done, in_proc)?;
+        Ok(CursorPoll::Ready(handled.unwrap_or(false)))
+    }
+
+    /// A DONE whose flags the synchronous tail readers handle exactly as the
+    /// async ones; every other DONE is left to the async path.
+    fn is_plain_done(done: &DoneToken) -> bool {
+        !done
+            .status
+            .intersects(DoneStatus::ERROR | DoneStatus::ATTN | DoneStatus::SERVER_ERROR)
     }
 
     /// Attempts to decode the next row directly into `writer` from bytes already
@@ -9816,6 +9952,9 @@ impl TdsClient {
     /// [`cancel_query`](Self::cancel_query); `timeout_secs` bounds that
     /// settlement.
     pub async fn abandon_query(&mut self, timeout_secs: u32) -> TdsResult<()> {
+        if let CursorPoll::Ready(()) = self.try_abandon_query() {
+            return Ok(());
+        }
         let reported = self.info_messages.len();
         self.discarding_response = true;
         let result = if !self.has_open_batch() || self.transport.response_fully_received() {
@@ -9835,6 +9974,25 @@ impl TdsClient {
             }
             result => result,
         }
+    }
+
+    /// [`abandon_query`](Self::abandon_query) without entering an async runtime
+    /// when the response has already been read to its end, so there is nothing
+    /// to drain or cancel. [`CursorPoll::Pending`] while a batch is open.
+    pub fn try_abandon_query(&mut self) -> CursorPoll<()> {
+        if self.has_open_batch() {
+            return CursorPoll::Pending;
+        }
+        self.close_finished_query();
+        self.prepared_batch = None;
+        CursorPoll::Ready(())
+    }
+
+    /// The part of [`close_query`](Self::close_query) that runs when no batch is
+    /// open: the request is over even when the walk already reached its end.
+    fn close_finished_query(&mut self) {
+        self.interrupted_read_settled = false;
+        self.reset_statement_walk_state();
     }
 
     /// Drains all remaining result sets and resets the client for the next request.
@@ -9863,12 +10021,11 @@ impl TdsClient {
     /// transparently.
     #[instrument(skip(self), level = "info")]
     pub async fn close_query(&mut self) -> TdsResult<()> {
-        self.interrupted_read_settled = false;
         if !self.has_open_batch() {
-            // The request is over even when the walk already reached its end.
-            self.reset_statement_walk_state();
+            self.close_finished_query();
             return Ok(());
         }
+        self.interrupted_read_settled = false;
         // Statement errors skipped under `Continue`; see below. Only the errors
         // are carried: every `SqlServerError` reaching this drain is built by
         // `Error::from_sql_errors` (statement_error_keeping_batch_open,
@@ -15833,6 +15990,160 @@ mod tests {
             );
         }
         assert_eq!(client.try_next_row_cursor().unwrap(), CursorPoll::Pending);
+    }
+
+    fn tail_done_bytes(kind: TokenType, status: DoneStatus) -> Vec<u8> {
+        let mut bytes = vec![kind as u8];
+        bytes.extend_from_slice(&status.bits().to_le_bytes());
+        bytes.extend_from_slice(&(CurrentCommand::Select as u16).to_le_bytes());
+        bytes.extend_from_slice(&1_u64.to_le_bytes());
+        bytes
+    }
+
+    fn tail_info_bytes(message: &str) -> Vec<u8> {
+        let text = crate::test_packet_support::encode_utf16_le(message);
+        let mut body = Vec::new();
+        body.extend_from_slice(&50_000_u32.to_le_bytes());
+        body.extend_from_slice(&[1, 10]);
+        body.extend_from_slice(&u16::try_from(text.len() / 2).unwrap().to_le_bytes());
+        body.extend_from_slice(&text);
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(&7_u32.to_le_bytes());
+        let mut bytes = vec![TokenType::Info as u8];
+        bytes.extend_from_slice(&u16::try_from(body.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(&body);
+        bytes
+    }
+
+    /// The tokens after `SELECT ?` run through `sp_execute`'s last row.
+    fn rpc_row_set_tail() -> Vec<u8> {
+        let mut tail = tail_info_bytes("tail");
+        tail.extend(tail_done_bytes(
+            TokenType::DoneInProc,
+            DoneStatus::MORE | DoneStatus::COUNT,
+        ));
+        tail.push(TokenType::ReturnStatus as u8);
+        tail.extend_from_slice(&0_i32.to_le_bytes());
+        tail.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL));
+        tail
+    }
+
+    /// A client positioned after the last row of a one-INT result set, reading
+    /// `packets` (the first byte of the first is a primer the setup consumes).
+    async fn client_after_last_row(packets: &[Vec<u8>]) -> TdsClient {
+        let mut transport = create_network_transport_with_data(&packets.concat());
+        assert_eq!(transport.read_byte().await.unwrap(), 0xff);
+        let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
+        client.current_metadata = Some(int_column_metadata(1));
+        client.current_result_set_has_been_read_till_end = false;
+        client.execution_context.set_has_open_batch(true);
+        client
+    }
+
+    fn tail_packet(payload: &[u8], last: bool) -> Vec<u8> {
+        let mut packet =
+            TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+        packet.append_bytes(payload);
+        if !last {
+            packet.continuation();
+        }
+        packet.build()
+    }
+
+    #[tokio::test]
+    async fn sync_tail_reads_a_buffered_rpc_tail_like_async() {
+        let mut payload = vec![0xff];
+        payload.extend(rpc_row_set_tail());
+        let mut client = client_after_last_row(&[tail_packet(&payload, true)]).await;
+
+        assert_eq!(
+            client.try_peek_past_current_row().unwrap(),
+            CursorPoll::Ready(false)
+        );
+        assert!(client.current_result_set_has_been_read_till_end);
+        assert!(client.current_result_ended_with_done_in_proc);
+        assert_eq!(client.last_result_row_count, Some(1));
+        assert!(client.has_open_batch());
+        assert_eq!(client.take_info_messages().len(), 1);
+
+        assert_eq!(
+            client.try_complete_current_result().unwrap(),
+            CursorPoll::Ready(true)
+        );
+        assert!(!client.has_open_batch());
+        assert_eq!(client.get_return_status(), Some(0));
+    }
+
+    /// A tail split across packets cannot be read from the buffer: the sync
+    /// attempt consumes nothing and the async path reads all of it.
+    #[tokio::test]
+    async fn sync_tail_split_across_packets_falls_back_to_async() {
+        let mut stream = vec![0xff];
+        stream.extend(rpc_row_set_tail());
+        let info_len = tail_info_bytes("tail").len();
+        let done_in_proc_end = 1 + info_len + 13;
+        // Split inside the INFO, inside the DONEINPROC, and inside the DONEPROC.
+        for split in [1 + info_len / 2, done_in_proc_end - 4, stream.len() - 3] {
+            let packets = [
+                tail_packet(&stream[..split], false),
+                tail_packet(&stream[split..], true),
+            ];
+            let mut client = client_after_last_row(&packets).await;
+
+            let peek = client.try_peek_past_current_row().unwrap();
+            if split < done_in_proc_end {
+                assert_eq!(peek, CursorPoll::Pending, "split at {split}");
+                assert!(!client.current_result_set_has_been_read_till_end);
+                assert!(client.info_messages.is_empty(), "split at {split}");
+                assert!(!client.peek_past_current_row().await.unwrap());
+            } else {
+                assert_eq!(peek, CursorPoll::Ready(false), "split at {split}");
+            }
+            assert_eq!(client.take_info_messages().len(), 1, "split at {split}");
+
+            if split == stream.len() - 3 {
+                assert_eq!(
+                    client.try_complete_current_result().unwrap(),
+                    CursorPoll::Pending
+                );
+                assert_eq!(client.get_return_status(), None);
+                assert!(client.has_open_batch());
+            }
+            assert!(client.complete_current_result().await.unwrap());
+            assert_eq!(client.get_return_status(), Some(0), "split at {split}");
+        }
+    }
+
+    /// Tokens the async path parks or processes beyond the plain tail keep it.
+    #[tokio::test]
+    async fn sync_tail_leaves_other_tokens_to_async() {
+        let error_done = tail_done_bytes(TokenType::Done, DoneStatus::ERROR);
+        let mut more_proc = tail_done_bytes(TokenType::DoneInProc, DoneStatus::MORE);
+        more_proc.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::MORE));
+        let mut client = client_after_last_row(&[tail_packet(
+            &[[0xff].as_slice(), &error_done].concat(),
+            true,
+        )])
+        .await;
+        assert_eq!(
+            client.try_peek_past_current_row().unwrap(),
+            CursorPoll::Pending
+        );
+        assert!(!client.current_result_set_has_been_read_till_end);
+
+        let mut client =
+            client_after_last_row(&[tail_packet(&[[0xff].as_slice(), &more_proc].concat(), true)])
+                .await;
+        assert_eq!(
+            client.try_peek_past_current_row().unwrap(),
+            CursorPoll::Ready(false)
+        );
+        assert_eq!(
+            client.try_complete_current_result().unwrap(),
+            CursorPoll::Pending
+        );
+        assert!(!client.complete_current_result().await.unwrap());
+        assert!(client.has_open_batch());
     }
 
     #[tokio::test]

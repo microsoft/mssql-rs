@@ -10,6 +10,8 @@
 use std::sync::MutexGuard;
 use tracing::{debug, error};
 
+use mssql_tds::connection::tds_client::CursorPoll;
+
 use super::sqlstate::*;
 use crate::api::exec_common::post_claim_error;
 use crate::api::odbc_types::{
@@ -439,7 +441,10 @@ fn abandon_and_release_with_hook(
         return DrainOutcome::Clean;
     }
 
-    let close_result = dbc.runtime.block_on(client.abandon_query(cancel_timeout));
+    let close_result = match client.try_abandon_query() {
+        CursorPoll::Ready(()) => Ok(()),
+        CursorPoll::Pending => dbc.runtime.block_on(client.abandon_query(cancel_timeout)),
+    };
     if let Err(e) = close_result {
         error!(%e, "abandon_and_release: failed to abandon TDS response — connection may be broken");
         if !dbc.return_lease(client, LeaseReturn::Release) {

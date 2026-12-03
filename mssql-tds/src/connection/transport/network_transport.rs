@@ -3031,6 +3031,30 @@ impl TdsPacketReader for NetworkTransport {
 }
 
 impl NetworkTransport {
+    /// Parses the token `offset` bytes past the read position when it is a
+    /// DONE-family, RETURNSTATUS or INFO token held whole in the current packet.
+    /// Consumes nothing, so a caller can check a run of tokens before committing.
+    pub(crate) fn peek_buffered_tail_token(&self, offset: usize) -> Option<(Tokens, usize)> {
+        crate::io::token_stream::buffered_tail_token(
+            self.tds_read_buffer.get_buffered_slice().get(offset..)?,
+        )
+    }
+
+    /// Consumes one token of `length` bytes found by
+    /// [`peek_buffered_tail_token`](Self::peek_buffered_tail_token) at offset 0.
+    pub(crate) fn consume_buffered_token(&mut self, length: usize) -> TdsResult<()> {
+        self.attention_settlement = None;
+        let token_type_byte = *self
+            .tds_read_buffer
+            .get_buffered_slice()
+            .first()
+            .ok_or_else(|| {
+                crate::error::Error::ImplementationError("No buffered token to consume".to_string())
+            })?;
+        log_received_token(&TokenType::try_from(token_type_byte)?, token_type_byte);
+        self.tds_read_buffer.consume_bytes(length)
+    }
+
     /// Parses a buffered ROW/NBCROW header without refilling the network buffer.
     pub(crate) fn try_receive_row_header(
         &mut self,
