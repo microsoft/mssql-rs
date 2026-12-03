@@ -533,8 +533,14 @@ pub(crate) fn parse_dac_response(buf: &[u8]) -> TdsResult<u16> {
 /// Parse a raw SVR_RESP datagram into an [`SsrpResponse`].
 ///
 /// Validates the 3-byte header (marker + LE u16 payload size) then parses
-/// the semicolon-delimited key-value payload.
+/// the semicolon-delimited key-value payload, text in the system code page as
+/// a request's instance name is (MC-SQLR).
 pub(crate) fn parse_ssrp_response(buf: &[u8]) -> TdsResult<SsrpResponse> {
+    parse_ssrp_response_in(buf, system_code_page())
+}
+
+/// [`parse_ssrp_response`], its text in `encoding`.
+fn parse_ssrp_response_in(buf: &[u8], encoding: ResolvedEncoding) -> TdsResult<SsrpResponse> {
     if buf.len() < MIN_RESPONSE_SIZE {
         return Err(Error::ProtocolError(format!(
             "SSRP response too short: {} bytes (minimum {})",
@@ -560,8 +566,19 @@ pub(crate) fn parse_ssrp_response(buf: &[u8]) -> TdsResult<SsrpResponse> {
     }
 
     let payload = &buf[3..];
-    let payload_str = std::str::from_utf8(payload)
-        .map_err(|_| Error::ProtocolError("SSRP response contains invalid UTF-8".to_string()))?;
+    // Strict: bytes the code page does not define make the answer malformed.
+    let payload_str = match encoding.as_encoding_rs() {
+        Some(encoding) => encoding.decode_without_bom_handling_and_without_replacement(payload),
+        None => std::str::from_utf8(payload)
+            .ok()
+            .map(std::borrow::Cow::Borrowed),
+    }
+    .ok_or_else(|| {
+        Error::ProtocolError(format!(
+            "SSRP response is not valid {} text",
+            encoding.name()
+        ))
+    })?;
     let payload_str = payload_str.trim_end_matches('\0');
 
     parse_ssrp_payload(payload_str)
@@ -1376,6 +1393,28 @@ mod tests {
 
     /// Three bytes, which neither answer is.
     const MALFORMED: [u8; 3] = [SVR_RESP, 3, 0];
+
+    /// The answer's text is in the system code page, as the request's
+    /// instance name is: a Windows-1252 answer naming `CAFÉ` carries `E9`,
+    /// which is not UTF-8.
+    #[test]
+    fn an_answer_is_read_in_the_system_code_page() {
+        let mut payload = b"ServerName;DB01;InstanceName;CAF\xC9;IsClustered;No;".to_vec();
+        payload.extend_from_slice(b"Version;16.0.1000.6;tcp;1433;;");
+        let mut answer = vec![SVR_RESP];
+        answer.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_le_bytes());
+        answer.extend_from_slice(&payload);
+        let windows_1252 = ResolvedEncoding::from(encoding_rs::WINDOWS_1252);
+        let response = parse_ssrp_response_in(&answer, windows_1252).unwrap();
+        assert_eq!(response.instance_name, "CAF\u{C9}");
+        assert_eq!(response.protocols[0].tcp_port, Some(1433));
+        let error = parse_ssrp_response_in(&answer, ResolvedEncoding::from(encoding_rs::UTF_8))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("not valid UTF-8 text"),
+            "{error}"
+        );
+    }
 
     /// Mock SQL Server Browsers on this computer, one per entry: each answers
     /// the first request it gets with its answer after its delay (ms), or
