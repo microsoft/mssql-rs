@@ -39,8 +39,8 @@
     },
     {
       "id": "diagnose.client.line",
-      "message": "Client: {client}; time limit {seconds} s per step (-l), {browser_seconds} s for SQL Server Browser",
-      "translation": "Client: {client}; time limit {seconds} s per step (-l), {browser_seconds} s for SQL Server Browser",
+      "message": "Client: {client}",
+      "translation": "Client: {client}",
       "placeholders": [
         {
           "id": "client",
@@ -49,22 +49,6 @@
           "underlyingType": "string",
           "argNum": 1,
           "expr": "client"
-        },
-        {
-          "id": "seconds",
-          "string": "%[2]s",
-          "type": "string",
-          "underlyingType": "string",
-          "argNum": 2,
-          "expr": "seconds"
-        },
-        {
-          "id": "browser_seconds",
-          "string": "%[3]s",
-          "type": "string",
-          "underlyingType": "string",
-          "argNum": 3,
-          "expr": "browser_seconds"
         }
       ]
     },

@@ -1045,14 +1045,10 @@ pub fn text_in(report: &Report, locale: &str) -> String {
             tr(
                 locale,
                 "diagnose.client.line",
-                &[
-                    (
-                        "client",
-                        &os_version(locale).unwrap_or_else(|| os_family().to_string())
-                    ),
-                    ("seconds", &(request.timeout_ms() / 1000)),
-                    ("browser_seconds", &(super::BROWSER_TIMEOUT_MS / 1000)),
-                ],
+                &[(
+                    "client",
+                    &os_version(locale).unwrap_or_else(|| os_family().to_string())
+                )],
             )
         );
         let _ = writeln!(
@@ -2559,11 +2555,7 @@ mod tests {
             .lines()
             .find(|line| line.starts_with("Client: "))
             .unwrap_or_default();
-        let limit = format!(
-            "; time limit {} s per step (-l), 2 s for SQL Server Browser",
-            report.request.login_timeout_seconds
-        );
-        assert!(client.ends_with(&limit), "{full}");
+        assert!(!client.contains("time limit"), "{full}");
         let text = full.replacen(&format!("{client}\n"), "", 1);
         let expected = "\
 Diagnostic output may contain unobfuscated server names, host names, and IP addresses. Review the output before sharing it.
