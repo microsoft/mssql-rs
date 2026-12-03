@@ -1743,8 +1743,10 @@ struct Diagnosis {
     /// over TCP only, `tcp:` before a server given without a prefix. Set by
     /// connection input.
     client_server: String,
-    /// Whether the server certificate file could not be read in time or is
-    /// not a regular file, so the diagnostic client is not given it.
+    /// Whether the server certificate file could not be read in time, is not a
+    /// regular file or directory, or is larger than
+    /// [`MAX_SERVER_CERTIFICATE_FILE`], so the diagnostic client is not given
+    /// it.
     server_certificate_unusable: bool,
     /// The stages of the preliminary attempt made before sqlcmd's own driver,
     /// and whether it failed: what it saw of the certificate is added to the
@@ -2462,10 +2464,18 @@ impl Diagnosis {
             // Strict handshake in its transport records even when it fails
             // there: added to the driver's check, whose result stays the
             // result.
+            // Not when sqlcmd connected over a pipe or shared memory: the TCP
+            // path is not its path, and what was found on it does not count.
             if let Some(index) = self
                 .checks
                 .iter()
                 .position(|c| c.id == CheckId::ConnectionAttempt)
+                .filter(|&i| {
+                    !matches!(
+                        self.checks[i].field("transport"),
+                        Some("namedPipe" | "sharedMemory")
+                    )
+                })
             {
                 self.certificate_from_preliminary(index);
             }
@@ -15650,79 +15660,87 @@ pub(crate) mod tests {
     /// driver's check and no second handshake is made for it.
     #[test]
     fn a_strict_driver_success_reuses_the_preliminary_certificate() {
-        let now = unix_ms_now() / 1000;
-        let (not_before, not_after) =
-            ((now - 86_400).to_string(), (now + 86_400 * 100).to_string());
-        let server = EntraServer::start();
-        let port = server.port.to_string();
-        let stages = Stages::new()
-            .add(
-                Stage::Dns,
-                Some(true),
-                0,
-                1,
-                &[(cs::HOST, "127.0.0.1"), (cs::ADDRESSES, "127.0.0.1")],
-            )
-            .add(
-                Stage::Tcp,
-                Some(true),
-                1,
-                5,
-                &[
-                    (cs::ADDRESS, "127.0.0.1"),
-                    (cs::PORT, port.as_str()),
-                    (cs::INCLUDES_TLS, "true"),
-                ],
-            )
-            .add(
-                Stage::Certificate,
-                Some(true),
-                4,
-                4,
-                &[
-                    (cs::NOT_BEFORE, not_before.as_str()),
-                    (cs::NOT_AFTER, not_after.as_str()),
-                    (cs::EXPECTED_NAME, "127.0.0.1"),
-                    (cs::NAME_MATCHES, "true"),
-                    (cs::CHAIN_VALIDATED, "true"),
-                    (cs::NAME_VALIDATED, "true"),
-                ],
+        // Over a pipe or shared memory the TCP path is not sqlcmd's path: its
+        // certificate does not count.
+        for (transport, reused) in [("TCP", true), ("Named pipe", false)] {
+            let now = unix_ms_now() / 1000;
+            let (not_before, not_after) =
+                ((now - 86_400).to_string(), (now + 86_400 * 100).to_string());
+            let server = EntraServer::start();
+            let port = server.port.to_string();
+            let stages = Stages::new()
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    0,
+                    1,
+                    &[(cs::HOST, "127.0.0.1"), (cs::ADDRESSES, "127.0.0.1")],
+                )
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    1,
+                    5,
+                    &[
+                        (cs::ADDRESS, "127.0.0.1"),
+                        (cs::PORT, port.as_str()),
+                        (cs::INCLUDES_TLS, "true"),
+                    ],
+                )
+                .add(
+                    Stage::Certificate,
+                    Some(true),
+                    4,
+                    4,
+                    &[
+                        (cs::NOT_BEFORE, not_before.as_str()),
+                        (cs::NOT_AFTER, not_after.as_str()),
+                        (cs::EXPECTED_NAME, "127.0.0.1"),
+                        (cs::NAME_MATCHES, "true"),
+                        (cs::CHAIN_VALIDATED, "true"),
+                        (cs::NAME_VALIDATED, "true"),
+                    ],
+                );
+            let mut input = server.request(Depth::SessionValidation, sql_login());
+            input.encrypt = Encrypt::Strict;
+            let (hook, calls) = fake_driver(driver::DriverOutcome {
+                connected: true,
+                row: driver_row(transport),
+                ..driver::DriverOutcome::default()
+            });
+            input.driver = Some(hook.clone());
+            let mut diagnosis = Diagnosis::new(input);
+            let target = self::input(&mut diagnosis).unwrap();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(diagnosis.observe(
+                    &target,
+                    stages.list,
+                    &Ended::Stopped,
+                    10,
+                    None,
+                    Some(hook),
+                ));
+            assert_eq!(calls.lock().unwrap().len(), 1);
+            let attempt = diagnosis
+                .checks
+                .iter()
+                .find(|c| c.id == CheckId::ConnectionAttempt)
+                .unwrap();
+            assert_eq!(
+                attempt.field("certificateValidity"),
+                reused.then_some("valid"),
+                "{transport}: {attempt:#?}"
             );
-        let mut input = server.request(Depth::SessionValidation, sql_login());
-        input.encrypt = Encrypt::Strict;
-        let (hook, calls) = fake_driver(driver::DriverOutcome {
-            connected: true,
-            row: driver_row("TCP"),
-            ..driver::DriverOutcome::default()
-        });
-        input.driver = Some(hook.clone());
-        let mut diagnosis = Diagnosis::new(input);
-        let target = self::input(&mut diagnosis).unwrap();
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(diagnosis.observe(
-                &target,
-                stages.list,
-                &Ended::Stopped,
-                10,
-                None,
-                Some(hook),
-            ));
-        assert_eq!(calls.lock().unwrap().len(), 1);
-        let attempt = diagnosis
-            .checks
-            .iter()
-            .find(|c| c.id == CheckId::ConnectionAttempt)
-            .unwrap();
-        assert_eq!(attempt.field("certificateValidity"), Some("valid"));
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(
-            server.store.blocking_lock().all().len(),
-            0,
-            "no second handshake was made"
-        );
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(
+                server.store.blocking_lock().all().len(),
+                0,
+                "{transport}: no second handshake was made"
+            );
+        }
     }
 
     /// The driver's SPN is the one the data source gave, verbatim, not the

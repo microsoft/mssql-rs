@@ -8293,8 +8293,6 @@ mod extra_connect_tests {
         }
     }
 
-    /// However many addresses the resolver gives, at most `MAX_PARALLEL_IPS`
-    /// after the one used are tried.
     /// A diagnostic connection that stops after the handshake does not
     /// connect to the addresses after the one used.
     #[test]
@@ -8306,6 +8304,9 @@ mod extra_connect_tests {
         let (tcp, _) = connect_to_all(vec![used, extra], 5_000, None);
         assert_eq!(tcp.len(), 2, "{tcp:#?}");
     }
+
+    /// However many addresses the resolver gives, at most `MAX_PARALLEL_IPS`
+    /// after the one used are tried.
     #[test]
     fn the_extra_connects_are_capped() {
         let (_used, used) = listener();
