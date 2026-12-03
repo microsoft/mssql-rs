@@ -138,13 +138,10 @@ pub(crate) fn buffered_info_token(bytes: &[u8]) -> Option<(InfoToken, usize)> {
         Some(head)
     }
     fn utf16(bytes: &[u8]) -> Option<String> {
-        char::decode_utf16(
-            bytes
-                .chunks_exact(2)
-                .map(|unit| u16::from_le_bytes([unit[0], unit[1]])),
-        )
-        .collect::<Result<String, _>>()
-        .ok()
+        let (units, _) = bytes.as_chunks::<2>();
+        char::decode_utf16(units.iter().map(|unit| u16::from_le_bytes(*unit)))
+            .collect::<Result<String, _>>()
+            .ok()
     }
 
     let declared = usize::from(u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?));
