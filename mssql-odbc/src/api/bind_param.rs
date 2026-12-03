@@ -432,10 +432,16 @@ fn sql_bind_parameter_safe(
         columns[column_index] = Some(bound);
         // Keep the vector allocated: focused descriptor updates reserve its
         // slot during validation, then commit the override in a second pass.
+        // Only the IPD vector dimension survives, as on a top-level rebind.
         if let Some(lengths) = stmt_state.tvp_column_overrides.get_mut(&tvp_ordinal)
             && let Some(length) = lengths.get_mut(column_index)
         {
-            *length = None;
+            let ipd_vector_dimension = length.as_ref().and_then(|o| o.ipd_vector_dimension);
+            *length =
+                ipd_vector_dimension.map(|dimension| crate::handles::desc::TvpColumnOverrides {
+                    ipd_vector_dimension: Some(dimension),
+                    ..Default::default()
+                });
         }
         debug!(
             tvp_ordinal,

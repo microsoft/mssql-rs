@@ -3074,6 +3074,72 @@ mod tests {
     }
 
     #[test]
+    fn focused_rebinds_reset_the_application_vector_dimension_only() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlULen};
+        use crate::handles::desc::TvpColumnOverrides;
+        let h = TestHandles::with_env_dbc_stmt();
+        unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }.publish_vector_version(2);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.inner.lock().unwrap().vendor_attrs.store_param_focus(1);
+        let stale = || {
+            stmt.inner.lock().unwrap().tvp_column_overrides.insert(
+                1,
+                vec![Some(TvpColumnOverrides {
+                    app_vector_dimension: Some(6),
+                    ipd_vector_dimension: Some(5),
+                    ..Default::default()
+                })],
+            );
+        };
+        let overrides = || stmt.inner.lock().unwrap().tvp_column_overrides[&1][0].clone();
+        let mut indicator: SqlLen = 0;
+
+        stale();
+        let rc = unsafe {
+            crate::api::SQLBindParameter(
+                h.stmt,
+                1,
+                SQL_PARAM_INPUT,
+                SQL_C_SS_VECTOR,
+                SQL_SS_VECTOR,
+                3 as SqlULen,
+                0,
+                0x1000usize as SqlPointer,
+                32,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(
+            overrides(),
+            Some(TvpColumnOverrides {
+                ipd_vector_dimension: Some(5),
+                ..Default::default()
+            })
+        );
+
+        stale();
+        let rc = unsafe {
+            crate::api::SQLSetDescRec(
+                h.apd(),
+                1,
+                SQL_C_SS_VECTOR,
+                0,
+                32,
+                0,
+                0,
+                0x1000usize as SqlPointer,
+                &mut indicator,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        let overrides = overrides().unwrap();
+        assert_eq!(overrides.app_vector_dimension, Some(0));
+        assert_eq!(overrides.ipd_vector_dimension, Some(5));
+    }
+
+    #[test]
     fn focused_ipd_invalid_type_write_reports_hy004() {
         let h = TestHandles::with_env_dbc_stmt();
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };

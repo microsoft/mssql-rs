@@ -95,10 +95,11 @@ supports up to 3996.
 
 `SQL_CA_SS_VECTOR_DIMENSION` (1239) reports a result column's dimensions as an
 `SQLINTEGER` (also through `SQLColAttribute`). On the IPD and application
-descriptors it is a `SQLSMALLINT` that reads 0 after binding; setting it stores
-the value without changing the parameter declaration, and setting it on an
-application record unbinds that record, as in msodbcsql. After execution the
-IPD reports the dimensions sent.
+descriptors it is a `SQLSMALLINT` that reads 0 on a new binding; setting it
+stores the value without changing the parameter declaration, and setting it on
+an application record unbinds that record, as in msodbcsql. Rebinding resets
+the application value to 0 but keeps the IPD value. After execution the IPD
+reports the dimensions sent.
 
 Both base types exchange **float32 application elements**, including FLOAT16.
 The C struct contains a SQLSMALLINT dimension, an integer base type, and a

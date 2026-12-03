@@ -532,11 +532,12 @@ impl DescRecord {
     /// The bind-time form of [`Self::apply_app_type_defaults`]: msodbcsql's
     /// `SetADRec`/`SetADRecBP` zero the record before applying the defaults
     /// (`sqlcdesc.cpp:2615`, `:2883`), so no earlier binding's length,
-    /// precision or scale survives a rebind.
+    /// precision, scale or vector dimension survives a rebind.
     pub(crate) fn reset_app_type_defaults(&mut self, c_type: SqlSmallInt) {
         self.length = 0;
         self.precision = 0;
         self.scale = 0;
+        self.vector_dimension = 0;
         self.apply_app_type_defaults(c_type);
     }
 

@@ -258,7 +258,10 @@ fn sql_set_desc_rec_safe(
             let updated = desc.update_focused_tvp_bindings(
                 record_number,
                 Some(initial_binding),
-                None,
+                Some(crate::handles::desc::TvpColumnOverrides {
+                    app_vector_dimension: Some(0),
+                    ..Default::default()
+                }),
                 |binding| {
                     if !is_valid_c_type(requested_c_type) {
                         validation_diagnostic.set(Some(ERR_INVALID_C_DATA_TYPE));
@@ -570,9 +573,14 @@ fn set_desc_rec(
     //   (see `set_type`'s own doc comment) — so it must land before Type.
     // - DataPtr last: `set_data_ptr` reruns the SQL_C_NUMERIC precision/scale
     //   consistency check, which needs Precision/Scale already written.
+    // SetADRec builds the record from a zeroed BINDINFO; SetIPDRec does not.
+    let resets_vector_dimension = kind != DescKind::ImpParam;
     let sub_type_write = write_record_field(state, record_number, |r| {
         r.datetime_interval_code = sub_type;
         r.explicitly_bound = true;
+        if resets_vector_dimension {
+            r.vector_dimension = 0;
+        }
     });
     if sub_type_write != SQL_SUCCESS {
         return sub_type_write;

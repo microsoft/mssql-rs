@@ -242,8 +242,9 @@ impl BoundParam {
         }
         // SQLBindParameter is an explicit application choice: describe_param.rs's
         // refine_ipd must never override it with the server's informational answer.
+        // The IPD's SQL_CA_SS_VECTOR_DIMENSION deliberately survives: SetIPDRec
+        // updates the record in place rather than zeroing it like SetADRecBP.
         ipd_record.explicitly_bound = true;
-        ipd_record.vector_dimension = 0;
     }
 
     /// Reconstructs the binding an APD/IPD record pair represents, or `None`

@@ -836,7 +836,7 @@ mod tests {
             sql_set_connect_attr(
                 h.dbc,
                 SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
-                b"bad\0".as_ptr() as SqlPointer,
+                c"bad".as_ptr() as SqlPointer,
                 SqlInteger::from(SQL_NTS),
             )
         };
