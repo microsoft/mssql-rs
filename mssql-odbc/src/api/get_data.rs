@@ -7458,11 +7458,6 @@ mod tests {
         assert_eq!(value, 42);
     }
 
-    /// The buffered fast path in `sql_get_data_safe` answers the probe before
-    /// `write_captured_column` is ever reached, so it needs its own coverage:
-    /// the tests around `write_captured_column` all kept passing while this site
-    /// silently reopened AB#47537 after #446 landed. Asserts the same contract
-    /// on the same shape mssql-python hits.
     #[test]
     fn buffered_vector_binary_probe_is_a_buffer_size_error_and_retains_value() {
         use crate::conversion::vector::buffer_size;
@@ -7507,6 +7502,11 @@ mod tests {
         assert_eq!(result.as_f32(), Some(&[1.0, -2.0][..]));
     }
 
+    /// The buffered fast path in `sql_get_data_safe` answers the probe before
+    /// `write_captured_column` is ever reached, so it needs its own coverage:
+    /// the tests around `write_captured_column` all kept passing while this site
+    /// silently reopened AB#47537 after #446 landed. Asserts the same contract
+    /// on the same shape mssql-python hits.
     #[test]
     fn buffered_binary_probe_reports_truncation_and_leaves_value_resident() {
         let h = TestHandles::with_env_dbc_stmt();

@@ -1074,11 +1074,11 @@ pub(super) fn snapshot_bound_params(stmt: &StmtHandle) -> Result<BoundParamSet, 
         return Err(SQL_ERROR);
     };
     let ipd_desc = unsafe { handle_from_raw::<DescHandle>(ipd) };
-    let Ok(mut ipd_state) = ipd_desc.inner.lock() else {
+    let Ok(ipd_state) = ipd_desc.inner.lock() else {
         error!("snapshotting parameters: ipd mutex poisoned");
         return Err(SQL_ERROR);
     };
-    let set = BoundParamSet {
+    Ok(BoundParamSet {
         params: BoundParam::all_from_descriptor_states(
             &apd_state,
             &ipd_state,
@@ -1086,10 +1086,26 @@ pub(super) fn snapshot_bound_params(stmt: &StmtHandle) -> Result<BoundParamSet, 
             long_as_max,
         ),
         header: ParamArrayHeader::from_headers(&apd_state.header, &ipd_state.header),
+    })
+}
+
+/// Records each vector parameter's dimension on the IPD for an execution that
+/// is about to send `set`. Call only from the execute entry points: other
+/// snapshot readers (for example `SQLMoreResults`) send nothing.
+///
+/// # Safety
+/// Input vector bindings' indicator and value buffers must be readable.
+pub(super) unsafe fn record_execution_vector_dimensions(
+    stmt: &StmtHandle,
+    params: &[Option<ParamSnapshot>],
+    header: &ParamArrayHeader,
+) {
+    let ipd = unsafe { handle_from_raw::<DescHandle>(stmt.ipd) };
+    let Ok(mut ipd_state) = ipd.inner.lock() else {
+        error!("recording vector dimensions: ipd mutex poisoned");
+        return;
     };
-    // SAFETY: execution requires the bound buffers to be valid.
-    unsafe { record_sent_vector_dimensions(&mut ipd_state, &set) };
-    Ok(set)
+    unsafe { record_sent_vector_dimensions(&mut ipd_state, params, header) };
 }
 
 /// msodbcsql records each vector parameter's sent dimension on the IPD while
@@ -1101,11 +1117,12 @@ pub(super) fn snapshot_bound_params(stmt: &StmtHandle) -> Result<BoundParamSet, 
 /// Input vector bindings' indicator and value buffers must be readable.
 unsafe fn record_sent_vector_dimensions(
     ipd: &mut crate::handles::desc::DescState,
-    set: &BoundParamSet,
+    params: &[Option<ParamSnapshot>],
+    header: &ParamArrayHeader,
 ) {
     use crate::api::odbc_types::{SQL_C_BINARY, SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout};
     use crate::conversion::param_convert::{data_at_exec_indicator, is_output_only};
-    for (record, snapshot) in ipd.records.iter_mut().zip(&set.params) {
+    for (record, snapshot) in ipd.records.iter_mut().zip(params) {
         let Some(snapshot) = snapshot else { continue };
         let param = &snapshot.param;
         if param.sql_type != SQL_SS_VECTOR {
@@ -1125,8 +1142,8 @@ unsafe fn record_sent_vector_dimensions(
         {
             declared()
         } else {
-            let offset = unsafe { set.header.bind_offset() };
-            let Ok(row) = param.for_row(0, offset, set.header.bind_type) else {
+            let offset = unsafe { header.bind_offset() };
+            let Ok(row) = param.for_row(0, offset, header.bind_type) else {
                 continue;
             };
             if unsafe { data_at_exec_indicator(&row) }.is_some() {
@@ -3632,7 +3649,13 @@ mod tests {
             assert_eq!(read(&h, SQL_CA_SS_VECTOR_DIMENSION), 7);
             assert_eq!(read(&h, SQL_DESC_LENGTH), buffer_size(3) as SqlULen);
             let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-            snapshot_bound_params(stmt).unwrap();
+            let set = snapshot_bound_params(stmt).unwrap();
+            assert_eq!(
+                read(&h, SQL_CA_SS_VECTOR_DIMENSION),
+                7,
+                "snapshots are read-only"
+            );
+            unsafe { record_execution_vector_dimensions(stmt, &set.params, &set.header) };
             assert_eq!(read(&h, SQL_CA_SS_VECTOR_DIMENSION), expected_after_execute);
         }
     }

@@ -40,6 +40,7 @@ pub(crate) const SQLSTATE_22027: [u8; 5] = *b"22027";
 pub(crate) const SQLSTATE_22028: [u8; 5] = *b"22028";
 pub(crate) const SQLSTATE_22029: [u8; 5] = *b"22029";
 pub(crate) const SQLSTATE_22030: [u8; 5] = *b"22030";
+pub(crate) const SQLSTATE_22031: [u8; 5] = *b"22031";
 pub(crate) const SQLSTATE_24000: [u8; 5] = *b"24000";
 pub(crate) const SQLSTATE_25000: [u8; 5] = *b"25000";
 /// Syntax error or access violation — the state a server error carries when it
@@ -231,7 +232,7 @@ diag_msgs! {
     ERR_VECTOR_DIMENSION = (SQLSTATE_22028, "Invalid vector dimension");
     ERR_VECTOR_BASE_TYPE = (SQLSTATE_22029, "Invalid vector base type");
     ERR_VECTOR_DATA_NULL = (SQLSTATE_22030, "Float array pointer in vector struct is NULL. It must be populated.");
-    ERR_VECTOR_VERSION = (*b"22031", "Requested vector base type is not supported for the negotiated vector version.");
+    ERR_VECTOR_VERSION = (SQLSTATE_22031, "Requested vector base type is not supported for the negotiated vector version.");
     ERR_INTERNAL_CONVERSION = (SQLSTATE_HY000, "Internal error converting value");
     // `SQL_DEFAULT_PARAM` is only legal for a canonical procedure call, which this
     // driver does not support, so the state is terminal rather than "not yet"

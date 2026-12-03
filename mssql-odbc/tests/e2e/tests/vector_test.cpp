@@ -148,6 +148,30 @@ TEST_F(VectorTest, NativeRoundTripBothBaseTypesAndBinaryDelivery) {
     }
 }
 
+TEST_F(VectorTest, PreConnectAttributeSelectsTheMode) {
+    // On unixODBC the Driver Manager replays a pre-connect string attribute
+    // through the ANSI setter, so this also covers that path.
+    SQLHDBC dbc = SQL_NULL_HDBC;
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc), SQL_HANDLE_ENV, env_);
+    auto mode = ODBCTestUtils::ToSqlTStr("v1");
+    ASSERT_SQL_OK(SQLSetConnectAttr(dbc, SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                                    const_cast<SQLTCHAR*>(mode.c_str()), SQL_NTS),
+                  SQL_HANDLE_DBC, dbc);
+    auto connstr = ODBCTestUtils::BuildConnectionString();
+    SQLRETURN rc = SQLDriverConnect(dbc, nullptr, const_cast<SQLTCHAR*>(connstr.c_str()),
+                                    SQL_NTS, nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT);
+    EXPECT_TRUE(SQL_SUCCEEDED(rc)) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc);
+    if (SQL_SUCCEEDED(rc)) {
+        SQLUINTEGER value = 0;
+        EXPECT_SQL_OK(SQLGetConnectAttrW(dbc, SQL_COPT_SS_VECTOR_TYPE_SUPPORT, &value,
+                                         sizeof(value), nullptr),
+                      SQL_HANDLE_DBC, dbc);
+        EXPECT_EQ(1u, value);
+        SQLDisconnect(dbc);
+    }
+    SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+}
+
 TEST_F(VectorTest, ConnectedModeGetterAndSetterDiagnostics) {
     SQLUINTEGER mode = 0;
     SQLINTEGER length = 0;
@@ -218,6 +242,21 @@ TEST_F(VectorTest, TableValuedParameterVectorColumnWithNullRow) {
     const std::string proc_name = "VecTvp_" + suffix;
     for (SQLINTEGER base : {0, 1}) {
         SCOPED_TRACE(base);
+        if (base == 1) {
+            std::array<float, 1> probe_value = {1};
+            SQL_SS_VECTOR_STRUCT probe = {};
+            probe.dimension = 1;
+            probe.type = 1;
+            probe.data.f32 = probe_value.data();
+            SQLLEN probe_size = sizeof(probe) + sizeof(probe_value);
+            ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SS_VECTOR,
+                                           SQL_SS_VECTOR, probe_size, 1, &probe, probe_size,
+                                           &probe_size),
+                          SQL_HANDLE_STMT, stmt_);
+            if (Float16Refused(Exec("SELECT ?"))) continue;
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+        }
         Exec("IF OBJECT_ID('dbo." + proc_name + "') IS NOT NULL DROP PROCEDURE dbo." + proc_name);
         SQLFreeStmt(stmt_, SQL_CLOSE);
         Exec("IF TYPE_ID('dbo." + type_name + "') IS NOT NULL DROP TYPE dbo." + type_name);
