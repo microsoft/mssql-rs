@@ -24,6 +24,10 @@ pub(crate) struct TdsReadBuffer {
     /// this to fail a short read instead of blocking on a socket that will stay
     /// silent.
     pub(crate) end_of_message: bool,
+    /// Advances whenever bytes may enter or move within `working_buffer`.
+    /// Equal values before and after a read prove it consumed only bytes that
+    /// were already buffered, and that they still sit where they were.
+    pub(crate) generation: u32,
 }
 
 impl TdsReadBuffer {
@@ -37,11 +41,13 @@ impl TdsReadBuffer {
             pending_bytes: 0,
             pending_bytes_offset: 0,
             end_of_message: false,
+            generation: 0,
         }
     }
 
     pub(crate) fn change_packet_size(&mut self, packet_size: u32) {
         if packet_size != self.max_packet_size as u32 {
+            self.generation = self.generation.wrapping_add(1);
             self.max_packet_size = packet_size as usize;
             self.working_buffer.resize(packet_size as usize * 2, 0);
             self.buffer_position = 0;
@@ -180,12 +186,14 @@ impl TdsReadBuffer {
     /// packet, so the previous message's terminator says nothing about what
     /// comes next.
     pub(crate) fn reset_to_length(&mut self, length: usize) {
+        self.generation = self.generation.wrapping_add(1);
         self.buffer_position = 0;
         self.buffer_length = length;
         self.end_of_message = false;
     }
 
     pub(crate) fn shift_data_to_front(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         let remaining = self.get_remaining_byte_count();
 
         // Move the remaining data to front FIRST, before touching pending bytes.
@@ -208,6 +216,7 @@ impl TdsReadBuffer {
     }
 
     pub(crate) fn remove_header_from_packet(&mut self, new_packet_size: usize) {
+        self.generation = self.generation.wrapping_add(1);
         self.working_buffer.copy_within(
             self.buffer_length + 8..self.buffer_length + new_packet_size,
             self.buffer_length,

@@ -36,7 +36,14 @@ type CompleteBufferedPlp = Option<Option<(usize, Option<u64>, usize)>>;
 /// Production clients always use the network arm. The dynamic arm preserves the
 /// custom transports used by unit tests, downstream test helpers, and fuzzing
 /// without putting production row decoding behind a trait object.
+// The size difference exists only in builds that have the dynamic arm.
+// Boxing the network arm to satisfy the lint would add an indirection to every
+// production read.
 #[derive(Debug)]
+#[cfg_attr(
+    any(test, feature = "test-util", fuzzing),
+    allow(clippy::large_enum_variant)
+)]
 pub(crate) enum AnyTransport {
     Network(NetworkTransport),
     #[cfg(any(test, feature = "test-util", fuzzing))]

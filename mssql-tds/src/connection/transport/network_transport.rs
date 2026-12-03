@@ -30,9 +30,9 @@ use crate::io::packet_writer::PacketWriter;
 use crate::io::reader_writer::{NetworkReader, NetworkReaderWriter, NetworkWriter};
 use crate::io::token_stream::{
     BufferedToken, ColumnPolicy, ParserContext, PlpPauseState, RowHeader, RowPauseState,
-    RowReadResult, TdsTokenStreamReader, log_received_token, measure_buffered_token,
-    read_active_plp_bytes_internal, receive_row_header_internal, receive_row_into_internal,
-    receive_token_internal, resume_row_into_internal,
+    RowReadResult, TdsTokenStreamReader, dispatch_token, log_received_token,
+    measure_buffered_token, read_active_plp_bytes_internal, receive_row_header_internal,
+    receive_row_into_internal, receive_token_internal, resume_row_into_internal,
 };
 use crate::message::attention::AttentionRequest;
 use crate::message::login_options::TdsVersion;
@@ -1391,6 +1391,49 @@ async fn receive_data_classification_internal(
         .map(Some)
 }
 
+/// [`receive_token_internal`] that answers a COLMETADATA identical to the last
+/// one from [`ColMetadataCache`] instead of parsing it again.
+async fn receive_token_with_metadata_cache(
+    transport: &mut NetworkTransport,
+    context: &ParserContext,
+) -> TdsResult<Tokens> {
+    let token_type_byte = transport.read_byte().await?;
+    let token_type: TokenType = token_type_byte.try_into()?;
+    log_received_token(&token_type, token_type_byte);
+    if token_type != TokenType::ColMetadata {
+        return dispatch_token(transport, &*PARSER_REGISTRY, token_type, context).await;
+    }
+    let column_encryption_supported = context.is_column_encryption_supported();
+    if let Some(metadata) = transport.take_cached_colmetadata(column_encryption_supported) {
+        return Ok(Tokens::ColMetadata(metadata));
+    }
+    let generation = transport.tds_read_buffer.generation;
+    let start = transport.tds_read_buffer.buffer_position;
+    let remaining = transport.tds_read_buffer.get_remaining_byte_count();
+    let token = dispatch_token(transport, &*PARSER_REGISTRY, token_type, context).await?;
+    if let Tokens::ColMetadata(metadata) = &token
+        && transport.tds_read_buffer.generation == generation
+        && let Some(consumed) =
+            remaining.checked_sub(transport.tds_read_buffer.get_remaining_byte_count())
+    {
+        transport.cache_colmetadata(start, consumed, column_encryption_supported, metadata);
+    }
+    Ok(token)
+}
+
+/// The last COLMETADATA payload parsed from bytes already in the read buffer,
+/// with what it parsed to.
+///
+/// Re-executing a statement returns the same COLMETADATA every time. Parsing
+/// is a pure function of the payload and of whether Always Encrypted was
+/// negotiated, so a payload equal byte-for-byte to the cached one, under the
+/// same setting, parses to `metadata` and can share it.
+struct ColMetadataCache {
+    payload: Vec<u8>,
+    column_encryption_supported: bool,
+    metadata: Arc<ColMetadataToken>,
+}
+
 /// Mutable row-decoding state used while discarding a cancelled response.
 ///
 /// Metadata can change between queued result sets, and row tokens are not
@@ -1434,6 +1477,7 @@ pub(crate) struct NetworkTransport {
     data_classification_version: Option<DataClassificationVersion>,
     /// Tokens drained by the transport but still needed by client state handling.
     attention_settlement: Option<Box<AttentionSettlement>>,
+    colmetadata_cache: Option<Box<ColMetadataCache>>,
 }
 
 impl std::fmt::Debug for NetworkTransport {
@@ -1551,6 +1595,81 @@ impl NetworkTransport {
             column_encryption_supported: false,
             data_classification_version: None,
             attention_settlement: None,
+            colmetadata_cache: None,
+        }
+    }
+
+    /// Consumes a buffered COLMETADATA payload equal to the cached one and
+    /// returns the metadata it parses to.
+    fn take_cached_colmetadata(
+        &mut self,
+        column_encryption_supported: bool,
+    ) -> Option<Arc<ColMetadataToken>> {
+        let cache = self.colmetadata_cache.as_deref()?;
+        if cache.column_encryption_supported != column_encryption_supported
+            || !self
+                .tds_read_buffer
+                .get_buffered_slice()
+                .starts_with(&cache.payload)
+        {
+            return None;
+        }
+        let metadata = Arc::clone(&cache.metadata);
+        let consumed = self.tds_read_buffer.consume_bytes(cache.payload.len());
+        debug_assert!(
+            consumed.is_ok(),
+            "the payload was just matched in the buffer"
+        );
+        consumed.ok()?;
+        Some(metadata)
+    }
+
+    /// Remembers the COLMETADATA payload just parsed from
+    /// `working_buffer[start..start + consumed]`. Call only when the buffer
+    /// generation did not change during the parse, so those bytes are exactly
+    /// the ones parsed.
+    ///
+    /// Always Encrypted metadata is not cached: the cell decryptor is memoized
+    /// per metadata allocation, and sharing one across executions would skip
+    /// re-resolving keys.
+    fn cache_colmetadata(
+        &mut self,
+        start: usize,
+        consumed: usize,
+        column_encryption_supported: bool,
+        metadata: &Arc<ColMetadataToken>,
+    ) {
+        if !metadata.cek_table.is_empty()
+            || metadata
+                .columns
+                .iter()
+                .any(|column| column.crypto_metadata.is_some())
+        {
+            self.colmetadata_cache = None;
+            return;
+        }
+        let Some(payload) = self
+            .tds_read_buffer
+            .working_buffer
+            .get(start..start + consumed)
+            .filter(|payload| !payload.is_empty())
+        else {
+            return;
+        };
+        match self.colmetadata_cache.as_deref_mut() {
+            Some(cache) => {
+                cache.payload.clear();
+                cache.payload.extend_from_slice(payload);
+                cache.column_encryption_supported = column_encryption_supported;
+                cache.metadata = Arc::clone(metadata);
+            }
+            None => {
+                self.colmetadata_cache = Some(Box::new(ColMetadataCache {
+                    payload: payload.to_vec(),
+                    column_encryption_supported,
+                    metadata: Arc::clone(metadata),
+                }));
+            }
         }
     }
 
@@ -2360,7 +2479,7 @@ impl NetworkTransport {
     ) -> bool {
         match token {
             Tokens::ColMetadata(metadata) => {
-                context.metadata = Some(Arc::new(metadata));
+                context.metadata = Some(metadata);
                 false
             }
             Tokens::Row(_) => false,
@@ -3381,7 +3500,7 @@ impl NetworkTransport {
         let attention_stream = self.stream.as_ref().cloned();
         let already_dead = self.known_dead;
         let outcome = {
-            let mut read = std::pin::pin!(receive_token_internal(self, &*PARSER_REGISTRY, context));
+            let mut read = std::pin::pin!(receive_token_with_metadata_cache(self, context));
             read_to_attention_boundary(
                 read.as_mut(),
                 remaining_request_timeout,
@@ -7419,6 +7538,118 @@ pub(crate) mod tests {
             packet.append_byte(0);
         }
         packet.append_i32(value).build()
+    }
+
+    async fn read_colmetadata(
+        transport: &mut NetworkTransport,
+        column_encryption_supported: bool,
+    ) -> Arc<ColMetadataToken> {
+        let context = ParserContext::ColumnEncryption(column_encryption_supported);
+        match transport.receive_token(&context, None, None).await.unwrap() {
+            Tokens::ColMetadata(metadata) => metadata,
+            other => panic!("expected COLMETADATA, got {other:?}"),
+        }
+    }
+
+    fn column_name(metadata: &ColMetadataToken) -> &str {
+        &metadata.columns[0].column_name
+    }
+
+    #[tokio::test]
+    async fn repeated_colmetadata_shares_the_cached_metadata() {
+        let mut tokens = Vec::new();
+        for name in ["a", "a", "b", "b"] {
+            tokens.extend(int4_colmetadata_bytes(name));
+        }
+        let mut transport = create_network_transport_with_data(
+            &TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&tokens)
+                .build(),
+        );
+
+        let first = read_colmetadata(&mut transport, false).await;
+        let repeat = read_colmetadata(&mut transport, false).await;
+        let changed = read_colmetadata(&mut transport, false).await;
+        let changed_repeat = read_colmetadata(&mut transport, false).await;
+
+        assert!(Arc::ptr_eq(&first, &repeat));
+        assert_eq!(column_name(&changed), "b");
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert!(Arc::ptr_eq(&changed, &changed_repeat));
+        assert_eq!(transport.tds_read_buffer.get_remaining_byte_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cached_colmetadata_requires_the_same_encryption_setting() {
+        let tokens = [int4_colmetadata_bytes("a"), int4_colmetadata_bytes("a")].concat();
+        let mut transport = create_network_transport_with_data(
+            &TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&tokens)
+                .build(),
+        );
+        let first = read_colmetadata(&mut transport, false).await;
+        transport.tds_read_buffer.consume_bytes(1).unwrap();
+
+        assert!(transport.take_cached_colmetadata(true).is_none());
+        let cached = transport.take_cached_colmetadata(false).unwrap();
+        assert!(Arc::ptr_eq(&first, &cached));
+    }
+
+    /// A token split across packets is parsed from bytes that moved in the
+    /// buffer, so it is not cached; the next whole one is.
+    #[tokio::test]
+    async fn colmetadata_split_across_packets_is_not_cached() {
+        let token = int4_colmetadata_bytes("ab");
+        let (head, tail) = token.split_at(5);
+        let mut stream = TestPacketBuilder::new(PacketType::TabularResult)
+            .continuation()
+            .append_bytes(head)
+            .build();
+        stream.extend(
+            TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(tail)
+                .append_bytes(&token)
+                .append_bytes(&token)
+                .build(),
+        );
+        let mut transport = create_network_transport_with_data(&stream);
+
+        let split = read_colmetadata(&mut transport, false).await;
+        let whole = read_colmetadata(&mut transport, false).await;
+        let repeat = read_colmetadata(&mut transport, false).await;
+
+        assert_eq!(column_name(&split), "ab");
+        assert_eq!(column_name(&whole), "ab");
+        assert!(!Arc::ptr_eq(&split, &whole));
+        assert!(Arc::ptr_eq(&whole, &repeat));
+    }
+
+    #[tokio::test]
+    async fn encrypted_colmetadata_is_not_cached() {
+        let mut token = vec![TokenType::ColMetadata as u8];
+        token.extend_from_slice(&1_u16.to_le_bytes());
+        token.extend_from_slice(&0_u16.to_le_bytes()); // empty CEK table
+        token.extend_from_slice(&0_u32.to_le_bytes());
+        token.extend_from_slice(&0x0800_u16.to_le_bytes()); // encrypted
+        token.push(TdsDataType::Int4 as u8);
+        token.extend_from_slice(&0_u16.to_le_bytes()); // CEK table ordinal
+        token.extend_from_slice(&0_u32.to_le_bytes());
+        token.push(TdsDataType::Int4 as u8);
+        token.extend_from_slice(&[2, 1, 1]); // algorithm, encryption type, rule version
+        token.push(1);
+        token.extend_from_slice(&encode_utf16_le("e"));
+        let mut transport = create_network_transport_with_data(
+            &TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&token)
+                .append_bytes(&token)
+                .build(),
+        );
+
+        let first = read_colmetadata(&mut transport, true).await;
+        let second = read_colmetadata(&mut transport, true).await;
+
+        assert!(first.columns[0].crypto_metadata.is_some());
+        assert!(!Arc::ptr_eq(&first, &second));
     }
 
     /// Buffered reads must complete without constructing a Tokio timer.
