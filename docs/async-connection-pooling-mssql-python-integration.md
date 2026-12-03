@@ -840,6 +840,10 @@ cleanup deadline through native release, and last-owner destruction discards.
 Execute, executemany and fetch/result advancement irreversibly mark pooled
 sessions for discard on non-server errors, even before an open batch is recorded.
 A synchronized SQL-server error alone does not force discard.
+Accepted execute/executemany cancellation also marks discard, including during
+description materialization or before result publication. Successful protocol
+settlement preserves direct-session usability but cannot make a cancelled pooled
+session reusable.
 Successful cursor close releases that cursor's logical-parent reference;
 retained closed cursor objects do not keep the last pooled lease borrowed.
 The delivery bridge retains the attempt and lease until publication on the

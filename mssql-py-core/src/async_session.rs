@@ -570,6 +570,7 @@ impl AsyncConnectionState {
                 return false;
             };
             active.cancel_requested = true;
+            self.mark_for_discard();
             cancel_handle
         };
         cancel_handle.cancel();
@@ -1153,6 +1154,7 @@ mod tests {
                         FetchCompletion::Published
                     );
                 }
+                assert_eq!(state.must_discard(), cancelled);
             }
         }
     }

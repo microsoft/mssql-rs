@@ -590,6 +590,139 @@ asyncio.run(run())
 }
 
 #[test]
+#[cfg(debug_assertions)]
+fn late_execute_cancellation_discards_pooled_sessions_but_preserves_direct_use() {
+    let runtime = pyo3_async_runtimes::tokio::get_runtime();
+    for pooled in [false, true] {
+        for many in [false, true] {
+            let manager = runtime.block_on(async { manager() });
+            let mut tokens = Vec::new();
+            if pooled {
+                tokens.push(done_no_more());
+            }
+            tokens.extend([
+                done_no_more(),
+                done_no_more(),
+                env_change_reset_connection(),
+                done_no_more(),
+            ]);
+            let (client, transport) = tds_client_from_tokens_capturing(tokens);
+            let (replacement, replacement_transport) =
+                tds_client_from_tokens_capturing(vec![done_no_more()]);
+            let factory = Factory {
+                clients: Mutex::new(VecDeque::from([OpenedConnection::new(
+                    replacement,
+                    AuthMetadata {
+                        binding: spec().expected_auth().clone(),
+                        expiry: TokenExpiry::NonToken,
+                    },
+                )])),
+                calls: AtomicUsize::new(0),
+            };
+            let logical = Arc::new(if pooled {
+                factory
+                    .clients
+                    .lock()
+                    .unwrap()
+                    .push_front(OpenedConnection::new(
+                        client,
+                        AuthMetadata {
+                            binding: spec().expected_auth().clone(),
+                            expiry: TokenExpiry::NonToken,
+                        },
+                    ));
+                let lease = runtime.block_on(acquire(&manager, &factory));
+                LogicalConnection::from_handle(ConnHandle::Pooled(Box::new(lease)), CLOSE_TIMEOUT)
+            } else {
+                LogicalConnection::new(client)
+            });
+            Python::attach(|py| {
+                let globals = PyDict::new(py);
+                globals.set_item("many", many).unwrap();
+                globals
+                    .set_item("OperationalError", py.get_type::<OperationalError>())
+                    .unwrap();
+                globals
+                    .set_item(
+                        "arm_pause",
+                        pyo3::wrap_pyfunction!(
+                            crate::async_execute::_arm_execute_publication_pause,
+                            py
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                globals
+                    .set_item(
+                        "release_pause",
+                        pyo3::wrap_pyfunction!(
+                            crate::async_execute::_release_execute_publication_pause,
+                            py
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                globals
+                    .set_item(
+                        "connection",
+                        Py::new(
+                            py,
+                            PyAsyncConnection::from_logical(logical.clone(), None, true),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                py.run(
+                    cr"
+import asyncio
+async def run():
+    cursor = connection.cursor()
+    paused = arm_pause()
+    try:
+        if many:
+            pending = cursor.executemany('SELECT ?', [(1,)], use_prepare=False)
+        else:
+            pending = cursor.execute('SELECT 1', use_prepare=False)
+        await asyncio.wait_for(paused, timeout=5)
+        assert not pending.done()
+        await asyncio.wait_for(pending._cancel_and_settle(), timeout=6)
+        try:
+            await pending
+        except OperationalError as error:
+            assert 'cancel' in str(error).lower(), str(error)
+        else:
+            raise AssertionError('Cancelled execute published a successful result')
+        assert cursor.description is None
+        await cursor.execute('SELECT 2', use_prepare=False)
+        await cursor.close()
+    finally:
+        release_pause()
+        await connection.close()
+asyncio.run(run())
+",
+                    Some(&globals),
+                    None,
+                )
+                .unwrap();
+            });
+            assert!(!logical.state.is_broken());
+            assert_eq!(
+                Arc::strong_count(&transport),
+                1,
+                "pooled={pooled}, many={many}"
+            );
+            if pooled {
+                let next = runtime.block_on(acquire(&manager, &factory));
+                assert_eq!(factory.calls.load(Ordering::SeqCst), 2);
+                assert_eq!(Arc::strong_count(&replacement_transport), 2);
+                drop(next);
+            }
+            runtime.block_on(manager.shutdown()).unwrap();
+        }
+    }
+}
+
+#[test]
 fn closed_python_cursors_release_the_last_parent_without_collection() {
     let runtime = pyo3_async_runtimes::tokio::get_runtime();
     let manager = runtime.block_on(async { manager() });
