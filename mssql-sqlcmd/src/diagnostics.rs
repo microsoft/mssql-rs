@@ -2297,7 +2297,15 @@ impl Diagnosis {
             }
         });
 
-        self.moved_past(target, &groups, primary_at, &all);
+        self.moved_past(
+            target,
+            &groups,
+            primary_at,
+            &all,
+            lookup
+                .filter(|l| l.ok == Some(true))
+                .and_then(|l| l.detail(connect_stage::PIPE_PATH)),
+        );
         if let Some(dns) = superseded_dns {
             self.superseded_resolver_failure(dns);
         }
@@ -3791,13 +3799,16 @@ impl Diagnosis {
     /// DAC port): an informational finding each, and their errors kept as
     /// evidence, marked superseded, as a normal run reports only the last
     /// transport's. `np:` is no protocol order: its one pipe is the
-    /// connection's.
+    /// connection's. `listed_pipe` is the pipe SQL Server Browser listed,
+    /// which the order moves on to after TCP for a named instance; the
+    /// order's pipe is otherwise the server's standard pipe.
     fn moved_past(
         &mut self,
         target: &Target,
         groups: &[Transport],
         current: Option<usize>,
         all: &[&Step],
+        listed_pipe: Option<&str>,
     ) {
         for (index, group) in groups.iter().enumerate() {
             if Some(index) == current {
@@ -3819,6 +3830,13 @@ impl Diagnosis {
                 }
                 Some(_) => ("diagnose.transport.named_pipes", "named pipes"),
             };
+            // The pipe the order moved on to is the one SQL Server Browser
+            // listed, as the report's `pipeSource` says.
+            let to_listed_pipe = listed_pipe.is_some()
+                && next
+                    .and_then(|n| n.pipe)
+                    .and_then(|pipe| pipe.detail(connect_stage::PIPE_PATH))
+                    == listed_pipe;
             match group.pipe {
                 Some(pipe) if !group.opened() => {
                     let reason = match pipe.detail(connect_stage::ERROR) {
@@ -3872,21 +3890,33 @@ impl Diagnosis {
                 None if !group.opened() => self.finding(
                     Certainty::Informational,
                     CheckId::ConnectionAttempt,
-                    if self.wants(Depth::ConnectionAttempt) {
-                        LocalizedText::new(
+                    match (to_listed_pipe, self.wants(Depth::ConnectionAttempt)) {
+                        (false, true) => LocalizedText::new(
                             "diagnose.finding.named_pipe_fallback",
                             "TCP did not connect; without a protocol prefix sqlcmd then tries \
                              named pipes, so the connection attempt was made over the server's \
                              standard pipe.",
                             vec![],
-                        )
-                    } else {
-                        LocalizedText::new(
+                        ),
+                        (false, false) => LocalizedText::new(
                             "diagnose.finding.named_pipe_fallback_untried",
                             "TCP did not connect; without a protocol prefix sqlcmd then tries the \
                              server's standard pipe.",
                             vec![],
-                        )
+                        ),
+                        (true, true) => LocalizedText::new(
+                            "diagnose.finding.listed_pipe_fallback",
+                            "TCP did not connect; without a protocol prefix sqlcmd then tries \
+                             named pipes, so the connection attempt was made over the pipe SQL \
+                             Server Browser listed.",
+                            vec![],
+                        ),
+                        (true, false) => LocalizedText::new(
+                            "diagnose.finding.listed_pipe_fallback_untried",
+                            "TCP did not connect; without a protocol prefix sqlcmd then tries the \
+                             pipe SQL Server Browser listed.",
+                            vec![],
+                        ),
                     },
                 ),
                 _ => {
@@ -3925,13 +3955,23 @@ impl Diagnosis {
                         self.finding(
                             Certainty::Informational,
                             CheckId::ConnectionAttempt,
-                            LocalizedText::new(
-                                "diagnose.finding.named_pipe_fallback_after_attempt",
-                                "The connection attempt over TCP failed; without a protocol \
-                                 prefix sqlcmd then tries named pipes, so the connection attempt \
-                                 was made over the server's standard pipe.",
-                                vec![],
-                            ),
+                            if to_listed_pipe {
+                                LocalizedText::new(
+                                    "diagnose.finding.listed_pipe_fallback_after_attempt",
+                                    "The connection attempt over TCP failed; without a protocol \
+                                     prefix sqlcmd then tries named pipes, so the connection \
+                                     attempt was made over the pipe SQL Server Browser listed.",
+                                    vec![],
+                                )
+                            } else {
+                                LocalizedText::new(
+                                    "diagnose.finding.named_pipe_fallback_after_attempt",
+                                    "The connection attempt over TCP failed; without a protocol \
+                                     prefix sqlcmd then tries named pipes, so the connection \
+                                     attempt was made over the server's standard pipe.",
+                                    vec![],
+                                )
+                            },
                         );
                     } else {
                         let reason = first_error.unwrap_or_else(|| {
@@ -12612,6 +12652,165 @@ pub(crate) mod tests {
         assert_eq!(attempt.coverage, Coverage::Diagnosed);
         assert_eq!(attempt.field("transport"), Some("sharedMemory"));
         assert_eq!(attempt.field("failedPhase"), Some("login"));
+    }
+
+    /// Without a prefix, a named instance's protocol order moves on from TCP
+    /// to the pipe SQL Server Browser listed, and the finding says so, as
+    /// `pipeSource` does, whether TCP did not connect or connected and its
+    /// attempt failed before the login; a default instance's order moves on
+    /// to the server's standard pipe.
+    #[test]
+    fn the_pipe_the_protocol_order_moved_on_to_is_named_by_its_source() {
+        let listed = r"\\db01\pipe\MSSQL$INST\custom";
+        let refused = (
+            Stage::Tcp,
+            Some(false),
+            &[
+                (cs::ADDRESS, "10.0.0.1"),
+                (cs::PORT, "50001"),
+                (cs::IO_KIND, "ConnectionRefused"),
+                (cs::OS_ERROR, "10061"),
+                (cs::ERROR, "refused"),
+            ][..],
+        );
+        // SQL Server Browser listed a TCP port and a custom pipe; TCP did not
+        // connect, or connected and pre-login failed; then the listed pipe.
+        let named = |tcp_connected: bool, depth_reached: bool| {
+            let stages = Stages::new()
+                .add(
+                    Stage::InstanceLookup,
+                    Some(true),
+                    0,
+                    1,
+                    &[
+                        (cs::SERVER, "db01"),
+                        (cs::INSTANCE, "INST"),
+                        (cs::ADDRESSES, "10.0.0.1"),
+                        (cs::PORT, "50001"),
+                        (cs::PIPE_PATH, listed),
+                    ],
+                )
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    1,
+                    2,
+                    &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+                );
+            let stages = if tcp_connected {
+                stages
+                    .add(
+                        Stage::Tcp,
+                        Some(true),
+                        2,
+                        3,
+                        &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "50001")],
+                    )
+                    .add(
+                        Stage::Prelogin,
+                        Some(false),
+                        3,
+                        5,
+                        &[(cs::ERROR, "The connection was reset.")],
+                    )
+            } else {
+                stages.add(refused.0, refused.1, 2, 5, refused.2)
+            };
+            let stages = stages.add(
+                Stage::Pipe,
+                Some(true),
+                6,
+                7,
+                &[(cs::KIND, cs::KIND_NAMED_PIPE), (cs::PIPE_PATH, listed)],
+            );
+            if depth_reached {
+                stages.add(Stage::Prelogin, Some(true), 7, 8, &[]).add(
+                    Stage::Login,
+                    Some(true),
+                    8,
+                    9,
+                    &[],
+                )
+            } else {
+                stages
+            }
+        };
+        let finding = |report: &Report, start: &str| {
+            report
+                .findings
+                .iter()
+                .map(|f| f.text.render("en-US"))
+                .find(|text| text.starts_with(start))
+                .unwrap_or_else(|| panic!("{start}: {:#?}", report.findings))
+        };
+
+        for (tcp_connected, start) in [
+            (false, "TCP did not connect"),
+            (true, "The connection attempt over TCP failed"),
+        ] {
+            let report = observed(
+                request(r"db01\INST", Depth::ConnectionAttempt),
+                named(tcp_connected, true),
+                Ended::Connected,
+            );
+            let text = finding(&report, start);
+            assert!(
+                text.ends_with("was made over the pipe SQL Server Browser listed."),
+                "{text}"
+            );
+            assert_eq!(
+                checked(&report, CheckId::InstanceResolution).field("pipeSource"),
+                Some("sqlBrowser")
+            );
+            assert_eq!(
+                checked(&report, CheckId::ConnectionAttempt).field("pipe"),
+                Some(listed)
+            );
+            let text = report::text(&report);
+            assert!(!text.contains("standard pipe"), "{text}");
+        }
+
+        // Below the connection attempt: the pipe the order tries next.
+        let report = observed(
+            request(r"db01\INST", Depth::NetworkReachability),
+            named(false, false),
+            Ended::Stopped,
+        );
+        let text = finding(&report, "TCP did not connect");
+        assert!(
+            text.ends_with("then tries the pipe SQL Server Browser listed."),
+            "{text}"
+        );
+
+        // A default instance: the server's standard pipe.
+        let standard = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+            )
+            .add(refused.0, refused.1, 1, 5, refused.2)
+            .add(
+                Stage::Pipe,
+                Some(true),
+                6,
+                7,
+                &[
+                    (cs::KIND, cs::KIND_NAMED_PIPE),
+                    (cs::PIPE_PATH, r"\\db01\pipe\sql\query"),
+                ],
+            )
+            .add(Stage::Prelogin, Some(true), 7, 8, &[])
+            .add(Stage::Login, Some(true), 8, 9, &[]);
+        let report = observed(
+            request("db01", Depth::ConnectionAttempt),
+            standard,
+            Ended::Connected,
+        );
+        let text = finding(&report, "TCP did not connect");
+        assert!(text.ends_with("over the server's standard pipe."), "{text}");
     }
 
     /// The SQL Server Browser lookup is read from its stage: its port, or why

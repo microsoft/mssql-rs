@@ -371,7 +371,9 @@ errors of a transport the order moved past stay in the JSON report, marked
 connect and the named pipe the order then tries opens, the TCP checks that
 failed do not apply either (`notApplicable`: sqlcmd's connection did not use
 TCP), and neither the outcome, the execution status nor the specialist area
-counts them. With a port, or
+counts them. An informational finding names the pipe the order moved on to
+after TCP: for a named instance the one SQL Server Browser listed (as
+`pipeSource: sqlBrowser` says), otherwise the server's standard pipe. With a port, or
 elsewhere, it is TCP alone, and `lpc:` (on Windows, to this computer only)
 or `np:` diagnoses a transport directly. At `endpointResolution`, which opens
 no connection, a local named instance given this way is not looked up, as
