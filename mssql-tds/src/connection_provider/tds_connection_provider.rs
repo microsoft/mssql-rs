@@ -120,12 +120,19 @@ impl Diagnosis {
 
     /// Whether the attempt stops at `stop`; if so, notes it. The caller then
     /// fails with [`Self::stop_error`].
+    #[must_use]
     pub(crate) fn stops_at(&self, stop: DiagnosticStop) -> bool {
         let stops = self.stop_after == Some(stop);
         if stops {
-            self.stopped.store(true, Ordering::Relaxed);
+            self.note_stopped();
         }
         stops
+    }
+
+    /// Notes a stop the login handler took (see
+    /// `HandlerFactory::stop_before_login`).
+    pub(crate) fn note_stopped(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
     }
 
     /// The error a diagnostic stop unwinds the attempt with.
@@ -888,7 +895,7 @@ impl TdsConnectionProvider {
         if let (Some(diagnosis), Some(stopped)) = (diagnosis, &factory.stop_before_login)
             && stopped.load(Ordering::Relaxed)
         {
-            diagnosis.stops_at(DiagnosticStop::Tls);
+            diagnosis.note_stopped();
         }
 
         match session_result {
@@ -1570,6 +1577,52 @@ mod tests {
 
         fn stopped(result: &TdsResult<Option<TdsClient>>) -> bool {
             matches!(result, Ok(None))
+        }
+
+        /// A stop after the handshake ends the attempt before login: `Ok(None)`,
+        /// no LOGIN7 sent, and the `login` stage is not recorded as failed.
+        #[test]
+        fn a_tls_stop_ends_before_login_without_a_failed_login_stage() {
+            let (ready, listening) = std::sync::mpsc::channel();
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async move {
+                        let server = mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
+                            .await
+                            .unwrap();
+                        ready
+                            .send((server.local_addr().port(), server.connection_store()))
+                            .unwrap();
+                        let _ = server.run_with_shutdown(shutdown_rx).await;
+                    });
+            });
+            let (port, store) = listening.recv().unwrap();
+
+            let (result, log) =
+                diagnose(&format!("tcp:127.0.0.1,{port}"), Some(DiagnosticStop::Tls));
+            assert!(stopped(&result), "{:?}", result.err());
+            let login = log.named(stage::LOGIN);
+            assert_eq!(login.len(), 1, "{:#?}", log.stages());
+            assert_eq!(login[0].field(stage::OK), None, "{login:#?}");
+            assert_eq!(login[0].field(stage::ERROR), None, "{login:#?}");
+            // Only the one connection: not the addresses after it.
+            assert_eq!(log.named(stage::TCP).len(), 1, "{:#?}", log.stages());
+
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                store
+                    .blocking_lock()
+                    .all()
+                    .values()
+                    .all(|c| !c.authenticated),
+                "no login was sent"
+            );
+            let _ = shutdown.send(());
+            server.join().unwrap();
         }
 
         /// Accepts connections on 127.0.0.1 and closes each at once.

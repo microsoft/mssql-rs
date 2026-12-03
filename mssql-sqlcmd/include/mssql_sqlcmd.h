@@ -416,7 +416,8 @@ typedef struct MssqlSqlcmdDiagnosticsRequest {
     MssqlSqlcmdText dedicated_admin_source_name;
     MssqlSqlcmdText workstation_name_source_name;
     /* Appended in 0.1.x: the data source's connection settings that diagnose
-       reports (and, for the first four, passes to its own client); a caller
+       reports (and passes server_spn, attach_db_file, server_certificate and
+       ip_address_preference to its own client); a caller
        that leaves them zeroed gets the defaults. A source is MSSQL_SQLCMD_SOURCE_*. */
     MssqlSqlcmdText server_spn;         /* ServerSPN; NULL or empty when not given */
     MssqlSqlcmdText attach_db_file;     /* AttachDBFileName; NULL or empty when not given */

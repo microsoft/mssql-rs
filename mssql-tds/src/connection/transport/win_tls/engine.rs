@@ -106,14 +106,17 @@ impl TlsEngine for SchannelEngine {
         let validated = matches!(kind, CredKind::AutoValidate);
         let certificate_stage = connect_stage::certificate_stage(
             params.host_name,
-            validated,
-            validated,
-            matches!(kind, CredKind::ManualValidate),
+            connect_stage::CertificateChecks {
+                chain_validated: validated,
+                name_validated: validated,
+                pinned: matches!(kind, CredKind::ManualValidate),
+            },
         );
-        if !certificate_stage.is_disabled()
-            && let Ok(der) = validate::query_remote_cert_der(stream.ctx())
-        {
-            connect_stage::record_certificate(&certificate_stage, params.host_name, &der);
+        if !certificate_stage.is_disabled() {
+            match validate::query_remote_cert_der(stream.ctx()) {
+                Ok(der) => certificate_stage.record(&der),
+                Err(_) => certificate_stage.record_unreadable(),
+            }
         }
 
         if let Err(e) = validate::validate_after_handshake(

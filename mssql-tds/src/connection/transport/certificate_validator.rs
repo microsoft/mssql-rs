@@ -220,6 +220,26 @@ impl CertificateSummary {
         })
     }
 
+    /// The subject alternative names, DNS names then IP addresses,
+    /// comma-separated.
+    pub(crate) fn names_list(&self) -> String {
+        use std::fmt::Write;
+        let mut list = String::new();
+        for name in &self.dns_names {
+            if !list.is_empty() {
+                list.push_str(", ");
+            }
+            list.push_str(name);
+        }
+        for address in &self.ip_addresses {
+            if !list.is_empty() {
+                list.push_str(", ");
+            }
+            let _ = write!(list, "{address}");
+        }
+        list
+    }
+
     /// Whether the certificate names `host`: an IP address by its subject
     /// alternative name; a DNS name by it, a wildcard standing for exactly one
     /// leading label, or by the common name when there is no subject
@@ -245,13 +265,12 @@ impl CertificateSummary {
 /// pattern `*.example.com` matches one label before `example.com`, no more
 /// and no fewer.
 fn dns_name_matches(pattern: &str, host: &str) -> bool {
-    let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
-    let host = host.to_ascii_lowercase();
+    let pattern = pattern.trim_end_matches('.');
     match pattern.strip_prefix("*.") {
         Some(rest) => host
             .split_once('.')
-            .is_some_and(|(label, tail)| !label.is_empty() && tail == rest),
-        None => pattern == host,
+            .is_some_and(|(label, tail)| !label.is_empty() && tail.eq_ignore_ascii_case(rest)),
+        None => pattern.eq_ignore_ascii_case(host),
     }
 }
 

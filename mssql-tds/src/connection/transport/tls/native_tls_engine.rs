@@ -119,21 +119,23 @@ impl TlsEngine for NativeTlsEngine {
                 let verified = !params.validation.accept_invalid_certs;
                 let certificate_stage = connect_stage::certificate_stage(
                     params.host_name,
-                    verified,
-                    verified && !params.validation.accept_invalid_hostnames,
-                    params.server_certificate_path.is_some(),
+                    connect_stage::CertificateChecks {
+                        chain_validated: verified,
+                        name_validated: verified && !params.validation.accept_invalid_hostnames,
+                        pinned: params.server_certificate_path.is_some(),
+                    },
                 );
-                let diagnosing = !certificate_stage.is_disabled();
-                if diagnosing
-                    && params.server_certificate_path.is_none()
-                    && let Some(der) = stream
+                if !certificate_stage.is_disabled() && params.server_certificate_path.is_none() {
+                    match stream
                         .get_ref()
                         .peer_certificate()
                         .ok()
                         .flatten()
                         .and_then(|certificate| certificate.to_der().ok())
-                {
-                    connect_stage::record_certificate(&certificate_stage, params.host_name, &der);
+                    {
+                        Some(der) => certificate_stage.record(&der),
+                        None => certificate_stage.record_unreadable(),
+                    }
                 }
 
                 if let Some(cert_path) = params.server_certificate_path {
@@ -149,11 +151,7 @@ impl TlsEngine for NativeTlsEngine {
                         peer_cert.to_der().map_err(crate::error::Error::TlsError)?;
 
                     // Recorded before the comparison, so a mismatch has it.
-                    connect_stage::record_certificate(
-                        &certificate_stage,
-                        params.host_name,
-                        &server_cert_der,
-                    );
+                    certificate_stage.record(&server_cert_der);
 
                     certificate_validator::validate_server_certificate(
                         cert_path,

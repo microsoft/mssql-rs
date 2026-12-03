@@ -381,7 +381,14 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
                     login_stage.record(connect_stage::REDIRECTED, true);
                     login_stage.record(connect_stage::HOST, host.as_str());
                     login_stage.record(connect_stage::PORT, *port);
-                } else {
+                } else if !self
+                    .factory
+                    .stop_before_login
+                    .as_ref()
+                    .is_some_and(|stopped| stopped.load(Ordering::Relaxed))
+                {
+                    // A diagnostic stop before login is not a failed login:
+                    // LOGIN7 was never sent.
                     connect_stage::record_error(&login_stage, error);
                 }
             })?;

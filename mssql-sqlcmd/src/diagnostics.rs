@@ -57,7 +57,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mssql_tds::connection::client_context::{
-    ClientContext, IPAddressPreference, TdsAuthenticationMethod, TransportContext,
+    ClientContext, IPAddressPreference as TdsIpAddressPreference, TdsAuthenticationMethod,
+    TransportContext,
 };
 use mssql_tds::connection::connect_stage;
 use mssql_tds::connection::tds_client::{ResultSet, StatementResult, TdsClient};
@@ -1747,6 +1748,10 @@ struct Diagnosis {
     server_certificate_unusable: bool,
 }
 
+/// The largest server certificate file given to the diagnostic client: the
+/// client reads the whole file on the thread that runs the attempt.
+const MAX_SERVER_CERTIFICATE_FILE: u64 = 1 << 20;
+
 fn millis(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -2228,9 +2233,7 @@ impl Diagnosis {
         // sent: the checks before the attempt are of the target's connection.
         let redirect_at = steps
             .iter()
-            .filter(|s| {
-                s.stage == Stage::Login && s.detail(connect_stage::REDIRECTED) == Some("true")
-            })
+            .filter(|s| is_redirected_login(s))
             .map(|s| s.ended)
             .min();
         let all: Vec<&Step> = steps.iter().collect();
@@ -2472,9 +2475,7 @@ impl Diagnosis {
         client: Option<&TdsClient>,
     ) {
         steps.sort_by_key(|s| s.started);
-        let redirected = steps.iter().any(|s| {
-            s.stage == Stage::Login && s.detail(connect_stage::REDIRECTED) == Some("true")
-        });
+        let redirected = steps.iter().any(is_redirected_login);
         let all: Vec<&Step> = steps.iter().collect();
         let all_groups = transports(&all);
         self.connection_attempt(
@@ -4396,13 +4397,22 @@ impl Diagnosis {
                 // Missing or not allowed: the client says so at once.
                 Err(_) => return true,
             };
-            if !metadata.is_file() {
+            if metadata.is_dir() {
+                // A directory fails at once, as a missing file does.
+                return true;
+            }
+            // A pipe, device or socket may block; a large file is read whole
+            // by the client.
+            if !metadata.is_file() || metadata.len() > MAX_SERVER_CERTIFICATE_FILE {
                 return false;
             }
-            // A certificate is small; a file this large is not read whole.
-            let mut bytes = Vec::new();
-            let _ = std::fs::File::open(&path)
-                .and_then(|file| file.take(1 << 20).read_to_end(&mut bytes));
+            // Read, to find out whether it answers; the bytes are not kept.
+            let _ = std::fs::File::open(&path).and_then(|file| {
+                std::io::copy(
+                    &mut file.take(MAX_SERVER_CERTIFICATE_FILE),
+                    &mut std::io::sink(),
+                )
+            });
             true
         })
         .await;
@@ -4412,7 +4422,7 @@ impl Diagnosis {
             self.limitation_text(LocalizedText::new(
                 "diagnose.limitation.server_certificate_file_unread",
                 format!(
-                    "The server certificate file was not read within the {seconds} s time limit, or is not a regular file, so the diagnostic client did not use it: its handshake is not compared with that certificate."
+                    "The server certificate file was not read within the {seconds} s time limit, is not a regular file, or is larger than 1 MiB, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file."
                 ),
                 vec![("seconds", seconds.to_string())],
             ));
@@ -5019,10 +5029,10 @@ impl Diagnosis {
         // the diagnostic client does too.
         context.ipaddress_preference = match request.ip_address_preference {
             IpAddressPreference::Default | IpAddressPreference::IPv4First => {
-                IPAddressPreference::IPv4First
+                TdsIpAddressPreference::IPv4First
             }
-            IpAddressPreference::IPv6First => IPAddressPreference::IPv6First,
-            IpAddressPreference::UsePlatformDefault => IPAddressPreference::UsePlatformDefault,
+            IpAddressPreference::IPv6First => TdsIpAddressPreference::IPv6First,
+            IpAddressPreference::UsePlatformDefault => TdsIpAddressPreference::UsePlatformDefault,
         };
         context
     }
@@ -5075,13 +5085,7 @@ impl Diagnosis {
         // the gateway's certificate is not the backend's, and when the client
         // stopped following redirects, no connection was made to the last
         // target at all.
-        let redirected_until = all
-            .iter()
-            .filter(|s| {
-                s.stage == Stage::Login && s.detail(connect_stage::REDIRECTED) == Some("true")
-            })
-            .map(|s| s.ended)
-            .max();
+        let redirected_until = last_redirect_end(all);
         let Some(step) = all
             .iter()
             .copied()
@@ -5100,11 +5104,10 @@ impl Diagnosis {
             return false;
         };
         let timestamp = |seconds: i64| {
-            crate::formatter::json::utc_timestamp(
-                u64::try_from(seconds.saturating_mul(1000)).unwrap_or(0),
-            )
+            crate::formatter::json::utc_timestamp_signed(seconds.saturating_mul(1000))
         };
         let date = |seconds: i64| timestamp(seconds).chars().take(10).collect::<String>();
+        let (date_before, date_after) = (date(not_before), date(not_after));
         if let Some(subject) = step.detail(connect_stage::SUBJECT) {
             check.fields.push(Field::identifier(
                 "certificateSubject",
@@ -5143,10 +5146,9 @@ impl Diagnosis {
                 LocalizedText::new(
                     "diagnose.finding.certificate_expired",
                     format!(
-                        "The server certificate expired on {} by this computer's clock; the clock here may differ from the server's.",
-                        date(not_after)
+                        "The server certificate expired on {date_after} by this computer's clock; the clock here may differ from the server's."
                     ),
-                    vec![("date", date(not_after))],
+                    vec![("date", date_after.clone())],
                 ),
             ),
             "notYetValid" => self.finding(
@@ -5155,10 +5157,9 @@ impl Diagnosis {
                 LocalizedText::new(
                     "diagnose.finding.certificate_not_yet_valid",
                     format!(
-                        "The server certificate is not valid before {} by this computer's clock; the clock here may differ from the server's.",
-                        date(not_before)
+                        "The server certificate is not valid before {date_before} by this computer's clock; the clock here may differ from the server's."
                     ),
-                    vec![("date", date(not_before))],
+                    vec![("date", date_before.clone())],
                 ),
             ),
             _ => {
@@ -5173,10 +5174,9 @@ impl Diagnosis {
                         LocalizedText::new(
                             "diagnose.finding.certificate_expires_soon",
                             format!(
-                                "The server certificate expires in {days} days, on {}.",
-                                date(not_after)
+                                "The server certificate expires on {date_after}, in {days} d."
                             ),
-                            vec![("days", days.to_string()), ("date", date(not_after))],
+                            vec![("days", days.to_string()), ("date", date_after.clone())],
                         ),
                     );
                 }
@@ -5266,13 +5266,7 @@ impl Diagnosis {
         // transport tried, over TCP, whichever of its addresses answered. When
         // the client stopped following redirects, no transport was tried
         // there, and the last one is the previous hop's.
-        let redirected_until = all
-            .iter()
-            .filter(|s| {
-                s.stage == Stage::Login && s.detail(connect_stage::REDIRECTED) == Some("true")
-            })
-            .map(|s| s.ended)
-            .max();
+        let redirected_until = last_redirect_end(all);
         let Some(result) = last
             .filter(|transport| transport.is_tcp())
             .filter(|transport| {
@@ -6233,16 +6227,27 @@ fn failed_stage(steps: &[Step], timed_out: bool) -> Option<Stage> {
 /// gateway's connection), so the phases are those of the connection the
 /// client made where it was sent. True when there was such a redirect.
 fn followed_redirect(steps: &mut Vec<Step>) -> bool {
-    let Some(redirect) = steps
-        .iter()
-        .filter(|s| s.stage == Stage::Login && s.detail("redirected") == Some("true"))
-        .map(|s| s.ended)
-        .max()
-    else {
+    let Some(redirect) = last_redirect_end(&steps.iter().collect::<Vec<_>>()) else {
         return false;
     };
     steps.retain(|s| s.started > redirect);
     true
+}
+
+/// Whether `step` is a login the server answered with a routing redirect.
+fn is_redirected_login(step: &Step) -> bool {
+    step.stage == Stage::Login && step.detail(connect_stage::REDIRECTED) == Some("true")
+}
+
+/// When the latest redirected login ended: nothing before it is on the
+/// connection the attempt ended on.
+fn last_redirect_end(steps: &[&Step]) -> Option<Instant> {
+    steps
+        .iter()
+        .copied()
+        .filter(|s| is_redirected_login(s))
+        .map(|s| s.ended)
+        .max()
 }
 
 /// The host and port each routing redirect named (`host:port`), in the order
@@ -6251,7 +6256,7 @@ fn redirect_hops(steps: &[&Step]) -> Vec<String> {
     let mut hops: Vec<&Step> = steps
         .iter()
         .copied()
-        .filter(|s| s.stage == Stage::Login && s.detail(connect_stage::REDIRECTED) == Some("true"))
+        .filter(|s| is_redirected_login(s))
         .collect();
     hops.sort_by_key(|s| s.ended);
     hops.iter()
@@ -11491,9 +11496,10 @@ pub(crate) mod tests {
     }
 
     /// The server certificate file is read off the attempt's thread and
-    /// within the time limit: a file that is not a regular file is not given to
-    /// the diagnostic client, and a limitation says so; a regular file, or one
-    /// that does not exist (the client reports that at once), is.
+    /// within the time limit: a file that is too large, or is not a regular
+    /// file or a directory (a pipe, say), is not given to the diagnostic
+    /// client, and a limitation says so; a regular file, a directory or a file
+    /// that does not exist (the client reports those at once) is.
     #[test]
     fn a_server_certificate_file_that_cannot_be_read_is_not_given_to_the_client() {
         let file = entra::testing::file_with(b"certificate");
@@ -11510,7 +11516,9 @@ pub(crate) mod tests {
                 .block_on(diagnosis.check_server_certificate_file());
             diagnosis
         };
-        for usable in [&file.0, &missing] {
+        // A directory fails at once, as a missing file does: it is given to
+        // the client, which reports it.
+        for usable in [&file.0, &missing, &directory] {
             let diagnosis = given(usable);
             assert!(diagnosis.limitations.is_empty(), "{usable:?}");
             assert_eq!(
@@ -11521,21 +11529,34 @@ pub(crate) mod tests {
                 Some(usable.clone())
             );
         }
-        let diagnosis = given(&directory);
-        assert_eq!(
-            diagnosis
-                .client_context()
-                .encryption_options
-                .server_certificate,
-            None
-        );
-        assert!(
-            diagnosis.limitations.iter().any(|l| l
-                .render("en-US")
-                .starts_with("The server certificate file was not read")),
-            "{:#?}",
-            diagnosis.limitations
-        );
+        // Withheld: a file larger than the client should read whole, and, on
+        // Unix, a pipe nobody writes to.
+        let large =
+            entra::testing::file_with(&vec![0u8; (MAX_SERVER_CERTIFICATE_FILE + 1) as usize]);
+        #[cfg(unix)]
+        let fifo = entra::testing::Fifo::new();
+        #[cfg(unix)]
+        let withheld = [&large.0, &fifo.0];
+        #[cfg(not(unix))]
+        let withheld = [&large.0];
+        for path in withheld {
+            let diagnosis = given(path);
+            assert_eq!(
+                diagnosis
+                    .client_context()
+                    .encryption_options
+                    .server_certificate,
+                None,
+                "{path:?}"
+            );
+            assert!(
+                diagnosis.limitations.iter().any(|l| l
+                    .render("en-US")
+                    .starts_with("The server certificate file was not read")),
+                "{path:?}: {:#?}",
+                diagnosis.limitations
+            );
+        }
     }
 
     /// Two redirects: the target is the last one, and the count is reported.
@@ -15269,6 +15290,17 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// A validity that begins before 1970 is shown as the date it is, not as
+    /// the epoch.
+    #[test]
+    fn a_certificate_valid_from_before_1970_shows_its_real_date() {
+        let report = certificate_report(-110_000, 200, true, true);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        let issued = attempt.field("certificateNotBefore").unwrap();
+        assert!(issued.starts_with("17"), "{issued}");
+        assert_eq!(attempt.field("certificateValidity"), Some("valid"));
+    }
+
     /// A valid certificate that names the server is reported with when it
     /// expires and what it names; the names it carries are masked, and
     /// nothing is a finding.
@@ -15343,7 +15375,7 @@ pub(crate) mod tests {
         assert!(
             findings
                 .iter()
-                .any(|f| f.starts_with("The server certificate expires in ")),
+                .any(|f| f.starts_with("The server certificate expires on ")),
             "{findings:#?}"
         );
         let certainty = soon
@@ -15352,7 +15384,7 @@ pub(crate) mod tests {
             .find(|f| {
                 f.text
                     .render("en-US")
-                    .starts_with("The server certificate expires in ")
+                    .starts_with("The server certificate expires on ")
             })
             .unwrap()
             .certainty;
@@ -15459,7 +15491,7 @@ pub(crate) mod tests {
             Diagnosis::new(request("tcp:db01,1433", Depth::ConnectionInput)).client_context();
         assert_eq!(defaults.server_spn, base.server_spn);
         assert_eq!(defaults.attach_db_file, base.attach_db_file);
-        assert!(defaults.ipaddress_preference == IPAddressPreference::IPv4First);
+        assert!(defaults.ipaddress_preference == TdsIpAddressPreference::IPv4First);
         assert_eq!(defaults.encryption_options.server_certificate, None);
 
         let mut given = request("tcp:db01,1433", Depth::ConnectionInput);
@@ -15479,7 +15511,7 @@ pub(crate) mod tests {
             context.encryption_options.server_certificate,
             Some(PathBuf::from("/etc/ssl/server.pem"))
         );
-        assert!(context.ipaddress_preference == IPAddressPreference::IPv6First);
+        assert!(context.ipaddress_preference == TdsIpAddressPreference::IPv6First);
         assert_eq!(context.failover_partner, base.failover_partner);
     }
 
@@ -15570,7 +15602,7 @@ pub(crate) mod tests {
             seen.findings.iter().any(|f| f
                 .text
                 .render("en-US")
-                .starts_with("The server certificate expires in ")),
+                .starts_with("The server certificate expires on ")),
             "{:#?}",
             seen.findings
         );

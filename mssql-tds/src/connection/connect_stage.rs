@@ -267,17 +267,34 @@ pub const NAME_VALIDATED: &str = "name_validated";
 /// (`ServerCertificate`) instead of validating its chain and name.
 pub const PINNED: &str = "pinned";
 
-/// Opens the `certificate` stage for the certificate the server presents, to
-/// be validated against `expected_name`. Disabled (and so cheap) unless
-/// something listens: check [`tracing::Span::is_disabled`] before fetching the
-/// certificate, then give it to [`record_certificate`].
+/// What the TLS stack checked of the certificate it was given, for the
+/// `certificate` stage.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CertificateChecks {
+    /// The stack validated the trust chain.
+    pub(crate) chain_validated: bool,
+    /// The stack validated that the certificate names the server.
+    pub(crate) name_validated: bool,
+    /// A pinned certificate (`ServerCertificate`) is compared instead.
+    pub(crate) pinned: bool,
+}
+
+/// The `certificate` stage for the certificate the server presents, to be
+/// validated against the name it keeps. Disabled (and so cheap) unless
+/// something listens: check [`CertificateStage::is_disabled`] before fetching
+/// the certificate, then give it to [`CertificateStage::record`].
+pub(crate) struct CertificateStage<'a> {
+    span: tracing::Span,
+    expected_name: &'a str,
+}
+
+/// Opens the `certificate` stage for a certificate that has to name
+/// `expected_name`.
 pub(crate) fn certificate_stage(
     expected_name: &str,
-    chain_validated: bool,
-    name_validated: bool,
-    pinned: bool,
-) -> tracing::Span {
-    tracing::info_span!(
+    checks: CertificateChecks,
+) -> CertificateStage<'_> {
+    let span = tracing::info_span!(
         target: TARGET,
         CERTIFICATE,
         subject = tracing::field::Empty,
@@ -286,37 +303,48 @@ pub(crate) fn certificate_stage(
         not_after = tracing::field::Empty,
         expected_name = %expected_name,
         name_matches = tracing::field::Empty,
-        chain_validated = chain_validated,
-        name_validated = name_validated,
-        pinned = pinned,
+        chain_validated = checks.chain_validated,
+        name_validated = checks.name_validated,
+        pinned = checks.pinned,
         ok = tracing::field::Empty
-    )
+    );
+    CertificateStage {
+        span,
+        expected_name,
+    }
 }
 
-/// Records what the DER certificate `der` says on its [`certificate_stage`]
-/// `stage`.
-pub(crate) fn record_certificate(stage: &tracing::Span, expected_name: &str, der: &[u8]) {
-    if stage.is_disabled() {
-        return;
+impl CertificateStage<'_> {
+    /// Whether nothing listens, so the certificate need not be fetched.
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.span.is_disabled()
     }
-    let Some(certificate) =
-        crate::connection::transport::certificate_validator::CertificateSummary::from_der(der)
-    else {
-        stage.record(OK, false);
-        return;
-    };
-    stage.record(SUBJECT, certificate.subject.as_str());
-    let names: Vec<String> = certificate
-        .dns_names
-        .iter()
-        .cloned()
-        .chain(certificate.ip_addresses.iter().map(ToString::to_string))
-        .collect();
-    stage.record(SAN, names.join(", ").as_str());
-    stage.record(NOT_BEFORE, certificate.not_before);
-    stage.record(NOT_AFTER, certificate.not_after);
-    stage.record(NAME_MATCHES, certificate.names(expected_name));
-    stage.record(OK, true);
+
+    /// Records what the DER certificate `der` says.
+    pub(crate) fn record(&self, der: &[u8]) {
+        if self.is_disabled() {
+            return;
+        }
+        let Some(certificate) =
+            crate::connection::transport::certificate_validator::CertificateSummary::from_der(der)
+        else {
+            self.record_unreadable();
+            return;
+        };
+        self.span.record(SUBJECT, certificate.subject.as_str());
+        self.span.record(SAN, certificate.names_list().as_str());
+        self.span.record(NOT_BEFORE, certificate.not_before);
+        self.span.record(NOT_AFTER, certificate.not_after);
+        self.span
+            .record(NAME_MATCHES, certificate.names(self.expected_name));
+        self.span.record(OK, true);
+    }
+
+    /// Records that the handshake completed but the certificate could not be
+    /// fetched or read.
+    pub(crate) fn record_unreadable(&self) {
+        self.span.record(OK, false);
+    }
 }
 
 #[cfg(test)]
@@ -503,15 +531,23 @@ pub(crate) mod tests {
 
         let log = StageLog::default();
         tracing::subscriber::with_default(log.clone(), || {
-            let stage = super::certificate_stage("db01.contoso.com", true, false, true);
-            super::record_certificate(&stage, "db01.contoso.com", TEST_CERTIFICATE);
-            let wrong = super::certificate_stage("db02.contoso.com", false, false, false);
-            super::record_certificate(&wrong, "db02.contoso.com", TEST_CERTIFICATE);
-            let broken = super::certificate_stage("db01.contoso.com", true, true, true);
-            super::record_certificate(&broken, "db01.contoso.com", b"not a certificate");
+            let checks = |chain_validated, name_validated, pinned| super::CertificateChecks {
+                chain_validated,
+                name_validated,
+                pinned,
+            };
+            super::certificate_stage("db01.contoso.com", checks(true, false, true))
+                .record(TEST_CERTIFICATE);
+            super::certificate_stage("db02.contoso.com", checks(false, false, false))
+                .record(TEST_CERTIFICATE);
+            super::certificate_stage("db01.contoso.com", checks(true, true, true))
+                .record(b"not a certificate");
+            // A certificate the stack did not give up is recorded as unread.
+            super::certificate_stage("db01.contoso.com", checks(true, true, false))
+                .record_unreadable();
         });
         let stages = log.named(super::CERTIFICATE);
-        assert_eq!(stages.len(), 3, "{stages:#?}");
+        assert_eq!(stages.len(), 4, "{stages:#?}");
         let named = &stages[0];
         assert_eq!(named.field(super::OK), Some("true"), "{named:#?}");
         assert!(
@@ -534,9 +570,17 @@ pub(crate) mod tests {
         assert_eq!(stages[1].field(super::NAME_MATCHES), Some("false"));
         assert_eq!(stages[2].field(super::OK), Some("false"));
         assert_eq!(stages[2].field(super::SUBJECT), None);
+        assert_eq!(stages[3].field(super::OK), Some("false"));
 
         // Whatever is listening, an unreadable certificate is not a panic.
-        let stage = super::certificate_stage("db01.contoso.com", true, true, false);
-        super::record_certificate(&stage, "db01.contoso.com", b"not a certificate");
+        super::certificate_stage(
+            "db01.contoso.com",
+            super::CertificateChecks {
+                chain_validated: true,
+                name_validated: true,
+                pinned: false,
+            },
+        )
+        .record(b"not a certificate");
     }
 }
