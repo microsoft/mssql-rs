@@ -1,0 +1,155 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import types
+import unittest
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parents[2]
+CONFTEST = ROOT / "mssql-py-core" / "tests" / "conftest.py"
+
+
+def fixture(function=None, **_):
+    if function is None:
+        return lambda decorated: decorated
+    return function
+
+
+pytest = types.ModuleType("pytest")
+pytest.fixture = fixture
+pytest.skip = unittest.skip
+pytest.fail = AssertionError
+
+dotenv = types.ModuleType("dotenv")
+dotenv.load_dotenv = lambda *_: None
+
+with mock.patch.dict(sys.modules, {"pytest": pytest, "dotenv": dotenv}):
+    spec = importlib.util.spec_from_file_location("pycore_conftest", CONFTEST)
+    pycore_conftest = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(pycore_conftest)
+
+
+class RetryableIdentityError(Exception):
+    pass
+
+
+class NonRetryableIdentityError(Exception):
+    pass
+
+
+class FakeCredential:
+    def __init__(self, outcomes):
+        self.outcomes = iter(outcomes)
+
+    def get_token(self, scope):
+        outcome = next(self.outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return types.SimpleNamespace(token=outcome)
+
+
+class ManagedIdentityReadinessTests(unittest.TestCase):
+    def test_retries_until_token_is_available(self):
+        delays = []
+        credential = FakeCredential(
+            [RetryableIdentityError(), RetryableIdentityError(), "token"]
+        )
+
+        token = pycore_conftest._managed_identity_token(
+            credential,
+            attempts=3,
+            retry_delay_seconds=2,
+            retryable_exceptions=(RetryableIdentityError,),
+            sleep=delays.append,
+        )
+
+        self.assertEqual(token, "token")
+        self.assertEqual(delays, [2, 2])
+
+    def test_last_retryable_error_is_preserved(self):
+        credential = FakeCredential([RetryableIdentityError()] * 3)
+
+        with self.assertRaises(RetryableIdentityError):
+            pycore_conftest._managed_identity_token(
+                credential,
+                attempts=3,
+                retry_delay_seconds=0,
+                retryable_exceptions=(RetryableIdentityError,),
+                sleep=lambda _: None,
+            )
+
+    def test_does_not_retry_unexpected_errors(self):
+        credential = FakeCredential([NonRetryableIdentityError()])
+
+        with self.assertRaises(NonRetryableIdentityError):
+            pycore_conftest._managed_identity_token(
+                credential,
+                attempts=3,
+                retryable_exceptions=(RetryableIdentityError,),
+                sleep=lambda _: None,
+            )
+
+    def test_reuses_one_credential_instance_per_client_id(self):
+        created = []
+        identity = types.ModuleType("azure.identity")
+        identity.ManagedIdentityCredential = lambda **kwargs: created.append(kwargs) or object()
+        azure = types.ModuleType("azure")
+        azure.__path__ = []
+
+        pycore_conftest._managed_identity_credential.cache_clear()
+        with mock.patch.dict(
+            sys.modules,
+            {"azure": azure, "azure.identity": identity},
+        ):
+            first = pycore_conftest._managed_identity_credential("client-id")
+            second = pycore_conftest._managed_identity_credential("client-id")
+
+        self.assertIs(first, second)
+        self.assertEqual(created, [{"client_id": "client-id"}])
+
+    def test_managed_identity_context_uses_cached_credential(self):
+        credential = FakeCredential(["token"])
+        with (
+            mock.patch.object(
+                pycore_conftest,
+                "_managed_identity_credential",
+                return_value=credential,
+            ) as credential,
+            mock.patch.object(
+                pycore_conftest,
+                "_managed_identity_token",
+                return_value="token",
+            ) as token,
+            mock.patch.dict(
+                os.environ,
+                {"MI_CLIENT_ID": "client-id"},
+                clear=True,
+            ),
+        ):
+            context = pycore_conftest._build_context_managed_identity()
+
+        credential.assert_called_once_with("client-id")
+        token.assert_called_once_with(credential.return_value)
+        self.assertEqual(context["access_token"], "token")
+
+    def test_rejects_invalid_retry_configuration(self):
+        with self.assertRaisesRegex(ValueError, "attempts"):
+            pycore_conftest._managed_identity_token(
+                FakeCredential([]),
+                attempts=0,
+            )
+        with self.assertRaisesRegex(ValueError, "retry_delay_seconds"):
+            pycore_conftest._managed_identity_token(
+                FakeCredential([]),
+                retry_delay_seconds=-1,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

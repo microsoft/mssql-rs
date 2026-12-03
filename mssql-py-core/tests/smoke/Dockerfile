@@ -17,4 +17,4 @@ COPY pytest.ini .
 
 RUN mkdir -p /results
 
-CMD ["python", "tests/smoke/run_smoke_tests.py"]
+CMD ["pytest", "tests/smoke/", "-v", "--tb=short", "--junitxml=/results/smoke-results.xml"]
