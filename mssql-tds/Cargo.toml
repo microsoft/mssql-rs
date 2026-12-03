@@ -1,6 +1,6 @@
 [package]
 name = "mssql-tds"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Rust implementation of the TDS (Tabular Data Stream) protocol for SQL Server"
 license = "MIT"
@@ -93,9 +93,11 @@ windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Libr
 # Low-level raw SSPI / Schannel / CryptoAPI bindings for the win_tls module.
 # Pulled in directly because the `windows` crate's safe wrappers don't expose
 # the SecBuffer / InitializeSecurityContextW shapes we need verbatim. Also the
-# thread-token calls that carry a caller's impersonation to a blocking thread.
+# thread-token calls that carry a caller's impersonation to a blocking thread,
+# and GetACP, the code page of SQL Server Browser requests.
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authentication_Identity",
     "Win32_Security_Credentials",

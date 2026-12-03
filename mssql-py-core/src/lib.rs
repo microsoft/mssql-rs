@@ -17,12 +17,15 @@ mod async_execute;
 mod async_fetch;
 mod async_handle;
 mod async_parameters;
+mod async_query_recovery;
 mod async_runtime;
 mod async_session;
 mod async_tracing;
 mod bulkcopy;
 mod connection;
+mod connection_key;
 mod cursor;
+mod json;
 mod odbc_auth;
 #[cfg_attr(
     not(test),
@@ -38,6 +41,7 @@ mod row_writer;
 mod tracing_init;
 mod types;
 mod utils;
+mod vector;
 
 pub use python_logger_adapter::{init_tracing_bridge, scoped_tracing_bridge};
 
@@ -116,6 +120,8 @@ fn mssql_py_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<connection::PyCoreConnection>()?;
     m.add_function(wrap_pyfunction!(set_default_multi_subnet_failover, m)?)?;
     m.add_class::<cursor::PyCoreCursor>()?;
+    m.add_class::<vector::BulkCopyVector>()?;
+    m.add_class::<json::BulkCopyJson>()?;
     m.add_class::<async_connection::PyAsyncConnection>()?;
     m.add_class::<async_cursor::PyAsyncCursor>()?;
     m.add_class::<async_parameters::PyTableValuedParameter>()?;
@@ -143,12 +149,29 @@ fn mssql_py_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     #[cfg(debug_assertions)]
     {
+        m.add_class::<pool::auth::RecoveryAuthHarness>()?;
+        m.add_function(wrap_pyfunction!(
+            async_execute::_arm_execute_publication_pause,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            async_execute::_release_execute_publication_pause,
+            m
+        )?)?;
         m.add_function(wrap_pyfunction!(
             async_fetch::_arm_fetch_publication_pause,
             m
         )?)?;
         m.add_function(wrap_pyfunction!(
             async_fetch::_release_fetch_publication_pause,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            async_fetch::_arm_fetch_materialized_pause,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            async_fetch::_release_fetch_materialized_pause,
             m
         )?)?;
     }
