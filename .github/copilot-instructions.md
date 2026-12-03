@@ -181,3 +181,33 @@ For performance-sensitive changes:
 - Record user-visible performance behavior and intentional trade-offs in the
   component README or a behavior guide linked from it when the optimization
   changes architecture or buffering.
+
+## Protocol References & Agent Skills
+
+### Feature & Architecture Guide
+
+- [docs/adding-features.md](../docs/adding-features.md) — repository crate map, `mssql-tds` layering, feature implementation playbooks (wire capabilities, connection options, data types, consumer crates), validation matrix, and common pitfalls.
+
+### Wire Specifications (`docs/protocols/`)
+
+- [docs/protocols/README.md](../docs/protocols/README.md) — links to official `[MS-TDS]` and `[MC-SMP]` Open Specifications and documents the optional gitignored local Markdown cache (`docs/protocols/.local/MS-TDS.md`, `MC-SMP.md`, `section-index.md`; do not hand-edit or commit).
+- [spec-ambiguities.md](../docs/protocols/spec-ambiguities.md) — hand-maintained ledger of verified spec-vs-SQL-Server discrepancies. Consult before implementing protocol sections.
+
+### Repository Skills (`.github/skills/`)
+
+| Skill | Use for |
+|---|---|
+| [plan-then-rubber-duck](./skills/plan-then-rubber-duck/SKILL.md) | Vertical-slice plan + `rubber-duck` design review before non-trivial protocol, async, or FFI work |
+| [tdd-protocol-slice](./skills/tdd-protocol-slice/SKILL.md) | RED → GREEN → FALSIFY → SYNC loop for TDS/SMP wire slices |
+| [protocol-to-tests](./skills/protocol-to-tests/SKILL.md) | Independent-oracle fixed-bytes, round-trip, shape, scale, and cross-path tests from spec sections |
+| [spec-cited-comments](./skills/spec-cited-comments/SKILL.md) | Citing `MS-TDS` / `MC-SMP` sections, reference drivers, and the ambiguity ledger in wire comments |
+| [spec-ambiguity-ledger](./skills/spec-ambiguity-ledger/SKILL.md) | Consulting and recording empirical spec-vs-server discrepancies in `docs/protocols/spec-ambiguities.md` |
+| [audit-test-honesty](./skills/audit-test-honesty/SKILL.md) | Catching tautological, vacuous, swallowed, or single-point tests before PR review |
+| [variant-hunting](./skills/variant-hunting/SKILL.md) | Sweeping sibling features and uncovered shape/scale/path axes after fixing a bug |
+| [harvest-lesson](./skills/harvest-lesson/SKILL.md) | Turning hard bugs into class-level regression tests and durable skill/ledger updates |
+| [definition-of-done](./skills/definition-of-done/SKILL.md) | Sweeping sub-items and deferred edges before declaring a track complete |
+| [code-review](./skills/code-review/SKILL.md) | Reviewing PRs and diffs against repo conventions and reference drivers |
+
+### Path-Scoped Instructions (`.github/instructions/`)
+
+Automatically applied by `applyTo`: [pr-workflow](./instructions/pr-workflow.instructions.md), [protocols](./instructions/protocols.instructions.md), [mssql-tds](./instructions/mssql-tds.instructions.md), [mssql-odbc](./instructions/mssql-odbc.instructions.md), [mssql-py-core](./instructions/mssql-py-core.instructions.md), [async-pool](./instructions/async-pool.instructions.md), [mssql-js](./instructions/mssql-js.instructions.md), and [mssql-rs](./instructions/mssql-rs.instructions.md).
