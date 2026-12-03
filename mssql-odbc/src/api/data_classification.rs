@@ -1755,6 +1755,14 @@ mod tests {
                 .is_some_and(|client| !client.is_connection_dead()),
             "the closed socket is not yet observed"
         );
+        // msodbcsql probes at most once per 5 ms; let this check probe.
+        dbc.inner
+            .lock()
+            .unwrap()
+            .wire
+            .client_mut_for_test()
+            .unwrap()
+            .expire_liveness_check_for_test();
 
         assert_eq!(unsafe { sql_execute(stmt) }, SQL_ERROR);
         assert_eq!(classification(ird(stmt)), (SQL_SUCCESS, payload));
@@ -2051,6 +2059,15 @@ mod tests {
         assert_eq!(unsafe { sql_close_cursor(stmt) }, SQL_SUCCESS);
 
         server.set_ack(DataClassificationAck::Version(1));
+        // msodbcsql probes at most once per 5 ms; let this check probe.
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        dbc.inner
+            .lock()
+            .unwrap()
+            .wire
+            .client_mut_for_test()
+            .unwrap()
+            .expire_liveness_check_for_test();
         exec(stmt, CLASSIFIED);
 
         assert_eq!(server.requested_versions(), [Some(2), Some(2)]);
