@@ -9,13 +9,16 @@
 //! connection (DAC) to its TCP port.
 //!
 //! ## Protocol
-//! - Send [`CLNT_UCAST_INST`] (0x04) + null-terminated ASCII instance name
+//! - Send [`CLNT_UCAST_INST`] (0x04) + null-terminated instance name
 //! - Receive [`SVR_RESP`] (0x05) + 2-byte LE payload size + semicolon-delimited metadata/protocols
 //!
 //! For the DAC port:
 //! - Send [`CLNT_UCAST_DAC`] (0x0F) + version (0x01) + null-terminated instance name
 //! - Receive exactly 6 bytes: [`SVR_RESP`] + 2-byte LE size (6) + version
 //!   (0x01) + 2-byte LE TCP port
+//!
+//! A request carries the instance name in the system code page, at most
+//! [`MAX_INSTANCE_NAME_BYTES`] of it (MC-SQLR); see [`encode_instance_name`].
 //!
 //! Reference: `SSRP::SsrpGetInfo()` and `SSRP::GetAdminPort()` in msodbcsql
 //! `/Sql/Common/DK/sni/src/ssrp.cpp`
@@ -30,6 +33,7 @@ use tracing::{debug, trace};
 
 use crate::connection::client_context::TransportContext;
 use crate::core::TdsResult;
+use crate::datatypes::sql_string::{ResolvedEncoding, encode_narrow_with};
 use crate::error::Error;
 
 // ---------------------------------------------------------------------------
@@ -48,6 +52,12 @@ const CLNT_UCAST_DAC: u8 = 0x0F;
 
 /// The DAC request's protocol version, which its answer repeats.
 const DAC_PROTOCOL_VERSION: u8 = 0x01;
+
+/// The longest instance name a request carries, in bytes of the system code
+/// page, its null terminator aside (MC-SQLR `CLNT_UCAST_INST`,
+/// `CLNT_UCAST_DAC`): SQL Server's 16-character limit in a double-byte code
+/// page.
+const MAX_INSTANCE_NAME_BYTES: usize = 32;
 
 /// The DAC answer's whole size: [`SVR_RESP`], the size itself (2 bytes), the
 /// version and the port (2 bytes).
@@ -155,7 +165,7 @@ pub(crate) async fn query_dac_port(
     );
     let raw = ask_browser(
         server,
-        &build_dac_request(instance),
+        &build_dac_request(instance)?,
         resolve,
         timeout_ms,
         deadline,
@@ -225,6 +235,15 @@ pub enum SsrpLookupError {
     },
     /// The answer could not be parsed.
     InvalidResponse(Error),
+    /// The instance name is longer than a request carries
+    /// ([`MAX_INSTANCE_NAME_BYTES`] in the system code page), so SQL Server
+    /// Browser was not asked.
+    InstanceNameTooLong {
+        /// The instance asked for.
+        instance: String,
+        /// Its length in the system code page.
+        bytes: usize,
+    },
 }
 
 impl SsrpLookupError {
@@ -239,6 +258,7 @@ impl SsrpLookupError {
             SsrpLookupError::NoAnswer { .. } => "noAnswer",
             SsrpLookupError::TimedOut { .. } => "timedOut",
             SsrpLookupError::InvalidResponse(_) => "invalidResponse",
+            SsrpLookupError::InstanceNameTooLong { .. } => "instanceNameTooLong",
         }
     }
 
@@ -266,6 +286,10 @@ impl SsrpLookupError {
                 error.as_ref().map(ToString::to_string)
             }
             SsrpLookupError::InvalidResponse(error) => Some(error.to_string()),
+            SsrpLookupError::InstanceNameTooLong { bytes, .. } => Some(format!(
+                "the instance name is {bytes} bytes in the system code page, more than \
+                 the {MAX_INSTANCE_NAME_BYTES} a request carries"
+            )),
             _ => None,
         }
     }
@@ -305,6 +329,11 @@ impl std::fmt::Display for SsrpLookupError {
                 "Resolving '{server}' for the SQL Server Browser lookup did not complete within {timeout_ms}ms."
             ),
             SsrpLookupError::InvalidResponse(error) => write!(f, "{error}"),
+            SsrpLookupError::InstanceNameTooLong { instance, bytes } => write!(
+                f,
+                "The instance name '{instance}' is {bytes} bytes in the system code page; \
+                 a SQL Server Browser request carries at most {MAX_INSTANCE_NAME_BYTES}."
+            ),
         }
     }
 }
@@ -377,28 +406,74 @@ pub(crate) fn build_transport_list(
     transports
 }
 
+/// `instance` as a request carries it: in the system code page (MC-SQLR), as
+/// SNI converts it (`WideCharToMultiByte(CP_ACP, ...)`), at most
+/// [`MAX_INSTANCE_NAME_BYTES`] of it.
+fn encode_instance_name(instance: &str) -> Result<Vec<u8>, SsrpLookupError> {
+    encode_instance_name_with(instance, system_code_page())
+}
+
+/// [`encode_instance_name`] in `encoding`. A character the code page lacks
+/// becomes `?`, as with `WideCharToMultiByte`.
+fn encode_instance_name_with(
+    instance: &str,
+    encoding: ResolvedEncoding,
+) -> Result<Vec<u8>, SsrpLookupError> {
+    let bytes = encode_narrow_with(instance, encoding).bytes;
+    if bytes.len() > MAX_INSTANCE_NAME_BYTES {
+        return Err(SsrpLookupError::InstanceNameTooLong {
+            instance: instance.to_string(),
+            bytes: bytes.len(),
+        });
+    }
+    Ok(bytes)
+}
+
+/// The system code page SNI's `CP_ACP` names: on Windows the ANSI code page.
+#[cfg(windows)]
+fn system_code_page() -> ResolvedEncoding {
+    // SAFETY: GetACP takes no arguments and only reads the system setting.
+    let code_page = unsafe { windows_sys::Win32::Globalization::GetACP() };
+    // Every Windows ANSI code page is mapped; UTF-8 keeps any other's name
+    // as given.
+    u16::try_from(code_page)
+        .ok()
+        .and_then(crate::datatypes::sql_string::encoding_for_code_page)
+        .unwrap_or_else(|| encoding_rs::UTF_8.into())
+}
+
+/// The system code page SNI's `CP_ACP` names: elsewhere the locale's, UTF-8
+/// for the UTF-8 locales this conversion assumes.
+#[cfg(not(windows))]
+fn system_code_page() -> ResolvedEncoding {
+    encoding_rs::UTF_8.into()
+}
+
 /// Build a CLNT_UCAST_INST request packet.
 ///
-/// Format: `[0x04][ASCII instance name][0x00]`
-pub(crate) fn build_instance_request(instance: &str) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(instance.len() + 2);
+/// Format: `[0x04][instance name][0x00]`, the name as
+/// [`encode_instance_name`] encodes it.
+pub(crate) fn build_instance_request(instance: &str) -> Result<Vec<u8>, SsrpLookupError> {
+    let name = encode_instance_name(instance)?;
+    let mut buf = Vec::with_capacity(name.len() + 2);
     buf.push(CLNT_UCAST_INST);
-    buf.extend_from_slice(instance.as_bytes());
+    buf.extend_from_slice(&name);
     buf.push(0x00); // null terminator
-    buf
+    Ok(buf)
 }
 
 /// Build a CLNT_UCAST_DAC request packet.
 ///
-/// Format: `[0x0F][0x01][instance name][0x00]`, the name encoded as
-/// [`build_instance_request`] encodes it.
-pub(crate) fn build_dac_request(instance: &str) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(instance.len() + 3);
+/// Format: `[0x0F][0x01][instance name][0x00]`, the name as
+/// [`encode_instance_name`] encodes it.
+pub(crate) fn build_dac_request(instance: &str) -> Result<Vec<u8>, SsrpLookupError> {
+    let name = encode_instance_name(instance)?;
+    let mut buf = Vec::with_capacity(name.len() + 3);
     buf.push(CLNT_UCAST_DAC);
     buf.push(DAC_PROTOCOL_VERSION);
-    buf.extend_from_slice(instance.as_bytes());
+    buf.extend_from_slice(&name);
     buf.push(0x00); // null terminator
-    buf
+    Ok(buf)
 }
 
 /// The port in SQL Server Browser's answer to a CLNT_UCAST_DAC request,
@@ -594,7 +669,7 @@ where
 
     let raw = ask_browser(
         server,
-        &build_instance_request(instance),
+        &build_instance_request(instance)?,
         resolve,
         timeout_ms,
         deadline,
@@ -789,7 +864,7 @@ mod tests {
 
     #[test]
     fn test_build_instance_request() {
-        let pkt = build_instance_request("SQLEXPRESS");
+        let pkt = build_instance_request("SQLEXPRESS").unwrap();
         assert_eq!(pkt[0], CLNT_UCAST_INST);
         assert_eq!(&pkt[1..pkt.len() - 1], b"SQLEXPRESS");
         assert_eq!(*pkt.last().unwrap(), 0x00);
@@ -797,8 +872,87 @@ mod tests {
 
     #[test]
     fn a_dac_request_carries_its_version_and_the_instance() {
-        assert_eq!(build_dac_request("SQLEXPRESS"), b"\x0F\x01SQLEXPRESS\x00");
-        assert_eq!(build_dac_request("MSSQLServer"), b"\x0F\x01MSSQLServer\x00");
+        assert_eq!(
+            build_dac_request("SQLEXPRESS").unwrap(),
+            b"\x0F\x01SQLEXPRESS\x00"
+        );
+        assert_eq!(
+            build_dac_request("MSSQLServer").unwrap(),
+            b"\x0F\x01MSSQLServer\x00"
+        );
+    }
+
+    /// A request carries the instance name in the system code page, as SNI
+    /// converts it, and at most 32 bytes of it: SQL Server's longest
+    /// instance name, 16 characters, fits in a double-byte code page, and the
+    /// same name in UTF-8 does not.
+    #[test]
+    fn a_request_carries_the_instance_name_in_the_system_code_page() {
+        let shift_jis = ResolvedEncoding::from(encoding_rs::SHIFT_JIS);
+        let windows_1252 = ResolvedEncoding::from(encoding_rs::WINDOWS_1252);
+        let utf8 = ResolvedEncoding::from(encoding_rs::UTF_8);
+        assert_eq!(
+            encode_instance_name_with("\u{30A4}", shift_jis).unwrap(),
+            [0x83, 0x43]
+        );
+        assert_eq!(
+            encode_instance_name_with("CAF\u{C9}", windows_1252).unwrap(),
+            b"CAF\xC9"
+        );
+        // A character the code page lacks is sent as `?`.
+        assert_eq!(
+            encode_instance_name_with("\u{30A4}", windows_1252).unwrap(),
+            b"?"
+        );
+        let sixteen = "\u{30A4}".repeat(16);
+        assert_eq!(
+            encode_instance_name_with(&sixteen, shift_jis)
+                .unwrap()
+                .len(),
+            32
+        );
+        assert_eq!(
+            encode_instance_name_with(&"A".repeat(32), utf8)
+                .unwrap()
+                .len(),
+            32
+        );
+        for (name, encoding, length) in [
+            ("\u{30A4}".repeat(17), shift_jis, 34),
+            (sixteen, utf8, 48),
+            ("A".repeat(33), utf8, 33),
+        ] {
+            match encode_instance_name_with(&name, encoding) {
+                Err(SsrpLookupError::InstanceNameTooLong { bytes, .. }) => {
+                    assert_eq!(bytes, length, "{name}")
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+
+    /// A name longer than a request carries is not sent: the lookup fails
+    /// before it asks SQL Server Browser.
+    #[tokio::test]
+    async fn an_instance_name_too_long_for_a_request_is_not_sent() {
+        let browser = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = browser.local_addr().unwrap().port();
+        let long = "A".repeat(33);
+        let error = query_dac_port("127.0.0.1", &long, port, 500, false, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "instanceNameTooLong");
+        let error = query_instance("127.0.0.1", &long, port, 500, false, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "instanceNameTooLong");
+        let mut buf = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), browser.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "nothing should have been sent"
+        );
     }
 
     /// A DAC answer is taken only as SNI takes it: exactly six bytes, its
@@ -850,7 +1004,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dac, 53110);
-        assert_eq!(asked.await.unwrap(), build_dac_request("INST"));
+        assert_eq!(asked.await.unwrap(), build_dac_request("INST").unwrap());
 
         // An answer with the instance's endpoints is not a DAC answer.
         let endpoints = make_response(
