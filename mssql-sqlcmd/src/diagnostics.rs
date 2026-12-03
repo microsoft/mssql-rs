@@ -227,6 +227,17 @@ fn domain_of(domains: &[&'static str]) -> Domain {
     }
 }
 
+/// Whether a login of `authentication` authenticates with SSPI (Kerberos off
+/// Windows): `-E`, or an `ActiveDirectoryIntegrated` login whose `choice` was
+/// SSPI.
+fn uses_sspi(authentication: &Authentication, choice: Option<IntegratedChoice>) -> bool {
+    match authentication {
+        Authentication::Integrated => true,
+        Authentication::EntraIntegrated => choice == Some(IntegratedChoice::Sspi),
+        _ => false,
+    }
+}
+
 /// Encryption, as sqlcmd's `-N` sets it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encrypt {
@@ -4197,7 +4208,11 @@ impl Diagnosis {
         });
         let refused_login = any_error(&LOGIN_ERRORS);
         let refused_database = any_error(&DATABASE_ERRORS);
-        if self.request.authentication == Authentication::Integrated && any_error(&[18452]) {
+        // 18452 is SQL Server refusing a login that used SSPI, but not of one
+        // cause. An ActiveDirectoryIntegrated login gets the limitation once
+        // the diagnostic client finds it to use SSPI, below.
+        let refused_18452 = any_error(&[18452]);
+        if refused_18452 && self.logs_in_with_sspi() {
             self.limitation_text(kerberos::login_18452_limitation());
         }
         // The driver could not get a Microsoft Entra token for the login.
@@ -4476,6 +4491,9 @@ impl Diagnosis {
                 .fields
                 .push(Field::plain("entraStage", "serverRejection"));
         }
+        if choice_open && refused_18452 && self.logs_in_with_sspi() {
+            self.limitation_text(kerberos::login_18452_limitation());
+        }
         self.checks[driver_check] = check;
         // The Kerberos evidence of a login found to use SSPI only now. After a
         // routing redirect the SPN is the one the client requested where it
@@ -4492,13 +4510,7 @@ impl Diagnosis {
     /// Whether the login authenticates with SSPI (Kerberos off Windows): `-E`,
     /// or an `ActiveDirectoryIntegrated` login that chose it.
     fn logs_in_with_sspi(&self) -> bool {
-        match self.request.authentication {
-            Authentication::Integrated => true,
-            Authentication::EntraIntegrated => {
-                self.integrated_choice == Some(IntegratedChoice::Sspi)
-            }
-            _ => false,
-        }
+        uses_sspi(&self.request.authentication, self.integrated_choice)
     }
 
     /// Whether the login authenticates with Microsoft Entra: `-G` with a login
@@ -5562,7 +5574,7 @@ impl Diagnosis {
             // Stopped: below this depth, so not reached.
             (_, None) => self.checks.push(check),
         }
-        if self.request.authentication == Authentication::Integrated {
+        if self.logs_in_with_sspi() {
             self.note_negotiation();
         }
     }
@@ -5750,7 +5762,7 @@ impl Diagnosis {
         // destination, which is not part of what this check measures.
         let collect = crate::telemetry::enabled();
         let columns = SessionColumns {
-            auth_scheme: self.request.authentication == Authentication::Integrated,
+            auth_scheme: self.logs_in_with_sspi(),
             telemetry: collect,
         };
         let sent_unix_ms = unix_ms_now();
@@ -5970,7 +5982,7 @@ impl Diagnosis {
             check
                 .fields
                 .push(Field::plain("clockOffsetMs", offset.to_string()));
-            if self.request.authentication == Authentication::Integrated {
+            if self.logs_in_with_sspi() {
                 self.limitation_text(LocalizedText::new(
                     "diagnose.limitation.clock_offset_not_kdc_time",
                     "The clock offset compares SQL Server's clock with this computer's; it is not \
@@ -6662,9 +6674,8 @@ fn classify_connection_error(
             )
         };
         let identifiers = first.map(|e| (e.state, e.class));
-        // 18452 with integrated authentication is the server's rejection,
-        // but not of one cause.
-        let limitations = if *authentication == Authentication::Integrated
+        // 18452 with SSPI is the server's rejection, but not of one cause.
+        let limitations = if uses_sspi(authentication, choice)
             && diagnostics.errors.iter().any(|e| e.number == 18452)
         {
             vec![kerberos::login_18452_limitation()]
@@ -14142,6 +14153,94 @@ pub(crate) mod tests {
         );
     }
 
+    /// An `ActiveDirectoryIntegrated` login that chose SSPI gets the SSPI
+    /// evidence `-E` gets: Negotiate's choice of NTLM, 18452 as not one
+    /// cause, and a clock offset that is not the KDC's time. One that chose
+    /// Microsoft Entra gets none of it.
+    #[test]
+    fn an_integrated_login_that_chose_sspi_gets_the_sspi_evidence() {
+        let mut integrated = request("tcp:db01,1433", Depth::ConnectionAttempt);
+        integrated.authentication = Authentication::EntraIntegrated;
+        let stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                2,
+                &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+            )
+            .add(
+                Stage::Prelogin,
+                Some(true),
+                2,
+                3,
+                &[(cs::FED_AUTH_REQUIRED, "false")],
+            )
+            .add(
+                Stage::Login,
+                Some(false),
+                3,
+                4,
+                &[
+                    (cs::AUTHENTICATION, cs::AUTHENTICATION_SSPI),
+                    (cs::SPN, "MSSQLSvc/db01.contoso.com:1433"),
+                    (cs::PACKAGE, "Negotiate"),
+                    (cs::NEGOTIATED_PACKAGE, "NTLM"),
+                    (cs::NEGOTIATION_COMPLETE, "true"),
+                ],
+            );
+        let report = observed(
+            integrated,
+            stages,
+            Ended::Failed(server_error(
+                18452,
+                "Login failed. The login is from an untrusted domain and cannot be used with \
+                 Integrated authentication.",
+            )),
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.certainty == Certainty::Confirmed && f.text.contains("chose NTLM")),
+            "{:#?}",
+            report.findings
+        );
+        assert!(
+            report.limitations.iter().any(|l| l.contains("18452")),
+            "{:#?}",
+            report.limitations
+        );
+
+        let kdc_time_limitation = |choice: IntegratedChoice| {
+            let mut integrated = request("tcp:db01,1433", Depth::SessionValidation);
+            integrated.authentication = Authentication::EntraIntegrated;
+            let mut diagnosis = Diagnosis::new(integrated);
+            diagnosis.integrated_choice = Some(choice);
+            diagnosis.session_probed(
+                Check::new(CheckId::SessionValidation, Coverage::Passed),
+                &SessionProbe {
+                    engine_edition: 2,
+                    server_unix_ms: Some(1_000_010),
+                    auth_scheme: None,
+                },
+                1_000_000,
+                1_000_020,
+            );
+            let report = diagnosis.finish(0, 0);
+            report.limitations.iter().any(|l| l.contains("KDC's time"))
+        };
+        assert!(kdc_time_limitation(IntegratedChoice::Sspi));
+        assert!(!kdc_time_limitation(IntegratedChoice::Entra));
+    }
+
     /// The scheme rides in the diagnostic client's session query, between
     /// the probe's columns and the telemetry ones, which move after it; the
     /// query is unchanged without it.
@@ -18059,6 +18158,40 @@ pub(crate) mod tests {
             "{findings:#?}"
         );
         assert_eq!(report.authentication, Some(AuthOutcome::Failed));
+    }
+
+    /// With sqlcmd's own driver connection, SQL Server's 18452 for an
+    /// `ActiveDirectoryIntegrated` login the diagnostic client found to use
+    /// SSPI is, as with `-E`, not one cause.
+    #[test]
+    fn a_driver_18452_for_an_integrated_login_that_chose_sspi_is_not_one_cause() {
+        let server = EntraServer::start();
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18452,
+            "Login failed. The login is from an untrusted domain and cannot be used with \
+             Integrated authentication.",
+        ));
+        let mut request = server.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
+        request.driver = Some(hook);
+        let report = run_with(request, |diagnosis| {
+            diagnosis.security_context_provider = Some(std::sync::Arc::new(NoCredentials));
+        });
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.text.render("en-US").starts_with(
+                    "The diagnostic client (mssql-tds) found that the server does not"
+                )),
+            "{:#?}",
+            report.findings
+        );
+        assert!(
+            report.limitations.iter().any(|l| l.contains("18452")),
+            "{:#?}",
+            report.limitations
+        );
     }
 
     /// An SSPI/GSSAPI context the client's integrated login completes with:

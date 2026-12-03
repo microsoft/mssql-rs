@@ -247,7 +247,9 @@ resolver's failure, with `"source": "fallbackCache"` and the cached
 addresses (unless a default instance's DAC request then resolved the name, as
 described above), and `tcpConnect` is still checked with those addresses.
 
-With `-E`, the connection attempt reports `spn` with `spnSource`: `requested`,
+With `-E`, or an `ActiveDirectoryIntegrated` login that chose Windows
+authentication (as described for `-G` above), the connection attempt reports
+`spn` with `spnSource`: `requested`,
 as the client recorded requesting it at login (after a routing redirect, at
 the login where the client was sent); `derived` from the endpoint
 when sqlcmd's own driver made the attempt; or `diagnosticClient` when the
@@ -292,7 +294,7 @@ status does not tell apart; area `undetermined` between Windows authentication
 and the network), and a failure without a specific code are
 `inconclusive`. SQL Server's 18452 is reported with a limitation that it alone
 does not establish one cause.
-Session validation of an integrated login reads `authScheme`, the scheme SQL
+Session validation of such a login reads `authScheme`, the scheme SQL
 Server authenticated the login with (`CONNECTIONPROPERTY('auth_scheme')`:
 `KERBEROS`, `NTLM`), in the same query, so it costs no round trip; NTLM is a
 confirmed finding unless the client already reported that Negotiate chose it.
