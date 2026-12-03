@@ -152,8 +152,8 @@ Strict connection over TCP reports the certificate only when it is pinned
 (`ServerCertificate`),
 and when the driver connects over a named pipe or shared memory none is
 reported, since the TCP path is not its path. The same extra connection supplies
-the connection attempt's pre-login and TLS times (`phasesFrom` is
-`diagnosticClient`, marking them as the client's measurement, not the driver's);
+the connection attempt's pre-login and TLS times (as a limitation says, the
+client's measurement, not the driver's);
 they are omitted when the handshake did not complete, after a redirect, and with
 Strict encryption, where no extra connection is made. The extra connection is evidence
 beyond the driver's own attempt (spec FR-065, pending approval under 49434).
@@ -290,9 +290,10 @@ addresses, and `tcpConnect` is still checked with those addresses. The report ad
 - the client's operating system and version;
 - `tracingGuide`, a stable link to the driver-tracing documentation, when the
   connection attempt or session validation ends where the client's evidence
-  does not reach;
-- `coverageMatrixVersion`, the version of
-  [the diagnostic coverage matrix](diagnose-coverage.md) the checks follow.
+  does not reach.
+
+The diagnostic coverage matrix the checks follow is
+[documented separately](diagnose-coverage.md).
 
 Both reports follow sqlcmd's locale (see [localization](localization.md)). In
 JSON only sqlcmd's own prose is translated: `sharingWarning`,
@@ -396,8 +397,9 @@ unavailable unless the caller already knows and supplies them. A successful
 native connection supersedes preliminary diagnostic-client failures even when
 its transport is unavailable; the report does not infer a transport from that
 success.
-JSON `client.connectionClient` is `odbc` when this callback is supplied,
-otherwise `mssql-tds`. The callback applies its supplied login time limit and
+The `Client:` line also names sqlcmd's version. The report's limitations say
+when the evidence comes from the diagnostic client rather than the ODBC driver.
+The callback applies its supplied login time limit and
 sets the minimal query's ODBC statement timeout. Minimal-probe result-shape
 and column-read failures fail session validation rather than becoming SQL
 NULL values. On Ctrl+C, native sqlcmd stops waiting for a pending ODBC

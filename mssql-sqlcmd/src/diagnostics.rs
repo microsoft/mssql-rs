@@ -506,11 +506,6 @@ impl Request {
     }
 }
 
-/// The version of the diagnostic coverage matrix this implementation follows
-/// (`docs/diagnose-coverage.md`): which phases are checked, with which signals,
-/// and which coverage states each can report.
-pub const COVERAGE_MATRIX_VERSION: &str = "1.6";
-
 /// A server certificate that expires within this many days is mentioned.
 const CERTIFICATE_EXPIRY_WARNING_DAYS: i64 = 30;
 
@@ -1464,6 +1459,8 @@ pub struct Report {
     pub execution_status: ExecutionStatus,
     pub outcome: DiagnosticOutcome,
     pub limitations: Vec<LocalizedText>,
+    /// sqlcmd's own version, for the Client line; set by the caller.
+    pub sqlcmd_version: Option<String>,
 }
 
 impl Report {
@@ -4365,9 +4362,7 @@ impl Diagnosis {
         phases.sort_by_key(|s| s.ended);
         let check = &mut self.checks[index];
         check.subphases = phases;
-        check
-            .fields
-            .push(Field::plain("phasesFrom", "diagnosticClient"));
+        self.note_diagnostic_client();
     }
 
     /// Adds the certificate the diagnostic client's handshake recorded (`all`)
@@ -4385,6 +4380,19 @@ impl Diagnosis {
         let mut check = self.checks[index].clone();
         if self.certificate_evidence(&mut check, all, from) {
             self.checks[index] = check;
+            self.note_diagnostic_client();
+        }
+    }
+
+    /// With sqlcmd's ODBC driver as the authoritative connection, evidence
+    /// from the diagnostic client is of another client's connection.
+    fn note_diagnostic_client(&mut self) {
+        if self.request.driver.is_some() {
+            self.limitation_text(LocalizedText::new(
+                "diagnose.limitation.diagnostic_client",
+                "This evidence comes from the diagnostic client (mssql-tds), not from the ODBC driver sqlcmd uses for queries, so TLS and login behavior can differ from the connection a query would use.",
+                vec![],
+            ));
         }
     }
 
@@ -5378,6 +5386,9 @@ impl Diagnosis {
             self.redirect_evidence(&mut check, all, last);
         }
         let has_certificate = self.certificate_evidence(&mut check, all, from);
+        if has_certificate {
+            self.note_diagnostic_client();
+        }
         // Without a prefix, the protocol order may end on a pipe.
         if let Some(last) = last
             && target.protocol == Protocol::Default
@@ -5952,6 +5963,7 @@ impl Diagnosis {
             execution_status: self.status,
             outcome,
             limitations: self.limitations,
+            sqlcmd_version: None,
         }
     }
 }
@@ -7633,7 +7645,6 @@ pub(crate) mod tests {
                 "{setting}: {json}"
             );
         }
-        assert_eq!(value["target"]["authentication"], "Integrated", "{json}");
     }
 
     /// A data source that was not found leaves no server: connection input is
@@ -8448,6 +8459,7 @@ pub(crate) mod tests {
             vec![("ms", "10".to_string())],
         );
         let mut report = Report {
+            sqlcmd_version: None,
             request: request("tcp:db01,1433", Depth::NetworkReachability),
             start_unix_ms: 0,
             duration_ms: 0,
@@ -15803,7 +15815,10 @@ pub(crate) mod tests {
                     ],
                 );
             }
-            let mut diagnosis = Diagnosis::new(request("tcp:db01,1433", Depth::ConnectionAttempt));
+            let (hook, _) = fake_driver(driver::DriverOutcome::default());
+            let mut given = request("tcp:db01,1433", Depth::ConnectionAttempt);
+            given.driver = Some(hook);
+            let mut diagnosis = Diagnosis::new(given);
             let mut attempt = Check::new(CheckId::ConnectionAttempt, Coverage::Passed);
             if redirected {
                 attempt.fields.push(Field::plain("redirected", "true"));
@@ -15818,7 +15833,13 @@ pub(crate) mod tests {
         let check = &seen.checks[0];
         let phases: Vec<_> = check.subphases.iter().map(|s| s.stage).collect();
         assert_eq!(phases, [Stage::Prelogin, Stage::Tls]);
-        assert_eq!(check.field("phasesFrom"), Some("diagnosticClient"));
+        assert!(
+            seen.limitations.iter().any(|l| l
+                .render("en-US")
+                .starts_with("This evidence comes from the diagnostic client")),
+            "{:#?}",
+            seen.limitations
+        );
         assert_eq!(check.field("certificateValidity"), Some("valid"));
         assert_eq!(check.field("certificateNameMatches"), Some("true"));
         assert!(
@@ -16811,8 +16832,6 @@ pub(crate) mod tests {
             assert!(text.contains(&login), "{text}");
             assert!(text.contains("authentication from -G"), "{text}");
             let json = report::json(&report, "18.7.0001.1").unwrap();
-            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-            assert_eq!(value["target"]["authentication"], name, "{json}");
             for rendered in [&text, &json] {
                 assert!(!rendered.contains("Sentinel"), "{rendered}");
                 assert!(!rendered.contains(&token_name), "{rendered}");

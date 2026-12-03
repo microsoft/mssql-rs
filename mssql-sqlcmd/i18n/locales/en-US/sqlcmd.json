@@ -3878,6 +3878,27 @@
       "message": "; transparent network IP resolution disabled",
       "translation": "; transparent network IP resolution disabled",
       "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.diagnostic_client",
+      "message": "This evidence comes from the diagnostic client (mssql-tds), not from the ODBC driver sqlcmd uses for queries, so TLS and login behavior can differ from the connection a query would use.",
+      "translation": "This evidence comes from the diagnostic client (mssql-tds), not from the ODBC driver sqlcmd uses for queries, so TLS and login behavior can differ from the connection a query would use.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.client.sqlcmd_version",
+      "message": "; sqlcmd {version}",
+      "translation": "; sqlcmd {version}",
+      "placeholders": [
+        {
+          "id": "version",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "version"
+        }
+      ]
     }
   ]
 }

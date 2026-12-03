@@ -50,7 +50,7 @@ use super::redact::{Category, Redactor};
 use super::stages::Step;
 use super::target::Protocol;
 use super::{Check, Coverage, Depth, LocalizedText, Report, SettingOrigin, SettingSources, Skip};
-use crate::formatter::json::{PLATFORM, to_json_string, utc_timestamp};
+use crate::formatter::json::{to_json_string, utc_timestamp};
 use crate::i18n;
 
 /// Version of the JSON report's contract, `major.minor`.
@@ -1044,18 +1044,22 @@ pub fn text_in(report: &Report, locale: &str) -> String {
             None => {}
         }
         let _ = writeln!(out, "{depth_line}");
-        let _ = writeln!(
-            out,
-            "{}",
-            tr(
-                locale,
-                "diagnose.client.line",
-                &[(
-                    "client",
-                    &os_version(locale).unwrap_or_else(|| os_family().to_string())
-                )],
-            )
+        let mut client = tr(
+            locale,
+            "diagnose.client.line",
+            &[(
+                "client",
+                &os_version(locale).unwrap_or_else(|| os_family().to_string()),
+            )],
         );
+        if let Some(version) = &report.sqlcmd_version {
+            client.push_str(&tr(
+                locale,
+                "diagnose.client.sqlcmd_version",
+                &[("version", version)],
+            ));
+        }
+        let _ = writeln!(out, "{client}");
         let _ = writeln!(
             out,
             "{}\n",
@@ -1191,13 +1195,6 @@ pub fn text_in(report: &Report, locale: &str) -> String {
                 (None, false) => String::new(),
             }
         );
-        if let Some(target_type) = server.target_type() {
-            let _ = write!(
-                out,
-                "{}",
-                tr(locale, "diagnose.comma_value", &[("value", &target_type)])
-            );
-        }
         out.push('\n');
     }
 
@@ -1431,12 +1428,8 @@ pub fn json_in(report: &Report, version: &str, locale: &str) -> Result<String, s
     let observations = report.out_of_scope_observations();
     let document = ReportView {
         contract_version: CONTRACT_VERSION,
-        coverage_matrix_version: super::COVERAGE_MATRIX_VERSION,
         command: "diagnose",
-        sqlcmd: SqlcmdView {
-            version,
-            platform: PLATFORM,
-        },
+        sqlcmd: SqlcmdView { version },
         sharing_warning: tr(locale, "diagnose.sharing.warning", &[]),
         local_detail,
         requested_depth: request.depth.name(),
@@ -1448,7 +1441,6 @@ pub fn json_in(report: &Report, version: &str, locale: &str) -> Result<String, s
                 .database
                 .as_deref()
                 .map(|database| r.name(Category::Database, database)),
-            authentication: request.authentication.name(),
             user,
             encrypt: request.encrypt.name(),
             trust_server_certificate: request.trust_server_certificate,
@@ -1491,11 +1483,6 @@ pub fn json_in(report: &Report, version: &str, locale: &str) -> Result<String, s
         client: ClientView {
             os: os_family(),
             os_version: os_version(locale),
-            connection_client: if request.driver.is_some() {
-                "odbc"
-            } else {
-                "mssql-tds"
-            },
         },
         start_time: utc_timestamp(report.start_unix_ms),
         duration_ms: report.duration_ms,
@@ -1613,7 +1600,6 @@ fn quotes_messages(report: &Report) -> bool {
 #[serde(rename_all = "camelCase")]
 struct ReportView<'a> {
     contract_version: &'static str,
-    coverage_matrix_version: &'static str,
     command: &'static str,
     sqlcmd: SqlcmdView<'a>,
     sharing_warning: String,
@@ -1650,7 +1636,6 @@ struct ReportView<'a> {
 #[derive(Serialize)]
 struct SqlcmdView<'a> {
     version: &'a str,
-    platform: &'static str,
 }
 
 #[derive(Serialize)]
@@ -1658,7 +1643,6 @@ struct SqlcmdView<'a> {
 struct TargetView {
     server: String,
     database: Option<String>,
-    authentication: &'static str,
     user: Option<String>,
     encrypt: &'static str,
     trust_server_certificate: bool,
@@ -1813,7 +1797,6 @@ struct ClientView {
     os: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     os_version: Option<String>,
-    connection_client: &'static str,
 }
 
 #[derive(Serialize)]
@@ -2259,17 +2242,23 @@ mod tests {
     }
 
     #[test]
-    fn connection_client_names_the_authoritative_driver_path() {
+    fn the_json_report_omits_what_the_specification_does_not_ask_for() {
+        let value: serde_json::Value =
+            serde_json::from_str(&json_in(&passing_report(), "v", "en-US").unwrap()).unwrap();
+        assert!(value.get("coverageMatrixVersion").is_none());
+        assert!(value["sqlcmd"].get("platform").is_none());
+        assert!(value["client"].get("connectionClient").is_none());
+        assert!(value["target"].get("authentication").is_none());
+    }
+
+    #[test]
+    fn the_client_line_names_the_sqlcmd_version_when_known() {
         let mut report = passing_report();
-        let document: serde_json::Value =
-            serde_json::from_str(&json_in(&report, "v", "en-US").unwrap()).unwrap();
-        assert_eq!(document["client"]["connectionClient"], "mssql-tds");
-        report.request.driver = Some(crate::diagnostics::driver::DriverHook::new(|_, _| {
-            unreachable!("rendering does not connect")
-        }));
-        let document: serde_json::Value =
-            serde_json::from_str(&json_in(&report, "v", "en-US").unwrap()).unwrap();
-        assert_eq!(document["client"]["connectionClient"], "odbc");
+        assert!(!text_in(&report, "en-US").contains("; sqlcmd "));
+        report.sqlcmd_version = Some("18.7.0002.1".to_string());
+        let text = text_in(&report, "en-US");
+        let client = text.lines().find(|l| l.starts_with("Client:")).unwrap();
+        assert!(client.ends_with("; sqlcmd 18.7.0002.1"), "{client}");
     }
 
     fn passing_report() -> Report {
@@ -2310,6 +2299,7 @@ mod tests {
             phase(Stage::Login, 130),
         ];
         Report {
+            sqlcmd_version: None,
             request,
             start_unix_ms: 1_791_000_000_123,
             duration_ms: 170,
@@ -2600,7 +2590,7 @@ Database and user names are shown as labels (database-1, user-1); --local-detail
 Outcome:   passed (exit code 0: every check at the requested depth passed)
 Execution: completed; deepest phase evaluated: Session validation
 Login:     SqlPassword succeeded
-Server:    SQL Server 17.0.4085 (DB01), database database-1, encrypted, sqlServer
+Server:    SQL Server 17.0.4085 (DB01), database database-1, encrypted
 
 Limitations:
   - A limitation.
@@ -2927,9 +2917,9 @@ Limitations:
         let mut report = passing_report();
         report.server.as_mut().unwrap().encrypted = Some(false);
         for (negotiated, expected) in [
-            (Some("off"), ", not encrypted, "),
-            (Some("loginOnly"), ", only the login encrypted, "),
-            (None, ", not encrypted after login, "),
+            (Some("off"), ", not encrypted"),
+            (Some("loginOnly"), ", only the login encrypted"),
+            (None, ", not encrypted after login"),
         ] {
             let attempt = report
                 .checks
@@ -2942,7 +2932,7 @@ Limitations:
             }
             let text = text(&report);
             let server = text.lines().find(|l| l.starts_with("Server:")).unwrap();
-            assert!(server.contains(expected), "{negotiated:?}: {server}");
+            assert!(server.ends_with(expected), "{negotiated:?}: {server}");
         }
     }
 
@@ -2954,10 +2944,7 @@ Limitations:
         report.server.as_mut().unwrap().encrypted = None;
         let text = text(&report);
         let server = text.lines().find(|l| l.starts_with("Server:")).unwrap();
-        assert!(
-            server.ends_with("(DB01), database database-1, sqlServer"),
-            "{server}"
-        );
+        assert!(server.ends_with("(DB01), database database-1"), "{server}");
         let value: serde_json::Value = serde_json::from_str(&json(&report, "v").unwrap()).unwrap();
         assert!(value["server"].get("encrypted").is_none(), "{value:#}");
     }
@@ -3574,10 +3561,6 @@ Limitations:
             }
         }
         let json = json(&report, "v").unwrap();
-        assert!(
-            json.contains("\"coverageMatrixVersion\": \"1.6\""),
-            "{json}"
-        );
         assert!(
             json.contains("\"status\": \"passed\", \"durationMs\": 2, \"deadlineMs\": 8000,"),
             "{json}"

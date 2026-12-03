@@ -1,6 +1,6 @@
 # `sqlcmd diagnose` coverage matrix
 
-Matrix version: **1.6** (reported in the JSON report as `coverageMatrixVersion`).
+Matrix version: **1.6**.
 
 This matrix maps each connection phase of the sqlcmd specification (its
 `PHASE-*` ids) to the check that evaluates it, the stable signals the check

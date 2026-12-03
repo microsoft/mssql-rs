@@ -1661,7 +1661,8 @@ fn diagnose(input: DiagnosticsInput) -> Option<(String, i32)> {
             _ => None,
         },
     };
-    let report = diagnostics::run(request);
+    let mut report = diagnostics::run(request);
+    report.sqlcmd_version = Some(input.version.clone());
     let text = if input.json {
         // These view types cannot fail to serialize; if they did, the FFI
         // boundary reports the panic as an internal error.
@@ -2753,12 +2754,9 @@ mod tests {
             utf16("alice@contoso.com"),
             utf16("Sentinel-Pa55word"),
         );
-        for (authentication, name) in [
-            (MSSQL_SQLCMD_AUTH_ENTRA_PASSWORD, "ActiveDirectoryPassword"),
-            (
-                MSSQL_SQLCMD_AUTH_ENTRA_ACCESS_TOKEN,
-                "ActiveDirectoryAccessToken",
-            ),
+        for authentication in [
+            MSSQL_SQLCMD_AUTH_ENTRA_PASSWORD,
+            MSSQL_SQLCMD_AUTH_ENTRA_ACCESS_TOKEN,
         ] {
             let mut request = diagnostics_request(&server, &user, &password);
             request.depth = MSSQL_SQLCMD_DEPTH_CONNECTION_INPUT;
@@ -2770,10 +2768,6 @@ mod tests {
             }
             let (status, rendered, exit_code) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
             assert_eq!((status, exit_code), (MSSQL_SQLCMD_OK, 0), "{rendered}");
-            assert!(
-                rendered.contains(&format!("\"authentication\": \"{name}\"")),
-                "{rendered}"
-            );
             assert!(
                 rendered.contains(
                     "\"authentication\": { \"source\": \"commandLine\", \"name\": \"-G\" }"
