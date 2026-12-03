@@ -15,6 +15,13 @@
 namespace {
 constexpr SQLSMALLINT kSqlSsTable = -153;
 constexpr SQLINTEGER kParamFocus = 1236;
+
+// SQLBindParameter has no W form, but the driver always reads a TVP type name as UTF-16.
+std::vector<SQLWCHAR> ToSqlW(const std::string& text) {
+    std::vector<SQLWCHAR> result(text.begin(), text.end());
+    result.push_back(0);
+    return result;
+}
 }  // namespace
 
 class VectorTest : public ODBCTest {
@@ -271,11 +278,11 @@ TEST_F(VectorTest, TableValuedParameterVectorColumnWithNullRow) {
         SQLFreeStmt(stmt_, SQL_CLOSE);
 
         constexpr SQLLEN kRows = 3;
-        auto tname = ODBCTestUtils::ToSqlTStr(type_name);
+        auto tname = ToSqlW(type_name);
         SQLLEN rows = kRows;
         ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, kSqlSsTable,
-                                       kRows, 0, const_cast<SQLTCHAR*>(tname.c_str()),
-                                       static_cast<SQLLEN>(tname.size() * sizeof(SQLTCHAR)),
+                                       kRows, 0, tname.data(),
+                                       static_cast<SQLLEN>((tname.size() - 1) * sizeof(SQLWCHAR)),
                                        &rows),
                       SQL_HANDLE_STMT, stmt_);
         ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, kParamFocus, reinterpret_cast<SQLPOINTER>(1),
@@ -353,7 +360,7 @@ TEST_F(VectorTest, DescriptorDimensionIsExplicitAndRecordsTheSentShape) {
                   SQL_HANDLE_DESC, ipd);
     EXPECT_EQ(0, dimension);
     ASSERT_SQL_OK(SQLSetDescField(ipd, 1, SQL_CA_SS_VECTOR_DIMENSION,
-                                  reinterpret_cast<SQLPOINTER>(5), 0),
+                                  reinterpret_cast<SQLPOINTER>(5), SQL_IS_SMALLINT),
                   SQL_HANDLE_DESC, ipd);
     ASSERT_SQL_OK(SQLGetDescField(ipd, 1, SQL_CA_SS_VECTOR_DIMENSION, &dimension, 0, nullptr),
                   SQL_HANDLE_DESC, ipd);
@@ -387,7 +394,7 @@ TEST_F(VectorTest, DescriptorDimensionIsExplicitAndRecordsTheSentShape) {
                                    size, 0, &source, size, &size),
                   SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLSetDescField(apd, 1, SQL_CA_SS_VECTOR_DIMENSION,
-                                  reinterpret_cast<SQLPOINTER>(6), 0),
+                                  reinterpret_cast<SQLPOINTER>(6), SQL_IS_SMALLINT),
                   SQL_HANDLE_DESC, apd);
     dimension = -1;
     ASSERT_SQL_OK(SQLGetDescField(apd, 1, SQL_CA_SS_VECTOR_DIMENSION, &dimension, 0, nullptr),
@@ -399,7 +406,7 @@ TEST_F(VectorTest, DescriptorDimensionIsExplicitAndRecordsTheSentShape) {
     EXPECT_EQ(nullptr, data) << "a dimension write unbinds the application record";
 
     ASSERT_SQL_OK(SQLSetDescField(ipd, 1, SQL_CA_SS_VECTOR_DIMENSION,
-                                  reinterpret_cast<SQLPOINTER>(5), 0),
+                                  reinterpret_cast<SQLPOINTER>(5), SQL_IS_SMALLINT),
                   SQL_HANDLE_DESC, ipd);
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SS_VECTOR, SQL_SS_VECTOR,
                                    size, 0, &source, size, &size),
@@ -428,11 +435,11 @@ TEST_F(VectorTest, FocusedTableValuedParameterApdDimensionWrite) {
     SQLFreeStmt(stmt_, SQL_CLOSE);
 
     constexpr SQLLEN kRows = 2;
-    auto tname = ODBCTestUtils::ToSqlTStr(type_name);
+    auto tname = ToSqlW(type_name);
     SQLLEN rows = kRows;
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, kSqlSsTable, kRows,
-                                   0, const_cast<SQLTCHAR*>(tname.c_str()),
-                                   static_cast<SQLLEN>(tname.size() * sizeof(SQLTCHAR)), &rows),
+                                   0, tname.data(),
+                                   static_cast<SQLLEN>((tname.size() - 1) * sizeof(SQLWCHAR)), &rows),
                   SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, kParamFocus, reinterpret_cast<SQLPOINTER>(1),
                                  SQL_IS_INTEGER),
@@ -460,7 +467,7 @@ TEST_F(VectorTest, FocusedTableValuedParameterApdDimensionWrite) {
     ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_APP_PARAM_DESC, &apd, 0, nullptr),
                   SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLSetDescField(apd, 2, SQL_CA_SS_VECTOR_DIMENSION,
-                                  reinterpret_cast<SQLPOINTER>(6), 0),
+                                  reinterpret_cast<SQLPOINTER>(6), SQL_IS_SMALLINT),
                   SQL_HANDLE_DESC, apd);
     SQLSMALLINT dimension = -1;
     ASSERT_SQL_OK(SQLGetDescField(apd, 2, SQL_CA_SS_VECTOR_DIMENSION, &dimension, 0, nullptr),

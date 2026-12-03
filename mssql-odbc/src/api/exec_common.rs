@@ -3730,6 +3730,24 @@ mod tests {
         assert_eq!(rc, SQL_SUCCESS);
         assert_eq!(dimension(h.apd()), 0);
 
+        set_dimension(h.ipd(), 8);
+        let rc = unsafe {
+            crate::api::SQLSetDescRec(
+                h.ipd(),
+                1,
+                SQL_SS_VECTOR,
+                0,
+                buffer_size(3) as SqlLen,
+                0,
+                0,
+                (&raw mut header).cast(),
+                &mut indicator,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(dimension(h.ipd()), 8);
+
         let mut bind_col = || unsafe {
             crate::api::SQLBindCol(
                 h.stmt,
