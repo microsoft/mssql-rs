@@ -666,6 +666,33 @@ impl TdsConnectionProvider {
             error = tracing::field::Empty,
             ok = tracing::field::Empty
         );
+        // A listed pipe that is not `\\machine\...` makes an answer one that
+        // does not parse when the client would open the pipe (`np:`, or no
+        // prefix; Windows only), as SNI's ParseSsrpString fails it: another
+        // address's answer may still be taken. `tcp:` never opens the pipe,
+        // and SNI skips the protocols it does not use.
+        #[cfg(windows)]
+        let opens_pipe = action_chain.opens_a_listed_pipe();
+        let accept = |protocols: &[ssrp::SsrpInstanceInfo]| -> TdsResult<()> {
+            #[cfg(windows)]
+            if opens_pipe
+                && let Some(listed) = protocols
+                    .iter()
+                    .filter_map(|info| info.pipe_path.as_deref())
+                    .find(|listed| {
+                        crate::connection::transport::named_pipes::pipe_on_server(listed, &server)
+                            .is_none()
+                    })
+            {
+                return Err(Error::ProtocolError(format!(
+                    "SSRP response lists a pipe that is not a pipe path (\\\\machine\\...): \
+                     {listed}"
+                )));
+            }
+            #[cfg(not(windows))]
+            let _ = protocols;
+            Ok(())
+        };
         let instance_info = ssrp::query_instance(
             &server,
             &instance,
@@ -680,6 +707,7 @@ impl TdsConnectionProvider {
                     );
                 }
             },
+            accept,
         )
         .await
         .map_err(|lookup| Self::instance_lookup_failed(&stage, &server, &instance, lookup))?;
@@ -694,34 +722,15 @@ impl TdsConnectionProvider {
 
         // The pipe the Browser listed (Windows only), on the server as given
         // (`.` for this computer), as SNI opens it, not on the name the
-        // Browser's machine gives itself. A listed value that is not
-        // `\\machine\...` fails the answer when the client would open the
-        // pipe, as SNI's ParseSsrpString fails it; `tcp:` never opens it, and
-        // SNI skips the protocols it does not use.
+        // Browser's machine gives itself. One that is not `\\machine\...`
+        // reaches here only for `tcp:`, which ignores it.
         #[cfg(windows)]
-        let pipe_path = match transports.iter().find_map(|t| match t {
-            TransportContext::NamedPipe { pipe_name } => Some(pipe_name.as_str()),
-            _ => None,
-        }) {
-            Some(listed) => {
-                match crate::connection::transport::named_pipes::pipe_on_server(listed, &server) {
-                    Some(pipe) => Some(pipe),
-                    None if action_chain.opens_a_listed_pipe() => {
-                        return Err(Self::instance_lookup_failed(
-                            &stage,
-                            &server,
-                            &instance,
-                            ssrp::SsrpLookupError::InvalidResponse(Error::ProtocolError(format!(
-                                "SSRP response lists a pipe that is not a pipe path \
-                                     (\\\\machine\\...): {listed}"
-                            ))),
-                        ));
-                    }
-                    None => None,
-                }
+        let pipe_path = transports.iter().find_map(|t| match t {
+            TransportContext::NamedPipe { pipe_name } => {
+                crate::connection::transport::named_pipes::pipe_on_server(pipe_name, &server)
             }
-            None => None,
-        };
+            _ => None,
+        });
 
         // No endpoint this client can use (no TCP port, nor a pipe on
         // Windows) leaves no protocol to try, whatever the prefix: SNI drops

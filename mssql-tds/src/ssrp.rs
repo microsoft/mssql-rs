@@ -117,9 +117,17 @@ pub(crate) async fn get_instance_info_ext(
     ssrp_port: u16,
     timeout_ms: u64,
 ) -> TdsResult<Vec<SsrpInstanceInfo>> {
-    query_instance(server, instance, ssrp_port, timeout_ms, false, |_| {})
-        .await
-        .map_err(Error::from)
+    query_instance(
+        server,
+        instance,
+        ssrp_port,
+        timeout_ms,
+        false,
+        |_| {},
+        |_| Ok(()),
+    )
+    .await
+    .map_err(Error::from)
 }
 
 /// Asks SQL Server Browser on `server` (at `ssrp_port`) for the endpoints of
@@ -127,7 +135,9 @@ pub(crate) async fn get_instance_info_ext(
 /// is resolved. With `bound_resolution`, `timeout_ms` instead bounds the whole
 /// lookup, resolving `server` included, and a resolver that runs out of time is
 /// [`SsrpLookupError::TimedOut`]. `on_resolved` is given the addresses asked,
-/// once resolved.
+/// once resolved. `accept` judges each answer that parses: one it refuses
+/// counts as an answer that does not parse, so another address's may still be
+/// taken.
 pub(crate) async fn query_instance(
     server: &str,
     instance: &str,
@@ -135,13 +145,22 @@ pub(crate) async fn query_instance(
     timeout_ms: u64,
     bound_resolution: bool,
     on_resolved: impl FnOnce(&[SocketAddr]),
+    accept: impl Fn(&[SsrpInstanceInfo]) -> TdsResult<()>,
 ) -> Result<Vec<SsrpInstanceInfo>, SsrpLookupError> {
     let resolve = tokio::net::lookup_host((server, ssrp_port));
     let deadline =
         bound_resolution.then(|| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
-    query_browser(server, instance, resolve, timeout_ms, deadline, on_resolved)
-        .await
-        .map(|response| response.protocols)
+    query_browser(
+        server,
+        instance,
+        resolve,
+        timeout_ms,
+        deadline,
+        on_resolved,
+        accept,
+    )
+    .await
+    .map(|response| response.protocols)
 }
 
 /// Asks SQL Server Browser on `server` (at `ssrp_port`) for the TCP port of
@@ -353,13 +372,15 @@ impl From<SsrpLookupError> for Error {
 /// endpoints of the named `instance`, with `timeout_ms` bounding the whole
 /// lookup, resolving `server` included: resolving that runs out of time is
 /// [`SsrpLookupError::TimedOut`], and a Browser that does not answer in the
-/// time left is [`SsrpLookupError::NoAnswer`].
+/// time left is [`SsrpLookupError::NoAnswer`]. `accept` judges each answer
+/// that parses, as for [`query_instance`].
 #[cfg(test)]
 async fn lookup_instance_with<A>(
     server: &str,
     instance: &str,
     resolve: impl std::future::Future<Output = std::io::Result<A>>,
     timeout_ms: u64,
+    accept: impl Fn(&[SsrpInstanceInfo]) -> TdsResult<()>,
 ) -> Result<Vec<SsrpInstanceInfo>, SsrpLookupError>
 where
     A: Iterator<Item = SocketAddr>,
@@ -372,6 +393,7 @@ where
         timeout_ms,
         Some(deadline),
         |_| {},
+        accept,
     )
     .await
     .map(|response| response.protocols)
@@ -691,10 +713,10 @@ fn push_protocol(
 }
 
 /// Full SSRP query: resolve hostname (`resolve`, the Browser port included),
-/// send CLNT_UCAST_INST to all addresses, return the first valid SVR_RESP.
-/// Without a `deadline`, resolving is not bounded and the answer is waited for
-/// `timeout_ms` after it; with one, both share it. `on_resolved` is given the
-/// addresses asked, once resolved.
+/// send CLNT_UCAST_INST to all addresses, return the first valid SVR_RESP
+/// that `accept` takes. Without a `deadline`, resolving is not bounded and the
+/// answer is waited for `timeout_ms` after it; with one, both share it.
+/// `on_resolved` is given the addresses asked, once resolved.
 async fn query_browser<A>(
     server: &str,
     instance: &str,
@@ -702,6 +724,7 @@ async fn query_browser<A>(
     timeout_ms: u64,
     deadline: Option<tokio::time::Instant>,
     on_resolved: impl FnOnce(&[SocketAddr]),
+    accept: impl Fn(&[SsrpInstanceInfo]) -> TdsResult<()>,
 ) -> Result<SsrpResponse, SsrpLookupError>
 where
     A: Iterator<Item = SocketAddr>,
@@ -715,7 +738,11 @@ where
         timeout_ms,
         deadline,
         on_resolved,
-        parse_ssrp_response,
+        |buf| {
+            let response = parse_ssrp_response(buf)?;
+            accept(&response.protocols)?;
+            Ok(response)
+        },
     )
     .await
 }
@@ -1051,7 +1078,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "instanceNameTooLong");
-        let error = query_instance("127.0.0.1", &long, port, 500, false, |_| {})
+        let error = query_instance("127.0.0.1", &long, port, 500, false, |_| {}, |_| Ok(()))
             .await
             .unwrap_err();
         assert_eq!(error.code(), "instanceNameTooLong");
@@ -1284,14 +1311,14 @@ mod tests {
             socket.send_to(&resp, addr).await.unwrap();
         });
 
-        let info = query_instance("127.0.0.1", "I", port, 2000, true, |_| {})
+        let info = query_instance("127.0.0.1", "I", port, 2000, true, |_| {}, |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(info[0].tcp_port, Some(4242));
 
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let silent_port = silent.local_addr().unwrap().port();
-        let error = query_instance("127.0.0.1", "I", silent_port, 200, true, |_| {})
+        let error = query_instance("127.0.0.1", "I", silent_port, 200, true, |_| {}, |_| Ok(()))
             .await
             .unwrap_err();
         assert_eq!(error.code(), "noAnswer", "{error}");
@@ -1315,9 +1342,10 @@ mod tests {
         let _hold = socket;
 
         let started = std::time::Instant::now();
-        let error = lookup_instance_with("db01", "NOPE", resolve_after(150, address), 400)
-            .await
-            .unwrap_err();
+        let error =
+            lookup_instance_with("db01", "NOPE", resolve_after(150, address), 400, |_| Ok(()))
+                .await
+                .unwrap_err();
         assert_eq!(error.code(), "noAnswer", "{error}");
         let waited = match error {
             SsrpLookupError::NoAnswer { timeout_ms, .. } => timeout_ms,
@@ -1332,7 +1360,14 @@ mod tests {
     async fn resolving_that_uses_up_the_time_limit_is_timed_out() {
         let address = SocketAddr::from(([127, 0, 0, 1], 9));
         let started = std::time::Instant::now();
-        let error = lookup_instance_with("db01", "NOPE", resolve_after(5000, address), 200)
+        let error =
+            lookup_instance_with(
+                "db01",
+                "NOPE",
+                resolve_after(5000, address),
+                200,
+                |_| Ok(()),
+            )
             .await
             .unwrap_err();
         assert_eq!(error.code(), "timedOut", "{error}");
@@ -1340,12 +1375,9 @@ mod tests {
     }
 
     fn browser_answer(port: u16) -> Vec<u8> {
-        let payload =
-            format!("ServerName;MOCK;InstanceName;I;IsClustered;No;Version;16.0;tcp;{port};;");
-        let mut resp = vec![SVR_RESP];
-        resp.extend_from_slice(&(payload.len() as u16).to_le_bytes());
-        resp.extend_from_slice(payload.as_bytes());
-        resp
+        instance_answer(&format!(
+            "ServerName;MOCK;InstanceName;I;IsClustered;No;Version;16.0;tcp;{port};;"
+        ))
     }
 
     /// A Browser asked on 127.0.0.1: an answer from that IP address but
@@ -1388,7 +1420,7 @@ mod tests {
         assert_eq!(info[0].tcp_port, Some(2222));
 
         let port = browser_with_impostor(false).await;
-        let error = query_instance("127.0.0.1", "I", port, 300, false, |_| {})
+        let error = query_instance("127.0.0.1", "I", port, 300, false, |_| {}, |_| Ok(()))
             .await
             .unwrap_err();
         assert_eq!(error.code(), "noAnswer", "{error}");
@@ -1465,10 +1497,54 @@ mod tests {
             (Some(browser_answer(4242)), 100),
         ])
         .await;
-        let info = lookup_instance_with("db01", "I", resolve, 2000)
+        let info = lookup_instance_with("db01", "I", resolve, 2000, |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(info[0].tcp_port, Some(4242));
+    }
+
+    /// An answer the caller's `accept` refuses is one that does not parse:
+    /// of a server's two addresses, one answering at once with what `accept`
+    /// refuses does not hide the other's answer, a moment later; when every
+    /// address's answer is refused, the lookup fails with `accept`'s error.
+    #[tokio::test]
+    async fn an_answer_the_caller_refuses_does_not_hide_another_s() {
+        const OTHER: &str = "//OTHER/pipe/sql/query";
+        let refused = instance_answer(&format!(
+            "ServerName;MOCK;InstanceName;I;IsClustered;No;Version;16.0;np;{OTHER};;"
+        ));
+        let accept = |protocols: &[SsrpInstanceInfo]| {
+            if protocols
+                .iter()
+                .any(|p| p.pipe_path.as_deref() == Some(OTHER))
+            {
+                Err(Error::ProtocolError(
+                    "a pipe on another machine".to_string(),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+
+        let resolve = browsers(vec![
+            (Some(refused.clone()), 0),
+            (Some(browser_answer(4242)), 100),
+        ])
+        .await;
+        let info = lookup_instance_with("db01", "I", resolve, 2000, accept)
+            .await
+            .unwrap();
+        assert_eq!(info[0].tcp_port, Some(4242));
+
+        let resolve = browsers(vec![(Some(refused), 0)]).await;
+        let error = lookup_instance_with("db01", "I", resolve, 2000, accept)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "invalidResponse", "{error}");
+        assert!(
+            error.to_string().contains("a pipe on another machine"),
+            "{error}"
+        );
     }
 
     /// Once every address asked has answered with something malformed, the
@@ -1499,7 +1575,7 @@ mod tests {
     #[tokio::test]
     async fn a_malformed_answer_outlasts_a_silent_address() {
         let resolve = browsers(vec![(Some(MALFORMED.to_vec()), 0), (None, 0)]).await;
-        let error = lookup_instance_with("db01", "I", resolve, 300)
+        let error = lookup_instance_with("db01", "I", resolve, 300, |_| Ok(()))
             .await
             .unwrap_err();
         assert_eq!(error.code(), "invalidResponse", "{error}");
