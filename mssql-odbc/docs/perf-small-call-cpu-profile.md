@@ -1,0 +1,253 @@
+# Small-call latency: where mssql-odbc's CPU goes vs msodbcsql
+
+A CPU profile of one small prepared statement, run on both drivers on Windows.
+It explains why mssql-odbc is slower than Microsoft ODBC Driver 18
+(msodbcsql) on small single-round-trip calls, even though bulk fetch is
+1.2-9.8x faster. Work item:
+[ADO 50014](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50014).
+
+## Summary
+
+- **The time goes to CPU, not to the network.** Both drivers send one 83-byte
+  packet and receive one 86-byte packet per call, with one thread wakeup in
+  each direction. mssql-odbc uses about **1.7x the CPU** of msodbcsql per call.
+- **Removing the Tokio worker-thread hop helped, but not much.** Draft PR
+  [#939](https://github.com/microsoft/mssql-rs/pull/939) runs each connection on
+  its own single-threaded runtime. It saves about 10-12 us/call in the lab,
+  which leaves a 20-41 us/call gap.
+- **No single hotspot.** 453 driver functions show up in the profile, and the
+  largest takes about 3 us/call. Most of the extra CPU comes from two sources:
+  - the async I/O design on Windows (Tokio/mio code, and the kernel work that
+    mio's polling method causes)
+  - general code weight in the ODBC and TDS layers (allocations, copies, drops,
+    tracing spans, timestamps)
+- **Fixing one thing at a time moves only a few microseconds.** Closing most of
+  the gap probably needs a lighter request/response path, not a list of
+  micro-fixes. This is an inference; see [Possible next steps](#possible-next-steps).
+
+## Background
+
+### The lab gap
+
+Perf pipelines 2325 (Linux) and 2326 (Windows), ADO runs 196347 / 196348.
+SQL Server runs on the same VM, with TLS and PacketSize 16192. mssql-odbc here
+is the PR #939 build (per-connection `current_thread` runtime). msodbcsql is
+18.6.2.1.
+
+| Benchmark (us/call) | OS | mssql-odbc | msodbcsql | Gap |
+|---|---|---:|---:|---:|
+| `latency/prepared_select_param` | Linux | 144.4 | 117.5 | +26.9 |
+| `latency/prepared_select_param` | Windows | 129.1 | 88.1 | +41.0 |
+| `latency/exec_direct_select1` | Linux | 205.5 | 185.4 | +20.1 |
+| `latency/exec_direct_select1` | Windows | 196.9 | 164.4 | +32.5 |
+
+### The hypothesis that was tested
+
+By default, the driver uses one Tokio `multi_thread` runtime per ENV handle,
+with one worker thread (`mssql-odbc/src/handles/env.rs`). When a response
+arrives, the kernel wakes the Tokio worker, and the worker then wakes the
+application thread. That is two wakeups for each round trip. msodbcsql waits on
+the socket from the calling thread (`TcpWSA::ReadSync`). On Windows that is an
+overlapped `WSARecv` plus `WaitForSingleObject`; on Linux it is `poll()` plus
+`recv()`.
+
+PR #939 gives each connection its own `current_thread` runtime, so the
+application thread drives the I/O itself and the extra hop is gone.
+
+| Saved by #939 (us/call) | `exec_direct_select1` | `prepared_select_param` |
+|---|---:|---:|
+| Linux | -12.3 | -12.0 |
+| Windows | -10.4 | -10.3 |
+
+The hop was real, but it was not the main cost. Google Benchmark's `cpu_time`
+counts CPU on the calling thread only. Even after #939, mssql-odbc's
+`cpu_time` per call is well above msodbcsql's:
+
+| `prepared_select_param` `cpu_time` (us/call) | mssql-odbc | msodbcsql | Ratio |
+|---|---:|---:|---:|
+| Linux | 54.5 | 23.7 | 2.3x |
+| Windows | 84.4 | 28.1 | 3.0x |
+
+So the remaining gap is CPU spent on the application thread, not time spent
+waiting. The profile below shows where that CPU goes.
+
+## Terms used
+
+| Term | Meaning |
+|---|---|
+| Tokio runtime | The async executor that drives mssql-tds. `multi_thread` runs tasks on worker threads. `current_thread` runs them on the thread that calls `block_on`. |
+| mio | Tokio's low-level I/O layer. It asks the OS which sockets are ready. |
+| IOCP | I/O completion port: the Windows queue that reports finished I/O. mio waits on it with `GetQueuedCompletionStatusEx`. |
+| AFD | The Windows kernel driver behind Winsock sockets. mio uses an "AFD poll" request to learn when a socket becomes readable, and has to re-arm it after each event. |
+| Kernel pool | The kernel heap. Each AFD poll request and IOCP completion allocates from it. |
+| Liveness probe | `is_connection_dead`: a socket peek before every request to detect a dropped connection. |
+| Inclusive time | CPU spent in a function plus everything it calls. |
+| Sampled CPU | The profiler records the running thread's stack about 8,000 times a second. Time per function is estimated from sample counts. |
+
+## How each driver waits for a response
+
+```mermaid
+flowchart TB
+    subgraph MS["msodbcsql: calling thread waits on the socket"]
+        direction LR
+        M1["SQLExecute"] --> M2["WSASend"] --> M3["Overlapped WSARecv +<br/>WaitForSingleObject"] --> M4["Kernel wakes<br/>app thread"] --> M5["Parse response"]
+    end
+    subgraph RS["mssql-odbc with PR 939: app thread runs Tokio"]
+        direction LR
+        R1["SQLExecute"] --> R0["Liveness probe<br/>(socket peek)"] --> R2["send"] --> R3["Tokio park:<br/>mio GetQueuedCompletionStatusEx"] --> R4["Kernel wakes<br/>app thread"] --> R5["Re-arm AFD poll,<br/>recv"] --> R6["Poll async state<br/>machines, parse"]
+    end
+    subgraph DEF["mssql-odbc default: per-ENV multi_thread runtime"]
+        direction LR
+        D1["App thread<br/>block_on"] --> D2["Kernel wakes<br/>Tokio worker"] --> D3["Worker wakes<br/>app thread"]
+    end
+```
+
+PR #939 removes the extra wake in the bottom path. The other differences stay:
+the IOCP + AFD poll mechanism, the probe, and the async state machines.
+
+## Results
+
+### Same for both drivers (measured)
+
+- On the wire, each call is exactly 1 TCP send of 83 bytes and 1 TCP receive
+  of 86 bytes.
+- Each call has about 1 thread wakeup in each direction. This also confirms
+  that #939 removed the worker hop.
+
+### CPU per call by component
+
+Local values, us/call. The absolute numbers are inflated about 5-6x compared
+with the lab (see [How it was measured](#how-it-was-measured)), so compare
+ratios and shares, not the raw values.
+
+| Bucket | mssql-odbc | msodbcsql | Delta |
+|---|---:|---:|---:|
+| Driver user code, total | 74.1 | 21.7 | +52.4 |
+| &nbsp;&nbsp;mssql-tds (protocol + async functions) | 27.0 | | |
+| &nbsp;&nbsp;std/core: alloc, drop, tracing, stack checks | 19.1 | | |
+| &nbsp;&nbsp;Tokio/mio user code | 14.7 | | |
+| &nbsp;&nbsp;ODBC layer | 13.3 | | |
+| User heap alloc/free + `memcpy`/`memset` | 18.8 | 1.1 | +17.6 |
+| Kernel thread wake/wait | 33.3 | 18.5 | +14.9 |
+| Kernel pool alloc/free (mostly IOCP + AFD poll requests from mio) | 14.1 | 1.7 | +12.3 |
+| Kernel other (syscall entry, IRP, MDL, handles) | 58.4 | 50.3 | +8.1 |
+| Kernel network stack (TCP, AFD, filter drivers) | 58.6 | 52.4 | +6.2 |
+| Kernel IOCP/AFD poll specific | 3.6 | 0.6 | +3.0 |
+| TLS crypto, ntdll misc, Driver Manager + harness | 21.2 | 18.9 | +2.4 |
+| **Total** | **282** | **165** | **+117 (1.71x)** |
+
+### Where the +117 us gap goes
+
+| Cause | Buckets above | Delta | Share |
+|---|---|---:|---:|
+| Our driver code (ODBC + TDS + std) | Driver user code minus Tokio/mio | +37.7 | ~32% |
+| Tokio/mio user code | Tokio/mio user code | +14.7 | ~13% |
+| Heap allocation and copies (many small allocations, large async futures being moved) | User heap + `memcpy` | +17.6 | ~15% |
+| mio's Windows I/O method, in the kernel | Kernel pool + IOCP/AFD poll | +15.3 | ~13% |
+| Kernel wake/wait, network stack, syscall work | Wake/wait + network + other | +29.2 | ~25% |
+| TLS, ntdll, Driver Manager | Last row | +2.4 | ~2% |
+
+The profile shows heap and copy cost, but not which design choice caused it.
+That cost comes partly from async state machines being moved, and partly from
+ordinary allocations in the ODBC/TDS code. So the two big causes overlap:
+
+- **Async architecture on Windows:** ~26% (Tokio/mio code + mio kernel work),
+  up to ~41% if all the heap/copy cost belongs to it.
+- **General code weight:** ~32%, up to ~47% if all the heap/copy cost belongs
+  to it.
+- **Kernel wake, network, and syscall differences:** ~25%. Some of this may be
+  loopback or VM timing rather than driver behavior (see [Caveats](#caveats)).
+
+### By ODBC call (inclusive, local us/call)
+
+| Call | mssql-odbc | msodbcsql | Ratio |
+|---|---:|---:|---:|
+| `SQLExecute` | 225 | 135 | 1.7x |
+| `SQLFetch` | 15.5 | 4.0 | 3.9x |
+| `SQLCloseCursor` | 4.3 | 1.2 | 3.6x |
+
+Inside `SQLExecute`:
+
+| Step | mssql-odbc | msodbcsql | Notes |
+|---|---:|---:|---|
+| Send | 126 (`ws2_32!send`) | 99 (`WSASend`) | Same AFD buffered-send path. The extra cost is loopback receive-completion and thread-wake work that runs inside the send: IRP completion 40 vs 16. |
+| Wait for and read the response | 35.5 (Tokio park) + 16.9 (`recv`) | 36 (`TcpWSA::ReadSync`) | Tokio park is mio's `GetQueuedCompletionStatusEx` plus the AFD poll re-arm. |
+| Liveness probe | 7.2 | 0.5 | mssql-odbc probes before every request. msodbcsql probes at most once per 5 ms. |
+
+### No single hotspot
+
+453 distinct driver functions have samples. The largest is
+`mio::poll::Poll::poll` at about 3 us/call. Other visible ones:
+
+| Function | us/call |
+|---|---:|
+| `core::ops::drop::Drop::drop` | 1.3 |
+| `__security_check_cookie` | 1.1 |
+| `read_utf16_long` | 1.1 |
+| `std::time::Instant::now` | 0.7 |
+| `tracing::span::Span::log` | 0.7 |
+
+## What this means
+
+Measured:
+
+1. The latency is not lost to the network or to extra round trips. Wire
+   traffic and wakeup counts are the same. mssql-odbc uses about 1.7x
+   msodbcsql's CPU per small call.
+2. Removing the Tokio worker hop (#939) saves about 10-12 us/call in the lab.
+   It also moves some I/O-driver work (mio polling) onto the application
+   thread.
+
+Inferred from the breakdown:
+
+3. Roughly a third of the gap comes from the async design on Windows, and
+   roughly a third to a half comes from general code weight in the ODBC and TDS
+   layers. The overlap between the two is the heap/copy cost. The rest is
+   kernel wake and network-stack differences.
+4. The cost is spread thinly over hundreds of functions, so each targeted fix
+   moves only a few microseconds.
+
+## Possible next steps
+
+These are recommendations, not commitments. Savings are local profile numbers
+unless noted.
+
+- **Rate-limit the liveness probe** to once per 5 ms, as msodbcsql does.
+  About 7 us/call locally.
+- **Remove tracing spans and `Instant::now`** from the per-call hot path where
+  possible.
+- **Reduce allocations and copies on the execute path.** This includes
+  `SQLExecute` staging: the parameter snapshot, running SQL text translation
+  again, and building the parameters.
+- **Prototype a synchronous request/response fast path:** blocking send and
+  receive on the application thread, without mio. This measures how much of
+  the async-architecture share can be recovered. A sans-IO protocol core is
+  the larger version of this idea.
+
+## How it was measured
+
+| Item | Value |
+|---|---|
+| OS / server | Windows, local SQL Server 2022 (16.0.1220.3) over loopback |
+| Connection | TLS (`Encrypt=Mandatory`, `TrustServerCertificate`), PacketSize 16192 |
+| Driver under test | Branch `dev/theekshna/perf-measure-50014-runtime` @ `cdf1d278` (same driver code as #939), release build with line-table debug info |
+| Reference | msodbcsql 18.7.1 (the lab uses 18.6.2.1) |
+| Harness | [`mssql-odbc-bench`](../../mssql-odbc-bench/README.md), scenario `latency` |
+| Benchmark | `latency/prepared_select_param`: `SQLPrepare("SELECT ?")` once with one bound `SQL_C_SLONG`. Each call sets a new value, then runs `SQLExecute`, `SQLFetch`, `SQLCloseCursor`. |
+| Calls per trace | About 16.5k (preflight plus 3 x 5,000 timed) |
+| Profiler | xperf kernel trace: CPU sampling at about 8 kHz with stacks, plus TCP/IP network events |
+| Analysis | Symbolized; grouped by module and function, and by caller/callee (butterfly) views. ETW sampling overhead excluded from totals. |
+
+Absolute local us/call are about 5-6x higher than in the lab, because of
+8 kHz sampling with stack walks, the VM, and extra network filter drivers. The
+conclusions rely only on ratios and shares.
+
+## Caveats
+
+- Windows only. Linux and the original `multi_thread` runtime were not
+  profiled.
+- The local reference was msodbcsql 18.7.1; the lab uses 18.6.2.1.
+- The +15 us kernel wake/wait difference occurs with equal wakeup counts. Part
+  of it may be loopback or VM timing, not driver behavior.
+- The lab numbers come from a single pipeline run per OS (5 repetitions plus
+  confirmation rounds).
