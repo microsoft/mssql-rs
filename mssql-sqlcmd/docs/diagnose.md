@@ -164,7 +164,11 @@ give: the checks after it are `blockedByPrerequisite`. That includes an answer
 that lists no pipe (`"result": "noTcpPort"`, no usable endpoint): as SNI does,
 the client opens only the pipe the Browser listed, on the server as given (or
 `.` for this computer) rather than the machine name in the answer, and never
-falls back to the instance's standard pipe. When the Browser gave
+falls back to the instance's standard pipe. A listed value that is not a pipe
+path (`\\machine\...`, with backslashes), such as one with forward slashes,
+which Windows would open on the machine it names, fails the lookup as an
+answer that could not be parsed (`invalidResponse`), as SNI fails it,
+whenever the client would open that pipe (`np:`, or without a prefix). When the Browser gave
 the port but the time limit was spent before the client tried it, `tcpConnect`
 is `inconclusive`, with `"result": "notAttempted"` and the time-limit error;
 likewise for the pipe the Browser's answer pointed to (`np:`, or without a

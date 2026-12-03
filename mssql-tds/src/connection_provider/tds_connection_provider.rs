@@ -682,25 +682,7 @@ impl TdsConnectionProvider {
             },
         )
         .await
-        .map_err(|lookup| {
-            if !stage.is_disabled() {
-                stage.record(connect_stage::RESULT, lookup.code());
-                if let Some(code) = lookup.os_error() {
-                    stage.record(connect_stage::OS_ERROR, code);
-                }
-                if let Some(detail) = lookup.detail() {
-                    stage.record(connect_stage::ERROR, detail);
-                }
-                stage.record(connect_stage::OK, false);
-            }
-            let e = Error::from(lookup);
-            Error::ConnectionError(format!(
-                "Error Locating Server/Instance Specified [{}\\{}]. \
-                     Ensure the instance name is correct and SQL Server Browser \
-                     service is running on the host. ({})",
-                server, instance, e
-            ))
-        })?;
+        .map_err(|lookup| Self::instance_lookup_failed(&stage, &server, &instance, lookup))?;
 
         let transports = ssrp::build_transport_list(instance_info, &server, &instance);
 
@@ -710,12 +692,36 @@ impl TdsConnectionProvider {
             _ => None,
         });
 
-        // Extract named pipe path if available (Windows only)
+        // The pipe the Browser listed (Windows only), on the server as given
+        // (`.` for this computer), as SNI opens it, not on the name the
+        // Browser's machine gives itself. A listed value that is not
+        // `\\machine\...` fails the answer when the client would open the
+        // pipe, as SNI's ParseSsrpString fails it; `tcp:` never opens it, and
+        // SNI skips the protocols it does not use.
         #[cfg(windows)]
-        let pipe_path = transports.iter().find_map(|t| match t {
-            TransportContext::NamedPipe { pipe_name } => Some(pipe_name.clone()),
+        let pipe_path = match transports.iter().find_map(|t| match t {
+            TransportContext::NamedPipe { pipe_name } => Some(pipe_name.as_str()),
             _ => None,
-        });
+        }) {
+            Some(listed) => {
+                match crate::connection::transport::named_pipes::pipe_on_server(listed, &server) {
+                    Some(pipe) => Some(pipe),
+                    None if action_chain.opens_a_listed_pipe() => {
+                        return Err(Self::instance_lookup_failed(
+                            &stage,
+                            &server,
+                            &instance,
+                            ssrp::SsrpLookupError::InvalidResponse(Error::ProtocolError(format!(
+                                "SSRP response lists a pipe that is not a pipe path \
+                                     (\\\\machine\\...): {listed}"
+                            ))),
+                        ));
+                    }
+                    None => None,
+                }
+            }
+            None => None,
+        };
 
         // No endpoint this client can use (no TCP port, nor a pipe on
         // Windows) leaves no protocol to try, whatever the prefix: SNI drops
@@ -739,10 +745,6 @@ impl TdsConnectionProvider {
 
         #[cfg(windows)]
         if let Some(pipe) = pipe_path {
-            // The listed pipe on the server as given (`.` for this computer),
-            // as SNI opens it, not on the name the Browser's machine gives
-            // itself.
-            let pipe = crate::connection::transport::named_pipes::pipe_on_server(&pipe, &server);
             debug!(pipe = %pipe, "SSRP resolved named pipe path");
             stage.record(connect_stage::PIPE_PATH, pipe.as_str());
             exec_context.store_outcome(ActionOutcome::SsrpResolvedPipe { pipe_path: pipe });
@@ -750,6 +752,34 @@ impl TdsConnectionProvider {
 
         stage.record(connect_stage::OK, true);
         Ok(())
+    }
+
+    /// The error for an instance lookup that failed with `lookup`, recorded
+    /// on its connect `stage`: SNI's "Error Locating Server/Instance
+    /// Specified".
+    fn instance_lookup_failed(
+        stage: &tracing::Span,
+        server: &str,
+        instance: &str,
+        lookup: ssrp::SsrpLookupError,
+    ) -> Error {
+        if !stage.is_disabled() {
+            stage.record(connect_stage::RESULT, lookup.code());
+            if let Some(code) = lookup.os_error() {
+                stage.record(connect_stage::OS_ERROR, code);
+            }
+            if let Some(detail) = lookup.detail() {
+                stage.record(connect_stage::ERROR, detail);
+            }
+            stage.record(connect_stage::OK, false);
+        }
+        let e = Error::from(lookup);
+        Error::ConnectionError(format!(
+            "Error Locating Server/Instance Specified [{}\\{}]. \
+                 Ensure the instance name is correct and SQL Server Browser \
+                 service is running on the host. ({})",
+            server, instance, e
+        ))
     }
 
     /// SQL Server Browser's time limit: `ssrp_timeout_ms`, or the default.
@@ -2234,18 +2264,17 @@ mod tests {
         /// The instance lookup of `datasource`, whose SQL Server Browser, on a
         /// UDP port of its own, answers describing the instance with
         /// `payload`.
-        fn instance_lookup(datasource: &str, payload: &'static str) -> (TdsResult<()>, StageLog) {
+        fn instance_lookup(datasource: &str, payload: &str) -> (TdsResult<()>, StageLog) {
             let browser = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let ssrp_port = browser.local_addr().unwrap().port();
             browser
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
+            let answer = ssrp::instance_answer(payload);
             let answered = std::thread::spawn(move || {
                 let mut request = [0u8; 512];
                 let (_, client) = browser.recv_from(&mut request).unwrap();
-                browser
-                    .send_to(&ssrp::instance_answer(payload), client)
-                    .unwrap();
+                browser.send_to(&answer, client).unwrap();
             });
             let datasource = datasource.to_string();
             let output = observe(|| async move {
@@ -2305,6 +2334,41 @@ mod tests {
                     "{datasource}"
                 );
                 assert_eq!(lookup[0].field(stage::OK), Some("false"), "{datasource}");
+            }
+        }
+
+        /// A pipe SQL Server Browser listed that is not `\\machine\...`
+        /// (Windows also takes `/` as a separator, so it can name another
+        /// machine) fails the answer when the client would open it, as SNI's
+        /// `ParseSsrpString` fails it, and no pipe is kept; `tcp:`, which does
+        /// not open it, goes on with the port.
+        #[cfg(windows)]
+        #[test]
+        fn a_listed_pipe_that_is_no_pipe_path_fails_the_answer() {
+            for listed in [r"\\OTHER/pipe/sql/query", "//OTHER/pipe/sql/query"] {
+                let payload = format!(
+                    "ServerName;DB01;InstanceName;INST;IsClustered;No;Version;16.0.1000.6;\
+                     tcp;50001;np;{listed};;"
+                );
+                for datasource in [r"np:127.0.0.1\INST", r"127.0.0.1\INST"] {
+                    let (result, log) = instance_lookup(datasource, &payload);
+                    let error = result.expect_err(datasource).to_string();
+                    assert!(
+                        error.contains("Error Locating Server/Instance Specified"),
+                        "{datasource} {listed}: {error}"
+                    );
+                    let lookup = log.named(stage::INSTANCE_LOOKUP);
+                    assert_eq!(lookup.len(), 1, "{:#?}", log.stages());
+                    assert_eq!(lookup[0].field(stage::RESULT), Some("invalidResponse"));
+                    assert_eq!(lookup[0].field(stage::PIPE_PATH), None);
+                    assert_eq!(lookup[0].field(stage::OK), Some("false"));
+                }
+                let (result, log) = instance_lookup(r"tcp:127.0.0.1\INST", &payload);
+                result.expect("tcp: goes on with the port");
+                let lookup = log.named(stage::INSTANCE_LOOKUP);
+                assert_eq!(lookup[0].field(stage::PORT), Some("50001"));
+                assert_eq!(lookup[0].field(stage::PIPE_PATH), None);
+                assert_eq!(lookup[0].field(stage::OK), Some("true"));
             }
         }
 

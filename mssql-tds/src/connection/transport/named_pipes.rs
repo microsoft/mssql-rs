@@ -36,24 +36,26 @@ const LOCAL_IPV6_LOOPBACK: &str = "::1";
 /// connection by IP address or another DNS name). Opening the local machine
 /// as `\\COMPUTERNAME\pipe\...` would also go through SMB (network auth),
 /// which often fails with "Access is denied"; `\\.\pipe\...` connects
-/// through the local IPC namespace instead. A path that is not
-/// `\\machine\...` is kept as listed.
+/// through the local IPC namespace instead.
+///
+/// A listed value that is not `\\machine\...`, with backslashes, is no pipe
+/// to open: `None`, as SNI refuses the answer. Windows also takes `/` as a
+/// separator, so `//machine/...` or `\\machine/...`, kept as listed, would
+/// open a pipe on that machine, with the user's Windows credentials, not on
+/// `server`.
 ///
 /// Like SNI, `server` goes in as given: an IPv6 address is not rewritten
 /// as a UNC host (`2001-db8--1.ipv6-literal.net`), and Windows does not open
 /// a pipe named `\\2001:db8::1\pipe\...`, for this client or for ODBC.
-pub(crate) fn pipe_on_server(listed: &str, server: &str) -> String {
-    let Some(rest) = listed
+pub(crate) fn pipe_on_server(listed: &str, server: &str) -> Option<String> {
+    let rest = listed
         .strip_prefix(r"\\")
-        .and_then(|after| after.find('\\').map(|at| &after[at..]))
-    else {
-        return listed.to_string();
-    };
-    if is_local_server(server) {
+        .and_then(|after| after.find('\\').map(|at| &after[at..]))?;
+    Some(if is_local_server(server) {
         format!(r"\\.{rest}")
     } else {
         format!(r"\\{server}{rest}")
-    }
+    })
 }
 
 /// Whether `server` names this computer: SNI's `IsLocalHost` (`.`,
@@ -268,12 +270,12 @@ mod tests {
         for server in ["db01.contoso.com", "10.1.2.3", "SQL01", "sql01"] {
             assert_eq!(
                 pipe_on_server(LISTED, server),
-                format!(r"\\{server}\pipe\MSSQL$INST\sql\query")
+                Some(format!(r"\\{server}\pipe\MSSQL$INST\sql\query"))
             );
         }
         assert_eq!(
-            pipe_on_server(r"\\.\pipe\custom\path", "db01"),
-            r"\\db01\pipe\custom\path"
+            pipe_on_server(r"\\.\pipe\custom\path", "db01").as_deref(),
+            Some(r"\\db01\pipe\custom\path")
         );
     }
 
@@ -283,12 +285,12 @@ mod tests {
     #[test]
     fn an_ipv6_server_goes_into_the_pipe_path_as_given_as_sni_does() {
         assert_eq!(
-            pipe_on_server(r"\\SQL01\pipe\custom\path", "2001:db8::1"),
-            r"\\2001:db8::1\pipe\custom\path"
+            pipe_on_server(r"\\SQL01\pipe\custom\path", "2001:db8::1").as_deref(),
+            Some(r"\\2001:db8::1\pipe\custom\path")
         );
         assert_eq!(
-            pipe_on_server(LISTED, "fe80::1%4"),
-            r"\\fe80::1%4\pipe\MSSQL$INST\sql\query"
+            pipe_on_server(LISTED, "fe80::1%4").as_deref(),
+            Some(r"\\fe80::1%4\pipe\MSSQL$INST\sql\query")
         );
     }
 
@@ -311,18 +313,32 @@ mod tests {
             &hostname.to_ascii_lowercase(),
         ] {
             assert_eq!(
-                pipe_on_server(LISTED, server),
-                r"\\.\pipe\MSSQL$INST\sql\query",
+                pipe_on_server(LISTED, server).as_deref(),
+                Some(r"\\.\pipe\MSSQL$INST\sql\query"),
                 "{server}"
             );
         }
     }
 
-    /// A listed value that is not `\\machine\...` is kept as listed.
+    /// A listed value that is not `\\machine\...`, with backslashes, is no
+    /// pipe to open, as SNI refuses it: Windows also takes `/` as a
+    /// separator, so the slash forms would name a pipe on `OTHER`. A machine
+    /// name with a slash in it is replaced whole.
     #[test]
-    fn a_listed_value_that_is_no_unc_pipe_is_kept() {
-        for listed in [r"sql\query", r"\pipe", r"\\server"] {
-            assert_eq!(pipe_on_server(listed, "db01"), listed);
+    fn a_listed_value_that_is_no_unc_pipe_is_refused() {
+        for listed in [
+            r"sql\query",
+            r"\pipe",
+            r"\\server",
+            r"\\OTHER/pipe/sql/query",
+            "//OTHER/pipe/sql/query",
+            r"//OTHER\pipe\sql\query",
+        ] {
+            assert_eq!(pipe_on_server(listed, "db01"), None, "{listed}");
         }
+        assert_eq!(
+            pipe_on_server(r"\\OTHER/x\pipe\sql\query", "db01").as_deref(),
+            Some(r"\\db01\pipe\sql\query")
+        );
     }
 }
