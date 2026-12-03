@@ -76,6 +76,59 @@ edits overlapping a synchronous execution. Equivalent definitions and
 application-buffer-only changes retain cached plans. During Need Data, complete
 or cancel the data-at-execution sequence before changing bindings.
 
+## Vectors
+
+Native vector negotiation is disabled by default. Set
+`VectorTypeSupport=v1` for FLOAT32 or `VectorTypeSupport=v2` for FLOAT32 and
+FLOAT16 before connecting. The case-insensitive keyword also accepts `off`.
+Alternatively, set `SQL_COPT_SS_VECTOR_TYPE_SUPPORT` (1405) with a
+NUL-terminated WCHAR string; an explicit attribute overrides the keyword.
+The getter returns the selected mode as a four-byte integer (`off=0`,
+`v1=1`, `v2=2`), not the server's negotiated capability. Invalid modes report
+`HY024`; changes after connecting report `HY011`.
+
+Native columns report `SQL_SS_VECTOR`. `SQLDescribeCol` and descriptor
+lengths use `sizeof(SQL_SS_VECTOR_STRUCT) + dimensions * sizeof(float)`.
+Scale carries the base type (`0=FLOAT32`, `1=FLOAT16`), and the display size is
+18 characters per dimension. FLOAT32 supports up to 1998 dimensions; FLOAT16
+supports up to 3996.
+
+`SQL_CA_SS_VECTOR_DIMENSION` (1239) reports a result column's dimensions as an
+`SQLINTEGER` (also through `SQLColAttribute`). On the IPD and application
+descriptors it is a `SQLSMALLINT` that reads 0 on a new binding; setting it
+stores the value without changing the parameter declaration, and setting it on
+an application record unbinds that record, as in msodbcsql. Rebinding resets
+the application value to 0 but keeps the IPD value. After execution the IPD
+reports the dimensions sent. Pass `SQL_IS_SMALLINT` as the `BufferLength` when
+setting it: an ANSI application on unixODBC otherwise has the Driver Manager
+treat the value as a string.
+
+Both base types exchange **float32 application elements**, including FLOAT16.
+The C struct contains a SQLSMALLINT dimension, an integer base type, and a
+pointer to the float array (16 bytes on x64). Input bindings using
+`SQL_C_SS_VECTOR` or `SQL_C_BINARY` supply that struct and external array.
+Native output fills the caller's external array; binary output writes the
+struct followed by contiguous floats and points the struct at those floats.
+Column-wise native parameter arrays advance by the struct size, not the
+total element-buffer length.
+
+Vector retrieval is whole-value, not chunked: inadequate capacity reports
+`22027` and `SQLGetData` may be retried with a larger buffer. Invalid
+dimensions, base types, and NULL element pointers report `22028`, `22029`,
+and `22030`. Sending FLOAT16 when the server acknowledged only vector v1
+reports `22031`. `SQLBindParameter` rejects `SQL_SS_VECTOR` with `07006` when
+the session did not negotiate vectors, and rejects character C types for
+vector parameters in every mode. Retrieving a native vector as text is also
+restricted (`07006`). With negotiation off, the server returns vector columns
+as JSON text through the ordinary character paths.
+Vector DAE accepts one struct contribution and snapshots its external array
+during `SQLPutData`, so the application may release it afterwards.
+
+Python bulk copy remains the existing pycore/TDS path, not an ODBC `bcp_*`
+API. Its source-base-type policy and Arrow support require the corresponding
+Python/pycore bulk-copy implementation; enabling ODBC vectors does not
+replace that dependency.
+
 ## Data-at-execution parameters
 
 PLP-capable values supplied through `SQLParamData`/`SQLPutData` are streamed to

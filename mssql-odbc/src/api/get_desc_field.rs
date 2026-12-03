@@ -150,6 +150,7 @@ fn sql_get_desc_field_w_safe(
                 | SQL_DESC_OCTET_LENGTH_PTR
                 | SQL_DESC_OCTET_LENGTH
                 | SQL_DESC_LENGTH
+                | crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION
                 | SQL_DESC_NULLABLE
                 | SQL_DESC_CONCISE_TYPE
                 | SQL_DESC_DATETIME_INTERVAL_CODE
@@ -177,7 +178,7 @@ fn sql_get_desc_field_w_safe(
                     return SQL_ERROR;
                 };
                 free_errors(&mut state);
-                let Some(value) = record_field_value(&record, field) else {
+                let Some(value) = record_field_value(&record, field, desc.kind) else {
                     post_diag(&mut state, ERR_INVALID_DESCRIPTOR_FIELD);
                     return SQL_ERROR;
                 };
@@ -277,10 +278,13 @@ fn sql_get_desc_field_w_safe(
                 // size, missing record returns SQL_NO_DATA_FOUND).
                 return SQL_NO_DATA;
             };
-            match record_field_value(record, field) {
+            match record_field_value(record, field, desc.kind) {
                 Some(v) => v,
                 None => {
-                    debug_assert!(false, "classify_field/record_field_value out of sync");
+                    debug_assert!(
+                        field == crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION,
+                        "classify_field/record_field_value out of sync"
+                    );
                     post_diag(&mut state, ERR_INVALID_DESCRIPTOR_FIELD);
                     return SQL_ERROR;
                 }
@@ -448,10 +452,33 @@ fn header_field_value(header: &DescHeader, field: SqlUSmallInt) -> Option<FieldV
     Some(value)
 }
 
-/// Maps a record field to its stored value. Returns `None` only if out of
-/// sync with [`classify_field`].
-fn record_field_value(record: &DescRecord, field: SqlUSmallInt) -> Option<FieldValue> {
+/// Maps a record field to its stored value. Returns `None` if out of sync with
+/// [`classify_field`], or for the vector dimension of a non-vector record.
+fn record_field_value(
+    record: &DescRecord,
+    field: SqlUSmallInt,
+    kind: crate::handles::desc::DescKind,
+) -> Option<FieldValue> {
     let value = match field {
+        crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION => {
+            use crate::handles::desc::DescKind;
+            let vector_type = if kind.is_application() {
+                crate::api::odbc_types::SQL_C_SS_VECTOR
+            } else {
+                crate::api::odbc_types::SQL_SS_VECTOR
+            };
+            if record.concise_type != vector_type {
+                return None;
+            }
+            // msodbcsql returns a WORD for the IPD and application
+            // descriptors and its default SDWORD width for the IRD
+            // (`sqlcdesc.cpp:6025`, `7414`, `7531`).
+            if kind == DescKind::ImpRow {
+                FieldValue::Integer(SqlInteger::from(record.vector_dimension))
+            } else {
+                FieldValue::SmallInt(record.vector_dimension as SqlSmallInt)
+            }
+        }
         SQL_DESC_CONCISE_TYPE => FieldValue::SmallInt(record.concise_type),
         SQL_DESC_TYPE => FieldValue::SmallInt(record.verbose_type()),
         SQL_DESC_DATETIME_INTERVAL_CODE => FieldValue::SmallInt(record.datetime_interval_code),
@@ -583,8 +610,9 @@ mod tests {
 
     use super::*;
     use crate::api::odbc_types::{
-        SQL_C_NUMERIC, SQL_DECIMAL, SQL_DESC_ALLOC_AUTO, SQL_INVALID_HANDLE, SQL_NULL_HANDLE,
-        SQL_NULLABLE, SQL_PARAM_INPUT, SQL_UNNAMED,
+        SQL_C_CHAR, SQL_C_NUMERIC, SQL_DECIMAL, SQL_DESC_ALLOC_AUTO, SQL_INVALID_HANDLE,
+        SQL_NULL_DATA, SQL_NULL_HANDLE, SQL_NULLABLE, SQL_PARAM_INPUT, SQL_UNNAMED, SQL_VARCHAR,
+        SqlLen,
     };
     use crate::api::set_desc_field::sql_set_desc_field_w;
     use crate::error::diag::DiagRecord;
@@ -952,6 +980,123 @@ mod tests {
         };
         assert_eq!(ret, SQL_SUCCESS);
         assert_eq!(nullable, SQL_NULLABLE);
+    }
+
+    #[test]
+    fn vector_dimension_widths_and_application_unbind_match_msodbcsql() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_DESC_DATA_PTR, SQL_SS_VECTOR};
+        let h = TestHandles::with_env_dbc_stmt();
+        let field = crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt;
+        let apd = unsafe { handle_from_raw::<DescHandle>(h.apd()) };
+        {
+            let mut state = apd.inner.lock().unwrap();
+            state.set_record_count(1, crate::handles::desc::DescKind::AppParam);
+            state.records[0].concise_type = SQL_C_SS_VECTOR;
+            state.records[0].data_ptr = 1usize as SqlPointer;
+            state.records[0].data_bound = true;
+        }
+        assert_eq!(
+            unsafe { sql_set_desc_field_w(h.apd(), 1, field, 6usize as SqlPointer, 0) },
+            SQL_SUCCESS
+        );
+        let mut wide: i64 = -1;
+        assert_eq!(
+            unsafe {
+                sql_get_desc_field_w(
+                    h.apd(),
+                    1,
+                    field,
+                    (&raw mut wide).cast(),
+                    8,
+                    ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(wide as u64, 0xffff_ffff_ffff_0006);
+        let mut data: SqlPointer = 1usize as SqlPointer;
+        unsafe {
+            sql_get_desc_field_w(
+                h.apd(),
+                1,
+                SQL_DESC_DATA_PTR as SqlSmallInt,
+                (&raw mut data).cast(),
+                8,
+                ptr::null_mut(),
+            )
+        };
+        assert!(data.is_null());
+
+        let ird = unsafe { handle_from_raw::<DescHandle>(h.ird()) };
+        {
+            let mut state = ird.inner.lock().unwrap();
+            state.set_record_count(1, crate::handles::desc::DescKind::ImpRow);
+            state.records[0].concise_type = SQL_SS_VECTOR;
+            state.records[0].vector_dimension = 4;
+        }
+        let mut wide: i64 = -1;
+        assert_eq!(
+            unsafe {
+                sql_get_desc_field_w(
+                    h.ird(),
+                    1,
+                    field,
+                    (&raw mut wide).cast(),
+                    8,
+                    ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(wide as u64, 0xffff_ffff_0000_0004);
+    }
+
+    #[test]
+    fn vector_dimension_rejects_non_vector_records_on_both_paths() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let read = |record| {
+            let mut value: SqlSmallInt = -1;
+            unsafe {
+                sql_get_desc_field_w(
+                    h.ipd(),
+                    record,
+                    crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                    (&mut value as *mut SqlSmallInt).cast(),
+                    0,
+                    ptr::null_mut(),
+                )
+            }
+        };
+        let mut ind: SqlLen = SQL_NULL_DATA;
+        unsafe {
+            crate::api::SQLBindParameter(
+                h.stmt,
+                1,
+                SQL_PARAM_INPUT,
+                SQL_C_CHAR,
+                SQL_VARCHAR,
+                10,
+                0,
+                ptr::null_mut(),
+                0,
+                &mut ind,
+            )
+        };
+        assert_eq!(read(1), SQL_ERROR);
+
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.vendor_attrs.store_param_focus(1);
+            state.tvp_column_bindings.insert(1, vec![None, None]);
+        }
+        assert_eq!(read(2), SQL_ERROR);
+        let desc = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+        let state = desc.inner.lock().unwrap();
+        assert_eq!(
+            state.diag_records[0].sql_state,
+            ERR_INVALID_DESCRIPTOR_FIELD.state
+        );
     }
 
     #[test]

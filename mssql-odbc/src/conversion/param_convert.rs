@@ -37,11 +37,11 @@ use mssql_tds::token::tokens::SqlCollation;
 use uuid::Uuid;
 
 use crate::api::odbc_types::{
-    SQL_BIGINT, SQL_BINARY, SQL_BIT, SQL_C_BINARY, SQL_C_CHAR, SQL_C_NUMERIC, SQL_C_WCHAR,
-    SQL_CHAR, SQL_DATA_AT_EXEC, SQL_DECIMAL, SQL_DEFAULT_PARAM, SQL_DOUBLE, SQL_FLOAT, SQL_GUID,
-    SQL_INTEGER, SQL_LEN_DATA_AT_EXEC_OFFSET, SQL_LONGVARBINARY, SQL_LONGVARCHAR, SQL_NULL_DATA,
-    SQL_NUMERIC, SQL_REAL, SQL_SMALLINT, SQL_SS_TIME2, SQL_SS_TIMESTAMPOFFSET, SQL_SS_UDT,
-    SQL_SS_VARIANT, SQL_SS_VECTOR, SQL_SS_VECTOR_ELEMENT_SIZE, SQL_SS_XML, SQL_TINYINT,
+    SQL_BIGINT, SQL_BINARY, SQL_BIT, SQL_C_BINARY, SQL_C_CHAR, SQL_C_NUMERIC, SQL_C_SS_VECTOR,
+    SQL_C_WCHAR, SQL_CHAR, SQL_DATA_AT_EXEC, SQL_DECIMAL, SQL_DEFAULT_PARAM, SQL_DOUBLE, SQL_FLOAT,
+    SQL_GUID, SQL_INTEGER, SQL_LEN_DATA_AT_EXEC_OFFSET, SQL_LONGVARBINARY, SQL_LONGVARCHAR,
+    SQL_NULL_DATA, SQL_NUMERIC, SQL_REAL, SQL_SMALLINT, SQL_SS_TIME2, SQL_SS_TIMESTAMPOFFSET,
+    SQL_SS_UDT, SQL_SS_VARIANT, SQL_SS_VECTOR, SQL_SS_VECTOR_ELEMENT_SIZE, SQL_SS_XML, SQL_TINYINT,
     SQL_TYPE_DATE, SQL_TYPE_TIME, SQL_TYPE_TIMESTAMP, SQL_VARBINARY, SQL_VARCHAR, SQL_WCHAR,
     SQL_WLONGVARCHAR, SQL_WVARCHAR, SqlGuid, SqlLen, SqlNumericStruct, SqlSmallInt,
     SqlSsVectorLayout, SqlULen,
@@ -146,6 +146,7 @@ pub(crate) enum ParamBuildError {
     TvpColumnUnbound(usize),
     /// The value could not be represented in the target SQL type.
     Value(ConvError),
+    Vector(crate::conversion::vector::VectorError),
 }
 
 impl ParamBuildError {
@@ -173,6 +174,7 @@ impl ParamBuildError {
             Self::TvpCellConversion { diagnostic, .. } => diagnostic,
             Self::TvpColumnUnbound(_) => ERR_UNBOUND_PARAMETER,
             Self::Value(ConvError::OutOfRange) => ERR_NUMERIC_OUT_OF_RANGE,
+            Self::Vector(error) => error.diag(),
             // Exhaustiveness backstop; parameters use Self::DateTimeFieldOverflow.
             Self::Value(ConvError::DatetimeFieldOverflow) => ERR_DATETIME_FIELD_OVERFLOW,
             Self::Value(ConvError::InvalidDatetimeFormat) => ERR_INVALID_DATETIME_FORMAT,
@@ -354,11 +356,31 @@ unsafe fn bound_param_to_value_with_outcome(
         Indicator::Length(len) => len,
     };
 
-    let app_value = unsafe { read_param_value(param, len_spec) }?;
+    let app_value = if param.c_type == SQL_C_BINARY && param.sql_type == SQL_SS_VECTOR {
+        let length = if len_spec == SqlLen::from(crate::api::odbc_types::SQL_NTS) {
+            param.buffer_length
+        } else {
+            len_spec
+        };
+        AppValue::Vector(
+            unsafe { crate::conversion::vector::read(param.parameter_value_ptr, length) }
+                .map_err(ParamBuildError::Vector)?,
+        )
+    } else {
+        unsafe { read_param_value(param, len_spec) }?
+    };
     let family =
         sql_family(param.sql_type).ok_or(ParamBuildError::UnsupportedSqlType(param.sql_type))?;
 
     let value = match (app_value, family) {
+        (AppValue::Vector(value), SqlFamily::Vector) => {
+            let dimensions = value.dimension_count();
+            let base_type = value.base_type();
+            SqlType::Vector(Some(value), dimensions, base_type)
+        }
+        (AppValue::NarrowText(_) | AppValue::WideText(_), SqlFamily::Vector) => {
+            return Err(ParamBuildError::Value(ConvError::Restricted));
+        }
         (AppValue::Integer(v), SqlFamily::Integer) => convert_integer_sql(param.sql_type, v)?,
         (AppValue::NarrowText(bytes), SqlFamily::Character) => {
             convert_character_sql(param.sql_type, param.column_size, AppText::Utf8(bytes))?
@@ -693,6 +715,9 @@ pub(crate) fn dae_length_limit(
     sql_type: SqlSmallInt,
     column_size: usize,
 ) -> Result<Option<DaeLengthLimit>, ParamBuildError> {
+    if sql_type == SQL_SS_VECTOR && matches!(c_type, SQL_C_SS_VECTOR | SQL_C_BINARY) {
+        return Ok(None);
+    }
     /// UTF-16LE blank, the pad unit for a `SQL_C_WCHAR` buffer.
     const BLANK_UTF16: &[u8] = &[b' ', 0];
 
@@ -807,7 +832,11 @@ pub(crate) fn buffered_dae_to_rpc(
     } else {
         SqlLen::try_from(buffer.len()).map_err(|_| ParamBuildError::StringTruncation)?
     };
-    let synthetic = buffered_dae_binding(binding, buffer, &mut indicator);
+    let mut vector_header = buffered_vector_header(binding, buffer, is_null)?;
+    let mut synthetic = buffered_dae_binding(binding, buffer, &mut indicator);
+    if let Some(header) = vector_header.as_mut() {
+        synthetic.parameter_value_ptr = (&raw mut *header).cast();
+    }
     let (parameter, outcome) = unsafe { bound_param_to_rpc(name, &synthetic, udt_names, true) }?;
     let declaration = match binding.sql_type {
         SQL_LONGVARCHAR | SQL_WLONGVARCHAR | SQL_LONGVARBINARY => {
@@ -838,7 +867,11 @@ pub(crate) fn buffered_dae_to_value(
     } else {
         SqlLen::try_from(buffer.len()).map_err(|_| ParamBuildError::StringTruncation)?
     };
-    let synthetic = buffered_dae_binding(binding, buffer, &mut indicator);
+    let mut vector_header = buffered_vector_header(binding, buffer, is_null)?;
+    let mut synthetic = buffered_dae_binding(binding, buffer, &mut indicator);
+    if let Some(header) = vector_header.as_mut() {
+        synthetic.parameter_value_ptr = (&raw mut *header).cast();
+    }
     if synthetic.c_type == SQL_C_NUMERIC
         && matches!(sql_family(synthetic.sql_type), Some(SqlFamily::Decimal))
     {
@@ -864,6 +897,34 @@ fn buffered_dae_binding(binding: &BoundParam, buffer: &[u8], indicator: &mut Sql
     synthetic.strlen_or_ind_ptr = &raw mut *indicator;
     synthetic.octet_length_ptr = &raw mut *indicator;
     synthetic
+}
+
+fn buffered_vector_header(
+    binding: &BoundParam,
+    buffer: &[u8],
+    is_null: bool,
+) -> Result<Option<SqlSsVectorLayout>, ParamBuildError> {
+    if is_null
+        || binding.sql_type != SQL_SS_VECTOR
+        || !matches!(binding.c_type, SQL_C_SS_VECTOR | SQL_C_BINARY)
+    {
+        return Ok(None);
+    }
+    if buffer.len() < size_of::<SqlSsVectorLayout>() {
+        return Err(ParamBuildError::Vector(
+            crate::conversion::vector::VectorError::BufferSize,
+        ));
+    }
+    // SAFETY: SQLPutData retained a complete struct followed by its owned float array.
+    let mut header = unsafe { buffer.as_ptr().cast::<SqlSsVectorLayout>().read_unaligned() };
+    header.data = unsafe {
+        buffer
+            .as_ptr()
+            .add(size_of::<SqlSsVectorLayout>())
+            .cast_mut()
+            .cast()
+    };
+    Ok(Some(header))
 }
 
 /// How a data-at-execution parameter reaches the wire.
@@ -903,7 +964,10 @@ pub(crate) fn dae_plan(
     sql_type: SqlSmallInt,
     udt_names: Option<&UdtNames>,
 ) -> Result<DaePlan, ParamBuildError> {
-    if !matches!(c_type, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY) {
+    if !matches!(
+        c_type,
+        SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY | SQL_C_SS_VECTOR
+    ) {
         return Err(ParamBuildError::UnsupportedCType(c_type));
     }
     sql_family(sql_type).ok_or(ParamBuildError::UnsupportedSqlType(sql_type))?;
@@ -1191,6 +1255,7 @@ enum SqlFamily {
     /// A CLR UDT takes opaque bytes; its identity comes from the descriptor
     /// rather than from the value.
     Udt,
+    Vector,
 }
 
 /// `None` for a SQL type no builder covers yet, which the bind-time matrix has
@@ -1214,6 +1279,7 @@ fn sql_family(sql_type: SqlSmallInt) -> Option<SqlFamily> {
         SQL_SS_XML => Some(SqlFamily::Xml),
         SQL_SS_VARIANT => Some(SqlFamily::Variant),
         SQL_SS_UDT => Some(SqlFamily::Udt),
+        SQL_SS_VECTOR => Some(SqlFamily::Vector),
         _ => None,
     }
 }
@@ -2621,7 +2687,7 @@ pub(crate) unsafe fn tvp_row_count(
 /// server-side base type, so the element width is
 /// [`SQL_SS_VECTOR_ELEMENT_SIZE`] and not the base type's own width.
 /// `DecimalDigits` carries the base type (`0` = float32, `1` = float16),
-/// mirroring `SQL_SS_VECTOR`'s `SQL_CA_SS_VECTOR_BASE_TYPE` descriptor field.
+/// mirroring `SQL_SS_VECTOR`'s scale descriptor field.
 fn vector_metadata(
     column_size: usize,
     base_type: SqlSmallInt,
@@ -2629,14 +2695,18 @@ fn vector_metadata(
     let payload_size = column_size
         .checked_sub(std::mem::size_of::<SqlSsVectorLayout>())
         .filter(|size| size % SQL_SS_VECTOR_ELEMENT_SIZE == 0)
-        .ok_or(ParamBuildError::InvalidParameterSize(column_size))?;
+        .ok_or(ParamBuildError::Vector(
+            crate::conversion::vector::VectorError::BufferSize,
+        ))?;
     let dimensions = u16::try_from(payload_size / SQL_SS_VECTOR_ELEMENT_SIZE)
-        .map_err(|_| ParamBuildError::InvalidParameterSize(column_size))?;
-    let base_type = match base_type {
-        0 => VectorBaseType::Float32,
-        1 => VectorBaseType::Float16,
-        _ => return Err(ParamBuildError::InvalidDecimalDigits(base_type)),
-    };
+        .map_err(|_| ParamBuildError::Vector(crate::conversion::vector::VectorError::Dimension))?;
+    let base_type = crate::conversion::vector::base_type(i32::from(base_type))
+        .map_err(ParamBuildError::Vector)?;
+    if dimensions == 0 || dimensions > base_type.max_dimensions() {
+        return Err(ParamBuildError::Vector(
+            crate::conversion::vector::VectorError::Dimension,
+        ));
+    }
     Ok((dimensions, base_type))
 }
 
@@ -2647,9 +2717,9 @@ mod tests {
     use crate::api::odbc_types::{
         SQL_C_BIT, SQL_C_CHAR, SQL_C_DEFAULT, SQL_C_DOUBLE, SQL_C_FLOAT, SQL_C_GUID, SQL_C_LONG,
         SQL_C_NUMERIC, SQL_C_SBIGINT, SQL_C_SLONG, SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET,
-        SQL_C_SS_VECTOR, SQL_C_STINYINT, SQL_C_TINYINT, SQL_C_TYPE_DATE, SQL_C_TYPE_TIME,
-        SQL_C_TYPE_TIMESTAMP, SQL_C_UBIGINT, SQL_C_WCHAR, SQL_DATA_AT_EXEC, SQL_DEFAULT_PARAM,
-        SQL_NO_TOTAL, SQL_NTS, SQL_NULL_DATA, SQL_PARAM_INPUT, SQL_SS_UDT, SqlULen,
+        SQL_C_STINYINT, SQL_C_TINYINT, SQL_C_TYPE_DATE, SQL_C_TYPE_TIME, SQL_C_TYPE_TIMESTAMP,
+        SQL_C_UBIGINT, SQL_C_WCHAR, SQL_DATA_AT_EXEC, SQL_DEFAULT_PARAM, SQL_NO_TOTAL, SQL_NTS,
+        SQL_NULL_DATA, SQL_PARAM_INPUT, SQL_SS_UDT, SqlULen,
     };
     use std::ffi::c_void;
 
@@ -6207,10 +6277,10 @@ mod tests {
             );
         }
 
-        // An unsupported wire type is still refused, since no conversion exists
-        // for it on either path.
-        let err = dae_plan(SQL_C_CHAR, SQL_SS_VECTOR, None).unwrap_err();
-        assert_eq!(err.diag().state, ERR_PARAM_SQL_TYPE_NOT_IMPLEMENTED.state);
+        assert_eq!(
+            dae_plan(SQL_C_CHAR, SQL_SS_VECTOR, None),
+            Ok(DaePlan::Buffer)
+        );
     }
 
     /// The pairing this driver used to reject with `HYC00`: a wide C type
@@ -7471,15 +7541,13 @@ mod tests {
         ));
     }
 
-    /// `SQL_C_SS_VECTOR` is a real ODBC C type with no matrix row yet
-    /// (AB#47790), so it is the one that still reaches this backstop.
     #[test]
     fn unsupported_c_type_is_rejected() {
         let mut ind: SqlLen = 4;
         let mut val: [u8; 8] = [0; 8];
-        let p = param(SQL_C_SS_VECTOR, val.as_mut_ptr() as *mut c_void, &mut ind);
+        let p = param(12345, val.as_mut_ptr() as *mut c_void, &mut ind);
         let err = unsafe { bound_param_to_value(&p) }.unwrap_err();
-        assert_eq!(err, ParamBuildError::UnsupportedCType(SQL_C_SS_VECTOR));
+        assert_eq!(err, ParamBuildError::UnsupportedCType(12345));
     }
 
     #[test]
@@ -8056,15 +8124,113 @@ mod tests {
         // elements, are both rejected.
         assert_eq!(
             vector_metadata(1, 0).unwrap_err(),
-            ParamBuildError::InvalidParameterSize(1)
+            ParamBuildError::Vector(crate::conversion::vector::VectorError::BufferSize)
         );
         assert_eq!(
             vector_metadata(header + 3, 0).unwrap_err(),
-            ParamBuildError::InvalidParameterSize(header + 3)
+            ParamBuildError::Vector(crate::conversion::vector::VectorError::BufferSize)
         );
         assert_eq!(
             vector_metadata(header, 2).unwrap_err(),
-            ParamBuildError::InvalidDecimalDigits(2)
+            ParamBuildError::Vector(crate::conversion::vector::VectorError::BaseType)
         );
+    }
+
+    #[test]
+    fn vector_parameter_arrays_use_struct_stride_with_null_rows() {
+        for c_type in [SQL_C_SS_VECTOR, SQL_C_BINARY] {
+            let mut values = [[1.0f32, -2.0], [99.0, 99.0], [3.5, 4.0]];
+            let mut headers = values.each_mut().map(|data| SqlSsVectorLayout {
+                dimensions: 2,
+                base_type: 1,
+                data: data.as_mut_ptr(),
+            });
+            headers[1].data = std::ptr::null_mut();
+            let size = crate::conversion::vector::buffer_size(2);
+            let mut indicators = [size as SqlLen, SQL_NULL_DATA, size as SqlLen];
+            let mut binding = param(c_type, headers.as_mut_ptr().cast(), indicators.as_mut_ptr());
+            binding.sql_type = SQL_SS_VECTOR;
+            binding.column_size = size;
+            binding.decimal_digits = 1;
+            binding.buffer_length = size as SqlLen;
+            for (row, expected) in values.iter().enumerate() {
+                let positioned = binding.for_row(row, 0, SQL_BIND_BY_COLUMN).unwrap();
+                let (value, _) = unsafe { bound_param_to_value(&positioned) }.unwrap();
+                let SqlType::Vector(value, dimensions, base) = value else {
+                    panic!("expected vector parameter");
+                };
+                assert_eq!(dimensions, 2);
+                assert_eq!(base, VectorBaseType::Float16);
+                if row == 1 {
+                    assert!(value.is_none());
+                } else {
+                    assert_eq!(value.unwrap().as_f32(), Some(expected.as_slice()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vector_native_parameters_use_source_shape_and_typed_null_definition() {
+        use crate::api::odbc_types::SQL_C_DEFAULT;
+        use crate::conversion::vector::buffer_size;
+        use crate::handles::{DbcHandle, DescHandle, OdbcVersion, handle_from_raw};
+        use crate::test_support::TestHandles;
+        for (c_type, subtype, base) in [
+            (SQL_C_DEFAULT, 0, VectorBaseType::Float32),
+            (SQL_C_SS_VECTOR, 1, VectorBaseType::Float16),
+            (SQL_C_BINARY, 1, VectorBaseType::Float16),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            unsafe { handle_from_raw::<DbcHandle>(h.dbc) }.publish_vector_version(2);
+            let mut values = [1.0f32, -2.0, 3.5];
+            let mut header = SqlSsVectorLayout {
+                dimensions: 3,
+                base_type: subtype,
+                data: values.as_mut_ptr(),
+            };
+            let mut indicator = buffer_size(3) as SqlLen;
+            assert_eq!(
+                unsafe {
+                    crate::api::SQLBindParameter(
+                        h.stmt,
+                        1,
+                        SQL_PARAM_INPUT,
+                        c_type,
+                        SQL_SS_VECTOR,
+                        buffer_size(3),
+                        subtype as SqlSmallInt,
+                        (&raw mut header).cast(),
+                        indicator,
+                        &raw mut indicator,
+                    )
+                },
+                crate::api::odbc_types::SQL_SUCCESS
+            );
+            let apd = unsafe { handle_from_raw::<DescHandle>(h.apd()) };
+            let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+            let snapshots = BoundParam::all_from_descriptor_states(
+                &apd.inner.lock().unwrap(),
+                &ipd.inner.lock().unwrap(),
+                OdbcVersion::Odbc3_80,
+                false,
+            );
+            let binding = snapshots[0].as_ref().unwrap().param;
+            let (value, _) = unsafe { bound_param_to_value(&binding) }.unwrap();
+            match value {
+                SqlType::Vector(Some(value), dimensions, actual_base) => {
+                    assert_eq!(dimensions, 3);
+                    assert_eq!(actual_base, base);
+                    assert_eq!(value.as_f32(), Some(&values[..]));
+                }
+                _ => panic!("expected vector parameter"),
+            }
+            indicator = SQL_NULL_DATA;
+            assert!(matches!(
+                unsafe { bound_param_to_value(&binding) }.unwrap().0,
+                SqlType::Vector(None, 3, actual_base) if actual_base == base
+            ));
+            assert_eq!(indicator, SQL_NULL_DATA);
+        }
     }
 }

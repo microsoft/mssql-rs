@@ -203,6 +203,10 @@ fn sql_exec_direct_w_operation(
                 }
                 return Err(SQL_ERROR);
             };
+            // SAFETY: execution requires the bound buffers to be readable.
+            unsafe {
+                super::exec_common::record_execution_vector_dimensions(stmt, &bound_params, &header)
+            };
 
             let Ok(mut stmt_state) = stmt.inner.lock() else {
                 error!("SQLExecDirectW: stmt mutex poisoned");

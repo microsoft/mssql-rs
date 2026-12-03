@@ -257,6 +257,16 @@ pub enum Error {
     #[error("Usage Error: {0}")]
     UsageError(String),
 
+    /// FLOAT16 parameters require the server's vector v2 acknowledgment. Displays
+    /// as the usage error it replaced so caller-visible text is unchanged.
+    #[error(
+        "Usage Error: Vector float16 parameters require negotiated vector version 2; current version is {version}."
+    )]
+    VectorVersionUnsupported {
+        /// Negotiated vector feature version, or zero when disabled.
+        version: u8,
+    },
+
     /// Internal logic error that should not occur.
     #[error("Unexpected Implementation Error: {0}")]
     ImplementationError(String),
@@ -398,6 +408,7 @@ impl Error {
         if !matches!(
             &self,
             Self::UsageError(_)
+                | Self::VectorVersionUnsupported { .. }
                 | Self::TypeConversionError(_)
                 | Self::EncodedValueTooLong { .. }
                 | Self::UnsupportedEncoding { .. }
@@ -679,6 +690,18 @@ mod tests {
         assert!(err_str.contains("Second error"));
         assert!(err_str.contains("50000"));
         assert!(err_str.contains("50001"));
+    }
+
+    #[test]
+    fn vector_version_error_keeps_previous_usage_error_text() {
+        assert_eq!(
+            Error::VectorVersionUnsupported { version: 1 }.to_string(),
+            Error::UsageError(
+                "Vector float16 parameters require negotiated vector version 2; current version is 1."
+                    .to_string()
+            )
+            .to_string()
+        );
     }
 
     #[test]

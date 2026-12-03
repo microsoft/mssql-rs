@@ -25,16 +25,17 @@ use tracing::{debug, error};
 use crate::api::odbc_types::{
     SQL_C_DEFAULT, SQL_C_NUMERIC, SQL_CA_SS_CATALOG_NAME, SQL_CA_SS_SCHEMA_NAME,
     SQL_CA_SS_TYPE_NAME, SQL_CA_SS_UDT_ASSEMBLY_TYPE_NAME, SQL_CA_SS_UDT_CATALOG_NAME,
-    SQL_CA_SS_UDT_SCHEMA_NAME, SQL_CA_SS_UDT_TYPE_NAME, SQL_CODE_DATE, SQL_CODE_TIME,
-    SQL_CODE_TIMESTAMP, SQL_DATETIME, SQL_DECIMAL, SQL_DESC_ARRAY_SIZE, SQL_DESC_ARRAY_STATUS_PTR,
-    SQL_DESC_BIND_OFFSET_PTR, SQL_DESC_BIND_TYPE, SQL_DESC_CONCISE_TYPE, SQL_DESC_COUNT,
-    SQL_DESC_DATA_PTR, SQL_DESC_DATETIME_INTERVAL_CODE, SQL_DESC_INDICATOR_PTR, SQL_DESC_LENGTH,
-    SQL_DESC_NAME, SQL_DESC_OCTET_LENGTH, SQL_DESC_OCTET_LENGTH_PTR, SQL_DESC_PARAMETER_TYPE,
-    SQL_DESC_PRECISION, SQL_DESC_ROWS_PROCESSED_PTR, SQL_DESC_SCALE, SQL_DESC_TYPE,
-    SQL_DESC_UNNAMED, SQL_ERROR, SQL_INVALID_HANDLE, SQL_NTS, SQL_PARAM_INPUT,
-    SQL_PARAM_INPUT_OUTPUT, SQL_PARAM_OUTPUT, SQL_PREC_NUMERIC, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO,
-    SQL_TYPE_DATE, SQL_TYPE_TIME, SQL_TYPE_TIMESTAMP, SQL_UNNAMED, SqlHandle, SqlInteger, SqlLen,
-    SqlPointer, SqlReturn, SqlSmallInt, SqlULen, SqlUSmallInt, SqlWChar,
+    SQL_CA_SS_UDT_SCHEMA_NAME, SQL_CA_SS_UDT_TYPE_NAME, SQL_CA_SS_VECTOR_DIMENSION, SQL_CODE_DATE,
+    SQL_CODE_TIME, SQL_CODE_TIMESTAMP, SQL_DATETIME, SQL_DECIMAL, SQL_DESC_ARRAY_SIZE,
+    SQL_DESC_ARRAY_STATUS_PTR, SQL_DESC_BIND_OFFSET_PTR, SQL_DESC_BIND_TYPE, SQL_DESC_CONCISE_TYPE,
+    SQL_DESC_COUNT, SQL_DESC_DATA_PTR, SQL_DESC_DATETIME_INTERVAL_CODE, SQL_DESC_INDICATOR_PTR,
+    SQL_DESC_LENGTH, SQL_DESC_NAME, SQL_DESC_OCTET_LENGTH, SQL_DESC_OCTET_LENGTH_PTR,
+    SQL_DESC_PARAMETER_TYPE, SQL_DESC_PRECISION, SQL_DESC_ROWS_PROCESSED_PTR, SQL_DESC_SCALE,
+    SQL_DESC_TYPE, SQL_DESC_UNNAMED, SQL_ERROR, SQL_INVALID_HANDLE, SQL_NTS, SQL_PARAM_INPUT,
+    SQL_PARAM_INPUT_OUTPUT, SQL_PARAM_OUTPUT, SQL_PREC_NUMERIC, SQL_SS_VECTOR, SQL_SUCCESS,
+    SQL_SUCCESS_WITH_INFO, SQL_TYPE_DATE, SQL_TYPE_TIME, SQL_TYPE_TIMESTAMP, SQL_UNNAMED,
+    SqlHandle, SqlInteger, SqlLen, SqlPointer, SqlReturn, SqlSmallInt, SqlULen, SqlUSmallInt,
+    SqlWChar,
 };
 use crate::api::sqlstate::{
     ERR_CANNOT_MODIFY_IRD, ERR_FUNCTION_SEQUENCE, ERR_INCONSISTENT_DESCRIPTOR_INFO,
@@ -217,6 +218,7 @@ fn sql_set_desc_field_w_safe(
                 && matches!(
                     field,
                     SQL_DESC_LENGTH
+                        | SQL_CA_SS_VECTOR_DIMENSION
                         | SQL_DESC_UNNAMED
                         | SQL_DESC_PARAMETER_TYPE
                         | SQL_DESC_OCTET_LENGTH
@@ -235,6 +237,7 @@ fn sql_set_desc_field_w_safe(
                 | SQL_DESC_OCTET_LENGTH_PTR
                 | SQL_DESC_OCTET_LENGTH
                 | SQL_DESC_LENGTH
+                | SQL_CA_SS_VECTOR_DIMENSION
                 | SQL_DESC_CONCISE_TYPE
                 | SQL_DESC_DATETIME_INTERVAL_CODE
                 | SQL_DESC_PRECISION
@@ -281,6 +284,20 @@ fn sql_set_desc_field_w_safe(
                     ipd_name: Some(std::sync::Arc::new(String::new())),
                     ..Default::default()
                 }),
+                (SQL_CA_SS_VECTOR_DIMENSION, is_application) => {
+                    let dimension = u16::try_from(value_ptr as usize).ok();
+                    Some(if is_application {
+                        crate::handles::desc::TvpColumnOverrides {
+                            app_vector_dimension: dimension,
+                            ..Default::default()
+                        }
+                    } else {
+                        crate::handles::desc::TvpColumnOverrides {
+                            ipd_vector_dimension: dimension,
+                            ..Default::default()
+                        }
+                    })
+                }
                 _ => None,
             };
             let updated = desc.update_focused_tvp_bindings(
@@ -288,6 +305,16 @@ fn sql_set_desc_field_w_safe(
                 Some(super::set_desc_rec::focused_tvp_initial_binding()),
                 focused_lengths,
                 |binding| {
+                    if field == SQL_CA_SS_VECTOR_DIMENSION {
+                        if !desc.kind.is_application() && binding.sql_type != SQL_SS_VECTOR {
+                            validation_diagnostic.set(Some(ERR_INVALID_DESCRIPTOR_FIELD));
+                            return false;
+                        }
+                        if u16::try_from(value_ptr as usize).is_err() {
+                            validation_diagnostic.set(Some(ERR_INVALID_ATTRIBUTE_VALUE));
+                            return false;
+                        }
+                    }
                     if field == SQL_DESC_UNNAMED && value_ptr as SqlLen != SQL_UNNAMED {
                         validation_diagnostic.set(Some(ERR_INVALID_DESCRIPTOR_FIELD));
                         return false;
@@ -474,7 +501,17 @@ fn sql_set_desc_field_w_safe(
                                 binding.parameter_value_ptr = std::ptr::null_mut();
                             }
                         }
-                        _ => unreachable!(),
+                        // The value lives in the column override; like msodbcsql's
+                        // AD setter (`sqlcdesc.cpp:4252`), the write unbinds.
+                        SQL_CA_SS_VECTOR_DIMENSION => {
+                            binding.parameter_value_ptr = std::ptr::null_mut();
+                        }
+                        other => {
+                            error!(
+                                field = other,
+                                "SQLSetDescFieldW: focused application field has no update"
+                            );
+                        }
                     }
                 },
             );
@@ -924,6 +961,30 @@ fn set_record_field(
     buffer_length: SqlInteger,
 ) -> SqlReturn {
     match field {
+        crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION => {
+            // msodbcsql checks the SQL type only on the IPD; an application
+            // record stores the value and, like other binding fields, unbinds.
+            if !kind.is_application()
+                && !state.record(record_number).is_some_and(|record| {
+                    record.concise_type == crate::api::odbc_types::SQL_SS_VECTOR
+                })
+            {
+                post_diag(state, ERR_INVALID_DESCRIPTOR_FIELD);
+                return SQL_ERROR;
+            }
+            let Ok(dimensions) = u16::try_from(value_ptr as usize) else {
+                post_diag(state, ERR_INVALID_ATTRIBUTE_VALUE);
+                return SQL_ERROR;
+            };
+            let unbind = kind.is_application();
+            write_record_field(state, record_number, |record| {
+                record.vector_dimension = dimensions;
+                if unbind {
+                    record.data_ptr = std::ptr::null_mut();
+                    record.data_bound = false;
+                }
+            })
+        }
         SQL_DESC_CONCISE_TYPE | SQL_DESC_TYPE => {
             set_type(state, kind, record_number, field, value_ptr)
         }
@@ -2955,6 +3016,127 @@ mod tests {
                 .app_length,
             Some(20)
         );
+    }
+
+    #[test]
+    fn focused_apd_vector_dimension_is_stored_and_unbinds_without_poisoning() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_CA_SS_VECTOR_DIMENSION};
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.inner.lock().unwrap().vendor_attrs.store_param_focus(1);
+        let set = |field: SqlSmallInt, value: usize| unsafe {
+            sql_set_desc_field_w(h.apd(), 1, field, value as SqlPointer, 0)
+        };
+        assert_eq!(
+            set(SQL_DESC_CONCISE_TYPE, SQL_C_SS_VECTOR as usize),
+            SQL_SUCCESS
+        );
+        assert_eq!(set(SQL_DESC_DATA_PTR, 0x1000), SQL_SUCCESS);
+        assert_eq!(
+            set(SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt, 6),
+            SQL_SUCCESS
+        );
+
+        let mut dimension: SqlSmallInt = -1;
+        assert_eq!(
+            unsafe {
+                crate::api::get_desc_field::sql_get_desc_field_w(
+                    h.apd(),
+                    1,
+                    SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                    (&raw mut dimension).cast(),
+                    0,
+                    ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(dimension, 6);
+        let mut data: SqlPointer = 1usize as SqlPointer;
+        assert_eq!(
+            unsafe {
+                crate::api::get_desc_field::sql_get_desc_field_w(
+                    h.apd(),
+                    1,
+                    SQL_DESC_DATA_PTR,
+                    (&raw mut data).cast(),
+                    0,
+                    ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert!(data.is_null(), "a dimension write unbinds the column");
+        assert!(
+            stmt.inner.lock().is_ok(),
+            "the statement lock must not be poisoned"
+        );
+    }
+
+    #[test]
+    fn focused_rebinds_reset_the_application_vector_dimension_only() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlULen};
+        use crate::handles::desc::TvpColumnOverrides;
+        let h = TestHandles::with_env_dbc_stmt();
+        unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }.publish_vector_version(2);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.inner.lock().unwrap().vendor_attrs.store_param_focus(1);
+        let stale = || {
+            stmt.inner.lock().unwrap().tvp_column_overrides.insert(
+                1,
+                vec![Some(TvpColumnOverrides {
+                    app_vector_dimension: Some(6),
+                    ipd_vector_dimension: Some(5),
+                    ..Default::default()
+                })],
+            );
+        };
+        let overrides = || stmt.inner.lock().unwrap().tvp_column_overrides[&1][0].clone();
+        let mut indicator: SqlLen = 0;
+
+        stale();
+        let rc = unsafe {
+            crate::api::SQLBindParameter(
+                h.stmt,
+                1,
+                SQL_PARAM_INPUT,
+                SQL_C_SS_VECTOR,
+                SQL_SS_VECTOR,
+                3 as SqlULen,
+                0,
+                0x1000usize as SqlPointer,
+                32,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(
+            overrides(),
+            Some(TvpColumnOverrides {
+                ipd_vector_dimension: Some(5),
+                ..Default::default()
+            })
+        );
+
+        stale();
+        let rc = unsafe {
+            crate::api::SQLSetDescRec(
+                h.apd(),
+                1,
+                SQL_C_SS_VECTOR,
+                0,
+                32,
+                0,
+                0,
+                0x1000usize as SqlPointer,
+                &mut indicator,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        let overrides = overrides().unwrap();
+        assert_eq!(overrides.app_vector_dimension, Some(0));
+        assert_eq!(overrides.ipd_vector_dimension, Some(5));
     }
 
     #[test]

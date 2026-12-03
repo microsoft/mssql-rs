@@ -1,0 +1,507 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+#include "odbc_test_fixture.h"
+#include "odbc_sql_server_types.h"
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+constexpr SQLSMALLINT kSqlSsTable = -153;
+constexpr SQLINTEGER kParamFocus = 1236;
+
+// SQLBindParameter has no W form, but the driver always reads a TVP type name as UTF-16.
+std::vector<SQLWCHAR> ToSqlW(const std::string& text) {
+    std::vector<SQLWCHAR> result(text.begin(), text.end());
+    result.push_back(0);
+    return result;
+}
+}  // namespace
+
+class VectorTest : public ODBCTest {
+protected:
+    void SetUp() override {
+        ODBCTest::SetUp();
+        if (!ODBCTestConfig::Instance().HasConnection()) {
+            GTEST_SKIP() << "Configure a FLOAT16-capable SQL Server endpoint";
+        }
+        ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc_), SQL_HANDLE_ENV, env_);
+        auto connstr = ODBCTestUtils::BuildConnectionString();
+        connstr += ODBCTestUtils::ToSqlTStr(";VectorTypeSupport=v2;");
+        SQLRETURN rc = SQLDriverConnect(dbc_, nullptr, const_cast<SQLTCHAR*>(connstr.c_str()),
+                                        SQL_NTS, nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT);
+        const char* target = std::getenv("ODBC_TEST_TARGET");
+        if (rc == SQL_ERROR && target && std::string(target) == "msodbcsql" &&
+            ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc_).find("VectorTypeSupport") !=
+                std::string::npos) {
+            // msodbcsql added VectorTypeSupport in 18.7.1.1; an older pinned
+            // reference rejects the keyword, so it has no vector leg to compare.
+            GTEST_SKIP() << "Reference msodbcsql predates VectorTypeSupport: "
+                         << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc_);
+        }
+        ASSERT_SQL_OK(rc, SQL_HANDLE_DBC, dbc_);
+        ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, dbc_, &stmt_), SQL_HANDLE_DBC, dbc_);
+        SQLCHAR version[32] = {};
+        ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                      SQL_HANDLE_DBC, dbc_);
+        RecordProperty("SQL_DRIVER_VER", reinterpret_cast<const char*>(version));
+    }
+
+    void RequireVectorType() {
+        auto probe = ODBCTestUtils::ToSqlTStr(
+            "SELECT COUNT(*) FROM sys.types WHERE name = N'vector' AND is_user_defined = 0");
+        ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(probe.c_str()), SQL_NTS),
+                      SQL_HANDLE_STMT, stmt_);
+        SQLINTEGER supported = 0;
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &supported, 0, nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        if (supported == 0) {
+            GTEST_SKIP() << "Server does not provide the native vector type";
+        }
+    }
+
+    // FLOAT16 sends fail with 22031 on both drivers when the server acknowledged v1.
+    bool Float16Refused(SQLRETURN rc) {
+        if (rc == SQL_ERROR && StmtDiagState() == "22031") {
+            Log("Server negotiated vector v1; FLOAT16 case not applicable");
+            SQLFreeStmt(stmt_, SQL_CLOSE);
+            SQLFreeStmt(stmt_, SQL_RESET_PARAMS);
+            return true;
+        }
+        return false;
+    }
+
+    SQLRETURN Exec(const std::string& sql) {
+        auto text = ODBCTestUtils::ToSqlTStr(sql);
+        return SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(text.c_str()), SQL_NTS);
+    }
+};
+
+TEST_F(VectorTest, NativeRoundTripBothBaseTypesAndBinaryDelivery) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    for (SQLINTEGER base : {0, 1}) {
+        SCOPED_TRACE(base);
+        std::array<float, 3> input = {1.0f, -2.0f, 3.5f};
+        SQL_SS_VECTOR_STRUCT source = {};
+        source.dimension = 3;
+        source.type = base;
+        source.data.f32 = input.data();
+        SQLLEN size = sizeof(source) + sizeof(input);
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SS_VECTOR,
+                                       SQL_SS_VECTOR, size, static_cast<SQLSMALLINT>(base),
+                                       &source, size, &size),
+                      SQL_HANDLE_STMT, stmt_);
+        const char* query = base == 0 ? "SELECT CAST(? AS VECTOR(3))"
+                                      : "SELECT CAST(? AS VECTOR(3, FLOAT16))";
+        auto sql = ODBCTestUtils::ToSqlTStr(query);
+        SQLRETURN rc = SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS);
+        if (base == 1 && Float16Refused(rc)) continue;
+        ASSERT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
+        SQLSMALLINT type = 0, scale = -1;
+        SQLULEN column_size = 0;
+        ASSERT_SQL_OK(SQLDescribeCol(stmt_, 1, nullptr, 0, nullptr, &type,
+                                     &column_size, &scale, nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(SQL_SS_VECTOR, type);
+        EXPECT_EQ(static_cast<SQLULEN>(size), column_size);
+        EXPECT_EQ(base, scale);
+        SQLLEN dimensions = 0;
+        ASSERT_SQL_OK(SQLColAttribute(stmt_, 1, SQL_CA_SS_VECTOR_DIMENSION,
+                                      nullptr, 0, nullptr, &dimensions),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(3, dimensions);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        std::array<float, 3> output = {};
+        SQL_SS_VECTOR_STRUCT target = {};
+        target.data.f32 = output.data();
+        SQLLEN indicator = -1;
+        ASSERT_EQ(SQL_ERROR, SQLGetData(stmt_, 1, SQL_C_SS_VECTOR, &target,
+                                        sizeof(target), &indicator));
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22027");
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SS_VECTOR, &target, size, &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(input, output);
+        EXPECT_EQ(base, target.type);
+        EXPECT_EQ(3, target.dimension);
+        EXPECT_EQ(size, indicator);
+        EXPECT_EQ(SQL_NO_DATA, SQLGetData(stmt_, 1, SQL_C_SS_VECTOR, &target, size, &indicator));
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+
+        ExecDirect(base == 0 ? "SELECT CAST(? AS VECTOR(3))"
+                             : "SELECT CAST(? AS VECTOR(3, FLOAT16))");
+        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        std::array<unsigned char, sizeof(SQL_SS_VECTOR_STRUCT) + sizeof(input)> bytes = {};
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_BINARY, bytes.data(), bytes.size(), &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        SQL_SS_VECTOR_STRUCT binary = {};
+        std::memcpy(&binary, bytes.data(), sizeof(binary));
+        EXPECT_EQ(bytes.data() + sizeof(binary), reinterpret_cast<unsigned char*>(binary.data.f32));
+        std::array<float, 3> binary_values = {};
+        std::memcpy(binary_values.data(), bytes.data() + sizeof(binary), sizeof(binary_values));
+        EXPECT_EQ(input, binary_values);
+        EXPECT_EQ(base, binary.type);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+TEST_F(VectorTest, PreConnectAttributeSelectsTheMode) {
+    // On unixODBC the Driver Manager replays a pre-connect string attribute
+    // through the ANSI setter, so this also covers that path.
+    SQLHDBC dbc = SQL_NULL_HDBC;
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc), SQL_HANDLE_ENV, env_);
+    auto mode = ODBCTestUtils::ToSqlTStr("v1");
+    ASSERT_SQL_OK(SQLSetConnectAttr(dbc, SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                                    const_cast<SQLTCHAR*>(mode.c_str()), SQL_NTS),
+                  SQL_HANDLE_DBC, dbc);
+    auto connstr = ODBCTestUtils::BuildConnectionString();
+    SQLRETURN rc = SQLDriverConnect(dbc, nullptr, const_cast<SQLTCHAR*>(connstr.c_str()),
+                                    SQL_NTS, nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT);
+    EXPECT_TRUE(SQL_SUCCEEDED(rc)) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc);
+    if (SQL_SUCCEEDED(rc)) {
+        SQLUINTEGER value = 0;
+        EXPECT_SQL_OK(SQLGetConnectAttrW(dbc, SQL_COPT_SS_VECTOR_TYPE_SUPPORT, &value,
+                                         sizeof(value), nullptr),
+                      SQL_HANDLE_DBC, dbc);
+        EXPECT_EQ(1u, value);
+        SQLDisconnect(dbc);
+    }
+    SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+}
+
+TEST_F(VectorTest, ConnectedModeGetterAndSetterDiagnostics) {
+    SQLUINTEGER mode = 0;
+    SQLINTEGER length = 0;
+    ASSERT_SQL_OK(SQLGetConnectAttrW(dbc_, SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                                     &mode, sizeof(mode), &length),
+                  SQL_HANDLE_DBC, dbc_);
+    EXPECT_EQ(2u, mode);
+    EXPECT_EQ(4, length);
+    SQLWCHAR off[] = {'o', 'f', 'f', 0};
+    ASSERT_EQ(SQL_ERROR, SQLSetConnectAttrW(dbc_, SQL_COPT_SS_VECTOR_TYPE_SUPPORT, off, SQL_NTS));
+    EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc_, "HY011");
+}
+
+TEST_F(VectorTest, MaximumDimensionsRoundTripAndOneMoreIsRejected) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    for (SQLINTEGER base : {0, 1}) {
+        SCOPED_TRACE(base);
+        const SQLSMALLINT dims = base == 0 ? 1998 : 3996;
+        std::vector<float> input(dims);
+        for (SQLSMALLINT i = 0; i < dims; ++i) input[i] = static_cast<float>(i % 200 - 100) / 4;
+        SQL_SS_VECTOR_STRUCT source = {};
+        source.dimension = dims;
+        source.type = base;
+        source.data.f32 = input.data();
+        SQLLEN size = sizeof(source) + sizeof(float) * dims;
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SS_VECTOR,
+                                       SQL_SS_VECTOR, size, static_cast<SQLSMALLINT>(base),
+                                       &source, size, &size),
+                      SQL_HANDLE_STMT, stmt_);
+        SQLRETURN rc = Exec(base == 0 ? "SELECT CAST(? AS VECTOR(1998))"
+                                      : "SELECT CAST(? AS VECTOR(3996, FLOAT16))");
+        if (base == 1 && Float16Refused(rc)) continue;
+        ASSERT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        std::vector<float> output(dims);
+        SQL_SS_VECTOR_STRUCT target = {};
+        target.data.f32 = output.data();
+        SQLLEN indicator = -1;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SS_VECTOR, &target, size, &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(dims, target.dimension);
+        EXPECT_EQ(size, indicator);
+        EXPECT_EQ(input, output);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+
+        input.push_back(0.0f);
+        source.dimension = dims + 1;
+        source.data.f32 = input.data();
+        SQLLEN over = size + static_cast<SQLLEN>(sizeof(float));
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SS_VECTOR,
+                                       SQL_SS_VECTOR, over, static_cast<SQLSMALLINT>(base),
+                                       &source, over, &over),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(SQL_ERROR, Exec("SELECT ?"));
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22028");
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+TEST_F(VectorTest, TableValuedParameterVectorColumnWithNullRow) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    const std::string suffix = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count() % 1000000000);
+    const std::string type_name = "VecTT_" + suffix;
+    const std::string proc_name = "VecTvp_" + suffix;
+    for (SQLINTEGER base : {0, 1}) {
+        SCOPED_TRACE(base);
+        if (base == 1) {
+            std::array<float, 1> probe_value = {1};
+            SQL_SS_VECTOR_STRUCT probe = {};
+            probe.dimension = 1;
+            probe.type = 1;
+            probe.data.f32 = probe_value.data();
+            SQLLEN probe_size = sizeof(probe) + sizeof(probe_value);
+            ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SS_VECTOR,
+                                           SQL_SS_VECTOR, probe_size, 1, &probe, probe_size,
+                                           &probe_size),
+                          SQL_HANDLE_STMT, stmt_);
+            if (Float16Refused(Exec("SELECT ?"))) continue;
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+        }
+        Exec("IF OBJECT_ID('dbo." + proc_name + "') IS NOT NULL DROP PROCEDURE dbo." + proc_name);
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        Exec("IF TYPE_ID('dbo." + type_name + "') IS NOT NULL DROP TYPE dbo." + type_name);
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        ExecDirect("CREATE TYPE dbo." + type_name + " AS TABLE (id int NOT NULL, v " +
+                   (base == 0 ? "VECTOR(3)" : "VECTOR(3, FLOAT16)") + " NULL)");
+        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        ExecDirect("CREATE PROCEDURE dbo." + proc_name + " @t dbo." + type_name +
+                   " READONLY AS SELECT id, v FROM @t ORDER BY id");
+        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+
+        constexpr SQLLEN kRows = 3;
+        auto tname = ToSqlW(type_name);
+        SQLLEN rows = kRows;
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, kSqlSsTable,
+                                       kRows, 0, tname.data(),
+                                       static_cast<SQLLEN>((tname.size() - 1) * sizeof(SQLWCHAR)),
+                                       &rows),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, kParamFocus, reinterpret_cast<SQLPOINTER>(1),
+                                     SQL_IS_INTEGER),
+                      SQL_HANDLE_STMT, stmt_);
+        std::array<SQLINTEGER, kRows> ids = {1, 2, 3};
+        std::array<SQLLEN, kRows> id_ind = {4, 4, 4};
+        std::array<std::array<float, 3>, kRows> data = {{{1, -2, 3.5f}, {0, 0, 0}, {7, 8.5f, -9}}};
+        std::array<SQL_SS_VECTOR_STRUCT, kRows> vecs = {};
+        for (size_t i = 0; i < vecs.size(); ++i) {
+            vecs[i].dimension = 3;
+            vecs[i].type = base;
+            vecs[i].data.f32 = data[i].data();
+        }
+        const SQLLEN size = sizeof(SQL_SS_VECTOR_STRUCT) + 3 * sizeof(float);
+        std::array<SQLLEN, kRows> vec_ind = {size, SQL_NULL_DATA, size};
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SLONG, SQL_INTEGER, 0, 0,
+                                       ids.data(), sizeof(SQLINTEGER), id_ind.data()),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_SS_VECTOR, SQL_SS_VECTOR,
+                                       size, static_cast<SQLSMALLINT>(base), vecs.data(), size,
+                                       vec_ind.data()),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, kParamFocus, nullptr, SQL_IS_INTEGER),
+                      SQL_HANDLE_STMT, stmt_);
+        SQLRETURN rc = Exec("{call dbo." + proc_name + "(?)}");
+        if (base == 1 && Float16Refused(rc)) continue;
+        ASSERT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
+        for (SQLLEN row = 0; row < kRows; ++row) {
+            SCOPED_TRACE(row);
+            ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+            SQLINTEGER id = 0;
+            ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &id, 0, nullptr),
+                          SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ(ids[row], id);
+            std::array<float, 3> output = {99, 99, 99};
+            SQL_SS_VECTOR_STRUCT target = {};
+            target.data.f32 = output.data();
+            SQLLEN indicator = 0;
+            ASSERT_SQL_OK(SQLGetData(stmt_, 2, SQL_C_SS_VECTOR, &target, size, &indicator),
+                          SQL_HANDLE_STMT, stmt_);
+            if (row == 1) {
+                EXPECT_EQ(SQL_NULL_DATA, indicator);
+            } else {
+                EXPECT_EQ(size, indicator);
+                EXPECT_EQ(base, target.type);
+                EXPECT_EQ(data[row], output);
+            }
+        }
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+    }
+    Exec("IF OBJECT_ID('dbo." + proc_name + "') IS NOT NULL DROP PROCEDURE dbo." + proc_name);
+    SQLFreeStmt(stmt_, SQL_CLOSE);
+    Exec("IF TYPE_ID('dbo." + type_name + "') IS NOT NULL DROP TYPE dbo." + type_name);
+}
+
+TEST_F(VectorTest, DescriptorDimensionIsExplicitAndRecordsTheSentShape) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    SQLHDESC ipd = SQL_NULL_HDESC;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_IMP_PARAM_DESC, &ipd, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    std::array<float, 3> input = {1, 2, 3};
+    SQL_SS_VECTOR_STRUCT source = {};
+    source.dimension = 3;
+    source.data.f32 = input.data();
+    SQLLEN size = sizeof(source) + sizeof(input);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SS_VECTOR, SQL_SS_VECTOR,
+                                   size, 0, &source, size, &size),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLSMALLINT dimension = -1;
+    ASSERT_SQL_OK(SQLGetDescField(ipd, 1, SQL_CA_SS_VECTOR_DIMENSION, &dimension, 0, nullptr),
+                  SQL_HANDLE_DESC, ipd);
+    EXPECT_EQ(0, dimension);
+    ASSERT_SQL_OK(SQLSetDescField(ipd, 1, SQL_CA_SS_VECTOR_DIMENSION,
+                                  reinterpret_cast<SQLPOINTER>(5), SQL_IS_SMALLINT),
+                  SQL_HANDLE_DESC, ipd);
+    ASSERT_SQL_OK(SQLGetDescField(ipd, 1, SQL_CA_SS_VECTOR_DIMENSION, &dimension, 0, nullptr),
+                  SQL_HANDLE_DESC, ipd);
+    EXPECT_EQ(5, dimension);
+    ASSERT_SQL_OK(Exec("SELECT CAST(? AS VECTOR(3))"), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLGetDescField(ipd, 1, SQL_CA_SS_VECTOR_DIMENSION, &dimension, 0, nullptr),
+                  SQL_HANDLE_DESC, ipd);
+    EXPECT_EQ(3, dimension);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(Exec("SELECT CAST('[1,2,3,4]' AS VECTOR(4)), 1"), SQL_HANDLE_STMT, stmt_);
+    SQLHDESC ird = SQL_NULL_HDESC;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_IMP_ROW_DESC, &ird, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    // The IRD answers with an SQLINTEGER, unlike the WORD-sized IPD/AD fields.
+    SQLINTEGER column_dimension = -1;
+    ASSERT_SQL_OK(SQLGetDescField(ird, 1, SQL_CA_SS_VECTOR_DIMENSION, &column_dimension, 0,
+                                  nullptr),
+                  SQL_HANDLE_DESC, ird);
+    EXPECT_EQ(4, column_dimension);
+    EXPECT_EQ(SQL_ERROR, SQLGetDescField(ird, 2, SQL_CA_SS_VECTOR_DIMENSION, &column_dimension,
+                                         0, nullptr));
+    EXPECT_SQLSTATE(SQL_HANDLE_DESC, ird, "HY091");
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+
+    SQLHDESC apd = SQL_NULL_HDESC;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_APP_PARAM_DESC, &apd, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SS_VECTOR, SQL_SS_VECTOR,
+                                   size, 0, &source, size, &size),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetDescField(apd, 1, SQL_CA_SS_VECTOR_DIMENSION,
+                                  reinterpret_cast<SQLPOINTER>(6), SQL_IS_SMALLINT),
+                  SQL_HANDLE_DESC, apd);
+    dimension = -1;
+    ASSERT_SQL_OK(SQLGetDescField(apd, 1, SQL_CA_SS_VECTOR_DIMENSION, &dimension, 0, nullptr),
+                  SQL_HANDLE_DESC, apd);
+    EXPECT_EQ(6, dimension);
+    SQLPOINTER data = &source;
+    ASSERT_SQL_OK(SQLGetDescField(apd, 1, SQL_DESC_DATA_PTR, &data, 0, nullptr),
+                  SQL_HANDLE_DESC, apd);
+    EXPECT_EQ(nullptr, data) << "a dimension write unbinds the application record";
+
+    ASSERT_SQL_OK(SQLSetDescField(ipd, 1, SQL_CA_SS_VECTOR_DIMENSION,
+                                  reinterpret_cast<SQLPOINTER>(5), SQL_IS_SMALLINT),
+                  SQL_HANDLE_DESC, ipd);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SS_VECTOR, SQL_SS_VECTOR,
+                                   size, 0, &source, size, &size),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLGetDescField(apd, 1, SQL_CA_SS_VECTOR_DIMENSION, &dimension, 0, nullptr),
+                  SQL_HANDLE_DESC, apd);
+    EXPECT_EQ(0, dimension) << "a rebind resets the application dimension";
+    ASSERT_SQL_OK(SQLGetDescField(ipd, 1, SQL_CA_SS_VECTOR_DIMENSION, &dimension, 0, nullptr),
+                  SQL_HANDLE_DESC, ipd);
+    EXPECT_EQ(5, dimension) << "a rebind keeps the implementation dimension";
+}
+
+TEST_F(VectorTest, FocusedTableValuedParameterApdDimensionWrite) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    const std::string suffix = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count() % 1000000000);
+    const std::string type_name = "VecDimTT_" + suffix;
+    const std::string proc_name = "VecDimTvp_" + suffix;
+    ExecDirect("CREATE TYPE dbo." + type_name + " AS TABLE (id int NOT NULL, v VECTOR(3) NULL)");
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    SQLFreeStmt(stmt_, SQL_CLOSE);
+    ExecDirect("CREATE PROCEDURE dbo." + proc_name + " @t dbo." + type_name +
+               " READONLY AS SELECT id, v FROM @t ORDER BY id");
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    SQLFreeStmt(stmt_, SQL_CLOSE);
+
+    constexpr SQLLEN kRows = 2;
+    auto tname = ToSqlW(type_name);
+    SQLLEN rows = kRows;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, kSqlSsTable, kRows,
+                                   0, tname.data(),
+                                   static_cast<SQLLEN>((tname.size() - 1) * sizeof(SQLWCHAR)), &rows),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, kParamFocus, reinterpret_cast<SQLPOINTER>(1),
+                                 SQL_IS_INTEGER),
+                  SQL_HANDLE_STMT, stmt_);
+    std::array<SQLINTEGER, kRows> ids = {1, 2};
+    std::array<SQLLEN, kRows> id_ind = {4, 4};
+    std::array<std::array<float, 3>, kRows> data = {{{1, -2, 3.5f}, {7, 8.5f, -9}}};
+    std::array<SQL_SS_VECTOR_STRUCT, kRows> vecs = {};
+    for (size_t i = 0; i < vecs.size(); ++i) {
+        vecs[i].dimension = 3;
+        vecs[i].data.f32 = data[i].data();
+    }
+    const SQLLEN size = sizeof(SQL_SS_VECTOR_STRUCT) + 3 * sizeof(float);
+    std::array<SQLLEN, kRows> vec_ind = {size, size};
+    auto bind_vector = [&] {
+        return SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_SS_VECTOR, SQL_SS_VECTOR, size,
+                                0, vecs.data(), size, vec_ind.data());
+    };
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SLONG, SQL_INTEGER, 0, 0,
+                                   ids.data(), sizeof(SQLINTEGER), id_ind.data()),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(bind_vector(), SQL_HANDLE_STMT, stmt_);
+
+    SQLHDESC apd = SQL_NULL_HDESC;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_APP_PARAM_DESC, &apd, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetDescField(apd, 2, SQL_CA_SS_VECTOR_DIMENSION,
+                                  reinterpret_cast<SQLPOINTER>(6), SQL_IS_SMALLINT),
+                  SQL_HANDLE_DESC, apd);
+    SQLSMALLINT dimension = -1;
+    ASSERT_SQL_OK(SQLGetDescField(apd, 2, SQL_CA_SS_VECTOR_DIMENSION, &dimension, 0, nullptr),
+                  SQL_HANDLE_DESC, apd);
+    EXPECT_EQ(6, dimension);
+    SQLPOINTER bound = vecs.data();
+    ASSERT_SQL_OK(SQLGetDescField(apd, 2, SQL_DESC_DATA_PTR, &bound, 0, nullptr),
+                  SQL_HANDLE_DESC, apd);
+    EXPECT_EQ(nullptr, bound) << "a dimension write unbinds the TVP column";
+
+    ASSERT_SQL_OK(bind_vector(), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLGetDescField(apd, 2, SQL_CA_SS_VECTOR_DIMENSION, &dimension, 0, nullptr),
+                  SQL_HANDLE_DESC, apd);
+    EXPECT_EQ(0, dimension) << "a rebind resets the application dimension";
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, kParamFocus, nullptr, SQL_IS_INTEGER),
+                  SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(Exec("{call dbo." + proc_name + "(?)}"), SQL_HANDLE_STMT, stmt_);
+    for (SQLLEN row = 0; row < kRows; ++row) {
+        SCOPED_TRACE(row);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        std::array<float, 3> output = {99, 99, 99};
+        SQL_SS_VECTOR_STRUCT target = {};
+        target.data.f32 = output.data();
+        SQLLEN indicator = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 2, SQL_C_SS_VECTOR, &target, size, &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(size, indicator);
+        EXPECT_EQ(data[row], output);
+    }
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+    Exec("DROP PROCEDURE dbo." + proc_name);
+    SQLFreeStmt(stmt_, SQL_CLOSE);
+    Exec("DROP TYPE dbo." + type_name);
+}

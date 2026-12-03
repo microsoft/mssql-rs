@@ -587,15 +587,16 @@ pub const SQL_GUID: SqlSmallInt = -11;
 pub const SQL_SS_TIME2: SqlSmallInt = -154;
 pub const SQL_SS_TIMESTAMPOFFSET: SqlSmallInt = -155;
 
-/// Header of the `SQL_SS_VECTOR` client buffer that precedes the element array.
-///
-/// Only its size participates in the `ParameterSize` <-> dimension conversion,
-/// so the fields are never read directly.
+pub const SQL_COPT_SS_VECTOR_TYPE_SUPPORT: SqlInteger = 1405;
+pub const SQL_CA_SS_VECTOR_DIMENSION: SqlUSmallInt = 1239;
+
+/// msodbcsql's SQL_SS_VECTOR_STRUCT; both base types use float32 application data.
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct SqlSsVectorLayout {
-    pub(crate) dimensions: u32,
-    pub(crate) base_type: u8,
-    pub(crate) reserved: [u8; 3],
+    pub(crate) dimensions: SqlSmallInt,
+    pub(crate) base_type: SqlInteger,
+    pub(crate) data: *mut f32,
 }
 
 /// Client-side element width of a `SQL_SS_VECTOR` buffer.

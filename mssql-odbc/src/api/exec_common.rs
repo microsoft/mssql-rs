@@ -1089,6 +1089,82 @@ pub(super) fn snapshot_bound_params(stmt: &StmtHandle) -> Result<BoundParamSet, 
     })
 }
 
+/// Records each vector parameter's dimension on the IPD for an execution that
+/// is about to send `set`. Call only from the execute entry points: other
+/// snapshot readers (for example `SQLMoreResults`) send nothing.
+///
+/// # Safety
+/// Input vector bindings' indicator and value buffers must be readable.
+pub(super) unsafe fn record_execution_vector_dimensions(
+    stmt: &StmtHandle,
+    params: &[Option<ParamSnapshot>],
+    header: &ParamArrayHeader,
+) {
+    let ipd = unsafe { handle_from_raw::<DescHandle>(stmt.ipd) };
+    let Ok(mut ipd_state) = ipd.inner.lock() else {
+        error!("recording vector dimensions: ipd mutex poisoned");
+        return;
+    };
+    unsafe { record_sent_vector_dimensions(&mut ipd_state, params, header) };
+}
+
+/// msodbcsql records each vector parameter's sent dimension on the IPD while
+/// building the request (`sqlccmd.cpp:7673`): the bound struct's dimension for
+/// input values, and the declared `ColumnSize` shape for output-only and
+/// data-at-execution parameters.
+///
+/// # Safety
+/// Input vector bindings' indicator and value buffers must be readable.
+unsafe fn record_sent_vector_dimensions(
+    ipd: &mut crate::handles::desc::DescState,
+    params: &[Option<ParamSnapshot>],
+    header: &ParamArrayHeader,
+) {
+    use crate::api::odbc_types::{SQL_C_BINARY, SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout};
+    use crate::conversion::param_convert::{data_at_exec_indicator, is_output_only};
+    for (record, snapshot) in ipd.records.iter_mut().zip(params) {
+        let Some(snapshot) = snapshot else { continue };
+        let param = &snapshot.param;
+        if param.sql_type != SQL_SS_VECTOR {
+            continue;
+        }
+        let declared = || {
+            u16::try_from(
+                param
+                    .column_size
+                    .saturating_sub(size_of::<SqlSsVectorLayout>())
+                    / size_of::<f32>(),
+            )
+            .ok()
+        };
+        let dimension = if is_output_only(param.input_output_type)
+            || !matches!(param.c_type, SQL_C_SS_VECTOR | SQL_C_BINARY)
+        {
+            declared()
+        } else {
+            let offset = unsafe { header.bind_offset() };
+            let Ok(row) = param.for_row(0, offset, header.bind_type) else {
+                continue;
+            };
+            if unsafe { data_at_exec_indicator(&row) }.is_some() {
+                declared()
+            } else if row.parameter_value_ptr.is_null()
+                || (!row.strlen_or_ind_ptr.is_null()
+                    && unsafe { row.strlen_or_ind_ptr.read_unaligned() }
+                        == crate::api::odbc_types::SQL_NULL_DATA)
+            {
+                None
+            } else {
+                let header = row.parameter_value_ptr.cast::<SqlSsVectorLayout>();
+                u16::try_from(unsafe { (&raw const (*header).dimensions).read_unaligned() }).ok()
+            }
+        };
+        if let Some(dimension) = dimension {
+            record.vector_dimension = dimension;
+        }
+    }
+}
+
 /// The effective APD's records and the APD/IPD header fields, read under the
 /// same two descriptor locks.
 #[derive(Debug)]
@@ -3511,6 +3587,181 @@ mod tests {
         assert_eq!(h.free_explicit_desc(explicit_apd), SQL_SUCCESS);
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         assert!(snapshot_bound_params(stmt).unwrap().params.is_empty());
+    }
+
+    #[test]
+    fn ipd_vector_dimension_is_explicit_and_records_the_sent_shape() {
+        use crate::api::odbc_types::{
+            SQL_C_SS_VECTOR, SQL_CA_SS_VECTOR_DIMENSION, SQL_DESC_LENGTH, SQL_PARAM_OUTPUT,
+            SQL_SS_VECTOR, SqlPointer, SqlSmallInt, SqlSsVectorLayout, SqlULen,
+        };
+        use crate::conversion::vector::buffer_size;
+        let read = |h: &TestHandles, field: u16| {
+            let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+            let state = ipd.inner.lock().unwrap();
+            let record = &state.records[0];
+            match field {
+                SQL_CA_SS_VECTOR_DIMENSION => SqlULen::from(record.vector_dimension),
+                _ => record.length,
+            }
+        };
+        for (direction, expected_after_execute) in [(SQL_PARAM_INPUT, 4), (SQL_PARAM_OUTPUT, 3)] {
+            let h = TestHandles::with_env_dbc_stmt();
+            unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }
+                .publish_vector_version(2);
+            let mut values = [1.0f32; 4];
+            let mut header = SqlSsVectorLayout {
+                dimensions: 4,
+                base_type: 0,
+                data: values.as_mut_ptr(),
+            };
+            let mut indicator = buffer_size(4) as SqlLen;
+            assert_eq!(
+                unsafe {
+                    crate::api::SQLBindParameter(
+                        h.stmt,
+                        1,
+                        direction,
+                        SQL_C_SS_VECTOR,
+                        SQL_SS_VECTOR,
+                        buffer_size(3) as SqlULen,
+                        0,
+                        (&raw mut header).cast(),
+                        buffer_size(4) as SqlLen,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(read(&h, SQL_CA_SS_VECTOR_DIMENSION), 0);
+            assert_eq!(
+                unsafe {
+                    crate::api::SQLSetDescFieldW(
+                        h.ipd(),
+                        1,
+                        SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                        7usize as SqlPointer,
+                        0,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(read(&h, SQL_CA_SS_VECTOR_DIMENSION), 7);
+            assert_eq!(read(&h, SQL_DESC_LENGTH), buffer_size(3) as SqlULen);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let set = snapshot_bound_params(stmt).unwrap();
+            assert_eq!(
+                read(&h, SQL_CA_SS_VECTOR_DIMENSION),
+                7,
+                "snapshots are read-only"
+            );
+            unsafe { record_execution_vector_dimensions(stmt, &set.params, &set.header) };
+            assert_eq!(read(&h, SQL_CA_SS_VECTOR_DIMENSION), expected_after_execute);
+        }
+    }
+
+    #[test]
+    fn rebinding_resets_application_vector_dimensions_but_keeps_the_ipd_one() {
+        use crate::api::odbc_types::{
+            SQL_C_SS_VECTOR, SQL_CA_SS_VECTOR_DIMENSION, SQL_SS_VECTOR, SqlPointer, SqlSmallInt,
+            SqlSsVectorLayout, SqlULen,
+        };
+        use crate::conversion::vector::buffer_size;
+        let h = TestHandles::with_env_dbc_stmt();
+        unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }.publish_vector_version(2);
+        let dimension = |desc: SqlHandle| {
+            let desc = unsafe { handle_from_raw::<DescHandle>(desc) };
+            desc.inner.lock().unwrap().records[0].vector_dimension
+        };
+        let set_dimension = |desc: SqlHandle, value: usize| {
+            let rc = unsafe {
+                crate::api::SQLSetDescFieldW(
+                    desc,
+                    1,
+                    SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                    value as SqlPointer,
+                    0,
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS);
+        };
+        let mut values = [1.0f32; 3];
+        let mut header = SqlSsVectorLayout {
+            dimensions: 3,
+            base_type: 0,
+            data: values.as_mut_ptr(),
+        };
+        let mut indicator = buffer_size(3) as SqlLen;
+        let mut bind = || unsafe {
+            crate::api::SQLBindParameter(
+                h.stmt,
+                1,
+                SQL_PARAM_INPUT,
+                SQL_C_SS_VECTOR,
+                SQL_SS_VECTOR,
+                buffer_size(3) as SqlULen,
+                0,
+                (&raw mut header).cast(),
+                buffer_size(3) as SqlLen,
+                &mut indicator,
+            )
+        };
+        assert_eq!(bind(), SQL_SUCCESS);
+        set_dimension(h.apd(), 6);
+        set_dimension(h.ipd(), 5);
+        assert_eq!(bind(), SQL_SUCCESS);
+        assert_eq!((dimension(h.apd()), dimension(h.ipd())), (0, 5));
+
+        set_dimension(h.apd(), 7);
+        let rc = unsafe {
+            crate::api::SQLSetDescRec(
+                h.apd(),
+                1,
+                SQL_C_SS_VECTOR,
+                0,
+                buffer_size(3) as SqlLen,
+                0,
+                0,
+                (&raw mut header).cast(),
+                &mut indicator,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(dimension(h.apd()), 0);
+
+        set_dimension(h.ipd(), 8);
+        let rc = unsafe {
+            crate::api::SQLSetDescRec(
+                h.ipd(),
+                1,
+                SQL_SS_VECTOR,
+                0,
+                buffer_size(3) as SqlLen,
+                0,
+                0,
+                (&raw mut header).cast(),
+                &mut indicator,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(dimension(h.ipd()), 8);
+
+        let mut bind_col = || unsafe {
+            crate::api::SQLBindCol(
+                h.stmt,
+                1,
+                SQL_C_SS_VECTOR,
+                (&raw mut header).cast(),
+                buffer_size(3) as SqlLen,
+                &mut indicator,
+            )
+        };
+        assert_eq!(bind_col(), SQL_SUCCESS);
+        set_dimension(h.ard(), 9);
+        assert_eq!(bind_col(), SQL_SUCCESS);
+        assert_eq!(dimension(h.ard()), 0);
     }
 
     #[test]

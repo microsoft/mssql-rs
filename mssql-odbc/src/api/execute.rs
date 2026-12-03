@@ -1183,6 +1183,9 @@ fn stage_execution_claimed(stmt: &StmtHandle) -> Result<ExecutionStaging, SqlRet
     #[cfg(test)]
     tests::after_parameter_snapshot();
 
+    // SAFETY: execution requires the bound buffers to be readable.
+    unsafe { super::exec_common::record_execution_vector_dimensions(stmt, &bound_params, &header) };
+
     let Ok(mut stmt_state) = stmt.inner.lock() else {
         error!("SQLExecute: stmt mutex poisoned");
         return Err(SQL_ERROR);

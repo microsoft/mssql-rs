@@ -51,7 +51,7 @@ use crate::api::get_data::{
 use crate::api::odbc_types::{
     SQL_BIND_BY_COLUMN, SQL_C_BINARY, SQL_C_BIT, SQL_C_CHAR, SQL_C_DEFAULT, SQL_C_DOUBLE,
     SQL_C_FLOAT, SQL_C_GUID, SQL_C_SBIGINT, SQL_C_SLONG, SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET,
-    SQL_C_SSHORT, SQL_C_STINYINT, SQL_C_TINYINT, SQL_C_TYPE_DATE, SQL_C_TYPE_TIME,
+    SQL_C_SS_VECTOR, SQL_C_SSHORT, SQL_C_STINYINT, SQL_C_TINYINT, SQL_C_TYPE_DATE, SQL_C_TYPE_TIME,
     SQL_C_TYPE_TIMESTAMP, SQL_C_UBIGINT, SQL_C_ULONG, SQL_C_USHORT, SQL_C_UTINYINT, SQL_C_WCHAR,
     SQL_ERROR, SQL_FETCH_NEXT, SQL_INVALID_HANDLE, SQL_NO_DATA, SQL_NO_TOTAL, SQL_NULL_DATA,
     SQL_ROW_ERROR, SQL_ROW_NOROW, SQL_ROW_SUCCESS, SQL_ROW_SUCCESS_WITH_INFO, SQL_SUCCESS,
@@ -344,6 +344,7 @@ pub(crate) enum RowIssue {
     Unsupported,
     /// HY000 — a required platform service failed during conversion.
     Internal,
+    Vector(crate::conversion::vector::VectorError),
 }
 
 impl RowIssue {
@@ -363,6 +364,7 @@ impl RowIssue {
             RowIssue::InvalidCharacter => post_diag(stmt_state, ERR_INVALID_CHARACTER_VALUE),
             RowIssue::IndicatorRequired => post_diag(stmt_state, ERR_INDICATOR_REQUIRED),
             RowIssue::Internal => post_diag(stmt_state, ERR_INTERNAL_CONVERSION),
+            RowIssue::Vector(error) => post_diag(stmt_state, error.diag()),
             RowIssue::Unsupported => post_sql_error(
                 stmt_state,
                 SQLSTATE_HYC00,
@@ -1887,6 +1889,7 @@ pub(crate) fn element_stride(target_type: SqlSmallInt, buffer_length: SqlLen) ->
         SQL_C_TYPE_TIMESTAMP => 16,
         SQL_C_SS_TIME2 => 12,
         SQL_C_SS_TIMESTAMPOFFSET => 20,
+        SQL_C_SS_VECTOR => size_of::<crate::api::odbc_types::SqlSsVectorLayout>(),
         // Character and binary: the application sizes the slot.
         _ => buffer_length.max(0) as usize,
     }
@@ -2885,6 +2888,30 @@ unsafe fn deliver_bound(
         unsafe { write_if_some(indicator, SQL_NULL_DATA) };
         return RowOutcome::Success;
     }
+    if let ColumnValues::Vector(value) = value {
+        if !matches!(binding.target_type, SQL_C_SS_VECTOR | SQL_C_BINARY) {
+            return RowOutcome::Error(RowIssue::Restricted);
+        }
+        // SAFETY: the displaced struct and external array belong to this bound row.
+        match unsafe {
+            crate::conversion::vector::write(
+                value,
+                binding.target_type,
+                slot.cast(),
+                binding.buffer_length,
+                octet_length,
+            )
+        } {
+            Ok(()) => {
+                unsafe { clear_stale_null_indicator(indicator, octet_length) };
+                return RowOutcome::Success;
+            }
+            Err(error) => return RowOutcome::Error(RowIssue::Vector(error)),
+        }
+    }
+    if binding.target_type == SQL_C_SS_VECTOR {
+        return RowOutcome::Error(RowIssue::Restricted);
+    }
     if is_typed_c_target(binding.target_type) {
         let converted = unsafe {
             convert_typed_c(value, binding.target_type, slot as SqlPointer, octet_length)
@@ -3179,6 +3206,99 @@ mod tests {
         // Win32/glibc and musl have different native substitution characters.
         let encoded = client_output(1252, true).encoding.encode(text).unwrap();
         encoded.bytes.into_owned()
+    }
+
+    #[test]
+    fn bound_vector_rows_use_struct_stride_and_preserve_null_slots() {
+        use crate::api::odbc_types::SqlSsVectorLayout;
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+        for subtype in [0, 1] {
+            let value = if subtype == 0 {
+                SqlVector::try_from_f32(vec![1.0, -2.0]).unwrap()
+            } else {
+                SqlVector::try_from_f16(vec![1.0, -2.0]).unwrap()
+            };
+            let mut elements = [[99.0f32; 2]; 3];
+            let mut headers = elements.each_mut().map(|data| SqlSsVectorLayout {
+                dimensions: -1,
+                base_type: -1,
+                data: data.as_mut_ptr(),
+            });
+            let mut lengths = [-99; 3];
+            let binding = binding(
+                1,
+                SQL_C_SS_VECTOR,
+                headers.as_mut_ptr().cast(),
+                crate::conversion::vector::buffer_size(2) as SqlLen,
+                lengths.as_mut_ptr(),
+            );
+            for row in 0..3 {
+                assert_eq!(headers[row].data, elements[row].as_mut_ptr());
+                let column = if row == 1 {
+                    ColumnValues::Null
+                } else {
+                    ColumnValues::Vector(value.clone())
+                };
+                assert_eq!(
+                    unsafe { deliver_bound(&binding, row, 0, &column, client_output(1252, false)) },
+                    RowOutcome::Success
+                );
+            }
+            assert_eq!(elements, [[1.0, -2.0], [99.0, 99.0], [1.0, -2.0]]);
+            assert_eq!(
+                lengths,
+                [binding.buffer_length, SQL_NULL_DATA, binding.buffer_length]
+            );
+            assert_eq!(headers[1].dimensions, -1);
+            assert_eq!(headers[0].base_type, subtype);
+            assert_eq!(headers[2].dimensions, 2);
+        }
+    }
+
+    #[test]
+    fn bound_binary_vector_supports_offset_and_output_parameter_delivery() {
+        let value = ColumnValues::Vector(
+            mssql_tds::datatypes::sql_vector::SqlVector::try_from_f16(vec![1.0, -2.0]).unwrap(),
+        );
+        let size = crate::conversion::vector::buffer_size(2);
+        let mut bytes = vec![0xccu8; size * 3 + 1];
+        let mut length_bytes = [0u8; size_of::<SqlLen>() * 3 + 1];
+        let binding = binding(
+            1,
+            SQL_C_BINARY,
+            bytes.as_mut_ptr().cast(),
+            size as SqlLen,
+            length_bytes.as_mut_ptr().cast(),
+        );
+        assert_eq!(
+            unsafe { deliver_bound(&binding, 1, 1, &value, client_output(1252, false)) },
+            RowOutcome::Success
+        );
+        let ptr = unsafe { bytes.as_mut_ptr().add(1 + size).cast() };
+        let result = unsafe { crate::conversion::vector::read(ptr, size as SqlLen) }.unwrap();
+        assert_eq!(result.as_f32(), Some(&[1.0, -2.0][..]));
+        assert!(bytes[..1 + size].iter().all(|byte| *byte == 0xcc));
+        assert_eq!(
+            unsafe {
+                length_bytes
+                    .as_ptr()
+                    .add(1 + size_of::<SqlLen>())
+                    .cast::<SqlLen>()
+                    .read_unaligned()
+            },
+            size as SqlLen
+        );
+        assert_eq!(
+            unsafe { deliver_bound_value(&binding, &value, client_output(1252, false)) },
+            RowOutcome::Success
+        );
+        let result =
+            unsafe { crate::conversion::vector::read(binding.target_value_ptr, size as SqlLen) }
+                .unwrap();
+        assert_eq!(
+            result.base_type,
+            mssql_tds::datatypes::sqldatatypes::VectorBaseType::Float16
+        );
     }
 
     #[test]

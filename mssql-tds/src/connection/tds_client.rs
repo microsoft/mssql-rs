@@ -1612,6 +1612,11 @@ impl TdsClient {
         self.negotiated_settings.session_settings.json_version()
     }
 
+    /// Vector feature version acknowledged by the server, or zero when disabled.
+    pub fn negotiated_vector_version(&self) -> u8 {
+        self.negotiated_settings.vector_version()
+    }
+
     /// Rows affected by the most recently executed statement.
     ///
     /// Returns the row count from the last DONE token that carried the
@@ -12028,7 +12033,10 @@ mod tests {
                         } else {
                             let err = result.expect_err(route);
                             assert!(
-                                matches!(&err, UsageError(message) if message.contains("float16") && message.contains("version")),
+                                matches!(
+                                    &err,
+                                    crate::error::Error::VectorVersionUnsupported { .. }
+                                ),
                                 "{route}: {err}"
                             );
                             assert!(sent.lock().unwrap().is_empty(), "{route}");
@@ -12152,7 +12160,7 @@ mod tests {
                         .await
                         .expect_err(case);
                     assert!(
-                        matches!(&err, UsageError(message) if message.contains("float16") && message.contains("version")),
+                        matches!(&err, crate::error::Error::VectorVersionUnsupported { .. }),
                         "{case}/{route}: {err}"
                     );
                     assert!(sent.lock().unwrap().is_empty(), "{case}/{route}");
@@ -12328,7 +12336,10 @@ mod tests {
             let err = execute_vector_rpc(&mut client, route, param)
                 .await
                 .unwrap_err();
-            assert!(matches!(err, UsageError(_)), "{route}");
+            assert!(
+                matches!(err, crate::error::Error::VectorVersionUnsupported { .. }),
+                "{route}"
+            );
             assert!(client.reconnect_elapsed_for_test.is_none(), "{route}");
             assert!(sent.lock().unwrap().is_empty(), "{route}");
         }
@@ -22101,7 +22112,7 @@ mod tests {
                 .await
                 .expect_err("float16 needs negotiated vector version 2");
             assert!(
-                matches!(&error, UsageError(message) if message.contains("negotiated vector version 2")),
+                matches!(&error, crate::error::Error::VectorVersionUnsupported { .. }),
                 "{ack:?}"
             );
             assert!(sent.lock().unwrap().is_empty(), "{ack:?}");
@@ -22116,7 +22127,7 @@ mod tests {
                 .await
                 .expect_err("a later float16 row must be rejected too");
             assert!(
-                matches!(&error, UsageError(message) if message.contains("negotiated vector version 2")),
+                matches!(&error, crate::error::Error::VectorVersionUnsupported { .. }),
                 "{ack:?}"
             );
         }
