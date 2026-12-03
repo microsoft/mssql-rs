@@ -8222,6 +8222,7 @@ mod extra_connect_tests {
     fn connect_to_all(
         addresses: Vec<SocketAddr>,
         connect_timeout_ms: u64,
+        stop_after: Option<DiagnosticStop>,
     ) -> (Vec<Recorded>, Duration) {
         let log = StageLog::default();
         let waited = tracing::subscriber::with_default(log.clone(), || {
@@ -8230,7 +8231,7 @@ mod extra_connect_tests {
                 .build()
                 .unwrap()
                 .block_on(async {
-                    let diagnosis = Diagnosis::new(None);
+                    let diagnosis = Diagnosis::new(stop_after);
                     let stream = connect_in_order(
                         addresses,
                         "test",
@@ -8276,6 +8277,7 @@ mod extra_connect_tests {
         let (tcp, waited) = connect_to_all(
             vec![closed_port(), used, closed_port(), listening],
             TIMEOUT_MS,
+            None,
         );
 
         assert_eq!(tcp.len(), 4, "{tcp:#?}");
@@ -8293,6 +8295,17 @@ mod extra_connect_tests {
 
     /// However many addresses the resolver gives, at most `MAX_PARALLEL_IPS`
     /// after the one used are tried.
+    /// A diagnostic connection that stops after the handshake does not
+    /// connect to the addresses after the one used.
+    #[test]
+    fn a_tls_stop_makes_no_extra_connects() {
+        let (_used, used) = listener();
+        let (_extra, extra) = listener();
+        let (tcp, _) = connect_to_all(vec![used, extra], 5_000, Some(DiagnosticStop::Tls));
+        assert_eq!(tcp.len(), 1, "{tcp:#?}");
+        let (tcp, _) = connect_to_all(vec![used, extra], 5_000, None);
+        assert_eq!(tcp.len(), 2, "{tcp:#?}");
+    }
     #[test]
     fn the_extra_connects_are_capped() {
         let (_used, used) = listener();
@@ -8300,7 +8313,7 @@ mod extra_connect_tests {
         let mut addresses = vec![used];
         addresses.extend(std::iter::repeat_n(extra, MAX_PARALLEL_IPS + 6));
 
-        let (tcp, _) = connect_to_all(addresses, 5_000);
+        let (tcp, _) = connect_to_all(addresses, 5_000, None);
 
         assert_eq!(tcp.len(), 1 + MAX_PARALLEL_IPS, "{tcp:#?}");
         assert!(tcp.iter().all(|attempt| attempt.closed), "{tcp:#?}");

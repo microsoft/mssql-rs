@@ -43,6 +43,13 @@ pub(crate) struct HandlerFactory {
 }
 
 impl HandlerFactory {
+    /// Whether the login handler took the diagnostic stop before login.
+    pub(crate) fn stopped_before_login(&self) -> bool {
+        self.stop_before_login
+            .as_ref()
+            .is_some_and(|stopped| stopped.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn prelogin_handler(&self) -> PreloginHandler<'_> {
         PreloginHandler { factory: self }
     }
@@ -377,18 +384,12 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
             .inspect_err(|error| {
                 // A routing redirect is not a failed login: the provider
                 // follows it and logs in again there. The stage names where.
+                // Nor is a diagnostic stop before login: LOGIN7 was never sent.
                 if let Error::Redirection { host, port, .. } = error {
                     login_stage.record(connect_stage::REDIRECTED, true);
                     login_stage.record(connect_stage::HOST, host.as_str());
                     login_stage.record(connect_stage::PORT, *port);
-                } else if !self
-                    .factory
-                    .stop_before_login
-                    .as_ref()
-                    .is_some_and(|stopped| stopped.load(Ordering::Relaxed))
-                {
-                    // A diagnostic stop before login is not a failed login:
-                    // LOGIN7 was never sent.
+                } else if !self.factory.stopped_before_login() {
                     connect_stage::record_error(&login_stage, error);
                 }
             })?;

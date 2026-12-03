@@ -141,14 +141,17 @@ impl TlsEngine for NativeTlsEngine {
                 if let Some(cert_path) = params.server_certificate_path {
                     info!("Validating server certificate using: {cert_path:?}",);
 
-                    let peer_cert = stream
+                    let server_cert_der = stream
                         .get_ref()
                         .peer_certificate()
-                        .map_err(crate::error::Error::TlsError)?
-                        .ok_or(crate::error::Error::NoServerCertificate)?;
-
-                    let server_cert_der =
-                        peer_cert.to_der().map_err(crate::error::Error::TlsError)?;
+                        .map_err(crate::error::Error::TlsError)
+                        .and_then(|certificate| {
+                            certificate.ok_or(crate::error::Error::NoServerCertificate)
+                        })
+                        .and_then(|certificate| {
+                            certificate.to_der().map_err(crate::error::Error::TlsError)
+                        })
+                        .inspect_err(|_| certificate_stage.record_unreadable())?;
 
                     // Recorded before the comparison, so a mismatch has it.
                     certificate_stage.record(&server_cert_der);

@@ -1746,6 +1746,11 @@ struct Diagnosis {
     /// Whether the server certificate file could not be read in time or is
     /// not a regular file, so the diagnostic client is not given it.
     server_certificate_unusable: bool,
+    /// The stages of the preliminary attempt made before sqlcmd's own driver,
+    /// and whether it failed: what it saw of the certificate is added to the
+    /// driver's check. Empty without a driver.
+    preliminary: Vec<Step>,
+    preliminary_failed: bool,
 }
 
 /// The largest server certificate file given to the diagnostic client: the
@@ -1916,6 +1921,8 @@ impl Diagnosis {
             status: ExecutionStatus::Completed,
             client_server: String::new(),
             server_certificate_unusable: false,
+            preliminary: Vec::new(),
+            preliminary_failed: false,
         }
     }
 
@@ -2448,6 +2455,8 @@ impl Diagnosis {
                 (Ended::Stopped, Some(group)) => spn_endpoint(target, group),
                 _ => None,
             };
+            self.preliminary = steps.clone();
+            self.preliminary_failed = matches!(ended, Ended::Failed(_));
             Box::pin(self.driver_attempt(driver, target, endpoint)).await;
             // What the preliminary attempt saw of the certificate, which a
             // Strict handshake in its transport records even when it fails
@@ -2458,7 +2467,7 @@ impl Diagnosis {
                 .iter()
                 .position(|c| c.id == CheckId::ConnectionAttempt)
             {
-                self.certificate_from_steps(index, &all, ended);
+                self.certificate_from_preliminary(index);
             }
             return;
         }
@@ -3959,6 +3968,9 @@ impl Diagnosis {
             // The driver reports its result, not the certificate it saw: read
             // the server's certificate with a handshake of our own, over TCP.
             if endpoint.is_some() && !matches!(transport, Some("namedPipe" | "sharedMemory")) {
+                // With Strict encryption the preliminary transport included
+                // the handshake: no second one for what it already saw.
+                self.certificate_from_preliminary(driver_check);
                 self.certificate_attempt(driver_check).await;
             }
             return;
@@ -4321,13 +4333,23 @@ impl Diagnosis {
         .await;
         let steps = self.recorder.steps();
         let all: Vec<&Step> = steps.iter().collect();
-        self.certificate_from_steps(index, &all, &Ended::Connected);
+        self.certificate_from_steps(index, &all, false);
+    }
+
+    /// Adds the certificate the preliminary attempt (made before sqlcmd's own
+    /// driver) recorded to the driver's connection attempt check, `index`.
+    fn certificate_from_preliminary(&mut self, index: usize) {
+        let steps = std::mem::take(&mut self.preliminary);
+        let all: Vec<&Step> = steps.iter().collect();
+        self.certificate_from_steps(index, &all, self.preliminary_failed);
+        self.preliminary = steps;
     }
 
     /// Adds the certificate the diagnostic client's handshake recorded (`all`)
     /// to the driver's connection attempt check, `index`, when the check has
     /// none: the driver's result stays authoritative, and no login is made.
-    fn certificate_from_steps(&mut self, index: usize, all: &[&Step], ended: &Ended) {
+    /// `failed` is whether the attempt `all` comes from failed.
+    fn certificate_from_steps(&mut self, index: usize, all: &[&Step], failed: bool) {
         // After a redirect the evidence is the backend's: the preliminary
         // attempt's certificate is the gateway's.
         if self.checks[index].field("certificateValidity").is_some()
@@ -4337,7 +4359,7 @@ impl Diagnosis {
         }
         let from = transports(all).last().and_then(Transport::started);
         let mut check = self.checks[index].clone();
-        if self.certificate_evidence(&mut check, all, from, ended) {
+        if self.certificate_evidence(&mut check, all, from, failed) {
             self.checks[index] = check;
             self.limitation_text(LocalizedText::new(
                 "diagnose.limitation.certificate_before_login",
@@ -4405,8 +4427,9 @@ impl Diagnosis {
     /// thread that runs the attempt: a pipe nobody writes to, or a share that
     /// does not answer, would stop it from seeing the time limit or a cancel.
     /// The file is read here first, off that thread and within the time
-    /// limit, and the client is given it only if that works. A file that does
-    /// not exist is given to it, to report as the client does.
+    /// limit, and the client is given it only if that works and it is at most
+    /// [`MAX_SERVER_CERTIFICATE_FILE`] bytes. A file that does not exist, or a
+    /// directory, is given to it, to report at once as the client does.
     async fn check_server_certificate_file(&mut self) {
         let Some(path) = self.request.server_certificate.clone() else {
             return;
@@ -5100,13 +5123,13 @@ impl Diagnosis {
         check: &mut Check,
         all: &[&Step],
         from: Option<Instant>,
-        ended: &Ended,
+        failed: bool,
     ) -> bool {
         // Only the connection the attempt ended on: after a routing redirect,
         // the gateway's certificate is not the backend's, and when the client
         // stopped following redirects, no connection was made to the last
         // target at all.
-        let redirected_until = last_redirect_end(all);
+        let redirected_until = last_redirect_end(all.iter().copied());
         let Some(step) = all
             .iter()
             .copied()
@@ -5128,7 +5151,6 @@ impl Diagnosis {
             crate::formatter::json::utc_timestamp_signed(seconds.saturating_mul(1000))
         };
         let date = |seconds: i64| timestamp(seconds).chars().take(10).collect::<String>();
-        let (date_before, date_after) = (date(not_before), date(not_after));
         if let Some(subject) = step.detail(connect_stage::SUBJECT) {
             check.fields.push(Field::identifier(
                 "certificateSubject",
@@ -5161,43 +5183,48 @@ impl Diagnosis {
             .fields
             .push(Field::plain("certificateValidity", validity));
         match validity {
-            "expired" => self.finding(
-                Certainty::Confirmed,
-                CheckId::ConnectionAttempt,
-                LocalizedText::new(
-                    "diagnose.finding.certificate_expired",
-                    format!(
-                        "The server certificate expired on {date_after} by this computer's clock; the clock here may differ from the server's."
+            "expired" => {
+                let date_after = date(not_after);
+                self.finding(
+                    Certainty::Confirmed,
+                    CheckId::ConnectionAttempt,
+                    LocalizedText::new(
+                        "diagnose.finding.certificate_expired",
+                        format!(
+                            "The server certificate expired on {date_after} by this computer's clock; the clock here may differ from the server's."
+                        ),
+                        vec![("date", date_after)],
                     ),
-                    vec![("date", date_after.clone())],
-                ),
-            ),
-            "notYetValid" => self.finding(
-                Certainty::Confirmed,
-                CheckId::ConnectionAttempt,
-                LocalizedText::new(
-                    "diagnose.finding.certificate_not_yet_valid",
-                    format!(
-                        "The server certificate is not valid before {date_before} by this computer's clock; the clock here may differ from the server's."
+                )
+            }
+            "notYetValid" => {
+                let date_before = date(not_before);
+                self.finding(
+                    Certainty::Confirmed,
+                    CheckId::ConnectionAttempt,
+                    LocalizedText::new(
+                        "diagnose.finding.certificate_not_yet_valid",
+                        format!(
+                            "The server certificate is not valid before {date_before} by this computer's clock; the clock here may differ from the server's."
+                        ),
+                        vec![("date", date_before)],
                     ),
-                    vec![("date", date_before.clone())],
-                ),
-            ),
+                )
+            }
             _ => {
                 let days = (not_after - now) / 86_400;
                 check
                     .fields
                     .push(Field::plain("certificateExpiresInDays", days.to_string()));
                 if days <= CERTIFICATE_EXPIRY_WARNING_DAYS {
+                    let date_after = date(not_after);
                     self.finding(
                         Certainty::Informational,
                         CheckId::ConnectionAttempt,
                         LocalizedText::new(
                             "diagnose.finding.certificate_expires_soon",
-                            format!(
-                                "The server certificate expires on {date_after}, in {days} d."
-                            ),
-                            vec![("days", days.to_string()), ("date", date_after.clone())],
+                            format!("The server certificate expires on {date_after}, in {days} d."),
+                            vec![("days", days.to_string()), ("date", date_after)],
                         ),
                     );
                 }
@@ -5230,7 +5257,7 @@ impl Diagnosis {
         // Accepted without validation is only a fact if the handshake
         // completed: a pinned certificate that does not match, or a
         // certificate the stack went on to reject, did not connect.
-        let handshake_completed = !matches!(ended, Ended::Failed(_))
+        let handshake_completed = !failed
             || !all.iter().any(|s| {
                 matches!(s.stage, Stage::Prelogin | Stage::Tls)
                     && s.ok == Some(false)
@@ -5287,7 +5314,7 @@ impl Diagnosis {
         // transport tried, over TCP, whichever of its addresses answered. When
         // the client stopped following redirects, no transport was tried
         // there, and the last one is the previous hop's.
-        let redirected_until = last_redirect_end(all);
+        let redirected_until = last_redirect_end(all.iter().copied());
         let Some(result) = last
             .filter(|transport| transport.is_tcp())
             .filter(|transport| {
@@ -5360,7 +5387,8 @@ impl Diagnosis {
             check.fields.push(Field::plain("redirected", "true"));
             self.redirect_evidence(&mut check, all, last);
         }
-        let has_certificate = self.certificate_evidence(&mut check, all, from, ended);
+        let has_certificate =
+            self.certificate_evidence(&mut check, all, from, matches!(ended, Ended::Failed(_)));
         // Without a prefix, the protocol order may end on a pipe.
         if let Some(last) = last
             && target.protocol == Protocol::Default
@@ -6248,7 +6276,7 @@ fn failed_stage(steps: &[Step], timed_out: bool) -> Option<Stage> {
 /// gateway's connection), so the phases are those of the connection the
 /// client made where it was sent. True when there was such a redirect.
 fn followed_redirect(steps: &mut Vec<Step>) -> bool {
-    let Some(redirect) = last_redirect_end(&steps.iter().collect::<Vec<_>>()) else {
+    let Some(redirect) = last_redirect_end(steps.iter()) else {
         return false;
     };
     steps.retain(|s| s.started > redirect);
@@ -6262,10 +6290,9 @@ fn is_redirected_login(step: &Step) -> bool {
 
 /// When the latest redirected login ended: nothing before it is on the
 /// connection the attempt ended on.
-fn last_redirect_end(steps: &[&Step]) -> Option<Instant> {
+fn last_redirect_end<'a>(steps: impl IntoIterator<Item = &'a Step>) -> Option<Instant> {
     steps
-        .iter()
-        .copied()
+        .into_iter()
         .filter(|s| is_redirected_login(s))
         .map(|s| s.ended)
         .max()
@@ -15618,6 +15645,86 @@ pub(crate) mod tests {
         );
     }
 
+    /// With Strict encryption the preliminary transport included the
+    /// handshake: after a driver success the certificate it saw is added to the
+    /// driver's check and no second handshake is made for it.
+    #[test]
+    fn a_strict_driver_success_reuses_the_preliminary_certificate() {
+        let now = unix_ms_now() / 1000;
+        let (not_before, not_after) =
+            ((now - 86_400).to_string(), (now + 86_400 * 100).to_string());
+        let server = EntraServer::start();
+        let port = server.port.to_string();
+        let stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "127.0.0.1"), (cs::ADDRESSES, "127.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                5,
+                &[
+                    (cs::ADDRESS, "127.0.0.1"),
+                    (cs::PORT, port.as_str()),
+                    (cs::INCLUDES_TLS, "true"),
+                ],
+            )
+            .add(
+                Stage::Certificate,
+                Some(true),
+                4,
+                4,
+                &[
+                    (cs::NOT_BEFORE, not_before.as_str()),
+                    (cs::NOT_AFTER, not_after.as_str()),
+                    (cs::EXPECTED_NAME, "127.0.0.1"),
+                    (cs::NAME_MATCHES, "true"),
+                    (cs::CHAIN_VALIDATED, "true"),
+                    (cs::NAME_VALIDATED, "true"),
+                ],
+            );
+        let mut input = server.request(Depth::SessionValidation, sql_login());
+        input.encrypt = Encrypt::Strict;
+        let (hook, calls) = fake_driver(driver::DriverOutcome {
+            connected: true,
+            row: driver_row("TCP"),
+            ..driver::DriverOutcome::default()
+        });
+        input.driver = Some(hook.clone());
+        let mut diagnosis = Diagnosis::new(input);
+        let target = self::input(&mut diagnosis).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(diagnosis.observe(
+                &target,
+                stages.list,
+                &Ended::Stopped,
+                10,
+                None,
+                Some(hook),
+            ));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let attempt = diagnosis
+            .checks
+            .iter()
+            .find(|c| c.id == CheckId::ConnectionAttempt)
+            .unwrap();
+        assert_eq!(attempt.field("certificateValidity"), Some("valid"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            server.store.blocking_lock().all().len(),
+            0,
+            "no second handshake was made"
+        );
+    }
+
     /// The driver's SPN is the one the data source gave, verbatim, not the
     /// one derived from the endpoint.
     #[test]
@@ -15689,11 +15796,7 @@ pub(crate) mod tests {
                 attempt.fields.push(Field::plain("redirected", "true"));
             }
             diagnosis.checks.push(attempt);
-            diagnosis.certificate_from_steps(
-                0,
-                &stages.list.iter().collect::<Vec<_>>(),
-                &Ended::Connected,
-            );
+            diagnosis.certificate_from_steps(0, &stages.list.iter().collect::<Vec<_>>(), false);
             diagnosis
         };
         let seen = handshake(true, false);
