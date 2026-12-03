@@ -235,4 +235,35 @@ ODBC_TEST_F_MODES(JsonCatalogLiveTest, TypeInfoEqualsServerRowsForJsonAllTypesAn
     }
 }
 
+// Parity deviation 48: measure both default policies, not identical defaults.
+ODBC_TEST_F_MODES(JsonCatalogDefaultLiveTest, DefaultsKeepEachDriversEstablishedVectorPolicy,
+                  kCatalogModes) {
+    const bool native = ComparingNative();
+    const std::string suffix = native ? "100" : "170";
+    Rows expected;
+    ASSERT_NO_FATAL_FAILURE(ServerRows("EXEC sys.sp_columns_" + suffix +
+        " @table_name=N'" + table_ + "', @table_owner=N'dbo', @ODBCVer=3", expected));
+    // The legacy procedure omits the two native JSON columns.
+    ASSERT_EQ(native ? 4u : 6u, expected.size());
+    ASSERT_SQL_OK(SQLColumnsA(stmt_, nullptr, 0,
+        reinterpret_cast<SQLCHAR*>(const_cast<char*>("dbo")), SQL_NTS,
+        reinterpret_cast<SQLCHAR*>(table_.data()), SQL_NTS, nullptr, 0),
+        SQL_HANDLE_STMT, stmt_);
+    Rows actual;
+    ASSERT_NO_FATAL_FAILURE(ReadRows(stmt_, actual));
+    EXPECT_EQ(expected, actual);
+    std::cout << "Default SQLColumns matches sp_columns_" << suffix << std::endl;
+
+    expected.clear();
+    ASSERT_NO_FATAL_FAILURE(ServerRows("EXEC sys.sp_datatype_info_" + suffix +
+        " @data_type=-157, @ODBCVer=4", expected));
+    ASSERT_SQL_OK(SQLGetTypeInfoA(stmt_, kSqlSsJson), SQL_HANDLE_STMT, stmt_);
+    actual.clear();
+    ASSERT_NO_FATAL_FAILURE(ReadRows(stmt_, actual));
+    EXPECT_EQ(expected, actual);
+    EXPECT_EQ(native ? 0u : 1u, actual.size());
+    std::cout << "Default SQLGetTypeInfo(SQL_SS_JSON) rows=" << actual.size()
+              << ", expected procedure sp_datatype_info_" << suffix << std::endl;
+}
+
 } // namespace

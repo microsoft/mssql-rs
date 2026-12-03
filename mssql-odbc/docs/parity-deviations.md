@@ -1636,3 +1636,25 @@ msodbcsql build is measured.
     pre-existing behaviour by the change author for
     [AB#50903](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50903);
     maintainer sign-off is pending review.
+
+48. **Default connections can expose modern JSON/VECTOR catalog metadata.**
+    This driver preserves the TDS client's existing VECTOR-on request.
+    When the server acknowledges VECTOR, `SQLColumns` and `SQLGetTypeInfo`
+    select `sp_columns_170` and `sp_datatype_info_170`, including native-type
+    rows. JSON acknowledgement alone is not sufficient. msodbcsql defaults
+    VECTOR off (`Sql/Ntdbms/sqlncli/odbc/sqlcconn.cpp:3289`) and selects `_170`
+    only after VECTOR acknowledgement (`sqlcdd.cpp:1643`, `:2196`), so its
+    default connection uses `_100` even on a JSON-capable server; that legacy
+    columns procedure omits native JSON columns. Sources:
+    `feature/JsonFeature` at `f112bcf703ff64cd2e46c9bee606e50289980ea5`.
+
+    Preserving the established Rust VECTOR default avoids changing the
+    connection contract as a side effect of catalog discovery. The
+    `VectorTypeSupport` keyword is still ignored by this driver; implementing
+    that option remains [AB#48326](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48326).
+    `DefaultsKeepEachDriversEstablishedVectorPolicy` compares each driver's
+    rows with its expected server procedure rather than skipping the native
+    leg. This is not a claim that the default catalog rows match between
+    drivers. Retained by the change author for
+    [AB#50722](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50722);
+    maintainer sign-off is pending review.
