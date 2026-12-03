@@ -331,7 +331,7 @@ fn sql_get_data_operation(
             row.values
                 .get(col_index - 1)
                 .and_then(Option::as_ref)
-                .filter(|value| !matches!(value, ColumnValues::Null))
+                .filter(|value| !matches!(value, ColumnValues::Null | ColumnValues::Vector(_)))
                 .map(|value| {
                     (
                         binary_length(value),
@@ -7463,6 +7463,50 @@ mod tests {
     /// the tests around `write_captured_column` all kept passing while this site
     /// silently reopened AB#47537 after #446 landed. Asserts the same contract
     /// on the same shape mssql-python hits.
+    #[test]
+    fn buffered_vector_binary_probe_is_a_buffer_size_error_and_retains_value() {
+        use crate::conversion::vector::buffer_size;
+        let h = TestHandles::with_env_dbc_stmt();
+        let value =
+            mssql_tds::datatypes::sql_vector::SqlVector::try_from_f16(vec![1.0, -2.0]).unwrap();
+        stmt_with_buffered_values(&h, vec![ColumnValues::Vector(value)]);
+        let mut indicator: SqlLen = -7;
+        let rc = unsafe {
+            sql_get_data(
+                h.stmt,
+                1,
+                SQL_C_BINARY,
+                std::ptr::null_mut(),
+                0,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_ERROR);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_VECTOR_BUFFER_SIZE,
+        );
+
+        let mut bytes = vec![0u8; buffer_size(2)];
+        let rc = unsafe {
+            sql_get_data(
+                h.stmt,
+                1,
+                SQL_C_BINARY,
+                bytes.as_mut_ptr().cast(),
+                bytes.len() as SqlLen,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(indicator, buffer_size(2) as SqlLen);
+        let result =
+            unsafe { crate::conversion::vector::read(bytes.as_mut_ptr().cast(), indicator) }
+                .unwrap();
+        assert_eq!(result.as_f32(), Some(&[1.0, -2.0][..]));
+    }
+
     #[test]
     fn buffered_binary_probe_reports_truncation_and_leaves_value_resident() {
         let h = TestHandles::with_env_dbc_stmt();

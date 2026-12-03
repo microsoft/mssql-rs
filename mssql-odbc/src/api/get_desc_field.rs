@@ -278,16 +278,13 @@ fn sql_get_desc_field_w_safe(
                 // size, missing record returns SQL_NO_DATA_FOUND).
                 return SQL_NO_DATA;
             };
-            if field == crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION
-                && record.concise_type != crate::api::odbc_types::SQL_SS_VECTOR
-            {
-                post_diag(&mut state, ERR_INVALID_DESCRIPTOR_FIELD);
-                return SQL_ERROR;
-            }
             match record_field_value(record, field) {
                 Some(v) => v,
                 None => {
-                    debug_assert!(false, "classify_field/record_field_value out of sync");
+                    debug_assert!(
+                        field == crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION,
+                        "classify_field/record_field_value out of sync"
+                    );
                     post_diag(&mut state, ERR_INVALID_DESCRIPTOR_FIELD);
                     return SQL_ERROR;
                 }
@@ -455,11 +452,14 @@ fn header_field_value(header: &DescHeader, field: SqlUSmallInt) -> Option<FieldV
     Some(value)
 }
 
-/// Maps a record field to its stored value. Returns `None` only if out of
-/// sync with [`classify_field`].
+/// Maps a record field to its stored value. Returns `None` if out of sync with
+/// [`classify_field`], or for the vector dimension of a non-vector record.
 fn record_field_value(record: &DescRecord, field: SqlUSmallInt) -> Option<FieldValue> {
     let value = match field {
         crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION => {
+            if record.concise_type != crate::api::odbc_types::SQL_SS_VECTOR {
+                return None;
+            }
             let dimensions = record
                 .length
                 .saturating_sub(size_of::<crate::api::odbc_types::SqlSsVectorLayout>())
@@ -597,8 +597,9 @@ mod tests {
 
     use super::*;
     use crate::api::odbc_types::{
-        SQL_C_NUMERIC, SQL_DECIMAL, SQL_DESC_ALLOC_AUTO, SQL_INVALID_HANDLE, SQL_NULL_HANDLE,
-        SQL_NULLABLE, SQL_PARAM_INPUT, SQL_UNNAMED,
+        SQL_C_CHAR, SQL_C_NUMERIC, SQL_DECIMAL, SQL_DESC_ALLOC_AUTO, SQL_INVALID_HANDLE,
+        SQL_NULL_DATA, SQL_NULL_HANDLE, SQL_NULLABLE, SQL_PARAM_INPUT, SQL_UNNAMED, SQL_VARCHAR,
+        SqlLen,
     };
     use crate::api::set_desc_field::sql_set_desc_field_w;
     use crate::error::diag::DiagRecord;
@@ -966,6 +967,54 @@ mod tests {
         };
         assert_eq!(ret, SQL_SUCCESS);
         assert_eq!(nullable, SQL_NULLABLE);
+    }
+
+    #[test]
+    fn vector_dimension_rejects_non_vector_records_on_both_paths() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let read = |record| {
+            let mut value: SqlSmallInt = -1;
+            unsafe {
+                sql_get_desc_field_w(
+                    h.ipd(),
+                    record,
+                    crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                    (&mut value as *mut SqlSmallInt).cast(),
+                    0,
+                    ptr::null_mut(),
+                )
+            }
+        };
+        let mut ind: SqlLen = SQL_NULL_DATA;
+        unsafe {
+            crate::api::SQLBindParameter(
+                h.stmt,
+                1,
+                SQL_PARAM_INPUT,
+                SQL_C_CHAR,
+                SQL_VARCHAR,
+                10,
+                0,
+                ptr::null_mut(),
+                0,
+                &mut ind,
+            )
+        };
+        assert_eq!(read(1), SQL_ERROR);
+
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.vendor_attrs.store_param_focus(1);
+            state.tvp_column_bindings.insert(1, vec![None, None]);
+        }
+        assert_eq!(read(2), SQL_ERROR);
+        let desc = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+        let state = desc.inner.lock().unwrap();
+        assert_eq!(
+            state.diag_records[0].sql_state,
+            ERR_INVALID_DESCRIPTOR_FIELD.state
+        );
     }
 
     #[test]

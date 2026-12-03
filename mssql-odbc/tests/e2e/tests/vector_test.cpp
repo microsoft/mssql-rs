@@ -39,6 +39,20 @@ protected:
 };
 
 TEST_F(VectorTest, NativeRoundTripBothBaseTypesAndBinaryDelivery) {
+    {
+        auto probe = ODBCTestUtils::ToSqlTStr(
+            "SELECT COUNT(*) FROM sys.types WHERE name = N'vector' AND is_user_defined = 0");
+        ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(probe.c_str()), SQL_NTS),
+                      SQL_HANDLE_STMT, stmt_);
+        SQLINTEGER supported = 0;
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &supported, 0, nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        if (supported == 0) {
+            GTEST_SKIP() << "Server does not provide the native vector type";
+        }
+    }
     for (SQLINTEGER base : {0, 1}) {
         SCOPED_TRACE(base);
         std::array<float, 3> input = {1.0f, -2.0f, 3.5f};

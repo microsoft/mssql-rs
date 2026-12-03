@@ -801,7 +801,11 @@ pub(crate) fn post_tds_error_with_info(
         cause = source;
     }
     if matches!(cause, TdsError::VectorVersionUnsupported { .. }) {
-        post_diag(state, ERR_VECTOR_VERSION);
+        if std::ptr::eq(cause, err) {
+            post_diag(state, ERR_VECTOR_VERSION);
+        } else {
+            post_sql_error(state, ERR_VECTOR_VERSION.state, 0, err.to_string());
+        }
         post_tds_info_messages(state, additional_info_messages);
         return;
     }
@@ -920,6 +924,22 @@ mod tests {
         assert_eq!(state.records.len(), 1);
         assert_eq!(state.records[0].sql_state, ERR_VECTOR_VERSION.state);
         assert!(state.records[0].message.ends_with(ERR_VECTOR_VERSION.text));
+
+        let mut state = FakeState::default();
+        let error = TdsError::TvpCellSerialization {
+            parameter: mssql_tds::error::TvpParameterRef::OdbcOrdinal(1),
+            row: 2,
+            column: 3,
+            source: Box::new(TdsError::VectorVersionUnsupported { version: 1 }),
+        };
+        post_tds_error(&mut state, &error, SQLSTATE_HY000);
+        assert_eq!(state.records.len(), 1);
+        assert_eq!(state.records[0].sql_state, ERR_VECTOR_VERSION.state);
+        assert!(
+            state.records[0]
+                .message
+                .contains("ODBC ordinal 1, row 2, column 3")
+        );
     }
 
     #[test]
