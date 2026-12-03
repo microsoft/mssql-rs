@@ -79,6 +79,30 @@ def test_pool_requires_owner_loop_and_terminal_close_cannot_reopen():
         assert error.value.pool_reason == "Closed"
     asyncio.run(lifecycle())
 
+def test_shutdown_during_timeout_conversion_reports_closed():
+    async def run():
+        manager = pool()
+        shutdown = None
+
+        class Timeout:
+            def __float__(self):
+                nonlocal shutdown
+                shutdown = manager.aclose()
+                return 1.0
+
+        with pytest.raises(core.InterfaceError) as error:
+            await core.PyAsyncConnection.connect(
+                {
+                    "server": "127.0.0.1,1",
+                    "user_name": "test-user",
+                    "password": "test-password",
+                },
+                pool=manager, acquire_timeout=Timeout()
+            )
+        assert error.value.pool_reason == "Closed"
+        await shutdown
+    asyncio.run(run())
+
 
 @pytest.mark.parametrize("disabled", [False, True])
 @pytest.mark.parametrize("option", [
@@ -258,11 +282,14 @@ def test_live_reuse_reset_isolation_and_stale_cursor(sql_context):
     ("close", 0), ("clean", 1), ("exception", 0), ("raw-autocommit", 0),
 ])
 def test_live_close_preserves_transaction_intent(sql_context, exit_mode, expected):
+    import sys
+    import warnings
     from uuid import uuid4
 
     async def run():
         table = "pool_boundary_" + uuid4().hex
         setup = await core.PyAsyncConnection.connect(sql_context, autocommit=True)
+        setup.timeout = 5
         try:
             cursor = setup.cursor()
             await cursor.execute(f"CREATE TABLE {table}(n int)", use_prepare=False)
@@ -271,20 +298,21 @@ def test_live_close_preserves_transaction_intent(sql_context, exit_mode, expecte
                 connection = await core.PyAsyncConnection.connect(
                     sql_context, pool=manager, autocommit=exit_mode == "raw-autocommit"
                 )
-                spid = await scalar(connection, "SELECT @@SPID")
-                cursor = connection.cursor()
-                prefix = "BEGIN TRANSACTION; " if exit_mode == "raw-autocommit" else ""
-                await cursor.execute(
-                    prefix + f"INSERT INTO {table} VALUES (1); SELECT 7",
-                    use_prepare=False,
-                )
-                if exit_mode == "clean":
-                    await connection.__aexit__(None, None, None)
-                elif exit_mode == "exception":
-                    error = ValueError("primary")
-                    await connection.__aexit__(ValueError, error, None)
-                else:
-                    await connection.close()
+                async with connection:
+                    spid = await scalar(connection, "SELECT @@SPID")
+                    cursor = connection.cursor()
+                    prefix = "BEGIN TRANSACTION; " if exit_mode == "raw-autocommit" else ""
+                    await cursor.execute(
+                        prefix + f"INSERT INTO {table} VALUES (1); SELECT 7",
+                        use_prepare=False,
+                    )
+                    if exit_mode == "clean":
+                        await connection.__aexit__(None, None, None)
+                    elif exit_mode == "exception":
+                        error = ValueError("primary")
+                        await connection.__aexit__(ValueError, error, None)
+                    else:
+                        await connection.close()
                 next_connection = await core.PyAsyncConnection.connect(
                     sql_context, pool=manager, autocommit=True
                 )
@@ -297,10 +325,21 @@ def test_live_close_preserves_transaction_intent(sql_context, exit_mode, expecte
                 finally:
                     await next_connection.close()
         finally:
-            cursor = setup.cursor()
-            await cursor.execute(f"DROP TABLE IF EXISTS {table}", use_prepare=False)
-            await cursor.close()
-            await setup.close()
+            primary = sys.exc_info()[1]
+            try:
+                cursor = setup.cursor()
+                try:
+                    await cursor.execute(f"DROP TABLE IF EXISTS {table}", use_prepare=False)
+                finally:
+                    await cursor.close()
+            except Exception as cleanup_error:
+                if primary is None:
+                    raise
+                warnings.warn(
+                    f"Test table cleanup failed: {cleanup_error}", RuntimeWarning
+                )
+            finally:
+                await setup.__aexit__(*sys.exc_info())
     asyncio.run(run())
 
 
@@ -342,19 +381,38 @@ def test_live_queue_timeout_cancellation_and_no_bypass(sql_context):
     ("READ UNCOMMITTED", 1), ("READ COMMITTED", 2), ("REPEATABLE READ", 3),
     ("SERIALIZABLE", 4), ("SNAPSHOT", 5),
 ])
-def test_live_fresh_and_reused_requested_isolation(sql_context, level, expected):
+@pytest.mark.parametrize("autocommit", [False, True])
+@pytest.mark.parametrize("pooled", [False, True])
+def test_live_fresh_and_reused_requested_isolation(
+    sql_context, level, expected, autocommit, pooled
+):
     async def run():
+        if level == "SNAPSHOT" and not autocommit:
+            inspection = await core.PyAsyncConnection.connect(
+                sql_context, autocommit=True
+            )
+            try:
+                enabled = await scalar(
+                    inspection,
+                    "SELECT snapshot_isolation_state FROM sys.databases "
+                    "WHERE database_id=DB_ID()",
+                )
+            finally:
+                await inspection.close()
+            if enabled != 1:
+                pytest.skip("Manual SNAPSHOT transactions require ALLOW_SNAPSHOT_ISOLATION")
         async with pool() as manager:
             previous_spid = None
             for _ in range(2):
                 connection = await core.PyAsyncConnection.connect(
-                    sql_context, pool=manager, autocommit=True, isolation_level=level
+                    sql_context, pool=manager if pooled else None,
+                    autocommit=autocommit, isolation_level=level
                 )
                 try:
                     assert connection.timeout == 0
                     connection.timeout = 9
                     spid = await scalar(connection, "SELECT @@SPID")
-                    if previous_spid is not None:
+                    if pooled and previous_spid is not None:
                         assert spid == previous_spid
                     previous_spid = spid
                     assert await scalar(
@@ -362,6 +420,14 @@ def test_live_fresh_and_reused_requested_isolation(sql_context, level, expected)
                         "SELECT CAST(transaction_isolation_level AS int) "
                         "FROM sys.dm_exec_sessions WHERE session_id=@@SPID",
                     ) == expected
+                    if not autocommit:
+                        for finish in (connection.commit, connection.rollback):
+                            await finish()
+                            assert await scalar(
+                                connection,
+                                "SELECT CAST(transaction_isolation_level AS int) "
+                                "FROM sys.dm_exec_sessions WHERE session_id=@@SPID",
+                            ) == expected
                 finally:
                     await connection.close()
     asyncio.run(run())
@@ -400,8 +466,6 @@ def test_live_retained_cursor_and_final_owner_discard_restore_capacity(sql_conte
             await sibling.execute("SELECT 19", use_prepare=False)
             assert (await sibling.fetchone())[0] == 19
             await sibling.close()
-            del cursor, sibling
-            gc.collect()
             replacement = await core.PyAsyncConnection.connect(sql_context, pool=manager)
             await replacement.close()
     asyncio.run(run())

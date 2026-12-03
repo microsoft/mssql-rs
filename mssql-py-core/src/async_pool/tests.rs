@@ -140,6 +140,136 @@ fn closed_pool_error_normalization_allows_attempt_reentry() {
 }
 
 #[test]
+fn shutdown_reentry_is_ordered_before_or_after_connection_publication() {
+    for phase in ["cancelled", "set_result", "failed_result"] {
+        let (client, transport) = tds_client_from_tokens_capturing(vec![done_no_more()]);
+        let factory = Arc::new(Factory {
+            clients: Mutex::new(VecDeque::from([OpenedConnection::new(
+                client,
+                AuthMetadata {
+                    binding: spec().expected_auth().clone(),
+                    expiry: TokenExpiry::NonToken,
+                },
+            )])),
+            calls: AtomicUsize::new(0),
+        });
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals.set_item("phase", phase).unwrap();
+            globals
+                .set_item("_AsyncPool", py.get_type::<PyAsyncPool>())
+                .unwrap();
+            globals
+                .set_item("InterfaceError", py.get_type::<InterfaceError>())
+                .unwrap();
+            let start = PyCFunction::new_closure(py, None, None, move |args, _| {
+                let pool = args.get_item(0)?.extract::<PyRef<'_, PyAsyncPool>>()?;
+                let delivery = ConnectDelivery::new(Some(pool.inner.register()?), None);
+                let inner = pool.inner.clone();
+                let factory = factory.clone();
+                let future_delivery = delivery.clone();
+                let future = async move {
+                    let lease = acquire(&inner.manager, &factory).await;
+                    let connection = Arc::new(LogicalConnection::from_handle(
+                        ConnHandle::Pooled(Box::new(lease)),
+                        CLOSE_TIMEOUT,
+                    ));
+                    future_delivery.store(connection.clone())?;
+                    Python::attach(|py| {
+                        Py::new(py, PyAsyncConnection::from_logical(connection, None, false))
+                    })
+                };
+                delivery
+                    .bind(args.py(), Box::pin(future))
+                    .map(Bound::unbind)
+            })
+            .unwrap();
+            let pending = PyCFunction::new_closure(py, None, None, move |args, _| {
+                let pool = args.get_item(0)?.extract::<PyRef<'_, PyAsyncPool>>()?;
+                Ok::<_, PyErr>(pool.inner.lock()?.pending.len())
+            })
+            .unwrap();
+            globals.set_item("start", start).unwrap();
+            globals.set_item("pending", pending).unwrap();
+            py.run(
+                cr"
+import asyncio
+
+async def run():
+    pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5)
+    shutdown = None
+    retained = None
+    class ReentrantFuture(asyncio.Future):
+        def cancelled(self):
+            nonlocal shutdown
+            if phase == 'cancelled' and shutdown is None:
+                assert pending(pool) == 1
+                shutdown = pool.aclose()
+            return super().cancelled()
+
+        def set_result(self, value):
+            nonlocal shutdown, retained
+            assert pending(pool) == 0
+            retained = value
+            shutdown = pool.aclose()
+            if phase == 'failed_result':
+                raise ValueError('publication refused')
+            super().set_result(value)
+
+    loop = asyncio.get_running_loop()
+    create_future = loop.create_future
+    first = True
+    def create():
+        nonlocal first
+        if first:
+            first = False
+            return ReentrantFuture(loop=loop)
+        return create_future()
+    loop.create_future = create
+    try:
+        public = start(pool)
+    finally:
+        loop.create_future = create_future
+    if phase == 'cancelled':
+        try:
+            await asyncio.wait_for(public, 5)
+        except InterfaceError as error:
+            assert error.pool_reason == 'Closed'
+        else:
+            raise AssertionError('Shutdown-winning connect was delivered')
+        assert retained is None
+    elif phase == 'failed_result':
+        try:
+            await asyncio.wait_for(public, 5)
+        except ValueError as error:
+            assert str(error) == 'publication refused'
+        else:
+            raise AssertionError('Publication failure was lost')
+        try:
+            retained.cursor()
+        except Exception as error:
+            assert 'broken' in str(error)
+        else:
+            raise AssertionError('Failed publication retained a usable lease')
+    else:
+        connection = await asyncio.wait_for(public, 5)
+        assert connection is retained
+        await connection.close()
+    await asyncio.wait_for(shutdown, 5)
+    assert pending(pool) == 0
+
+asyncio.run(run())
+",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+        assert_eq!(Arc::strong_count(&transport), 1);
+    }
+}
+
+#[test]
 fn shutdown_budget_includes_synchronous_admission_stop() {
     struct SlowCancellation;
 
@@ -371,6 +501,157 @@ asyncio.run(run())
     });
     assert_eq!(Arc::strong_count(&transport), 1);
     runtime.block_on(manager.shutdown()).unwrap();
+}
+
+#[test]
+fn unexpected_first_token_discards_before_the_next_python_checkout() {
+    let runtime = pyo3_async_runtimes::tokio::get_runtime();
+    for many in [false, true] {
+        let manager = runtime.block_on(async { manager() });
+        let (client, transport) = tds_client_from_tokens_capturing(vec![
+            done_no_more(),
+            mssql_tds::test_client_support::order(),
+            done_no_more(),
+        ]);
+        let (replacement, replacement_transport) =
+            tds_client_from_tokens_capturing(vec![done_no_more()]);
+        let factory = Factory {
+            clients: Mutex::new(
+                [client, replacement]
+                    .into_iter()
+                    .map(|client| {
+                        OpenedConnection::new(
+                            client,
+                            AuthMetadata {
+                                binding: spec().expected_auth().clone(),
+                                expiry: TokenExpiry::NonToken,
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            calls: AtomicUsize::new(0),
+        };
+        let lease = runtime.block_on(acquire(&manager, &factory));
+        let logical = Arc::new(LogicalConnection::from_handle(
+            ConnHandle::Pooled(Box::new(lease)),
+            CLOSE_TIMEOUT,
+        ));
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals.set_item("many", many).unwrap();
+            globals
+                .set_item(
+                    "DatabaseError",
+                    py.get_type::<crate::async_errors::DatabaseError>(),
+                )
+                .unwrap();
+            globals
+                .set_item(
+                    "connection",
+                    Py::new(
+                        py,
+                        PyAsyncConnection::from_logical(logical.clone(), None, true),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            py.run(
+                cr"
+import asyncio
+async def run():
+    cursor = connection.cursor()
+    try:
+        if many:
+            await cursor.executemany('SELECT ?', [(1,)], use_prepare=False)
+        else:
+            await cursor.execute('SELECT 1', use_prepare=False)
+    except DatabaseError as error:
+        assert 'Unexpected token' in str(error), str(error)
+    else:
+        raise AssertionError('Unexpected first token was accepted')
+    await cursor.close()
+    await connection.close()
+asyncio.run(run())
+",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+        assert!(logical.state.must_discard());
+        assert_eq!(Arc::strong_count(&transport), 1);
+        let next = runtime.block_on(acquire(&manager, &factory));
+        assert_eq!(factory.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(Arc::strong_count(&replacement_transport), 2);
+        drop(next);
+        runtime.block_on(manager.shutdown()).unwrap();
+    }
+}
+
+#[test]
+fn closed_python_cursors_release_the_last_parent_without_collection() {
+    let runtime = pyo3_async_runtimes::tokio::get_runtime();
+    let manager = runtime.block_on(async { manager() });
+    let (client, transport) =
+        tds_client_from_tokens_capturing(vec![done_no_more(), done_no_more()]);
+    let (replacement, _) = tds_client_from_tokens_capturing(vec![done_no_more()]);
+    let factory = Factory {
+        clients: Mutex::new(
+            [client, replacement]
+                .into_iter()
+                .map(|client| {
+                    OpenedConnection::new(
+                        client,
+                        AuthMetadata {
+                            binding: spec().expected_auth().clone(),
+                            expiry: TokenExpiry::NonToken,
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        calls: AtomicUsize::new(0),
+    };
+    let lease = runtime.block_on(acquire(&manager, &factory));
+    let logical = Arc::new(LogicalConnection::from_handle(
+        ConnHandle::Pooled(Box::new(lease)),
+        CLOSE_TIMEOUT,
+    ));
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals
+            .set_item(
+                "connection",
+                Py::new(py, PyAsyncConnection::from_logical(logical, None, true)).unwrap(),
+            )
+            .unwrap();
+        py.run(
+            cr"
+import asyncio
+cursor = connection.cursor()
+sibling = connection.cursor()
+del connection
+async def run():
+    await cursor.close()
+    await sibling.execute('SELECT 1', use_prepare=False)
+    await sibling.close()
+asyncio.run(run())
+",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+        assert_eq!(Arc::strong_count(&transport), 1);
+        py.detach(|| {
+            let next = runtime.block_on(acquire(&manager, &factory));
+            assert_eq!(factory.calls.load(Ordering::SeqCst), 2);
+            drop(next);
+            runtime.block_on(manager.shutdown()).unwrap();
+        });
+        assert!(globals.contains("cursor").unwrap());
+        assert!(globals.contains("sibling").unwrap());
+    });
 }
 
 #[test]

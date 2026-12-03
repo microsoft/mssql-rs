@@ -819,6 +819,9 @@ Isolation accepts exactly `READ UNCOMMITTED`, `READ COMMITTED`, `REPEATABLE READ
 Direct connect without new options retains its existing initialization policy.
 A direct per-call acquisition override adds a total-connect deadline without
 changing the login timeout. Explicit direct isolation is applied and drained.
+Implicit transactions inherit the session isolation instead of overriding it
+with READ COMMITTED. Requested isolation therefore survives transaction starts
+and subsequent commit/rollback on direct, fresh pooled and reused connections.
 
 Pooled options go through Rust's private key/spec preparation, not a Python key.
 SQL-password authentication is the only enabled pooled mode. Unsupported fields,
@@ -834,6 +837,11 @@ specification, requested isolation and original deadline. Queue saturation,
 closure and failures after admission never bypass the pool. Acquired handles use
 the existing tracked logical ownership barrier; close preserves its original
 cleanup deadline through native release, and last-owner destruction discards.
+Execute, executemany and fetch/result advancement irreversibly mark pooled
+sessions for discard on non-server errors, even before an open batch is recorded.
+A synchronized SQL-server error alone does not force discard.
+Successful cursor close releases that cursor's logical-parent reference;
+retained closed cursor objects do not keep the last pooled lease borrowed.
 The delivery bridge retains the attempt and lease until publication on the
 owning Python loop; cancelled or failed delivery revokes the undelivered handle.
 Publication owns a discard guard and checks scheduling failures itself, so a
@@ -842,11 +850,22 @@ attempt even if the application retains the pending public future.
 Native work starts after the delivery callbacks are installed. Publication cancels
 the private bridge bookkeeping future before completing the public future, so
 normal loop teardown need not deliver another bookkeeping result.
+Successful publication removes the connect attempt under the same lock that stops
+admission, before calling Python `Future.set_result`. Shutdown winning that lock
+rejects the pending connect; publication winning it makes the connection
+application-owned. Shutdown waits for pooled leases, not connections opened
+directly while disabled at admission. A custom future re-entering
+`aclose()` from `set_result()` cannot cancel that settled attempt. The discard
+guard stays armed until `set_result()` succeeds, so a publication exception still
+revokes the connection and releases its capacity.
 
 Configuration, lifecycle and closed-pool errors use `InterfaceError`; saturation
 and deadlines use `OperationalError`. Pool errors carry `pool_reason` such as
 `WaitQueueFull`, `AcquireTimeout`, `Closed`, or `ShutdownTimeout`. SQL errors retain
 native diagnostics. Python cancellation remains `asyncio.CancelledError`.
+Callback-capable argument conversion finishes before connect registration, so
+shutdown re-entering from conversion reports `Closed`, not caller cancellation.
+Argument-conversion time still consumes the original acquisition budget.
 
 **AB#50009 handoff:** retain the existing connection-string parser and parent
 cursor reference. Wrap this native manager, forward keyword-only options, and

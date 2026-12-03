@@ -188,7 +188,7 @@ impl Drop for FinalizerCompletionGuard {
 #[pyclass]
 pub struct PyAsyncCursor {
     /// Keeps the logical parent alive, but cannot bypass explicit connection close.
-    tds_client: Arc<LogicalConnection>,
+    tds_client: Option<Arc<LogicalConnection>>,
     tracing_dispatch: Option<tracing::Dispatch>,
     prepared_state: Arc<Mutex<PreparedState>>,
     /// Shared with the parent connection for future execute-time transaction handling.
@@ -229,7 +229,7 @@ impl PyAsyncCursor {
         default_query_timeout: u32,
     ) -> Self {
         Self {
-            tds_client,
+            tds_client: Some(tds_client),
             tracing_dispatch,
             prepared_state: Arc::new(Mutex::new(PreparedState::default())),
             autocommit,
@@ -250,9 +250,15 @@ impl PyAsyncCursor {
     }
 
     /// Retain the logical parent for cleanup without giving the finalizer physical ownership.
-    fn cleanup(&self) -> CursorCleanup {
-        CursorCleanup {
-            client: self.tds_client.clone(),
+    fn parent(&self) -> PyResult<&Arc<LogicalConnection>> {
+        self.tds_client
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("Cursor is closed"))
+    }
+
+    fn cleanup(&self) -> PyResult<CursorCleanup> {
+        Ok(CursorCleanup {
+            client: self.parent()?.clone(),
             prepared_state: self.prepared_state.clone(),
             session_state: self.session_state.clone(),
             cursor_id: self.cursor_id,
@@ -261,7 +267,7 @@ impl PyAsyncCursor {
             fetch_state: self.fetch_state.clone(),
             description_state: self.description_state.clone(),
             buffered_results: self.buffered_results.clone(),
-        }
+        })
     }
 
     /// Capture fetch state and parent lifetime before releasing the Python borrow.
@@ -270,7 +276,7 @@ impl PyAsyncCursor {
             return Err(PyRuntimeError::new_err("Cursor is closed"));
         }
         Ok(crate::async_fetch::FetchResources::new(
-            self.tds_client.clone(),
+            self.parent()?.clone(),
             self.tracing_dispatch.clone(),
             self.session_state.clone(),
             self.cursor_id,
@@ -287,7 +293,7 @@ impl PyAsyncCursor {
             return Err(PyRuntimeError::new_err("Cursor is closed"));
         }
         Ok(ExecuteResources::new(
-            self.tds_client.clone(),
+            self.parent()?.clone(),
             self.tracing_dispatch.clone(),
             self.prepared_state.clone(),
             self.autocommit.load(Ordering::Relaxed),
@@ -338,7 +344,13 @@ impl Drop for PyAsyncCursor {
             return;
         }
 
-        let cleanup = self.cleanup();
+        let cleanup = match self.cleanup() {
+            Ok(cleanup) => cleanup,
+            Err(error) => {
+                tracing::error!(%error, "PyAsyncCursor finalizer lost its logical parent");
+                return;
+            }
+        };
         let session_state = self.session_state.clone();
         let claim = match session_state.claim_cursor_close(self.cursor_id) {
             Ok(claim) => claim,
@@ -465,7 +477,7 @@ mod tests {
             tracing_subscriber::Registry::default()
                 .with(OperationStarted(std::sync::Mutex::new(Some(claimed_tx)))),
         ));
-        let connection = cursor.tds_client.clone();
+        let connection = cursor.parent().unwrap().clone();
         let state = cursor.session_state.clone();
         let fetch_state = cursor.fetch_state.clone();
         let runtime = pyo3_async_runtimes::tokio::get_runtime();
@@ -639,13 +651,13 @@ asyncio.run(run())
             let state = cursor.session_state.clone();
             let claim = state.claim_cursor_close(1).unwrap();
             if closed {
-                drop(cursor.tds_client.take_for_close().await.unwrap());
+                drop(cursor.parent().unwrap().take_for_close().await.unwrap());
                 state.mark_closed();
             } else {
                 state.begin_close();
             }
 
-            cursor.cleanup().run(claim).await.unwrap();
+            cursor.cleanup().unwrap().run(claim).await.unwrap();
 
             assert!(!state.is_broken());
             assert!(cursor.closed.load(Ordering::Acquire));
@@ -670,7 +682,7 @@ asyncio.run(run())
                 Some(state.claim_connection_operation().unwrap().0)
             };
 
-            let error = cursor.cleanup().run(claim).await.unwrap_err();
+            let error = cursor.cleanup().unwrap().run(claim).await.unwrap_err();
             Python::attach(|py| {
                 assert!(error.is_instance_of::<crate::async_errors::InterfaceError>(py));
                 assert_eq!(
@@ -685,7 +697,14 @@ asyncio.run(run())
             assert!(!cursor.closed.load(Ordering::Acquire));
             assert!(transport.lock().unwrap().is_empty());
             if let Some(replacement) = replacement {
-                assert!(cursor.tds_client.lock_operation(replacement).await.is_ok());
+                assert!(
+                    cursor
+                        .parent()
+                        .unwrap()
+                        .lock_operation(replacement)
+                        .await
+                        .is_ok()
+                );
                 state.release_operation(replacement);
             } else {
                 assert_eq!(state.lifecycle(), ConnectionLifecycle::Broken);
@@ -766,7 +785,7 @@ asyncio.run(run())
             );
             let claim = state.claim_cursor_close(1).unwrap();
             super::FinalizerCleanup {
-                cleanup: Some(cursor.cleanup()),
+                cleanup: Some(cursor.cleanup().unwrap()),
                 completion_guard: FinalizerCompletionGuard::new(state.clone(), 1),
             }
             .run(claim)
@@ -915,7 +934,7 @@ impl PyAsyncCursor {
     /// cursor is a no-op.
     fn close<'py>(slf: Py<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let (cleanup, cleanup_started, dispatch) = {
-            let cursor = slf.borrow(py);
+            let mut cursor = slf.borrow_mut(py);
             if matches!(
                 cursor.session_state.ensure_open(),
                 Err(ClaimError::Closing | ClaimError::Closed)
@@ -926,19 +945,25 @@ impl PyAsyncCursor {
                     &cursor.buffered_results,
                 );
                 cursor.closed.store(true, Ordering::Release);
+                cursor.tds_client = None;
             }
-            if cursor.closed.load(Ordering::Acquire)
-                || cursor
-                    .cleanup_started
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
+            if cursor.closed.load(Ordering::Acquire) {
+                cursor.tds_client = None;
+                return pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                    Python::attach(|py| Ok(py.None()))
+                });
+            }
+            if cursor
+                .cleanup_started
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
             {
                 return pyo3_async_runtimes::tokio::future_into_py(py, async move {
                     Python::attach(|py| Ok(py.None()))
                 });
             }
             (
-                cursor.cleanup(),
+                cursor.cleanup()?,
                 cursor.cleanup_started.clone(),
                 cursor.tracing_dispatch.clone(),
             )
@@ -949,6 +974,7 @@ impl PyAsyncCursor {
             Err(ClaimError::Closing | ClaimError::Closed) => {
                 cleanup.clear_result_state();
                 cleanup.closed.store(true, Ordering::Release);
+                slf.borrow_mut(py).tds_client = None;
                 return pyo3_async_runtimes::tokio::future_into_py(py, async move {
                     Python::attach(|py| Ok(py.None()))
                 });
@@ -966,7 +992,10 @@ impl PyAsyncCursor {
                 tracing::error!("PyAsyncCursor::close: failed: {error}");
             })?;
             record_result_set_status("closed");
-            Python::attach(|py| Ok(py.None()))
+            Python::attach(|py| {
+                slf.borrow_mut(py).tds_client = None;
+                Ok(py.None())
+            })
         };
         let future = in_cursor_operation_span(future, cursor_id, operation_id, "close", "closing");
         let future = async move {

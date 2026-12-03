@@ -10,6 +10,7 @@ use crate::datatypes::bulk_copy_metadata::BulkCopyColumnMetadata;
 use crate::datatypes::encoder::GenericEncoder;
 use crate::datatypes::row_writer::{DefaultRowWriter, DiscardRowWriter, RowWriter};
 use crate::datatypes::sql_string::SqlString;
+use crate::datatypes::sql_tvp::TVP_END_TOKEN;
 use crate::datatypes::sqldatatypes::TdsDataType;
 use crate::datatypes::sqltypes::SqlType;
 use crate::datatypes::tds_value_serializer::{PLP_NULL, PLP_TERMINATOR, PLP_UNKNOWN_LEN};
@@ -54,6 +55,8 @@ use crate::{
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod streamed_tvp;
 
 /// Prefix for the synthetic parameter names given to positional stored-procedure
 /// parameters when building the `sp_describe_parameter_encryption` request.
@@ -435,7 +438,9 @@ enum ResetAckState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamedParamStatus {
     /// The server still expects a streamed parameter value. Stream its chunks
-    /// next via [`TdsClient::write_streamed_chunk`], then call
+    /// next via [`TdsClient::write_streamed_chunk`], or its rows via
+    /// [`TdsClient::write_streamed_tvp_cells`] when `param_name` is a
+    /// [`RpcParameter::data_at_exec_table`], then call
     /// [`TdsClient::end_streamed_param`] (or
     /// [`TdsClient::end_execute_prepared_param`] for a prepared stream).
     NeedData {
@@ -571,6 +576,9 @@ struct StreamedWriteContext {
     /// Configured timeout reused for each resumed streaming operation.
     timeout_sec: Option<u32>,
     prepared: Option<StreamedPreparedContext>,
+    /// Row position when the open parameter is a table-valued parameter. The
+    /// PLP fields above then describe its open cell, if any.
+    table: Option<Box<streamed_tvp::StreamedTableCursor>>,
 }
 
 #[derive(Debug)]
@@ -1597,6 +1605,13 @@ impl TdsClient {
             .data_classification_version()
     }
 
+    /// Native JSON version enabled for the current physical session.
+    /// `None` means the server omitted the acknowledgement or returned version
+    /// zero. Routing and session recovery replace this with the new login's value.
+    pub fn negotiated_json_version(&self) -> Option<u8> {
+        self.negotiated_settings.session_settings.json_version()
+    }
+
     /// Rows affected by the most recently executed statement.
     ///
     /// Returns the row count from the last DONE token that carried the
@@ -1693,8 +1708,21 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<Duration> {
-        self.check_connection(timeout_sec, cancel_handle, true)
+        self.check_connection(timeout_sec, cancel_handle, true, None)
             .await
+    }
+
+    fn bulk_copy_time_remaining(deadline: Option<Instant>) -> TdsResult<Option<Duration>> {
+        let Some(deadline) = deadline else {
+            return Ok(None);
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now().into_std());
+        if remaining.is_zero() {
+            return Err(crate::error::Error::TimeoutError(
+                crate::error::TimeoutErrorType::String("bulk copy timeout exhausted".to_string()),
+            ));
+        }
+        Ok(Some(remaining))
     }
 
     async fn check_connection(
@@ -1702,7 +1730,9 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
         allow_recovery: bool,
+        operation_deadline: Option<Instant>,
     ) -> TdsResult<Duration> {
+        Self::bulk_copy_time_remaining(operation_deadline)?;
         // Request boundary. `begin_command` misses the cursor RPCs (they never
         // call it) and this misses the transaction ops (they deliberately skip
         // recovery), so the settle lives in both; it is idempotent, so a path
@@ -1761,6 +1791,17 @@ impl TdsClient {
             ));
         }
 
+        // Allocate only after detecting a dead connection, keeping recovery
+        // timing and login state out of the ordinary command future.
+        Box::pin(self.reconnect_for_command(timeout_sec, cancel_handle, operation_deadline)).await
+    }
+
+    async fn reconnect_for_command(
+        &mut self,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+        operation_deadline: Option<Instant>,
+    ) -> TdsResult<Duration> {
         // Use the command timeout as the reconnection budget. If no command
         // timeout is set, fall back to connect_timeout so reconnection is
         // still bounded.
@@ -1775,11 +1816,13 @@ impl TdsClient {
                 Duration::from_secs(connect_timeout as u64)
             }
         };
+        let reconnect_timeout = Self::bulk_copy_time_remaining(operation_deadline)?
+            .map_or(reconnect_timeout, |remaining| {
+                reconnect_timeout.min(remaining)
+            });
 
         let start = Instant::now();
-        // Keep the login/recovery state out of every command's future. Allocate
-        // only after detecting a dead connection, not on the healthy hot path.
-        Box::pin(self.reconnect(reconnect_timeout, cancel_handle)).await?;
+        self.reconnect(reconnect_timeout, cancel_handle).await?;
         Ok(self.admit(start.elapsed()))
     }
 
@@ -2025,7 +2068,7 @@ impl TdsClient {
 
         self.begin_command();
         let reconnect_elapsed = self
-            .check_connection(timeout, cancel, allow_recovery)
+            .check_connection(timeout, cancel, allow_recovery, None)
             .await?;
         // After the request boundary, which puts the mode back to `Abort`.
         self.batch_error_mode = on_error;
@@ -2633,7 +2676,9 @@ impl TdsClient {
     /// This is the additive streaming counterpart to
     /// [`TdsClient::execute_sp_executesql`]. Existing materialized-parameter
     /// callers should continue using that method; this method is for
-    /// [`RpcParameter::data_at_exec`] parameters.
+    /// [`RpcParameter::data_at_exec`] parameters and for table-valued
+    /// parameters built with [`RpcParameter::data_at_exec_table`], whose rows
+    /// are written with [`TdsClient::write_streamed_tvp_cells`].
     ///
     /// Supported streamed types are listed by [`StreamedSqlType`]. Chunks are
     /// raw wire bytes, so the caller owns the encoding: `nvarchar(max)` chunks
@@ -2652,7 +2697,8 @@ impl TdsClient {
     /// after a streamed one are written when it closes.
     ///
     /// Streamed parameters must be named and must use one of the
-    /// [`StreamedSqlType`] variants. Streaming is not supported when Always
+    /// [`StreamedSqlType`] variants or be a streamed table. Streaming is not
+    /// supported when Always
     /// Encrypted is active. Chunk bytes must use the representation required by
     /// the selected variant: XML is UTF-16LE (a BOM is optional and the client
     /// ensures exactly one) and UDT is the opaque CLR-serialized payload.
@@ -2905,6 +2951,7 @@ impl TdsClient {
             null_signaled: false,
             timeout_sec,
             prepared: None,
+            table: streamed_tvp::StreamedTableCursor::open(first),
         }));
 
         Ok(StreamedParamStatus::NeedData {
@@ -2928,8 +2975,12 @@ impl TdsClient {
     /// Empty chunks are ignored: a zero-length PLP chunk header is the value
     /// terminator, so it must never be emitted mid-value.
     ///
+    /// Inside a streamed table, chunks go to the cell opened by
+    /// [`begin_streamed_tvp_cell`](Self::begin_streamed_tvp_cell).
+    ///
     /// # Errors
-    /// Returns a usage error if no streamed parameter is currently open, if the
+    /// Returns a usage error if no streamed parameter is currently open, if a
+    /// streamed table has no cell open, if the
     /// parameter was already marked NULL via
     /// [`write_streamed_null`](Self::write_streamed_null), or if `chunk` is longer
     /// than [`u32::MAX`] bytes (the PLP chunk-length field is 32-bit).
@@ -2937,6 +2988,13 @@ impl TdsClient {
         if matches!(self.streamed_write_state, StreamedWriteState::Idle) {
             return Err(UsageError(
                 "write_streamed_chunk called with no active streamed parameter.".to_string(),
+            ));
+        }
+        if self.streamed_table_without_open_cell() {
+            return Err(UsageError(
+                "write_streamed_chunk requires an open table-valued parameter cell; call \
+                 begin_streamed_tvp_cell first."
+                    .to_string(),
             ));
         }
         if chunk.len() > u32::MAX as usize {
@@ -2966,6 +3024,7 @@ impl TdsClient {
             null_signaled,
             timeout_sec,
             prepared,
+            table,
         } = *ctx;
         self.remaining_request_timeout = timeout_sec.map(|s| Duration::from_secs(u64::from(s)));
 
@@ -2986,6 +3045,7 @@ impl TdsClient {
                     null_signaled,
                     timeout_sec,
                     prepared,
+                    table,
                 }));
             return Err(UsageError(
                 "write_streamed_chunk called after the parameter was marked NULL.".to_string(),
@@ -3008,6 +3068,7 @@ impl TdsClient {
                     null_signaled,
                     timeout_sec,
                     prepared,
+                    table,
                 }));
             return Ok(());
         }
@@ -3037,6 +3098,7 @@ impl TdsClient {
                         null_signaled,
                         timeout_sec,
                         prepared,
+                        table,
                     }));
                 return Ok(());
             }
@@ -3096,6 +3158,7 @@ impl TdsClient {
                         null_signaled: false,
                         timeout_sec,
                         prepared,
+                        table,
                     }));
                 Ok(())
             }
@@ -3407,7 +3470,7 @@ impl TdsClient {
     /// Discards an incomplete write without TLS shutdown, including on later close.
     /// A completed send failure has already marked the transport dead and retains
     /// its recovery policy; interrupting a still-live send disables recovery.
-    fn retire_without_writing(&mut self) {
+    pub(super) fn retire_without_writing(&mut self) {
         if !self.transport.connection_known_dead() {
             self.recovery_context.session_recovery_negotiated = false;
         }
@@ -3430,13 +3493,23 @@ impl TdsClient {
     /// or [`end_execute_prepared_param`](Self::end_execute_prepared_param)
     /// the driver emits `PLP_NULL` instead of an unknown-length opener +
     /// terminator. Mirrors msodbcsql, which writes `VARMAX_LENGTH_NULL` with no
-    /// chunks for a DAE parameter that resolves to NULL.
+    /// chunks for a DAE parameter that resolves to NULL. Inside a streamed
+    /// table it marks the open cell, written when
+    /// [`end_streamed_tvp_cell`](Self::end_streamed_tvp_cell) closes it.
     ///
     /// # Errors
-    /// Returns a usage error if no streamed parameter is currently open, or if
+    /// Returns a usage error if no streamed parameter is currently open, if a
+    /// streamed table has no cell open, or if
     /// value chunks have already been written for this parameter (a value that
     /// has begun streaming cannot become NULL).
     pub fn write_streamed_null(&mut self) -> TdsResult<()> {
+        if self.streamed_table_without_open_cell() {
+            return Err(UsageError(
+                "write_streamed_null requires an open table-valued parameter cell; call \
+                 begin_streamed_tvp_cell first."
+                    .to_string(),
+            ));
+        }
         let ctx = match std::mem::replace(&mut self.streamed_write_state, StreamedWriteState::Idle)
         {
             StreamedWriteState::Active(ctx) => ctx,
@@ -3456,6 +3529,7 @@ impl TdsClient {
             null_signaled: _,
             timeout_sec,
             prepared,
+            table,
         } = *ctx;
 
         if value_opened || xml_bom_state.has_pending_bytes() {
@@ -3472,6 +3546,7 @@ impl TdsClient {
                     null_signaled: false,
                     timeout_sec,
                     prepared,
+                    table,
                 }));
             return Err(UsageError(
                 "write_streamed_null called after value chunks were already written.".to_string(),
@@ -3488,6 +3563,7 @@ impl TdsClient {
             null_signaled: true,
             timeout_sec,
             prepared,
+            table,
         }));
         Ok(())
     }
@@ -3501,6 +3577,10 @@ impl TdsClient {
     /// - if neither (an untouched parameter), the unknown-length opener +
     ///   terminator are written, encoding a present, zero-length value.
     ///
+    /// A streamed table closes with its end-of-rows token instead; it can only
+    /// close between rows, with no cell open, and closing it before any row
+    /// sends an empty table.
+    ///
     /// If more streamed parameters remain, the next one's header is written and
     /// [`StreamedParamStatus::NeedData`] is returned (stream its chunks next).
     /// When the last streamed parameter closes, the RPC message is finalized and
@@ -3510,8 +3590,8 @@ impl TdsClient {
     /// [`end_execute_prepared_param`](Self::end_execute_prepared_param) instead.
     ///
     /// # Errors
-    /// Returns a usage error if no streamed parameter is currently open, or an
-    /// I/O error if sending fails.
+    /// Returns a usage error if no streamed parameter is currently open or a
+    /// streamed table is mid-row, or an I/O error if sending fails.
     pub async fn end_streamed_param(&mut self) -> TdsResult<StreamedParamStatus> {
         self.end_streamed_param_inner(None).await
     }
@@ -3543,6 +3623,17 @@ impl TdsClient {
                     .to_string(),
             ));
         }
+        if let StreamedWriteState::Active(ctx) = &self.streamed_write_state
+            && ctx
+                .table
+                .as_deref()
+                .is_some_and(|table| !table.at_row_boundary())
+        {
+            return Err(UsageError(
+                "A table-valued parameter can only be closed between rows, with no cell open."
+                    .to_string(),
+            ));
+        }
         let ctx = match std::mem::replace(&mut self.streamed_write_state, StreamedWriteState::Idle)
         {
             StreamedWriteState::Active(ctx) => ctx,
@@ -3562,6 +3653,7 @@ impl TdsClient {
             null_signaled,
             timeout_sec,
             prepared,
+            table,
         } = *ctx;
         self.remaining_request_timeout = timeout_sec.map(|s| Duration::from_secs(u64::from(s)));
 
@@ -3571,7 +3663,10 @@ impl TdsClient {
         // streamed one, then either open that one's header or finalize the
         // send. Anything that fails mid-message aborts the whole streamed write.
         let write_outcome = async {
-            if null_signaled {
+            if table.is_some() {
+                // The rows are complete (checked above); end the row set.
+                packet_writer.write_byte_async(TVP_END_TOKEN).await?;
+            } else if null_signaled {
                 // NULL: the length field is PLP_NULL and no chunks/terminator
                 // follow.
                 packet_writer.write_u64_async(PLP_NULL).await?;
@@ -3618,7 +3713,8 @@ impl TdsClient {
                     &encoder,
                 )
                 .await?;
-                return Ok(Some((next_name, next_xml_bom_state)));
+                let next_table = streamed_tvp::StreamedTableCursor::open(next);
+                return Ok(Some((next_name, next_xml_bom_state, next_table)));
             }
             packet_writer.finalize().await?;
             Ok(None)
@@ -3646,7 +3742,7 @@ impl TdsClient {
             write_outcome.and_then(|next| message.check_cancellation().map(|()| next));
         match write_outcome {
             // Another streamed parameter is now open for data.
-            Ok(Some((next_name, xml_bom_state))) => {
+            Ok(Some((next_name, xml_bom_state, table))) => {
                 self.streamed_write_state =
                     StreamedWriteState::Active(Box::new(StreamedWriteContext {
                         message,
@@ -3660,6 +3756,7 @@ impl TdsClient {
                         null_signaled: false,
                         timeout_sec,
                         prepared,
+                        table,
                     }));
                 Ok(StreamedParamStatus::NeedData {
                     param_name: next_name,
@@ -3677,6 +3774,13 @@ impl TdsClient {
                 drop(message);
                 match self.position_on_first_result().await {
                     Ok(result) => Ok(StreamedParamStatus::Complete(result)),
+                    // The server's error tokens were read like any response,
+                    // so the stream is in sync and the session survives, as
+                    // it does for a materialized execute.
+                    Err(e @ crate::error::Error::SqlServerError { .. }) => {
+                        self.abort_pending_prepare_capture();
+                        Err(e)
+                    }
                     Err(e) => {
                         if !self.take_settled_drain_interruption(&e) {
                             self.abort_streamed_write().await;
@@ -3730,14 +3834,45 @@ impl TdsClient {
     /// count changes from triggers on the destination table.
     #[instrument(skip(self, rows), level = "info")]
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) async fn execute_bulk_load_streaming_zerocopy<R>(
         &mut self,
         table_name: String,
         column_metadata: Vec<BulkCopyColumnMetadata>,
         options: BulkCopyOptions,
         timeout_sec: Option<u32>,
+        operation_deadline: Option<Instant>,
         cancel_handle: Option<&CancelHandle>,
         rows: impl Iterator<Item = R>,
+        resolved_mappings: &[ResolvedColumnMapping],
+    ) -> TdsResult<u64>
+    where
+        R: BulkLoadRow,
+    {
+        self.try_execute_bulk_load_streaming_zerocopy(
+            table_name,
+            column_metadata,
+            options,
+            timeout_sec,
+            operation_deadline,
+            cancel_handle,
+            rows.map(Ok),
+            resolved_mappings,
+        )
+        .await
+    }
+
+    #[instrument(skip(self, rows), level = "info")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn try_execute_bulk_load_streaming_zerocopy<R>(
+        &mut self,
+        table_name: String,
+        column_metadata: Vec<BulkCopyColumnMetadata>,
+        options: BulkCopyOptions,
+        timeout_sec: Option<u32>,
+        operation_deadline: Option<Instant>,
+        cancel_handle: Option<&CancelHandle>,
+        rows: impl Iterator<Item = TdsResult<R>>,
         resolved_mappings: &[ResolvedColumnMapping],
     ) -> TdsResult<u64>
     where
@@ -3748,13 +3883,23 @@ impl TdsClient {
         }
 
         self.begin_command();
-        let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
+        let reconnect_elapsed = self
+            .check_connection(timeout_sec, cancel_handle, true, operation_deadline)
+            .await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
         let timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
-        // Store timeout and cancel handle for this operation
+        // Keep the shorter recovery-adjusted budget, if any.
+        let now = tokio::time::Instant::now().into_std();
+        let operation_deadline = operation_deadline.map(|deadline| {
+            request_timeout
+                .and_then(|timeout| now.checked_add(timeout))
+                .map_or(deadline, |request_deadline| deadline.min(request_deadline))
+        });
+        Self::bulk_copy_time_remaining(operation_deadline)?;
+
         self.remaining_request_timeout = request_timeout;
         self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
 
@@ -3795,8 +3940,13 @@ impl TdsClient {
         }
         let insert_bulk_command =
             build_insert_bulk_command(&table_name, &mapped_column_metadata, &options)?;
-        self.send_batch_and_consume_response(insert_bulk_command, timeout_sec, cancel_handle)
-            .await?;
+        self.send_batch_and_consume_response(
+            insert_bulk_command,
+            timeout_sec,
+            operation_deadline,
+            cancel_handle,
+        )
+        .await?;
 
         // STEP 3: Create streaming writer and begin
         let default_collation = self.get_collation();
@@ -3864,6 +4014,7 @@ impl TdsClient {
             timeout_sec,
             cancel_handle,
         );
+        packet_writer.set_operation_deadline(operation_deadline);
 
         let mut writer = StreamingBulkLoadWriter::new(
             &mut packet_writer,
@@ -3887,6 +4038,7 @@ impl TdsClient {
         let write_result: TdsResult<()> = async {
             writer.begin().await?;
             for row in rows {
+                let row = row?;
                 writer.write_row_zerocopy(&row).await?;
             }
             Ok(())
@@ -3919,6 +4071,10 @@ impl TdsClient {
         };
 
         // STEP 5: Drain the server response for error handling and INFO capture.
+        if let Some(deadline) = operation_deadline {
+            self.remaining_request_timeout =
+                Some(deadline.saturating_duration_since(tokio::time::Instant::now().into_std()));
+        }
         // Its returned count is informational only; callers receive the client-side
         // `rows_written` (see the `# Returns` doc and `consume_done_token`).
         self.consume_done_token().await?;
@@ -4014,16 +4170,22 @@ impl TdsClient {
         &mut self,
         sql_command: String,
         timeout_sec: Option<u32>,
+        operation_deadline: Option<Instant>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<u64> {
         let batch = SqlBatch::new(sql_command, &self.execution_context);
         let mut packet_writer =
             batch.create_packet_writer(self.transport.as_writer(), timeout_sec, cancel_handle);
+        packet_writer.set_operation_deadline(operation_deadline);
         let serialize_result = batch.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
         self.finish_send(serialize_result, message).await?;
 
         // Consume the response
+        if let Some(deadline) = operation_deadline {
+            self.remaining_request_timeout =
+                Some(deadline.saturating_duration_since(tokio::time::Instant::now().into_std()));
+        }
         self.consume_done_token().await
     }
 
@@ -9983,6 +10145,7 @@ impl TdsClient {
                 name,
             }),
             options.into(),
+            None,
         )
         .await
     }
@@ -10047,6 +10210,7 @@ impl TdsClient {
                 create_txn_params,
             },
             options.into(),
+            None,
         )
         .await
     }
@@ -10086,15 +10250,24 @@ impl TdsClient {
                 create_txn_params,
             },
             options.into(),
+            None,
         )
         .await
     }
 
-    async fn execute_transaction_request(
+    pub(super) async fn execute_transaction_request(
         &mut self,
         transaction_params: TransactionManagementType,
         options: ExecuteOptions<'_>,
+        operation_deadline: Option<Instant>,
     ) -> TdsResult<()> {
+        if self.command_is_busy() {
+            return Err(UsageError(
+                "Cannot execute a transaction request while another batch is executing."
+                    .to_string(),
+            ));
+        }
+        Self::bulk_copy_time_remaining(operation_deadline)?;
         let ExecuteOptions {
             timeout,
             cancel,
@@ -10106,7 +10279,8 @@ impl TdsClient {
         self.begin_command();
         let reconnect_elapsed = if matches!(transaction_params, TransactionManagementType::Begin(_))
         {
-            self.check_and_reconnect(timeout, cancel).await?
+            self.check_connection(timeout, cancel, true, operation_deadline)
+                .await?
         } else {
             if self.is_connection_dead() {
                 return Err(crate::error::Error::ConnectionClosed(
@@ -10116,7 +10290,8 @@ impl TdsClient {
             Duration::ZERO
         };
         let resolved = Self::deduct_timeout(timeout, reconnect_elapsed).into_timeout()?;
-        self.remaining_request_timeout = resolved.duration();
+        self.remaining_request_timeout =
+            Self::bulk_copy_time_remaining(operation_deadline)?.or(resolved.duration());
         self.cancel_handle = cancel.map(|handle| handle.child_handle());
         let prior_conversion_loss = matches!(
             transaction_params,
@@ -10133,11 +10308,16 @@ impl TdsClient {
                 resolved.seconds(),
                 cancel,
             );
+            packet_writer.set_operation_deadline(operation_deadline);
             let sent = transaction.serialize(&mut packet_writer).await;
             let message = packet_writer.suspend();
             drop(transaction);
             self.finish_send(sent, message).await?;
-            if let Some(start) = send_started {
+            if let Some(deadline) = operation_deadline {
+                self.remaining_request_timeout = Some(
+                    deadline.saturating_duration_since(tokio::time::Instant::now().into_std()),
+                );
+            } else if let Some(start) = send_started {
                 self.update_remaining_timeout(start);
             }
             self.consume_transaction_response().await
@@ -11373,6 +11553,47 @@ mod tests {
     }
 
     #[test]
+    fn json_negotiation_is_replaced_on_session_recovery() {
+        use crate::message::features::jsonfeature::JsonFeature;
+        use crate::message::login::Feature;
+
+        let mut client = create_test_client();
+        assert_eq!(client.negotiated_json_version(), None);
+        for payload in [Some(1), None, Some(1), Some(0)] {
+            let mut settings =
+                crate::handler::handler_factory::create_test_negotiated_settings_internal();
+            if let Some(version) = payload {
+                let mut feature = JsonFeature::default();
+                feature.deserialize(&[version]).unwrap();
+                feature.set_acknowledged(true);
+                settings
+                    .session_settings
+                    .supported_features
+                    .push(Box::new(feature));
+            }
+            client
+                .adopt_recovered_session(
+                    AnyTransport::dynamic(TestTransport::new()),
+                    settings,
+                    ExecutionContext::new(),
+                    Vec::new(),
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(
+                client.negotiated_json_version(),
+                payload.filter(|version| *version != 0)
+            );
+            client.prepare_reset_connection(false);
+            assert_eq!(
+                client.negotiated_json_version(),
+                payload.filter(|version| *version != 0),
+                "a pool reset does not renegotiate the physical session"
+            );
+        }
+    }
+
+    #[test]
     fn session_recovery_wiring_from_negotiated_settings() {
         use crate::message::features::session_recovery::SessionRecoveryFeature;
         use crate::message::login::Feature;
@@ -12056,6 +12277,7 @@ mod tests {
                             "#t".to_string(),
                             columns,
                             BulkCopyOptions::default(),
+                            None,
                             None,
                             None,
                             std::iter::empty::<IntRow>(),
@@ -17386,6 +17608,7 @@ mod tests {
                 BulkCopyOptions::default(),
                 None,
                 None,
+                None,
                 rows.into_iter(),
                 &[],
             )
@@ -17403,7 +17626,12 @@ mod tests {
         use crate::datatypes::bulk_copy_metadata::{SqlDbType, TypeLength};
         use crate::datatypes::sqldatatypes::TdsDataType;
 
-        for phase in ["metadata", "rows", "finalize"] {
+        for (phase, lookahead_ms) in [
+            ("metadata", 800),
+            ("rows", 800),
+            ("finalize", 800),
+            ("finalize", 0),
+        ] {
             let mut transport = TestTransport::with_tokens(vec![done_no_more()]);
             transport.close_should_hang = true;
             transport
@@ -17432,6 +17660,9 @@ mod tests {
                 "finalize" => 1,
                 _ => unreachable!(),
             };
+            let deadline = (lookahead_ms != 0)
+                .then(|| (tokio::time::Instant::now() + Duration::from_secs(1)).into_std());
+            tokio::time::advance(Duration::from_millis(lookahead_ms)).await;
             let started = tokio::time::Instant::now();
             let result = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -17440,6 +17671,7 @@ mod tests {
                     columns,
                     BulkCopyOptions::default(),
                     Some(1),
+                    deadline,
                     None,
                     (0..row_count).map(IntRow),
                     &[],
@@ -17451,7 +17683,11 @@ mod tests {
                 matches!(result, Err(crate::error::Error::TimeoutError(_))),
                 "{phase}"
             );
-            assert_eq!(started.elapsed(), Duration::from_secs(1), "{phase}");
+            assert_eq!(
+                started.elapsed(),
+                Duration::from_millis(1000 - lookahead_ms),
+                "{phase}",
+            );
             assert!(client.is_connection_dead(), "{phase}");
             assert_eq!(
                 attentions.load(std::sync::atomic::Ordering::SeqCst),
@@ -17495,6 +17731,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bulk_load_source_error_aborts_before_finish_without_resuming_source() {
+        use crate::datatypes::bulk_copy_metadata::{SqlDbType, TypeLength};
+        use crate::datatypes::sqldatatypes::TdsDataType;
+
+        let transport = TestTransport::with_tokens(vec![done_no_more(), done_no_more()]);
+        let attentions = Arc::clone(&transport.attentions);
+        let mut client = create_test_client_with_transport(transport);
+        let columns = vec![
+            BulkCopyColumnMetadata::new("id", SqlDbType::Int, TdsDataType::Int4 as u8)
+                .with_length(4, TypeLength::Fixed(4)),
+        ];
+        let mut calls = 0;
+        let rows = std::iter::from_fn(|| {
+            calls += 1;
+            match calls {
+                1 => Some(Ok(IntRow(1))),
+                2 => Some(Err(UsageError("source failed".into()))),
+                _ => panic!("source resumed after failure"),
+            }
+        });
+        let error = client
+            .try_execute_bulk_load_streaming_zerocopy(
+                "#source_error".into(),
+                columns,
+                BulkCopyOptions::default(),
+                Some(1),
+                None,
+                None,
+                rows,
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, UsageError(message) if message == "source failed"));
+        assert_eq!(calls, 2);
+        assert_eq!(attentions.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!client.is_connection_dead());
+        client.execute("SELECT 1".to_string(), ()).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn bulk_load_row_error_at_clean_packet_boundary_preserves_reuse() {
         use crate::datatypes::bulk_copy_metadata::{SqlDbType, TypeLength};
         use crate::datatypes::sqldatatypes::TdsDataType;
@@ -17516,6 +17793,7 @@ mod tests {
                 columns,
                 BulkCopyOptions::default(),
                 Some(1),
+                None,
                 None,
                 [IntRow(1)].into_iter(),
                 &[],
@@ -18105,6 +18383,48 @@ mod tests {
         assert!(matches!(
             recovered,
             Err(crate::error::Error::SessionRecoveryFailed { attempts: 3, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn bulk_load_recovery_uses_remaining_lookahead_budget() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = create_test_client();
+        client.transport.close_transport().await.unwrap();
+        client.recovery_context.session_recovery_negotiated = true;
+        let context = client.recovery_context.client_context.as_mut().unwrap();
+        context
+            .prepare_datasource(&format!("tcp:{},{}", address.ip(), address.port()))
+            .unwrap();
+        context.connect_retry_count = 1;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        // Keep the accepted socket open without responding to PRELOGIN.
+        let server = async {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::time::timeout(Duration::from_millis(750), async {
+            tokio::select! {
+                result = client.check_connection(Some(1), None, true, Some(deadline)) => result,
+                _ = server => unreachable!(),
+            }
+        })
+        .await
+        .expect("recovery must finish within the remaining subsecond budget");
+        assert!(matches!(
+            result,
+            Err(crate::error::Error::SessionRecoveryFailed { attempts: 1, .. })
+        ));
+        assert!(Instant::now() >= deadline);
+
+        assert!(matches!(
+            client
+                .check_connection(Some(1), None, true, Some(deadline))
+                .await,
+            Err(crate::error::Error::TimeoutError(_))
         ));
     }
 
@@ -24078,6 +24398,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bulk_transaction_requests_use_subsecond_response_deadline() {
+        let transport = TestTransport::with_tokens(vec![done_no_more(), done_no_more()]);
+        let timeouts = Arc::clone(&transport.receive_timeouts);
+        let mut client = create_test_client_with_transport(transport);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        for request in [
+            TransactionManagementType::Begin(CreateTxnParams {
+                level: TransactionIsolationLevel::ReadCommitted,
+                name: None,
+            }),
+            TransactionManagementType::Commit {
+                name: None,
+                create_txn_params: None,
+            },
+        ] {
+            client
+                .execute_transaction_request(request, ().into(), Some(deadline))
+                .await
+                .unwrap();
+        }
+        let timeouts = timeouts.lock().unwrap();
+        assert_eq!(timeouts.len(), 2);
+        assert!(
+            timeouts.iter().all(|timeout| timeout
+                .is_some_and(|remaining| remaining > Duration::ZERO
+                    && remaining <= Duration::from_millis(200)))
+        );
+    }
+
+    #[tokio::test]
     async fn transaction_options_bound_reads_without_leaking_into_later_requests() {
         let transport =
             TestTransport::with_tokens(vec![done_no_more(), done_no_more(), done_no_more()]);
@@ -27464,6 +27814,7 @@ mod tests {
     }
 
     mod request_text;
+    mod streamed_tvp;
 }
 
 #[cfg(test)]

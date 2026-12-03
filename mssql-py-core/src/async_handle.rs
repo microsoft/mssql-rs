@@ -96,6 +96,13 @@ impl LogicalConnection {
         }
     }
 
+    /// An error before the first result can leave unread tokens without an open batch.
+    pub(crate) fn discard_on_error(&self, error: &Error) {
+        if !matches!(error, Error::SqlServerError { .. }) {
+            self.state.mark_for_discard();
+        }
+    }
+
     /// Only used before Python delivery, when no application operation can hold access.
     pub(crate) fn discard_undelivered(&self) {
         self.state.mark_broken();

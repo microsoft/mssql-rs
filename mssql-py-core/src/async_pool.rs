@@ -129,6 +129,7 @@ impl ConnectionPublication {
             target.call_method1("set_exception", (error.value(py),))?;
             return Ok(());
         }
+        self.guard.delivery.begin_publication()?;
         target.call_method1("set_result", (result,))?;
         self.guard.finish(false)
     }
@@ -209,6 +210,28 @@ impl ConnectDelivery {
             .map_err(|_| InternalError::new_err("Connection delivery tracking was poisoned"))?
             .attempt
             .clone())
+    }
+
+    fn begin_publication(&self) -> PyResult<()> {
+        if let Some(attempt) = self.native_attempt()? {
+            let mut attempts = attempt.pool.lock()?;
+            let error = if attempts.closed {
+                Some(PoolError::Closed)
+            } else if self.cancel.is_cancelled() {
+                Some(PoolError::Cancelled)
+            } else {
+                None
+            };
+            if let Some(error) = error {
+                drop(attempts);
+                return Err(map_pool_error(error));
+            }
+            // Linearize before Python can re-enter shutdown; keep the discard guard armed.
+            attempts.pending.remove(&attempt.id);
+            drop(attempts);
+            attempt.pool.settled.notify_waiters();
+        }
+        Ok(())
     }
 
     fn pool_closed(&self) -> PyResult<bool> {
@@ -341,13 +364,10 @@ pub(crate) fn connect<'py>(
     started: Instant,
 ) -> PyResult<Bound<'py, PyAny>> {
     pool.check_owner(py)?;
-    let attempt = pool.inner.register()?;
     let budget = timeout
         .map(|value| duration(value, "acquire_timeout", false))
         .transpose()?
         .unwrap_or(pool.inner.config.acquire_timeout());
-    let control = AcquireControl::from_timeout(started, budget, attempt.cancel.clone())
-        .map_err(map_pool_error)?;
     let requested = isolation(level)?;
     if token_provider {
         return Err(InterfaceError::new_err(
@@ -386,6 +406,9 @@ pub(crate) fn connect<'py>(
             InternalError::new_err("Failed to prepare pooled SQL-password connection options")
         }
     })?;
+    let attempt = pool.inner.register()?;
+    let control = AcquireControl::from_timeout(started, budget, attempt.cancel.clone())
+        .map_err(map_pool_error)?;
     control
         .check(AcquireStage::Admission)
         .map_err(map_pool_error)?;

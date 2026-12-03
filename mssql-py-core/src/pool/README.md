@@ -18,6 +18,20 @@ For the compiled manager and slot lifecycle, see the
 For native SQL initialization and reuse, see
 [private SQL checkout](../../../docs/async-connection-pooling-mssql-rs.md#104-a3-private-sql-checkout).
 
+## Module boundaries
+
+[async_pool.rs](../async_pool.rs) adapts asyncio/PyO3 futures, loop ownership and
+Python result delivery to the private Rust/Tokio pool in this directory.
+[async_session.rs](../async_session.rs) coordinates one logical AQE connection:
+cursor claims, tracked operations, cancellation and close. In contrast,
+[session.rs](session.rs) initializes/resets physical TDS sessions and owns their
+pool leases and return/discard cleanup. Logical state is new for each checkout;
+physical sessions may be reused. This pool is async-only; synchronous connection
+management is separate.
+
+[async_pool/tests.rs](../async_pool/tests.rs) is compiled only through
+`#[cfg(test)] mod tests` and contains regression tests, not production behavior.
+
 ## Type map
 
 | Contract | Responsibility and boundary |
@@ -199,6 +213,9 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
 - Normally settled application work disarms its cancellation guard: TDS retains
   a child handle for later result reads and return-time draining. Interrupted or
   abandoned work still cancels its handle and irreversibly discards the lease.
+- AQE's logical operation boundary applies the non-server-error discard policy
+  for execute, executemany, fetch and result advancement. It does not infer a
+  synchronized stream solely from the absence of an open batch.
 - Treat fingerprints as opaque input and keep sensitive source messages out of
   routine diagnostics. Authentication adapters must supply verified metadata;
   these types do not authenticate a connection.
