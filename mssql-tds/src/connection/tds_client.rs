@@ -1708,8 +1708,21 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<Duration> {
-        self.check_connection(timeout_sec, cancel_handle, true)
+        self.check_connection(timeout_sec, cancel_handle, true, None)
             .await
+    }
+
+    fn bulk_copy_time_remaining(deadline: Option<Instant>) -> TdsResult<Option<Duration>> {
+        let Some(deadline) = deadline else {
+            return Ok(None);
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now().into_std());
+        if remaining.is_zero() {
+            return Err(crate::error::Error::TimeoutError(
+                crate::error::TimeoutErrorType::String("bulk copy timeout exhausted".to_string()),
+            ));
+        }
+        Ok(Some(remaining))
     }
 
     async fn check_connection(
@@ -1717,7 +1730,9 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
         allow_recovery: bool,
+        operation_deadline: Option<Instant>,
     ) -> TdsResult<Duration> {
+        Self::bulk_copy_time_remaining(operation_deadline)?;
         // Request boundary. `begin_command` misses the cursor RPCs (they never
         // call it) and this misses the transaction ops (they deliberately skip
         // recovery), so the settle lives in both; it is idempotent, so a path
@@ -1776,6 +1791,17 @@ impl TdsClient {
             ));
         }
 
+        // Allocate only after detecting a dead connection, keeping recovery
+        // timing and login state out of the ordinary command future.
+        Box::pin(self.reconnect_for_command(timeout_sec, cancel_handle, operation_deadline)).await
+    }
+
+    async fn reconnect_for_command(
+        &mut self,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+        operation_deadline: Option<Instant>,
+    ) -> TdsResult<Duration> {
         // Use the command timeout as the reconnection budget. If no command
         // timeout is set, fall back to connect_timeout so reconnection is
         // still bounded.
@@ -1790,11 +1816,13 @@ impl TdsClient {
                 Duration::from_secs(connect_timeout as u64)
             }
         };
+        let reconnect_timeout = Self::bulk_copy_time_remaining(operation_deadline)?
+            .map_or(reconnect_timeout, |remaining| {
+                reconnect_timeout.min(remaining)
+            });
 
         let start = Instant::now();
-        // Keep the login/recovery state out of every command's future. Allocate
-        // only after detecting a dead connection, not on the healthy hot path.
-        Box::pin(self.reconnect(reconnect_timeout, cancel_handle)).await?;
+        self.reconnect(reconnect_timeout, cancel_handle).await?;
         Ok(self.admit(start.elapsed()))
     }
 
@@ -2040,7 +2068,7 @@ impl TdsClient {
 
         self.begin_command();
         let reconnect_elapsed = self
-            .check_connection(timeout, cancel, allow_recovery)
+            .check_connection(timeout, cancel, allow_recovery, None)
             .await?;
         // After the request boundary, which puts the mode back to `Abort`.
         self.batch_error_mode = on_error;
@@ -3442,7 +3470,7 @@ impl TdsClient {
     /// Discards an incomplete write without TLS shutdown, including on later close.
     /// A completed send failure has already marked the transport dead and retains
     /// its recovery policy; interrupting a still-live send disables recovery.
-    fn retire_without_writing(&mut self) {
+    pub(super) fn retire_without_writing(&mut self) {
         if !self.transport.connection_known_dead() {
             self.recovery_context.session_recovery_negotiated = false;
         }
@@ -3813,6 +3841,7 @@ impl TdsClient {
         column_metadata: Vec<BulkCopyColumnMetadata>,
         options: BulkCopyOptions,
         timeout_sec: Option<u32>,
+        operation_deadline: Option<Instant>,
         cancel_handle: Option<&CancelHandle>,
         rows: impl Iterator<Item = R>,
         resolved_mappings: &[ResolvedColumnMapping],
@@ -3825,6 +3854,7 @@ impl TdsClient {
             column_metadata,
             options,
             timeout_sec,
+            operation_deadline,
             cancel_handle,
             rows.map(Ok),
             resolved_mappings,
@@ -3840,6 +3870,7 @@ impl TdsClient {
         column_metadata: Vec<BulkCopyColumnMetadata>,
         options: BulkCopyOptions,
         timeout_sec: Option<u32>,
+        operation_deadline: Option<Instant>,
         cancel_handle: Option<&CancelHandle>,
         rows: impl Iterator<Item = TdsResult<R>>,
         resolved_mappings: &[ResolvedColumnMapping],
@@ -3852,13 +3883,23 @@ impl TdsClient {
         }
 
         self.begin_command();
-        let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
+        let reconnect_elapsed = self
+            .check_connection(timeout_sec, cancel_handle, true, operation_deadline)
+            .await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
         let timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
-        // Store timeout and cancel handle for this operation
+        // Keep the shorter recovery-adjusted budget, if any.
+        let now = tokio::time::Instant::now().into_std();
+        let operation_deadline = operation_deadline.map(|deadline| {
+            request_timeout
+                .and_then(|timeout| now.checked_add(timeout))
+                .map_or(deadline, |request_deadline| deadline.min(request_deadline))
+        });
+        Self::bulk_copy_time_remaining(operation_deadline)?;
+
         self.remaining_request_timeout = request_timeout;
         self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
 
@@ -3899,8 +3940,13 @@ impl TdsClient {
         }
         let insert_bulk_command =
             build_insert_bulk_command(&table_name, &mapped_column_metadata, &options)?;
-        self.send_batch_and_consume_response(insert_bulk_command, timeout_sec, cancel_handle)
-            .await?;
+        self.send_batch_and_consume_response(
+            insert_bulk_command,
+            timeout_sec,
+            operation_deadline,
+            cancel_handle,
+        )
+        .await?;
 
         // STEP 3: Create streaming writer and begin
         let default_collation = self.get_collation();
@@ -3968,6 +4014,7 @@ impl TdsClient {
             timeout_sec,
             cancel_handle,
         );
+        packet_writer.set_operation_deadline(operation_deadline);
 
         let mut writer = StreamingBulkLoadWriter::new(
             &mut packet_writer,
@@ -4024,6 +4071,10 @@ impl TdsClient {
         };
 
         // STEP 5: Drain the server response for error handling and INFO capture.
+        if let Some(deadline) = operation_deadline {
+            self.remaining_request_timeout =
+                Some(deadline.saturating_duration_since(tokio::time::Instant::now().into_std()));
+        }
         // Its returned count is informational only; callers receive the client-side
         // `rows_written` (see the `# Returns` doc and `consume_done_token`).
         self.consume_done_token().await?;
@@ -4119,16 +4170,22 @@ impl TdsClient {
         &mut self,
         sql_command: String,
         timeout_sec: Option<u32>,
+        operation_deadline: Option<Instant>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<u64> {
         let batch = SqlBatch::new(sql_command, &self.execution_context);
         let mut packet_writer =
             batch.create_packet_writer(self.transport.as_writer(), timeout_sec, cancel_handle);
+        packet_writer.set_operation_deadline(operation_deadline);
         let serialize_result = batch.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
         self.finish_send(serialize_result, message).await?;
 
         // Consume the response
+        if let Some(deadline) = operation_deadline {
+            self.remaining_request_timeout =
+                Some(deadline.saturating_duration_since(tokio::time::Instant::now().into_std()));
+        }
         self.consume_done_token().await
     }
 
@@ -10103,6 +10160,7 @@ impl TdsClient {
                 name,
             }),
             options.into(),
+            None,
         )
         .await
     }
@@ -10167,6 +10225,7 @@ impl TdsClient {
                 create_txn_params,
             },
             options.into(),
+            None,
         )
         .await
     }
@@ -10206,15 +10265,24 @@ impl TdsClient {
                 create_txn_params,
             },
             options.into(),
+            None,
         )
         .await
     }
 
-    async fn execute_transaction_request(
+    pub(super) async fn execute_transaction_request(
         &mut self,
         transaction_params: TransactionManagementType,
         options: ExecuteOptions<'_>,
+        operation_deadline: Option<Instant>,
     ) -> TdsResult<()> {
+        if self.command_is_busy() {
+            return Err(UsageError(
+                "Cannot execute a transaction request while another batch is executing."
+                    .to_string(),
+            ));
+        }
+        Self::bulk_copy_time_remaining(operation_deadline)?;
         let ExecuteOptions {
             timeout,
             cancel,
@@ -10226,7 +10294,8 @@ impl TdsClient {
         self.begin_command();
         let reconnect_elapsed = if matches!(transaction_params, TransactionManagementType::Begin(_))
         {
-            self.check_and_reconnect(timeout, cancel).await?
+            self.check_connection(timeout, cancel, true, operation_deadline)
+                .await?
         } else {
             if self.is_connection_dead() {
                 return Err(crate::error::Error::ConnectionClosed(
@@ -10236,7 +10305,8 @@ impl TdsClient {
             Duration::ZERO
         };
         let resolved = Self::deduct_timeout(timeout, reconnect_elapsed).into_timeout()?;
-        self.remaining_request_timeout = resolved.duration();
+        self.remaining_request_timeout =
+            Self::bulk_copy_time_remaining(operation_deadline)?.or(resolved.duration());
         self.cancel_handle = cancel.map(|handle| handle.child_handle());
         let prior_conversion_loss = matches!(
             transaction_params,
@@ -10253,11 +10323,16 @@ impl TdsClient {
                 resolved.seconds(),
                 cancel,
             );
+            packet_writer.set_operation_deadline(operation_deadline);
             let sent = transaction.serialize(&mut packet_writer).await;
             let message = packet_writer.suspend();
             drop(transaction);
             self.finish_send(sent, message).await?;
-            if let Some(start) = send_started {
+            if let Some(deadline) = operation_deadline {
+                self.remaining_request_timeout = Some(
+                    deadline.saturating_duration_since(tokio::time::Instant::now().into_std()),
+                );
+            } else if let Some(start) = send_started {
                 self.update_remaining_timeout(start);
             }
             self.consume_transaction_response().await
@@ -12283,6 +12358,7 @@ mod tests {
                             "#t".to_string(),
                             columns,
                             BulkCopyOptions::default(),
+                            None,
                             None,
                             None,
                             std::iter::empty::<IntRow>(),
@@ -17613,6 +17689,7 @@ mod tests {
                 BulkCopyOptions::default(),
                 None,
                 None,
+                None,
                 rows.into_iter(),
                 &[],
             )
@@ -17630,7 +17707,12 @@ mod tests {
         use crate::datatypes::bulk_copy_metadata::{SqlDbType, TypeLength};
         use crate::datatypes::sqldatatypes::TdsDataType;
 
-        for phase in ["metadata", "rows", "finalize"] {
+        for (phase, lookahead_ms) in [
+            ("metadata", 800),
+            ("rows", 800),
+            ("finalize", 800),
+            ("finalize", 0),
+        ] {
             let mut transport = TestTransport::with_tokens(vec![done_no_more()]);
             transport.close_should_hang = true;
             transport
@@ -17659,6 +17741,9 @@ mod tests {
                 "finalize" => 1,
                 _ => unreachable!(),
             };
+            let deadline = (lookahead_ms != 0)
+                .then(|| (tokio::time::Instant::now() + Duration::from_secs(1)).into_std());
+            tokio::time::advance(Duration::from_millis(lookahead_ms)).await;
             let started = tokio::time::Instant::now();
             let result = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -17667,6 +17752,7 @@ mod tests {
                     columns,
                     BulkCopyOptions::default(),
                     Some(1),
+                    deadline,
                     None,
                     (0..row_count).map(IntRow),
                     &[],
@@ -17678,7 +17764,11 @@ mod tests {
                 matches!(result, Err(crate::error::Error::TimeoutError(_))),
                 "{phase}"
             );
-            assert_eq!(started.elapsed(), Duration::from_secs(1), "{phase}");
+            assert_eq!(
+                started.elapsed(),
+                Duration::from_millis(1000 - lookahead_ms),
+                "{phase}",
+            );
             assert!(client.is_connection_dead(), "{phase}");
             assert_eq!(
                 attentions.load(std::sync::atomic::Ordering::SeqCst),
@@ -17749,6 +17839,7 @@ mod tests {
                 BulkCopyOptions::default(),
                 Some(1),
                 None,
+                None,
                 rows,
                 &[],
             )
@@ -17783,6 +17874,7 @@ mod tests {
                 columns,
                 BulkCopyOptions::default(),
                 Some(1),
+                None,
                 None,
                 [IntRow(1)].into_iter(),
                 &[],
@@ -18372,6 +18464,48 @@ mod tests {
         assert!(matches!(
             recovered,
             Err(crate::error::Error::SessionRecoveryFailed { attempts: 3, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn bulk_load_recovery_uses_remaining_lookahead_budget() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = create_test_client();
+        client.transport.close_transport().await.unwrap();
+        client.recovery_context.session_recovery_negotiated = true;
+        let context = client.recovery_context.client_context.as_mut().unwrap();
+        context
+            .prepare_datasource(&format!("tcp:{},{}", address.ip(), address.port()))
+            .unwrap();
+        context.connect_retry_count = 1;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        // Keep the accepted socket open without responding to PRELOGIN.
+        let server = async {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::time::timeout(Duration::from_millis(750), async {
+            tokio::select! {
+                result = client.check_connection(Some(1), None, true, Some(deadline)) => result,
+                _ = server => unreachable!(),
+            }
+        })
+        .await
+        .expect("recovery must finish within the remaining subsecond budget");
+        assert!(matches!(
+            result,
+            Err(crate::error::Error::SessionRecoveryFailed { attempts: 1, .. })
+        ));
+        assert!(Instant::now() >= deadline);
+
+        assert!(matches!(
+            client
+                .check_connection(Some(1), None, true, Some(deadline))
+                .await,
+            Err(crate::error::Error::TimeoutError(_))
         ));
     }
 
@@ -24342,6 +24476,36 @@ mod tests {
                 "{operation}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bulk_transaction_requests_use_subsecond_response_deadline() {
+        let transport = TestTransport::with_tokens(vec![done_no_more(), done_no_more()]);
+        let timeouts = Arc::clone(&transport.receive_timeouts);
+        let mut client = create_test_client_with_transport(transport);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        for request in [
+            TransactionManagementType::Begin(CreateTxnParams {
+                level: TransactionIsolationLevel::ReadCommitted,
+                name: None,
+            }),
+            TransactionManagementType::Commit {
+                name: None,
+                create_txn_params: None,
+            },
+        ] {
+            client
+                .execute_transaction_request(request, ().into(), Some(deadline))
+                .await
+                .unwrap();
+        }
+        let timeouts = timeouts.lock().unwrap();
+        assert_eq!(timeouts.len(), 2);
+        assert!(
+            timeouts.iter().all(|timeout| timeout
+                .is_some_and(|remaining| remaining > Duration::ZERO
+                    && remaining <= Duration::from_millis(200)))
+        );
     }
 
     #[tokio::test]
