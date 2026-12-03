@@ -242,14 +242,15 @@ impl CertificateSummary {
 
     /// Whether the certificate names `host`: an IP address by its subject
     /// alternative name; a DNS name by it, a wildcard standing for exactly one
-    /// leading label, or by the common name when there is no subject
-    /// alternative name (RFC 6125).
+    /// leading label, or by the common name when there is no DNS subject
+    /// alternative name (RFC 6125; as OpenSSL does, IP alternative names do not
+    /// stop the fallback).
     pub(crate) fn names(&self, host: &str) -> bool {
         let host = host.trim_end_matches('.');
         if let Ok(address) = host.parse::<std::net::IpAddr>() {
             return self.ip_addresses.contains(&address);
         }
-        if self.dns_names.is_empty() && self.ip_addresses.is_empty() {
+        if self.dns_names.is_empty() {
             return self
                 .common_name
                 .as_deref()
@@ -358,8 +359,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Without a subject alternative name the common name names the host; with
-    /// one it does not (RFC 6125).
+    /// Without a DNS subject alternative name the common name names the host
+    /// (IP alternative names do not count); with one it does not (RFC 6125).
     #[test]
     fn the_common_name_names_a_host_only_without_a_san() {
         let mut summary = CertificateSummary::from_der(TEST_CERTIFICATE).unwrap();
@@ -369,6 +370,15 @@ pub(crate) mod tests {
         assert!(!summary.names("db02.contoso.com"));
         summary.dns_names.push("other.contoso.com".to_string());
         assert!(!summary.names("db01.contoso.com"));
+
+        // Only IP alternative names: a DNS host still falls back to the common
+        // name, as OpenSSL does, and a literal IP host is matched by them alone.
+        summary.dns_names.clear();
+        summary.ip_addresses.push("10.1.2.3".parse().unwrap());
+        assert!(summary.names("db01.contoso.com"));
+        assert!(!summary.names("db02.contoso.com"));
+        assert!(summary.names("10.1.2.3"));
+        assert!(!summary.names("10.1.2.4"));
     }
 
     #[test]
