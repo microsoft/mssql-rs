@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-odbc`: native FLOAT32 and FLOAT16 `vector` support, consistent with
+  Microsoft ODBC Driver 18.7.1.1. Negotiation is off by default; enable it with
+  `VectorTypeSupport=v1|v2` or `SQL_COPT_SS_VECTOR_TYPE_SUPPORT` (1405). Covers
+  `SQL_C_SS_VECTOR`/`SQL_C_BINARY` parameters, arrays, output parameters,
+  data-at-execution, fetch, metadata, `SQL_CA_SS_VECTOR_DIMENSION`, and
+  SQLSTATEs `22027`–`22031` (AB#50911).
+
 - `mssql-tds`: `SecurityContextProvider` trait and
   `ClientContext::security_context_provider` to replace the built-in
   SSPI/GSSAPI context for integrated auth, e.g. NTLM on Linux/macOS (#707).
@@ -106,6 +113,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Initial public release of the mssql-rs workspace.
 
 ### Changed
+
+- `mssql-tds`: sending a FLOAT16 vector when the server acknowledged only
+  vector v1 returns the new `Error::VectorVersionUnsupported` instead of
+  `Error::UsageError`. Its display text is unchanged, and `mssql-py-core`
+  raises the same Python exceptions as before. Code that exhaustively matches
+  `Error` needs a new arm; this is a breaking public API change.
 
 - `mssql-tds`: `Error::TlsHandshakeError` now covers failures from all TLS
   engines. Its `source` is now boxed and the placeholder `cert_sans` field was
