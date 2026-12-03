@@ -1748,11 +1748,6 @@ struct Diagnosis {
     /// [`MAX_SERVER_CERTIFICATE_FILE`], so the diagnostic client is not given
     /// it.
     server_certificate_unusable: bool,
-    /// The stages of the preliminary attempt made before sqlcmd's own driver,
-    /// and whether it failed: what it saw of the certificate is added to the
-    /// driver's check. Empty without a driver.
-    preliminary: Vec<Step>,
-    preliminary_failed: bool,
 }
 
 /// The largest server certificate file given to the diagnostic client: the
@@ -1923,8 +1918,6 @@ impl Diagnosis {
             status: ExecutionStatus::Completed,
             client_server: String::new(),
             server_certificate_unusable: false,
-            preliminary: Vec::new(),
-            preliminary_failed: false,
         }
     }
 
@@ -2161,7 +2154,7 @@ impl Diagnosis {
             }
             if let Some(driver) = driver {
                 self.prepare_driver_checks();
-                Box::pin(self.driver_attempt(driver, &target, None)).await;
+                Box::pin(self.driver_attempt(driver, &target, None, &[])).await;
             }
             return;
         }
@@ -2270,7 +2263,7 @@ impl Diagnosis {
                     record.superseded = true;
                 }
                 self.prepare_driver_checks();
-                Box::pin(self.driver_attempt(driver, target, None)).await;
+                Box::pin(self.driver_attempt(driver, target, None, &[])).await;
             }
             return;
         }
@@ -2457,9 +2450,7 @@ impl Diagnosis {
                 (Ended::Stopped, Some(group)) => spn_endpoint(target, group),
                 _ => None,
             };
-            self.preliminary = steps.clone();
-            self.preliminary_failed = matches!(ended, Ended::Failed(_));
-            Box::pin(self.driver_attempt(driver, target, endpoint)).await;
+            Box::pin(self.driver_attempt(driver, target, endpoint, &all)).await;
             // What the preliminary attempt saw of the certificate, which a
             // Strict handshake in its transport records even when it fails
             // there: added to the driver's check, whose result stays the
@@ -2470,14 +2461,9 @@ impl Diagnosis {
                 .checks
                 .iter()
                 .position(|c| c.id == CheckId::ConnectionAttempt)
-                .filter(|&i| {
-                    !matches!(
-                        self.checks[i].field("transport"),
-                        Some("namedPipe" | "sharedMemory")
-                    )
-                })
+                .filter(|&i| !off_the_tcp_path(self.checks[i].field("transport")))
             {
-                self.certificate_from_preliminary(index);
+                self.certificate_from_steps(index, &all, matches!(ended, Ended::Failed(_)));
             }
             return;
         }
@@ -3899,6 +3885,7 @@ impl Diagnosis {
         driver: driver::DriverHook,
         target: &Target,
         endpoint: Option<(String, u16)>,
+        preliminary: &[&Step],
     ) {
         let transport_opened = endpoint.is_some();
         let started = Instant::now();
@@ -3954,7 +3941,7 @@ impl Diagnosis {
             });
             // sqlcmd connected over another transport: the TCP path is not
             // its path, so what was found on it does not count.
-            if matches!(transport, Some("namedPipe" | "sharedMemory")) {
+            if off_the_tcp_path(transport) {
                 self.not_on_the_path(&own_connection_not_tcp_skip());
             } else {
                 self.not_on_the_path(&own_connection_succeeded_skip());
@@ -3977,10 +3964,12 @@ impl Diagnosis {
                 .await;
             // The driver reports its result, not the certificate it saw: read
             // the server's certificate with a handshake of our own, over TCP.
-            if endpoint.is_some() && !matches!(transport, Some("namedPipe" | "sharedMemory")) {
+            if endpoint.is_some() && !off_the_tcp_path(transport) {
                 // With Strict encryption the preliminary transport included
                 // the handshake: no second one for what it already saw.
-                self.certificate_from_preliminary(driver_check);
+                // The preliminary attempt stopped where it was asked, so it did
+                // not fail.
+                self.certificate_from_steps(driver_check, preliminary, false);
                 self.certificate_attempt(driver_check).await;
             }
             return;
@@ -4344,15 +4333,6 @@ impl Diagnosis {
         let steps = self.recorder.steps();
         let all: Vec<&Step> = steps.iter().collect();
         self.certificate_from_steps(index, &all, false);
-    }
-
-    /// Adds the certificate the preliminary attempt (made before sqlcmd's own
-    /// driver) recorded to the driver's connection attempt check, `index`.
-    fn certificate_from_preliminary(&mut self, index: usize) {
-        let steps = std::mem::take(&mut self.preliminary);
-        let all: Vec<&Step> = steps.iter().collect();
-        self.certificate_from_steps(index, &all, self.preliminary_failed);
-        self.preliminary = steps;
     }
 
     /// Adds the certificate the diagnostic client's handshake recorded (`all`)
@@ -6291,6 +6271,12 @@ fn followed_redirect(steps: &mut Vec<Step>) -> bool {
     };
     steps.retain(|s| s.started > redirect);
     true
+}
+
+/// Whether sqlcmd's own connection used a pipe or shared memory: what the
+/// diagnostic client found on the TCP path is not its path.
+fn off_the_tcp_path(transport: Option<&str>) -> bool {
+    matches!(transport, Some("namedPipe" | "sharedMemory"))
 }
 
 /// Whether `step` is a login the server answered with a routing redirect.
@@ -8963,7 +8949,7 @@ pub(crate) mod tests {
             let canceled = runtime.block_on(async {
                 tokio::time::timeout(
                     Duration::from_millis(20),
-                    diagnosis.driver_attempt(hook, &target, None),
+                    diagnosis.driver_attempt(hook, &target, None, &[]),
                 )
                 .await
             });
@@ -9023,7 +9009,7 @@ pub(crate) mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            runtime.block_on(diagnosis.driver_attempt(hook, &target, None));
+            runtime.block_on(diagnosis.driver_attempt(hook, &target, None, &[]));
             let report = diagnosis.finish(0, 0);
             assert_eq!(report.outcome, DiagnosticOutcome::Passed, "{report:#?}");
             assert_eq!(
@@ -9073,7 +9059,7 @@ pub(crate) mod tests {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(diagnosis.driver_attempt(hook, &target, None));
+        runtime.block_on(diagnosis.driver_attempt(hook, &target, None, &[]));
         let report = diagnosis.finish(0, 0);
         let offset: i64 = checked(&report, CheckId::SessionValidation)
             .field("clockOffsetMs")
@@ -15176,7 +15162,7 @@ pub(crate) mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            runtime.block_on(diagnosis.driver_attempt(hook, &target, None));
+            runtime.block_on(diagnosis.driver_attempt(hook, &target, None, &[]));
 
             assert_eq!(
                 crate::telemetry::shutdown(Duration::from_secs(1)),
@@ -15666,8 +15652,10 @@ pub(crate) mod tests {
             let now = unix_ms_now() / 1000;
             let (not_before, not_after) =
                 ((now - 86_400).to_string(), (now + 86_400 * 100).to_string());
-            let server = EntraServer::start();
-            let port = server.port.to_string();
+            // A bare listener: any connection the run makes is in its accept
+            // queue.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port().to_string();
             let stages = Stages::new()
                 .add(
                     Stage::Dns,
@@ -15701,7 +15689,8 @@ pub(crate) mod tests {
                         (cs::NAME_VALIDATED, "true"),
                     ],
                 );
-            let mut input = server.request(Depth::SessionValidation, sql_login());
+            let mut input = request(&format!("tcp:127.0.0.1,{port}"), Depth::SessionValidation);
+            input.authentication = sql_login();
             input.encrypt = Encrypt::Strict;
             let (hook, calls) = fake_driver(driver::DriverOutcome {
                 connected: true,
@@ -15734,10 +15723,9 @@ pub(crate) mod tests {
                 reused.then_some("valid"),
                 "{transport}: {attempt:#?}"
             );
-            std::thread::sleep(Duration::from_millis(300));
-            assert_eq!(
-                server.store.blocking_lock().all().len(),
-                0,
+            listener.set_nonblocking(true).unwrap();
+            assert!(
+                matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
                 "{transport}: no second handshake was made"
             );
         }

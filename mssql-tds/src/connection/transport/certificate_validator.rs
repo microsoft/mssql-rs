@@ -165,7 +165,7 @@ pub(crate) struct CertificateSummary {
     /// The subject's distinguished name.
     pub(crate) subject: String,
     /// The subject's common name, which names the host only when the
-    /// certificate has no subject alternative name.
+    /// certificate has no DNS subject alternative name.
     common_name: Option<String>,
     /// The DNS names of the subject alternative name.
     pub(crate) dns_names: Vec<String>,
@@ -362,7 +362,7 @@ pub(crate) mod tests {
     /// Without a DNS subject alternative name the common name names the host
     /// (IP alternative names do not count); with one it does not (RFC 6125).
     #[test]
-    fn the_common_name_names_a_host_only_without_a_san() {
+    fn the_common_name_names_a_host_only_without_a_dns_san() {
         let mut summary = CertificateSummary::from_der(TEST_CERTIFICATE).unwrap();
         summary.dns_names.clear();
         summary.ip_addresses.clear();
