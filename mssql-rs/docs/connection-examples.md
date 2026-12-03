@@ -147,6 +147,46 @@ async fn example() -> mssql_rs::Result<()> {
 }
 ```
 
+### `authentication(AuthMethod::entra_token_factory(...))`
+
+Pass your own factory to acquire a token only after the server challenges the
+client. In `create_token`, check the SPN against your expected audience and
+validate the STS URL if you use it. Return an error to reject the challenge,
+or return the JWT as UTF-16LE bytes without a BOM.
+
+```rust,no_run
+async fn example(factory: impl mssql_rs::EntraIdTokenFactory + 'static) -> mssql_rs::Result<()> {
+    use mssql_rs::{AuthMethod, Client, Config, EncryptionLevel};
+    let mut cfg = Config::new();
+    cfg.host("myserver.database.windows.net")
+        .encryption(EncryptionLevel::Required)
+        .authentication(AuthMethod::entra_token_factory(factory));
+    Client::connect(&cfg).await?;
+    Ok(())
+}
+```
+
+## Connection timeouts and retries
+
+```rust
+use mssql_rs::Config;
+let mut cfg = Config::new();
+cfg.connect_timeout(5)
+    .login_timeout(Some(60))
+    .connect_retry_count(2)
+    .connect_retry_interval(3);
+```
+
+Each TCP attempt gets up to 5 seconds. The 60-second login budget includes
+connection attempts, retry delays, TLS, and token acquisition; it does not
+interrupt SQL Browser discovery or LocalDB startup. The two timeouts default
+independently to 15 seconds. `login_timeout(Some(0))` disables only the login
+deadline.
+
+The retry count applies both to transient login failures and to idle connection
+recovery. Use a finite count and a nonzero delay, especially if you disable the
+login deadline. A count of `0` disables both kinds of retries.
+
 ## Encryption / TLS
 
 ### `encryption(EncryptionLevel::On)`
