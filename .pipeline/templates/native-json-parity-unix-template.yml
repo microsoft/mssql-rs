@@ -72,6 +72,7 @@ steps:
     ODBC_TEST_PWD: $(SQL_PASSWORD)
     ODBC_TEST_TRUST_CERT: 'Yes'
     ODBC_E2E_CONCURRENT: 'ON'
+    ODBC_E2E_FULL_TEST_OUTPUT: '1'
     RUST_BACKTRACE: full
 
 - task: PublishTestResults@2

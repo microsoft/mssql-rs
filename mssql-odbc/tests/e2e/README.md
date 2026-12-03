@@ -251,6 +251,11 @@ legs: it shows up as `parity`, not `skipped`. The `skipped (not compared)`
 verdict only appears when an *entire* entry is skipped in one leg. Either way
 the divergent assertions never execute on the reference leg.
 
+Set `ODBC_E2E_FULL_TEST_OUTPUT=1` to retain complete passed-test output in JUnit.
+The private native JSON comparison uses this to inspect GoogleTest execution
+and skips; CTest's default output limit can otherwise remove the summary.
+Normal runs retain CTest's default limit.
+
 CI runs this comparison on the Linux x64 PR build, which owns a SQL Server in
 docker. `.pipeline/scripts/containerized-odbc-e2e.sh` installs a pinned
 `msodbcsql18` from `packages.microsoft.com` when `ODBC_E2E_COMPARE=1`.

@@ -153,6 +153,7 @@ stages:
           SQL_PASSWORD: $(SQL_PASSWORD)
           RUST_BACKTRACE: full
           MSSQL_ODBC_MT_SKIP_MODES: none
+          ODBC_E2E_FULL_TEST_OUTPUT: '1'
       - task: PublishTestResults@2
         displayName: Publish native JSON parity results
         condition: succeededOrFailed()

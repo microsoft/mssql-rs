@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,6 +33,46 @@ _SPEC.loader.exec_module(verify_python)
 
 def load_template(name):
     return yaml.safe_load((_TEMPLATES / name).read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    "catalog_output,expected_exit",
+    [
+        ("[  PASSED  ] 3 tests.", 0),
+        ("[  PASSED  ] 2 tests.\n[  SKIPPED ] 1 test.", 1),
+        ("[==========] 0 tests from 0 test suites ran.", 1),
+    ],
+)
+def test_native_json_catalog_comparison_requires_executed_unskipped_cases(
+    tmp_path, catalog_output, expected_exit
+):
+    script = (_ROOT / ".pipeline" / "scripts" / "run-native-json-parity-unix.sh").read_text(
+        encoding="utf-8"
+    )
+    validator = script.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    for leg in ("mssql-odbc", "msodbcsql"):
+        root = ET.Element("testsuite")
+        for name in (
+            "json_result_test",
+            "json_result_test_mt",
+            "json_catalog_test",
+            "json_catalog_test_mt",
+        ):
+            case = ET.SubElement(root, "testcase", name=name)
+            # Retain the Unix result suite's existing SharedStmt exclusion.
+            ET.SubElement(case, "system-out").text = (
+                catalog_output
+                if "catalog" in name
+                else "[  PASSED  ] 7 tests.\n[  SKIPPED ] SharedStmt"
+            )
+        ET.ElementTree(root).write(tmp_path / f"junit-{leg}.xml", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-c", validator, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == expected_exit, result.stdout + result.stderr
 
 
 @pytest.fixture
@@ -552,8 +593,13 @@ def test_e2e_ctest_registration_protects_shared_resources(tmp_path):
     any(shutil.which(tool) is None for tool in ("pwsh", "ctest")),
     reason="needs PowerShell and CTest",
 )
-@pytest.mark.parametrize("test_jobs", [1, 2, 4])
-def test_windows_ctest_workers_preserve_isolation_retries_and_results(tmp_path, test_jobs):
+@pytest.mark.parametrize(
+    ("test_jobs", "full_output"),
+    [(1, False), (2, False), (4, False), (1, True)],
+)
+def test_windows_ctest_workers_preserve_isolation_retries_and_results(
+    tmp_path, test_jobs, full_output
+):
     build = tmp_path / "build"
     build.mkdir()
     worker = tmp_path / "worker.py"
@@ -572,6 +618,9 @@ def test_windows_ctest_workers_preserve_isolation_retries_and_results(tmp_path, 
         "    target=target, driver=os.environ['ODBC_TEST_DRIVER'],\n"
         "    dll=os.environ.get('MSSQL_ODBC_DLL', ''),\n"
         "    threads=os.environ['MSSQL_ODBC_MT_THREADS'])))\n"
+        "if not retry:\n"
+        "    print('x' * 2048)\n"
+        "    print('[  PASSED  ] 1 test.')\n"
         "sys.exit(1 if retry else 0)\n",
         encoding="utf-8",
     )
@@ -617,7 +666,8 @@ foreach ($leg in @('mssql-odbc', 'msodbcsql')) {
 }
 """
     env = {**os.environ, "RUNNER": str(_WINDOWS_E2E), "FIXTURE": str(tmp_path),
-           "TEST_JOBS": str(test_jobs), "CTEST_PARALLEL_LEVEL": "64"}
+           "TEST_JOBS": str(test_jobs), "CTEST_PARALLEL_LEVEL": "64",
+           "ODBC_E2E_FULL_TEST_OUTPUT": str(int(full_output))}
     result = subprocess.run(
         ["pwsh", "-NoProfile", "-Command", command], env=env,
         capture_output=True, text=True, timeout=30,
@@ -627,6 +677,10 @@ foreach ($leg in @('mssql-odbc', 'msodbcsql')) {
     for leg in ("mssql-odbc", "msodbcsql"):
         assert f"{leg} leg executed 5 test(s)" in result.stdout
         assert (build / f"junit-{leg}.xml").is_file()
+        output = ET.parse(build / f"junit-{leg}.xml").findtext(
+            ".//testcase[@name='one']/system-out", ""
+        )
+        assert ("[  PASSED  ] 1 test." in output) == full_output
         records = {
             name: json.loads((build / f"{leg}-{name}.json").read_text(encoding="utf-8"))
             for name in names
