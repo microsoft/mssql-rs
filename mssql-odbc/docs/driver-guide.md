@@ -89,10 +89,16 @@ The getter returns the selected mode as a four-byte integer (`off=0`,
 
 Native columns report `SQL_SS_VECTOR`. `SQLDescribeCol` and descriptor
 lengths use `sizeof(SQL_SS_VECTOR_STRUCT) + dimensions * sizeof(float)`.
-Scale carries the base type (`0=FLOAT32`, `1=FLOAT16`), and
-`SQL_CA_SS_VECTOR_DIMENSION` (1239) returns the dimension count, and the display
-size is 18 characters per dimension. FLOAT32 supports up to 1998 dimensions;
-FLOAT16 supports up to 3996.
+Scale carries the base type (`0=FLOAT32`, `1=FLOAT16`), and the display size is
+18 characters per dimension. FLOAT32 supports up to 1998 dimensions; FLOAT16
+supports up to 3996.
+
+`SQL_CA_SS_VECTOR_DIMENSION` (1239) reports a result column's dimensions as an
+`SQLINTEGER` (also through `SQLColAttribute`). On the IPD and application
+descriptors it is a `SQLSMALLINT` that reads 0 after binding; setting it stores
+the value without changing the parameter declaration, and setting it on an
+application record unbinds that record, as in msodbcsql. After execution the
+IPD reports the dimensions sent.
 
 Both base types exchange **float32 application elements**, including FLOAT16.
 The C struct contains a SQLSMALLINT dimension, an integer base type, and a

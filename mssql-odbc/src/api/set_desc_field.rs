@@ -284,6 +284,12 @@ fn sql_set_desc_field_w_safe(
                     ipd_name: Some(std::sync::Arc::new(String::new())),
                     ..Default::default()
                 }),
+                (SQL_CA_SS_VECTOR_DIMENSION, false) => {
+                    Some(crate::handles::desc::TvpColumnOverrides {
+                        ipd_vector_dimension: u16::try_from(value_ptr as usize).ok(),
+                        ..Default::default()
+                    })
+                }
                 _ => None,
             };
             let updated = desc.update_focused_tvp_bindings(
@@ -292,7 +298,7 @@ fn sql_set_desc_field_w_safe(
                 focused_lengths,
                 |binding| {
                     if field == SQL_CA_SS_VECTOR_DIMENSION {
-                        if binding.sql_type != SQL_SS_VECTOR {
+                        if !desc.kind.is_application() && binding.sql_type != SQL_SS_VECTOR {
                             validation_diagnostic.set(Some(ERR_INVALID_DESCRIPTOR_FIELD));
                             return false;
                         }
@@ -408,10 +414,6 @@ fn sql_set_desc_field_w_safe(
                             }
                             SQL_DESC_LENGTH => {
                                 binding.column_size = value_ptr as SqlULen;
-                            }
-                            SQL_CA_SS_VECTOR_DIMENSION => {
-                                binding.column_size =
-                                    crate::conversion::vector::buffer_size(value_ptr as usize);
                             }
                             SQL_DESC_CONCISE_TYPE | SQL_DESC_TYPE => {
                                 if let Some((sql_type, precision, scale, code)) = focused_type.get()
@@ -942,9 +944,12 @@ fn set_record_field(
 ) -> SqlReturn {
     match field {
         crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION => {
-            if !state
-                .record(record_number)
-                .is_some_and(|record| record.concise_type == crate::api::odbc_types::SQL_SS_VECTOR)
+            // msodbcsql checks the SQL type only on the IPD; an application
+            // record stores the value and, like other binding fields, unbinds.
+            if !kind.is_application()
+                && !state.record(record_number).is_some_and(|record| {
+                    record.concise_type == crate::api::odbc_types::SQL_SS_VECTOR
+                })
             {
                 post_diag(state, ERR_INVALID_DESCRIPTOR_FIELD);
                 return SQL_ERROR;
@@ -953,9 +958,13 @@ fn set_record_field(
                 post_diag(state, ERR_INVALID_ATTRIBUTE_VALUE);
                 return SQL_ERROR;
             };
+            let unbind = kind.is_application();
             write_record_field(state, record_number, |record| {
-                record.length = crate::conversion::vector::buffer_size(usize::from(dimensions));
-                record.explicitly_bound = true;
+                record.vector_dimension = dimensions;
+                if unbind {
+                    record.data_ptr = std::ptr::null_mut();
+                    record.data_bound = false;
+                }
             })
         }
         SQL_DESC_CONCISE_TYPE | SQL_DESC_TYPE => {

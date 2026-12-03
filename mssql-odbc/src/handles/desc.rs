@@ -288,6 +288,10 @@ pub(crate) struct DescRecord {
     /// `assembly_type_name` has no entry: it never reaches the wire, no
     /// describe supplies it, and writing it must not claim the identity.
     pub(crate) udt_name_claimed: UdtNameClaims,
+    /// `SQL_CA_SS_VECTOR_DIMENSION`. IRD: the column's dimensions. IPD: 0
+    /// until set or executed, like msodbcsql's `vecDimension`; it never
+    /// changes the parameter declaration, which comes from the bound shape.
+    pub(crate) vector_dimension: u16,
 }
 
 /// Which wire-name fields the application claimed.
@@ -476,6 +480,7 @@ impl DescRecord {
             explicitly_bound: false,
             udt_names: None,
             udt_name_claimed: UdtNameClaims::default(),
+            vector_dimension: 0,
         }
     }
 
@@ -638,6 +643,7 @@ pub(crate) struct TvpColumnOverrides {
     pub(crate) app_length: Option<SqlULen>,
     pub(crate) ipd_octet_length: Option<SqlLen>,
     pub(crate) ipd_name: Option<Arc<String>>,
+    pub(crate) ipd_vector_dimension: Option<u16>,
 }
 
 impl DescHandle {
@@ -1061,6 +1067,9 @@ impl DescHandle {
                     if let Some(name) = lengths.ipd_name.as_ref() {
                         target.ipd_name = Some(Arc::clone(name));
                     }
+                    if let Some(dimension) = lengths.ipd_vector_dimension {
+                        target.ipd_vector_dimension = Some(dimension);
+                    }
                 }
                 updated = true;
             }
@@ -1136,6 +1145,9 @@ impl DescHandle {
                     }
                     if let Some(name) = lengths.ipd_name {
                         record.name = name.as_ref().clone();
+                    }
+                    if let Some(dimension) = lengths.ipd_vector_dimension {
+                        record.vector_dimension = dimension;
                     }
                 } else if let Some(length) = lengths.app_length {
                     record.length = length;
@@ -1521,7 +1533,9 @@ pub(crate) fn classify_field(kind: DescKind, field: SqlUSmallInt) -> Option<Fiel
         // matching SQL_DESC_NAME's own IRD/IPD split above.
         SQL_DESC_UNNAMED if is_ird || is_ipd => (Record, is_ipd),
         SQL_DESC_PARAMETER_TYPE if is_ipd => (Record, true),
-        crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION if is_ird || is_ipd => (Record, is_ipd),
+        // Readable on every kind, writable except on the IRD
+        // (`sqlcdesc.cpp:4242`, `5114`, `6426`, `7409`, `7524`).
+        crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION => (Record, !is_ird),
         // The server type identity. The UDT trio (1218-1220) is UDT-specific;
         // the un-prefixed trio (`SQL_CA_SS_CATALOG_NAME`/`SCHEMA_NAME`/
         // `TYPE_NAME`, 1225-1227) is what a TVP uses for its three-part table
