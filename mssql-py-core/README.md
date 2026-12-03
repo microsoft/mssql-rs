@@ -38,6 +38,11 @@ do not require OpenSSL.
 
 For SDK authors integrating the native runtime:
 
+- Synchronous and asynchronous native cursor fetches share strict UTF-8
+  decoding. Malformed UTF-8 raises `mssql_py_core.DataError` identifying the
+  zero-based column ordinal rather than returning replacement characters.
+  UTF-16 and legacy code-page replacement decoding are unchanged. This policy
+  applies to `mssql_py_core`, not the ODBC backend.
 - Async cursors retain their logical connection when the connection wrapper is
   collected. Explicit `await connection.close()` revokes cursor access;
   `await cursor.close()` leaves the parent and sibling cursors usable. The last

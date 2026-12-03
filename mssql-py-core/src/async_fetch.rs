@@ -1246,7 +1246,6 @@ mod tests {
     use mssql_tds::error::Error;
     use mssql_tds::token::tokens::SqlCollation;
     use pyo3::Python;
-    use pyo3::types::PyAnyMethods;
 
     use super::{
         FetchGuard, FetchOutput, LIST_MATERIALIZE_CHUNK_SIZE, MaterializationGuard,
@@ -1261,7 +1260,7 @@ mod tests {
     use crate::row_writer::PyRowWriter;
 
     #[tokio::test]
-    async fn malformed_utf8_is_rejected_only_by_async_materialization() {
+    async fn malformed_utf8_is_rejected_by_sync_and_async_materialization() {
         for output in [FetchOutput::One, FetchOutput::Many, FetchOutput::All] {
             for encoding in [
                 EncodingType::Utf8,
@@ -1272,23 +1271,25 @@ mod tests {
                     sort_id: 0,
                 }),
             ] {
-                for (bytes, expected) in [
-                    (&b"\x80"[..], "\u{fffd}"),
-                    (&b"\xc0\xaf"[..], "\u{fffd}\u{fffd}"),
-                    (&b"\xe2\x82"[..], "\u{fffd}"),
-                    (&b"\xf0\x28\x8c\xbc"[..], "\u{fffd}(\u{fffd}\u{fffd}"),
+                for bytes in [
+                    &b"\x80"[..],
+                    &b"\xc0\xaf"[..],
+                    &b"\xe2\x82"[..],
+                    &b"\xf0\x28\x8c\xbc"[..],
                 ] {
                     let mut writer = PyRowWriter::new(2);
                     writer.write_i32(0, 42);
                     writer.write_string(1, Cow::Borrowed(bytes), encoding);
 
                     Python::attach(|py| {
-                        let row = writer
-                            .to_py_tuple(py)
-                            .unwrap()
-                            .extract::<(i32, String)>()
-                            .unwrap();
-                        assert_eq!(row, (42, expected.to_owned()));
+                        let error = writer.to_py_tuple(py).unwrap_err();
+                        assert!(error.is_instance_of::<crate::async_errors::DataError>(py));
+                        assert!(
+                            error
+                                .to_string()
+                                .contains("Failed to decode string column 1")
+                        );
+                        assert!(error.to_string().contains("Invalid UTF-8"));
                     });
 
                     let error = materialize_rows(output, vec![writer]).await.unwrap_err();

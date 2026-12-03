@@ -23,9 +23,8 @@ use crate::cursor::PyCoreCursor;
 /// Accumulates decoded TDS values for one row and materializes them as
 /// a Python tuple when the GIL is available.
 ///
-/// During the async TDS decode (GIL released), values are stored as
-/// `ColumnValues`. Async materialization enforces Python's UTF-8 error contract;
-/// synchronous materialization retains the default TDS decoding policy.
+/// During TDS decode (GIL released), values are stored as `ColumnValues`.
+/// Sync and async materialization share Python's strict UTF-8 error contract.
 pub(crate) struct PyRowWriter {
     row: Vec<ColumnValues>,
 }
@@ -38,12 +37,7 @@ impl PyRowWriter {
     }
 
     pub fn to_py_tuple<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let values = self
-            .row
-            .iter()
-            .map(|col_val| PyCoreCursor::column_value_to_python(py, col_val))
-            .collect::<PyResult<Vec<_>>>()?;
-        PyTuple::new(py, values)
+        self.to_async_py_tuple(py)
     }
 
     pub fn to_async_py_tuple<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
