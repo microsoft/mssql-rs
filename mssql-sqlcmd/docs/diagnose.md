@@ -251,9 +251,14 @@ The codes decide the check: a KDC with no single account for the SPN (missing,
 duplicate or another SPN, which the code does not tell apart), SSPI's target
 unknown or unreachable, clock skew, no common encryption type, credentials that
 are missing, expired, unreadable or of a type the client's configuration does
-not allow, an unreachable KDC (area `undetermined` between Kerberos and the
-network) or a realm with no KDC are `diagnosed`; a key mismatch, whose causes
-the client cannot tell apart, the client's own Kerberos library lacking
+not allow, an unreachable KDC or one the client's Kerberos library could not
+find for the realm (`KRB5_REALM_UNKNOWN`, which does not establish that the
+configuration names no realm; both area `undetermined` between Kerberos and
+the network), or a configuration that names no default realm
+(`KRB5_CONFIG_NODEFREALM`) are `diagnosed`; a key mismatch, whose causes
+the client cannot tell apart, a service key that was not available
+(`KRB5KRB_AP_ERR_NOKEY`, which does not establish a key mismatch), the client's
+own Kerberos library lacking
 support for an encryption type (`KRB5_PROG_ETYPE_NOSUPP`: not the KDC's
 answer, so it does not establish that no type is shared), Kerberos mutual
 authentication failing (`KRB5KRB_AP_ERR_MUT_FAIL`, which does not establish a

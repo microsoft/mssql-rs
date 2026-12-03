@@ -311,15 +311,22 @@ pub(super) enum SecuritySignal {
     CacheUnreadable,
     /// No KDC for the realm could be reached.
     KdcUnreachable,
+    /// The client's Kerberos library found no KDC for the requested realm:
+    /// its configuration, profile and DNS locator together gave none. It
+    /// does not establish that the configuration names no realm.
+    KdcNotFound,
     /// Windows found no authority to authenticate the login: no domain
     /// controller could be reached, the domain name is wrong, or a trust
     /// relationship failed.
     NoAuthenticatingAuthority,
-    /// The client's configuration names no KDC or realm for the request.
-    RealmUnknown,
+    /// The client's configuration names no default realm.
+    NoDefaultRealm,
     /// A key did not match: the service could not read the ticket, or the
     /// client could not verify the service's answer.
     KeyMismatch,
+    /// The service had no key it could use to read the client's ticket. It does
+    /// not establish that a key it had did not match.
+    ServiceKeyUnavailable,
     /// Kerberos mutual authentication failed: the client could not confirm
     /// the service's identity. The code does not say why, and does not
     /// establish a key mismatch.
@@ -373,11 +380,12 @@ impl SecuritySignal {
             | KRB5_KCM_MALFORMED_REPLY
             | KRB5_KCM_REPLY_TOO_BIG => Self::CacheUnreadable,
             KRB5_KDC_UNREACH | KRB5_REALM_CANT_RESOLVE => Self::KdcUnreachable,
-            KRB5_REALM_UNKNOWN | KRB5_CONFIG_NODEFREALM => Self::RealmUnknown,
-            KRB5KRB_AP_ERR_MODIFIED
-            | KRB5KRB_AP_ERR_BAD_INTEGRITY
-            | KRB5KRB_AP_ERR_BADKEYVER
-            | KRB5KRB_AP_ERR_NOKEY => Self::KeyMismatch,
+            KRB5_REALM_UNKNOWN => Self::KdcNotFound,
+            KRB5_CONFIG_NODEFREALM => Self::NoDefaultRealm,
+            KRB5KRB_AP_ERR_MODIFIED | KRB5KRB_AP_ERR_BAD_INTEGRITY | KRB5KRB_AP_ERR_BADKEYVER => {
+                Self::KeyMismatch
+            }
+            KRB5KRB_AP_ERR_NOKEY => Self::ServiceKeyUnavailable,
             KRB5KRB_AP_ERR_MUT_FAIL => Self::MutualAuthenticationFailed,
             _ => return None,
         })
@@ -413,7 +421,7 @@ impl SecuritySignal {
         auth_domain: &'static str,
     ) -> (Coverage, Domain) {
         match self {
-            Self::KdcUnreachable => (
+            Self::KdcUnreachable | Self::KdcNotFound => (
                 Coverage::Diagnosed,
                 Domain::undetermined(&[KERBEROS_DOMAIN, "connectivity.network"]),
             ),
@@ -422,6 +430,7 @@ impl SecuritySignal {
                 Domain::undetermined(&[auth_domain, "connectivity.network"]),
             ),
             Self::KeyMismatch
+            | Self::ServiceKeyUnavailable
             | Self::ClientLacksEncryptionType
             | Self::MutualAuthenticationFailed => {
                 (Coverage::Inconclusive, Domain::specific(KERBEROS_DOMAIN))
@@ -508,6 +517,14 @@ impl SecuritySignal {
                 "diagnose.finding.kerberos_kdc_unreachable",
                 format!("The client could not reach a KDC for the realm ({code})."),
             ),
+            Self::KdcNotFound => (
+                "diagnose.finding.kerberos_kdc_not_found",
+                format!(
+                    "The client's Kerberos library found no KDC for the realm ({code}); this \
+                     signal alone does not establish whether the realm name, the Kerberos \
+                     configuration or DNS's KDC records are the cause."
+                ),
+            ),
             Self::NoAuthenticatingAuthority => (
                 "diagnose.finding.sspi_no_authenticating_authority",
                 format!(
@@ -516,12 +533,9 @@ impl SecuritySignal {
                      trust relationship failed; this signal alone does not establish which."
                 ),
             ),
-            Self::RealmUnknown => (
-                "diagnose.finding.kerberos_realm_unknown",
-                format!(
-                    "The client's Kerberos configuration names no KDC or realm for the request \
-                     ({code})."
-                ),
+            Self::NoDefaultRealm => (
+                "diagnose.finding.kerberos_no_default_realm",
+                format!("The client's Kerberos configuration names no default realm ({code})."),
             ),
             Self::KeyMismatch => (
                 "diagnose.finding.kerberos_key_mismatch",
@@ -529,6 +543,13 @@ impl SecuritySignal {
                     "A Kerberos key did not match ({code}): the SPN may be registered on an \
                      account other than the one SQL Server runs as, or that account's key may \
                      have changed; this signal alone does not establish which."
+                ),
+            ),
+            Self::ServiceKeyUnavailable => (
+                "diagnose.finding.kerberos_service_key_unavailable",
+                format!(
+                    "The service had no key it could use to read the client's Kerberos ticket \
+                     ({code}); this signal alone does not establish why."
                 ),
             ),
             Self::MutualAuthenticationFailed => (
@@ -825,7 +846,11 @@ mod tests {
         );
         assert_eq!(
             signal(codes(13, -1_765_328_230)),
-            Some(SecuritySignal::RealmUnknown)
+            Some(SecuritySignal::KdcNotFound)
+        );
+        assert_eq!(
+            signal(codes(13, -1_765_328_160)),
+            Some(SecuritySignal::NoDefaultRealm)
         );
         // No credentials, from GSSAPI, explained by the cache the library
         // could not reach: the cache, not the credentials, is what failed.
@@ -928,6 +953,36 @@ mod tests {
         assert!(text.contains("key did not match"), "{text}");
     }
 
+    /// A service key that was not available is not a key that did not match,
+    /// which Kerberos's own key codes still are; and a realm whose KDC the
+    /// library could not find is not a configuration that names no realm.
+    #[test]
+    fn a_missing_service_key_and_an_unfound_kdc_say_no_more_than_their_codes() {
+        let (signal, text) = kerberos_finding(KRB5KRB_AP_ERR_NOKEY);
+        assert_eq!(signal, SecuritySignal::ServiceKeyUnavailable);
+        assert!(text.contains("(KRB5KRB_AP_ERR_NOKEY)"), "{text}");
+        assert!(!text.contains("key did not match"), "{text}");
+        for mismatch in [
+            KRB5KRB_AP_ERR_MODIFIED,
+            KRB5KRB_AP_ERR_BAD_INTEGRITY,
+            KRB5KRB_AP_ERR_BADKEYVER,
+        ] {
+            assert_eq!(
+                kerberos_finding(mismatch).0,
+                SecuritySignal::KeyMismatch,
+                "{mismatch}"
+            );
+        }
+
+        let (signal, text) = kerberos_finding(KRB5_REALM_UNKNOWN);
+        assert_eq!(signal, SecuritySignal::KdcNotFound);
+        assert!(text.contains("(KRB5_REALM_UNKNOWN)"), "{text}");
+        assert!(!text.contains("configuration names no"), "{text}");
+        let (signal, text) = kerberos_finding(KRB5_CONFIG_NODEFREALM);
+        assert_eq!(signal, SecuritySignal::NoDefaultRealm);
+        assert!(text.contains("configuration names no"), "{text}");
+    }
+
     #[test]
     fn sspi_statuses_give_their_signal() {
         let signal = |status: u32| {
@@ -962,10 +1017,12 @@ mod tests {
     fn only_specific_signals_are_diagnosed() {
         let none = SecurityCodes::default();
         let windows = "security.authentication.windows";
-        // A key mismatch, the client's own library lacking an encryption
-        // type, and mutual authentication failing each leave the cause open.
+        // A key mismatch, a service key that was not available, the client's
+        // own library lacking an encryption type, and mutual authentication
+        // failing each leave the cause open.
         for open in [
             SecuritySignal::KeyMismatch,
+            SecuritySignal::ServiceKeyUnavailable,
             SecuritySignal::ClientLacksEncryptionType,
             SecuritySignal::MutualAuthenticationFailed,
         ] {
@@ -976,12 +1033,17 @@ mod tests {
         let (coverage, domain) = SecuritySignal::WrongPrincipal.coverage(none, windows);
         assert_eq!(coverage, Coverage::Inconclusive);
         assert_eq!(domain, Domain::specific(windows));
-        let (coverage, domain) = SecuritySignal::KdcUnreachable.coverage(none, windows);
-        assert_eq!(coverage, Coverage::Diagnosed);
-        assert_eq!(
-            domain,
-            Domain::undetermined(&[KERBEROS_DOMAIN, "connectivity.network"])
-        );
+        // A KDC that could not be reached and one that could not be found are
+        // each between Kerberos and the network.
+        for kdc in [SecuritySignal::KdcUnreachable, SecuritySignal::KdcNotFound] {
+            let (coverage, domain) = kdc.coverage(none, windows);
+            assert_eq!(coverage, Coverage::Diagnosed, "{kdc:?}");
+            assert_eq!(
+                domain,
+                Domain::undetermined(&[KERBEROS_DOMAIN, "connectivity.network"]),
+                "{kdc:?}"
+            );
+        }
         // Windows's "no authenticating authority" may also be a wrong domain
         // name or a failed trust, not only an unreachable domain controller.
         let (coverage, domain) = SecuritySignal::NoAuthenticatingAuthority.coverage(none, windows);

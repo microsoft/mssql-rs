@@ -3842,9 +3842,9 @@
       ]
     },
     {
-      "id": "diagnose.finding.kerberos_realm_unknown",
-      "message": "The client's Kerberos configuration names no KDC or realm for the request ({code}).",
-      "translation": "The client's Kerberos configuration names no KDC or realm for the request ({code}).",
+      "id": "diagnose.finding.kerberos_no_default_realm",
+      "message": "The client's Kerberos configuration names no default realm ({code}).",
+      "translation": "The client's Kerberos configuration names no default realm ({code}).",
       "placeholders": [
         {
           "id": "code",
@@ -4124,6 +4124,36 @@
       "id": "diagnose.finding.kerberos_mutual_auth_failed",
       "message": "Kerberos mutual authentication failed ({code}): the client could not confirm the service's identity; this signal alone does not establish why.",
       "translation": "Kerberos mutual authentication failed ({code}): the client could not confirm the service's identity; this signal alone does not establish why.",
+      "placeholders": [
+        {
+          "id": "code",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "code"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.kerberos_kdc_not_found",
+      "message": "The client's Kerberos library found no KDC for the realm ({code}); this signal alone does not establish whether the realm name, the Kerberos configuration or DNS's KDC records are the cause.",
+      "translation": "The client's Kerberos library found no KDC for the realm ({code}); this signal alone does not establish whether the realm name, the Kerberos configuration or DNS's KDC records are the cause.",
+      "placeholders": [
+        {
+          "id": "code",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "code"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.kerberos_service_key_unavailable",
+      "message": "The service had no key it could use to read the client's Kerberos ticket ({code}); this signal alone does not establish why.",
+      "translation": "The service had no key it could use to read the client's Kerberos ticket ({code}); this signal alone does not establish why.",
       "placeholders": [
         {
           "id": "code",
