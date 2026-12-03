@@ -23,11 +23,11 @@
 //! Reference: `SSRP::SsrpGetInfo()` and `SSRP::GetAdminPort()` in msodbcsql
 //! `/Sql/Common/DK/sni/src/ssrp.cpp`
 
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use futures::future::select_all;
+use futures::stream::{self, StreamExt};
 use tokio::net::UdpSocket;
 use tracing::{debug, trace};
 
@@ -159,20 +159,7 @@ pub(crate) async fn query_dac_port(
     let resolve = tokio::net::lookup_host((server, ssrp_port));
     let deadline =
         bound_resolution.then(|| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
-    debug!(
-        server,
-        instance, timeout_ms, "Asking SQL Server Browser for the DAC port"
-    );
-    let raw = ask_browser(
-        server,
-        &build_dac_request(instance)?,
-        resolve,
-        timeout_ms,
-        deadline,
-        on_resolved,
-    )
-    .await?;
-    parse_dac_response(&raw).map_err(SsrpLookupError::InvalidResponse)
+    query_browser_dac(server, instance, resolve, timeout_ms, deadline, on_resolved).await
 }
 
 /// [`query_dac_port`] against a Browser on `ssrp_port`, for tests.
@@ -375,6 +362,30 @@ where
     )
     .await
     .map(|response| response.protocols)
+}
+
+/// [`lookup_instance_with`] for the instance's dedicated administrator
+/// connection port.
+#[cfg(test)]
+async fn lookup_dac_port_with<A>(
+    server: &str,
+    instance: &str,
+    resolve: impl std::future::Future<Output = std::io::Result<A>>,
+    timeout_ms: u64,
+) -> Result<u16, SsrpLookupError>
+where
+    A: Iterator<Item = SocketAddr>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    query_browser_dac(
+        server,
+        instance,
+        resolve,
+        timeout_ms,
+        Some(deadline),
+        |_| {},
+    )
+    .await
 }
 
 /// Convert SSRP instance info into an ordered list of [`TransportContext`] variants.
@@ -667,34 +678,63 @@ where
 {
     debug!(server, instance, timeout_ms, "Querying SQL Server Browser");
 
-    let raw = ask_browser(
+    ask_browser(
         server,
         &build_instance_request(instance)?,
         resolve,
         timeout_ms,
         deadline,
         on_resolved,
+        parse_ssrp_response,
     )
-    .await?;
+    .await
+}
 
-    trace!(len = raw.len(), "Received SSRP response");
-
-    parse_ssrp_response(&raw).map_err(SsrpLookupError::InvalidResponse)
+/// [`query_browser`] for the TCP port of the named `instance`'s dedicated
+/// administrator connection: CLNT_UCAST_DAC, and the first answer that is a
+/// DAC port.
+async fn query_browser_dac<A>(
+    server: &str,
+    instance: &str,
+    resolve: impl std::future::Future<Output = std::io::Result<A>>,
+    timeout_ms: u64,
+    deadline: Option<tokio::time::Instant>,
+    on_resolved: impl FnOnce(&[SocketAddr]),
+) -> Result<u16, SsrpLookupError>
+where
+    A: Iterator<Item = SocketAddr>,
+{
+    debug!(
+        server,
+        instance, timeout_ms, "Asking SQL Server Browser for the DAC port"
+    );
+    ask_browser(
+        server,
+        &build_dac_request(instance)?,
+        resolve,
+        timeout_ms,
+        deadline,
+        on_resolved,
+        parse_dac_response,
+    )
+    .await
 }
 
 /// Sends `request` to SQL Server Browser on `server` (resolved by `resolve`,
 /// the Browser port included) at all its addresses, and gives the first
-/// answer from one of them. Without a `deadline`, resolving is not bounded
-/// and the answer is waited for `timeout_ms` after it; with one, both share
-/// it. `on_resolved` is given the addresses asked, once resolved.
-async fn ask_browser<A>(
+/// answer from one of them that `parse` takes. Without a `deadline`,
+/// resolving is not bounded and the answer is waited for `timeout_ms` after
+/// it; with one, both share it. `on_resolved` is given the addresses asked,
+/// once resolved.
+async fn ask_browser<A, T>(
     server: &str,
     request: &[u8],
     resolve: impl std::future::Future<Output = std::io::Result<A>>,
     timeout_ms: u64,
     deadline: Option<tokio::time::Instant>,
     on_resolved: impl FnOnce(&[SocketAddr]),
-) -> Result<Vec<u8>, SsrpLookupError>
+    parse: impl Fn(&[u8]) -> TdsResult<T>,
+) -> Result<T, SsrpLookupError>
 where
     A: Iterator<Item = SocketAddr>,
 {
@@ -727,54 +767,126 @@ where
 
     let deadline =
         deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
-    // The deadline covers opening the sockets and sending too, not only
-    // waiting for the answer: a send that stalls is no answer in time.
-    let asked = tokio::time::Instant::now();
-    match tokio::time::timeout_at(deadline, send_and_receive_first(request, &addrs, deadline)).await
-    {
-        Ok(result) => result,
-        Err(_) => Err(SsrpLookupError::NoAnswer {
-            timeout_ms: u64::try_from(deadline.saturating_duration_since(asked).as_millis())
-                .unwrap_or(u64::MAX),
-            address: addrs
-                .first()
-                .map(|a| a.ip().to_string())
-                .unwrap_or_default(),
-        }),
+    send_and_receive_first(request, &addrs, deadline, parse).await
+}
+
+/// SQL Server Browser at `addrs` gave no answer in the `waited` it had.
+fn no_answer(addrs: &[SocketAddr], waited: Duration) -> SsrpLookupError {
+    SsrpLookupError::NoAnswer {
+        timeout_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+        address: addrs
+            .first()
+            .map(|a| a.ip().to_string())
+            .unwrap_or_default(),
     }
 }
 
 /// Send `request` to every address in `addrs` (one UDP socket per address family)
-/// and return the first valid response by `deadline`.
+/// and return the first answer `parse` takes by `deadline`.
 ///
 /// Uses `recv_from` and accepts a datagram only from one of `addrs`, its IP
 /// address and port both (the Browser answers from the port it was asked
 /// on), to keep spoofed UDP packets from redirecting instance resolution.
-async fn send_and_receive_first(
+async fn send_and_receive_first<T>(
     request: &[u8],
     addrs: &[SocketAddr],
     deadline: tokio::time::Instant,
-) -> Result<Vec<u8>, SsrpLookupError> {
+    parse: impl Fn(&[u8]) -> TdsResult<T>,
+) -> Result<T, SsrpLookupError> {
+    // The deadline covers opening the sockets and sending too, not only
+    // waiting for the answer: a send that stalls is no answer in time. It
+    // bounds only that here; the receive loop owns the rest, so the deadline
+    // cannot turn a malformed answer that came in time into no answer.
+    let started = tokio::time::Instant::now();
+    let (sockets, asked) =
+        match tokio::time::timeout_at(deadline, send_request(request, addrs)).await {
+            Ok(sent) => sent?,
+            Err(_) => {
+                return Err(no_answer(
+                    addrs,
+                    deadline.saturating_duration_since(started),
+                ));
+            }
+        };
+
+    // IP and port only: an IPv6 reply may carry a scope or flow label the
+    // address asked did not.
+    let expected: HashSet<(IpAddr, u16)> = addrs.iter().map(|a| (a.ip(), a.port())).collect();
+    // Every socket's datagrams, as they come.
+    let mut datagrams = stream::select_all(sockets.iter().map(|socket| {
+        Box::pin(stream::unfold(socket, |socket| async move {
+            let mut buf = vec![0u8; RECV_BUF_SIZE];
+            let received = socket.recv_from(&mut buf).await.map(|(n, sender)| {
+                buf.truncate(n);
+                (buf, sender)
+            });
+            Some((received, socket))
+        }))
+    }));
+
+    // SNI takes the first datagram that comes back (`SsrpSocket::ReadEx`),
+    // and `SsrpGetInfo` or `GetAdminPort` fails when it does not parse. This
+    // is deliberately more robust: of a server's several addresses, one may
+    // answer with something malformed and another, a moment later, with a
+    // usable answer. A malformed answer is kept, its error the first's, and
+    // the lookup goes on until an answer parses, every address asked has
+    // answered with something malformed, or the deadline passes.
+    let waited = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let mut malformed = None;
+    let mut answered = HashSet::new();
+    loop {
+        // The sockets' datagrams never end: only the deadline does.
+        let Ok(Some(received)) = tokio::time::timeout_at(deadline, datagrams.next()).await else {
+            return Err(match malformed {
+                Some(error) => SsrpLookupError::InvalidResponse(error),
+                None => no_answer(addrs, waited),
+            });
+        };
+        let (buf, sender) = received.map_err(SsrpLookupError::Receive)?;
+        let from = (sender.ip(), sender.port());
+        if !expected.contains(&from) {
+            // Discard datagram from unexpected sender and keep waiting
+            continue;
+        }
+        trace!(len = buf.len(), %sender, "Received SQL Server Browser answer");
+        match parse(&buf) {
+            Ok(answer) => return Ok(answer),
+            Err(error) => {
+                debug!(%sender, %error, "SQL Server Browser's answer did not parse");
+                let first = malformed.take().unwrap_or(error);
+                answered.insert(from);
+                if asked.is_subset(&answered) {
+                    return Err(SsrpLookupError::InvalidResponse(first));
+                }
+                malformed = Some(first);
+            }
+        }
+    }
+}
+
+/// Sends `request` to each of `addrs` from one UDP socket per address
+/// family: the sockets, and the addresses it went to, IP and port.
+async fn send_request(
+    request: &[u8],
+    addrs: &[SocketAddr],
+) -> Result<(Vec<UdpSocket>, HashSet<(IpAddr, u16)>), SsrpLookupError> {
     let has_v4 = addrs.iter().any(|a| a.is_ipv4());
     let has_v6 = addrs.iter().any(|a| a.is_ipv6());
 
-    let mut sockets: Vec<Arc<UdpSocket>> = Vec::new();
-    // IP and port only: an IPv6 reply may carry a scope or flow label the
-    // address asked did not.
-    let expected: std::collections::HashSet<(std::net::IpAddr, u16)> =
-        addrs.iter().map(|a| (a.ip(), a.port())).collect();
+    let mut sockets = Vec::new();
+    let mut asked = HashSet::new();
 
     // IPv4
-    let mut any_send_succeeded = false;
     let mut bind_error = None;
     let mut send_error = None;
     if has_v4 {
         match UdpSocket::bind("0.0.0.0:0").await {
             Ok(sock) => {
-                let sock = Arc::new(sock);
                 for addr in addrs.iter().filter(|a| a.is_ipv4()) {
                     match sock.send_to(request, addr).await {
-                        Ok(_) => any_send_succeeded = true,
+                        Ok(_) => {
+                            asked.insert((addr.ip(), addr.port()));
+                        }
                         Err(e) => send_error = Some(e),
                     }
                 }
@@ -791,10 +903,11 @@ async fn send_and_receive_first(
     if has_v6 {
         match UdpSocket::bind("[::]:0").await {
             Ok(sock) => {
-                let sock = Arc::new(sock);
                 for addr in addrs.iter().filter(|a| a.is_ipv6()) {
                     match sock.send_to(request, addr).await {
-                        Ok(_) => any_send_succeeded = true,
+                        Ok(_) => {
+                            asked.insert((addr.ip(), addr.port()));
+                        }
                         Err(e) => send_error = Some(e),
                     }
                 }
@@ -811,45 +924,11 @@ async fn send_and_receive_first(
         return Err(SsrpLookupError::Socket(bind_error));
     }
 
-    if !any_send_succeeded {
+    if asked.is_empty() {
         return Err(SsrpLookupError::Send(send_error));
     }
 
-    // Race all socket recv futures against the timeout.
-    // Use recv_from and accept only an address asked, IP and port, to
-    // reject spoofed datagrams.
-    let expected = Arc::new(expected);
-    let recv_futures: Vec<_> = sockets
-        .iter()
-        .map(|sock| {
-            let sock = Arc::clone(sock);
-            let expected = Arc::clone(&expected);
-            Box::pin(async move {
-                loop {
-                    let mut buf = vec![0u8; RECV_BUF_SIZE];
-                    let (n, sender) = sock.recv_from(&mut buf).await?;
-                    if expected.contains(&(sender.ip(), sender.port())) {
-                        buf.truncate(n);
-                        return Ok::<Vec<u8>, std::io::Error>(buf);
-                    }
-                    // Discard datagram from unexpected sender and keep waiting
-                }
-            })
-        })
-        .collect();
-
-    let waited = deadline.saturating_duration_since(tokio::time::Instant::now());
-    match tokio::time::timeout_at(deadline, select_all(recv_futures)).await {
-        Ok((Ok(buf), _, _)) => Ok(buf),
-        Ok((Err(e), _, _)) => Err(SsrpLookupError::Receive(e)),
-        Err(_) => Err(SsrpLookupError::NoAnswer {
-            timeout_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
-            address: addrs
-                .first()
-                .map(|a| a.ip().to_string())
-                .unwrap_or_default(),
-        }),
-    }
+    Ok((sockets, asked))
 }
 
 // ---------------------------------------------------------------------------
@@ -1293,5 +1372,94 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "noAnswer", "{error}");
+    }
+
+    /// Three bytes, which neither answer is.
+    const MALFORMED: [u8; 3] = [SVR_RESP, 3, 0];
+
+    /// Mock SQL Server Browsers on this computer, one per entry: each answers
+    /// the first request it gets with its answer after its delay (ms), or
+    /// stays silent without one. Resolving the server gives their addresses.
+    async fn browsers(
+        answers: Vec<(Option<Vec<u8>>, u64)>,
+    ) -> std::future::Ready<std::io::Result<std::vec::IntoIter<SocketAddr>>> {
+        let mut addresses = Vec::new();
+        for (answer, delay) in answers {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            addresses.push(socket.local_addr().unwrap());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 512];
+                let (_, client) = socket.recv_from(&mut buf).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                match answer {
+                    Some(answer) => {
+                        socket.send_to(&answer, client).await.unwrap();
+                    }
+                    // Keep the socket until the lookup has ended.
+                    None => tokio::time::sleep(Duration::from_secs(5)).await,
+                }
+            });
+        }
+        std::future::ready(Ok(addresses.into_iter()))
+    }
+
+    /// Of a server's two addresses, one answers at once with something
+    /// malformed and the other, a moment later, with the answer: both
+    /// lookups take the answer, where SNI fails on the first datagram.
+    #[tokio::test]
+    async fn a_malformed_answer_from_one_address_does_not_hide_another_s() {
+        let resolve = browsers(vec![
+            (Some(MALFORMED.to_vec()), 0),
+            (Some(dac_answer(53110)), 100),
+        ])
+        .await;
+        let port = lookup_dac_port_with("db01", "INST", resolve, 2000)
+            .await
+            .unwrap();
+        assert_eq!(port, 53110);
+
+        let resolve = browsers(vec![
+            (Some(MALFORMED.to_vec()), 0),
+            (Some(browser_answer(4242)), 100),
+        ])
+        .await;
+        let info = lookup_instance_with("db01", "I", resolve, 2000)
+            .await
+            .unwrap();
+        assert_eq!(info[0].tcp_port, Some(4242));
+    }
+
+    /// Once every address asked has answered with something malformed, the
+    /// lookup fails at once with the first answer's error, as with a single
+    /// address, without waiting out its time limit.
+    #[tokio::test]
+    async fn malformed_answers_from_every_address_fail_at_once() {
+        for answers in [
+            vec![(Some(MALFORMED.to_vec()), 0), (Some(vec![SVR_RESP]), 50)],
+            vec![(Some(MALFORMED.to_vec()), 0)],
+        ] {
+            let started = std::time::Instant::now();
+            let error = lookup_dac_port_with("db01", "INST", browsers(answers).await, 5000)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "invalidResponse", "{error}");
+            assert!(error.to_string().contains("is 3 bytes"), "{error}");
+            assert!(
+                started.elapsed() < Duration::from_millis(2000),
+                "{:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    /// A malformed answer is still the failure when another address stays
+    /// silent until the time limit: it is not no answer.
+    #[tokio::test]
+    async fn a_malformed_answer_outlasts_a_silent_address() {
+        let resolve = browsers(vec![(Some(MALFORMED.to_vec()), 0), (None, 0)]).await;
+        let error = lookup_instance_with("db01", "I", resolve, 300)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "invalidResponse", "{error}");
     }
 }
