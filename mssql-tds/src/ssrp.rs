@@ -181,6 +181,19 @@ pub(crate) fn dac_answer(port: u16) -> Vec<u8> {
     answer
 }
 
+/// SQL Server Browser's answer to an instance request, describing the
+/// instance with `payload` (`ServerName;...;;`), for tests.
+#[cfg(test)]
+pub(crate) fn instance_answer(payload: &str) -> Vec<u8> {
+    let payload_bytes = payload.as_bytes();
+    let size = payload_bytes.len() as u16;
+    let mut buf = Vec::with_capacity(3 + payload_bytes.len());
+    buf.push(SVR_RESP);
+    buf.extend_from_slice(&size.to_le_bytes());
+    buf.extend_from_slice(payload_bytes);
+    buf
+}
+
 /// Why a SQL Server Browser lookup failed, with the operating system's error
 /// where there is one. The client's instance lookup records its
 /// [`code`](Self::code) on its connect stage
@@ -1103,7 +1116,7 @@ mod tests {
         assert_eq!(asked.await.unwrap(), build_dac_request("INST").unwrap());
 
         // An answer with the instance's endpoints is not a DAC answer.
-        let endpoints = make_response(
+        let endpoints = instance_answer(
             "ServerName;MOCK;InstanceName;INST;IsClustered;No;Version;16.0.1000.6;tcp;55555;;",
         );
         let (port, _) = answering_browser(endpoints).await;
@@ -1126,20 +1139,10 @@ mod tests {
 
     // -- Response parsing --------------------------------------------------
 
-    fn make_response(payload: &str) -> Vec<u8> {
-        let payload_bytes = payload.as_bytes();
-        let size = payload_bytes.len() as u16;
-        let mut buf = Vec::with_capacity(3 + payload_bytes.len());
-        buf.push(SVR_RESP);
-        buf.extend_from_slice(&size.to_le_bytes());
-        buf.extend_from_slice(payload_bytes);
-        buf
-    }
-
     #[test]
     fn test_parse_valid_response() {
         let payload = "ServerName;MYSERVER;InstanceName;SQLEXPRESS;IsClustered;No;Version;16.0.1000.6;tcp;54321;np;\\\\MYSERVER\\pipe\\MSSQL$SQLEXPRESS\\sql\\query;;";
-        let buf = make_response(payload);
+        let buf = instance_answer(payload);
 
         let resp = parse_ssrp_response(&buf).unwrap();
         assert_eq!(resp.server_name, "MYSERVER");
@@ -1157,7 +1160,7 @@ mod tests {
     fn test_parse_tcp_only_response() {
         let payload =
             "ServerName;SRV;InstanceName;INST;IsClustered;Yes;Version;15.0.2000.5;tcp;1433;;";
-        let buf = make_response(payload);
+        let buf = instance_answer(payload);
 
         let resp = parse_ssrp_response(&buf).unwrap();
         assert_eq!(resp.protocols.len(), 1);
@@ -1174,7 +1177,7 @@ mod tests {
     #[test]
     fn test_parse_response_bad_marker() {
         let mut buf =
-            make_response("ServerName;S;InstanceName;I;IsClustered;No;Version;1;tcp;99;;");
+            instance_answer("ServerName;S;InstanceName;I;IsClustered;No;Version;1;tcp;99;;");
         buf[0] = 0xFF;
         assert!(parse_ssrp_response(&buf).is_err());
     }
@@ -1182,7 +1185,7 @@ mod tests {
     #[test]
     fn test_parse_response_size_mismatch() {
         let mut buf =
-            make_response("ServerName;S;InstanceName;I;IsClustered;No;Version;1;tcp;99;;");
+            instance_answer("ServerName;S;InstanceName;I;IsClustered;No;Version;1;tcp;99;;");
         buf[1] = 0xFF; // corrupt size field
         assert!(parse_ssrp_response(&buf).is_err());
     }
