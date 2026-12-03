@@ -509,7 +509,7 @@ impl Request {
 /// The version of the diagnostic coverage matrix this implementation follows
 /// (`docs/diagnose-coverage.md`): which phases are checked, with which signals,
 /// and which coverage states each can report.
-pub const COVERAGE_MATRIX_VERSION: &str = "1.5";
+pub const COVERAGE_MATRIX_VERSION: &str = "1.6";
 
 /// A server certificate that expires within this many days is mentioned.
 const CERTIFICATE_EXPIRY_WARNING_DAYS: i64 = 30;
@@ -3877,12 +3877,11 @@ impl Diagnosis {
     /// diagnostic connection opened its transport; `preliminary` is the steps
     /// of that diagnostic connection, read only with `endpoint`, which exists
     /// only when the connection stopped where it was asked and so did not
-    /// fail. When the driver fails in a
-    /// way its errors leave open (not a refused login or database, not a
-    /// missing driver) and that transport opened, `mssql-tds` logs in too, for
-    /// evidence only: phase timings, the TLS failure, Kerberos; or, when it
-    /// connects where the driver could not, that the problem is in sqlcmd's
-    /// own connection.
+    /// fail. When the driver fails in a way its errors leave open (not a
+    /// refused login or database, not a missing driver) and that transport
+    /// opened, `mssql-tds` logs in too, for evidence only: phase timings, the
+    /// TLS failure, Kerberos; or, when it connects where the driver could not,
+    /// that the problem is in sqlcmd's own connection.
     async fn driver_attempt(
         &mut self,
         driver: driver::DriverHook,
@@ -6283,10 +6282,9 @@ fn off_the_tcp_path(transport: Option<&str>) -> bool {
 }
 
 /// Whether what the diagnostic client found on the TCP path is sqlcmd's path:
-/// by the transport its driver reported, which is unknown when the session
-/// query did not run (below the session validation depth) or failed, and then
-/// by the transport the preliminary attempt (`preliminary`) ended on, which
-/// connected to the same server.
+/// by the transport the driver reported or, when it reported none (it failed,
+/// or its row has no transport or names another one), by the transport the
+/// preliminary attempt to the same server (`preliminary`) ended on.
 fn on_the_tcp_path(transport: Option<&str>, preliminary: &[&Step]) -> bool {
     match transport {
         Some(_) => !off_the_tcp_path(transport),
@@ -15765,9 +15763,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// Below the session validation depth the driver's transport is unknown:
-    /// the preliminary attempt's own transport decides whether its certificate
-    /// is on sqlcmd's path, so a pipe it ended on gets none and TCP does.
+    /// Where the driver reports no transport (it failed, its row has none or
+    /// names another one), the preliminary attempt's own transport decides
+    /// whether its certificate is on sqlcmd's path, so a pipe it ended on gets
+    /// none and TCP does. The call sites are covered end to end by
+    /// `a_strict_driver_success_reuses_the_preliminary_certificate`; this pins
+    /// the rule itself.
     #[test]
     fn an_unknown_driver_transport_falls_back_to_the_preliminary_one() {
         let now = unix_ms_now() / 1000;
@@ -15809,24 +15810,14 @@ pub(crate) mod tests {
                     (cs::NAME_VALIDATED, "true"),
                 ],
             );
-            let mut diagnosis = Diagnosis::new(request("tcp:db01,1433", Depth::ConnectionAttempt));
-            diagnosis
-                .checks
-                .push(Check::new(CheckId::ConnectionAttempt, Coverage::Passed));
             let all: Vec<&Step> = stages.list.iter().collect();
-            if on_the_tcp_path(None, &all) {
-                diagnosis.certificate_from_steps(0, &all, false);
-            }
-            assert_eq!(
-                diagnosis.checks[0].field("certificateValidity"),
-                reused.then_some("valid"),
-                "pipe={pipe}"
-            );
+            assert_eq!(on_the_tcp_path(None, &all), reused, "pipe={pipe}");
             // A reported transport still decides.
             assert!(!on_the_tcp_path(Some("namedPipe"), &all));
             assert!(on_the_tcp_path(Some("tcp"), &all));
         }
     }
+
     /// The driver's SPN is the one the data source gave, verbatim, not the
     /// one derived from the endpoint.
     #[test]

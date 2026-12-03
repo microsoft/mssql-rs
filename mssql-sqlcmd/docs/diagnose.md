@@ -1,6 +1,6 @@
 # sqlcmd diagnose
 
-`sqlcmd diagnose [-S <server> | -D -S <dsn>] [-U <login> -P <password> | -E | -G {-U <login> -P <password> | -P <token-file>}] [-d <database>] [-N[s|m|o]] [-C] [-F <certificate-name>] [-l <seconds>] [-K ReadOnly] [-M] [-a <packet-size>] [-A] [-H <workstation>] [--depth <depth>] [--local-detail] [--format json]`
+`sqlcmd diagnose [-S <server> | -D -S <dsn>] [-U <login> -P <password> | -E | -G {-U <login> -P <password> | -P <token-file>}] [-d <database>] [-N[s|m|o]] [-C] [-F <certificate-name>] [-l <seconds>] [-K ReadOnly] [-M] [-a <packet-size>] [-A] [-H <workstation>] [-J <file>] [--depth <depth>] [--local-detail] [--format json]`
 checks, from the bottom up, that a connection can be made, and when it cannot,
 where and why. It follows the diagnostic depths of the sqlcmd specification;
 each includes the ones before it, and the deepest is the default:
@@ -65,9 +65,9 @@ The caller must supply those resolved settings; the library does not read
 `odbc.ini` itself. **Native sqlcmd rejects
 `diagnose -D` on Linux and macOS**; native DSN resolution is separate work.
 DSN connections outside `diagnose` are unaffected. On Windows, native
-sqlcmd treats `-D` as obsolete. Native diagnosis also refuses `-J`,
-and `-G` without `-U` or `-P`. Command-line `-K` and `-M` are supported through the request fields
-below.
+sqlcmd treats `-D` as obsolete. Native diagnosis also refuses `-G` without
+`-U` or `-P`. Command-line `-K`, `-M` and `-J` are supported through the request
+fields below.
 
 Native diagnosis rejects password-change switches `-z` and `-Z` before
 connecting. Password changes remain available outside `diagnose`.
@@ -147,7 +147,9 @@ no credentials are sent. It is reported on the connection attempt, with a
 limitation that it is that handshake's: a server that routes logins elsewhere,
 as an Azure SQL gateway does, may have ended sqlcmd's connection on a server
 with another certificate, and redirect evidence needs a login, so a driver
-success has none. A server that does not encrypt has no certificate to report,
+success has none. A server that does not encrypt has no certificate to report, and on macOS a
+Strict connection over TCP reports the certificate only when it is pinned
+(`ServerCertificate`),
 and when the driver connects over a named pipe or shared memory none is
 reported, since the TCP path is not its path. The extra connection is evidence
 beyond the driver's own attempt (spec FR-065, pending approval under 49434).
