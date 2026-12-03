@@ -866,7 +866,12 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                     ],
                 ));
             }
-            if let Some(offset) = check.field("clockOffsetMs") {
+            // Only a skew beyond what Kerberos tolerates is worth a line; the
+            // measured offset is always in the JSON.
+            if let Some(offset) = check.field("clockOffsetMs").filter(|o| {
+                o.parse::<i64>()
+                    .is_ok_and(|o| o.abs() > super::KERBEROS_CLOCK_TOLERANCE_MS)
+            }) {
                 parts.push(tr(
                     locale,
                     "diagnose.detail.clock_offset",
@@ -1157,24 +1162,33 @@ pub fn text_in(report: &Report, locale: &str) -> String {
         if let Some(name) = &server.name {
             let _ = write!(out, " ({})", r.name(Category::Server, name));
         }
+        // The database is named only when the evidence has it.
+        let has_database = !server.database.is_empty();
+        let database = r.name(Category::Database, &server.database);
         let _ = write!(
             out,
             "{}",
-            match server.encrypted {
-                Some(encrypted) => tr(
+            match (server.encrypted, has_database) {
+                (Some(encrypted), true) => tr(
                     locale,
                     "diagnose.server.detail_suffix",
                     &[
-                        ("database", &r.name(Category::Database, &server.database)),
+                        ("database", &database),
                         ("encryption", &encrypted_text(report, encrypted, locale)),
                     ],
                 ),
+                (Some(encrypted), false) => tr(
+                    locale,
+                    "diagnose.comma_value",
+                    &[("value", &encrypted_text(report, encrypted, locale))],
+                ),
                 // Not known: sqlcmd's own driver does not say.
-                None => tr(
+                (None, true) => tr(
                     locale,
                     "diagnose.server.database_suffix",
-                    &[("database", &r.name(Category::Database, &server.database))],
+                    &[("database", &database)],
                 ),
+                (None, false) => String::new(),
             }
         );
         if let Some(target_type) = server.target_type() {
@@ -2167,9 +2181,20 @@ mod tests {
                 .join(&separator),
                 "{locale}"
             );
+            assert_eq!(check_text(&session, None, &mut r, locale), "", "{locale}");
+            let skewed = check(
+                CheckId::SessionValidation,
+                Coverage::Passed,
+                1,
+                vec![Field::plain("clockOffsetMs", "400000")],
+            );
             assert_eq!(
-                check_text(&session, None, &mut r, locale),
-                tr(locale, "diagnose.detail.clock_offset", &[("offset", &"12")]),
+                check_text(&skewed, None, &mut r, locale),
+                tr(
+                    locale,
+                    "diagnose.detail.clock_offset",
+                    &[("offset", &"400000")]
+                ),
                 "{locale}"
             );
         }
