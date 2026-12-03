@@ -2449,6 +2449,17 @@ impl Diagnosis {
                 _ => None,
             };
             Box::pin(self.driver_attempt(driver, target, endpoint)).await;
+            // What the preliminary attempt saw of the certificate, which a
+            // Strict handshake in its transport records even when it fails
+            // there: added to the driver's check, whose result stays the
+            // result.
+            if let Some(index) = self
+                .checks
+                .iter()
+                .position(|c| c.id == CheckId::ConnectionAttempt)
+            {
+                self.certificate_from_steps(index, &all, ended);
+            }
             return;
         }
         let all_groups = transports(&all);
@@ -4289,7 +4300,9 @@ impl Diagnosis {
     /// of its own, which the driver's does not stand for; a failure of it
     /// is not the driver's result, so it adds nothing but the certificate.
     async fn certificate_attempt(&mut self, index: usize) {
-        if cancel_requested() {
+        // The preliminary attempt already saw it (with Strict encryption its
+        // transport includes the handshake): no second connection.
+        if cancel_requested() || self.checks[index].field("certificateValidity").is_some() {
             return;
         }
         self.recorder.clear();
@@ -4307,16 +4320,20 @@ impl Diagnosis {
         )
         .await;
         let steps = self.recorder.steps();
-        self.certificate_from_steps(index, &steps);
+        let all: Vec<&Step> = steps.iter().collect();
+        self.certificate_from_steps(index, &all, &Ended::Connected);
     }
 
-    /// Adds the certificate the handshake of [`Self::certificate_attempt`]
-    /// recorded (`steps`) to the driver's connection attempt check, `index`.
-    fn certificate_from_steps(&mut self, index: usize, steps: &[Step]) {
-        let all: Vec<&Step> = steps.iter().collect();
-        let from = transports(&all).last().and_then(Transport::started);
+    /// Adds the certificate the diagnostic client's handshake recorded (`all`)
+    /// to the driver's connection attempt check, `index`, when the check has
+    /// none: the driver's result stays authoritative, and no login is made.
+    fn certificate_from_steps(&mut self, index: usize, all: &[&Step], ended: &Ended) {
+        if self.checks[index].field("certificateValidity").is_some() {
+            return;
+        }
+        let from = transports(all).last().and_then(Transport::started);
         let mut check = self.checks[index].clone();
-        if self.certificate_evidence(&mut check, &all, from, &Ended::Connected) {
+        if self.certificate_evidence(&mut check, all, from, ended) {
             self.checks[index] = check;
             self.limitation_text(LocalizedText::new(
                 "diagnose.limitation.certificate_before_login",
@@ -6882,7 +6899,9 @@ fn is_tls_error(error: &Error) -> bool {
 fn tls_category(error: &Error) -> Option<&'static str> {
     match error {
         Error::CertificateExpired => return Some("expired"),
-        Error::CertificateMismatch => return Some("hostnameMismatch"),
+        // A pinned certificate that differs from the server's is not the
+        // certificate the connection trusts; it says nothing about the name.
+        Error::CertificateMismatch => return Some("trustChain"),
         Error::NoServerCertificate => return Some("trustChain"),
         _ => {}
     }
@@ -7141,7 +7160,7 @@ pub(crate) mod tests {
         // read from the text is only classified.
         for (error, category) in [
             (Error::CertificateExpired, "expired"),
-            (Error::CertificateMismatch, "hostnameMismatch"),
+            (Error::CertificateMismatch, "trustChain"),
             (Error::NoServerCertificate, "trustChain"),
         ] {
             let c = classify(&error, Some(Stage::Tls), &sql_login());
@@ -15468,13 +15487,13 @@ pub(crate) mod tests {
         };
         let report = rejected(false);
         let attempt = checked(&report, CheckId::ConnectionAttempt);
-        assert_eq!(attempt.field("tlsFailure"), Some("hostnameMismatch"));
+        assert_eq!(attempt.field("tlsFailure"), Some("trustChain"));
         assert_eq!(attempt.field("certificateValidity"), None);
         assert!(unavailable(&report), "{:#?}", report.limitations);
 
         let pinned = rejected(true);
         let attempt = checked(&pinned, CheckId::ConnectionAttempt);
-        assert_eq!(attempt.field("tlsFailure"), Some("hostnameMismatch"));
+        assert_eq!(attempt.field("tlsFailure"), Some("trustChain"));
         assert_eq!(attempt.field("certificateValidity"), Some("valid"));
         assert!(!unavailable(&pinned), "{:#?}", pinned.limitations);
     }
@@ -15513,6 +15532,86 @@ pub(crate) mod tests {
         );
         assert!(context.ipaddress_preference == TdsIpAddressPreference::IPv6First);
         assert_eq!(context.failover_partner, base.failover_partner);
+    }
+
+    /// With Strict encryption the preliminary attempt's transport includes the
+    /// handshake, so a pinned certificate it rejected there has still been
+    /// seen: its details are added to the driver's check, the driver's result
+    /// stays the result, and no login is made for them.
+    #[test]
+    fn a_certificate_a_strict_handshake_rejected_reaches_the_driver_check() {
+        let now = unix_ms_now() / 1000;
+        let (not_before, not_after) =
+            ((now - 86_400).to_string(), (now + 86_400 * 100).to_string());
+        let stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(false),
+                1,
+                5,
+                &[
+                    (cs::ADDRESS, "10.0.0.1"),
+                    (cs::PORT, "1433"),
+                    (cs::INCLUDES_TLS, "true"),
+                ],
+            )
+            .add(
+                Stage::Certificate,
+                Some(true),
+                4,
+                4,
+                &[
+                    (cs::NOT_BEFORE, not_before.as_str()),
+                    (cs::NOT_AFTER, not_after.as_str()),
+                    (cs::EXPECTED_NAME, "db01"),
+                    (cs::NAME_MATCHES, "true"),
+                    (cs::CHAIN_VALIDATED, "false"),
+                    (cs::NAME_VALIDATED, "false"),
+                    (cs::PINNED, "true"),
+                ],
+            );
+        let mut input = request("tcp:db01,1433", Depth::ConnectionAttempt);
+        input.encrypt = Encrypt::Strict;
+        input.server_certificate = Some("/etc/ssl/pinned.pem".to_string());
+        let mut diagnosis = Diagnosis::new(input);
+        let target = self::input(&mut diagnosis).unwrap();
+        let (hook, calls) = fake_driver(open_driver_failure());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(diagnosis.observe(
+                &target,
+                stages.list,
+                &Ended::Failed(Error::CertificateMismatch),
+                10,
+                None,
+                Some(hook),
+            ));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let attempt = diagnosis
+            .checks
+            .iter()
+            .find(|c| c.id == CheckId::ConnectionAttempt)
+            .unwrap();
+        assert_ne!(attempt.coverage, Coverage::Passed, "{attempt:#?}");
+        assert_eq!(attempt.field("certificateValidity"), Some("valid"));
+        assert_eq!(attempt.field("certificatePinned"), Some("true"));
+        assert!(
+            diagnosis
+                .limitations
+                .iter()
+                .any(|l| l.render("en-US").starts_with("The certificate is the one")),
+            "{:#?}",
+            diagnosis.limitations
+        );
     }
 
     /// The driver's SPN is the one the data source gave, verbatim, not the
@@ -15584,7 +15683,11 @@ pub(crate) mod tests {
             diagnosis
                 .checks
                 .push(Check::new(CheckId::ConnectionAttempt, Coverage::Passed));
-            diagnosis.certificate_from_steps(0, &stages.list);
+            diagnosis.certificate_from_steps(
+                0,
+                &stages.list.iter().collect::<Vec<_>>(),
+                &Ended::Connected,
+            );
             diagnosis
         };
         let seen = handshake(true);
