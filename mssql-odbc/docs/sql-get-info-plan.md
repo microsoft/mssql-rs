@@ -36,14 +36,17 @@ verified reason:
   Driver Manager never sees that for the handle types because the DM answers
   them first; a consumer that loads the driver and resolves `SQLGetInfoW`
   directly (mssql-python) bypasses the DM and does observe the `HY096`.
-- The driver-specific reserved band returns `HYC00` rather than `HY096` in
-  msodbcsql (`sqlcinfo.cpp:699-708`). Measured against retail msodbcsql18
-  18.7.1.1 (`SQL_DRIVER_VER=18.07.0001`), the band is 1151..1198; 1150 and
-  1201 and above answer `HY096`. The band bounds are internal to the msodbcsql
-  build, not in a published header, and no in-scope information type falls in
-  it, so this driver's `HY096` fallthrough stays. Within the band, msodbcsql
-  answers only `SQL_INFO_SS_NETLIB_NAMEW` (1199) and `SQL_INFO_SS_NETLIB_NAMEA`
-  (1200); see [Other SQLGetInfo differences](#other-sqlgetinfo-differences).
+- msodbcsql reserves 1151..1200 for driver-specific information types
+  (`SQL_INFO_SS_RESERVED_FIRST`/`_LAST`, defined only in its internal
+  `sqlsrv.h`). It answers just the top two, `SQL_INFO_SS_NETLIB_NAMEW` (1199)
+  and `SQL_INFO_SS_NETLIB_NAMEA` (1200), which begin at the published
+  `SQL_INFO_SS_FIRST`; see
+  [Other SQLGetInfo differences](#other-sqlgetinfo-differences). The rest of
+  the range, 1151..1198, returns `HYC00` rather than `HY096`
+  (`sqlcinfo.cpp:699-709`). Measured against retail msodbcsql18 18.7.1.1
+  (`SQL_DRIVER_VER=18.07.0001`): 1151..1198 answer `HYC00`; 1150 and 1201 and
+  above answer `HY096`. No in-scope information type falls in 1151..1198, so
+  this driver's `HY096` fallthrough stays.
 
 AB#49811 swept identifiers 0..220, 1150..1300 and 10000..10050 through
 `SQLGetInfoW` on both drivers, skipping the five handle types the Driver
