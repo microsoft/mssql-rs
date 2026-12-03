@@ -124,6 +124,61 @@ where
     }
 }
 
+/// Parses an INFO payload (the bytes after the token type) from `bytes`, returning
+/// the token and the payload length consumed.
+///
+/// Returns `None` unless the whole token is present and its fields fill the
+/// declared length exactly with valid UTF-16. [`InfoTokenParser`] reads the
+/// fields without checking the declared length, so any token that would make
+/// the two disagree is left to it.
+pub(crate) fn buffered_info_token(bytes: &[u8]) -> Option<(InfoToken, usize)> {
+    fn take<'a>(body: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
+        let (head, tail) = body.split_at_checked(length)?;
+        *body = tail;
+        Some(head)
+    }
+    fn utf16(bytes: &[u8]) -> Option<String> {
+        char::decode_utf16(
+            bytes
+                .chunks_exact(2)
+                .map(|unit| u16::from_le_bytes([unit[0], unit[1]])),
+        )
+        .collect::<Result<String, _>>()
+        .ok()
+    }
+
+    let declared = usize::from(u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?));
+    let mut body = bytes.get(2..2 + declared)?;
+    let number = u32::from_le_bytes(take(&mut body, 4)?.try_into().ok()?);
+    let [state, severity] = take(&mut body, 2)?.try_into().ok()?;
+    let message_units = u16::from_le_bytes(take(&mut body, 2)?.try_into().ok()?);
+    let message = if message_units == crate::io::packet_reader::LENGTH_NULL {
+        String::new()
+    } else {
+        utf16(take(&mut body, usize::from(message_units) * 2)?)?
+    };
+    let server_units = *take(&mut body, 1)?.first()?;
+    let server_name = utf16(take(&mut body, usize::from(server_units) * 2)?)?;
+    let proc_units = *take(&mut body, 1)?.first()?;
+    let proc_name = utf16(take(&mut body, usize::from(proc_units) * 2)?)?;
+    let line_number = u32::from_le_bytes(take(&mut body, 4)?.try_into().ok()?);
+    if !body.is_empty() {
+        return None;
+    }
+    Some((
+        InfoToken {
+            number,
+            state,
+            severity,
+            message,
+            server_name,
+            proc_name,
+            line_number,
+        },
+        2 + declared,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +348,58 @@ mod tests {
             }
             _ => panic!("Expected Info token"),
         }
+    }
+
+    fn info_payload(message: &str, proc_name: &str, slack: usize) -> Vec<u8> {
+        let message_bytes = encode_utf16_string(message);
+        let proc_bytes = encode_utf16_string(proc_name);
+        let length = 4 + 1 + 1 + 2 + message_bytes.len() + 1 + 1 + proc_bytes.len() + 4 + slack;
+        let mut payload = (length as u16).to_le_bytes().to_vec();
+        payload.extend_from_slice(&5701_u32.to_le_bytes());
+        payload.extend_from_slice(&[2, 10]);
+        payload.extend_from_slice(&(message.encode_utf16().count() as u16).to_le_bytes());
+        payload.extend_from_slice(&message_bytes);
+        payload.push(0);
+        payload.push(proc_name.encode_utf16().count() as u8);
+        payload.extend_from_slice(&proc_bytes);
+        payload.extend_from_slice(&9_u32.to_le_bytes());
+        payload.extend(std::iter::repeat_n(0, slack));
+        payload
+    }
+
+    #[tokio::test]
+    async fn buffered_info_token_matches_the_async_parser() {
+        let payload = info_payload("caf\u{e9} \u{1f600}", "sp_x", 0);
+        let (buffered, consumed) = buffered_info_token(&payload).unwrap();
+        assert_eq!(consumed, payload.len());
+
+        let mut builder = TestPacketBuilder::new(PacketType::TabularResult);
+        let mut reader =
+            create_network_transport_with_data(builder.append_bytes(&payload).build().as_slice());
+        let Tokens::Info(parsed) = InfoTokenParser::default()
+            .parse(&mut reader, &ParserContext::default())
+            .await
+            .unwrap()
+        else {
+            panic!("Expected Info token");
+        };
+        assert_eq!(buffered.number, parsed.number);
+        assert_eq!(buffered.state, parsed.state);
+        assert_eq!(buffered.severity, parsed.severity);
+        assert_eq!(buffered.message, parsed.message);
+        assert_eq!(buffered.server_name, parsed.server_name);
+        assert_eq!(buffered.proc_name, parsed.proc_name);
+        assert_eq!(buffered.line_number, parsed.line_number);
+    }
+
+    #[test]
+    fn buffered_info_token_leaves_anything_unusual_to_the_async_parser() {
+        let whole = info_payload("message", "", 0);
+        assert!(buffered_info_token(&whole[..whole.len() - 1]).is_none());
+        assert!(buffered_info_token(&info_payload("message", "", 2)).is_none());
+
+        let mut unpaired = info_payload("ab", "", 0);
+        unpaired[10..12].copy_from_slice(&0xd800_u16.to_le_bytes());
+        assert!(buffered_info_token(&unpaired).is_none());
     }
 }
