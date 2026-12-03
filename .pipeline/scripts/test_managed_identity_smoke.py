@@ -43,6 +43,18 @@ class NonRetryableIdentityError(Exception):
     pass
 
 
+class CredentialUnavailableError(Exception):
+    pass
+
+
+class ServiceRequestError(Exception):
+    pass
+
+
+class ServiceResponseError(Exception):
+    pass
+
+
 class FakeCredential:
     def __init__(self, outcomes):
         self.outcomes = iter(outcomes)
@@ -94,6 +106,50 @@ class ManagedIdentityReadinessTests(unittest.TestCase):
                 retryable_exceptions=(RetryableIdentityError,),
                 sleep=lambda _: None,
             )
+
+    def test_default_exception_policy_retries_sdk_transient_errors(self):
+        identity = types.ModuleType("azure.identity")
+        identity.CredentialUnavailableError = CredentialUnavailableError
+        exceptions = types.ModuleType("azure.core.exceptions")
+        exceptions.ServiceRequestError = ServiceRequestError
+        exceptions.ServiceResponseError = ServiceResponseError
+        azure = types.ModuleType("azure")
+        azure.__path__ = []
+        core = types.ModuleType("azure.core")
+        core.__path__ = []
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "azure": azure,
+                "azure.core": core,
+                "azure.core.exceptions": exceptions,
+                "azure.identity": identity,
+            },
+        ):
+            for error in (
+                CredentialUnavailableError,
+                ServiceRequestError,
+                ServiceResponseError,
+            ):
+                with self.subTest(error=error.__name__):
+                    delays = []
+                    token = pycore_conftest._managed_identity_token(
+                        FakeCredential([error(), "token"]),
+                        attempts=2,
+                        retry_delay_seconds=3,
+                        sleep=delays.append,
+                    )
+                    self.assertEqual(token, "token")
+                    self.assertEqual(delays, [3])
+
+            with self.assertRaises(NonRetryableIdentityError):
+                pycore_conftest._managed_identity_token(
+                    FakeCredential([NonRetryableIdentityError()]),
+                    attempts=2,
+                    retry_delay_seconds=0,
+                    sleep=lambda _: None,
+                )
 
     def test_reuses_one_credential_instance_per_client_id(self):
         created = []
