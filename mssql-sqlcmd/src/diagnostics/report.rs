@@ -559,6 +559,20 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                 )
             }
         }
+        // An instance name too long for a SQL Server Browser request: none
+        // was sent, for the DAC port or the instance's endpoints.
+        super::CheckId::InstanceResolution
+            if check.field("result") == Some("instanceNameTooLong") =>
+        {
+            tr(
+                locale,
+                "diagnose.detail.instance_name_too_long",
+                &[
+                    ("host", &named(r, "host").join("")),
+                    ("instance", &named(r, "instance").join("")),
+                ],
+            )
+        }
         // The Browser's DAC request: a dedicated administrator connection's
         // port, for a named instance or (without one) the default instance.
         super::CheckId::InstanceResolution if check.field(super::BROWSER_REQUEST).is_some() => {

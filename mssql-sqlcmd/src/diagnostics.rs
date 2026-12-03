@@ -2876,8 +2876,11 @@ impl Diagnosis {
         }
         // What is blocked without the endpoint: a port, which only the user
         // can then give, or a pipe. A dedicated administrator connection
-        // takes no port: only the Browser can give it.
-        let needs_port = target.protocol.uses_tcp() && !dac;
+        // takes no port: only the Browser can give it. An instance name
+        // longer than a request carries was never sent: the name, not the
+        // Browser, is what failed, and no port is asked for.
+        let name_too_long = step.detail(connect_stage::RESULT) == Some("instanceNameTooLong");
+        let needs_port = target.protocol.uses_tcp() && !dac && !name_too_long;
         let blocks = if needs_port {
             Skip::PortRequired
         } else {
@@ -2936,12 +2939,14 @@ impl Diagnosis {
             return Some(blocks);
         }
         // An answer that could not be used is evidence about the Browser; no
-        // answer at all is not.
+        // answer at all is not. A name too long to send is the input's.
         check.coverage = match code {
-            "invalidResponse" | "noTcpPort" => Coverage::Diagnosed,
+            "invalidResponse" | "noTcpPort" | "instanceNameTooLong" => Coverage::Diagnosed,
             _ => Coverage::Inconclusive,
         };
-        check.domain = Some(if check.coverage == Coverage::Diagnosed {
+        check.domain = Some(if name_too_long {
+            Domain::specific("client.inputConfiguration")
+        } else if check.coverage == Coverage::Diagnosed {
             Domain::specific("connectivity.instanceResolution")
         } else if unresolved {
             Domain::undetermined(&["connectivity.nameResolution", "connectivity.network"])
@@ -2949,6 +2954,26 @@ impl Diagnosis {
             Domain::undetermined(&["connectivity.instanceResolution", "connectivity.network"])
         });
         self.checks.push(check);
+        if name_too_long {
+            self.finding(
+                Certainty::Confirmed,
+                id,
+                LocalizedText::new_with_args(
+                    "diagnose.finding.instance_name_too_long",
+                    format!(
+                        "The instance name {instance} is longer than a SQL Server Browser \
+                         request carries (32 bytes in the system code page), so no request was \
+                         sent to SQL Server Browser on {host}."
+                    ),
+                    vec![
+                        LocalizedArg::text("instance", instance),
+                        LocalizedArg::text("host", host),
+                    ],
+                ),
+            );
+            self.errors.push(record);
+            return Some(blocks);
+        }
         let problem_arg = LocalizedArg::localized_text("problem", &problem);
         let finding = if default_dac {
             LocalizedText::new_with_args(
@@ -6518,6 +6543,12 @@ fn ssrp_problem_text(code: &str, detail: Option<&str>) -> LocalizedText {
             "it answered but listed no endpoint the client can use",
             vec![],
         ),
+        "instanceNameTooLong" => LocalizedText::new(
+            "diagnose.error.ssrp_instance_name_too_long",
+            "the instance name is longer than a SQL Server Browser request carries (32 bytes in \
+             the system code page); no request was sent",
+            vec![],
+        ),
         _ => detailed(
             "diagnose.error.ssrp_failed",
             "the lookup failed",
@@ -9923,6 +9954,78 @@ pub(crate) mod tests {
         );
         assert!(report.limitations.is_empty(), "{:#?}", report.limitations);
         assert_eq!(report.exit_code(), 2, "{report:#?}");
+    }
+
+    /// An instance name longer than a SQL Server Browser request carries
+    /// (32 bytes in the system code page) is not sent: instance resolution
+    /// is the input's failure, not the Browser's, asks for no port, and
+    /// blocks the checks after it. The errors read as the driver words a
+    /// failed lookup.
+    #[test]
+    fn an_instance_name_too_long_for_a_browser_request_is_the_inputs_failure() {
+        let long = "A".repeat(33);
+        for (server, lookup_error) in [
+            (
+                format!("admin:127.0.0.1\\{long}"),
+                "An error occurred while obtaining the dedicated administrator connection (DAC) \
+                 port.",
+            ),
+            (
+                format!("tcp:127.0.0.1\\{long}"),
+                "Error Locating Server/Instance Specified",
+            ),
+        ] {
+            let report = run(request(&server, Depth::SessionValidation));
+            let lookup = checked(&report, CheckId::InstanceResolution);
+            assert_eq!(
+                lookup.coverage,
+                Coverage::Diagnosed,
+                "{server}: {report:#?}"
+            );
+            assert_eq!(lookup.field("result"), Some("instanceNameTooLong"));
+            assert_eq!(lookup.field(REQUIRES), None);
+            assert_eq!(
+                lookup.domain,
+                Some(Domain::specific("client.inputConfiguration"))
+            );
+            for id in [
+                CheckId::TcpConnect,
+                CheckId::ConnectionAttempt,
+                CheckId::SessionValidation,
+            ] {
+                assert_eq!(
+                    checked(&report, id).skip,
+                    Some(Skip::BlockedBy(CheckId::InstanceResolution)),
+                    "{server}: {id:?}"
+                );
+            }
+            let findings: Vec<String> = report
+                .findings
+                .iter()
+                .map(|f| f.text.render("en-US"))
+                .collect();
+            assert_eq!(
+                findings,
+                [format!(
+                    "The instance name {long} is longer than a SQL Server Browser request \
+                     carries (32 bytes in the system code page), so no request was sent to SQL \
+                     Server Browser on 127.0.0.1."
+                )],
+                "{server}"
+            );
+            let text = report::text(&report);
+            assert!(
+                text.contains(&format!(
+                    "127.0.0.1\\{long}: instance name too long for a SQL Server Browser request"
+                )),
+                "{text}"
+            );
+            let errors = error_lines(&text);
+            assert_eq!(errors.len(), 2, "{text}");
+            assert!(errors[0].contains(lookup_error), "{text}");
+            assert!(errors[1].contains("A network-related"), "{text}");
+            assert_eq!(report.exit_code(), 1, "{server}");
+        }
     }
 
     /// A default instance's dedicated administrator connection to db01: port

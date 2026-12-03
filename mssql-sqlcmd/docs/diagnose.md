@@ -145,6 +145,15 @@ is `inconclusive`, with `"result": "notAttempted"` and the time-limit error;
 likewise for the pipe the Browser's answer pointed to (`np:`, or without a
 prefix an answer with only a pipe), named by `transport` and `pipe`.
 
+A request carries the instance name in the system code page (the ANSI code
+page on Windows, UTF-8 elsewhere), at most 32 bytes of it. A longer name, for
+a named instance or its dedicated administrator connection, is not sent:
+`instanceResolution` is `diagnosed`, with `"result": "instanceNameTooLong"`
+and `client.inputConfiguration`, its finding gives the limit and says no
+request was sent, no port is asked for, and the checks after it are
+`blockedByPrerequisite`. Its errors read as the driver words a failed lookup
+(SNI's error 26, or 43 for a dedicated administrator connection).
+
 A dedicated administrator connection (`admin:` or `-A`) to a named instance
 gets its port from SQL Server Browser's DAC request, as the client does:
 `instanceResolution` carries `"browserRequest": "dac"`, and the instance's

@@ -3668,6 +3668,58 @@
       "message": "the server name did not resolve in the time limit",
       "translation": "the server name did not resolve in the time limit",
       "placeholders": []
+    },
+    {
+      "id": "diagnose.error.ssrp_instance_name_too_long",
+      "message": "the instance name is longer than a SQL Server Browser request carries (32 bytes in the system code page); no request was sent",
+      "translation": "the instance name is longer than a SQL Server Browser request carries (32 bytes in the system code page); no request was sent",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.instance_name_too_long",
+      "message": "The instance name {instance} is longer than a SQL Server Browser request carries (32 bytes in the system code page), so no request was sent to SQL Server Browser on {host}.",
+      "translation": "The instance name {instance} is longer than a SQL Server Browser request carries (32 bytes in the system code page), so no request was sent to SQL Server Browser on {host}.",
+      "placeholders": [
+        {
+          "id": "instance",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "instance"
+        },
+        {
+          "id": "host",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "host"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.instance_name_too_long",
+      "message": "{host}\\{instance}: instance name too long for a SQL Server Browser request",
+      "translation": "{host}\\{instance}: instance name too long for a SQL Server Browser request",
+      "placeholders": [
+        {
+          "id": "host",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "host"
+        },
+        {
+          "id": "instance",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "instance"
+        }
+      ]
     }
   ]
 }
