@@ -3724,21 +3724,6 @@
       ]
     },
     {
-      "id": "diagnose.finding.certificate_name_not_matched",
-      "message": "The server certificate does not name {name}. The connection accepted it because certificate validation was not requested.",
-      "translation": "The server certificate does not name {name}. The connection accepted it because certificate validation was not requested.",
-      "placeholders": [
-        {
-          "id": "name",
-          "string": "%[1]s",
-          "type": "string",
-          "underlyingType": "string",
-          "argNum": 1,
-          "expr": "name"
-        }
-      ]
-    },
-    {
       "id": "diagnose.limitation.certificate_details_unavailable",
       "message": "The server certificate's subject, alternative names and validity are not available: the TLS stack rejected the connection before exposing the certificate, and diagnose does not accept a certificate it cannot validate in order to read it.",
       "translation": "The server certificate's subject, alternative names and validity are not available: the TLS stack rejected the connection before exposing the certificate, and diagnose does not accept a certificate it cannot validate in order to read it.",
@@ -3794,12 +3779,6 @@
           "expr": "seconds"
         }
       ]
-    },
-    {
-      "id": "diagnose.limitation.certificate_before_login",
-      "message": "The certificate is the one the diagnostic client (mssql-tds) saw in a TLS handshake of its own, before login. If the server routes logins elsewhere, as an Azure SQL gateway does, sqlcmd's connection may have ended on a server with another certificate.",
-      "translation": "The certificate is the one the diagnostic client (mssql-tds) saw in a TLS handshake of its own, before login. If the server routes logins elsewhere, as an Azure SQL gateway does, sqlcmd's connection may have ended on a server with another certificate.",
-      "placeholders": []
     },
     {
       "id": "diagnose.limitation.failover_partner",

@@ -2463,7 +2463,7 @@ impl Diagnosis {
                 .position(|c| c.id == CheckId::ConnectionAttempt)
                 .filter(|&i| on_the_tcp_path(self.checks[i].field("transport"), &all))
             {
-                self.certificate_from_steps(index, &all, matches!(ended, Ended::Failed(_)));
+                self.certificate_from_steps(index, &all);
             }
             return;
         }
@@ -3971,7 +3971,7 @@ impl Diagnosis {
                 // the handshake: no second one for what it already saw.
                 // The preliminary attempt stopped where it was asked, so it did
                 // not fail.
-                self.certificate_from_steps(driver_check, preliminary, false);
+                self.certificate_from_steps(driver_check, preliminary);
                 self.certificate_attempt(driver_check).await;
             }
             return;
@@ -4334,14 +4334,13 @@ impl Diagnosis {
         .await;
         let steps = self.recorder.steps();
         let all: Vec<&Step> = steps.iter().collect();
-        self.certificate_from_steps(index, &all, false);
+        self.certificate_from_steps(index, &all);
     }
 
     /// Adds the certificate the diagnostic client's handshake recorded (`all`)
     /// to the driver's connection attempt check, `index`, when the check has
     /// none: the driver's result stays authoritative, and no login is made.
-    /// `failed` is whether the attempt `all` comes from failed.
-    fn certificate_from_steps(&mut self, index: usize, all: &[&Step], failed: bool) {
+    fn certificate_from_steps(&mut self, index: usize, all: &[&Step]) {
         // After a redirect the evidence is the backend's: the preliminary
         // attempt's certificate is the gateway's.
         if self.checks[index].field("certificateValidity").is_some()
@@ -4351,13 +4350,8 @@ impl Diagnosis {
         }
         let from = transports(all).last().and_then(Transport::started);
         let mut check = self.checks[index].clone();
-        if self.certificate_evidence(&mut check, all, from, failed) {
+        if self.certificate_evidence(&mut check, all, from) {
             self.checks[index] = check;
-            self.limitation_text(LocalizedText::new(
-                "diagnose.limitation.certificate_before_login",
-                "The certificate is the one the diagnostic client (mssql-tds) saw in a TLS handshake of its own, before login. If the server routes logins elsewhere, as an Azure SQL gateway does, sqlcmd's connection may have ended on a server with another certificate.",
-                vec![],
-            ));
         }
     }
 
@@ -5115,7 +5109,6 @@ impl Diagnosis {
         check: &mut Check,
         all: &[&Step],
         from: Option<Instant>,
-        failed: bool,
     ) -> bool {
         // Only the connection the attempt ended on: after a routing redirect,
         // the gateway's certificate is not the backend's, and when the client
@@ -5245,34 +5238,6 @@ impl Diagnosis {
                 check.fields.push(Field::plain(key, value));
             }
         }
-        let pinned = step.detail(connect_stage::PINNED) == Some("true");
-        // Accepted without validation is only a fact if the handshake
-        // completed: a pinned certificate that does not match, or a
-        // certificate the stack went on to reject, did not connect.
-        let handshake_completed = !failed
-            || !all.iter().any(|s| {
-                matches!(s.stage, Stage::Prelogin | Stage::Tls)
-                    && s.ok == Some(false)
-                    && from.is_none_or(|f| s.started >= f)
-            });
-        if !name.is_empty()
-            && !matches
-            && !pinned
-            && handshake_completed
-            && step.detail(connect_stage::NAME_VALIDATED) == Some("false")
-        {
-            self.finding(
-                Certainty::Confirmed,
-                CheckId::ConnectionAttempt,
-                LocalizedText::new(
-                    "diagnose.finding.certificate_name_not_matched",
-                    format!(
-                        "The server certificate does not name {name}. The connection accepted it because certificate validation was not requested."
-                    ),
-                    vec![("name", name.to_string())],
-                ),
-            );
-        }
         true
     }
 
@@ -5379,8 +5344,7 @@ impl Diagnosis {
             check.fields.push(Field::plain("redirected", "true"));
             self.redirect_evidence(&mut check, all, last);
         }
-        let has_certificate =
-            self.certificate_evidence(&mut check, all, from, matches!(ended, Ended::Failed(_)));
+        let has_certificate = self.certificate_evidence(&mut check, all, from);
         // Without a prefix, the protocol order may end on a pipe.
         if let Some(last) = last
             && target.protocol == Protocol::Default
@@ -11703,71 +11667,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A pinned certificate is compared, not validated, so a name it does not
-    /// carry is not "accepted without validation"; and a certificate the
-    /// stack went on to reject was not accepted at all.
-    #[test]
-    fn a_name_mismatch_is_not_called_accepted_unless_the_connection_accepted_it() {
-        let now = unix_ms_now() / 1000;
-        let (not_before, not_after) =
-            ((now - 86_400).to_string(), (now + 86_400 * 100).to_string());
-        let report = |pinned: &str, tls_ok: bool, ended: Ended| {
-            let stages = Stages::new()
-                .add(
-                    Stage::Dns,
-                    Some(true),
-                    0,
-                    1,
-                    &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
-                )
-                .add(
-                    Stage::Tcp,
-                    Some(true),
-                    1,
-                    2,
-                    &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
-                )
-                .add(Stage::Prelogin, Some(true), 2, 3, &[])
-                .add(
-                    Stage::Certificate,
-                    Some(true),
-                    4,
-                    4,
-                    &[
-                        (cs::NOT_BEFORE, not_before.as_str()),
-                        (cs::NOT_AFTER, not_after.as_str()),
-                        (cs::EXPECTED_NAME, "db01"),
-                        (cs::NAME_MATCHES, "false"),
-                        (cs::CHAIN_VALIDATED, "false"),
-                        (cs::NAME_VALIDATED, "false"),
-                        (cs::PINNED, pinned),
-                    ],
-                )
-                .add(Stage::Tls, Some(tls_ok), 3, 9, &[]);
-            observed(
-                request("tcp:db01,1433", Depth::ConnectionAttempt),
-                stages,
-                ended,
-            )
-        };
-        let accepted = |report: &Report| {
-            finding_texts(report)
-                .iter()
-                .any(|f| f.contains("does not name db01"))
-        };
-        assert!(accepted(&report("false", true, Ended::Connected)));
-
-        let pinned = report("true", true, Ended::Connected);
-        assert!(!accepted(&pinned), "{:#?}", pinned.findings);
-        assert_eq!(
-            checked(&pinned, CheckId::ConnectionAttempt).field("certificatePinned"),
-            Some("true")
-        );
-
-        let rejected = report("false", false, Ended::Failed(Error::CertificateMismatch));
-        assert!(!accepted(&rejected), "{:#?}", rejected.findings);
-    }
-
     /// After a redirect the certificate is the backend's: the gateway's is
     /// not reported for a connection whose handshake failed.
     #[test]
@@ -15450,25 +15349,21 @@ pub(crate) mod tests {
         assert_eq!(certainty, Certainty::Informational);
     }
 
-    /// A certificate that does not name the server is a finding only when the
-    /// connection did not validate the name: validated, it could not have
-    /// connected.
+    /// A certificate that does not name the server is reported as a fact (it
+    /// does not name it, and the connection did or did not validate that), not
+    /// as a finding.
     #[test]
-    fn a_certificate_that_does_not_name_the_server_is_a_finding_when_accepted() {
+    fn a_certificate_that_does_not_name_the_server_is_reported_as_a_fact() {
         let accepted = certificate_report(-100, 200, false, false);
         let attempt = checked(&accepted, CheckId::ConnectionAttempt);
         assert_eq!(attempt.field("certificateNameMatches"), Some("false"));
         assert_eq!(attempt.field("certificateNameValidated"), Some("false"));
-        let findings = finding_texts(&accepted);
         assert!(
-            findings.iter().any(|f| f
-                == "The server certificate does not name db01. The connection accepted it because certificate validation was not requested."),
-            "{findings:#?}"
+            finding_texts(&accepted).is_empty(),
+            "{:#?}",
+            accepted.findings
         );
         assert!(report::text(&accepted).contains("certificate does not name db01"));
-
-        let validated = certificate_report(-100, 200, false, true);
-        assert!(finding_texts(&validated).is_empty());
     }
 
     /// A handshake the TLS stack rejected exposes no certificate: the failure
@@ -15644,14 +15539,6 @@ pub(crate) mod tests {
         assert_ne!(attempt.coverage, Coverage::Passed, "{attempt:#?}");
         assert_eq!(attempt.field("certificateValidity"), Some("valid"));
         assert_eq!(attempt.field("certificatePinned"), Some("true"));
-        assert!(
-            diagnosis
-                .limitations
-                .iter()
-                .any(|l| l.render("en-US").starts_with("The certificate is the one")),
-            "{:#?}",
-            diagnosis.limitations
-        );
     }
 
     /// With Strict encryption the preliminary transport included the
@@ -15889,20 +15776,13 @@ pub(crate) mod tests {
                 attempt.fields.push(Field::plain("redirected", "true"));
             }
             diagnosis.checks.push(attempt);
-            diagnosis.certificate_from_steps(0, &stages.list.iter().collect::<Vec<_>>(), false);
+            diagnosis.certificate_from_steps(0, &stages.list.iter().collect::<Vec<_>>());
             diagnosis
         };
         let seen = handshake(true, false);
         let check = &seen.checks[0];
         assert_eq!(check.field("certificateValidity"), Some("valid"));
         assert_eq!(check.field("certificateNameMatches"), Some("true"));
-        assert!(
-            seen.limitations
-                .iter()
-                .any(|l| l.render("en-US").starts_with("The certificate is the one")),
-            "{:#?}",
-            seen.limitations
-        );
         assert!(
             seen.findings.iter().any(|f| f
                 .text
@@ -15914,17 +15794,11 @@ pub(crate) mod tests {
 
         let none = handshake(false, false);
         assert_eq!(none.checks[0].field("certificateValidity"), None);
-        assert!(none.limitations.is_empty(), "{:#?}", none.limitations);
 
         // After a redirect the evidence is the backend's: the preliminary
         // certificate is the gateway's and is not attached.
         let redirected = handshake(true, true);
         assert_eq!(redirected.checks[0].field("certificateValidity"), None);
-        assert!(
-            redirected.limitations.is_empty(),
-            "{:#?}",
-            redirected.limitations
-        );
     }
 
     /// The handshake after a driver success never logs in: against a server
@@ -15945,14 +15819,6 @@ pub(crate) mod tests {
         assert_eq!(report.outcome, DiagnosticOutcome::Passed, "{report:#?}");
         let attempt = checked(&report, CheckId::ConnectionAttempt);
         assert_eq!(attempt.field("certificateValidity"), None);
-        assert!(
-            report
-                .limitations
-                .iter()
-                .all(|l| !l.render("en-US").starts_with("The certificate is the one")),
-            "{:#?}",
-            report.limitations
-        );
         std::thread::sleep(Duration::from_millis(300));
         let store = server.store.blocking_lock();
         // One connection reached pre-login, the handshake's, and none logged in.

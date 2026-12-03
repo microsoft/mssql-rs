@@ -143,11 +143,11 @@ the driver connects over TCP, the certificate is the one the client's
 preliminary attempt saw (with Strict encryption its transport includes the
 handshake) or, when it saw none, the one from one more connection that goes
 only as far as the TLS handshake (`DiagnosticStop::Tls`) and never logs in, so
-no credentials are sent. It is reported on the connection attempt, with a
-limitation that it is that handshake's: a server that routes logins elsewhere,
-as an Azure SQL gateway does, may have ended sqlcmd's connection on a server
-with another certificate, and redirect evidence needs a login, so a driver
-success has none. A server that does not encrypt has no certificate to report, and on macOS a
+no credentials are sent. It is reported on the connection attempt. It is that
+handshake's, not necessarily sqlcmd's connection's: a server that routes logins
+elsewhere, as an Azure SQL gateway does, may have ended sqlcmd's connection on
+a server with another certificate, and redirect evidence needs a login, so a
+driver success has none. A server that does not encrypt has no certificate to report, and on macOS a
 Strict connection over TCP reports the certificate only when it is pinned
 (`ServerCertificate`),
 and when the driver connects over a named pipe or shared memory none is
