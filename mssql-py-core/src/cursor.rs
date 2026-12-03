@@ -5,26 +5,31 @@ use mssql_tds::connection::bulk_copy::{
     BulkCopy, ColumnMapping as TdsColumnMapping, ColumnMappingSource,
 };
 use mssql_tds::connection::tds_client::{ExecuteOptions, ResultSet, StatementResult, TdsClient};
+use mssql_tds::datatypes::bulk_copy_metadata::{SqlDbType, VectorBulkInput};
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::datatypes::decoder::DECIMAL_STR_LEN;
 use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList, PyTuple};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 use tracing::{error, info};
 
 use crate::arrow_bulkcopy::{
-    ArrowBatchRowAdapter, ColumnPlan, build_column_plans, validate_batch_schema,
+    ArrowBatchRowAdapter, ColumnPlan, ColumnPlanKind, build_column_plans, validate_batch_schema,
+    validate_batch_vector_metadata,
 };
-use crate::bulkcopy::PythonRowAdapter;
+use crate::bulkcopy::{PythonBulkRow, PythonRowAdapter, vector_bulk_input_for};
 use crate::python_logger_adapter::scoped_tracing_bridge;
 use crate::utils::convert_tds_error;
 use arrow::array::{RecordBatch, StructArray};
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi};
+
+/// Rows scanned for a vector column's first non-NULL value when choosing its bulk input type.
+const VECTOR_BULK_INPUT_LOOKAHEAD_ROWS: usize = 1000;
 
 /// Python Cursor class for Core TDS backend
 #[pyclass]
@@ -375,6 +380,7 @@ impl PyCoreCursor {
             // Peek at first row from Python iterator to determine source column count for auto-mapping
             // This enables true streaming without collecting all rows upfront
             let mut py_iter = data_source.into_iter();
+            let first_read_started = Instant::now();
             let first_row_result = py_iter.next().transpose()?;
 
             // Capture first row's column count for row consistency validation
@@ -452,25 +458,100 @@ impl PyCoreCursor {
             let resolved_mappings_arc = Arc::new(resolved_mappings);
 
             // Create true streaming iterator from Python data source
-            // Chain first row (if exists) back with remaining rows for zero-copy streaming
+            // Chain buffered look-ahead rows back with remaining rows for zero-copy streaming
             info!("bulkcopy: Creating streaming PythonRowAdapter iterator");
-            let metadata_arc = Arc::new(destination_metadata);
+            // Declare each vector column's incoming representation from its first non-NULL
+            // value, as Microsoft.Data.SqlClient does for untyped sources; SQL Server converts
+            // it to the destination column. Rows are streamed, so look ahead a bounded number
+            // of rows and replay them; all-NULL prefixes keep the destination representation.
+            let mut incoming_metadata = destination_metadata;
+            let mut first_row = first_row_result;
+            // Look-ahead rows are converted as soon as they are inspected, before the iterator
+            // advances, so a source that reuses mutable objects cannot rewrite buffered rows.
+            let mut buffered_rows: Vec<PyResult<PythonBulkRow>> = Vec::new();
+            let mut metadata_snapshot = Arc::new(incoming_metadata.clone());
+            let mut snapshot_stale = false;
+            let mut pending: Vec<usize> = resolved_mappings_arc
+                .iter()
+                .enumerate()
+                .filter(|(_, mapping)| {
+                    let destination = &incoming_metadata[mapping.destination_index];
+                    destination.sql_type == SqlDbType::Vector && !destination.is_encrypted
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if !pending.is_empty() {
+                bulk_copy.start_timeout_at(first_read_started);
+                bulk_copy.check_timeout().map_err(convert_tds_error)?;
+            }
+            while !pending.is_empty() && buffered_rows.len() < VECTOR_BULK_INPUT_LOOKAHEAD_ROWS {
+                let next = first_row.take().map(Ok).or_else(|| py_iter.next());
+                // Check before branching on EOF, so a slow end of input also times out here,
+                // before any INSERT BULK is active.
+                bulk_copy.check_timeout().map_err(convert_tds_error)?;
+                let Some(row) = next else {
+                    break;
+                };
+                let row = row?;
+                if let Ok(tuple) = row.cast::<PyTuple>() {
+                    let mut still_pending = Vec::with_capacity(pending.len());
+                    for mapping_index in pending {
+                        let mapping = &resolved_mappings_arc[mapping_index];
+                        let Ok(sample) = tuple.get_item(mapping.source_index) else {
+                            continue;
+                        };
+                        if sample.is_none() {
+                            still_pending.push(mapping_index);
+                            continue;
+                        }
+                        let destination = &incoming_metadata[mapping.destination_index];
+                        let Some(input) = vector_bulk_input_for(&sample, destination)
+                            .map_err(convert_tds_error)?
+                        else {
+                            continue;
+                        };
+                        let incoming = destination
+                            .with_vector_bulk_input(input)
+                            .map_err(convert_tds_error)?;
+                        bulk_copy
+                            .set_vector_bulk_input(&incoming.column_name, input)
+                            .map_err(convert_tds_error)?;
+                        incoming_metadata[mapping.destination_index] = incoming;
+                        snapshot_stale = true;
+                    }
+                    pending = still_pending;
+                }
+                // Columns still pending are NULL in this row, so its conversion does not
+                // depend on representations chosen for later rows.
+                if snapshot_stale {
+                    metadata_snapshot = Arc::new(incoming_metadata.clone());
+                    snapshot_stale = false;
+                }
+                let adapter = PythonRowAdapter::with_metadata(
+                    row.clone().unbind(),
+                    Arc::clone(&metadata_snapshot),
+                    Some(Arc::clone(&resolved_mappings_arc)),
+                    first_row_col_count,
+                );
+                buffered_rows.push(Ok(PythonBulkRow::converted(&adapter, data_source.py())));
+            }
+            let metadata_arc = Arc::new(incoming_metadata);
 
-            // Build iterator: first row (if exists) + remaining rows from Python iterator
-            let all_rows_iter = first_row_result.into_iter().map(Ok).chain(py_iter);
-
-            // Convert to PythonRowAdapter for each row
-            let mut source_error = None;
-            let row_adapters = all_rows_iter.map(|row| {
-                capture_source_error(row, &mut source_error).map(|row| {
-                    PythonRowAdapter::with_metadata(
+            let live_rows = first_row.into_iter().map(Ok).chain(py_iter).map(|row| {
+                row.map(|row| {
+                    PythonBulkRow::Live(PythonRowAdapter::with_metadata(
                         row.unbind(),
                         Arc::clone(&metadata_arc),
                         Some(Arc::clone(&resolved_mappings_arc)),
                         first_row_col_count,
-                    )
+                    ))
                 })
             });
+            let mut source_error = None;
+            let row_adapters = buffered_rows
+                .into_iter()
+                .chain(live_rows)
+                .map(|row| capture_source_error(row, &mut source_error));
 
             // Execute bulk copy with zero-copy streaming
             info!("bulkcopy: Calling write_to_server_zerocopy");
@@ -661,6 +742,28 @@ impl PyCoreCursor {
 
                 let plans = build_column_plans(&schema, &destination_metadata, &resolved_mappings)
                     .map_err(convert_tds_error)?;
+                // Arrow vectors are sent with their source base type and SQL Server
+                // converts them, as Microsoft.Data.SqlClient does for typed vectors.
+                let mut destination_metadata = destination_metadata;
+                for plan in &plans {
+                    let ColumnPlanKind::Vector { base_type } = plan.kind else {
+                        continue;
+                    };
+                    let destination = &destination_metadata[plan.destination_index];
+                    if VectorBaseType::try_from(destination.scale).map_err(convert_tds_error)?
+                        == base_type
+                    {
+                        continue;
+                    }
+                    let input = VectorBulkInput::Native(base_type);
+                    let incoming = destination
+                        .with_vector_bulk_input(input)
+                        .map_err(convert_tds_error)?;
+                    bulk_copy
+                        .set_vector_bulk_input(&incoming.column_name, input)
+                        .map_err(convert_tds_error)?;
+                    destination_metadata[plan.destination_index] = incoming;
+                }
                 let plans_arc = Arc::new(plans);
                 let dest_arc = Arc::new(destination_metadata);
 
@@ -1325,12 +1428,13 @@ fn capture_source_error<T>(
 /// inside the write loop.
 struct ArrowRowIter {
     reader: Py<PyAny>,
+    /// Schema the plans were built from; later batches must agree on vector metadata.
+    schema: SchemaRef,
     plans: Arc<Vec<ColumnPlan>>,
     dest_metadata: Arc<Vec<mssql_tds::datatypes::bulk_copy_metadata::BulkCopyColumnMetadata>>,
     current: Option<Arc<RecordBatch>>,
     row_idx: usize,
     finished: bool,
-    schema: SchemaRef,
 }
 
 impl ArrowRowIter {
@@ -1342,12 +1446,12 @@ impl ArrowRowIter {
     ) -> Self {
         Self {
             reader,
+            schema,
             plans,
             dest_metadata,
             current: None,
             row_idx: 0,
             finished: false,
-            schema,
         }
     }
 
@@ -1379,6 +1483,12 @@ impl ArrowRowIter {
                         batch.schema().as_ref(),
                         &self.plans,
                         &self.dest_metadata,
+                    )
+                    .map_err(convert_tds_error)?;
+                    validate_batch_vector_metadata(
+                        &self.schema,
+                        batch.schema().as_ref(),
+                        &self.plans,
                     )
                     .map_err(convert_tds_error)?;
                     if batch.num_rows() == 0 {
