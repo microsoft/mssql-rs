@@ -98,13 +98,15 @@ def _build_context_access_token():
 
 
 def _build_context_managed_identity():
-    from azure.identity import ManagedIdentityCredential
+    token = os.environ.get("MSSQL_SMOKE_MANAGED_IDENTITY_TOKEN")
+    if not token:
+        from azure.identity import ManagedIdentityCredential
 
-    client_id = os.environ.get(
-        "MI_CLIENT_ID", "d5c2ef7c-cb1b-4be6-b2bd-19ca351aed80"
-    )
-    credential = ManagedIdentityCredential(client_id=client_id)
-    token = credential.get_token("https://database.windows.net/.default").token
+        client_id = os.environ.get(
+            "MI_CLIENT_ID", "d5c2ef7c-cb1b-4be6-b2bd-19ca351aed80"
+        )
+        credential = ManagedIdentityCredential(client_id=client_id)
+        token = credential.get_token("https://database.windows.net/.default").token
     return {
         "server": os.environ.get(
             "SQL_SERVER", "mssqlrustlibtest.database.windows.net"
