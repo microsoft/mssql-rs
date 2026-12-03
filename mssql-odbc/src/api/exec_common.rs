@@ -254,7 +254,9 @@ pub(super) fn park_dae_client(
     fractional_truncated: bool,
     op: &str,
 ) -> SqlReturn {
-    stmt.parent_dbc().publish_parked_lease(&client);
+    if !stmt.parent_dbc().publish_parked_lease(&client) {
+        return SQL_ERROR;
+    }
     // The wire encoding of a narrow target comes from the database collation,
     // which is only knowable with the connection in hand — `write_streamed_chunk`
     // writes bytes verbatim, so the re-encoding has to happen before them
@@ -297,7 +299,9 @@ pub(super) fn park_deferred_dae(
     fractional_truncated: bool,
     op: &str,
 ) -> SqlReturn {
-    stmt.parent_dbc().publish_parked_lease(&client);
+    if !stmt.parent_dbc().publish_parked_lease(&client) {
+        return SQL_ERROR;
+    }
     set_dae_transcodes(&mut dae_params, client.get_collation(), false);
     let Ok(mut stmt_state) = stmt.inner.lock() else {
         error!("{op}: stmt mutex poisoned while parking deferred DAE state");
@@ -5189,5 +5193,55 @@ mod tests {
         assert_eq!(rc, SQL_NEED_DATA);
         assert_eq!(dbc.inner.lock().unwrap().server_version, recorded);
         assert_eq!(dbms_ver(h.dbc), "16.00.1210");
+    }
+
+    /// A poisoned DBC mutex fails the call rather than parking a sequence the
+    /// connection can no longer account for.
+    #[test]
+    fn parking_fails_on_a_poisoned_dbc_mutex() {
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+
+        for deferred in [false, true] {
+            let lease = lease_for_test(dbc, h.stmt, tds_client_from_tokens(Vec::new()));
+            let _ = std::panic::catch_unwind(|| {
+                let _guard = dbc.inner.lock().unwrap();
+                panic!("poison the dbc lock");
+            });
+            let rc = if deferred {
+                park_deferred_dae(
+                    stmt,
+                    lease,
+                    None,
+                    None,
+                    Vec::new(),
+                    BTreeMap::new(),
+                    Vec::new(),
+                    None,
+                    0,
+                    false,
+                    "test",
+                )
+            } else {
+                park_dae_client(
+                    stmt,
+                    lease,
+                    None,
+                    None,
+                    Vec::new(),
+                    BTreeMap::new(),
+                    false,
+                    "test",
+                )
+            };
+            dbc.inner.clear_poison();
+            assert_eq!(rc, SQL_ERROR, "deferred: {deferred}");
+            assert!(
+                !stmt.inner.lock().unwrap().needs_data(),
+                "deferred: {deferred}"
+            );
+        }
     }
 }

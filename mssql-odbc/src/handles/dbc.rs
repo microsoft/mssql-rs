@@ -581,17 +581,20 @@ impl DbcHandle {
     /// recovery inside the call that parks a data-at-execution sequence may
     /// have replaced the session, and the DBC answers for it until the
     /// sequence ends. A lease this connection no longer has out (the session
-    /// was torn down meanwhile) publishes nothing.
-    pub(crate) fn publish_parked_lease(&self, lease: &WireLease) {
+    /// was torn down meanwhile) publishes nothing. Returns `false` only on a
+    /// poisoned mutex.
+    pub(crate) fn publish_parked_lease(&self, lease: &WireLease) -> bool {
         let Ok(mut state) = self.inner.lock() else {
             error!(owner = ?lease.owner(), "dbc mutex poisoned publishing a parked lease");
-            return;
+            return false;
         };
-        if !state.wire.is_current(lease) {
-            return;
+        if state.wire.is_current(lease) {
+            self.publish_data_classification_version(
+                lease.negotiated_data_classification_version(),
+            );
+            state.server_version = lease.server_version();
         }
-        self.publish_data_classification_version(lease.negotiated_data_classification_version());
-        state.server_version = lease.server_version();
+        true
     }
 }
 
@@ -661,6 +664,35 @@ mod tests {
         assert!(!dbc.return_lease(lease, LeaseReturn::Release));
         // Only so `TestHandles` can tear the DBC down.
         dbc.inner.clear_poison();
+    }
+
+    #[test]
+    fn publish_parked_lease_reports_a_poisoned_mutex() {
+        use super::super::wire::{ClaimPolicy, WireOwner};
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+
+        let h = TestHandles::with_env_dbc();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let lease = {
+            let mut state = dbc.inner.lock().unwrap();
+            state
+                .wire
+                .put_client_for_test(tds_client_from_tokens(Vec::new()));
+            state
+                .wire
+                .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+                .unwrap()
+        };
+        assert!(dbc.publish_parked_lease(&lease));
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = dbc.inner.lock().unwrap();
+            panic!("poison the dbc lock");
+        });
+
+        assert!(!dbc.publish_parked_lease(&lease));
+        dbc.inner.clear_poison();
+        assert!(dbc.return_lease(lease, LeaseReturn::Release));
     }
 
     #[test]
