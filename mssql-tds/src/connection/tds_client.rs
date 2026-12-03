@@ -2993,7 +2993,8 @@ impl TdsClient {
     ///
     /// # Errors
     /// Returns a usage error if no streamed parameter is currently open, if a
-    /// streamed table has no cell open, if the
+    /// streamed table has no cell open, if a deferred parameter is awaiting
+    /// its materialized value, if the
     /// parameter was already marked NULL via
     /// [`write_streamed_null`](Self::write_streamed_null), or if `chunk` is longer
     /// than [`u32::MAX`] bytes (the PLP chunk-length field is 32-bit).
@@ -3001,6 +3002,12 @@ impl TdsClient {
         if matches!(self.streamed_write_state, StreamedWriteState::Idle) {
             return Err(UsageError(
                 "write_streamed_chunk called with no active streamed parameter.".to_string(),
+            ));
+        }
+        if matches!(&self.streamed_write_state, StreamedWriteState::Active(ctx) if ctx.awaiting_deferred)
+        {
+            return Err(UsageError(
+                "write_streamed_chunk cannot write to a deferred parameter.".to_string(),
             ));
         }
         if self.streamed_table_without_open_cell() {
@@ -26309,6 +26316,10 @@ mod tests {
             StreamedParamStatus::NeedData { param_name } if param_name == "@b"
         ));
         assert!(matches!(
+            client.write_streamed_chunk(&[0xCD]).await,
+            Err(UsageError(_))
+        ));
+        assert!(matches!(
             client
                 .end_streamed_param_with_deferred_value(RpcParameter::new(
                     Some("@b".to_string()),
@@ -26321,22 +26332,14 @@ mod tests {
         ));
 
         let payload = reassemble_sent(&sent.lock().unwrap());
-        let streamed_name = utf16le("@a");
-        let deferred_name = utf16le("@b");
-        let streamed_pos = find_last(&payload, &streamed_name).unwrap();
-        let deferred_pos = find_last(&payload, &deferred_name).unwrap();
-        assert!(streamed_pos < deferred_pos);
-        assert!(
-            payload
-                .windows(utf16le("int").len())
-                .any(|window| window == utf16le("int")),
-            "deferred declaration uses its template's SQL type"
-        );
-        assert!(
-            payload
-                .windows(123i32.to_le_bytes().len())
-                .any(|window| window == 123i32.to_le_bytes()),
-            "the supplied value is serialized after the streamed parameter"
+        let plp = find_last(&payload, &PLP_UNKNOWN_LEN_BYTES).unwrap();
+        assert!(find_last(&payload[..plp], &utf16le("@a varbinary(max),@b int")).is_some());
+        assert_eq!(
+            &payload[plp + PLP_UNKNOWN_LEN_BYTES.len()..],
+            &[
+                2, 0, 0, 0, 0xAA, 0xBB, 0, 0, 0, 0, // chunk and PLP terminator
+                0, 0, 0x26, 4, 4, 123, 0, 0, 0, // positional INTN parameter
+            ],
         );
     }
 

@@ -235,7 +235,7 @@ ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
     SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
     SQLLEN buffered_ind = SQL_DATA_AT_EXEC;
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY,
-                                   SQL_LONGVARBINARY, 0, 0, &streamed_token, 0,
+                                   SQL_VARBINARY, 0, 0, &streamed_token, 0,
                                    &streamed_ind),
                   SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_CHAR,
@@ -278,7 +278,7 @@ ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
     SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
     SQLLEN buffered_ind = SQL_DATA_AT_EXEC;
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY,
-                                   SQL_LONGVARBINARY, 0, 0, &streamed_token, 0,
+                                   SQL_VARBINARY, 0, 0, &streamed_token, 0,
                                    &streamed_ind),
                   SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_CHAR,
@@ -324,7 +324,7 @@ ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
     SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
     SQLLEN buffered_ind = SQL_DATA_AT_EXEC;
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY,
-                                   SQL_LONGVARBINARY, 0, 0, &streamed_token, 0,
+                                   SQL_VARBINARY, 0, 0, &streamed_token, 0,
                                    &streamed_ind),
                   SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_CHAR,
@@ -378,7 +378,7 @@ ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
     SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
     SQLLEN buffered_ind = SQL_DATA_AT_EXEC;
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY,
-                                   SQL_LONGVARBINARY, 0, 0, &streamed_token, 0,
+                                   SQL_VARBINARY, 0, 0, &streamed_token, 0,
                                    &streamed_ind),
                   SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_CHAR,

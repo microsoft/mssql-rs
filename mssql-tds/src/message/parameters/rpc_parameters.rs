@@ -164,7 +164,7 @@ enum RpcValue {
     Streamed(StreamedSqlType),
     /// A data-at-execution value that is materialized after an earlier
     /// streamed parameter has reached the wire.
-    Deferred(SqlType),
+    Deferred(Box<SqlType>),
     /// A table-valued parameter whose rows are written after its metadata.
     StreamedTable(Box<StreamedTable>),
     /// Statement or `@params` text of a system procedure. Built only by
@@ -608,7 +608,7 @@ impl RpcParameter {
                 ));
             }
         };
-        self.value = RpcValue::Deferred(value);
+        self.value = RpcValue::Deferred(Box::new(value));
         Ok(self)
     }
 
