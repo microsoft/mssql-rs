@@ -26400,6 +26400,11 @@ mod tests {
             client.write_streamed_chunk(&[0xCD]).await,
             Err(UsageError(_))
         ));
+        assert!(matches!(client.write_streamed_null(), Err(UsageError(_))));
+        assert!(matches!(
+            client.end_streamed_param().await,
+            Err(UsageError(_))
+        ));
         assert!(matches!(
             client
                 .end_streamed_param_with_deferred_value(RpcParameter::new(
@@ -26422,6 +26427,40 @@ mod tests {
                 0, 0, 0x26, 4, 4, 123, 0, 0, 0, // positional INTN parameter
             ],
         );
+    }
+
+    #[tokio::test]
+    async fn mismatched_deferred_value_discards_the_incomplete_rpc() {
+        let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+        let int = |name: &str| {
+            RpcParameter::new(Some(name.into()), StatusFlags::NONE, SqlType::Int(None))
+        };
+        client
+            .begin_sp_executesql(
+                "SELECT @a, @b".into(),
+                vec![
+                    streamed_varbinary("@a"),
+                    int("@b").into_deferred_data_at_exec().unwrap(),
+                ],
+                (),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.end_streamed_param().await.unwrap(),
+            StreamedParamStatus::NeedData { param_name } if param_name == "@b"
+        ));
+        assert!(matches!(
+            client
+                .end_streamed_param_with_deferred_value(int("@a"))
+                .await,
+            Err(UsageError(_))
+        ));
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "the incomplete RPC never left the client"
+        );
+        client.execute("SELECT 1".into(), ()).await.unwrap();
     }
 
     #[tokio::test]

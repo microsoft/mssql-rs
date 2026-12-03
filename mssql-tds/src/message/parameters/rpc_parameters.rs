@@ -2185,7 +2185,45 @@ mod tests {
             build_parameter_list_string(&vec![parameter.clone()], &mut declaration).unwrap();
             assert_eq!(declaration, format!("@P1 {type_name}(12,4)"));
             assert_eq!(serialize_param(&parameter), wire);
+            let deferred = parameter.into_deferred_data_at_exec().unwrap();
+            assert_eq!(
+                deferred.sql_declaration().unwrap(),
+                format!("{type_name}(12,4)")
+            );
         }
+    }
+
+    #[test]
+    fn deferred_vector_template_requires_float16_support_and_cannot_be_sent_as_a_value() {
+        use crate::datatypes::sqldatatypes::VectorBaseType;
+
+        let param = RpcParameter::new(
+            Some("@v".into()),
+            StatusFlags::NONE,
+            SqlType::Vector(None, 3, VectorBaseType::Float16),
+        )
+        .into_deferred_data_at_exec()
+        .unwrap();
+        assert!(matches!(
+            param.ensure_vector_version_supported(1),
+            Err(Error::UsageError(_))
+        ));
+        param.ensure_vector_version_supported(2).unwrap();
+        let mut mock = MockNetworkWriter::new(4096);
+        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+        assert!(matches!(
+            block_on(param.serialize(
+                &mut writer,
+                &SqlCollation::default(),
+                true,
+                &GenericEncoder::new()
+            )),
+            Err(Error::UsageError(_))
+        ));
+        assert!(matches!(
+            param.into_deferred_data_at_exec(),
+            Err(Error::UsageError(_))
+        ));
     }
 
     #[test]

@@ -29,6 +29,7 @@
 use tracing::{debug, error};
 
 use mssql_tds::connection::tds_client::{ExecuteOptions, StreamedParamStatus};
+use mssql_tds::message::parameters::rpc_parameters::RpcParameter;
 
 use super::exec_common::{
     abort_dae_with_diag, clear_exec_started, fail_with_tds, finish_execute_with_param_warning,
@@ -39,6 +40,7 @@ use super::util::write_if_some;
 use crate::api::odbc_types::{
     SQL_ERROR, SQL_INVALID_HANDLE, SQL_NEED_DATA, SqlHandle, SqlPointer, SqlReturn,
 };
+use crate::conversion::error::ConvOk;
 use crate::error::free_errors;
 use crate::handles::stmt::{DaeTarget, STMT_STATE_EXEC_STARTED};
 use crate::handles::{HandleType, StmtHandle, handle_from_raw};
@@ -469,30 +471,38 @@ fn sql_param_data_operation(
         return run_deferred_execute(dbc, stmt, statement_handle);
     }
 
-    let interleaved_buffered = {
-        let Ok(stmt_state) = stmt.inner.lock() else {
-            error!("SQLParamData: stmt mutex poisoned checking buffered stream boundary");
-            return SQL_ERROR;
-        };
-        stmt_state.dae.as_ref().is_some_and(|dae| {
-            dae.streaming_buffered
-                && dae.current_param().is_some_and(|param| {
-                    param.target == DaeTarget::Parameter && param.is_buffered()
-                })
-        })
-    };
-    if interleaved_buffered {
-        return close_interleaved_buffered_param(dbc, stmt, statement_handle, value_ptr_ptr);
-    }
-
     // ── Streaming: the RPC is open ──────────────────────────────────────────
     // A TVP row count or a collected cell closes without a chunk tail; a
     // streamed TVP cell closes inside its still-open table.
     let streamed_cell = {
-        let Ok(stmt_state) = stmt.inner.lock() else {
+        let Ok(mut stmt_state) = stmt.inner.lock() else {
             error!("SQLParamData: stmt mutex poisoned reading the open parameter");
             return SQL_ERROR;
         };
+        if let Some(dae) = stmt_state.dae.as_mut()
+            && dae.streaming_buffered
+            && let Some(param) = dae
+                .current_param()
+                .filter(|param| param.target == DaeTarget::Parameter && param.is_buffered())
+        {
+            let param = param.clone();
+            let Some(client) = dae.checkout_client() else {
+                error!("SQLParamData: DAE client is unavailable at buffered stream boundary");
+                post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
+                return SQL_ERROR;
+            };
+            let data = (!dae.progress.is_null).then(|| std::mem::take(&mut dae.progress.buffer));
+            drop(stmt_state);
+            return close_interleaved_buffered_param(
+                dbc,
+                stmt,
+                statement_handle,
+                value_ptr_ptr,
+                client,
+                &param,
+                data.as_deref(),
+            );
+        }
         match stmt_state
             .dae
             .as_ref()
@@ -648,40 +658,19 @@ fn close_interleaved_buffered_param(
     stmt: &StmtHandle,
     statement_handle: SqlHandle,
     value_ptr_ptr: *mut SqlPointer,
+    mut client: crate::handles::wire::WireLease,
+    param: &crate::handles::stmt::DaeParam,
+    data: Option<&[u8]>,
 ) -> SqlReturn {
-    let (mut client, param, bytes, is_null) = {
-        let Ok(mut stmt_state) = stmt.inner.lock() else {
-            error!("SQLParamData: stmt mutex poisoned closing buffered stream parameter");
-            return SQL_ERROR;
-        };
-        let Some(dae) = stmt_state.dae.as_mut() else {
-            error!("SQLParamData: DAE sequence vanished closing buffered stream parameter");
-            return SQL_ERROR;
-        };
-        let Some(client) = dae.checkout_client() else {
-            error!("SQLParamData: DAE client is unavailable at buffered stream boundary");
-            post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
-            return SQL_ERROR;
-        };
-        let Some(param) = dae.current_param().cloned() else {
-            error!("SQLParamData: buffered stream parameter is missing");
-            dae.return_client(client);
-            return SQL_ERROR;
-        };
-        let bytes = std::mem::take(&mut dae.progress.buffer);
-        let is_null = dae.progress.is_null;
-        (client, param, bytes, is_null)
-    };
-
     let converted = crate::conversion::param_convert::buffered_dae_to_rpc(
         super::exec_common::parameter_name(param.bound_index),
         &param.binding,
         param.udt_names.as_deref(),
-        &bytes,
-        is_null,
+        data.unwrap_or_default(),
+        data.is_none(),
         param.long_as_max,
     );
-    let (value, outcome) = match converted {
+    let converted = match converted {
         Ok(converted) => converted,
         Err(source) => {
             let error = super::exec_common::ParamRowBuildError::Conversion {
@@ -703,24 +692,7 @@ fn close_interleaved_buffered_param(
         }
     };
 
-    if outcome == crate::conversion::error::ConvOk::Truncated {
-        let Ok(mut stmt_state) = stmt.inner.lock() else {
-            error!("SQLParamData: stmt mutex poisoned recording buffered truncation");
-            dbc.runtime.block_on(client.cancel_streamed_write());
-            return_client_idle(dbc, statement_handle, client);
-            return SQL_ERROR;
-        };
-        let Some(dae) = stmt_state.dae.as_mut() else {
-            error!("SQLParamData: DAE sequence vanished recording buffered truncation");
-            drop(stmt_state);
-            dbc.runtime.block_on(client.cancel_streamed_write());
-            return_client_idle(dbc, statement_handle, client);
-            return SQL_ERROR;
-        };
-        dae.fractional_truncated = true;
-    }
-
-    match end_open_param(dbc, stmt, statement_handle, client, true, Some(value)) {
+    match end_open_param(dbc, stmt, statement_handle, client, true, Some(converted)) {
         CloseOutcome::NextOpen => {
             super::dae_tvp::drive_streaming(dbc, stmt, statement_handle, value_ptr_ptr, Vec::new())
         }
@@ -738,32 +710,37 @@ pub(super) fn end_open_param(
     statement_handle: SqlHandle,
     mut client: crate::handles::wire::WireLease,
     advance: bool,
-    deferred_value: Option<mssql_tds::message::parameters::rpc_parameters::RpcParameter>,
+    converted: Option<(RpcParameter, ConvOk)>,
 ) -> CloseOutcome {
     let (mut prepared, mut orphaned) = {
         let Ok(mut stmt_state) = stmt.inner.lock() else {
             error!("SQLParamData: stmt mutex poisoned taking the streamed plan");
+            dbc.runtime.block_on(client.cancel_streamed_write());
             return_client_idle(dbc, statement_handle, client);
             return CloseOutcome::Finished(SQL_ERROR);
         };
         let Some(dae) = stmt_state.dae.as_mut() else {
             error!("SQLParamData: DAE sequence vanished before closing the parameter");
             drop(stmt_state);
+            dbc.runtime.block_on(client.cancel_streamed_write());
             return_client_idle(dbc, statement_handle, client);
             return CloseOutcome::Finished(SQL_ERROR);
         };
+        if let Some((_, outcome)) = &converted {
+            dae.fractional_truncated |= *outcome == ConvOk::Truncated;
+        }
         (dae.take_prepared(), dae.take_orphaned())
     };
     let pending = super::ird::clear_for_send(stmt, &client);
-    let end_result = match (prepared.as_mut(), deferred_value) {
+    let end_result = match (prepared.as_mut(), converted) {
         (Some(plan), None) => dbc
             .runtime
             .block_on(client.end_execute_prepared_param(&mut plan.stmt, &mut orphaned)),
-        (None, Some(value)) => dbc
+        (None, Some((value, _))) => dbc
             .runtime
             .block_on(client.end_streamed_param_with_deferred_value(value)),
         (None, None) => dbc.runtime.block_on(client.end_streamed_param()),
-        (Some(plan), Some(value)) => {
+        (Some(plan), Some((value, _))) => {
             dbc.runtime
                 .block_on(client.end_execute_prepared_param_with_deferred_value(
                     &mut plan.stmt,
@@ -1949,6 +1926,30 @@ mod tests {
             vec![0xC3],
             "the pending partial character must survive a failed checkout"
         );
+    }
+
+    #[test]
+    fn buffered_boundary_preserves_input_when_the_client_is_checked_out() {
+        use crate::api::exports::SQLParamData;
+        use crate::api::odbc_types::SQL_INTEGER;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut param = DaeParam::unbounded(1, std::ptr::null_mut(), None)
+            .with_binding_types(SQL_C_CHAR, SQL_INTEGER);
+        param.set_buffered(true);
+        let mut dae = DaeState::for_test(vec![param], Some(0)).with_streaming_buffered();
+        dae.progress.put_data_called = true;
+        dae.progress.buffer = b"123".to_vec();
+        stmt.inner.lock().unwrap().dae = Some(dae);
+
+        assert_eq!(
+            unsafe { SQLParamData(h.stmt, std::ptr::null_mut()) },
+            SQL_ERROR
+        );
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(state.diag_records[0].sql_state, ERR_FUNCTION_SEQUENCE.state);
+        assert_eq!(state.dae.as_ref().unwrap().progress.buffer, b"123");
     }
 
     #[test]

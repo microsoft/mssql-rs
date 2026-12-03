@@ -3941,6 +3941,41 @@ mod tests {
     }
 
     #[test]
+    fn invalid_buffered_declaration_identifies_the_later_parameter_before_send() {
+        let mut streamed_ind = SQL_DATA_AT_EXEC;
+        let mut buffered_ind = SQL_DATA_AT_EXEC;
+        let bound = [
+            snap(char_param(&mut [], &mut streamed_ind)),
+            snap(BoundParam {
+                sql_type: crate::api::odbc_types::SQL_DECIMAL,
+                column_size: 4,
+                decimal_digits: 5,
+                ..char_param(&mut [], &mut buffered_ind)
+            }),
+        ];
+        let built = unsafe {
+            build_named_params_for_row(
+                &bound,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                1,
+                2,
+                0,
+                crate::api::odbc_types::SQL_BIND_BY_COLUMN,
+                0,
+                true,
+            )
+        };
+        assert!(matches!(
+            built,
+            Err(ParamRowBuildError::Conversion {
+                parameter: 2,
+                source: ParamBuildError::InvalidDecimalDigits(5),
+            })
+        ));
+    }
+
+    #[test]
     fn build_named_params_ignores_truncation_after_first_dae_param() {
         use crate::api::odbc_types::{SQL_C_NUMERIC, SQL_DECIMAL, SqlNumericStruct};
 
