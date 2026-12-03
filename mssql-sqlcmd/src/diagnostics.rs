@@ -4328,7 +4328,11 @@ impl Diagnosis {
     /// to the driver's connection attempt check, `index`, when the check has
     /// none: the driver's result stays authoritative, and no login is made.
     fn certificate_from_steps(&mut self, index: usize, all: &[&Step], ended: &Ended) {
-        if self.checks[index].field("certificateValidity").is_some() {
+        // After a redirect the evidence is the backend's: the preliminary
+        // attempt's certificate is the gateway's.
+        if self.checks[index].field("certificateValidity").is_some()
+            || self.checks[index].field("redirected").is_some()
+        {
             return;
         }
         let from = transports(all).last().and_then(Transport::started);
@@ -15645,7 +15649,7 @@ pub(crate) mod tests {
     fn a_certificate_seen_after_a_driver_success_is_added_to_its_check() {
         let now = unix_ms_now() / 1000;
         let (not_before, not_after) = ((now - 86_400).to_string(), (now + 86_400 * 10).to_string());
-        let handshake = |with_certificate: bool| {
+        let handshake = |with_certificate: bool, redirected: bool| {
             let mut stages = Stages::new()
                 .add(
                     Stage::Dns,
@@ -15680,9 +15684,11 @@ pub(crate) mod tests {
                 );
             }
             let mut diagnosis = Diagnosis::new(request("tcp:db01,1433", Depth::ConnectionAttempt));
-            diagnosis
-                .checks
-                .push(Check::new(CheckId::ConnectionAttempt, Coverage::Passed));
+            let mut attempt = Check::new(CheckId::ConnectionAttempt, Coverage::Passed);
+            if redirected {
+                attempt.fields.push(Field::plain("redirected", "true"));
+            }
+            diagnosis.checks.push(attempt);
             diagnosis.certificate_from_steps(
                 0,
                 &stages.list.iter().collect::<Vec<_>>(),
@@ -15690,7 +15696,7 @@ pub(crate) mod tests {
             );
             diagnosis
         };
-        let seen = handshake(true);
+        let seen = handshake(true, false);
         let check = &seen.checks[0];
         assert_eq!(check.field("certificateValidity"), Some("valid"));
         assert_eq!(check.field("certificateNameMatches"), Some("true"));
@@ -15710,9 +15716,19 @@ pub(crate) mod tests {
             seen.findings
         );
 
-        let none = handshake(false);
+        let none = handshake(false, false);
         assert_eq!(none.checks[0].field("certificateValidity"), None);
         assert!(none.limitations.is_empty(), "{:#?}", none.limitations);
+
+        // After a redirect the evidence is the backend's: the preliminary
+        // certificate is the gateway's and is not attached.
+        let redirected = handshake(true, true);
+        assert_eq!(redirected.checks[0].field("certificateValidity"), None);
+        assert!(
+            redirected.limitations.is_empty(),
+            "{:#?}",
+            redirected.limitations
+        );
     }
 
     /// The handshake after a driver success never logs in: against a server
