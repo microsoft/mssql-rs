@@ -403,6 +403,9 @@ fn abandon_and_release_with_hook(
         // steal and corrupt whatever that owner is doing. Claiming an idle wire
         // reserves it for the drain, so a concurrent execute sees it busy
         // rather than unowned with no client (AB#49225).
+        if dbc_state.wire.is_mars() && !dbc_state.wire.owns_statement(statement_handle) {
+            return DrainOutcome::Clean;
+        }
         match dbc_state.wire.claim(
             WireOwner::Statement(statement_handle),
             ClaimPolicy::IdleOrOwn,

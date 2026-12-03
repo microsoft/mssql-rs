@@ -84,8 +84,8 @@ enum and context validation rather than adding a connection-string parser.
 
 | Classification | Effective settings |
 |---|---|
-| Partition | Endpoint/instance, database, exact SQL principal/password, application name/intent, TLS/trust/certificate/SPN, packet size, IP preference, keep-alive, login timeout and recovery count/interval |
-| Equivalent | Canonical adapted inputs independent of dictionary order, accepted enum casing/defaults, implicit/explicit SQL password and Trusted_Connection=No, inherited MSF matching an explicit effective value |
+| Partition | Endpoint/instance, database, exact SQL principal/password, application name/intent, TLS/trust/certificate/SPN, packet size, IP preference, keep-alive, login timeout, MARS (`mars_enabled`), and recovery count/interval |
+| Equivalent | Canonical adapted inputs independent of dictionary order, accepted enum casing/defaults, implicit/explicit SQL password, `Trusted_Connection=No`, `mars_enabled=False` matching omitted, inherited MSF matching an explicit effective value |
 | Rust ODBC behavior | PacketSize=0/omission uses TDS default 8000; nonzero sizes clamp to 512-32768. Unknown IP preference resolves to IPv4First. Keep-alive inputs have already been converted to milliseconds by the existing Python adapter |
 | Fixed native defaults | Workstation, language, library/version and User-Agent are taken from the prepared native context, not guessed by Python |
 | Rejected | Unsupported fields and authentication modes; no arbitrary key, token provider or attrs_before seam |
@@ -174,6 +174,10 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
   non-token authentication before using a client.
 - Pool initialization/reset uses TDS `initialize_session`, whose private
   per-operation path never reconnects or changes application recovery policy.
+  For MARS-enabled connections, `quiescent` also requires zero active MARS
+  requests/cleanup tasks, `release_with_deadline` revokes idle handles via
+  `try_revoke_if_idle`, and `initialize` arms reset via
+  `try_prepare_reset_connection(false)` before `initialize_session`.
   Return drains and rolls back through operations that already never reconnect.
   Recovery is application pre-send work, never a substitute for reset acknowledgement
   or a reason to reconnect during return. AQE must use tracked lease operations;

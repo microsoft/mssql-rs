@@ -10,10 +10,11 @@
 //! (AB#49225). A statement can keep the wire reserved between calls while its
 //! results are pending on it.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
 
-use mssql_tds::connection::tds_client::TdsClient;
+use mssql_tds::connection::tds_client::{MarsHandle, MarsSessionLease, TdsClient};
 use tracing::warn;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,10 @@ pub(crate) enum ClaimError {
     Busy(WireOwner),
     /// No client is installed.
     NoClient,
+    /// MARS session checkout requires async admission (in-flight reset wait,
+    /// idle session recovery, or uncertain-env resync); caller must drop the
+    /// DBC lock, acquire via [`MarsHandle::acquire_session`], and register.
+    NeedsAsyncMars,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +53,19 @@ pub(crate) enum LeaseReturn {
     KeepReservation,
 }
 
-/// Invariants: the client is parked exactly when no lease is out; a lease
-/// always has an owner; a connection-scoped owner never outlives its lease.
+#[derive(Debug)]
+enum MarsStmtSlot {
+    Reserved(Box<MarsSessionLease>),
+    Leased(u64),
+}
+
+/// Invariants:
+/// - Non-MARS: the single `client` is parked exactly when no lease is out; a
+///   lease always has an owner; a connection-scoped owner never outlives its lease.
+/// - MARS: `client` stays parked as the primary connection owner (except during
+///   quiescent `claim_for_reset`); each statement has an independent slot in
+///   `mars_stmts` so multiple `HSTMT`s run concurrently without cross-statement
+///   `Busy` contention.
 #[derive(Debug, Default)]
 pub(crate) struct ConnectionWire {
     // Allocate once per connection, not a large client move on every rowset.
@@ -57,6 +73,8 @@ pub(crate) struct ConnectionWire {
     owner: Option<WireOwner>,
     lease: Option<u64>,
     next_lease_id: u64,
+    mars_stmts: HashMap<*mut c_void, MarsStmtSlot>,
+    mars_conn_leases: HashSet<u64>,
 }
 
 impl ConnectionWire {
@@ -68,29 +86,64 @@ impl ConnectionWire {
         self.client = Some(Box::new(client));
         self.owner = None;
         self.lease = None;
+        self.mars_stmts.clear();
+        self.mars_conn_leases.clear();
     }
 
     /// Any lease still out becomes stale.
     pub(crate) fn uninstall(&mut self) -> Option<TdsClient> {
         self.owner = None;
         self.lease = None;
+        self.mars_stmts.clear();
+        self.mars_conn_leases.clear();
         self.client.take().map(|client| *client)
     }
 
-    /// The parked client; `None` while a lease is out.
+    /// The parked client; `None` while a non-MARS (or reset) lease is out.
     pub(crate) fn client(&self) -> Option<&TdsClient> {
         self.client.as_deref()
     }
 
+    pub(crate) fn is_mars(&self) -> bool {
+        self.client
+            .as_deref()
+            .is_some_and(TdsClient::is_mars_enabled)
+    }
+
+    pub(crate) fn mars_handle(&self) -> Option<MarsHandle> {
+        self.client.as_deref().and_then(TdsClient::mars_handle)
+    }
+
     pub(crate) fn statement_owner(&self) -> Option<*mut c_void> {
+        if self.is_mars() {
+            return self.mars_stmts.keys().next().copied();
+        }
         match self.owner {
             Some(WireOwner::Statement(handle)) => Some(handle),
             _ => None,
         }
     }
 
+    /// Returns `true` if `statement` currently owns a reserved or leased session.
+    pub(crate) fn owns_statement(&self, statement: *mut c_void) -> bool {
+        if self.is_mars() {
+            self.mars_stmts.contains_key(&statement)
+        } else {
+            self.owner == Some(WireOwner::Statement(statement))
+        }
+    }
+
     /// No-op while a lease is out: its return decides the reservation.
     pub(crate) fn release_reservation(&mut self, statement: *mut c_void) {
+        if self.is_mars() {
+            if matches!(
+                self.mars_stmts.get(&statement),
+                Some(MarsStmtSlot::Reserved(_))
+            ) {
+                self.mars_stmts.remove(&statement);
+            }
+            return;
+        }
         if self.lease.is_none() && self.owner == Some(WireOwner::Statement(statement)) {
             self.owner = None;
         }
@@ -114,14 +167,138 @@ impl ConnectionWire {
         owner: WireOwner,
         policy: ClaimPolicy,
     ) -> Result<WireLease, ClaimError> {
+        if self.is_mars() {
+            if self.lease.is_some() {
+                return Err(ClaimError::Busy(self.owner.unwrap_or(owner)));
+            }
+            return match owner {
+                WireOwner::Statement(stmt) => match self.mars_stmts.get(&stmt) {
+                    Some(MarsStmtSlot::Leased(_)) => Err(ClaimError::Busy(owner)),
+                    Some(MarsStmtSlot::Reserved(_)) => {
+                        if policy == ClaimPolicy::IdleOnly {
+                            return Err(ClaimError::Busy(owner));
+                        }
+                        let Some(MarsStmtSlot::Reserved(session)) = self.mars_stmts.remove(&stmt)
+                        else {
+                            return Err(ClaimError::NoClient);
+                        };
+                        self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
+                        let id = self.next_lease_id;
+                        self.mars_stmts.insert(stmt, MarsStmtSlot::Leased(id));
+                        Ok(WireLease {
+                            client: LeaseClient::Mars(session),
+                            owner_ptr: WireLease::encode_owner(owner),
+                            id,
+                        })
+                    }
+                    None => {
+                        let Some(handle) = self.mars_handle() else {
+                            return Err(ClaimError::NoClient);
+                        };
+                        match handle.try_acquire_session_now() {
+                            Ok(Some(session)) => {
+                                self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
+                                let id = self.next_lease_id;
+                                self.mars_stmts.insert(stmt, MarsStmtSlot::Leased(id));
+                                Ok(WireLease {
+                                    client: LeaseClient::Mars(Box::new(session)),
+                                    owner_ptr: WireLease::encode_owner(owner),
+                                    id,
+                                })
+                            }
+                            Ok(None) => Err(ClaimError::NeedsAsyncMars),
+                            Err(_) => Err(ClaimError::NoClient),
+                        }
+                    }
+                },
+                WireOwner::Connection => {
+                    let Some(handle) = self.mars_handle() else {
+                        return Err(ClaimError::NoClient);
+                    };
+                    match handle.try_acquire_session_now() {
+                        Ok(Some(session)) => {
+                            self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
+                            let id = self.next_lease_id;
+                            self.mars_conn_leases.insert(id);
+                            Ok(WireLease {
+                                client: LeaseClient::Mars(Box::new(session)),
+                                owner_ptr: WireLease::encode_owner(owner),
+                                id,
+                            })
+                        }
+                        Ok(None) => Err(ClaimError::NeedsAsyncMars),
+                        Err(_) => Err(ClaimError::NoClient),
+                    }
+                }
+            };
+        }
+
         self.check(owner, policy)?;
         let client = self.client.take().ok_or(ClaimError::NoClient)?;
-        self.next_lease_id = self.next_lease_id.wrapping_add(1);
+        self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
         self.owner = Some(owner);
         self.lease = Some(self.next_lease_id);
         Ok(WireLease {
-            client,
-            owner,
+            client: LeaseClient::Direct(client),
+            owner_ptr: WireLease::encode_owner(owner),
+            id: self.next_lease_id,
+        })
+    }
+
+    /// Registers a [`MarsSessionLease`] acquired off-lock via
+    /// [`MarsHandle::acquire_session`] after `claim()` returned `NeedsAsyncMars`.
+    pub(crate) fn register_async_mars_lease(
+        &mut self,
+        owner: WireOwner,
+        session: MarsSessionLease,
+    ) -> Result<WireLease, ClaimError> {
+        if !self.is_mars() {
+            return Err(ClaimError::NoClient);
+        }
+        if self.lease.is_some() {
+            return Err(ClaimError::Busy(self.owner.unwrap_or(owner)));
+        }
+        self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
+        let id = self.next_lease_id;
+        match owner {
+            WireOwner::Statement(stmt) => {
+                if self.mars_stmts.contains_key(&stmt) {
+                    return Err(ClaimError::Busy(owner));
+                }
+                self.mars_stmts.insert(stmt, MarsStmtSlot::Leased(id));
+            }
+            WireOwner::Connection => {
+                self.mars_conn_leases.insert(id);
+            }
+        }
+        Ok(WireLease {
+            client: LeaseClient::Mars(Box::new(session)),
+            owner_ptr: WireLease::encode_owner(owner),
+            id,
+        })
+    }
+
+    /// Claims the primary `TdsClient` exclusively for `SQL_ATTR_RESET_CONNECTION`.
+    /// Under MARS, verifies no statement or connection sessions remain checked out
+    /// or reserved before handing out the primary `TdsClient` so
+    /// `prepare_reset_connection` observes `active_requests == 0`.
+    pub(crate) fn claim_for_reset(&mut self) -> Result<WireLease, ClaimError> {
+        if self.is_mars() {
+            if let Some(&stmt) = self.mars_stmts.keys().next() {
+                return Err(ClaimError::Busy(WireOwner::Statement(stmt)));
+            }
+            if !self.mars_conn_leases.is_empty() || self.lease.is_some() {
+                return Err(ClaimError::Busy(WireOwner::Connection));
+            }
+        }
+        self.check(WireOwner::Connection, ClaimPolicy::IdleOnly)?;
+        let client = self.client.take().ok_or(ClaimError::NoClient)?;
+        self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
+        self.owner = Some(WireOwner::Connection);
+        self.lease = Some(self.next_lease_id);
+        Ok(WireLease {
+            client: LeaseClient::Direct(client),
+            owner_ptr: WireLease::encode_owner(WireOwner::Connection),
             id: self.next_lease_id,
         })
     }
@@ -133,6 +310,25 @@ impl ConnectionWire {
         owner: WireOwner,
         policy: ClaimPolicy,
     ) -> Result<&mut TdsClient, ClaimError> {
+        if self.is_mars() {
+            if self.lease.is_some() {
+                return Err(ClaimError::Busy(self.owner.unwrap_or(owner)));
+            }
+            return match owner {
+                WireOwner::Statement(stmt) => match self.mars_stmts.get_mut(&stmt) {
+                    Some(MarsStmtSlot::Reserved(session)) => {
+                        if policy == ClaimPolicy::IdleOnly {
+                            Err(ClaimError::Busy(owner))
+                        } else {
+                            Ok(&mut **session)
+                        }
+                    }
+                    Some(MarsStmtSlot::Leased(_)) => Err(ClaimError::Busy(owner)),
+                    None => Err(ClaimError::NoClient),
+                },
+                WireOwner::Connection => self.client.as_deref_mut().ok_or(ClaimError::NoClient),
+            };
+        }
         self.check(owner, policy)?;
         self.client.as_deref_mut().ok_or(ClaimError::NoClient)
     }
@@ -140,6 +336,10 @@ impl ConnectionWire {
     /// Only after `parked_client_mut` succeeded for `statement` under the same
     /// lock.
     pub(crate) fn reserve(&mut self, statement: *mut c_void) {
+        if self.is_mars() {
+            // Reserved MARS statement slot already exists in `mars_stmts`.
+            return;
+        }
         let owner = WireOwner::Statement(statement);
         debug_assert!(self.check(owner, ClaimPolicy::IdleOrOwn).is_ok());
         self.owner = Some(owner);
@@ -149,18 +349,55 @@ impl ConnectionWire {
     /// been torn down since it was issued.
     pub(crate) fn restore(&mut self, lease: WireLease, how: LeaseReturn) -> bool {
         let (client, owner, id) = lease.into_parts();
-        if self.lease != Some(id) {
-            warn!(?owner, "stale wire lease returned; closing its client");
-            return false;
+        match client {
+            LeaseClient::Mars(mut session) => {
+                session.sync_post_token_state();
+                match owner {
+                    WireOwner::Statement(stmt) => {
+                        if !matches!(self.mars_stmts.get(&stmt), Some(MarsStmtSlot::Leased(cur)) if *cur == id)
+                        {
+                            warn!(?owner, "stale MARS wire lease returned; releasing session");
+                            session.release();
+                            return false;
+                        }
+                        if how == LeaseReturn::KeepReservation {
+                            self.mars_stmts
+                                .insert(stmt, MarsStmtSlot::Reserved(session));
+                        } else {
+                            self.mars_stmts.remove(&stmt);
+                            session.release();
+                        }
+                        true
+                    }
+                    WireOwner::Connection => {
+                        if !self.mars_conn_leases.remove(&id) {
+                            warn!(
+                                ?owner,
+                                "stale MARS connection lease returned; releasing session"
+                            );
+                            session.release();
+                            return false;
+                        }
+                        session.release();
+                        true
+                    }
+                }
+            }
+            LeaseClient::Direct(client) => {
+                if self.lease != Some(id) {
+                    warn!(?owner, "stale wire lease returned; closing its client");
+                    return false;
+                }
+                debug_assert_eq!(self.owner, Some(owner));
+                self.lease = None;
+                self.client = Some(client);
+                self.owner = match (how, owner) {
+                    (LeaseReturn::KeepReservation, WireOwner::Statement(_)) => Some(owner),
+                    _ => None,
+                };
+                true
+            }
         }
-        debug_assert_eq!(self.owner, Some(owner));
-        self.lease = None;
-        self.client = Some(client);
-        self.owner = match (how, owner) {
-            (LeaseReturn::KeepReservation, WireOwner::Statement(_)) => Some(owner),
-            _ => None,
-        };
-        true
     }
 }
 
@@ -168,6 +405,14 @@ impl ConnectionWire {
 #[cfg(test)]
 impl ConnectionWire {
     pub(crate) fn is_leased_to(&self, owner: WireOwner) -> bool {
+        if self.is_mars() {
+            return match owner {
+                WireOwner::Statement(stmt) => {
+                    matches!(self.mars_stmts.get(&stmt), Some(MarsStmtSlot::Leased(_)))
+                }
+                WireOwner::Connection => !self.mars_conn_leases.is_empty() || self.lease.is_some(),
+            };
+        }
         self.lease.is_some() && self.owner == Some(owner)
     }
 
@@ -177,14 +422,23 @@ impl ConnectionWire {
 
     pub(crate) fn is_checked_out(&self) -> bool {
         self.lease.is_some()
+            || !self.mars_conn_leases.is_empty()
+            || self
+                .mars_stmts
+                .values()
+                .any(|slot| matches!(slot, MarsStmtSlot::Leased(_)))
     }
 
     pub(crate) fn put_client_for_test(&mut self, client: TdsClient) {
         self.client = Some(Box::new(client));
         self.lease = None;
+        self.mars_stmts.clear();
+        self.mars_conn_leases.clear();
     }
 
     pub(crate) fn clear_client_for_test(&mut self) -> Option<TdsClient> {
+        self.mars_stmts.clear();
+        self.mars_conn_leases.clear();
         self.client.take().map(|client| *client)
     }
 
@@ -203,6 +457,12 @@ impl ConnectionWire {
     }
 }
 
+#[derive(Debug)]
+enum LeaseClient {
+    Direct(Box<TdsClient>),
+    Mars(Box<MarsSessionLease>),
+}
+
 /// A checked-out client, returned with [`ConnectionWire::restore`].
 ///
 /// Dropping it instead closes the client and leaves the wire reserved until
@@ -211,26 +471,40 @@ impl ConnectionWire {
 #[derive(Debug)]
 #[must_use = "a wire lease must be returned to its connection"]
 pub(crate) struct WireLease {
-    client: Box<TdsClient>,
-    owner: WireOwner,
+    client: LeaseClient,
+    /// `null_mut()` encodes `WireOwner::Connection`; non-null encodes `WireOwner::Statement(ptr)`.
+    /// Keeps `size_of::<WireLease>() == 32` even with `LeaseClient` carrying `Direct | Mars`.
+    owner_ptr: *mut c_void,
     id: u64,
 }
 
 impl WireLease {
-    pub(crate) fn owner(&self) -> WireOwner {
-        self.owner
+    fn encode_owner(owner: WireOwner) -> *mut c_void {
+        match owner {
+            WireOwner::Connection => std::ptr::null_mut(),
+            WireOwner::Statement(ptr) => ptr,
+        }
     }
 
-    fn into_parts(self) -> (Box<TdsClient>, WireOwner, u64) {
-        (self.client, self.owner, self.id)
+    pub(crate) fn owner(&self) -> WireOwner {
+        if self.owner_ptr.is_null() {
+            WireOwner::Connection
+        } else {
+            WireOwner::Statement(self.owner_ptr)
+        }
+    }
+
+    fn into_parts(self) -> (LeaseClient, WireOwner, u64) {
+        let owner = self.owner();
+        (self.client, owner, self.id)
     }
 
     /// Belongs to no wire; returning it anywhere is stale.
     #[cfg(test)]
     pub(crate) fn detached_for_test(client: TdsClient, statement: *mut c_void) -> Self {
         Self {
-            client: Box::new(client),
-            owner: WireOwner::Statement(statement),
+            client: LeaseClient::Direct(Box::new(client)),
+            owner_ptr: Self::encode_owner(WireOwner::Statement(statement)),
             id: 0,
         }
     }
@@ -240,13 +514,19 @@ impl Deref for WireLease {
     type Target = TdsClient;
 
     fn deref(&self) -> &TdsClient {
-        &self.client
+        match &self.client {
+            LeaseClient::Direct(client) => client,
+            LeaseClient::Mars(session) => session,
+        }
     }
 }
 
 impl DerefMut for WireLease {
     fn deref_mut(&mut self) -> &mut TdsClient {
-        &mut self.client
+        match &mut self.client {
+            LeaseClient::Direct(client) => client,
+            LeaseClient::Mars(session) => session,
+        }
     }
 }
 

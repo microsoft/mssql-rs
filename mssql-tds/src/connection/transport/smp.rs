@@ -1,0 +1,18 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Session Multiplex Protocol (`[MC-SMP]`) transport layer for MARS.
+
+pub(crate) mod driver;
+pub(crate) mod header;
+pub(crate) mod multiplexer;
+pub(crate) mod session;
+
+#[allow(unused_imports)]
+pub(crate) use header::{
+    INITIAL_SMP_WINDOW, MAX_SMP_FRAME_LENGTH, SMP_HEADER_SIZE, SMP_ID, SmpFlags, SmpHeader,
+};
+#[allow(unused_imports)]
+pub(crate) use multiplexer::{SmpMultiplexer, SmpSession};
+#[allow(unused_imports)]
+pub(crate) use session::{MAX_LOCAL_INFLIGHT_SENDS_PER_SID, SmpSessionState};

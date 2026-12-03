@@ -320,6 +320,11 @@ impl PoolLease {
                         .await
                         .map_err(|error| PoolError::Cleanup(Box::new(error)))?;
                 }
+                if client.is_mars_enabled() {
+                    client
+                        .try_revoke_if_idle()
+                        .map_err(|error| PoolError::Cleanup(Box::new(error)))?;
+                }
                 if !quiescent(client) {
                     return Err(PoolError::Cleanup(Box::new(
                         mssql_tds::error::Error::ProtocolError(
@@ -363,6 +368,7 @@ fn quiescent(client: &TdsClient) -> bool {
         && !client.reset_pending()
         && !client.command_is_busy()
         && !client.has_active_transaction()
+        && client.active_mars_request_count() == 0
 }
 
 async fn initialize(
@@ -378,7 +384,13 @@ async fn initialize(
     }
     let cancel = OperationCancel::new();
     if reuse {
-        client.prepare_reset_connection(false);
+        if client.is_mars_enabled() {
+            client
+                .try_prepare_reset_connection(false)
+                .map_err(|_| PoolError::InvalidSession)?;
+        } else {
+            client.prepare_reset_connection(false);
+        }
     }
     client
         .initialize_session(

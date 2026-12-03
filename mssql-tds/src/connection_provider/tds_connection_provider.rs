@@ -978,6 +978,9 @@ impl TdsConnectionProvider {
             session_state_tokens,
         );
         client.extend_info_messages(info_messages);
+        if client.negotiated_settings.session_settings.mars_enabled {
+            client.activate_mars()?;
+        }
         Ok(client)
     }
 

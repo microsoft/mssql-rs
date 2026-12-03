@@ -1,0 +1,1024 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Server-side `[MC-SMP]` engine for `mssql-mock-tds`.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use byteorder::{ByteOrder, LittleEndian};
+use bytes::{Bytes, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::AbortHandle;
+use tracing::{debug, warn};
+
+use crate::protocol::{
+    PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError, TM_BEGIN_NEW_XACT, TM_BEGIN_XACT,
+    TM_COMMIT_XACT, TM_ROLLBACK_XACT, build_attention_ack_packet, build_done_token,
+    build_done_token_with_status, build_error_response, build_query_results,
+    build_transaction_manager_response_for, parse_sql_batch, parse_transaction_descriptor_header,
+    parse_transaction_manager_flags, parse_transaction_manager_request,
+    prepend_reset_connection_ack,
+};
+use crate::query_response::{
+    ATTENTION_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY,
+    TM_ROLLBACK_DELAY_KEY,
+};
+
+/// `MC-SMP 2.2.1`: SMP magic byte (`SMID`).
+pub const SMP_ID: u8 = 0x53;
+
+/// `MC-SMP 2.2`: SMP header size in bytes.
+pub const SMP_HEADER_SIZE: usize = 16;
+
+/// `MC-SMP 3.1.3.1`: initial window size.
+pub const INITIAL_SMP_WINDOW: u32 = 4;
+
+/// `MC-SMP 2.2.1.1`: mutually exclusive SMP control flags.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmpFlags {
+    Syn = 0x01,
+    Ack = 0x02,
+    Fin = 0x04,
+    Data = 0x08,
+}
+
+impl SmpFlags {
+    pub fn from_byte(b: u8) -> Result<Self, ProtocolError> {
+        match b {
+            0x01 => Ok(Self::Syn),
+            0x02 => Ok(Self::Ack),
+            0x04 => Ok(Self::Fin),
+            0x08 => Ok(Self::Data),
+            other => Err(ProtocolError::Protocol(format!(
+                "Invalid SMP control flags: 0x{other:02x}"
+            ))),
+        }
+    }
+}
+
+/// 16-byte little-endian SMP header (`MC-SMP 2.2.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmpHeader {
+    pub flags: SmpFlags,
+    pub sid: u16,
+    pub length: u32,
+    pub seqnum: u32,
+    pub wndw: u32,
+}
+
+impl SmpHeader {
+    pub fn syn(sid: u16, wndw: u32) -> Self {
+        Self {
+            flags: SmpFlags::Syn,
+            sid,
+            length: SMP_HEADER_SIZE as u32,
+            seqnum: 0,
+            wndw,
+        }
+    }
+
+    pub fn ack(sid: u16, seqnum: u32, wndw: u32) -> Self {
+        Self {
+            flags: SmpFlags::Ack,
+            sid,
+            length: SMP_HEADER_SIZE as u32,
+            seqnum,
+            wndw,
+        }
+    }
+
+    pub fn fin(sid: u16, seqnum: u32, wndw: u32) -> Self {
+        Self {
+            flags: SmpFlags::Fin,
+            sid,
+            length: SMP_HEADER_SIZE as u32,
+            seqnum,
+            wndw,
+        }
+    }
+
+    pub fn data(sid: u16, payload_len: usize, seqnum: u32, wndw: u32) -> Self {
+        Self {
+            flags: SmpFlags::Data,
+            sid,
+            length: (SMP_HEADER_SIZE + payload_len) as u32,
+            seqnum,
+            wndw,
+        }
+    }
+
+    pub fn payload_len(&self) -> usize {
+        (self.length as usize).saturating_sub(SMP_HEADER_SIZE)
+    }
+
+    pub fn encode(&self, out: &mut [u8; SMP_HEADER_SIZE]) {
+        out[0] = SMP_ID;
+        out[1] = self.flags as u8;
+        LittleEndian::write_u16(&mut out[2..4], self.sid);
+        LittleEndian::write_u32(&mut out[4..8], self.length);
+        LittleEndian::write_u32(&mut out[8..12], self.seqnum);
+        LittleEndian::write_u32(&mut out[12..16], self.wndw);
+    }
+
+    pub fn decode(bytes: &[u8; SMP_HEADER_SIZE]) -> Result<Self, ProtocolError> {
+        if bytes[0] != SMP_ID {
+            return Err(ProtocolError::Protocol(format!(
+                "Invalid SMP SMID: 0x{:02x}",
+                bytes[0]
+            )));
+        }
+        let flags = SmpFlags::from_byte(bytes[1])?;
+        let sid = LittleEndian::read_u16(&bytes[2..4]);
+        let length = LittleEndian::read_u32(&bytes[4..8]);
+        let seqnum = LittleEndian::read_u32(&bytes[8..12]);
+        let wndw = LittleEndian::read_u32(&bytes[12..16]);
+
+        match flags {
+            SmpFlags::Syn | SmpFlags::Ack | SmpFlags::Fin => {
+                if length != SMP_HEADER_SIZE as u32 {
+                    return Err(ProtocolError::Protocol(format!(
+                        "Invalid SMP {flags:?} length: {length}"
+                    )));
+                }
+            }
+            SmpFlags::Data => {
+                if (length as usize) < SMP_HEADER_SIZE {
+                    return Err(ProtocolError::Protocol(format!(
+                        "Invalid SMP DATA length: {length}"
+                    )));
+                }
+            }
+        }
+        Ok(Self {
+            flags,
+            sid,
+            length,
+            seqnum,
+            wndw,
+        })
+    }
+}
+
+/// Configuration and fault-injection knobs for mock server MARS / SMP behavior.
+#[derive(Debug, Clone)]
+pub struct SmpMockConfig {
+    /// Whether PRELOGIN echoes `MARS = 0x01` when client requests MARS.
+    pub mars_supported: bool,
+    /// Server major version advertised in PRELOGIN & LOGINACK (default 16 = SQL Server 2022).
+    pub prelogin_major_version: u8,
+    /// TDS version advertised in LOGINACK (default `0x74000004` = TDS 7.4).
+    pub login_ack_tds_version: u32,
+    /// When true, suppress `ENVCHANGE` type 18 on `RESETCONNECTION` to test fail-closed verification.
+    pub omit_reset_connection_ack: bool,
+    /// Optional outbound chunk size for splitting TDS responses across multiple SMP DATA frames.
+    pub split_smp_data_chunk_size: Option<usize>,
+    /// When true, emit a 0-byte SMP DATA frame (`LENGTH = 16`) before each response.
+    pub emit_zero_byte_data_before_response: bool,
+    /// Optional SID on which server suppresses delayed ACKs (tests client send-window stall/cancel).
+    pub stall_ack_on_sid: Option<u16>,
+    /// Optional SID on which server sends `FIN` immediately after sending its response.
+    pub server_fin_after_response_on_sid: Option<u16>,
+}
+
+impl Default for SmpMockConfig {
+    fn default() -> Self {
+        Self {
+            mars_supported: true,
+            prelogin_major_version: 16,
+            login_ack_tds_version: 0x74000004,
+            omit_reset_connection_ack: false,
+            split_smp_data_chunk_size: None,
+            emit_zero_byte_data_before_response: false,
+            stall_ack_on_sid: None,
+            server_fin_after_response_on_sid: None,
+        }
+    }
+}
+
+/// Telemetry recorded by the mock server for MARS / SMP verification.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SmpConnectionDetails {
+    /// True if client requested MARS in PRELOGIN and server accepted it.
+    pub mars_negotiated: bool,
+    /// Total SMP `SYN` packets accepted on this connection.
+    pub smp_syn_count: u64,
+    /// Total SMP `FIN` packets received from the client on this connection.
+    pub smp_fin_count: u64,
+    /// SIDs opened on this connection, in arrival order.
+    pub opened_sids: Vec<u16>,
+    /// Count of requests carrying `RESETCONNECTION` or `RESETCONNECTIONSKIPTRAN`.
+    pub reset_connection_count: u64,
+}
+
+#[inline]
+fn seq_lt(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
+
+#[inline]
+fn seq_le(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) <= 0
+}
+
+#[inline]
+fn seq_ge(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) >= 0
+}
+
+struct ServerSmpSession {
+    sid: u16,
+    seq_num_for_send: u32,
+    high_water_for_send: u32,
+    seq_num_for_recv: u32,
+    high_water_for_recv: u32,
+    last_high_water_for_recv: u32,
+    /// Outbound SMP DATA payloads queued waiting for client `WNDW` to open.
+    pending_sends: VecDeque<Bytes>,
+    /// True if server should emit `FIN` once `pending_sends` finishes draining.
+    pending_server_fin: bool,
+    /// Incoming TDS stream buffer for this SID.
+    tds_buffer: BytesMut,
+    /// Multi-packet TDS SQLBatch accumulator for this SID.
+    pending_batch: BytesMut,
+    /// True if the first packet of the current message carried RESETCONNECTION / SKIPTRAN.
+    current_message_reset: bool,
+    /// Abort handle for an in-flight delayed response task on this SID (for Attention).
+    in_flight_task: Option<AbortHandle>,
+}
+
+impl ServerSmpSession {
+    fn new(sid: u16, initial_peer_wndw: u32) -> Self {
+        Self {
+            sid,
+            seq_num_for_send: 0,
+            high_water_for_send: initial_peer_wndw,
+            seq_num_for_recv: 0,
+            high_water_for_recv: INITIAL_SMP_WINDOW,
+            last_high_water_for_recv: INITIAL_SMP_WINDOW,
+            pending_sends: VecDeque::new(),
+            pending_server_fin: false,
+            tds_buffer: BytesMut::with_capacity(4096),
+            pending_batch: BytesMut::new(),
+            current_message_reset: false,
+            in_flight_task: None,
+        }
+    }
+
+    fn enqueue_tds_response(&mut self, response: BytesMut, config: &SmpMockConfig) {
+        if config.emit_zero_byte_data_before_response {
+            self.pending_sends.push_back(Bytes::new());
+        }
+        if let Some(chunk_size) = config.split_smp_data_chunk_size.filter(|&c| c > 0) {
+            for chunk in response.chunks(chunk_size) {
+                self.pending_sends.push_back(Bytes::copy_from_slice(chunk));
+            }
+            return;
+        }
+        // Default: wrap each TDS packet into one SMP DATA frame (matching SQL Server SMUX).
+        let mut pos = 0usize;
+        while pos + PACKET_HEADER_SIZE <= response.len() {
+            let pkt_len = u16::from_be_bytes([response[pos + 2], response[pos + 3]]) as usize;
+            if pkt_len < PACKET_HEADER_SIZE || pos + pkt_len > response.len() {
+                break;
+            }
+            self.pending_sends
+                .push_back(Bytes::copy_from_slice(&response[pos..pos + pkt_len]));
+            pos += pkt_len;
+        }
+        if pos < response.len() {
+            self.pending_sends
+                .push_back(Bytes::copy_from_slice(&response[pos..]));
+        }
+    }
+}
+
+struct CompletedResponse {
+    sid: u16,
+    response: BytesMut,
+    close_connection: bool,
+}
+
+/// Runs the post-login server-side `[MC-SMP]` multiplexing loop over `socket`.
+///
+/// Updates `details`, `tx_headers`, and `tm_requests` and notifies `on_update`
+/// whenever connection state changes.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_smp_connection<S, F, Fut>(
+    socket: S,
+    query_registry: Arc<Mutex<QueryRegistry>>,
+    config: SmpMockConfig,
+    details: &mut SmpConnectionDetails,
+    tx_headers: &mut Vec<(u64, u32)>,
+    tm_requests: &mut Vec<(u16, Option<u8>)>,
+    mut on_update: F,
+) -> Result<(), ProtocolError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    F: FnMut(&SmpConnectionDetails, &[(u64, u32)], &[(u16, Option<u8>)]) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let (mut reader, mut writer) = tokio::io::split(socket);
+    let mut sessions: HashMap<u16, ServerSmpSession> = HashMap::new();
+    let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<CompletedResponse>();
+    let mut read_buf = BytesMut::with_capacity(8192);
+
+    loop {
+        // Flush any outbound SMP frames whose send window is currently open.
+        flush_all_outbound(&mut writer, &mut sessions).await?;
+
+        tokio::select! {
+            read_res = reader.read_buf(&mut read_buf) => {
+                let n = read_res?;
+                if n == 0 {
+                    debug!("SMP client closed connection");
+                    break;
+                }
+                while read_buf.len() >= SMP_HEADER_SIZE {
+                    let raw_hdr: [u8; SMP_HEADER_SIZE] = read_buf[..SMP_HEADER_SIZE]
+                        .try_into()
+                        .expect("16 bytes");
+                    let header = SmpHeader::decode(&raw_hdr)?;
+                    let total_len = header.length as usize;
+                    if read_buf.len() < total_len {
+                        break;
+                    }
+                    let frame = read_buf.split_to(total_len);
+                    let payload = &frame[SMP_HEADER_SIZE..];
+
+                    match header.flags {
+                        SmpFlags::Syn => {
+                            if sessions.contains_key(&header.sid) {
+                                return Err(ProtocolError::Protocol(format!(
+                                    "Duplicate SMP SYN for active SID {}",
+                                    header.sid
+                                )));
+                            }
+                            details.smp_syn_count += 1;
+                            details.opened_sids.push(header.sid);
+                            sessions.insert(
+                                header.sid,
+                                ServerSmpSession::new(header.sid, header.wndw),
+                            );
+                            on_update(details, tx_headers, tm_requests).await;
+                        }
+                        SmpFlags::Ack => {
+                            let session = sessions.get_mut(&header.sid).ok_or_else(|| {
+                                ProtocolError::Protocol(format!(
+                                    "SMP ACK for unknown SID {}",
+                                    header.sid
+                                ))
+                            })?;
+                            if header.seqnum != session.seq_num_for_recv {
+                                return Err(ProtocolError::Protocol(format!(
+                                    "SMP ACK SEQNUM mismatch on SID {}: expected {}, got {}",
+                                    header.sid, session.seq_num_for_recv, header.seqnum
+                                )));
+                            }
+                            if !seq_ge(header.wndw, session.high_water_for_send) {
+                                return Err(ProtocolError::Protocol(format!(
+                                    "SMP ACK WNDW regressed on SID {}",
+                                    header.sid
+                                )));
+                            }
+                            session.high_water_for_send = header.wndw;
+                        }
+                        SmpFlags::Fin => {
+                            let Some(mut session) = sessions.remove(&header.sid) else {
+                                return Err(ProtocolError::Protocol(format!(
+                                    "SMP FIN for unknown SID {}",
+                                    header.sid
+                                )));
+                            };
+                            if let Some(abort) = session.in_flight_task.take() {
+                                abort.abort();
+                            }
+                            details.smp_fin_count += 1;
+                            // Echo FIN to recycle SID (MC-SMP 3.1.4.4 / 3.1.5.1.3).
+                            let reply = SmpHeader::fin(
+                                session.sid,
+                                session.seq_num_for_send,
+                                session.high_water_for_recv,
+                            );
+                            write_smp_frame(&mut writer, reply, &[]).await?;
+                            on_update(details, tx_headers, tm_requests).await;
+                        }
+                        SmpFlags::Data => {
+                            let session = sessions.get_mut(&header.sid).ok_or_else(|| {
+                                ProtocolError::Protocol(format!(
+                                    "SMP DATA for unknown SID {}",
+                                    header.sid
+                                ))
+                            })?;
+                            let expected = session.seq_num_for_recv.wrapping_add(1);
+                            if header.seqnum != expected || !seq_le(header.seqnum, session.high_water_for_recv) {
+                                return Err(ProtocolError::Protocol(format!(
+                                    "SMP DATA SEQNUM error on SID {}: expected {expected} (wndw {}), got {}",
+                                    header.sid, session.high_water_for_recv, header.seqnum
+                                )));
+                            }
+                            if !seq_ge(header.wndw, session.high_water_for_send) {
+                                return Err(ProtocolError::Protocol(format!(
+                                    "SMP DATA WNDW regressed on SID {}",
+                                    header.sid
+                                )));
+                            }
+                            session.seq_num_for_recv = header.seqnum;
+                            session.high_water_for_send = header.wndw;
+                            session.tds_buffer.extend_from_slice(payload);
+
+                            // Higher layer immediately consumes the DATA frame into TDS buffer;
+                            // advance receive window and send delayed ACK every 2 frames unless stalled.
+                            session.high_water_for_recv = session.high_water_for_recv.wrapping_add(1);
+                            let stall = config.stall_ack_on_sid == Some(header.sid);
+                            if !stall
+                                && session
+                                    .high_water_for_recv
+                                    .wrapping_sub(session.last_high_water_for_recv)
+                                    >= 2
+                            {
+                                session.last_high_water_for_recv = session.high_water_for_recv;
+                                let ack = SmpHeader::ack(
+                                    session.sid,
+                                    session.seq_num_for_send,
+                                    session.high_water_for_recv,
+                                );
+                                write_smp_frame(&mut writer, ack, &[]).await?;
+                            }
+
+                            // Process any complete TDS messages accumulated on this SID.
+                            process_session_tds_packets(
+                                session,
+                                &query_registry,
+                                &config,
+                                &resp_tx,
+                                details,
+                                tx_headers,
+                                tm_requests,
+                            )
+                            .await?;
+                            on_update(details, tx_headers, tm_requests).await;
+                        }
+                    }
+                    flush_all_outbound(&mut writer, &mut sessions).await?;
+                }
+            }
+            Some(completed) = resp_rx.recv() => {
+                if let Some(session) = sessions.get_mut(&completed.sid) {
+                    session.in_flight_task = None;
+                    session.enqueue_tds_response(completed.response, &config);
+                    if config.server_fin_after_response_on_sid == Some(completed.sid) {
+                        session.pending_server_fin = true;
+                    }
+                }
+                flush_all_outbound(&mut writer, &mut sessions).await?;
+                if completed.close_connection {
+                    break;
+                }
+            }
+        }
+    }
+
+    for (_, mut s) in sessions {
+        if let Some(abort) = s.in_flight_task.take() {
+            abort.abort();
+        }
+    }
+    Ok(())
+}
+
+async fn flush_all_outbound<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    sessions: &mut HashMap<u16, ServerSmpSession>,
+) -> Result<(), ProtocolError> {
+    let mut sids: Vec<u16> = sessions.keys().copied().collect();
+    sids.sort_unstable();
+    for sid in sids {
+        let Some(session) = sessions.get_mut(&sid) else {
+            continue;
+        };
+        while !session.pending_sends.is_empty()
+            && seq_lt(session.seq_num_for_send, session.high_water_for_send)
+        {
+            let Some(payload) = session.pending_sends.pop_front() else {
+                break;
+            };
+            session.seq_num_for_send = session.seq_num_for_send.wrapping_add(1);
+            session.last_high_water_for_recv = session.high_water_for_recv;
+            let hdr = SmpHeader::data(
+                session.sid,
+                payload.len(),
+                session.seq_num_for_send,
+                session.high_water_for_recv,
+            );
+            write_smp_frame(writer, hdr, &payload).await?;
+        }
+        if session.pending_sends.is_empty() && session.pending_server_fin {
+            session.pending_server_fin = false;
+            let fin = SmpHeader::fin(
+                session.sid,
+                session.seq_num_for_send,
+                session.high_water_for_recv,
+            );
+            write_smp_frame(writer, fin, &[]).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn write_smp_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    header: SmpHeader,
+    payload: &[u8],
+) -> Result<(), ProtocolError> {
+    let mut raw = [0u8; SMP_HEADER_SIZE];
+    header.encode(&mut raw);
+    writer.write_all(&raw).await?;
+    if !payload.is_empty() {
+        writer.write_all(payload).await?;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn process_session_tds_packets(
+    session: &mut ServerSmpSession,
+    query_registry: &Arc<Mutex<QueryRegistry>>,
+    config: &SmpMockConfig,
+    resp_tx: &mpsc::UnboundedSender<CompletedResponse>,
+    details: &mut SmpConnectionDetails,
+    tx_headers: &mut Vec<(u64, u32)>,
+    tm_requests: &mut Vec<(u16, Option<u8>)>,
+) -> Result<(), ProtocolError> {
+    while session.tds_buffer.len() >= PACKET_HEADER_SIZE {
+        let header = {
+            let mut clone = session.tds_buffer.clone();
+            match PacketHeader::parse(&mut clone) {
+                Ok(h) => h,
+                Err(_) => break,
+            }
+        };
+        if session.tds_buffer.len() < header.length as usize {
+            break;
+        }
+        let packet_data = session.tds_buffer.split_to(header.length as usize);
+
+        if session.pending_batch.is_empty()
+            && (header.status.is_reset_connection()
+                || header.status.is_reset_connection_skip_tran())
+        {
+            session.current_message_reset = true;
+            details.reset_connection_count += 1;
+        }
+
+        if matches!(
+            header.packet_type,
+            PacketType::SqlBatch | PacketType::RpcRequest
+        ) {
+            if header.status.is_ignore() {
+                session.pending_batch.clear();
+                session.current_message_reset = false;
+                let done = build_done_token_with_status(0x0002, 0);
+                let total = (PACKET_HEADER_SIZE + done.len()) as u16;
+                let mut pkt = BytesMut::with_capacity(total as usize);
+                PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
+                pkt.extend_from_slice(&done);
+                session.enqueue_tds_response(pkt, config);
+                continue;
+            }
+            if !header.status.is_end_of_message() {
+                if session.pending_batch.is_empty() {
+                    session.pending_batch.extend_from_slice(&packet_data);
+                } else {
+                    session
+                        .pending_batch
+                        .extend_from_slice(&packet_data[PACKET_HEADER_SIZE..]);
+                }
+                continue;
+            }
+        }
+
+        let full_packet = if !session.pending_batch.is_empty() {
+            let mut merged = std::mem::take(&mut session.pending_batch);
+            merged.extend_from_slice(&packet_data[PACKET_HEADER_SIZE..]);
+            merged
+        } else {
+            packet_data
+        };
+        let wants_reset_ack =
+            std::mem::take(&mut session.current_message_reset) && !config.omit_reset_connection_ack;
+
+        let packet_body = &full_packet[PACKET_HEADER_SIZE..];
+        let sid = session.sid;
+
+        match header.packet_type {
+            PacketType::Attention => {
+                if let Some(abort) = session.in_flight_task.take() {
+                    abort.abort();
+                }
+                let delay = query_registry
+                    .lock()
+                    .await
+                    .get(ATTENTION_DELAY_KEY)
+                    .and_then(|r| r.delay);
+                let ack = build_attention_ack_packet();
+                dispatch_response(session, resp_tx, config, sid, delay, ack, false);
+            }
+            PacketType::SqlBatch => {
+                if let Some(h) = parse_transaction_descriptor_header(packet_body) {
+                    tx_headers.push(h);
+                }
+                match parse_sql_batch(packet_body) {
+                    Ok(sql) => {
+                        let reg = query_registry.lock().await;
+                        let lookup = reg.get(&sql).cloned().map(|r| {
+                            (
+                                r,
+                                reg.data_classification(&sql).to_vec(),
+                                reg.following_result_sets(&sql).to_vec(),
+                                reg.trailing_info(&sql).to_vec(),
+                                reg.closes_connection_after(&sql),
+                            )
+                        });
+                        drop(reg);
+
+                        let (delay, mut resp, close_after) = if let Some((
+                            response_data,
+                            data_classification,
+                            following_result_sets,
+                            trailing_info,
+                            close_after,
+                        )) = lookup
+                        {
+                            let pkt = build_query_results(
+                                &response_data,
+                                &data_classification,
+                                &following_result_sets,
+                                &trailing_info,
+                            );
+                            (response_data.delay, pkt, close_after)
+                        } else {
+                            let done = build_done_token(0);
+                            let total = (PACKET_HEADER_SIZE + done.len()) as u16;
+                            let mut pkt = BytesMut::with_capacity(total as usize);
+                            PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
+                            pkt.extend_from_slice(&done);
+                            (None, pkt, false)
+                        };
+                        if wants_reset_ack {
+                            resp = prepend_reset_connection_ack(resp);
+                        }
+                        dispatch_response(session, resp_tx, config, sid, delay, resp, close_after);
+                    }
+                    Err(err) => {
+                        warn!("Mock SMP failed to parse SQL batch on SID {sid}: {err}");
+                        let resp = build_error_response(&format!("Parse error: {err}"));
+                        session.enqueue_tds_response(resp, config);
+                    }
+                }
+            }
+            PacketType::RpcRequest => {
+                if let Some(h) = parse_transaction_descriptor_header(packet_body) {
+                    tx_headers.push(h);
+                }
+                let reg = query_registry.lock().await;
+                let lookup = reg.find_by_contained_utf16_text(packet_body).and_then(|q| {
+                    reg.get(q).map(|r| {
+                        (
+                            r.clone(),
+                            reg.data_classification(q).to_vec(),
+                            reg.following_result_sets(q).to_vec(),
+                            reg.trailing_info(q).to_vec(),
+                        )
+                    })
+                });
+                let rpc_delay = reg.get(RPC_DELAY_KEY).and_then(|r| r.delay);
+                drop(reg);
+
+                let (delay, mut resp) = if let Some((
+                    response_data,
+                    data_classification,
+                    following_result_sets,
+                    trailing_info,
+                )) = lookup
+                {
+                    let pkt = build_query_results(
+                        &response_data,
+                        &data_classification,
+                        &following_result_sets,
+                        &trailing_info,
+                    );
+                    (response_data.delay, pkt)
+                } else {
+                    let done = build_done_token(0);
+                    let total = (PACKET_HEADER_SIZE + done.len()) as u16;
+                    let mut pkt = BytesMut::with_capacity(total as usize);
+                    PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
+                    pkt.extend_from_slice(&done);
+                    (rpc_delay, pkt)
+                };
+                if wants_reset_ack {
+                    resp = prepend_reset_connection_ack(resp);
+                }
+                dispatch_response(session, resp_tx, config, sid, delay, resp, false);
+            }
+            PacketType::TransactionManager => {
+                let request_type = parse_transaction_manager_request(packet_body).unwrap_or(0);
+                let flags = parse_transaction_manager_flags(packet_body);
+                tm_requests.push((request_type, flags));
+                let delay_key = match request_type {
+                    TM_BEGIN_XACT => Some(TM_BEGIN_DELAY_KEY),
+                    TM_COMMIT_XACT => Some(TM_COMMIT_DELAY_KEY),
+                    TM_ROLLBACK_XACT => Some(TM_ROLLBACK_DELAY_KEY),
+                    _ => None,
+                };
+                let delay = if let Some(key) = delay_key {
+                    query_registry.lock().await.get(key).and_then(|r| r.delay)
+                } else {
+                    None
+                };
+                let tokens = build_transaction_manager_response_for(
+                    request_type,
+                    flags.is_some_and(|f| f & TM_BEGIN_NEW_XACT != 0),
+                );
+                let total = (PACKET_HEADER_SIZE + tokens.len()) as u16;
+                let mut pkt = BytesMut::with_capacity(total as usize);
+                PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
+                pkt.extend_from_slice(&tokens);
+                let resp = if wants_reset_ack {
+                    prepend_reset_connection_ack(pkt)
+                } else {
+                    pkt
+                };
+                dispatch_response(session, resp_tx, config, sid, delay, resp, false);
+            }
+            _ => {
+                debug!(
+                    "Ignoring SMP TDS packet type {:?} on SID {sid}",
+                    header.packet_type
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dispatch_response(
+    session: &mut ServerSmpSession,
+    resp_tx: &mpsc::UnboundedSender<CompletedResponse>,
+    config: &SmpMockConfig,
+    sid: u16,
+    delay: Option<Duration>,
+    response: BytesMut,
+    close_connection: bool,
+) {
+    if let Some(delay) = delay {
+        let tx = resp_tx.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = tx.send(CompletedResponse {
+                sid,
+                response,
+                close_connection,
+            });
+        });
+        session.in_flight_task = Some(handle.abort_handle());
+    } else if close_connection {
+        let _ = resp_tx.send(CompletedResponse {
+            sid,
+            response,
+            close_connection: true,
+        });
+    } else {
+        session.enqueue_tds_response(response, config);
+        if config.server_fin_after_response_on_sid == Some(sid) {
+            session.pending_server_fin = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query_response::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+    async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, hdr: SmpHeader, payload: &[u8]) {
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        hdr.encode(&mut raw);
+        w.write_all(&raw).await.unwrap();
+        if !payload.is_empty() {
+            w.write_all(payload).await.unwrap();
+        }
+        w.flush().await.unwrap();
+    }
+
+    async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> (SmpHeader, Vec<u8>) {
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        r.read_exact(&mut raw).await.unwrap();
+        let hdr = SmpHeader::decode(&raw).unwrap();
+        let mut body = vec![0u8; hdr.payload_len()];
+        if !body.is_empty() {
+            r.read_exact(&mut body).await.unwrap();
+        }
+        (hdr, body)
+    }
+
+    fn build_sql_batch_packet(sql: &str) -> BytesMut {
+        let mut body = BytesMut::new();
+        // ALL_HEADERS: total_len=22, hdr_len=18, hdr_type=2, tx_desc=0, outstanding=1
+        body.extend_from_slice(&22u32.to_le_bytes());
+        body.extend_from_slice(&18u32.to_le_bytes());
+        body.extend_from_slice(&2u16.to_le_bytes());
+        body.extend_from_slice(&0u64.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        for ch in sql.encode_utf16() {
+            body.extend_from_slice(&ch.to_le_bytes());
+        }
+        let total = (PACKET_HEADER_SIZE + body.len()) as u16;
+        let mut pkt = BytesMut::with_capacity(total as usize);
+        PacketHeader::new(PacketType::SqlBatch, total, 1).write(&mut pkt);
+        pkt.extend_from_slice(&body);
+        pkt
+    }
+
+    #[tokio::test]
+    async fn syn_establishes_session_and_fin_handshake_recycles_sid() {
+        let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        let server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails {
+                mars_negotiated: true,
+                ..Default::default()
+            };
+            let mut tx = Vec::new();
+            let mut tm = Vec::new();
+            run_smp_connection(
+                server_io,
+                registry,
+                SmpMockConfig::default(),
+                &mut details,
+                &mut tx,
+                &mut tm,
+                |_, _, _| async {},
+            )
+            .await
+            .unwrap();
+            details
+        });
+
+        // Open SID 0, send FIN, expect server FIN echo, then reuse SID 0!
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        write_frame(&mut client_io, SmpHeader::fin(0, 0, 4), &[]).await;
+        let (fin_reply, _) = read_frame(&mut client_io).await;
+        assert_eq!(fin_reply, SmpHeader::fin(0, 0, 4));
+
+        // Reuse recycled SID 0
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        write_frame(&mut client_io, SmpHeader::fin(0, 0, 4), &[]).await;
+        let (fin_reply2, _) = read_frame(&mut client_io).await;
+        assert_eq!(fin_reply2, SmpHeader::fin(0, 0, 4));
+
+        drop(client_io);
+        let details = server_task.await.unwrap();
+        assert_eq!(details.smp_syn_count, 2);
+        assert_eq!(details.smp_fin_count, 2);
+        assert_eq!(details.opened_sids, vec![0, 0]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_sids_interleave_multi_packet_responses() {
+        let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut reg = registry.lock().await;
+            let cols = vec![ColumnDefinition::new("id", SqlDataType::Int)];
+            let rows: Vec<Row> = (0..40)
+                .map(|i| Row::new(vec![ColumnValue::Int(i)]))
+                .collect();
+            reg.register("SELECT A", QueryResponse::new(cols.clone(), rows.clone()));
+            reg.register("SELECT B", QueryResponse::new(cols, rows));
+        }
+
+        // Force small 32-byte SMP DATA chunks so each response spans > 4 SMP frames!
+        let cfg = SmpMockConfig {
+            split_smp_data_chunk_size: Some(32),
+            ..Default::default()
+        };
+        let server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails {
+                mars_negotiated: true,
+                ..Default::default()
+            };
+            let mut tx = Vec::new();
+            let mut tm = Vec::new();
+            run_smp_connection(
+                server_io,
+                registry,
+                cfg,
+                &mut details,
+                &mut tx,
+                &mut tm,
+                |_, _, _| async {},
+            )
+            .await
+            .unwrap();
+            details
+        });
+
+        // Open SID 0 and SID 1 simultaneously and send both batches.
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
+        let batch_a = build_sql_batch_packet("SELECT A");
+        let batch_b = build_sql_batch_packet("SELECT B");
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, batch_a.len(), 1, 4),
+            &batch_a,
+        )
+        .await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(1, batch_b.len(), 1, 4),
+            &batch_b,
+        )
+        .await;
+
+        // Read frames interleaved from both SIDs, sending ACKs to advance windows past 4.
+        let mut s0_frames = 0u32;
+        let mut s1_frames = 0u32;
+        let mut s0_bytes = Vec::new();
+        let mut s1_bytes = Vec::new();
+
+        // Read until both SIDs deliver a complete TDS packet (header length satisfied).
+        let is_complete_tds = |buf: &[u8]| -> bool {
+            if buf.len() < PACKET_HEADER_SIZE {
+                return false;
+            }
+            let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+            buf.len() >= len
+        };
+
+        while !is_complete_tds(&s0_bytes) || !is_complete_tds(&s1_bytes) {
+            let (hdr, body) = read_frame(&mut client_io).await;
+            assert_eq!(hdr.flags, SmpFlags::Data);
+            if hdr.sid == 0 {
+                s0_frames += 1;
+                assert_eq!(hdr.seqnum, s0_frames);
+                s0_bytes.extend_from_slice(&body);
+                if s0_frames.is_multiple_of(2) {
+                    write_frame(&mut client_io, SmpHeader::ack(0, 1, s0_frames + 4), &[]).await;
+                }
+            } else {
+                assert_eq!(hdr.sid, 1);
+                s1_frames += 1;
+                assert_eq!(hdr.seqnum, s1_frames);
+                s1_bytes.extend_from_slice(&body);
+                if s1_frames.is_multiple_of(2) {
+                    write_frame(&mut client_io, SmpHeader::ack(1, 1, s1_frames + 4), &[]).await;
+                }
+            }
+        }
+        assert!(
+            s0_frames > 4,
+            "expected >4 SMP frames on SID 0, got {s0_frames}"
+        );
+        assert!(
+            s1_frames > 4,
+            "expected >4 SMP frames on SID 1, got {s1_frames}"
+        );
+
+        drop(client_io);
+        let details = server_task.await.unwrap();
+        assert_eq!(details.smp_syn_count, 2);
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_sid_and_bad_seq() {
+        let (mut client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        let server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails::default();
+            let mut tx = Vec::new();
+            let mut tm = Vec::new();
+            run_smp_connection(
+                server_io,
+                registry,
+                SmpMockConfig::default(),
+                &mut details,
+                &mut tx,
+                &mut tm,
+                |_, _, _| async {},
+            )
+            .await
+        });
+
+        write_frame(&mut client_io, SmpHeader::data(99, 1, 1, 4), b"x").await;
+        assert!(matches!(
+            server_task.await.unwrap(),
+            Err(ProtocolError::Protocol(_))
+        ));
+    }
+}

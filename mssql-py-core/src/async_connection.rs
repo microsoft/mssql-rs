@@ -314,6 +314,14 @@ impl PyAsyncConnection {
         self.default_query_timeout
     }
 
+    /// Whether MARS (`[MC-SMP]`) was negotiated on this connection.
+    #[getter]
+    fn mars_enabled(&self) -> bool {
+        self.tds_client
+            .as_ref()
+            .is_some_and(|client| client.is_mars_enabled())
+    }
+
     /// Set the default query timeout (seconds) for future cursors. Existing
     /// cursors and in-flight queries are unaffected. Negative values raise
     /// `ValueError`; values above `u32::MAX` raise `OverflowError`.
@@ -466,7 +474,9 @@ impl PyAsyncConnection {
                 .await
                 .map_err(map_claim_error)?;
             let result = async {
-                client.close_query().await?;
+                if !client.is_mars_enabled() {
+                    client.close_query().await?;
+                }
                 if guard.session_state.is_broken() {
                     return Err(TdsError::OperationCancelledError(
                         match mode {

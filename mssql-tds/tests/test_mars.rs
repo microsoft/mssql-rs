@@ -1,0 +1,851 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! End-to-end MARS (`[MC-SMP]`) integration tests against `mssql-mock-tds`.
+
+use std::time::Duration;
+
+use mssql_mock_tds::{
+    ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SmpMockConfig, SqlDataType,
+};
+use mssql_tds::connection::client_context::ClientContext;
+use mssql_tds::connection::tds_client::{ResultSet, StatementResult, TdsClient};
+use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+use mssql_tds::datatypes::column_values::ColumnValues;
+use mssql_tds::error::Error;
+use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+use tokio::sync::oneshot;
+
+fn mars_context(_addr: std::net::SocketAddr) -> ClientContext {
+    let mut ctx = ClientContext::default();
+    ctx.user_name = "sa".to_string();
+    ctx.password = "MockPassword123!".to_string();
+    ctx.database = "master".to_string();
+    ctx.encryption_options = EncryptionOptions {
+        mode: EncryptionSetting::PreferOff,
+        trust_server_certificate: true,
+        host_name_in_cert: None,
+        server_certificate: None,
+    };
+    ctx.mars_enabled = true;
+    ctx
+}
+
+fn int_rows_response(col_name: &str, values: &[i32]) -> QueryResponse {
+    let columns = vec![ColumnDefinition::new(col_name, SqlDataType::Int)];
+    let rows = values
+        .iter()
+        .map(|&v| Row::new(vec![ColumnValue::Int(v)]))
+        .collect();
+    QueryResponse::new(columns, rows)
+}
+
+async fn first_smp_details(
+    store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+) -> mssql_mock_tds::SmpConnectionDetails {
+    let guard = store.lock().await;
+    let &conn_id = guard.all().keys().next().expect("stored connection");
+    guard.smp_details(conn_id).expect("smp details").clone()
+}
+
+async fn start_mars_server(
+    config: SmpMockConfig,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::QueryRegistry>>,
+    std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let server = MockTdsServer::new("127.0.0.1:0")
+        .await
+        .expect("bind mock server")
+        .with_smp_config(config);
+    let addr = server.local_addr();
+    let registry = server.query_registry();
+    let store = server.connection_store();
+    let (tx, rx) = oneshot::channel();
+    let handle = tokio::spawn(async move { server.run_with_shutdown(rx).await });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    (addr, registry, store, tx, handle)
+}
+
+async fn connect_client(
+    ctx: ClientContext,
+    addr: std::net::SocketAddr,
+) -> mssql_tds::core::TdsResult<TdsClient> {
+    let datasource = format!("tcp:{},{}", addr.ip(), addr.port());
+    let provider = TdsConnectionProvider {};
+    provider.create_client(ctx, &datasource, None).await
+}
+
+fn expect_int(row: &[ColumnValues]) -> i32 {
+    match row.first() {
+        Some(ColumnValues::Int(v)) => *v,
+        other => panic!("expected Int column, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mock_mars_concurrent_interleaved_requests() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 1", int_rows_response("v", &[10, 11, 12]));
+        reg.register("SELECT 2", int_rows_response("v", &[20, 21, 22]));
+        reg.register("SELECT 3", int_rows_response("v", &[30, 31, 32]));
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    assert!(client.is_mars_enabled());
+
+    let mut r1 = client.create_request().unwrap();
+    let mut r2 = client.create_request().unwrap();
+    let mut r3 = client.create_request().unwrap();
+
+    assert_eq!(
+        r1.execute("SELECT 1".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(
+        r2.execute("SELECT 2".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(
+        r3.execute("SELECT 3".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(client.active_mars_request_count(), 3);
+
+    // Interleave row fetches across all three open result sets simultaneously.
+    for i in 0..3 {
+        assert_eq!(expect_int(&r1.next_row().await.unwrap().unwrap()), 10 + i);
+        assert_eq!(expect_int(&r2.next_row().await.unwrap().unwrap()), 20 + i);
+        assert_eq!(expect_int(&r3.next_row().await.unwrap().unwrap()), 30 + i);
+    }
+    assert!(r1.next_row().await.unwrap().is_none());
+    assert!(r2.next_row().await.unwrap().is_none());
+    assert!(r3.next_row().await.unwrap().is_none());
+
+    r1.close_query().await.unwrap();
+    r2.close_query().await.unwrap();
+    r3.close_query().await.unwrap();
+    assert_eq!(client.active_mars_request_count(), 0);
+    assert_eq!(client.mars_cached_session_count(), 3);
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+
+    let smp = first_smp_details(&store).await;
+    assert!(smp.mars_negotiated);
+    assert_eq!(smp.smp_syn_count, 3);
+}
+
+#[tokio::test]
+async fn mock_mars_split_smp_frames_and_zero_byte_data() {
+    let cfg = SmpMockConfig {
+        split_smp_data_chunk_size: Some(13),
+        emit_zero_byte_data_before_response: true,
+        ..Default::default()
+    };
+    let (addr, registry, _store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+    {
+        let mut reg = registry.lock().await;
+        let vals: Vec<i32> = (1..=20).collect();
+        reg.register("SELECT MANY", int_rows_response("n", &vals));
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let (mut req, res) = client
+        .execute_request("SELECT MANY".to_string(), ())
+        .await
+        .unwrap();
+    assert_eq!(res, StatementResult::Rows);
+    let mut got = Vec::new();
+    while let Some(row) = req.next_row().await.unwrap() {
+        got.push(expect_int(&row));
+    }
+    assert_eq!(got, (1..=20).collect::<Vec<_>>());
+    req.close_query().await.unwrap();
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_primary_client_backward_compat_and_cache() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 42", int_rows_response("v", &[42]));
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    for _ in 0..5 {
+        let res = client.execute("SELECT 42".to_string(), ()).await.unwrap();
+        assert_eq!(res, StatementResult::Rows);
+        let row = client.next_row().await.unwrap().unwrap();
+        assert_eq!(expect_int(&row), 42);
+        assert!(client.next_row().await.unwrap().is_none());
+        client.close_query().await.unwrap();
+    }
+
+    assert_eq!(client.active_mars_request_count(), 0);
+    assert_eq!(client.mars_cached_session_count(), 1);
+
+    // Inspect live telemetry BEFORE close_connection() flushes graceful FINs for cached sessions.
+    let smp = first_smp_details(&store).await;
+    assert_eq!(smp.smp_syn_count, 1);
+    assert_eq!(smp.smp_fin_count, 0);
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_server_declines_mars_returns_error() {
+    let cfg = SmpMockConfig {
+        mars_supported: false,
+        ..Default::default()
+    };
+    let (addr, _reg, _store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+
+    let err = connect_client(mars_context(addr), addr)
+        .await
+        .expect_err("server declining MARS must fail cleanly");
+    assert!(
+        matches!(err, Error::ProtocolError(_)),
+        "expected ProtocolError, got {err:?}"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_pre_2005_server_version_rejected() {
+    let cfg = SmpMockConfig {
+        prelogin_major_version: 8,
+        ..Default::default()
+    };
+    let (addr, _reg, _store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+
+    let err = connect_client(mars_context(addr), addr)
+        .await
+        .expect_err("SQL Server 2000 (major 8) must reject MARS");
+    assert!(
+        matches!(err, Error::ProtocolError(_)),
+        "expected ProtocolError for pre-2005 server, got {err:?}"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_pre_tds72_version_rejected() {
+    let cfg = SmpMockConfig {
+        login_ack_tds_version: 0x7100_0001,
+        ..Default::default()
+    };
+    let (addr, _reg, _store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+
+    let err = connect_client(mars_context(addr), addr)
+        .await
+        .expect_err("TDS 7.1 must reject MARS");
+    assert!(
+        matches!(err, Error::ProtocolError(_)),
+        "expected ProtocolError for pre-TDS 7.2, got {err:?}"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_session_cache_25_sequential_reuses_single_syn() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 7", int_rows_response("v", &[7]));
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    for _ in 0..25 {
+        let mut req = client.create_request().unwrap();
+        assert_eq!(
+            req.execute("SELECT 7".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        assert_eq!(expect_int(&req.next_row().await.unwrap().unwrap()), 7);
+        assert!(req.next_row().await.unwrap().is_none());
+        req.close_query().await.unwrap();
+    }
+    assert_eq!(client.mars_cached_session_count(), 1);
+
+    // Inspect live telemetry BEFORE close_connection() flushes graceful FIN for the cached session.
+    let smp = first_smp_details(&store).await;
+    assert_eq!(smp.smp_syn_count, 1);
+    assert_eq!(smp.smp_fin_count, 0);
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_session_cache_15_concurrent_bounds_at_10_and_fins_5() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT C", int_rows_response("v", &[1, 2]));
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    let mut reqs = Vec::with_capacity(15);
+    for _ in 0..15 {
+        let mut req = client.create_request().unwrap();
+        assert_eq!(
+            req.execute("SELECT C".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        assert_eq!(expect_int(&req.next_row().await.unwrap().unwrap()), 1);
+        reqs.push(req);
+    }
+    assert_eq!(client.active_mars_request_count(), 15);
+
+    for mut req in reqs {
+        assert_eq!(expect_int(&req.next_row().await.unwrap().unwrap()), 2);
+        assert!(req.next_row().await.unwrap().is_none());
+        req.close_query().await.unwrap();
+    }
+    assert_eq!(client.active_mars_request_count(), 0);
+    assert_eq!(client.mars_cached_session_count(), 10);
+
+    // Wait briefly for the 5 overflow FIN frames to reach the server BEFORE close_connection().
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let smp = first_smp_details(&store).await;
+    assert_eq!(smp.smp_syn_count, 15);
+    assert_eq!(smp.smp_fin_count, 5);
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_try_revoke_if_idle_rejects_active_and_revokes_idle() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 1", int_rows_response("v", &[1]));
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut active = client.create_request().unwrap();
+    let mut idle_stale = client.create_request().unwrap();
+
+    assert_eq!(
+        active.execute("SELECT 1".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    // Active request open -> try_revoke_if_idle MUST reject.
+    assert!(matches!(
+        client.try_revoke_if_idle(),
+        Err(Error::UsageError(_))
+    ));
+
+    active.close_query().await.unwrap();
+    client.try_revoke_if_idle().expect("idle revoke succeeds");
+
+    // Pre-revoke idle handle must now fail as revoked.
+    let err = idle_stale
+        .execute("SELECT 1".to_string(), ())
+        .await
+        .expect_err("revoked handle must be rejected");
+    assert!(matches!(err, Error::UsageError(_)));
+
+    // Newly created handle after revocation works normally.
+    let mut fresh = client.create_request().unwrap();
+    assert_eq!(
+        fresh.execute("SELECT 1".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    fresh.close_query().await.unwrap();
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_reset_connection_quiescence_and_ack() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 9", int_rows_response("v", &[9]));
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    let mut r1 = client.create_request().unwrap();
+    let mut stale = client.create_request().unwrap();
+    assert_eq!(
+        r1.execute("SELECT 9".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+
+    // Reject while active request exists.
+    assert!(matches!(
+        client.try_prepare_reset_connection(false),
+        Err(Error::UsageError(_))
+    ));
+
+    r1.close_query().await.unwrap();
+    client
+        .try_prepare_reset_connection(false)
+        .expect("reset arm succeeds when idle");
+    assert!(client.reset_pending());
+
+    // Pre-reset handle is revoked.
+    assert!(matches!(
+        stale.execute("SELECT 9".to_string(), ()).await,
+        Err(Error::UsageError(_))
+    ));
+
+    // Fresh handle carries RESETCONNECTION and receives ack.
+    let mut carrier = client.create_request().unwrap();
+    assert_eq!(
+        carrier.execute("SELECT 9".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&carrier.next_row().await.unwrap().unwrap()), 9);
+    carrier.close_query().await.unwrap();
+    assert!(!client.reset_pending());
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+
+    let smp = first_smp_details(&store).await;
+    assert_eq!(smp.reset_connection_count, 1);
+}
+
+#[tokio::test]
+async fn mock_mars_reset_connection_missing_ack_fails_closed() {
+    let cfg = SmpMockConfig {
+        omit_reset_connection_ack: true,
+        ..Default::default()
+    };
+    let (addr, registry, _store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 9", int_rows_response("v", &[9]));
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client.try_prepare_reset_connection(false).unwrap();
+
+    let mut carrier = client.create_request().unwrap();
+    let err = carrier
+        .execute("SELECT 9".to_string(), ())
+        .await
+        .expect_err("missing RESETCONNECTION ack must fail closed");
+    assert!(
+        matches!(err, Error::ConnectionResetNotAcknowledged),
+        "expected ConnectionResetNotAcknowledged, got {err:?}"
+    );
+    assert!(client.is_connection_dead());
+
+    let _ = client.close_connection().await;
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_dirty_drop_autocommit_recovers_via_attention() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT BIG", int_rows_response("v", &[1, 2, 3, 4, 5]));
+        reg.register("SELECT OK", int_rows_response("v", &[99]));
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    {
+        let mut leaky = client.create_request().unwrap();
+        assert_eq!(
+            leaky.execute("SELECT BIG".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        // Read only 1 of 5 rows, then drop without calling close_query().
+        assert_eq!(expect_int(&leaky.next_row().await.unwrap().unwrap()), 1);
+    }
+
+    // Wait briefly for the bounded background ATTENTION cleanup task to settle.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(client.active_mars_request_count(), 0);
+    assert!(!client.is_connection_dead());
+
+    let (mut fresh, res) = client
+        .execute_request("SELECT OK".to_string(), ())
+        .await
+        .unwrap();
+    assert_eq!(res, StatementResult::Rows);
+    assert_eq!(expect_int(&fresh.next_row().await.unwrap().unwrap()), 99);
+    fresh.close_query().await.unwrap();
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_shared_transaction_begin_commit_rollback() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT T", int_rows_response("v", &[5]));
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    assert!(!client.has_active_transaction());
+
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    assert!(client.has_active_transaction());
+
+    let mut r1 = client.create_request().unwrap();
+    let mut r2 = client.create_request().unwrap();
+    assert!(r1.has_active_transaction());
+    assert!(r2.has_active_transaction());
+
+    assert_eq!(
+        r1.execute("SELECT T".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(
+        r2.execute("SELECT T".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    r1.close_query().await.unwrap();
+    r2.close_query().await.unwrap();
+
+    client.commit_transaction_shared(None, ()).await.unwrap();
+    assert!(!client.has_active_transaction());
+
+    // Also test primary `&mut TdsClient` begin + rollback path on MARS.
+    client
+        .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+        .await
+        .unwrap();
+    assert!(client.has_active_transaction());
+    client.rollback_transaction(None, None).await.unwrap();
+    assert!(!client.has_active_transaction());
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_non_mars_client_rejects_create_request() {
+    let (addr, _reg, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut ctx = mars_context(addr);
+    ctx.mars_enabled = false;
+
+    let mut client = connect_client(ctx, addr).await.expect("non-MARS connect");
+    assert!(!client.is_mars_enabled());
+    assert!(matches!(client.create_request(), Err(Error::UsageError(_))));
+    client.close_connection().await.unwrap();
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_server_fin_after_response_opens_fresh_sid() {
+    let cfg = SmpMockConfig {
+        server_fin_after_response_on_sid: Some(0),
+        ..Default::default()
+    };
+    let (addr, registry, store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 1", int_rows_response("v", &[1]));
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    let (mut r1, _) = client
+        .execute_request("SELECT 1".to_string(), ())
+        .await
+        .unwrap();
+    assert_eq!(expect_int(&r1.next_row().await.unwrap().unwrap()), 1);
+    r1.close_query().await.unwrap();
+
+    // Give driver time to process the server FIN on SID 0.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (mut r2, _) = client
+        .execute_request("SELECT 1".to_string(), ())
+        .await
+        .unwrap();
+    assert_eq!(expect_int(&r2.next_row().await.unwrap().unwrap()), 1);
+    r2.close_query().await.unwrap();
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+
+    let smp = first_smp_details(&store).await;
+    assert!(
+        smp.smp_syn_count >= 2,
+        "expected fresh SYN after server FIN on SID 0, got {}",
+        smp.smp_syn_count
+    );
+}
+
+#[tokio::test]
+async fn mock_mars_per_sid_cancel_preserves_sibling_requests() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT A", int_rows_response("v", &[1, 2, 3, 4]));
+        reg.register("SELECT B", int_rows_response("v", &[10, 20, 30]));
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    let mut r1 = client.create_request().unwrap();
+    let mut r2 = client.create_request().unwrap();
+
+    assert_eq!(
+        r1.execute("SELECT A".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(
+        r2.execute("SELECT B".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&r1.next_row().await.unwrap().unwrap()), 1);
+    assert_eq!(expect_int(&r2.next_row().await.unwrap().unwrap()), 10);
+
+    // Cancel / abandon r1 mid-result while r2 stays active on another SID.
+    r1.abandon_query(5).await.unwrap();
+    assert!(!r1.has_open_batch());
+
+    // Sibling r2 continues reading its remaining rows cleanly with zero disruption.
+    assert_eq!(expect_int(&r2.next_row().await.unwrap().unwrap()), 20);
+    assert_eq!(expect_int(&r2.next_row().await.unwrap().unwrap()), 30);
+    assert!(r2.next_row().await.unwrap().is_none());
+    r2.close_query().await.unwrap();
+
+    assert!(!client.is_connection_dead());
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_dirty_drop_in_active_transaction_fails_closed() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT IN_TXN", int_rows_response("v", &[1, 2, 3]));
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    assert!(client.has_active_transaction());
+
+    {
+        let mut req = client.create_request().unwrap();
+        assert_eq!(
+            req.execute("SELECT IN_TXN".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        // Drop unread TdsRequest while explicit transaction is open -> MUST fail closed!
+    }
+
+    assert!(client.is_connection_dead());
+    assert!(client.create_request().is_err());
+
+    let _ = client.close_connection().await;
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_fatal_error_severity_20_retires_connection() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            "SELECT FATAL",
+            QueryResponse::error_only(mssql_mock_tds::TerminalError {
+                number: 50000,
+                severity: 20,
+                message: "Simulated fatal error".to_string(),
+            }),
+        );
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut req = client.create_request().unwrap();
+    let err = req
+        .execute("SELECT FATAL".to_string(), ())
+        .await
+        .expect_err("fatal server error must fail");
+    assert!(matches!(err, Error::SqlServerError { .. }));
+    assert!(client.is_connection_dead());
+
+    let _ = client.close_connection().await;
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_reset_connection_skip_tran_preserves_transaction() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 1", int_rows_response("v", &[1]));
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    assert!(client.has_active_transaction());
+
+    // RESETCONNECTIONSKIPTRAN keeps active transaction descriptor intact.
+    client.try_prepare_reset_connection(true).unwrap();
+    assert!(client.has_active_transaction());
+    assert!(client.reset_pending());
+
+    let (mut carrier, res) = client
+        .execute_request("SELECT 1".to_string(), ())
+        .await
+        .unwrap();
+    assert_eq!(res, StatementResult::Rows);
+    assert_eq!(expect_int(&carrier.next_row().await.unwrap().unwrap()), 1);
+    carrier.close_query().await.unwrap();
+
+    assert!(!client.reset_pending());
+    assert!(client.has_active_transaction());
+
+    let smp = first_smp_details(&store).await;
+    assert_eq!(smp.reset_connection_count, 1);
+
+    client.commit_transaction_shared(None, ()).await.unwrap();
+    assert!(!client.has_active_transaction());
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_reset_connection_gates_sibling_until_ack() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT CARRY", int_rows_response("v", &[100]));
+        reg.register("SELECT WAIT", int_rows_response("v", &[200]));
+    }
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client.try_prepare_reset_connection(false).unwrap();
+    assert!(client.reset_pending());
+
+    let mut r1 = client.create_request().unwrap();
+    let mut r2 = client.create_request().unwrap();
+
+    let (res1, res2) = tokio::join!(
+        async {
+            let r = r1.execute("SELECT CARRY".to_string(), ()).await?;
+            assert_eq!(r, StatementResult::Rows);
+            let v = expect_int(&r1.next_row().await?.unwrap());
+            r1.close_query().await?;
+            Ok::<i32, Error>(v)
+        },
+        async {
+            let r = r2.execute("SELECT WAIT".to_string(), ()).await?;
+            assert_eq!(r, StatementResult::Rows);
+            let v = expect_int(&r2.next_row().await?.unwrap());
+            r2.close_query().await?;
+            Ok::<i32, Error>(v)
+        },
+    );
+    assert_eq!(res1.unwrap(), 100);
+    assert_eq!(res2.unwrap(), 200);
+    assert!(!client.reset_pending());
+
+    // Exactly ONE of the two concurrent requests carried RESETCONNECTION.
+    let smp = first_smp_details(&store).await;
+    assert_eq!(smp.reset_connection_count, 1);
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}

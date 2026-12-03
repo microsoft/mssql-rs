@@ -356,7 +356,7 @@ diag_msgs! {
 /// All contention maps to the busy error applications retry on.
 pub(crate) fn claim_error_diag(error: ClaimError) -> DiagMsg {
     match error {
-        ClaimError::Busy(_) => ERR_CONNECTION_BUSY,
+        ClaimError::Busy(_) | ClaimError::NeedsAsyncMars => ERR_CONNECTION_BUSY,
         ClaimError::NoClient => ERR_NO_ACTIVE_TDS_CLIENT,
     }
 }

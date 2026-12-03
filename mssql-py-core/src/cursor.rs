@@ -4,7 +4,9 @@
 use mssql_tds::connection::bulk_copy::{
     BulkCopy, ColumnMapping as TdsColumnMapping, ColumnMappingSource,
 };
-use mssql_tds::connection::tds_client::{ExecuteOptions, ResultSet, StatementResult, TdsClient};
+use mssql_tds::connection::tds_client::{
+    ExecuteOptions, ResultSet, StatementResult, TdsClient, TdsRequest,
+};
 use mssql_tds::datatypes::bulk_copy_metadata::{SqlDbType, VectorBulkInput};
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::datatypes::decoder::DECIMAL_STR_LEN;
@@ -35,6 +37,7 @@ const VECTOR_BULK_INPUT_LOOKAHEAD_ROWS: usize = 1000;
 #[pyclass]
 pub struct PyCoreCursor {
     tds_client: Arc<Mutex<TdsClient>>,
+    mars_request: Option<Arc<Mutex<TdsRequest>>>,
     runtime_handle: Handle,
     has_resultset: bool,
 }
@@ -52,11 +55,48 @@ impl PyCoreCursor {
         info!("execute: Executing query: {}", query);
 
         let tds_client = self.tds_client.clone();
+        let mars_request = self.mars_request.clone();
         let runtime_handle = self.runtime_handle.clone();
 
-        // Execute query asynchronously
+        // Execute query asynchronously with GIL released.
         py.detach(|| {
             runtime_handle.block_on(async {
+                if let Some(req_arc) = mars_request {
+                    let mut req = req_arc.lock().await;
+                    if req.has_open_batch() {
+                        req.close_query().await.map_err(|e| {
+                            error!("execute: Failed to close previous MARS result set: {}", e);
+                            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "Failed to close previous result set: {e}"
+                            ))
+                        })?;
+                    }
+                    let first = req
+                        .execute(
+                            query,
+                            ExecuteOptions {
+                                timeout: Some(30),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .map_err(|e| {
+                            error!("execute: Failed to execute MARS query: {}", e);
+                            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "Query execution failed: {e}"
+                            ))
+                        })?;
+                    if !matches!(first, StatementResult::Rows) {
+                        req.advance_to_rows().await.map_err(|e| {
+                            error!("execute: Failed to advance MARS result set: {}", e);
+                            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "Query execution failed: {e}"
+                            ))
+                        })?;
+                    }
+                    return Ok::<_, PyErr>(());
+                }
+
                 let mut client = tds_client.lock().await;
                 info!("execute: Locked TDS client");
 
@@ -122,11 +162,36 @@ impl PyCoreCursor {
         info!("fetchone: Fetching one row");
 
         let tds_client = self.tds_client.clone();
+        let mars_request = self.mars_request.clone();
         let runtime_handle = self.runtime_handle.clone();
 
         // Fetch one row via next_row_into → PyRowWriter (bypasses RowToken)
         let result = py.detach(|| {
             runtime_handle.block_on(async {
+                if let Some(req_arc) = mars_request {
+                    let mut req = req_arc.lock().await;
+                    if req.on_rows() {
+                        let col_count = req.get_metadata().len();
+                        let mut writer = crate::row_writer::PyRowWriter::new(col_count);
+                        let has_row = req.next_row_into(&mut writer).await.map_err(|e| {
+                            error!("fetchone: Failed to fetch MARS row: {}", e);
+                            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "Failed to fetch row: {e}"
+                            ))
+                        })?;
+                        if has_row {
+                            return Ok(Some(writer));
+                        }
+                        req.close_query().await.map_err(|e| {
+                            error!("fetchone: Failed to close MARS result set: {}", e);
+                            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "Failed to close result set: {e}"
+                            ))
+                        })?;
+                    }
+                    return Ok::<_, PyErr>(None);
+                }
+
                 let mut client = tds_client.lock().await;
                 info!("fetchone: Locked TDS client");
 
@@ -205,8 +270,18 @@ impl PyCoreCursor {
         Ok(results)
     }
 
-    fn close(&mut self) -> PyResult<()> {
-        // TODO: Might need to drain the results.
+    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+        if let Some(req_arc) = self.mars_request.clone() {
+            let handle = self.runtime_handle.clone();
+            py.detach(|| {
+                handle.block_on(async {
+                    let mut req = req_arc.lock().await;
+                    if req.has_open_batch() {
+                        let _ = req.close_query().await;
+                    }
+                })
+            });
+        }
         self.has_resultset = false;
         Ok(())
     }
@@ -327,8 +402,9 @@ impl PyCoreCursor {
             options.batch_size, options.timeout
         );
 
-        // Clone the TdsClient Arc for async execution
+        // Clone the TdsClient / MARS request handles for async execution
         let tds_client = self.tds_client.clone();
+        let mars_request = self.mars_request.clone();
 
         // Track whether we need to auto-generate mappings
         let auto_generate_mappings = options.column_mappings.is_empty();
@@ -343,14 +419,25 @@ impl PyCoreCursor {
         info!("bulkcopy: Starting async execution with GIL held");
         let runtime_handle = self.runtime_handle.clone();
         let result = runtime_handle.block_on(async {
-            info!("bulkcopy: Inside async block, attempting to lock TDS client");
-            // Lock the TDS client
-            let mut client = tds_client.lock().await;
-            info!("bulkcopy: Successfully locked TDS client");
+            info!("bulkcopy: Inside async block, acquiring TDS session");
+            let mut mars_guard;
+            let mut single_guard;
+            let base_bulk_copy = if let Some(ref req_arc) = mars_request {
+                mars_guard = req_arc.lock().await;
+                mars_guard.bulk_copy(table_name).await.map_err(|e| {
+                    error!("bulkcopy: Failed to open MARS bulk copy session: {}", e);
+                    pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "Failed to start MARS bulk copy: {e}"
+                    ))
+                })?
+            } else {
+                single_guard = tds_client.lock().await;
+                BulkCopy::new(&mut single_guard, table_name)
+            };
 
             // Create BulkCopy instance
             info!("bulkcopy: Creating BulkCopy instance");
-            let mut bulk_copy = BulkCopy::new(&mut client, table_name)
+            let mut bulk_copy = base_bulk_copy
                 .batch_size(options.batch_size)
                 .timeout(options.timeout)
                 .check_constraints(options.check_constraints)
@@ -644,6 +731,7 @@ impl PyCoreCursor {
         let auto_generate_mappings = options.column_mappings.is_empty();
 
         let tds_client = self.tds_client.clone();
+        let mars_request = self.mars_request.clone();
         let runtime_handle = self.runtime_handle.clone();
 
         // D2: release the GIL while the Tokio runtime drives the bulk-copy
@@ -652,9 +740,25 @@ impl PyCoreCursor {
         // lets other Python threads run during the (potentially long) transfer.
         let result = py.detach(|| {
             runtime_handle.block_on(async {
-                let mut client = tds_client.lock().await;
+                let mut mars_guard;
+                let mut single_guard;
+                let base_bulk_copy = if let Some(ref req_arc) = mars_request {
+                    mars_guard = req_arc.lock().await;
+                    mars_guard.bulk_copy(table_name).await.map_err(|e| {
+                        error!(
+                            "bulkcopy_arrow: Failed to open MARS bulk copy session: {}",
+                            e
+                        );
+                        pyo3::exceptions::PyRuntimeError::new_err(format!(
+                            "Failed to start MARS bulk copy: {e}"
+                        ))
+                    })?
+                } else {
+                    single_guard = tds_client.lock().await;
+                    BulkCopy::new(&mut single_guard, table_name)
+                };
 
-                let mut bulk_copy = BulkCopy::new(&mut client, table_name)
+                let mut bulk_copy = base_bulk_copy
                     .batch_size(options.batch_size)
                     .timeout(options.timeout)
                     .check_constraints(options.check_constraints)
@@ -1285,6 +1389,20 @@ impl PyCoreCursor {
     pub fn new(tds_client: Arc<Mutex<TdsClient>>, runtime_handle: Handle) -> Self {
         Self {
             tds_client,
+            mars_request: None,
+            runtime_handle,
+            has_resultset: false,
+        }
+    }
+
+    pub fn new_mars(
+        tds_client: Arc<Mutex<TdsClient>>,
+        mars_request: TdsRequest,
+        runtime_handle: Handle,
+    ) -> Self {
+        Self {
+            tds_client,
+            mars_request: Some(Arc::new(Mutex::new(mars_request))),
             runtime_handle,
             has_resultset: false,
         }

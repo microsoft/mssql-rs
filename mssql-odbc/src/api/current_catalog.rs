@@ -161,10 +161,10 @@ fn decide(dbc: &DbcHandle, name: &str) -> Result<CatalogAction, SqlReturn> {
         return Err(SQL_ERROR);
     }
 
-    // A `USE` cannot be sent while a cursor is streaming, and msodbcsql refuses
-    // outright (`CheckBusy` → `IDS_24_000`, `sqlcmisc.cpp:1839`) rather than
-    // closing cursors the way the transaction attributes do.
-    if state.wire.statement_owner().is_some() {
+    // A `USE` cannot be sent while a cursor is streaming on a non-MARS
+    // connection, and msodbcsql refuses outright (`CheckBusy` -> `IDS_24_000`,
+    // `sqlcmisc.cpp:1839`). Under MARS, `USE` executes on its own SMP session.
+    if !state.wire.is_mars() && state.wire.statement_owner().is_some() {
         error!("{SET_OP}: a cursor is open on this connection");
         post_diag(&mut state, super::sqlstate::ERR_INVALID_CURSOR_STATE);
         return Err(SQL_ERROR);
@@ -177,7 +177,7 @@ fn decide(dbc: &DbcHandle, name: &str) -> Result<CatalogAction, SqlReturn> {
     let unchanged = state
         .wire
         .client()
-        .is_some_and(|c| c.database().eq_ignore_ascii_case(name));
+        .is_some_and(|c| c.current_database().eq_ignore_ascii_case(name));
     if unchanged || name.eq_ignore_ascii_case(DEFAULT_CATALOG) {
         debug!(name, "{SET_OP}: already current");
         return Ok(CatalogAction::Done);

@@ -981,6 +981,8 @@ fn sql_get_info_w_safe(
             // 0 means "no stated limit" per ODBC.
             write_u16(info_value_ptr, 0, string_length_ptr)
         }
+        // Measured on retail msodbcsql18 (SQL_DRIVER_VER=18.07.0001, direct DLL and
+        // Windows DM): SQL_ACTIVE_STATEMENTS returns 1 even when MARS_Connection=Yes.
         SQL_ACTIVE_STATEMENTS => write_u16(info_value_ptr, 1, string_length_ptr),
         SQL_DRIVER_NAME => write_wide_str(
             &mut state,

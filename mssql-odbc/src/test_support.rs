@@ -424,6 +424,34 @@ pub(crate) struct MockServer {
 }
 
 impl MockServer {
+    pub(crate) fn start() -> Self {
+        let server_runtime =
+            tokio::runtime::Runtime::new().expect("failed to build mock-server runtime");
+        let (address, shutdown_tx, server_handle, query_registry, connection_store) =
+            server_runtime.block_on(async {
+                let server = mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
+                    .await
+                    .expect("failed to start mock server");
+                let addr = server.local_addr();
+                let registry = server.query_registry();
+                let connections = server.connection_store();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let handle = tokio::spawn(async move {
+                    let _ = server.run_with_shutdown(rx).await;
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                (addr, tx, handle, registry, connections)
+            });
+        Self {
+            address,
+            shutdown_tx: Some(shutdown_tx),
+            server_handle: Some(server_handle),
+            server_runtime,
+            query_registry,
+            connection_store,
+        }
+    }
+
     pub(crate) fn local_addr(&self) -> std::net::SocketAddr {
         self.address
     }

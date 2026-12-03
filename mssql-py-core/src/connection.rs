@@ -26,6 +26,7 @@ const DEFAULT_LIBRARY_NAME: &str = "MS-PYTHON";
 pub struct PyCoreConnection {
     runtime: Option<Runtime>,
     tds_client: Option<Arc<Mutex<TdsClient>>>,
+    mars_enabled: bool,
     is_closed: bool,
 }
 
@@ -78,10 +79,12 @@ impl PyCoreConnection {
 
         match tds_client {
             Ok(client) => {
-                tracing::info!("Successfully connected to SQL Server");
+                let mars_enabled = client.is_mars_enabled();
+                tracing::info!("Successfully connected to SQL Server (mars={mars_enabled})");
                 Ok(PyCoreConnection {
                     runtime: Some(runtime),
                     tds_client: Some(Arc::new(Mutex::new(client))),
+                    mars_enabled,
                     is_closed: false,
                 })
             }
@@ -110,7 +113,7 @@ impl PyCoreConnection {
         Ok(())
     }
 
-    fn cursor(&self) -> PyResult<crate::cursor::PyCoreCursor> {
+    fn cursor(&self, py: Python<'_>) -> PyResult<crate::cursor::PyCoreCursor> {
         if self.is_closed {
             return Err(PyRuntimeError::new_err("Connection is closed"));
         }
@@ -118,27 +121,83 @@ impl PyCoreConnection {
         if let Some(client) = &self.tds_client {
             // Pass runtime handle to cursor so it can use the same runtime
             let handle = self.runtime().handle().clone();
+            if self.mars_enabled {
+                let client_clone = client.clone();
+                let req = py
+                    .detach(|| {
+                        handle.block_on(async { client_clone.lock().await.create_request() })
+                    })
+                    .map_err(|e| {
+                        PyRuntimeError::new_err(format!("Failed to create MARS cursor: {e}"))
+                    })?;
+                return Ok(crate::cursor::PyCoreCursor::new_mars(
+                    client.clone(),
+                    req,
+                    handle,
+                ));
+            }
             Ok(crate::cursor::PyCoreCursor::new(client.clone(), handle))
         } else {
             Err(PyRuntimeError::new_err("No active connection"))
         }
     }
 
-    fn commit(&mut self) -> PyResult<()> {
+    #[getter]
+    fn mars_enabled(&self) -> bool {
+        self.mars_enabled
+    }
+
+    fn commit(&mut self, py: Python<'_>) -> PyResult<()> {
         if self.is_closed {
             return Err(PyRuntimeError::new_err("Connection is closed"));
         }
 
-        // TODO: Implement transaction commit
+        if let Some(client) = self.tds_client.clone() {
+            let handle = self.runtime().handle().clone();
+            let is_mars = self.mars_enabled;
+            py.detach(|| {
+                handle.block_on(async {
+                    let mut guard = client.lock().await;
+                    if !guard.has_active_transaction() {
+                        return Ok(());
+                    }
+                    if is_mars {
+                        guard.commit_transaction_shared(None, ()).await
+                    } else {
+                        guard.commit_transaction(None, None).await
+                    }
+                })
+            })
+            .map_err(|e| PyRuntimeError::new_err(format!("Failed to commit transaction: {e}")))?;
+        }
         Ok(())
     }
 
-    fn rollback(&mut self) -> PyResult<()> {
+    fn rollback(&mut self, py: Python<'_>) -> PyResult<()> {
         if self.is_closed {
             return Err(PyRuntimeError::new_err("Connection is closed"));
         }
 
-        // TODO: Implement transaction rollback
+        if let Some(client) = self.tds_client.clone() {
+            let handle = self.runtime().handle().clone();
+            let is_mars = self.mars_enabled;
+            py.detach(|| {
+                handle.block_on(async {
+                    let mut guard = client.lock().await;
+                    if !guard.has_active_transaction() {
+                        return Ok(());
+                    }
+                    if is_mars {
+                        guard.rollback_transaction_shared(None, ()).await
+                    } else {
+                        guard.rollback_transaction(None, None).await
+                    }
+                })
+            })
+            .map_err(|e| {
+                PyRuntimeError::new_err(format!("Failed to roll back transaction: {e}"))
+            })?;
+        }
         Ok(())
     }
 
@@ -594,6 +653,7 @@ mod tests {
         let connection = PyCoreConnection {
             runtime: Some(Runtime::new().unwrap()),
             tds_client: None,
+            mars_enabled: false,
             is_closed: true,
         };
         drop(connection);

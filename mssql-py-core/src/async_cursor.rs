@@ -89,12 +89,13 @@ impl CursorCleanup {
         let mut cleanup_guard =
             SessionOperationGuard::new(self.session_state.clone(), claim.operation_id);
         let (result, has_open_batch, info_messages) = {
-            let mut client = match self.client.lock_operation(claim.operation_id).await {
+            let mut client = match self.client.lock_cursor_operation(claim.operation_id).await {
                 Ok(client) => client,
                 Err(ClaimError::Closing | ClaimError::Closed) => {
                     cleanup_guard.settle(false);
                     self.clear_result_state();
                     self.closed.store(true, Ordering::Release);
+                    self.client.remove_mars_request(self.cursor_id);
                     return Ok(());
                 }
                 Err(error) => {
@@ -124,6 +125,7 @@ impl CursorCleanup {
         // Cleanup consumes the close attempt even when draining or unprepare fails.
         self.clear_result_state();
         self.closed.store(true, Ordering::Release);
+        self.client.remove_mars_request(self.cursor_id);
         result.map_err(|error| map_tds_error("Cursor close failed", error, info_messages))?;
         Ok(())
     }

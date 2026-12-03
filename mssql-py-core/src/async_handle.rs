@@ -3,19 +3,27 @@
 
 //! Revocable physical ownership shared by async connections, cursors, and work.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use mssql_tds::connection::tds_client::TdsClient;
+use mssql_tds::connection::tds_client::{
+    ExecuteOptions, PreparedStatement, ResultSet, StatementId, StatementResult, TdsClient,
+    TdsRequest,
+};
 use mssql_tds::core::TdsResult;
-use mssql_tds::error::{Error, TimeoutErrorType};
+use mssql_tds::datatypes::row_writer::RowWriter;
+use mssql_tds::error::{Error, SqlInfoMessage, TimeoutErrorType};
+use mssql_tds::message::parameters::rpc_parameters::RpcParameter;
+use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+use mssql_tds::query::metadata::ColumnMetadata;
 use pyo3::prelude::*;
-use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, watch};
+use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, OwnedMutexGuard, watch};
 use tokio::time::{Instant, timeout_at};
 use tracing::instrument::WithSubscriber;
 
 use crate::async_errors::{OperationalError, map_tds_error};
-use crate::async_session::{AsyncConnectionState, ClaimError, OperationId};
+use crate::async_session::{AsyncConnectionState, ClaimError, CursorId, OperationId};
 
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -70,9 +78,232 @@ impl ConnHandle {
     }
 }
 
+/// Per-cursor execution guard abstracting single-session [`TdsClient`] vs
+/// concurrent MARS [`TdsRequest`] without duplicating cursor/execute/fetch logic.
+pub(crate) enum CursorClientGuard<'a> {
+    Single(MappedMutexGuard<'a, TdsClient>),
+    Mars(OwnedMutexGuard<TdsRequest>),
+    #[cfg(test)]
+    Direct(&'a mut TdsClient),
+}
+
+impl CursorClientGuard<'_> {
+    pub(crate) fn on_rows(&self) -> bool {
+        match self {
+            Self::Single(c) => c.on_rows(),
+            Self::Mars(r) => r.on_rows(),
+            #[cfg(test)]
+            Self::Direct(c) => c.on_rows(),
+        }
+    }
+
+    pub(crate) fn get_metadata(&self) -> &Vec<ColumnMetadata> {
+        match self {
+            Self::Single(c) => c.get_metadata(),
+            Self::Mars(r) => r.get_metadata(),
+            #[cfg(test)]
+            Self::Direct(c) => c.get_metadata(),
+        }
+    }
+
+    pub(crate) async fn next_row_into(
+        &mut self,
+        writer: &mut (dyn RowWriter + Send),
+    ) -> TdsResult<bool> {
+        match self {
+            Self::Single(c) => c.next_row_into(writer).await,
+            Self::Mars(r) => r.next_row_into(writer).await,
+            #[cfg(test)]
+            Self::Direct(c) => c.next_row_into(writer).await,
+        }
+    }
+
+    pub(crate) fn has_open_batch(&self) -> bool {
+        match self {
+            Self::Single(c) => c.has_open_batch(),
+            Self::Mars(r) => r.has_open_batch(),
+            #[cfg(test)]
+            Self::Direct(c) => c.has_open_batch(),
+        }
+    }
+
+    pub(crate) fn has_active_transaction(&self) -> bool {
+        match self {
+            Self::Single(c) => c.has_active_transaction(),
+            Self::Mars(r) => r.has_active_transaction(),
+            #[cfg(test)]
+            Self::Direct(c) => c.has_active_transaction(),
+        }
+    }
+
+    pub(crate) fn is_connection_dead(&self) -> bool {
+        match self {
+            Self::Single(c) => c.is_connection_dead(),
+            Self::Mars(r) => r.is_connection_dead(),
+            #[cfg(test)]
+            Self::Direct(c) => c.is_connection_dead(),
+        }
+    }
+
+    pub(crate) fn requests_admitted(&self) -> u64 {
+        match self {
+            Self::Single(c) => c.requests_admitted(),
+            Self::Mars(r) => r.requests_admitted(),
+            #[cfg(test)]
+            Self::Direct(c) => c.requests_admitted(),
+        }
+    }
+
+    pub(crate) fn take_info_messages(&mut self) -> Vec<SqlInfoMessage> {
+        match self {
+            Self::Single(c) => c.take_info_messages(),
+            Self::Mars(r) => r.take_info_messages(),
+            #[cfg(test)]
+            Self::Direct(c) => c.take_info_messages(),
+        }
+    }
+
+    pub(crate) fn take_dml_result_counts(&mut self) -> Vec<i64> {
+        match self {
+            Self::Single(c) => c.take_dml_result_counts(),
+            Self::Mars(r) => r.take_dml_result_counts(),
+            #[cfg(test)]
+            Self::Direct(c) => c.take_dml_result_counts(),
+        }
+    }
+
+    pub(crate) async fn close_query(&mut self) -> TdsResult<()> {
+        match self {
+            Self::Single(c) => c.close_query().await,
+            Self::Mars(r) => r.close_query().await,
+            #[cfg(test)]
+            Self::Direct(c) => c.close_query().await,
+        }
+    }
+
+    pub(crate) async fn advance(&mut self) -> TdsResult<StatementResult> {
+        match self {
+            Self::Single(c) => c.advance().await,
+            Self::Mars(r) => r.advance().await,
+            #[cfg(test)]
+            Self::Direct(c) => c.advance().await,
+        }
+    }
+
+    pub(crate) async fn execute<'a>(
+        &mut self,
+        sql_command: String,
+        options: ExecuteOptions<'a>,
+    ) -> TdsResult<StatementResult> {
+        match self {
+            Self::Single(c) => c.execute(sql_command, options).await,
+            Self::Mars(r) => r.execute(sql_command, options).await,
+            #[cfg(test)]
+            Self::Direct(c) => c.execute(sql_command, options).await,
+        }
+    }
+
+    pub(crate) async fn execute_sp_executesql<'a>(
+        &mut self,
+        sql_command: String,
+        parameters: Vec<RpcParameter>,
+        options: ExecuteOptions<'a>,
+    ) -> TdsResult<StatementResult> {
+        match self {
+            Self::Single(c) => {
+                c.execute_sp_executesql(sql_command, parameters, options)
+                    .await
+            }
+            Self::Mars(r) => {
+                r.execute_sp_executesql(sql_command, parameters, options)
+                    .await
+            }
+            #[cfg(test)]
+            Self::Direct(c) => {
+                c.execute_sp_executesql(sql_command, parameters, options)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn execute_prepared<'a>(
+        &mut self,
+        statement: &mut PreparedStatement,
+        parameters: Vec<RpcParameter>,
+        orphaned: &mut Option<StatementId>,
+        options: ExecuteOptions<'a>,
+    ) -> TdsResult<StatementResult> {
+        match self {
+            Self::Single(c) => {
+                c.execute_prepared(statement, parameters, orphaned, options)
+                    .await
+            }
+            Self::Mars(r) => {
+                r.execute_prepared(statement, parameters, orphaned, options)
+                    .await
+            }
+            #[cfg(test)]
+            Self::Direct(c) => {
+                c.execute_prepared(statement, parameters, orphaned, options)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn unprepare<'a>(
+        &mut self,
+        statement_id: StatementId,
+        options: ExecuteOptions<'a>,
+    ) -> TdsResult<()> {
+        match self {
+            Self::Single(c) => c.unprepare(statement_id, options).await,
+            Self::Mars(r) => r.unprepare(statement_id, options).await,
+            #[cfg(test)]
+            Self::Direct(c) => c.unprepare(statement_id, options).await,
+        }
+    }
+
+    pub(crate) async fn begin_transaction_with_options<'a>(
+        &mut self,
+        isolation_level: TransactionIsolationLevel,
+        name: Option<String>,
+        options: ExecuteOptions<'a>,
+    ) -> TdsResult<()> {
+        match self {
+            Self::Single(c) => {
+                c.begin_transaction_with_options(isolation_level, name, options)
+                    .await
+            }
+            Self::Mars(r) => {
+                r.begin_transaction_with_options(isolation_level, name, options)
+                    .await
+            }
+            #[cfg(test)]
+            Self::Direct(c) => {
+                c.begin_transaction_with_options(isolation_level, name, options)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn send_attention_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> TdsResult<bool> {
+        match self {
+            Self::Single(c) => c.send_attention_with_timeout(timeout).await,
+            Self::Mars(r) => r.send_attention_with_timeout(timeout).await,
+            #[cfg(test)]
+            Self::Direct(c) => c.send_attention_with_timeout(timeout).await,
+        }
+    }
+}
+
 /// Last-owner destruction discards the client without asynchronous cleanup.
 pub(crate) struct LogicalConnection {
     handle: Mutex<Option<ConnHandle>>,
+    mars_enabled: bool,
+    mars_requests: StdMutex<HashMap<CursorId, Arc<Mutex<TdsRequest>>>>,
     pub(crate) state: Arc<AsyncConnectionState>,
     close: StdMutex<Option<CloseReceiver>>,
 }
@@ -80,10 +311,26 @@ pub(crate) struct LogicalConnection {
 impl LogicalConnection {
     /// Create fresh logical state owning one direct client; no pool checkout occurs.
     pub(crate) fn new(client: TdsClient) -> Self {
+        let mars_enabled = client.is_mars_enabled();
         Self {
             handle: Mutex::new(Some(ConnHandle::Direct(client))),
-            state: Arc::new(AsyncConnectionState::new()),
+            mars_enabled,
+            mars_requests: StdMutex::new(HashMap::new()),
+            state: Arc::new(AsyncConnectionState::new_with_mars(mars_enabled)),
             close: StdMutex::new(None),
+        }
+    }
+
+    pub(crate) fn is_mars_enabled(&self) -> bool {
+        self.mars_enabled
+    }
+
+    pub(crate) fn remove_mars_request(&self, cursor_id: CursorId) {
+        if self.mars_enabled {
+            self.mars_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&cursor_id);
         }
     }
 
@@ -129,10 +376,20 @@ impl LogicalConnection {
                 // Join even after the deadline: an abort request is not destruction.
                 while tasks.join_next().await.is_some() {}
                 drop(connection.handle.lock().await.take());
+                connection
+                    .mars_requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
                 Err(OperationalError::new_err(
                     "Connection cleanup timed out while settling operations; connection discarded",
                 ))
             } else {
+                connection
+                    .mars_requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
                 let handle = connection.handle.lock().await.take();
                 match handle {
                     None => Ok(()),
@@ -213,6 +470,48 @@ impl LogicalConnection {
                 .map_err(|_| ClaimError::Closed)?;
         self.state.validate_operation(operation_id)?;
         Ok(client)
+    }
+
+    /// Acquires cursor execution access: dedicated [`TdsRequest`] when MARS is
+    /// enabled (zero cross-cursor mutex contention), or the shared [`TdsClient`]
+    /// on non-MARS connections.
+    pub(crate) async fn lock_cursor_operation(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<CursorClientGuard<'_>, ClaimError> {
+        if !self.mars_enabled {
+            return Ok(CursorClientGuard::Single(
+                self.lock_operation(operation_id).await?,
+            ));
+        }
+        let cursor_id = self
+            .state
+            .cursor_id_for_operation(operation_id)
+            .ok_or(ClaimError::Busy)?;
+        let req_arc = {
+            let map = self.mars_requests.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&cursor_id).cloned()
+        };
+        let req_arc = match req_arc {
+            Some(arc) => arc,
+            None => {
+                let created = {
+                    let guard = self.handle.lock().await;
+                    let Some(ConnHandle::Direct(client)) = guard.as_ref() else {
+                        return Err(ClaimError::Closed);
+                    };
+                    client.create_request().map_err(|_| ClaimError::Broken)?
+                };
+                let mut map = self.mars_requests.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(
+                    map.entry(cursor_id)
+                        .or_insert_with(|| Arc::new(Mutex::new(created))),
+                )
+            }
+        };
+        let guard = req_arc.lock_owned().await;
+        self.state.validate_operation(operation_id)?;
+        Ok(CursorClientGuard::Mars(guard))
     }
 
     async fn finalize_handle(
@@ -1016,5 +1315,141 @@ mod tests {
             bytes[first_packet_length], 14,
             "clean exit still sends its transaction request"
         );
+    }
+
+    #[tokio::test]
+    async fn mars_logical_connection_concurrent_cursors_and_close_barrier() {
+        use mssql_mock_tds::{
+            ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SmpMockConfig,
+            SqlDataType,
+        };
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+
+        let server = MockTdsServer::new("127.0.0.1:0")
+            .await
+            .expect("bind mock server")
+            .with_smp_config(SmpMockConfig::default());
+        let addr = server.local_addr();
+        let registry = server.query_registry();
+        {
+            let mut reg = registry.lock().await;
+            reg.register(
+                "SELECT A",
+                QueryResponse::new(
+                    vec![ColumnDefinition::new("a", SqlDataType::Int)],
+                    vec![
+                        Row::new(vec![ColumnValue::Int(10)]),
+                        Row::new(vec![ColumnValue::Int(11)]),
+                    ],
+                ),
+            );
+            reg.register(
+                "SELECT B",
+                QueryResponse::new(
+                    vec![ColumnDefinition::new("b", SqlDataType::Int)],
+                    vec![
+                        Row::new(vec![ColumnValue::Int(20)]),
+                        Row::new(vec![ColumnValue::Int(21)]),
+                    ],
+                ),
+            );
+        }
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let mut ctx = ClientContext::default();
+        ctx.user_name = "sa".to_string();
+        ctx.password = "MockPass123!".to_string();
+        ctx.database = "master".to_string();
+        ctx.encryption_options = EncryptionOptions {
+            mode: EncryptionSetting::PreferOff,
+            trust_server_certificate: true,
+            host_name_in_cert: None,
+            server_certificate: None,
+        };
+        ctx.mars_enabled = true;
+        let datasource = format!("tcp:{},{}", addr.ip(), addr.port());
+        let client = TdsConnectionProvider {}
+            .create_client(ctx, &datasource, None)
+            .await
+            .expect("MARS connect");
+        assert!(client.is_mars_enabled());
+
+        let connection = Arc::new(LogicalConnection::new(client));
+        assert!(connection.is_mars_enabled());
+
+        // Claim execute on two distinct cursors simultaneously without Busy contention.
+        let claim1 = connection.state.claim_execute(1).expect("claim cursor 1");
+        let claim2 = connection.state.claim_execute(2).expect("claim cursor 2");
+
+        let mut c1 = connection
+            .lock_cursor_operation(claim1.operation_id)
+            .await
+            .expect("lock cursor 1");
+        let mut c2 = connection
+            .lock_cursor_operation(claim2.operation_id)
+            .await
+            .expect("lock cursor 2");
+
+        assert_eq!(
+            c1.execute("SELECT A".into(), ExecuteOptions::default())
+                .await
+                .expect("exec A"),
+            StatementResult::Rows
+        );
+        assert_eq!(
+            c2.execute("SELECT B".into(), ExecuteOptions::default())
+                .await
+                .expect("exec B"),
+            StatementResult::Rows
+        );
+
+        let mut w1 = mssql_tds::datatypes::row_writer::DefaultRowWriter::new(1);
+        let mut w2 = mssql_tds::datatypes::row_writer::DefaultRowWriter::new(1);
+        assert!(c1.next_row_into(&mut w1).await.unwrap());
+        assert_eq!(
+            w1.take_row(),
+            vec![mssql_tds::datatypes::column_values::ColumnValues::Int(10)]
+        );
+        assert!(c2.next_row_into(&mut w2).await.unwrap());
+        assert_eq!(
+            w2.take_row(),
+            vec![mssql_tds::datatypes::column_values::ColumnValues::Int(20)]
+        );
+        assert!(c1.next_row_into(&mut w1).await.unwrap());
+        assert_eq!(
+            w1.take_row(),
+            vec![mssql_tds::datatypes::column_values::ColumnValues::Int(11)]
+        );
+        assert!(c2.next_row_into(&mut w2).await.unwrap());
+        assert_eq!(
+            w2.take_row(),
+            vec![mssql_tds::datatypes::column_values::ColumnValues::Int(21)]
+        );
+        assert!(!c1.next_row_into(&mut w1).await.unwrap());
+        assert!(!c2.next_row_into(&mut w2).await.unwrap());
+
+        c1.close_query().await.unwrap();
+        c2.close_query().await.unwrap();
+        drop(c1);
+        drop(c2);
+        connection.state.release_operation(claim1.operation_id);
+        connection.state.release_operation(claim2.operation_id);
+        connection.remove_mars_request(1);
+        connection.remove_mars_request(2);
+
+        LogicalConnection::wait_closed(connection.start_close(
+            CloseMode::Rollback,
+            CLOSE_TIMEOUT,
+            None,
+        ))
+        .await
+        .expect("clean MARS close");
+
+        let _ = shutdown_tx.send(());
+        let _ = server_task.await;
     }
 }

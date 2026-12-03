@@ -25,11 +25,11 @@ use crate::api::odbc_types::{
     SQL_ATTR_PACKET_SIZE, SQL_ATTR_QUERY_TIMEOUT, SQL_ATTR_RESET_CONNECTION,
     SQL_ATTR_TXN_ISOLATION, SQL_COPT_SS_ACCESS_TOKEN, SQL_COPT_SS_AUTOBEGINTXN,
     SQL_COPT_SS_DATACLASSIFICATION_VERSION, SQL_COPT_SS_ENCRYPT, SQL_COPT_SS_INTEGRATED_SECURITY,
-    SQL_COPT_SS_LONGASMAX, SQL_COPT_SS_MULTISUBNET_FAILOVER, SQL_COPT_SS_RESET_CONNECTION,
-    SQL_COPT_SS_TNIR, SQL_COPT_SS_TRUST_SERVER_CERTIFICATE, SQL_COPT_SS_TXN_ISOLATION,
-    SQL_COPT_SS_WARN_ON_CP_ERROR, SQL_EN_OFF, SQL_EN_ON, SQL_EN_STRICT, SQL_ERROR,
-    SQL_INVALID_HANDLE, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SQL_WARN_NO, SQL_WARN_YES, SqlHandle,
-    SqlInteger, SqlPointer, SqlReturn,
+    SQL_COPT_SS_LONGASMAX, SQL_COPT_SS_MARS_ENABLED, SQL_COPT_SS_MULTISUBNET_FAILOVER,
+    SQL_COPT_SS_RESET_CONNECTION, SQL_COPT_SS_TNIR, SQL_COPT_SS_TRUST_SERVER_CERTIFICATE,
+    SQL_COPT_SS_TXN_ISOLATION, SQL_COPT_SS_WARN_ON_CP_ERROR, SQL_EN_OFF, SQL_EN_ON, SQL_EN_STRICT,
+    SQL_ERROR, SQL_INVALID_HANDLE, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SQL_WARN_NO, SQL_WARN_YES,
+    SqlHandle, SqlInteger, SqlPointer, SqlReturn,
 };
 #[cfg(not(windows))]
 use crate::api::odbc_types::{SQL_NTS, SYSNAMELEN, SqlWChar};
@@ -305,11 +305,11 @@ unsafe fn sql_set_connect_attr_w_impl(
             );
             SQL_SUCCESS
         }
-        // The attribute forms of MultiSubnetFailover and
-        // TransparentNetworkIPResolution. msodbcsql handles both in one arm
+        // The attribute forms of MultiSubnetFailover, MARS_Connection, and
+        // TransparentNetworkIPResolution. msodbcsql handles these pre-connect
         // (`sqlcmisc.cpp`): `HY011` once connected, `HY024` above `SQL_IS_ON`.
-        // MSF overrides its keyword; TNIR off is only a compatibility no-op.
-        SQL_COPT_SS_MULTISUBNET_FAILOVER | SQL_COPT_SS_TNIR => {
+        // MSF and MARS override their keywords; TNIR off is only a compatibility no-op.
+        SQL_COPT_SS_MULTISUBNET_FAILOVER | SQL_COPT_SS_MARS_ENABLED | SQL_COPT_SS_TNIR => {
             if state.connection_state != ConnectionState::Disconnected {
                 error!(
                     attribute,
@@ -326,7 +326,19 @@ unsafe fn sql_set_connect_attr_w_impl(
             let value = value_ptr as usize as u64;
             let Ok(value @ 0..=1) = u32::try_from(value) else {
                 error!(attribute, value, "SQLSetConnectAttrW: invalid on/off value");
-                post_diag(&mut state, ERR_INVALID_ATTRIBUTE_VALUE);
+                if attribute == SQL_COPT_SS_MARS_ENABLED {
+                    // Measured on retail msodbcsql18 (SQL_DRIVER_VER=18.07.0001):
+                    // out-of-range values for SQL_COPT_SS_MARS_ENABLED (e.g. 2, 7)
+                    // return HY092 ("Invalid attribute/option identifier") rather than HY024.
+                    post_sql_error(
+                        &mut state,
+                        SQLSTATE_HY092,
+                        0,
+                        "Invalid attribute/option identifier",
+                    );
+                } else {
+                    post_diag(&mut state, ERR_INVALID_ATTRIBUTE_VALUE);
+                }
                 return SQL_ERROR;
             };
             if attribute == SQL_COPT_SS_TNIR {
@@ -338,7 +350,11 @@ unsafe fn sql_set_connect_attr_w_impl(
                 return SQL_SUCCESS;
             }
             let overrides = &mut state.vendor_overrides;
-            overrides.multi_subnet_failover = Some(value);
+            if attribute == SQL_COPT_SS_MARS_ENABLED {
+                overrides.mars_enabled = Some(value);
+            } else {
+                overrides.multi_subnet_failover = Some(value);
+            }
             debug!(
                 attribute,
                 value, "SQLSetConnectAttrW: vendor override stored"
@@ -852,18 +868,35 @@ mod tests {
         assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY092);
     }
 
-    /// `SQL_COPT_SS_MARS_ENABLED` (1224) is a real msodbcsql connection
-    /// attribute this driver does not implement, so it must report `HYC00`.
-    /// `attrs_before` forwards identifiers unfiltered, and a caller probing for
-    /// MARS has to be able to tell "not available" from "not an attribute".
+    /// `SQL_COPT_SS_BCP` (1219) is a real msodbcsql connection attribute this
+    /// driver does not implement, so it must report `HYC00`.
     #[test]
     fn attribute_known_to_msodbcsql_reports_not_implemented() {
         let h = TestHandles::with_env_dbc();
-        let ret = unsafe { sql_set_connect_attr_w(h.dbc, 1224, std::ptr::null_mut(), 0) };
+        let ret = unsafe { sql_set_connect_attr_w(h.dbc, 1219, std::ptr::null_mut(), 0) };
         assert_eq!(ret, SQL_ERROR);
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         let state = dbc.inner.lock().unwrap();
         assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HYC00);
+    }
+
+    #[test]
+    fn mars_enabled_accepts_only_on_and_off() {
+        for (raw, expected) in [(0usize, Some(0u32)), (1, Some(1)), (2, None), (7, None)] {
+            let h = TestHandles::with_env_dbc();
+            let ret = unsafe {
+                sql_set_connect_attr_w(h.dbc, SQL_COPT_SS_MARS_ENABLED, raw as SqlPointer, 0)
+            };
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let state = dbc.inner.lock().unwrap();
+            assert_eq!(state.vendor_overrides.mars_enabled, expected);
+            if expected.is_some() {
+                assert_eq!(ret, SQL_SUCCESS);
+            } else {
+                assert_eq!(ret, SQL_ERROR);
+                assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY092);
+            }
+        }
     }
 
     /// A statement attribute aimed at a connection is `HYC00`, not `HY092`:
@@ -1618,6 +1651,7 @@ mod tests {
             SQL_COPT_SS_ENCRYPT,
             SQL_COPT_SS_TRUST_SERVER_CERTIFICATE,
             SQL_COPT_SS_INTEGRATED_SECURITY,
+            SQL_COPT_SS_MARS_ENABLED,
             SQL_COPT_SS_MULTISUBNET_FAILOVER,
             SQL_COPT_SS_TNIR,
         ] {

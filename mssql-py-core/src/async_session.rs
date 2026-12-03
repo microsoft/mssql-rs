@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -99,8 +100,60 @@ impl ActiveOperation {
 struct AsyncSessionState {
     lifecycle: ConnectionLifecycle,
     broken: bool,
+    mars_enabled: bool,
     active_operation: Option<ActiveOperation>,
+    /// Per-cursor active operations when `mars_enabled` is true.
+    mars_operations: HashMap<CursorId, ActiveOperation>,
     tasks: JoinSet<()>,
+}
+
+impl AsyncSessionState {
+    fn find_op(&self, operation_id: OperationId) -> Option<&ActiveOperation> {
+        if let Some(active) = self.active_operation.as_ref()
+            && active.operation_id == operation_id
+        {
+            return Some(active);
+        }
+        if self.mars_enabled {
+            return self
+                .mars_operations
+                .values()
+                .find(|active| active.operation_id == operation_id);
+        }
+        None
+    }
+
+    fn find_op_mut(&mut self, operation_id: OperationId) -> Option<&mut ActiveOperation> {
+        if self
+            .active_operation
+            .as_ref()
+            .is_some_and(|active| active.operation_id == operation_id)
+        {
+            return self.active_operation.as_mut();
+        }
+        if self.mars_enabled {
+            return self
+                .mars_operations
+                .values_mut()
+                .find(|active| active.operation_id == operation_id);
+        }
+        None
+    }
+
+    fn remove_op(&mut self, operation_id: OperationId) {
+        if self
+            .active_operation
+            .as_ref()
+            .is_some_and(|active| active.operation_id == operation_id)
+        {
+            self.active_operation = None;
+            return;
+        }
+        if self.mars_enabled {
+            self.mars_operations
+                .retain(|_, active| active.operation_id != operation_id);
+        }
+    }
 }
 
 /// Connection-wide coordinator shared by the connection and all its cursors.
@@ -200,7 +253,12 @@ impl Drop for SessionOperationGuard {
 }
 
 impl AsyncConnectionState {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::new_with_mars(false)
+    }
+
+    pub(crate) fn new_with_mars(mars_enabled: bool) -> Self {
         Self {
             next_cursor_id: AtomicU64::new(1),
             next_fetch_id: AtomicU64::new(1),
@@ -209,7 +267,9 @@ impl AsyncConnectionState {
             inner: Mutex::new(AsyncSessionState {
                 lifecycle: ConnectionLifecycle::Open,
                 broken: false,
+                mars_enabled,
                 active_operation: None,
+                mars_operations: HashMap::new(),
                 tasks: JoinSet::new(),
             }),
         }
@@ -352,6 +412,13 @@ impl AsyncConnectionState {
         }
     }
 
+    /// Returns the owning cursor ID for `operation_id`, if this is a cursor operation.
+    pub(crate) fn cursor_id_for_operation(&self, operation_id: OperationId) -> Option<CursorId> {
+        self.lock()
+            .find_op(operation_id)
+            .and_then(|active| active.cursor_id)
+    }
+
     /// Reject a queued claim if close or another operation won before physical access.
     /// Call while holding the logical handle mutex, without holding this state lock across I/O.
     pub(crate) fn validate_operation(&self, operation_id: OperationId) -> Result<(), ClaimError> {
@@ -362,11 +429,7 @@ impl AsyncConnectionState {
             ConnectionLifecycle::Closed => return Err(ClaimError::Closed),
             ConnectionLifecycle::Broken => return Err(ClaimError::Broken),
         }
-        if state
-            .active_operation
-            .as_ref()
-            .is_some_and(|active| active.operation_id == operation_id)
-        {
+        if state.find_op(operation_id).is_some() {
             Ok(())
         } else {
             Err(ClaimError::Busy)
@@ -380,6 +443,43 @@ impl AsyncConnectionState {
             ConnectionLifecycle::Closing => return Err(ClaimError::Closing),
             ConnectionLifecycle::Closed => return Err(ClaimError::Closed),
             ConnectionLifecycle::Broken => return Err(ClaimError::Broken),
+        }
+
+        if state.mars_enabled {
+            let drain_previous = match state.mars_operations.get(&cursor_id) {
+                None => false,
+                Some(active) if active.phase == OperationPhase::Fetching => true,
+                Some(_) => return Err(ClaimError::Busy),
+            };
+            let operation_id = self.allocate_operation_id();
+            let mut cancel_handle = if drain_previous {
+                state
+                    .mars_operations
+                    .get_mut(&cursor_id)
+                    .and_then(|active| active.cancel_handle.take())
+                    .unwrap_or_default()
+            } else {
+                CancelHandle::new()
+            };
+            cancel_handle.set_cancel_timeout_secs(SETTLEMENT_TIMEOUT_SECONDS);
+            let child_handle = cancel_handle.child_handle();
+            state.mars_operations.insert(
+                cursor_id,
+                ActiveOperation {
+                    cursor_id: Some(cursor_id),
+                    operation_id,
+                    fetch_id: None,
+                    phase: OperationPhase::Executing,
+                    cancel_handle: Some(cancel_handle),
+                    cancel_requested: false,
+                    delivery_pending: false,
+                },
+            );
+            return Ok(ExecuteClaim {
+                operation_id,
+                cancel_handle: child_handle,
+                drain_previous,
+            });
         }
 
         let drain_previous = match state.active_operation.as_ref() {
@@ -483,12 +583,23 @@ impl AsyncConnectionState {
             ConnectionLifecycle::Broken => return Err(ClaimError::Broken),
         }
 
-        let Some(active) = state.active_operation.as_mut() else {
-            return Err(ClaimError::NoResultSet);
+        let active = if state.mars_enabled {
+            let Some(active) = state.mars_operations.get_mut(&cursor_id) else {
+                return Err(ClaimError::NoResultSet);
+            };
+            if active.phase != OperationPhase::Fetching {
+                return Err(ClaimError::Busy);
+            }
+            active
+        } else {
+            let Some(active) = state.active_operation.as_mut() else {
+                return Err(ClaimError::NoResultSet);
+            };
+            if active.cursor_id != Some(cursor_id) || active.phase != OperationPhase::Fetching {
+                return Err(ClaimError::Busy);
+            }
+            active
         };
-        if active.cursor_id != Some(cursor_id) || active.phase != OperationPhase::Fetching {
-            return Err(ClaimError::Busy);
-        }
         let fetch_id = self.next_fetch_id.fetch_add(1, Ordering::Relaxed);
         active.phase = OperationPhase::FetchingRow;
         active.fetch_id = Some(fetch_id);
@@ -508,6 +619,31 @@ impl AsyncConnectionState {
             ConnectionLifecycle::Closing => return Err(ClaimError::Closing),
             ConnectionLifecycle::Closed => return Err(ClaimError::Closed),
             ConnectionLifecycle::Broken => return Err(ClaimError::Broken),
+        }
+
+        if state.mars_enabled {
+            let drain_previous = match state.mars_operations.get(&cursor_id) {
+                None => false,
+                Some(active) if active.phase == OperationPhase::Fetching => true,
+                Some(_) => return Err(ClaimError::Busy),
+            };
+            let operation_id = self.allocate_operation_id();
+            state.mars_operations.insert(
+                cursor_id,
+                ActiveOperation {
+                    cursor_id: Some(cursor_id),
+                    operation_id,
+                    fetch_id: None,
+                    phase: OperationPhase::Closing,
+                    cancel_handle: None,
+                    cancel_requested: false,
+                    delivery_pending: false,
+                },
+            );
+            return Ok(CursorCloseClaim {
+                operation_id,
+                drain_previous,
+            });
         }
 
         let drain_previous = match state.active_operation.as_ref() {
@@ -538,12 +674,9 @@ impl AsyncConnectionState {
 
     pub(crate) fn finish_execute(&self, operation_id: OperationId, has_open_batch: bool) -> bool {
         let mut state = self.lock();
-        let Some(active) = state.active_operation.as_mut() else {
+        let Some(active) = state.find_op_mut(operation_id) else {
             return true;
         };
-        if active.operation_id != operation_id {
-            return true;
-        }
         if active.cancel_requested {
             return false;
         }
@@ -551,7 +684,7 @@ impl AsyncConnectionState {
         if has_open_batch && !active.delivery_pending {
             active.phase = OperationPhase::Fetching;
         } else if !has_open_batch {
-            state.active_operation = None;
+            state.remove_op(operation_id);
         }
         true
     }
@@ -559,10 +692,10 @@ impl AsyncConnectionState {
     pub(crate) fn cancel_execute(&self, operation_id: OperationId) -> bool {
         let cancel_handle = {
             let mut state = self.lock();
-            let Some(active) = state.active_operation.as_mut() else {
+            let Some(active) = state.find_op_mut(operation_id) else {
                 return false;
             };
-            if active.operation_id != operation_id || active.phase != OperationPhase::Executing {
+            if active.phase != OperationPhase::Executing {
                 return false;
             }
             let Some(cancel_handle) = active.cancel_handle.take() else {
@@ -588,13 +721,10 @@ impl AsyncConnectionState {
         has_open_batch: bool,
     ) -> FetchCompletion {
         let mut state = self.lock();
-        let Some(active) = state.active_operation.as_mut() else {
+        let Some(active) = state.find_op_mut(operation_id) else {
             return FetchCompletion::NoLongerActive;
         };
-        if active.operation_id != operation_id
-            || active.fetch_id != Some(fetch_id)
-            || active.phase != OperationPhase::FetchingRow
-        {
+        if active.fetch_id != Some(fetch_id) || active.phase != OperationPhase::FetchingRow {
             return FetchCompletion::NoLongerActive;
         }
         if active.cancel_requested {
@@ -607,7 +737,7 @@ impl AsyncConnectionState {
                 active.phase = OperationPhase::Fetching;
             }
         } else {
-            state.active_operation = None;
+            state.remove_op(operation_id);
         }
         FetchCompletion::Published
     }
@@ -618,7 +748,7 @@ impl AsyncConnectionState {
         fetch_id: Option<FetchId>,
     ) {
         let mut state = self.lock();
-        if let Some(active) = state.active_operation.as_mut()
+        if let Some(active) = state.find_op_mut(operation_id)
             && active.matches_query(operation_id, fetch_id)
         {
             active.delivery_pending = true;
@@ -630,15 +760,14 @@ impl AsyncConnectionState {
         operation_id: OperationId,
         fetch_id: Option<FetchId>,
     ) -> bool {
-        self.lock().active_operation.as_ref().is_some_and(|active| {
+        self.lock().find_op(operation_id).is_some_and(|active| {
             active.matches_query(operation_id, fetch_id) && active.delivery_pending
         })
     }
 
     pub(crate) fn owns_query(&self, operation_id: OperationId, fetch_id: Option<FetchId>) -> bool {
         self.lock()
-            .active_operation
-            .as_ref()
+            .find_op(operation_id)
             .is_some_and(|active| active.matches_query(operation_id, fetch_id))
     }
 
@@ -648,7 +777,7 @@ impl AsyncConnectionState {
         fetch_id: Option<FetchId>,
     ) {
         let mut state = self.lock();
-        if let Some(active) = state.active_operation.as_mut()
+        if let Some(active) = state.find_op_mut(operation_id)
             && active.matches_query(operation_id, fetch_id)
             && active.delivery_pending
             && !active.cancel_requested
@@ -661,8 +790,7 @@ impl AsyncConnectionState {
 
     pub(crate) fn restore_fetch(&self, operation_id: OperationId, fetch_id: FetchId) {
         let mut state = self.lock();
-        if let Some(active) = state.active_operation.as_mut()
-            && active.operation_id == operation_id
+        if let Some(active) = state.find_op_mut(operation_id)
             && active.fetch_id == Some(fetch_id)
             && active.phase == OperationPhase::FetchingRow
         {
@@ -678,13 +806,10 @@ impl AsyncConnectionState {
     pub(crate) fn cancel_fetch(&self, operation_id: OperationId, fetch_id: FetchId) -> bool {
         let cancel_handle = {
             let mut state = self.lock();
-            let Some(active) = state.active_operation.as_mut() else {
+            let Some(active) = state.find_op_mut(operation_id) else {
                 return false;
             };
-            if active.operation_id != operation_id
-                || active.fetch_id != Some(fetch_id)
-                || active.phase != OperationPhase::FetchingRow
-            {
+            if active.fetch_id != Some(fetch_id) || active.phase != OperationPhase::FetchingRow {
                 return false;
             }
             let Some(cancel_handle) = active.cancel_handle.take() else {
@@ -701,13 +826,7 @@ impl AsyncConnectionState {
 
     pub(crate) fn release_operation(&self, operation_id: OperationId) {
         let mut state = self.lock();
-        if state
-            .active_operation
-            .as_ref()
-            .is_some_and(|active| active.operation_id == operation_id)
-        {
-            state.active_operation = None;
-        }
+        state.remove_op(operation_id);
     }
 
     pub(crate) fn complete_connection_operation(&self, operation_id: OperationId) -> PyResult<()> {
@@ -729,7 +848,9 @@ impl AsyncConnectionState {
 
     pub(crate) fn abandon_cursor(&self, cursor_id: CursorId) {
         let mut state = self.lock();
-        if state
+        if state.mars_enabled {
+            state.mars_operations.remove(&cursor_id);
+        } else if state
             .active_operation
             .as_ref()
             .is_some_and(|active| active.cursor_id == Some(cursor_id))
@@ -751,19 +872,34 @@ impl AsyncConnectionState {
         ) {
             state.lifecycle = ConnectionLifecycle::Closing;
         }
-        if let Some(active) = state.active_operation.as_mut()
-            && !matches!(
+        let cancel_active = |active: &mut ActiveOperation| -> bool {
+            if !matches!(
                 active.phase,
                 OperationPhase::Fetching | OperationPhase::Closing
-            )
+            ) {
+                if active.phase == OperationPhase::FetchingRow {
+                    active.cancel_requested = true;
+                }
+                if let Some(cancel) = &active.cancel_handle {
+                    cancel.cancel();
+                }
+                return true;
+            }
+            false
+        };
+        let mut any_interrupted = false;
+        if let Some(active) = state.active_operation.as_mut()
+            && cancel_active(active)
         {
+            any_interrupted = true;
+        }
+        for active in state.mars_operations.values_mut() {
+            if cancel_active(active) {
+                any_interrupted = true;
+            }
+        }
+        if any_interrupted {
             self.mark_for_discard();
-            if active.phase == OperationPhase::FetchingRow {
-                active.cancel_requested = true;
-            }
-            if let Some(cancel) = &active.cancel_handle {
-                cancel.cancel();
-            }
             state.broken = true;
         }
     }
@@ -772,6 +908,7 @@ impl AsyncConnectionState {
         let mut state = self.lock();
         state.lifecycle = ConnectionLifecycle::Closed;
         state.active_operation = None;
+        state.mars_operations.clear();
     }
 
     pub(crate) fn complete_close(
@@ -798,6 +935,7 @@ impl AsyncConnectionState {
         }
         state.lifecycle = ConnectionLifecycle::Closed;
         state.active_operation = None;
+        state.mars_operations.clear();
         // Publish under the cancellation lock so late poisoning cannot race success.
         sender.send_replace(Some(result.map_err(Arc::new)));
     }
@@ -814,8 +952,7 @@ impl AsyncConnectionState {
     ) -> bool {
         let mut state = self.lock();
         if !state
-            .active_operation
-            .as_ref()
+            .find_op(operation_id)
             .is_some_and(|active| active.matches_query(operation_id, fetch_id))
         {
             return false;
@@ -855,6 +992,41 @@ mod tests {
         AsyncConnectionState, ClaimError, ConnectionLifecycle, FetchCompletion, OperationPhase,
         PreflightTask, SessionOperationGuard,
     };
+
+    #[test]
+    fn mars_allows_concurrent_distinct_cursor_claims_while_serializing_same_cursor() {
+        let state = AsyncConnectionState::new_with_mars(true);
+        let c1 = state.claim_execute(1).expect("cursor 1 execute");
+        // Same cursor cannot double-execute.
+        assert_eq!(state.claim_execute(1).unwrap_err(), ClaimError::Busy);
+        // Distinct cursor 2 CAN execute concurrently under MARS!
+        let c2 = state.claim_execute(2).expect("cursor 2 execute");
+        assert!(state.validate_operation(c1.operation_id).is_ok());
+        assert!(state.validate_operation(c2.operation_id).is_ok());
+        assert_eq!(state.cursor_id_for_operation(c1.operation_id), Some(1));
+        assert_eq!(state.cursor_id_for_operation(c2.operation_id), Some(2));
+
+        // Transition both to Fetching and claim concurrent fetches!
+        assert!(state.finish_execute(c1.operation_id, true));
+        assert!(state.finish_execute(c2.operation_id, true));
+        let f1 = state.claim_fetch(1).expect("cursor 1 fetch");
+        let f2 = state.claim_fetch(2).expect("cursor 2 fetch");
+        assert_eq!(state.claim_fetch(1).unwrap_err(), ClaimError::Busy);
+
+        // Complete fetches and close both cursors cleanly.
+        assert_eq!(
+            state.finish_fetch(f1.operation_id, f1.fetch_id, true, false),
+            FetchCompletion::Published
+        );
+        assert_eq!(
+            state.finish_fetch(f2.operation_id, f2.fetch_id, true, false),
+            FetchCompletion::Published
+        );
+        let cl1 = state.claim_cursor_close(1).expect("close 1");
+        let cl2 = state.claim_cursor_close(2).expect("close 2");
+        state.release_operation(cl1.operation_id);
+        state.release_operation(cl2.operation_id);
+    }
 
     #[tokio::test(start_paused = true)]
     #[allow(clippy::await_holding_lock)] // Expire the mock deadline while authorization is blocked.

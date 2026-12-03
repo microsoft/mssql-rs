@@ -201,7 +201,7 @@ fn settle_late_cancellation(
     // A released claim means the complete response was already read, so
     // nothing remains for the signal to abandon.
     let owns_wire = match stmt.parent_dbc().inner.lock() {
-        Ok(state) => state.wire.statement_owner() == Some(statement_handle),
+        Ok(state) => state.wire.owns_statement(statement_handle),
         Err(_) => {
             error!("settling cancellation: dbc mutex poisoned");
             return SQL_ERROR;
@@ -386,6 +386,56 @@ pub(super) fn claim_connection(
                 dbc_state.last_char_set = char_set;
             }
             Ok(lease)
+        }
+        Err(ClaimError::NeedsAsyncMars) => {
+            let Some(mars_handle) = dbc_state.wire.mars_handle() else {
+                post_claim_error(dbc_state, stmt, ClaimError::NoClient);
+                clear_exec_started(stmt);
+                return Err(SQL_ERROR);
+            };
+            // Drop DBC lock before awaiting MARS reset-wait / recovery / env-resync.
+            drop(dbc_state);
+            let session = match dbc
+                .runtime
+                .block_on(mars_handle.acquire_session(true, None, None))
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    error!(%error, "{op}: async MARS session acquisition failed");
+                    if let Ok(mut stmt_state) = stmt.inner.lock() {
+                        crate::api::sqlstate::post_tds_error(
+                            &mut stmt_state,
+                            &error,
+                            crate::api::sqlstate::SQLSTATE_08S01,
+                        );
+                    }
+                    clear_exec_started(stmt);
+                    return Err(SQL_ERROR);
+                }
+            };
+            let Ok(mut dbc_state) = dbc.inner.lock() else {
+                error!("{op}: dbc mutex poisoned after MARS acquire");
+                clear_exec_started(stmt);
+                return Err(SQL_ERROR);
+            };
+            match dbc_state
+                .wire
+                .register_async_mars_lease(WireOwner::Statement(statement_handle), session)
+            {
+                Ok(lease) => {
+                    if let Some((code_page, char_set)) = cache {
+                        dbc_state.last_collation_code_page = code_page;
+                        dbc_state.last_char_set = char_set;
+                    }
+                    Ok(lease)
+                }
+                Err(claim_error) => {
+                    error!(?claim_error, "{op}: MARS lease registration failed");
+                    post_claim_error(dbc_state, stmt, claim_error);
+                    clear_exec_started(stmt);
+                    Err(SQL_ERROR)
+                }
+            }
         }
         Err(claim_error) => {
             error!(?claim_error, "{op}: connection is not available");

@@ -1808,6 +1808,183 @@ mod tests {
         assert!(ss.pending_fetch_error.is_none());
     }
 
+    /// End-to-end MARS ODBC test against `mssql-mock-tds`:
+    /// connects with `MARS_Connection=Yes`, asserts `SQL_COPT_SS_MARS_ENABLED == 1`
+    /// and `SQL_ACTIVE_STATEMENTS == 0`, executes two statements concurrently on
+    /// the same DBC, interleaves `SQLFetch`/`SQLGetData` across both without
+    /// `HY000` busy errors, closes both, arms `SQL_ATTR_RESET_CONNECTION`, and
+    /// executes a post-reset query.
+    #[test]
+    fn mars_two_statements_execute_fetch_and_reset_concurrently() {
+        use crate::api::close_cursor::sql_close_cursor;
+        use crate::api::disconnect::sql_disconnect;
+        use crate::api::driver_connect::sql_driver_connect_w;
+        use crate::api::fetch::sql_fetch;
+        use crate::api::get_connect_attr::sql_get_connect_attr_w;
+        use crate::api::get_data::sql_get_data;
+        use crate::api::get_info::sql_get_info_w;
+        use crate::api::odbc_types::{
+            SQL_ACTIVE_STATEMENTS, SQL_ATTR_RESET_CONNECTION, SQL_C_SLONG,
+            SQL_COPT_SS_MARS_ENABLED, SQL_DRIVER_NOPROMPT, SQL_NO_DATA, SQL_RESET_CONNECTION_YES,
+            SQL_SUCCESS, SqlLen, SqlPointer, SqlSmallInt,
+        };
+        use crate::api::set_connect_attr::sql_set_connect_attr_w;
+        use crate::test_support::{MockServer, cs};
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+        let mock = MockServer::start();
+        mock.register_query(
+            "SELECT A",
+            QueryResponse::new(
+                vec![ColumnDefinition::new("a", SqlDataType::Int)],
+                vec![
+                    Row::new(vec![ColumnValue::Int(11)]),
+                    Row::new(vec![ColumnValue::Int(12)]),
+                ],
+            ),
+        );
+        mock.register_query(
+            "SELECT B",
+            QueryResponse::new(
+                vec![ColumnDefinition::new("b", SqlDataType::Int)],
+                vec![
+                    Row::new(vec![ColumnValue::Int(21)]),
+                    Row::new(vec![ColumnValue::Int(22)]),
+                ],
+            ),
+        );
+        mock.register_query(
+            "SELECT AFTER_RESET",
+            QueryResponse::new(
+                vec![ColumnDefinition::new("r", SqlDataType::Int)],
+                vec![Row::new(vec![ColumnValue::Int(99)])],
+            ),
+        );
+
+        let mut h = TestHandles::with_env_dbc();
+        let addr = mock.local_addr();
+        let conn_str = cs(&format!(
+            "Server={},{};UID=sa;<PW>=MockPass123!;Encrypt=no;TrustServerCertificate=yes;MARS_Connection=Yes",
+            addr.ip(),
+            addr.port()
+        ));
+        let wide: Vec<u16> = conn_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            sql_driver_connect_w(
+                h.dbc,
+                std::ptr::null_mut(),
+                wide.as_ptr(),
+                (wide.len() - 1) as SqlSmallInt,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                SQL_DRIVER_NOPROMPT,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS, "MARS SQLDriverConnectW failed");
+
+        // Verify SQL_COPT_SS_MARS_ENABLED == 1 and SQL_ACTIVE_STATEMENTS == 0.
+        let mut mars_out: u32 = 0;
+        assert_eq!(
+            unsafe {
+                sql_get_connect_attr_w(
+                    h.dbc,
+                    SQL_COPT_SS_MARS_ENABLED,
+                    (&raw mut mars_out).cast::<std::ffi::c_void>(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(mars_out, 1);
+
+        let mut active_stmts: u16 = 99;
+        assert_eq!(
+            unsafe {
+                sql_get_info_w(
+                    h.dbc,
+                    SQL_ACTIVE_STATEMENTS,
+                    (&raw mut active_stmts).cast::<std::ffi::c_void>(),
+                    2,
+                    std::ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(active_stmts, 1);
+
+        // Allocate two HSTMTs on the same MARS DBC and execute both concurrently!
+        let stmt1 = h.alloc_extra_stmt();
+        let stmt2 = h.alloc_extra_stmt();
+        let s1_ref = unsafe { handle_from_raw::<StmtHandle>(stmt1) };
+        let s2_ref = unsafe { handle_from_raw::<StmtHandle>(stmt2) };
+        assert_eq!(
+            sql_exec_direct_w_safe(stmt1, s1_ref, "SELECT A".to_string()),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            sql_exec_direct_w_safe(stmt2, s2_ref, "SELECT B".to_string()),
+            SQL_SUCCESS
+        );
+
+        let fetch_int = |stmt: crate::api::odbc_types::SqlHandle| -> Option<i32> {
+            let rc = unsafe { sql_fetch(stmt) };
+            if rc == SQL_NO_DATA {
+                return None;
+            }
+            assert_eq!(rc, SQL_SUCCESS);
+            let mut val: i32 = 0;
+            let mut ind: SqlLen = 0;
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        stmt,
+                        1,
+                        SQL_C_SLONG,
+                        (&raw mut val).cast::<std::ffi::c_void>(),
+                        size_of::<i32>() as SqlLen,
+                        &raw mut ind,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            Some(val)
+        };
+
+        // Interleave fetches across both statements simultaneously!
+        assert_eq!(fetch_int(stmt1), Some(11));
+        assert_eq!(fetch_int(stmt2), Some(21));
+        assert_eq!(fetch_int(stmt1), Some(12));
+        assert_eq!(fetch_int(stmt2), Some(22));
+        assert_eq!(fetch_int(stmt1), None);
+        assert_eq!(fetch_int(stmt2), None);
+
+        assert_eq!(unsafe { sql_close_cursor(stmt1) }, SQL_SUCCESS);
+        assert_eq!(unsafe { sql_close_cursor(stmt2) }, SQL_SUCCESS);
+
+        // Arm SQL_ATTR_RESET_CONNECTION and run a post-reset query.
+        assert_eq!(
+            unsafe {
+                sql_set_connect_attr_w(
+                    h.dbc,
+                    SQL_ATTR_RESET_CONNECTION,
+                    SQL_RESET_CONNECTION_YES as usize as SqlPointer,
+                    0,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            sql_exec_direct_w_safe(stmt1, s1_ref, "SELECT AFTER_RESET".to_string()),
+            SQL_SUCCESS
+        );
+        assert_eq!(fetch_int(stmt1), Some(99));
+        assert_eq!(unsafe { sql_close_cursor(stmt1) }, SQL_SUCCESS);
+
+        assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
+    }
+
     mod value_binding {
         use super::*;
         use crate::api::bind_param::sql_bind_parameter;

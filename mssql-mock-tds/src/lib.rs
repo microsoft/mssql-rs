@@ -22,6 +22,7 @@
 pub mod protocol;
 pub mod query_response;
 pub mod server;
+pub mod smp;
 pub mod tds_tls_wrapper;
 pub mod tls_helper;
 
@@ -32,5 +33,6 @@ pub use query_response::{
     TM_ROLLBACK_DELAY_KEY, TerminalError,
 };
 pub use server::{ConnectionInfo, ConnectionStore, LoginDetails, MockTdsServer, RedirectionConfig};
+pub use smp::{SmpConnectionDetails, SmpMockConfig};
 pub use tds_tls_wrapper::TdsTlsWrapper;
 pub use tls_helper::{create_test_identity, load_identity_from_file};

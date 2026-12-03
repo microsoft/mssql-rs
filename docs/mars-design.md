@@ -1,0 +1,188 @@
+# MARS (Multiple Active Result Sets) Design
+
+Design specification for implementing SQL Server Multiple Active Result Sets (MARS) over `[MC-SMP]` (Session Multiplex Protocol) across `mssql-rs`.
+
+Protocol references: [`docs/protocols/README.md`](./protocols/README.md) (`[MC-SMP]`, `[MS-TDS]`) and [`docs/protocols/spec-ambiguities.md`](./protocols/spec-ambiguities.md).
+
+---
+
+## 1. Goals, Scope & Non-Goals
+
+### Goals
+- Support concurrent active requests and result sets on a single physical SQL Server connection via `[MC-SMP]` 1.0 (`MC-SMP 1.7`, `MS-TDS 1.4`).
+- Preserve zero breaking changes and zero hot-path overhead for non-MARS connections (`mars_enabled = false`, the default across all crates).
+- Provide an **Option C public API** (callers hold a single `TdsClient` and open concurrent request handles from `&TdsClient`) backed by an **Option A internal architecture** (shared `Arc<MarsConnection>` multiplexer + per-session `TdsSessionCore` + `SmpSessionTransport`).
+- Cache up to **10** idle logical SMP sessions per physical connection (`MAX_CACHED_MARS_SESSIONS = 10`, matching `Microsoft.Data.SqlClient`'s `TdsParserSessionPool`), reusing sessions across commands and closing them on disposal.
+- Support standard TDS `ENVCHANGE` tokens (`MS-TDS 2.2.7.9`): Database (1), Language (2), CharacterSet (3), SqlCollation (7), standard SQL Server transactions (8, 9, 10, 11, 12, 17), and ResetConnection (18).
+- Honor SQL Server's **Batch Execution Environment Copying** and **Synchronous Interleaving & Atomic DDL/DML** semantics without client-side deadlocks or stale cross-batch cache poisoning.
+- Support MARS connections in **connection pooling** across `mssql-rs`, `mssql-py-core`, and `mssql-odbc`, strictly separated into distinct pools/partitions from non-MARS connections.
+- Support shared explicit transactions, `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN`, idle `SessionRecovery`, `BulkCopy`, and Data-at-Execution (DAE) streamed PLP/TVP parameters over MARS.
+
+### Non-Goals
+- **Legacy servers prior to SQL Server 2005 (TDS < 7.2):** SQL Server 7.0 / 2000 (major version < 9 or negotiated TDS < 7.2) are rejected with `Error::ProtocolError` when MARS is requested.
+- **Custom or out-of-spec transaction coordinator enlistments:** Only standard SQL Server transaction `ENVCHANGE` handling is supported; non-standard / custom TM enlistments remain rejected.
+- **MARS enabled by default:** MARS remains opt-in (`false`) across every crate, matching `msodbcsql` and `Microsoft.Data.SqlClient`.
+
+---
+
+## 2. Protocol Layering & Activation
+
+```mermaid
+flowchart TB
+    subgraph Consumers["Consumer Crates"]
+        ODBC["mssql-odbc<br/>(per-HSTMT TdsRequest)"]
+        RS["mssql-rs<br/>(&'a Client streams + deadpool)"]
+        PY["mssql-py-core<br/>(PoolKey + sync/async multi-cursor)"]
+        JS["mssql-js<br/>(MarsRequest + TS wrapper)"]
+    end
+
+    subgraph TdsApi["mssql-tds Public API (Option C)"]
+        CLIENT["TdsClient (single logical connection)"]
+        REQ["TdsRequest (concurrent owned handle)"]
+        CLIENT -->|"create_request / execute_request"| REQ
+    end
+
+    subgraph Internal["mssql-tds Internal Engine (Option A)"]
+        CORE["TdsSessionCore<br/>(per-session row/PLP/DAE/batch env)"]
+        SHARED["Arc<MarsConnection><br/>ConnectionLifecycleState, TransactionState,<br/>SharedSettings, MarsSessionCache (cap 10)"]
+        SMP_IO["SmpSessionTransport + TdsReadBuffer"]
+        MUX["SmpMultiplexer + SmpDriver<br/>(single full-duplex task)"]
+        STREAM["Box<dyn Stream><br/>(TCP / TLS / Schannel / NwStream / NamedPipe)"]
+    end
+
+    Consumers --> TdsApi
+    CLIENT --> CORE
+    REQ --> CORE
+    CORE --> SHARED
+    CORE --> SMP_IO
+    SMP_IO --> MUX
+    MUX --> STREAM
+```
+
+### Handshake & Activation Sequence (`MS-TDS 2.2.6.5`, `3.2.5.1–3.2.5.10`)
+1. Connect transport (TCP, Named Pipe, Shared Memory; for TDS 8.0 Strict, perform TLS handshake first).
+2. `PRELOGIN` (`0x12`) sends `MARS = 0x01` (`0x04`) when `ClientContext::mars_enabled == true`.
+   - Reject with `Error::ProtocolError` if the server omits `MARS` or returns `0x00`, or reports `server_version.major < 9` (`SQL Server 2005+` required).
+3. TDS 7.x TLS handshake (if `Mandatory` or `LoginOnly`) runs in plain TDS `PRELOGIN` packets (no SMP).
+4. `LOGIN7` (+ `SSPI` / `FedAuthToken`) and server login response (`LOGINACK`, `ENVCHANGE`, `FEATUREEXTACK`, `SESSIONSTATE`, `DONE`) run in plain TDS (no SMP).
+   - For `LoginOnly`, `disable_ssl()` strips TLS after login before SMP starts.
+   - If `ENVCHANGE` Routing (20) or Enhanced Routing (21) arrives, drain the login response, close the socket, reconnect to the routed server, and repeat steps 1–4 before activating SMP.
+   - Verify negotiated `LOGINACK` TDS version `>= TdsVersion::V7_2` (reject older negotiated TDS versions with `Error::ProtocolError`).
+5. Immediately after final login succeeds, `NetworkTransport` transfers `Box<dyn Stream>` to `SmpMultiplexer::start(stream)`, starting the single full-duplex `SmpDriver` task. Sessions are opened lazily on demand (`SYN`, starting with `SID = 0`).
+
+---
+
+## 3. `[MC-SMP]` Wire Framing, Flow Control & `SmpDriver`
+
+### Wire Syntax (`MC-SMP 2.2.1–2.2.5`)
+All multi-byte integers are **little-endian** (`MC-SMP 2`):
+
+| Offset | Field | Type | Rule |
+| --- | --- | --- | --- |
+| 0 | `SMID` | `u8` | MUST be `0x53` (`MC-SMP 2.2.1`) |
+| 1 | `FLAGS` | `u8` | Mutually exclusive single bit: `SYN=0x01`, `ACK=0x02`, `FIN=0x04`, `DATA=0x08` (`MC-SMP 2.2.1.1`) |
+| 2..4 | `SID` | `u16 LE` | Unique session ID (`0..=65535`); never reused until `Closed` (`MC-SMP 3.1.4.4`) |
+| 4..8 | `LENGTH` | `u32 LE` | Total bytes including 16-byte header (`== 16` for `SYN`/`ACK`/`FIN`; `>= 16` for `DATA`) |
+| 8..12 | `SEQNUM` | `u32 LE` | Increments by 1 (wrapping) on `DATA` only; `0` on `SYN`; equals `seq_num_for_send` on `ACK`/`FIN` (`MC-SMP 2.2.1`, `3.1.5.1.2`) |
+| 12..16 | `WNDW` | `u32 LE` | Receiver's `high_water_for_recv` (initially `4`) |
+
+### Sequence Arithmetic & Flow Control (`MC-SMP 3.1.1–3.1.5.2`, `Appendix A <3>`)
+- Per-SID variables initialized to: `seq_num_for_send = 0`, `high_water_for_send = 4`, `seq_num_for_recv = 0`, `high_water_for_recv = 4`, `last_high_water_for_recv = 4`.
+- All SMP sequence/window comparisons use 32-bit modular arithmetic:
+  - `seq_lt(a, b) = (a.wrapping_sub(b) as i32) < 0`
+  - `seq_le(a, b) = (a.wrapping_sub(b) as i32) <= 0`
+  - `seq_ge(a, b) = (a.wrapping_sub(b) as i32) >= 0`
+- **Delayed ACK (`Appendix A <3>`):** `high_water_for_recv` increments by 1 only when the higher-layer session reader finishes consuming a `DATA` frame from `recv_queue` (never eagerly in `SmpDriver`). An `ACK` is enqueued when `high_water_for_recv.wrapping_sub(last_high_water_for_recv) >= 2` (or safety floor `high_water_for_recv.wrapping_sub(seq_num_for_recv) <= 1`). Outgoing `DATA` piggybacks `high_water_for_recv` and updates `last_high_water_for_recv`; redundant queued `ACK`s are elided by `SmpDriver`.
+- **Zero-byte `DATA` (`LENGTH == 16`):** Validated and counted against sequence/window, then skipped by the session reader without signaling EOF to `TdsReadBuffer`.
+- **Bounded memory & coalesced frames:** SQL Server emits one TDS packet per `DATA` frame (`<= 32_768 + 16`), while `[MC-SMP]` permits coalescing multiple TDS packets in one `DATA` frame. `SmpDriver` validates `LENGTH <= MAX_SMP_FRAME_LENGTH` (`256 KiB + 16`) immediately upon header decode **before allocating**, streams payloads in bounded chunks (`<= 32 KiB`), and enforces a per-SID byte budget (`MAX_SID_RECV_BUFFERED_BYTES`). Frames exceeding `MAX_SMP_FRAME_LENGTH` fail closed (`Error::ProtocolError`, transport aborted). Note that SMP shares one TCP byte stream, so one frame up to `MAX_SMP_FRAME_LENGTH` is the bounded head-of-line read unit.
+
+### Single-Task Full-Duplex `SmpDriver`
+- Owns `Box<dyn Stream>` exclusively (no `BiLock`), driving both `poll_read` and `poll_write`/`poll_flush` in one `poll_fn` loop with a per-poll fairness cap (`MAX_FRAMES_PER_POLL = 8`; self-wakes when more ready work remains so `current_thread` runtimes cannot starve).
+- **3-state transport-safe write machine (`WriteState`):**
+  - `Idle -> Writing -> Flushing -> Idle`.
+  - Required by Windows `SchannelTlsStream::poll_write` (`win_tls/stream.rs:449`), which retains an encrypted partial TLS record in `pending_out` across `Poll::Pending` and would duplicate plaintext if `poll_flush` ran before `poll_write` finished. `SmpDriver` NEVER calls `poll_flush` while in `Writing`, retaining the exact `&active_write_buf[cursor..]` across `Poll::Pending`.
+- **Local send quota & atomic linearization (`SendCreditGuard`):**
+  - Enforces both peer window AND a local per-SID cap `MAX_LOCAL_INFLIGHT_SENDS_PER_SID = 4`: callers wait on `send_window_notify` (cancellable with 0 bytes sent) until `reserved_sends < 4 && seq_lt(seq_num_for_send.wrapping_add(reserved_sends), high_water_for_send)`.
+  - Under one `SmpSessionCore` mutex acquisition, the caller verifies `!closing`, increments `reserved_sends`, and pushes `SmpWriteOp::Data` to the single FIFO driver channel. On send failure (driver gone), `reserved_sends` is decremented before releasing the lock (never dropping a lock-acquiring guard while holding the mutex).
+  - Enqueueing `FIN` sets `closing = true` under the same mutex and pushes `SmpWriteOp::Fin` onto the same FIFO channel, guaranteeing `FIN` always follows committed `DATA` on the wire and blocks any later `DATA`/`ACK`.
+  - `SmpDriver` stamps `SEQNUM` and `WNDW` at wire-commit time immediately before entering `WriteState::Writing`, preventing `ACK`/`DATA` sequence inversion.
+- **Write-stall watchdog:** Tracks the earliest active write deadline among queued/in-flight ops; if physical writes make no progress past that deadline, `SmpDriver` calls `stream.abort()`, marks the connection `BrokenUnrecoverable`, wakes all sessions/waiters, and exits.
+- **Driver-published liveness:** `SmpDriver` publishes liveness to an `AtomicBool` in `ConnectionLifecycleState`. `is_connection_dead()` NEVER peeks/reads the raw socket on a MARS connection (avoiding `TcpStream::is_connection_dead()` consuming a wire byte).
+
+---
+
+## 4. Public API (Option C) & Internal Architecture (Option A)
+
+### Internal Split
+- **`TdsSessionCore`:** Per-session `AnyTransport` (`Network(NetworkTransport)` for non-MARS, `Smp(Box<SmpSessionTransport>)` boxed for MARS to preserve `size_of::<AnyTransport>()` and `large_futures` compliance), row/PLP/DAE/attention/prepared-capture state, and batch-local environment state (`batch_database`, `batch_language`, `batch_char_set`, `batch_collation`, `batch_env_dirty`).
+- **`SharedConnectionState`:** Inline in `TdsClient` for non-MARS; inside `Arc<MarsConnection>` for MARS. Holds `NegotiatedSettings` (including `login_char_set` and `env_state_uncertain`), `TransactionState`, `RecoveryContext`, `next_statement_id: AtomicU64`, `prepared_generation: AtomicU64`, `prepared_handles`, `prepared_param_encryption`, `query_metadata_cache`, `MarsSessionCache` (LIFO, max 10 clean `SmpSessionTransport`s), and `ConnectionLifecycleState`.
+
+### Public `TdsClient` & `TdsRequest` Surface
+- Existing `&mut self` methods on `TdsClient` remain backward-compatible and execute transparently over a cached SMP session when `mars_enabled = true`.
+- New MARS methods on `TdsClient`:
+  - `is_mars_enabled(&self) -> bool`
+  - `create_request(&self) -> TdsResult<TdsRequest>`
+  - `execute_request<'a>(&self, sql: String, options: impl Into<ExecuteOptions<'a>>) -> TdsResult<(TdsRequest, StatementResult)>`
+  - `try_prepare_reset_connection(&mut self, preserve_transaction: bool) -> TdsResult<()>`
+  - `try_revoke_if_idle(&mut self) -> TdsResult<()>`
+  - `begin_transaction_shared` / `commit_transaction_shared` / `rollback_transaction_shared` / `save_transaction_shared`
+  - `mars_cached_session_count(&self) -> usize` / `active_mars_request_count(&self) -> usize`
+- `TdsRequest` (`Send`) exposes `ResultSet`, batch/RPC/prepared/DAE execution, `BulkCopy::new_on_request(&mut request, ...)`, cancellation, and explicit `close(self)`. Every entry point checks `checkout_generation` inside the lifecycle lock.
+
+### Dirty-Drop Settlement (Fail-Closed)
+- **Clean / idle / unsent drop:** Returns SMP session to `MarsSessionCache` (up to 10; excess sends `FIN`).
+- **Mid-write (partial TDS message without EOM), active transaction, or unsettled reset drop:** Synchronously transitions `ConnectionLifecycleState` to `BrokenUnrecoverable`, aborts `SmpDriver`, and releases active count.
+- **Autocommit open-result drop:** Transfers the request's existing `ActiveRequestToken` and close-barrier registration atomically (never decrementing `active_requests` early) into a bounded connection-owned cleanup task spawned on the captured Tokio runtime handle that sends `ATTENTION` and drains to `DONE_ATTN` via `AttentionSettlement`. If spawning fails, the runtime is shutting down, or cleanup is cancelled/times out/overflows/observes a transaction `ENVCHANGE`, it synchronously marks `BrokenUnrecoverable` and aborts `SmpDriver`.
+
+---
+
+## 5. Lifecycle, Transactions, `ENVCHANGE`, Reset & Recovery
+
+### Unified `ConnectionLifecycleState`
+One short-locked state machine coordinates liveness, `active_requests` (user requests + dirty-drop cleanup tasks), `checkout_generation`, `ResetPhase`, and `SessionRecovery`:
+- `Live { active_requests: u32, reset: ResetPhase, generation: u64 }`
+- `BrokenIdle { generation: u64 }` — entered ONLY if physical failure occurs while `active_requests == 0 && !has_active_transaction() && reset == Idle && recovery_possible`.
+- `Recovering { generation: u64 }` — single caller under `reconnect_mutex` rebuilds `SmpMultiplexer`, clears `MarsSessionCache` + `prepared_handles`, bumps `generation` to `g + 1`, bumps `database_change_count`, and atomically rebinds ONLY the initiating `TdsRequest` (plus default session) to `g + 1` while revoking all sibling pre-reconnect handles.
+- `BrokenUnrecoverable` — terminal; dropping in-flight handles never returns it to `BrokenIdle`.
+
+### `RESETCONNECTION` Protocol (`MS-TDS 2.2.3.1.2`)
+- `try_prepare_reset_connection` atomically requires `active_requests == 0`, bumps `checkout_generation`, resets caches/`SessionStateTable`/defaults (including `char_set`)/`env_state_uncertain`, and sets `ResetPhase::Armed(mode)`. Infallible `prepare_reset_connection` delegates to it and fails closed (`BrokenUnrecoverable`) if active work exists.
+- First post-reset request transitions `Armed -> InFlight` under an RAII `ResetCarrierGuard` while siblings wait on `reset_notify`.
+- Conservative dispatch boundary: once the carrying packet is committed to `SmpDriver`, `reset_dispatched = true`. Pre-enqueue cancellation re-arms `Armed(mode)`; post-enqueue cancellation or missing `ResetConnection` `ENVCHANGE` (type 18) fails closed (`BrokenUnrecoverable`).
+
+### Transactions & Standard `ENVCHANGE` (`MS-TDS 2.2.5.3.2`, `2.2.6.9`, `2.2.7.9`)
+- `TransactionState { descriptor: u64, epoch: u64 }` + `txn_barrier: tokio::sync::RwLock<()>`: normal requests hold a shared read guard from descriptor snapshot through full request EOM commit to `SmpDriver`; `TM_BEGIN`/`TM_COMMIT`/`TM_ROLLBACK` hold the exclusive write guard.
+- `Commit`/`Rollback`/`Defect`/`TransactionEnded` clear `descriptor = 0` only when `old == current.descriptor` (CAS check). Ambiguous asynchronous `Begin` from a concurrent T-SQL batch fails closed (`BrokenUnrecoverable`).
+- Supported standard `ENVCHANGE` types: Database (1), Language (2), CharacterSet (3), SqlCollation (7), Begin/Commit/Rollback/EnlistDtc/Defect/TransactionEnded (8, 9, 10, 11, 12, 17), ResetConnection (18). Custom/out-of-spec TM enlistments remain rejected.
+- Batch Execution Environment Copying: mid-batch `Database`/`Language`/`CharacterSet`/`SqlCollation` updates stay batch-local on `TdsSessionCore` until final `DONE`. Overlapping environment-mutating batches set `env_state_uncertain = true`, bump `database_change_count`, invalidate `query_metadata_cache`, and block environment-dependent admissions behind a serialized authoritative re-sync (or fail closed if non-idle/in-txn).
+- `SESSIONSTATE` (`MS-TDS 2.2.7.21`): `SessionStateTable::update_state` enforces **unsigned monotonic** per-`state_id` ordering (`seq < existing.sequence` ignored; `u32::MAX` permanently sticky).
+
+---
+
+## 6. Connection Pooling & Consumer Crate Integration
+
+MARS connections have full parity with existing in-process connection pooling, kept in **separate pools/partitions from non-MARS connections**:
+
+- **`mssql-odbc` (`mssqlodbc`):** `MARS_Connection=Yes|No`, symmetric `SQL_COPT_SS_MARS_ENABLED` (1224; `HY011` when connected, `HY024` invalid value), `SQL_ACTIVE_STATEMENTS = 0` when MARS active; live-handle refcounted pinning (`Arc<StmtHandle>`/`Arc<DbcHandle>`) acquired before dereferencing; strict `DBC -> STMT` lock order with zero locks held during I/O; `closing` + `active_ops` + `ops_drained` disconnect barrier; `SQLEndTran`, `SQL_ATTR_RESET_CONNECTION` pooling, same-connection `secondary_lookup`, `msodbcsql` parity.
+- **`mssql-rs`:** `Config::mars(bool)`, `&'a Client` lifetime-bound `MarsQueryStream<'a>` / `MarsBulkLoad<'a>` statically tied to checkout lifetime; `TdsManager::recycle` invokes atomic `try_revoke_if_idle()` on both `Reset` and `Ping`; separate pools per `Config`.
+- **`mssql-py-core` (excluded from workspace):** `mars_enabled` included in `PreparedSqlConnection`/`PoolKey` HMAC fingerprint (strict pool partitioning) and supported in `AsyncPoolManager` / `validate_pool()`; sync `PyCoreCursor` (GIL always released before lock/I/O) and async `PyAsyncCursor` (`HashMap<CursorId, ActiveOperation>` + `JoinSet` close barrier + `_cancel_and_settle()`).
+- **`mssql-js`:** `JsClientContext.mars_enabled`, NAPI `MarsRequest` (`Arc<tokio::sync::Mutex<Option<TdsRequest>>>`) via `Connection::create_request(&self)` + generation revocation on `Connection.close()`, TypeScript `SqlJsConnection.createRequest()` / `SqlJsRequest`.
+
+---
+
+## 7. Slice-by-Slice Implementation Roadmap
+
+| Slice | Scope & Deliverables | Depends On | Primary Validation |
+| --- | --- | --- | --- |
+| **Slice 0** | Commit `docs/mars-design.md` and `docs/mars-test-plan.md` (with Spec-to-Test Traceability Matrix). | — | Spec coverage review (`MC-SMP` + `MS-TDS`) |
+| **Slice 1** | `mssql-tds`: `[MC-SMP]` wire framing (`smp/header.rs`), per-SID ADM & flow control (`smp/session.rs`), `SmpMultiplexer` / `SmpSession` (`smp/multiplexer.rs`), and 3-state full-duplex `SmpDriver` (`smp/driver.rs`). | Slice 0 | `cargo nextest run -p mssql-tds --lib smp` + TDD falsification |
+| **Slice 2** | `mssql-mock-tds`: server-side `[MC-SMP]` engine (`smp.rs`), `PRELOGIN` `MARS` toggle, legacy TDS < 7.2 simulation, multi-SID concurrency, fault-injection hooks, and `ConnectionInfo` SMP telemetry. | Slice 0 | `cargo nextest run -p mssql-mock-tds` |
+| **Slice 3** | `mssql-tds`: `TdsSessionCore` + `SharedConnectionState` extraction, boxed `AnyTransport::Smp`, SQL Server 2005 / TDS 7.2+ gate, post-login SMP activation (Mandatory / LoginOnly / TDS 8.0 Strict / NoEncryption / Routing), 10-session `MarsSessionCache`, Option-C `TdsClient`/`TdsRequest` API, `try_revoke_if_idle`, and fail-closed dirty-drop cleanup handoff. | Slices 1, 2 | Mock + live SQL tests, `mssql-tds-bench` non-MARS baseline |
+| **Slice 4** | `mssql-tds`: standard `ENVCHANGE` support (Database 1, Language 2, CharacterSet 3 incl. reset restore, SqlCollation 7, standard SQL Server txns 8/9/10/11/12/17, ResetConnection 18; custom TM rejected), `TransactionState` + `txn_barrier`, batch-local `ENVCHANGE` + `env_state_uncertain` re-sync, Batch Execution Environment Copying, Synchronous Interleaving & Atomic DDL/DML, `docs/protocols/spec-ambiguities.md`. | Slice 3 | Unit + mock + live SQL Server integration tests |
+| **Slice 5** | `mssql-tds`: `ResetPhase` + `try_prepare_reset_connection` + conservative-dispatch `ResetCarrierGuard`, unsigned monotonic `SESSIONSTATE` ordering + idle `SessionRecovery` with initiator rebinding, `BulkCopy::new_on_request`, and concurrent DAE streamed PLP/TVP parameters. | Slice 4 | Unit + mock + live SQL Server integration tests |
+| **Slice 6** | `mssql-odbc` (`mssqlodbc`): `MARS_Connection=Yes\|No`, symmetric `SQL_COPT_SS_MARS_ENABLED` (`HY011`/`HY024`), `SQL_ACTIVE_STATEMENTS=0`, live-handle refcounted pinning, `DBC -> STMT` lock order, multi-`HSTMT` execution/fetch/DAE/cancel/`SQLEndTran`/`SQL_ATTR_RESET_CONNECTION`, same-connection `secondary_lookup`. | Slice 5 | `cargo nextest -p mssqlodbc`, `--profile miri-odbc`, e2e `--compare-with-msodbcsql` |
+| **Slice 7** | `mssql-rs`: `Config::mars(bool)`, `&'a Client` lifetime-bound `MarsQueryStream<'a>` / `MarsBulkLoad<'a>`, deadpool `TdsManager` pooling (`Reset` & `Ping` calling `try_revoke_if_idle`, separate MARS/non-MARS pools). | Slice 5 | `cargo nextest -p mssql-rs` + `cargo bclippy` |
+| **Slice 8** | `mssql-py-core` *(excluded crate)*: `mars_enabled` in `PreparedSqlConnection`/`PoolKey` + `AsyncPoolManager` MARS pooling + `pool/README.md`, multi-cursor sync (`py.detach()` GIL release) & async (`HashMap<CursorId, ActiveOperation>` + `JoinSet` close barrier). | Slice 5 | `.\scripts\bfmt.ps1`, `.\scripts\bclippy.ps1`, `cargo nextest`, `./dev/test-python.sh` |
+| **Slice 9** | `mssql-js`: `JsClientContext.mars_enabled`, NAPI `MarsRequest` + `Connection.create_request(&self)` + close revocation, TypeScript `SqlJsConnection.createRequest()` / `SqlJsRequest`. | Slice 5 | `yarn build && yarn buildapi && yarn test && yarn lint && yarn format:check` |
+| **Slice 10** | Hardening: `audit-test-honesty`, `variant-hunting`, finalize `docs/mars-design.md`, `docs/mars-test-plan.md` (100% matrix verified), `docs/protocols/spec-ambiguities.md`, consumer READMEs, full validation matrix. | Slices 6–9 | `.\scripts\bfmt.ps1`, `.\scripts\bclippy.ps1`, `cargo btest`, all consumer suites |
+

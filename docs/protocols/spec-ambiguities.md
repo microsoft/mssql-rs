@@ -26,6 +26,81 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
+| `MS-TDS` | `2.2.3.1.2` | `RESETCONNECTION` with cached idle MARS `[MC-SMP]` sessions | Pre-existing idle cached SMP sessions survive `RESETCONNECTION` carried on another SID and remain usable for concurrent requests without needing `FIN` |
+| `MS-TDS` | `2.2.5.3.2` / `2.2.6.9` | MARS `ALL_HEADERS` `OutstandingRequestCount` & error 3981 on `TM_COMMIT` | Send `OutstandingRequestCount = 1`; `TM_COMMIT` while another MARS session has a pending multi-packet result fails with error 3981 and terminates the server transaction (`@@TRANCOUNT = 0`) with a transaction-end `ENVCHANGE` |
+| `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | `NEWVALUE` is 0 bytes and `OLDVALUE` is the 8-byte LE ended transaction descriptor (matching the section table, not the contradictory prose note) |
+
+## MS-TDS 2.2.3.1.2 — `RESETCONNECTION` with cached idle MARS `[MC-SMP]` sessions
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.3.1.2` specifies that `RESETCONNECTION`
+resets session state on the physical connection before executing the carrying request, but does not
+state whether other idle logical `[MC-SMP]` sessions already open in a client's MARS session cache
+are torn down (`FIN`) by SQL Server or remain valid across the reset.
+
+**What really happens.** On live SQL Server 2025 (`17.0.4025.3`, LocalDB), after caching `>= 2`
+idle SMP sessions and sending a `RESETCONNECTION`-flagged batch on one SID, SQL Server restores
+login defaults (e.g. `tempdb` back to `master`) and keeps the remaining cached idle SMP sessions
+open and immediately usable for concurrent post-reset queries.
+
+**Resolution (what we do).** Keep idle clean `[MC-SMP]` sessions in `MarsSessionCache` across
+`RESETCONNECTION` (while clearing session-bound prepared handles, recovery delta state, and
+restoring login defaults in `SharedEnvState`), verifying quiescence (`active_requests == 0`) before
+arming the reset.
+
+**Authoritative source.** Empirical measurement on live SQL Server 2025 (`17.0.4025.3`).
+
+**Pinned by.** `mssql-tds/tests/test_mars_live.rs` +
+`live_mars_batch_env_copying_temp_table_error_3997_and_reset_cached_sessions`.
+
+## MS-TDS 2.2.5.3.2 / 2.2.6.9 — MARS `ALL_HEADERS` `OutstandingRequestCount` & error 3981
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.5.3.2` describes `OutstandingRequestCount` in
+the `ALL_HEADERS` transaction-descriptor header as `1` for non-MARS and the number of outstanding
+requests for MARS, without stating whether modern SQL Server requires a dynamic count or whether
+rejecting `TM_COMMIT` with error 3981 leaves the transaction active or ends it.
+
+**What really happens.** On live SQL Server 2025 (`17.0.4025.3`), sending
+`OutstandingRequestCount = 1` on every MARS batch/RPC (matching `Microsoft.Data.SqlClient` and
+`msodbcsql`) works for concurrent requests inside explicit transactions, and issuing `TM_COMMIT`
+while a sibling MARS session still has a pending multi-packet result fails with SQL Server error
+3981 (`class 16`), ends the transaction server-side (`@@TRANCOUNT = 0`), and emits a
+transaction-end `ENVCHANGE`.
+
+**Resolution (what we do).** Send `OutstandingRequestCount = 1` with the active connection-scoped
+`TransactionDescriptor` (synchronized under `txn_barrier`) and rely on server transaction-end
+`ENVCHANGE` tokens (types 9/10/12/17) to clear `TransactionState` so `has_active_transaction()`
+matches server `@@TRANCOUNT` even after error 3981.
+
+**Authoritative source.** Empirical measurement on live SQL Server 2025 (`17.0.4025.3`);
+`Microsoft.Data.SqlClient` (`TdsParser.cs`).
+
+**Pinned by.** `mssql-tds/tests/test_mars_live.rs` +
+`live_mars_shared_transaction_visibility_and_error_3981`.
+
+## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
+
+**What the spec says / leaves open.** The `ENVCHANGE` type table in `[MS-TDS] 2.2.7.9` specifies
+type 17 (`Transaction ended`) with `NEWVALUE` = `0` (empty `B_VARBYTE`) and `OLDVALUE` = 8-byte
+little-endian transaction descriptor — identical to types 9 (`CommitTransaction`), 10
+(`RollbackTransaction`), and 12 (`DefectTransaction`). However, an explanatory note later in the
+same section lists type 17 alongside types carrying `NEWVALUE`, contradicting the table.
+
+**What really happens.** SQL Server emits `NEWVALUE` as length `0` and `OLDVALUE` as the 8-byte
+little-endian descriptor of the transaction that ended. Every production reference driver parses
+type 17 identically to `CommitTransaction`/`RollbackTransaction`/`DefectTransaction`.
+
+**Resolution (what we do).** Parse `EnvChangeTokenSubType::TransactionEnded` (17) with empty
+`NEWVALUE` (returning `0`) and 8-byte LE `OLDVALUE`, and update the transaction descriptor to `0`
+(under MARS, via CAS matching `OLDVALUE` against the active descriptor).
+
+**Authoritative source.** `Microsoft.Data.SqlClient` (`TdsParser.cs` `ProcessEnvChange` case
+`TransactionEnded`), `microsoft/go-mssqldb` (`tds.go` `envTransactionEnded`), and `FreeTDS`
+(`token.c` `TDS_ENV_ENDTRANS`).
+
+**Pinned by.** `mssql-tds/src/token/parsers/envchange_parser.rs` +
+`test_parse_transaction_ended_fixed_bytes`, `test_parse_transaction_ended_rejects_nonempty_new_value`;
+`mssql-tds/src/connection/execution_context.rs` + `test_transaction_ended_env_change_clears_descriptor`;
+`mssql-tds/src/connection/mars.rs` + `transaction_state_cas_and_ambiguous_batch_begin`.
 
 ## Entry template
 

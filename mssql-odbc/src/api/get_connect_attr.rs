@@ -22,10 +22,10 @@ use crate::api::odbc_types::{
     SQL_ATTR_PACKET_SIZE, SQL_ATTR_TXN_ISOLATION, SQL_AUTOCOMMIT_OFF, SQL_AUTOCOMMIT_ON,
     SQL_CD_FALSE, SQL_CD_TRUE, SQL_COPT_SS_CLIENT_CONNECTION_ID,
     SQL_COPT_SS_DATACLASSIFICATION_VERSION, SQL_COPT_SS_ENCRYPT, SQL_COPT_SS_INTEGRATED_SECURITY,
-    SQL_COPT_SS_LONGASMAX, SQL_COPT_SS_MULTISUBNET_FAILOVER, SQL_COPT_SS_TNIR,
-    SQL_COPT_SS_TRUST_SERVER_CERTIFICATE, SQL_COPT_SS_TXN_ISOLATION, SQL_COPT_SS_WARN_ON_CP_ERROR,
-    SQL_EN_ON, SQL_ERROR, SQL_INVALID_HANDLE, SQL_SUCCESS, SQL_WARN_NO, SQL_WARN_YES, SqlHandle,
-    SqlInteger, SqlPointer, SqlReturn,
+    SQL_COPT_SS_LONGASMAX, SQL_COPT_SS_MARS_ENABLED, SQL_COPT_SS_MULTISUBNET_FAILOVER,
+    SQL_COPT_SS_TNIR, SQL_COPT_SS_TRUST_SERVER_CERTIFICATE, SQL_COPT_SS_TXN_ISOLATION,
+    SQL_COPT_SS_WARN_ON_CP_ERROR, SQL_EN_ON, SQL_ERROR, SQL_INVALID_HANDLE, SQL_SUCCESS,
+    SQL_WARN_NO, SQL_WARN_YES, SqlHandle, SqlInteger, SqlPointer, SqlReturn,
 };
 use crate::api::util::write_if_some;
 use crate::error::{free_errors, post_sql_error};
@@ -277,6 +277,7 @@ fn sql_get_connect_attr_w_safe(
         SQL_COPT_SS_ENCRYPT
         | SQL_COPT_SS_TRUST_SERVER_CERTIFICATE
         | SQL_COPT_SS_INTEGRATED_SECURITY
+        | SQL_COPT_SS_MARS_ENABLED
         | SQL_COPT_SS_MULTISUBNET_FAILOVER
         | SQL_COPT_SS_TNIR => {
             let settings = if state.connection_state == ConnectionState::Connected {
@@ -290,6 +291,7 @@ fn sql_get_connect_attr_w_safe(
                 SQL_COPT_SS_TRUST_SERVER_CERTIFICATE => {
                     settings.trust_server_certificate.unwrap_or(0)
                 }
+                SQL_COPT_SS_MARS_ENABLED => settings.mars_enabled.unwrap_or(0),
                 SQL_COPT_SS_MULTISUBNET_FAILOVER => match settings.multi_subnet_failover {
                     Some(value) => value,
                     None => match mssql_tds::connection::multi_subnet_failover::default_multi_subnet_failover() {
@@ -743,11 +745,8 @@ mod tests {
         assert_eq!(get, SQL_ERROR);
     }
 
-    /// `SQL_COPT_SS_MARS_ENABLED` (1224) is readable from msodbcsql, so a
-    /// caller probing for MARS must get `HYC00` here rather than `HY092`.
-    /// Contrast `query_timeout_is_write_only_on_a_connection`: msodbcsql's
-    /// recognized set is not the same for the set and get paths, so the lookup
-    /// is keyed by operation as well as scope.
+    /// `SQL_COPT_SS_BCP` (1219) is readable from msodbcsql, so a caller
+    /// probing it must get `HYC00` here rather than `HY092`.
     #[test]
     fn attribute_known_to_msodbcsql_reports_not_implemented() {
         let h = TestHandles::with_env_dbc();
@@ -755,7 +754,7 @@ mod tests {
         let get = unsafe {
             sql_get_connect_attr_w(
                 h.dbc,
-                1224,
+                1219,
                 &mut out as *mut u32 as SqlPointer,
                 0,
                 std::ptr::null_mut(),
@@ -929,6 +928,7 @@ mod tests {
         assert_eq!(get_u32(h.dbc, SQL_COPT_SS_ENCRYPT), SQL_EN_ON as u32);
         assert_eq!(get_u32(h.dbc, SQL_COPT_SS_TRUST_SERVER_CERTIFICATE), 0);
         assert_eq!(get_u32(h.dbc, SQL_COPT_SS_INTEGRATED_SECURITY), 0);
+        assert_eq!(get_u32(h.dbc, SQL_COPT_SS_MARS_ENABLED), 0);
         assert_eq!(get_u32(h.dbc, SQL_COPT_SS_MULTISUBNET_FAILOVER), 1);
         assert_eq!(get_u32(h.dbc, SQL_COPT_SS_TNIR), 0);
     }
@@ -944,11 +944,13 @@ mod tests {
                 trust_server_certificate: Some(1),
                 integrated_security: Some(1),
                 multi_subnet_failover: Some(1),
+                mars_enabled: Some(1),
                 long_as_max: None,
             });
             state.connection_state = ConnectionState::Connected;
         }
         assert_eq!(get_u32(h.dbc, SQL_COPT_SS_ENCRYPT), 0);
+        assert_eq!(get_u32(h.dbc, SQL_COPT_SS_MARS_ENABLED), 1);
         assert_eq!(get_u32(h.dbc, SQL_COPT_SS_MULTISUBNET_FAILOVER), 1);
         assert_eq!(get_u32(h.dbc, SQL_COPT_SS_TNIR), 0);
 

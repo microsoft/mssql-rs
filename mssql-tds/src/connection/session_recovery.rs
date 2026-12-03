@@ -286,11 +286,22 @@ impl SessionStateTable {
         Self::default()
     }
 
-    /// Update a session state entry from a SESSIONSTATE token.
+    /// Update a session state entry from a SESSIONSTATE token (`MS-TDS 2.2.7.21`).
     ///
-    /// Recoverability is evaluated on demand by [`is_session_recoverable`], so
-    /// this only stores the latest record for the state id.
+    /// Uses unsigned monotonic comparison per `state_id` so delayed tokens arriving
+    /// out of order across concurrent MARS sessions never overwrite newer state.
+    /// `SESSIONSTATE` sequence numbers increase monotonically toward the `u32::MAX`
+    /// permanent-disable sentinel and do not wrap.
     pub fn update_state(&mut self, state_id: u8, sequence: u32, recoverable: bool, data: Vec<u8>) {
+        if let Some(existing) = &self.delta[state_id as usize] {
+            if sequence < existing.sequence {
+                return;
+            }
+            // Equal sequence: keep non-recoverable if either report marked it non-recoverable.
+            if sequence == existing.sequence && !existing.recoverable && recoverable {
+                return;
+            }
+        }
         self.delta[state_id as usize] = Some(SessionStateRecord {
             recoverable,
             sequence,
@@ -1052,6 +1063,42 @@ mod tests {
         let record = ctx.session_state_table.delta[0].as_ref().unwrap();
         assert_eq!(record.sequence, 2);
         assert_eq!(record.data, vec![0xFF]);
+    }
+
+    #[test]
+    fn process_session_state_ignores_out_of_order_and_uses_unsigned_monotonic_order() {
+        let mut ctx = RecoveryContext::new();
+
+        // Advance state_id 0 to seq 10, then deliver stale seq 5 (MARS out-of-order).
+        let token10 = make_session_state_token(10, vec![make_entry(0, true, vec![0x0A])]);
+        ctx.process_session_state(&token10).unwrap();
+
+        let stale5 = make_session_state_token(5, vec![make_entry(0, true, vec![0x05])]);
+        ctx.process_session_state(&stale5).unwrap();
+        let record = ctx.session_state_table.delta[0].as_ref().unwrap();
+        assert_eq!(record.sequence, 10);
+        assert_eq!(record.data, vec![0x0A]);
+
+        // Gap >= 2^31 (seq 10 -> u32::MAX - 1): unsigned monotonic accepts it rather
+        // than rejecting it as wrapped negative (u32::MAX itself is the master-disable sentinel).
+        let high_seq = u32::MAX - 1;
+        let high_token = make_session_state_token(high_seq, vec![make_entry(0, true, vec![0xEE])]);
+        ctx.process_session_state(&high_token).unwrap();
+        let record = ctx.session_state_table.delta[0].as_ref().unwrap();
+        assert_eq!(record.sequence, high_seq);
+        assert_eq!(record.data, vec![0xEE]);
+
+        // Subsequent small sequence must NOT overwrite high_seq (no 32-bit wrap).
+        let wrapped = make_session_state_token(1, vec![make_entry(0, true, vec![0x01])]);
+        ctx.process_session_state(&wrapped).unwrap();
+        let record = ctx.session_state_table.delta[0].as_ref().unwrap();
+        assert_eq!(record.sequence, high_seq);
+        assert_eq!(record.data, vec![0xEE]);
+
+        // u32::MAX globally disables recovery per MS-TDS 2.2.7.21.
+        let disable = make_session_state_token(u32::MAX, vec![]);
+        ctx.process_session_state(&disable).unwrap();
+        assert!(ctx.session_state_table.master_recovery_disabled);
     }
 
     // ── Recovery eligibility tests ──

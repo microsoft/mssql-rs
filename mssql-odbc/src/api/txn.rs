@@ -31,7 +31,7 @@ use super::sqlstate::{
 use crate::error::{HasDiagnostics, free_errors, post_sql_error};
 use crate::handles::DbcHandle;
 use crate::handles::dbc::{ConnectionState, DbcState};
-use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireLease, WireOwner};
+use crate::handles::wire::{ClaimError, ClaimPolicy, LeaseReturn, WireLease, WireOwner};
 use crate::handles::{StmtHandle, handle_from_raw, process_is_shutting_down};
 
 /// Maps an ODBC `SQL_TXN_*` bit to the T-SQL clause msodbcsql emits for it
@@ -87,8 +87,60 @@ pub(super) fn claim_dbc_client(dbc: &DbcHandle, op: &str) -> Result<WireLease, S
         .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
     {
         Ok(lease) => Ok(lease),
+        Err(ClaimError::NeedsAsyncMars) => {
+            let Some(mars_handle) = state.wire.mars_handle() else {
+                post_diag(&mut state, claim_error_diag(ClaimError::NoClient));
+                return Err(SQL_ERROR);
+            };
+            drop(state);
+            let session = match dbc
+                .runtime
+                .block_on(mars_handle.acquire_session(true, None, None))
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    error!(%error, "{op}: async MARS session acquisition failed");
+                    if let Ok(mut state) = dbc.inner.lock() {
+                        post_tds_error(&mut state, &error, SQLSTATE_08S01);
+                    }
+                    return Err(SQL_ERROR);
+                }
+            };
+            let Ok(mut state) = dbc.inner.lock() else {
+                error!("{op}: dbc mutex poisoned after MARS acquire");
+                return Err(SQL_ERROR);
+            };
+            state
+                .wire
+                .register_async_mars_lease(WireOwner::Connection, session)
+                .map_err(|claim_error| {
+                    error!(?claim_error, "{op}: MARS lease registration failed");
+                    post_diag(&mut state, claim_error_diag(claim_error));
+                    SQL_ERROR
+                })
+        }
         Err(claim_error) => {
             error!(?claim_error, "{op}: connection is not available");
+            post_diag(&mut state, claim_error_diag(claim_error));
+            Err(SQL_ERROR)
+        }
+    }
+}
+
+fn claim_dbc_client_for_reset(dbc: &DbcHandle, op: &str) -> Result<WireLease, SqlReturn> {
+    let Ok(mut state) = dbc.inner.lock() else {
+        error!("{op}: dbc mutex poisoned");
+        return Err(SQL_ERROR);
+    };
+    if state.connection_state != ConnectionState::Connected {
+        error!("{op}: DBC is not connected");
+        post_diag(&mut state, ERR_CONNECTION_DOES_NOT_EXIST);
+        return Err(SQL_ERROR);
+    }
+    match state.wire.claim_for_reset() {
+        Ok(lease) => Ok(lease),
+        Err(claim_error) => {
+            error!(?claim_error, "{op}: connection is not available for reset");
             post_diag(&mut state, claim_error_diag(claim_error));
             Err(SQL_ERROR)
         }
@@ -627,11 +679,10 @@ pub(super) fn reset_connection(dbc: &DbcHandle, value: u64) -> SqlReturn {
         return fail_cursor_close(dbc, OP);
     }
 
-    // Claim the idle client: this rejects a busy connection (a reserved or
-    // checked-out wire) with ERR_CONNECTION_BUSY and a disconnected DBC with
-    // ERR_CONNECTION_DOES_NOT_EXIST (08003, D7). From here until
-    // `release_dbc_client` the DBC mutex is never taken again.
-    let mut client = match claim_dbc_client(dbc, OP) {
+    // Claim the quiescent primary client: this rejects a busy connection (any
+    // reserved or checked-out statement/MARS session) with ERR_CONNECTION_BUSY
+    // and a disconnected DBC with ERR_CONNECTION_DOES_NOT_EXIST (08003, D7).
+    let mut client = match claim_dbc_client_for_reset(dbc, OP) {
         Ok(c) => c,
         Err(ret) => return ret,
     };

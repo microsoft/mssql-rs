@@ -50,9 +50,12 @@ pub async fn connect(context: JsClientContext) -> napi::Result<Connection> {
     match tds_client {
         Ok(client) => {
             let collation = CollationMetadata::from(client.get_collation());
+            let mars_enabled = client.is_mars_enabled();
             let connection = Connection {
                 tds_client: Arc::new(Mutex::new(client)),
                 collation: Some(collation),
+                mars_enabled,
+                mars_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
             };
             Ok(connection)
         }

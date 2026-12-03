@@ -86,6 +86,16 @@ impl PacketStatus {
     pub fn is_ignore(&self) -> bool {
         self.0 & 0x02 != 0
     }
+
+    /// MS-TDS 2.2.3.1.2: RESETCONNECTION bit (0x08).
+    pub fn is_reset_connection(&self) -> bool {
+        self.0 & 0x08 != 0
+    }
+
+    /// MS-TDS 2.2.3.1.2: RESETCONNECTIONSKIPTRAN bit (0x10).
+    pub fn is_reset_connection_skip_tran(&self) -> bool {
+        self.0 & 0x10 != 0
+    }
 }
 
 /// TDS Packet Header
@@ -424,14 +434,35 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
     (auth_info, carries_session_state)
 }
 
+/// Parses the `MARS` (`0x04`) option from a client PRELOGIN packet body (`MS-TDS 2.2.6.5`).
+pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < packet_body.len() {
+        let token = packet_body[pos];
+        if token == 0xFF {
+            break;
+        }
+        if pos + 5 > packet_body.len() {
+            break;
+        }
+        let offset = u16::from_be_bytes([packet_body[pos + 1], packet_body[pos + 2]]) as usize;
+        let length = u16::from_be_bytes([packet_body[pos + 3], packet_body[pos + 4]]) as usize;
+        pos += 5;
+        if token == 0x04 && length >= 1 && offset < packet_body.len() {
+            return packet_body[offset] == 0x01;
+        }
+    }
+    false
+}
+
 /// Build a PreLogin response packet
 pub fn build_prelogin_response() -> BytesMut {
-    build_prelogin_response_with_options(false, false)
+    build_prelogin_response_full(false, false, false, 16)
 }
 
 /// Build a PreLogin response packet with optional encryption support
 pub fn build_prelogin_response_with_encryption(supports_encryption: bool) -> BytesMut {
-    build_prelogin_response_with_options(supports_encryption, false)
+    build_prelogin_response_full(supports_encryption, false, false, 16)
 }
 
 /// Build a PreLogin response packet with encryption and FedAuth support
@@ -439,100 +470,119 @@ pub fn build_prelogin_response_with_fedauth(
     supports_encryption: bool,
     supports_fedauth: bool,
 ) -> BytesMut {
-    build_prelogin_response_with_options(supports_encryption, supports_fedauth)
+    build_prelogin_response_full(supports_encryption, supports_fedauth, false, 16)
 }
 
-/// Build a PreLogin response packet with configurable options
-fn build_prelogin_response_with_options(
+/// Build a PreLogin response packet with configurable encryption, FedAuth, MARS, and version.
+pub fn build_prelogin_response_full(
     supports_encryption: bool,
     supports_fedauth: bool,
+    mars_enabled: bool,
+    major_version: u8,
 ) -> BytesMut {
     let mut response = BytesMut::new();
 
-    // PreLogin response with ENCRYPTION and optionally FEDAUTH
-    // Option tokens (PL_OPTION_TOKEN)
-    //
-    // Option directory format for each option:
-    // - 1 byte: Option token
-    // - 2 bytes: Offset (big-endian) from start of PreLogin data to option value
-    // - 2 bytes: Length (big-endian) of option value
+    // Option directory: VERSION (0x00), ENCRYPTION (0x01), MARS (0x04), optional FEDAUTH (0x06), TERMINATOR (0xFF).
+    let option_count: u16 = if supports_fedauth { 4 } else { 3 };
+    let data_start: u16 = option_count * 5 + 1;
+
+    // VERSION (0x00): 6 bytes
+    response.put_u8(0x00);
+    response.put_u16(data_start);
+    response.put_u16(6);
+
+    // ENCRYPTION (0x01): 1 byte
+    response.put_u8(0x01);
+    response.put_u16(data_start + 6);
+    response.put_u16(1);
+
+    // MARS (0x04): 1 byte (MS-TDS 2.2.6.5)
+    response.put_u8(0x04);
+    response.put_u16(data_start + 7);
+    response.put_u16(1);
 
     if supports_fedauth {
-        // With FEDAUTH: VERSION + ENCRYPTION + FEDAUTH + TERMINATOR
-        // Directory: 5 + 5 + 5 + 1 = 16 bytes
-        // VERSION data at offset 16, length 6
-        // ENCRYPTION data at offset 22, length 1
-        // FEDAUTH data at offset 23, length 1
+        // FEDAUTH (0x06): 1 byte
+        response.put_u8(0x06);
+        response.put_u16(data_start + 8);
+        response.put_u16(1);
+    }
 
-        // VERSION token (0x00)
-        response.put_u8(0x00); // VERSION
-        response.put_u16(0x0010); // Offset 16
-        response.put_u16(0x0006); // Length 6
+    // TERMINATOR (0xFF)
+    response.put_u8(0xFF);
 
-        // ENCRYPTION token (0x01)
-        response.put_u8(0x01); // ENCRYPTION
-        response.put_u16(0x0016); // Offset 22
-        response.put_u16(0x0001); // Length 1
+    // Version data: major.0.0.0 (6 bytes)
+    response.put_u8(major_version);
+    response.put_u8(0x00);
+    response.put_u16(0x0000);
+    response.put_u16(0x0000);
 
-        // FEDAUTH token (0x06)
-        response.put_u8(0x06); // FEDAUTH
-        response.put_u16(0x0017); // Offset 23
-        response.put_u16(0x0001); // Length 1
+    // ENCRYPTION data (1 byte)
+    response.put_u8(if supports_encryption { 0x01 } else { 0x02 });
 
-        // TERMINATOR (0xFF)
-        response.put_u8(0xFF);
+    // MARS data (1 byte): 0x01 = On, 0x00 = Off
+    response.put_u8(if mars_enabled { 0x01 } else { 0x00 });
 
-        // Version data: 16.0.0.0 (6 bytes)
-        response.put_u8(0x10); // Major version (16)
-        response.put_u8(0x00); // Minor version (0)
-        response.put_u16(0x0000); // Build number
-        response.put_u16(0x0000); // Sub-build number
-
-        // ENCRYPTION data (1 byte)
-        if supports_encryption {
-            response.put_u8(0x01); // ENCRYPT_ON
-        } else {
-            response.put_u8(0x02); // ENCRYPT_NOT_SUP
-        }
-
-        // FEDAUTH data (1 byte)
-        // 0x00 = FEDAUTH_OFF
-        // 0x01 = FEDAUTH_ON (FedAuth supported)
-        response.put_u8(0x01); // FEDAUTH_ON
-    } else {
-        // Without FEDAUTH: VERSION + ENCRYPTION + TERMINATOR
-        // Directory: 5 + 5 + 1 = 11 bytes
-        // VERSION data at offset 11, length 6
-        // ENCRYPTION data at offset 17, length 1
-
-        // VERSION token (0x00)
-        response.put_u8(0x00); // VERSION
-        response.put_u16(0x000B); // Offset 11
-        response.put_u16(0x0006); // Length 6
-
-        // ENCRYPTION token (0x01)
-        response.put_u8(0x01); // ENCRYPTION
-        response.put_u16(0x0011); // Offset 17
-        response.put_u16(0x0001); // Length 1
-
-        // TERMINATOR (0xFF)
-        response.put_u8(0xFF);
-
-        // Version data: 16.0.0.0 (6 bytes)
-        response.put_u8(0x10); // Major version (16)
-        response.put_u8(0x00); // Minor version (0)
-        response.put_u16(0x0000); // Build number
-        response.put_u16(0x0000); // Sub-build number
-
-        // ENCRYPTION data (1 byte)
-        if supports_encryption {
-            response.put_u8(0x01); // ENCRYPT_ON
-        } else {
-            response.put_u8(0x02); // ENCRYPT_NOT_SUP
-        }
+    if supports_fedauth {
+        response.put_u8(0x01);
     }
 
     wrap_in_packet(PacketType::TabularResult, response)
+}
+
+/// Build an `ENVCHANGE` type 18 (`ResetConnection`) acknowledgement token (`MS-TDS 2.2.7.9`).
+pub fn build_reset_connection_envchange_token() -> BytesMut {
+    let mut token = BytesMut::with_capacity(6);
+    token.put_u8(TokenType::EnvChange as u8);
+    token.put_u16_le(3); // Type (1) + NewValue len 0 (1) + OldValue len 0 (1)
+    token.put_u8(18); // ENVCHANGE type 18 = ResetConnection
+    token.put_u8(0); // NewValue = 0x00
+    token.put_u8(0); // OldValue = 0x00
+    token
+}
+
+/// Prepends an `ENVCHANGE` type 18 (`ResetConnection`) token to the first TDS
+/// `TabularResult` packet in `packets` (re-framing packet lengths if needed).
+pub fn prepend_reset_connection_ack(packets: BytesMut) -> BytesMut {
+    if packets.len() < PACKET_HEADER_SIZE {
+        return packets;
+    }
+    let env = build_reset_connection_envchange_token();
+    // Extract full TDS payload across all packets, prepend env token, and re-packetize.
+    let mut payload = BytesMut::with_capacity(env.len() + packets.len());
+    payload.extend_from_slice(&env);
+    let mut pos = 0usize;
+    while pos + PACKET_HEADER_SIZE <= packets.len() {
+        let len = u16::from_be_bytes([packets[pos + 2], packets[pos + 3]]) as usize;
+        if len < PACKET_HEADER_SIZE || pos + len > packets.len() {
+            return packets;
+        }
+        payload.extend_from_slice(&packets[pos + PACKET_HEADER_SIZE..pos + len]);
+        pos += len;
+    }
+
+    let max_payload = MAX_PACKET_SIZE - PACKET_HEADER_SIZE;
+    let mut out = BytesMut::with_capacity(payload.len() + PACKET_HEADER_SIZE * 2);
+    let mut offset = 0usize;
+    let mut packet_id: u8 = 1;
+    while offset < payload.len() {
+        let end = (offset + max_payload).min(payload.len());
+        let chunk = &payload[offset..end];
+        let is_last = end == payload.len();
+        let mut hdr = PacketHeader::new(
+            PacketType::TabularResult,
+            (PACKET_HEADER_SIZE + chunk.len()) as u16,
+            packet_id,
+        );
+        if !is_last {
+            hdr.status = PacketStatus::normal();
+        }
+        hdr.write(&mut out);
+        out.extend_from_slice(chunk);
+        offset = end;
+        packet_id = packet_id.wrapping_add(1);
+    }
+    out
 }
 
 /// Build a FeatureExtAck token for FedAuth acknowledgment
@@ -655,6 +705,11 @@ fn build_fedauth_info_token(sts_url: &str, spn: &str) -> BytesMut {
 
 /// Build a LoginAck token response with EnvChange for collation
 pub fn build_login_ack() -> BytesMut {
+    build_login_ack_with_version(0x74000004, 16)
+}
+
+/// Build a LoginAck token response with explicit TDS version and server major version.
+pub fn build_login_ack_with_version(tds_version: u32, server_major_version: u8) -> BytesMut {
     let mut token_data = BytesMut::new();
 
     // LoginAck token (0xAD)
@@ -667,8 +722,8 @@ pub fn build_login_ack() -> BytesMut {
     // Interface (SQL Server)
     token_data.put_u8(0x01);
 
-    // TDS version (7.4) - sent as big-endian (network byte order)
-    token_data.put_u32(0x74000004);
+    // TDS version - sent as big-endian (network byte order)
+    token_data.put_u32(tds_version);
 
     // Program name: "MockTdsServer"
     let prog_name = "MockTdsServer";
@@ -677,8 +732,8 @@ pub fn build_login_ack() -> BytesMut {
         token_data.put_u16_le(ch);
     }
 
-    // Server version (16.0.0.0)
-    token_data.put_u8(16); // Major
+    // Server version
+    token_data.put_u8(server_major_version); // Major
     token_data.put_u8(0); // Minor
     token_data.put_u16_le(0); // Build (little-endian)
 

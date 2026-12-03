@@ -11,6 +11,7 @@ use crate::connection::transport::parallel_connect::{
     AttemptError, MAX_PARALLEL_IPS, ParallelConnectResult, connect_with_keepalive,
     parallel_connect_resolving_with,
 };
+use crate::connection::transport::smp::{SmpSession, SmpSessionState};
 use crate::connection::transport::ssl_handler::SslHandler;
 use crate::connection_provider::tds_connection_provider::{
     Diagnosis, DiagnosticStop, PARSER_REGISTRY,
@@ -1271,13 +1272,53 @@ impl Stream for SharedStream {
     }
 }
 
-/// Writes the header-only TDS ATTENTION message through a cloned stream handle.
+/// Out-of-band handle for transmitting TDS `ATTENTION` while a parser future
+/// holds `&mut NetworkTransport`.
+#[derive(Clone)]
+enum AttentionSender {
+    Direct(SharedStream),
+    Smp(Arc<SmpSession>),
+}
+
+/// Heap-boxed SMP per-session transport state so `TransportIo` stays the same
+/// size as `SharedStream` and adds zero size overhead to non-MARS connections.
+struct SmpTransportIo {
+    session: Arc<SmpSession>,
+    /// Unread tail of an SMP `DATA` payload that did not fit in the
+    /// remaining space of `tds_read_buffer.working_buffer`.
+    pending: bytes::Bytes,
+    pending_offset: usize,
+    /// Optional one-shot hook fired synchronously when a TDS packet carrying
+    /// `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`.
+    on_reset_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Backing I/O for [`NetworkTransport`]: either a direct physical stream or a
+/// multiplexed `[MC-SMP]` session.
+enum TransportIo {
+    Direct(SharedStream),
+    Smp(Box<SmpTransportIo>),
+}
+
+/// Immutable per-connection transport metadata needed to build a fresh
+/// [`NetworkTransport`] around a new or cached [`SmpSession`].
+#[derive(Debug, Clone)]
+pub(crate) struct SmpTransportTemplate {
+    pub(crate) encryption: Option<NegotiatedEncryptionSetting>,
+    pub(crate) packet_size: u32,
+    pub(crate) encryption_setting: EncryptionSetting,
+    pub(crate) use_tds74_tls_wrapping: bool,
+    pub(crate) column_encryption_supported: bool,
+    pub(crate) data_classification_version: Option<DataClassificationVersion>,
+}
+
+/// Writes the header-only TDS ATTENTION message through a cloned stream or SMP session handle.
 ///
 /// Keeping this independent of `NetworkTransport` allows it to run while the
 /// interrupted parser future still borrows the transport. It deliberately
 /// bypasses request reset bookkeeping: ATTENTION terminates a request already
 /// on the wire and must not consume a reset intended for the next request.
-async fn send_attention_packet(mut stream: SharedStream) -> TdsResult<()> {
+async fn send_attention_packet(sender: AttentionSender, deadline: Instant) -> TdsResult<()> {
     let mut packet = Vec::with_capacity(PacketWriter::PACKET_HEADER_SIZE);
     PacketWriter::build_header(
         &mut packet,
@@ -1288,8 +1329,13 @@ async fn send_attention_packet(mut stream: SharedStream) -> TdsResult<()> {
         false,
         ResetConnectionMode::None,
     )?;
-    stream.write_all(&packet).await?;
-    Ok(())
+    match sender {
+        AttentionSender::Direct(mut stream) => {
+            stream.write_all(&packet).await?;
+            Ok(())
+        }
+        AttentionSender::Smp(session) => session.send_data(&packet, Some(deadline), None).await,
+    }
 }
 
 /// Sends ATTENTION and drives the same parser future to its next typed boundary.
@@ -1297,14 +1343,14 @@ async fn send_attention_packet(mut stream: SharedStream) -> TdsResult<()> {
 /// Both steps share one deadline so neither a blocked write nor an incomplete
 /// token can make cancellation hang indefinitely.
 async fn send_attention_and_complete_read<F, T>(
-    stream: SharedStream,
+    sender: AttentionSender,
     deadline: Instant,
     read: Pin<&mut F>,
 ) -> TdsResult<T>
 where
     F: Future<Output = TdsResult<T>>,
 {
-    timeout_at(deadline, send_attention_packet(stream))
+    timeout_at(deadline, send_attention_packet(sender, deadline))
         .await
         .map_err(|_| {
             TimeoutError(TimeoutErrorType::String(
@@ -1328,7 +1374,7 @@ async fn read_to_attention_boundary<F, T>(
     mut read: Pin<&mut F>,
     remaining_request_timeout: Option<Duration>,
     cancel_handle: Option<&CancelHandle>,
-    attention_stream: Option<SharedStream>,
+    attention_stream: Option<AttentionSender>,
     already_dead: bool,
 ) -> InterruptibleRead<T>
 where
@@ -1405,8 +1451,8 @@ struct AttentionDrainContext {
 pub(crate) struct NetworkTransport {
     encryption: Option<NegotiatedEncryptionSetting>,
     packet_size: u32,
-    stream: Option<SharedStream>,
-    ssl_handler: SslHandler,
+    stream: Option<TransportIo>,
+    ssl_handler: Option<Box<SslHandler>>,
     encryption_setting: EncryptionSetting,
     tds_read_buffer: TdsReadBuffer,
     use_tds74_tls_wrapping: bool,
@@ -1476,18 +1522,57 @@ impl NetworkReader for NetworkTransport {
 #[async_trait]
 impl NetworkWriter for NetworkTransport {
     async fn send(&mut self, data: &[u8]) -> TdsResult<()> {
-        let stream = self.stream.as_mut().ok_or_else(|| {
+        let io = self.stream.as_mut().ok_or_else(|| {
             crate::error::Error::ConnectionClosed(
                 "Cannot send: connection has been closed".to_string(),
             )
         })?;
-        if let Err(e) = stream.write_all(data).await {
-            // A write failure means the socket is broken; record it so the cached
-            // liveness check reports the connection as dead.
-            self.known_dead = true;
-            return Err(e.into());
+        match io {
+            TransportIo::Direct(stream) => {
+                if let Err(e) = stream.write_all(data).await {
+                    // A write failure means the socket is broken; record it so the cached
+                    // liveness check reports the connection as dead.
+                    self.known_dead = true;
+                    return Err(e.into());
+                }
+                Ok(())
+            }
+            TransportIo::Smp(smp) => {
+                let SmpTransportIo {
+                    session,
+                    on_reset_enqueued,
+                    ..
+                } = smp.as_mut();
+                let carries_reset = data.len() >= 2
+                    && (data[1]
+                        & (PacketStatusFlags::ResetConnection as u8
+                            | PacketStatusFlags::ResetConnectionSkipTran as u8))
+                        != 0;
+                let hook = if carries_reset {
+                    on_reset_enqueued.clone()
+                } else {
+                    None
+                };
+                let reset_dispatched = &mut self.reset_dispatched;
+                let res = session
+                    .send_data_with_hook(data, None, None, || {
+                        if carries_reset {
+                            *reset_dispatched = true;
+                            if let Some(cb) = &hook {
+                                cb();
+                            }
+                        }
+                    })
+                    .await;
+                if let Err(err) = res {
+                    if session.is_dead() {
+                        self.known_dead = true;
+                    }
+                    return Err(err);
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     fn packet_size(&self) -> u32 {
@@ -1523,7 +1608,10 @@ impl NetworkWriter for NetworkTransport {
         // stream; the call forwards through `Box<dyn Stream>` to the TLS
         // engine, which returns its `tls-unique` token (Windows Schannel-direct
         // only today). Plaintext / unencrypted connections return `None`.
-        self.stream.as_ref()?.channel_binding_token()
+        match self.stream.as_ref()? {
+            TransportIo::Direct(stream) => stream.channel_binding_token(),
+            TransportIo::Smp(_) => None,
+        }
     }
 }
 
@@ -1537,8 +1625,8 @@ impl NetworkTransport {
     ) -> Self {
         Self {
             encryption: None,
-            stream: Some(SharedStream::new(stream)),
-            ssl_handler,
+            stream: Some(TransportIo::Direct(SharedStream::new(stream))),
+            ssl_handler: Some(Box::new(ssl_handler)),
             packet_size,
             encryption_setting,
             tds_read_buffer: TdsReadBuffer::new(packet_size as usize),
@@ -1551,6 +1639,125 @@ impl NetworkTransport {
             column_encryption_supported: false,
             data_classification_version: None,
             attention_settlement: None,
+        }
+    }
+
+    /// Captures the negotiated transport metadata needed to create sibling
+    /// [`NetworkTransport`] instances over `[MC-SMP]` sessions.
+    pub(crate) fn smp_transport_template(&self) -> SmpTransportTemplate {
+        SmpTransportTemplate {
+            encryption: self.encryption,
+            packet_size: self.packet_size,
+            encryption_setting: self.encryption_setting,
+            use_tds74_tls_wrapping: self.use_tds74_tls_wrapping,
+            column_encryption_supported: self.column_encryption_supported,
+            data_classification_version: self.data_classification_version,
+        }
+    }
+
+    /// Extracts the raw post-login [`Stream`] so [`SmpMultiplexer`](crate::connection::transport::smp::SmpMultiplexer)
+    /// can take exclusive ownership of it when activating MARS.
+    pub(crate) fn take_raw_stream(&mut self) -> TdsResult<Box<dyn Stream>> {
+        match self.stream.take() {
+            Some(TransportIo::Direct(shared)) => shared.into_inner(),
+            Some(TransportIo::Smp(_)) => Err(crate::error::Error::ImplementationError(
+                "Cannot extract raw stream: transport is already in SMP mode".to_string(),
+            )),
+            None => Err(crate::error::Error::ConnectionClosed(
+                "Cannot activate SMP: transport stream is closed".to_string(),
+            )),
+        }
+    }
+
+    /// Wraps a logical [`SmpSession`] into a [`NetworkTransport`] sharing the
+    /// connection's negotiated settings.
+    pub(crate) fn from_smp_session(session: SmpSession, template: &SmpTransportTemplate) -> Self {
+        debug!(
+            sid = session.sid(),
+            "Created NetworkTransport over SMP session"
+        );
+        Self {
+            encryption: template.encryption,
+            stream: Some(TransportIo::Smp(Box::new(SmpTransportIo {
+                session: Arc::new(session),
+                pending: bytes::Bytes::new(),
+                pending_offset: 0,
+                on_reset_enqueued: None,
+            }))),
+            ssl_handler: None,
+            packet_size: template.packet_size,
+            encryption_setting: template.encryption_setting,
+            tds_read_buffer: TdsReadBuffer::new(template.packet_size as usize),
+            use_tds74_tls_wrapping: template.use_tds74_tls_wrapping,
+            extractable_stream_handle: None,
+            pending_reset: ResetConnectionMode::None,
+            reset_dispatched: false,
+            known_dead: false,
+            nbc_bitmap_scratch: None,
+            column_encryption_supported: template.column_encryption_supported,
+            data_classification_version: template.data_classification_version,
+            attention_settlement: None,
+        }
+    }
+
+    /// Builds a parked [`NetworkTransport`] carrying negotiated metadata without
+    /// an active stream, used by the primary MARS [`TdsClient`] while idle so
+    /// cached `[MC-SMP]` sessions remain in [`MarsSessionCache`].
+    pub(crate) fn from_smp_template_parked(template: &SmpTransportTemplate) -> Self {
+        Self {
+            encryption: template.encryption,
+            stream: None,
+            ssl_handler: None,
+            packet_size: template.packet_size,
+            encryption_setting: template.encryption_setting,
+            tds_read_buffer: TdsReadBuffer::new(template.packet_size as usize),
+            use_tds74_tls_wrapping: template.use_tds74_tls_wrapping,
+            extractable_stream_handle: None,
+            pending_reset: ResetConnectionMode::None,
+            reset_dispatched: false,
+            known_dead: false,
+            nbc_bitmap_scratch: None,
+            column_encryption_supported: template.column_encryption_supported,
+            data_classification_version: template.data_classification_version,
+            attention_settlement: None,
+        }
+    }
+
+    /// Installs a hook called immediately when an SMP packet carrying
+    /// `RESETCONNECTION`/`RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`.
+    pub(crate) fn set_on_reset_enqueued(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.on_reset_enqueued = hook;
+        }
+    }
+
+    /// Returns `true` when this SMP-backed transport is healthy and has no
+    /// unread/pending bytes or unsettled attention state, so it can safely be
+    /// returned to the MARS session cache.
+    pub(crate) fn is_smp_clean(&self) -> bool {
+        if self.known_dead || self.attention_settlement.is_some() {
+            return false;
+        }
+        if self.tds_read_buffer.get_remaining_byte_count() > 0
+            || self.tds_read_buffer.pending_bytes > 0
+        {
+            return false;
+        }
+        match self.stream.as_ref() {
+            Some(TransportIo::Smp(smp)) => {
+                !smp.session.is_dead()
+                    && smp.session.state() == SmpSessionState::Established
+                    && smp.pending_offset >= smp.pending.len()
+            }
+            _ => false,
+        }
+    }
+
+    /// Clones the out-of-band attention sender handle (Direct stream or SMP session).
+    fn attention_sender(&self) -> Option<AttentionSender> {
+        match self.stream.as_ref()? {
+            TransportIo::Direct(shared) => Some(AttentionSender::Direct(shared.clone())),
+            TransportIo::Smp(smp) => Some(AttentionSender::Smp(Arc::clone(&smp.session))),
         }
     }
 
@@ -1571,11 +1778,14 @@ impl NetworkTransport {
 
     async fn enable_ssl_internal(&mut self) -> TdsResult<()> {
         // Take ownership of the stream temporarily
-        let base_stream = self
-            .stream
-            .take()
-            .expect("Stream already taken")
-            .into_inner()?;
+        let base_stream = match self.stream.take() {
+            Some(TransportIo::Direct(shared)) => shared.into_inner()?,
+            _ => {
+                return Err(crate::error::Error::ImplementationError(
+                    "enable_ssl called without a direct stream".to_string(),
+                ));
+            }
+        };
 
         // For TDS 7.4, wrap the stream in TlsOverTdsStream before TLS handshake
         // This is required because TLS packets must be framed within TDS packets during the handshake
@@ -1613,27 +1823,30 @@ impl NetworkTransport {
         let negotiated = self
             .encryption
             .unwrap_or(NegotiatedEncryptionSetting::Mandatory);
-        let encrypted_stream = self
-            .ssl_handler
+        let ssl_handler = self.ssl_handler.as_ref().ok_or_else(|| {
+            crate::error::Error::ImplementationError(
+                "enable_ssl called on transport without SslHandler".to_string(),
+            )
+        })?;
+        let encrypted_stream = ssl_handler
             .enable_ssl_async(Box::new(extractable_stream), negotiated)
             .await?;
 
         // Put back the encrypted stream
-        self.stream = Some(SharedStream::new(encrypted_stream));
+        self.stream = Some(TransportIo::Direct(SharedStream::new(encrypted_stream)));
         Ok(())
     }
 
     async fn disable_ssl_internal(&mut self) -> TdsResult<()> {
         // Take the current encrypted TLS stream
-        let encrypted_stream = self
-            .stream
-            .take()
-            .ok_or_else(|| {
-                crate::error::Error::ImplementationError(
-                    "disable_ssl called but stream is not available".to_string(),
-                )
-            })?
-            .into_inner()?;
+        let encrypted_stream = match self.stream.take() {
+            Some(TransportIo::Direct(shared)) => shared.into_inner()?,
+            _ => {
+                return Err(crate::error::Error::ImplementationError(
+                    "disable_ssl called but direct stream is not available".to_string(),
+                ));
+            }
+        };
 
         // Extract the underlying stream from the ExtractableStream wrapper.
         // We use mem::forget on the TLS stream to avoid sending TLS close_notify,
@@ -1666,13 +1879,19 @@ impl NetworkTransport {
             })?;
 
         info!("Successfully disabled TLS, reverting to unencrypted stream");
-        self.stream = Some(SharedStream::new(base_stream));
+        self.stream = Some(TransportIo::Direct(SharedStream::new(base_stream)));
         Ok(())
     }
 
     pub(crate) async fn close_transport(&mut self) -> TdsResult<()> {
-        if let Some(stream) = self.stream.as_mut() {
-            stream.shutdown().await?;
+        match self.stream.as_mut() {
+            Some(TransportIo::Direct(stream)) => {
+                stream.shutdown().await?;
+            }
+            Some(TransportIo::Smp(smp)) => {
+                smp.session.close().await?;
+            }
+            None => {}
         }
         // Drop the stream and record the closed state. `connection_known_dead()`
         // surfaces this to connection pools so they don't reuse a closed
@@ -1684,7 +1903,7 @@ impl NetworkTransport {
     }
 
     pub(crate) fn abort_transport(&mut self) {
-        if let Some(stream) = &mut self.stream {
+        if let Some(TransportIo::Direct(stream)) = &mut self.stream {
             stream.abort();
         }
         self.stream = None;
@@ -2148,37 +2367,82 @@ impl NetworkTransport {
                 return Ok(Some(packet_size));
             }
 
-            let stream = self.stream.as_mut().ok_or_else(|| {
+            let io = self.stream.as_mut().ok_or_else(|| {
                 crate::error::Error::ConnectionClosed(
                     "Cannot read TDS packet: connection has been closed".to_string(),
                 )
             })?;
-            let mut read_buffer = ReadBuf::new(
-                &mut self.tds_read_buffer.working_buffer[base_offset + bytes_available..],
-            );
-            match Pin::new(stream).poll_read(context, &mut read_buffer) {
-                Poll::Pending => {
-                    self.park_partial_packet(base_offset, bytes_available);
-                    return Ok(None);
-                }
-                Poll::Ready(Err(error)) => {
-                    self.known_dead = true;
-                    return Err(error.into());
-                }
-                Poll::Ready(Ok(())) => {
-                    let bytes_read = read_buffer.filled().len();
-                    if bytes_read == 0 {
-                        self.known_dead = true;
-                        let section = if bytes_available < PacketWriter::PACKET_HEADER_SIZE {
-                            "header"
-                        } else {
-                            "payload"
-                        };
-                        return Err(crate::error::Error::ConnectionClosed(format!(
-                            "Connection closed by server while reading TDS packet {section}"
-                        )));
+            let dst = &mut self.tds_read_buffer.working_buffer[base_offset + bytes_available..];
+            match io {
+                TransportIo::Direct(stream) => {
+                    let mut read_buffer = ReadBuf::new(dst);
+                    match Pin::new(stream).poll_read(context, &mut read_buffer) {
+                        Poll::Pending => {
+                            self.park_partial_packet(base_offset, bytes_available);
+                            return Ok(None);
+                        }
+                        Poll::Ready(Err(error)) => {
+                            self.known_dead = true;
+                            return Err(error.into());
+                        }
+                        Poll::Ready(Ok(())) => {
+                            let bytes_read = read_buffer.filled().len();
+                            if bytes_read == 0 {
+                                self.known_dead = true;
+                                let section = if bytes_available < PacketWriter::PACKET_HEADER_SIZE
+                                {
+                                    "header"
+                                } else {
+                                    "payload"
+                                };
+                                return Err(crate::error::Error::ConnectionClosed(format!(
+                                    "Connection closed by server while reading TDS packet {section}"
+                                )));
+                            }
+                            bytes_available += bytes_read;
+                        }
                     }
-                    bytes_available += bytes_read;
+                }
+                TransportIo::Smp(smp) => {
+                    let SmpTransportIo {
+                        session,
+                        pending,
+                        pending_offset,
+                        ..
+                    } = smp.as_mut();
+                    if *pending_offset < pending.len() {
+                        let take = (pending.len() - *pending_offset).min(dst.len());
+                        dst[..take]
+                            .copy_from_slice(&pending[*pending_offset..*pending_offset + take]);
+                        *pending_offset += take;
+                        if *pending_offset >= pending.len() {
+                            *pending = bytes::Bytes::new();
+                            *pending_offset = 0;
+                        }
+                        bytes_available += take;
+                        continue;
+                    }
+                    match session.try_recv_data() {
+                        Ok(Some(chunk)) => {
+                            let take = chunk.len().min(dst.len());
+                            dst[..take].copy_from_slice(&chunk[..take]);
+                            if take < chunk.len() {
+                                *pending = chunk;
+                                *pending_offset = take;
+                            }
+                            bytes_available += take;
+                        }
+                        Ok(None) => {
+                            self.park_partial_packet(base_offset, bytes_available);
+                            return Ok(None);
+                        }
+                        Err(error) => {
+                            if session.is_dead() {
+                                self.known_dead = true;
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
             }
         }
@@ -2195,19 +2459,60 @@ impl NetworkTransport {
                 return Ok(packet_size);
             }
 
-            let stream = self.stream.as_mut().ok_or_else(|| {
+            let io = self.stream.as_mut().ok_or_else(|| {
                 crate::error::Error::ConnectionClosed(
                     "Cannot read TDS packet: connection has been closed".to_string(),
                 )
             })?;
-            let bytes_read = match stream
-                .read(&mut self.tds_read_buffer.working_buffer[base_offset + bytes_available..])
-                .await
-            {
-                Ok(bytes_read) => bytes_read,
-                Err(error) => {
-                    self.known_dead = true;
-                    return Err(error.into());
+            let dst = &mut self.tds_read_buffer.working_buffer[base_offset + bytes_available..];
+            let bytes_read = match io {
+                TransportIo::Direct(stream) => match stream.read(dst).await {
+                    Ok(bytes_read) => bytes_read,
+                    Err(error) => {
+                        self.known_dead = true;
+                        return Err(error.into());
+                    }
+                },
+                TransportIo::Smp(smp) => {
+                    let SmpTransportIo {
+                        session,
+                        pending,
+                        pending_offset,
+                        ..
+                    } = smp.as_mut();
+                    if *pending_offset < pending.len() {
+                        let take = (pending.len() - *pending_offset).min(dst.len());
+                        dst[..take]
+                            .copy_from_slice(&pending[*pending_offset..*pending_offset + take]);
+                        *pending_offset += take;
+                        if *pending_offset >= pending.len() {
+                            *pending = bytes::Bytes::new();
+                            *pending_offset = 0;
+                        }
+                        take
+                    } else {
+                        match session.recv_data().await {
+                            Ok(Some(chunk)) => {
+                                let take = chunk.len().min(dst.len());
+                                dst[..take].copy_from_slice(&chunk[..take]);
+                                if take < chunk.len() {
+                                    *pending = chunk;
+                                    *pending_offset = take;
+                                }
+                                take
+                            }
+                            Ok(None) => {
+                                // Clean server FIN before TDS packet completed.
+                                0
+                            }
+                            Err(error) => {
+                                if session.is_dead() {
+                                    self.known_dead = true;
+                                }
+                                return Err(error);
+                            }
+                        }
+                    }
                 }
             };
             if bytes_read == 0 {
@@ -3354,7 +3659,7 @@ impl NetworkTransport {
             self.tds_read_buffer.consume_bytes(consumed)?;
             return Ok(token);
         }
-        let attention_stream = self.stream.as_ref().cloned();
+        let attention_stream = self.attention_sender();
         let already_dead = self.known_dead;
         let outcome = {
             let mut read = std::pin::pin!(receive_token_internal(self, &*PARSER_REGISTRY, context));
@@ -3430,7 +3735,7 @@ impl NetworkTransport {
         {
             return Ok(None);
         }
-        let attention_stream = self.stream.as_ref().cloned();
+        let attention_stream = self.attention_sender();
         let already_dead = self.known_dead;
         let outcome = {
             let mut read = std::pin::pin!(receive_data_classification_internal(self, version));
@@ -3495,7 +3800,7 @@ impl NetworkTransport {
         // these two points: an early return would drop the cached bitmap and
         // silently cost an allocation on every subsequent row.
         self.attention_settlement = None;
-        let attention_stream = self.stream.as_ref().cloned();
+        let attention_stream = self.attention_sender();
         let already_dead = self.known_dead;
         let mut nbc_bitmap_scratch = self.nbc_bitmap_scratch.take();
         let outcome = {
@@ -3555,7 +3860,7 @@ impl NetworkTransport {
         // Same take/restore as `receive_row_into`: unconditional restore, no `?`
         // between the two points.
         self.attention_settlement = None;
-        let attention_stream = self.stream.as_ref().cloned();
+        let attention_stream = self.attention_sender();
         let already_dead = self.known_dead;
         let mut nbc_bitmap_scratch = self.nbc_bitmap_scratch.take();
         let outcome = {
@@ -3622,7 +3927,7 @@ impl NetworkTransport {
         W: RowWriter + Send + ?Sized,
     {
         self.attention_settlement = None;
-        let attention_stream = self.stream.as_ref().cloned();
+        let attention_stream = self.attention_sender();
         let already_dead = self.known_dead;
         let drain_context = ParserContext::ColumnMetadata(Arc::clone(&pause_state.metadata), None);
         let outcome = {
@@ -3680,7 +3985,7 @@ impl NetworkTransport {
         out: &mut [u8],
     ) -> TdsResult<usize> {
         self.attention_settlement = None;
-        let attention_stream = self.stream.as_ref().cloned();
+        let attention_stream = self.attention_sender();
         let already_dead = self.known_dead;
         let drain_context =
             ParserContext::ColumnMetadata(Arc::clone(&plp_state.row_pause_state.metadata), None);
@@ -3858,16 +4163,7 @@ impl crate::connection::transport::tds_transport::TdsTransport for NetworkTransp
     }
 
     async fn close_transport(&mut self) -> TdsResult<()> {
-        if let Some(stream) = self.stream.as_mut() {
-            stream.shutdown().await?;
-        }
-        // Drop the stream and record the closed state. `connection_known_dead()`
-        // surfaces this to connection pools so they don't reuse a closed
-        // connection; the live `is_connection_dead()` poll also reports dead
-        // once the stream is gone.
-        self.stream = None;
-        self.known_dead = true;
-        Ok(())
+        Self::close_transport(self).await
     }
 
     fn abort_transport(&mut self) {
@@ -3909,7 +4205,9 @@ impl crate::connection::transport::tds_transport::TdsTransport for NetworkTransp
 
     fn is_connection_dead(&self) -> bool {
         match &self.stream {
-            Some(stream) => stream.is_connection_dead(),
+            Some(TransportIo::Direct(stream)) => stream.is_connection_dead(),
+            // Driver-published cached liveness only: never peek/read on an SMP socket.
+            Some(TransportIo::Smp(smp)) => self.known_dead || smp.session.is_dead(),
             None => true,
         }
     }
@@ -3965,15 +4263,17 @@ pub(crate) mod tests {
             let (stream, mut peer) = duplex(16);
             let mut transport = build_duplex_transport(stream);
             let events = Arc::new(Mutex::new([false; 5]));
-            let underlying = transport.stream.take().unwrap().into_inner().unwrap();
-            transport.stream = Some(SharedStream::new(Box::new(HookTrackingStream {
-                inner: underlying,
-                events: Arc::clone(&events),
-            })));
+            let underlying = transport.take_raw_stream().unwrap();
+            transport.stream = Some(TransportIo::Direct(SharedStream::new(Box::new(
+                HookTrackingStream {
+                    inner: underlying,
+                    events: Arc::clone(&events),
+                },
+            ))));
             if with_extraction_handle {
-                let underlying = transport.stream.take().unwrap().into_inner().unwrap();
+                let underlying = transport.take_raw_stream().unwrap();
                 let (handle, wrapper) = ExtractableStreamHandle::new(underlying);
-                transport.stream = Some(SharedStream::new(Box::new(wrapper)));
+                transport.stream = Some(TransportIo::Direct(SharedStream::new(Box::new(wrapper))));
                 transport.extractable_stream_handle = Some(handle);
             }
             assert!(transport.stream.is_some());

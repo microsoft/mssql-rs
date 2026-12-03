@@ -1,0 +1,545 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Live SQL Server MARS (`[MC-SMP]`) integration tests (Slices 3–5).
+//!
+//! Connects via TCP + SQL auth when `SQL_PASSWORD` (or `/tmp/password`) is configured,
+//! or falls back on Windows to `(localdb)\MSSQLLocalDB` with Windows SSPI integrated
+//! auth when `MARS_LIVE_DATASOURCE` is set or `SQL_PASSWORD` is absent.
+
+#[cfg(test)]
+mod common;
+
+#[cfg(test)]
+mod mars_live_tests {
+    use crate::common::{build_tcp_datasource, create_context, init_tracing};
+    use mssql_tds::connection::bulk_copy::{BulkCopy, BulkLoadRow};
+    use mssql_tds::connection::client_context::{ClientContext, TdsAuthenticationMethod};
+    use mssql_tds::connection::tds_client::{
+        PreparedStatement, ResultSet, StatementResult, StreamedParamStatus, TdsClient,
+    };
+    use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+    use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+    use mssql_tds::datatypes::column_values::ColumnValues;
+    use mssql_tds::datatypes::sqltypes::SqlType;
+    use mssql_tds::error::Error;
+    use mssql_tds::message::parameters::rpc_parameters::{
+        RpcParameter, StatusFlags, StreamedSqlType,
+    };
+    use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+
+    #[ctor::ctor]
+    fn init() {
+        init_tracing();
+    }
+
+    async fn connect_mars(
+        encryption_mode: EncryptionSetting,
+    ) -> mssql_tds::core::TdsResult<TdsClient> {
+        let provider = TdsConnectionProvider {};
+        if let Ok(ds) = std::env::var("MARS_LIVE_DATASOURCE") {
+            let mut ctx = ClientContext::default();
+            ctx.database = "master".to_string();
+            ctx.tds_authentication_method = TdsAuthenticationMethod::SSPI;
+            ctx.encryption_options = EncryptionOptions {
+                mode: encryption_mode,
+                trust_server_certificate: true,
+                host_name_in_cert: None,
+                server_certificate: None,
+            };
+            ctx.mars_enabled = true;
+            return provider.create_client(ctx, &ds, None).await;
+        }
+        let has_sql_password =
+            std::env::var("SQL_PASSWORD").is_ok() || std::path::Path::new("/tmp/password").exists();
+        if has_sql_password {
+            let mut ctx = create_context();
+            ctx.mars_enabled = true;
+            ctx.encryption_options.mode = encryption_mode;
+            return provider
+                .create_client(ctx, &build_tcp_datasource(), None)
+                .await;
+        }
+        #[cfg(windows)]
+        {
+            let mut ctx = ClientContext::default();
+            ctx.database = "master".to_string();
+            ctx.tds_authentication_method = TdsAuthenticationMethod::SSPI;
+            ctx.encryption_options = EncryptionOptions {
+                mode: EncryptionSetting::PreferOff,
+                trust_server_certificate: true,
+                host_name_in_cert: None,
+                server_certificate: None,
+            };
+            ctx.mars_enabled = true;
+            provider
+                .create_client(ctx, r"(localdb)\MSSQLLocalDB", None)
+                .await
+        }
+        #[cfg(not(windows))]
+        {
+            let mut ctx = create_context();
+            ctx.mars_enabled = true;
+            ctx.encryption_options.mode = encryption_mode;
+            provider
+                .create_client(ctx, &build_tcp_datasource(), None)
+                .await
+        }
+    }
+
+    fn expect_int(row: &[ColumnValues]) -> i32 {
+        match row.first() {
+            Some(ColumnValues::Int(v)) => *v,
+            other => panic!("expected Int, got {other:?}"),
+        }
+    }
+
+    fn expect_str(row: &[ColumnValues], idx: usize) -> String {
+        match row.get(idx) {
+            Some(ColumnValues::String(s)) => s.to_utf8_string(),
+            other => panic!("expected String at col {idx}, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn live_mars_concurrent_interleaved_selects_and_large_window()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = connect_mars(EncryptionSetting::On).await?;
+        assert!(client.is_mars_enabled());
+
+        let mut r1 = client.create_request()?;
+        let mut r2 = client.create_request()?;
+
+        // Large multi-packet results (> 4 SMP frames each) exercise sliding window + delayed ACK.
+        let sql1 = "SELECT TOP (200) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'A', 500) AS pad \
+                    FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+        let sql2 = "SELECT TOP (200) CAST(1000 + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS INT) AS n, REPLICATE(N'B', 500) AS pad \
+                    FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+
+        assert_eq!(
+            r1.execute(sql1.to_string(), ()).await?,
+            StatementResult::Rows
+        );
+        assert_eq!(
+            r2.execute(sql2.to_string(), ()).await?,
+            StatementResult::Rows
+        );
+
+        for i in 1..=200 {
+            let row1 = r1.next_row().await?.expect("row1");
+            let row2 = r2.next_row().await?.expect("row2");
+            assert_eq!(
+                match &row1[0] {
+                    ColumnValues::BigInt(v) => *v,
+                    other => panic!("unexpected {other:?}"),
+                },
+                i
+            );
+            assert_eq!(expect_int(&row2), 1000 + i as i32);
+            assert_eq!(expect_str(&row1, 1).len(), 500);
+            assert_eq!(expect_str(&row2, 1).len(), 500);
+        }
+        assert!(r1.next_row().await?.is_none());
+        assert!(r2.next_row().await?.is_none());
+        r1.close_query().await?;
+        r2.close_query().await?;
+        assert_eq!(client.mars_cached_session_count(), 2);
+
+        client.close_connection().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_mars_shared_transaction_visibility_and_error_3981()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = connect_mars(EncryptionSetting::On).await?;
+        client
+            .execute(
+                "CREATE TABLE #mars_txn_test (id INT PRIMARY KEY)".to_string(),
+                (),
+            )
+            .await?;
+        client.close_query().await?;
+
+        client
+            .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+            .await?;
+        assert!(client.has_active_transaction());
+
+        let mut r_ins = client.create_request()?;
+        r_ins
+            .execute("INSERT INTO #mars_txn_test VALUES (42)".to_string(), ())
+            .await?;
+        r_ins.close_query().await?;
+
+        let mut r_sel = client.create_request()?;
+        r_sel
+            .execute("SELECT id FROM #mars_txn_test".to_string(), ())
+            .await?;
+        let row = r_sel.next_row().await?.unwrap();
+        assert_eq!(expect_int(&row), 42);
+        r_sel.close_query().await?;
+
+        // Open a large multi-packet pending result inside the explicit transaction, then attempt COMMIT:
+        // SQL Server rejects COMMIT with error 3981 when another MARS request is still pending.
+        let mut r_open = client.create_request()?;
+        r_open
+            .execute(
+                "SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'X', 400) AS pad \
+                 FROM sys.all_objects a CROSS JOIN sys.all_objects b"
+                    .to_string(),
+                (),
+            )
+            .await?;
+        assert!(r_open.next_row().await?.is_some());
+
+        let commit_while_open = client.commit_transaction_shared(None, ()).await;
+        let active_right_after_3981 = client.has_active_transaction();
+        r_open.abandon_query(10).await?;
+        let active_after_abandon = client.has_active_transaction();
+
+        let (mut r_tc, _) = client
+            .execute_request("SELECT @@TRANCOUNT".to_string(), ())
+            .await?;
+        let server_trancount = expect_int(&r_tc.next_row().await?.unwrap());
+        r_tc.close_query().await?;
+        eprintln!(
+            "EMPIRICAL 3981: err={commit_while_open:?}, client_active_after_3981={active_right_after_3981}, \
+             client_active_after_abandon={active_after_abandon}, server_trancount={server_trancount}"
+        );
+
+        match &commit_while_open {
+            Err(Error::SqlServerError { diagnostics }) => {
+                assert!(
+                    diagnostics.errors.iter().any(|e| e.number == 3981),
+                    "expected SQL Server error 3981 when committing with pending MARS request, got: {:?}",
+                    diagnostics.errors
+                );
+                assert_eq!(
+                    client.has_active_transaction(),
+                    server_trancount > 0,
+                    "client transaction tracking must match server @@TRANCOUNT after error 3981"
+                );
+                if client.has_active_transaction() {
+                    client.rollback_transaction_shared(None, ()).await?;
+                }
+            }
+            other => panic!(
+                "expected SQL Server error 3981 for COMMIT with pending MARS request, got {other:?}"
+            ),
+        }
+
+        // Verify clean rollback discards uncommitted insert.
+        client
+            .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+            .await?;
+        let (mut r_i2, _) = client
+            .execute_request("INSERT INTO #mars_txn_test VALUES (99)".to_string(), ())
+            .await?;
+        r_i2.close_query().await?;
+        client.rollback_transaction_shared(None, ()).await?;
+        assert!(!client.has_active_transaction());
+
+        let (mut r_chk, _) = client
+            .execute_request(
+                "SELECT COUNT(*) FROM #mars_txn_test WHERE id = 99".to_string(),
+                (),
+            )
+            .await?;
+        assert_eq!(expect_int(&r_chk.next_row().await?.unwrap()), 0);
+        r_chk.close_query().await?;
+
+        client.close_connection().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_mars_batch_env_copying_temp_table_error_3997_and_reset_cached_sessions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = connect_mars(EncryptionSetting::On).await?;
+
+        let mut r1 = client.create_request()?;
+        let mut r2 = client.create_request()?;
+
+        // r1 opens a large multi-packet batch that mutates database context to tempdb
+        // and stalls server-side on SMP flow control (WNDW=4), so r1 is genuinely still
+        // mid-batch on SQL Server when r2 starts!
+        let first = r1
+            .execute(
+                "USE tempdb; SELECT TOP (5000) DB_NAME() AS db, REPLICATE(N'P', 400) AS pad \
+                 FROM sys.all_objects a CROSS JOIN sys.all_objects b"
+                    .to_string(),
+                (),
+            )
+            .await?;
+        if !matches!(first, StatementResult::Rows) {
+            assert!(r1.advance_to_rows().await?);
+        }
+        r2.execute("SELECT DB_NAME() AS db".to_string(), ()).await?;
+
+        let row1 = r1.next_row().await?.unwrap();
+        let row2 = r2.next_row().await?.unwrap();
+        assert_eq!(expect_str(&row1, 0), "tempdb");
+        assert_eq!(expect_str(&row2, 0), "master");
+        r2.close_query().await?;
+        // Drain r1 to normal batch completion (not cancel) so SQL Server commits r1's
+        // batch-local USE tempdb to the connection default environment!
+        r1.close_query().await?;
+
+        // After r1 completes, connection default is tempdb (both client-tracked and server-side).
+        assert_eq!(client.current_database(), "tempdb");
+        let (mut r_after, _) = client
+            .execute_request("SELECT DB_NAME()".to_string(), ())
+            .await?;
+        assert_eq!(expect_str(&r_after.next_row().await?.unwrap(), 0), "tempdb");
+        r_after.close_query().await?;
+
+        // #temp table created on r1 is visible to sibling r2 on the same MARS connection.
+        r1.execute(
+            "CREATE TABLE #mars_shared_tmp (v INT); INSERT INTO #mars_shared_tmp VALUES (777)"
+                .to_string(),
+            (),
+        )
+        .await?;
+        r1.close_query().await?;
+        r2.execute("SELECT v FROM #mars_shared_tmp".to_string(), ())
+            .await?;
+        assert_eq!(expect_int(&r2.next_row().await?.unwrap()), 777);
+        r2.close_query().await?;
+
+        // Batch-scoped T-SQL BEGIN TRAN left unclosed in a MARS batch triggers SQL Server error 3997.
+        let mut r_tran = client.create_request()?;
+        let err = r_tran.execute("BEGIN TRAN; SELECT 1".to_string(), ()).await;
+        let tran_err = match err {
+            Err(e) => Err(e),
+            Ok(_) => {
+                while r_tran.next_row().await.unwrap_or(None).is_some() {}
+                r_tran.close_query().await
+            }
+        };
+        match tran_err {
+            Err(Error::SqlServerError { diagnostics }) => {
+                assert!(
+                    diagnostics.errors.iter().any(|e| e.number == 3997),
+                    "expected SQL Server error 3997 for unclosed T-SQL batch tran in MARS, got: {:?}",
+                    diagnostics.errors
+                );
+            }
+            other => panic!("expected error 3997 for unclosed T-SQL batch tran, got {other:?}"),
+        }
+
+        // Restore via RESETCONNECTION and empirically verify pre-cached SMP sessions survive reset!
+        assert!(client.mars_cached_session_count() >= 2);
+        client.try_prepare_reset_connection(false)?;
+        let (mut r3, _) = client
+            .execute_request("SELECT DB_NAME()".to_string(), ())
+            .await?;
+        let row3 = r3.next_row().await?.unwrap();
+        assert_eq!(expect_str(&row3, 0), "master");
+        r3.close_query().await?;
+        assert!(!client.reset_pending());
+
+        // Exercise TWO concurrent sessions right after RESETCONNECTION to prove pre-cached SMP
+        // sessions remain usable on real SQL Server!
+        let mut post1 = client.create_request()?;
+        let mut post2 = client.create_request()?;
+        post1.execute("SELECT 111".to_string(), ()).await?;
+        post2.execute("SELECT 222".to_string(), ()).await?;
+        assert_eq!(expect_int(&post1.next_row().await?.unwrap()), 111);
+        assert_eq!(expect_int(&post2.next_row().await?.unwrap()), 222);
+        post1.close_query().await?;
+        post2.close_query().await?;
+
+        client.close_connection().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_mars_per_sid_cancel_preserves_sibling() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut client = connect_mars(EncryptionSetting::On).await?;
+        let mut r_slow = client.create_request()?;
+        let mut r_fast = client.create_request()?;
+
+        r_slow
+            .execute(
+                "SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'Z', 400) AS pad \
+                 FROM sys.all_objects a CROSS JOIN sys.all_objects b"
+                    .to_string(),
+                (),
+            )
+            .await?;
+        r_fast
+            .execute(
+                "SELECT v FROM (VALUES (10),(20),(30)) AS t(v) ORDER BY v".to_string(),
+                (),
+            )
+            .await?;
+
+        assert!(r_slow.next_row().await?.is_some());
+        assert_eq!(expect_int(&r_fast.next_row().await?.unwrap()), 10);
+
+        r_slow.abandon_query(10).await?;
+        assert!(!r_slow.has_open_batch());
+
+        assert_eq!(expect_int(&r_fast.next_row().await?.unwrap()), 20);
+        assert_eq!(expect_int(&r_fast.next_row().await?.unwrap()), 30);
+        assert!(r_fast.next_row().await?.is_none());
+        r_fast.close_query().await?;
+
+        assert!(!client.is_connection_dead());
+        client.close_connection().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_mars_concurrent_dae_streamed_plp_and_select()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = connect_mars(EncryptionSetting::On).await?;
+        let mut r_sel = client.create_request()?;
+        let mut r_dae = client.create_request()?;
+
+        r_sel
+            .execute(
+                "SELECT v FROM (VALUES (1),(2),(3)) AS t(v) ORDER BY v".to_string(),
+                (),
+            )
+            .await?;
+        assert_eq!(expect_int(&r_sel.next_row().await?.unwrap()), 1);
+
+        let status = r_dae
+            .begin_sp_executesql(
+                "SELECT DATALENGTH(@payload)".to_string(),
+                vec![RpcParameter::data_at_exec(
+                    Some("@payload".to_string()),
+                    StatusFlags::NONE,
+                    StreamedSqlType::VarBinaryMax,
+                )],
+                (),
+            )
+            .await?;
+        assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+
+        r_dae.write_streamed_chunk(&vec![0xABu8; 4096]).await?;
+        assert_eq!(expect_int(&r_sel.next_row().await?.unwrap()), 2);
+        r_dae.write_streamed_chunk(&vec![0xCDu8; 4096]).await?;
+        let done = r_dae.end_streamed_param().await?;
+        assert_eq!(done, StreamedParamStatus::Complete(StatementResult::Rows));
+
+        let row = r_dae.next_row().await?.unwrap();
+        assert_eq!(
+            match &row[0] {
+                ColumnValues::BigInt(n) => *n,
+                other => panic!("expected BigInt datalength, got {other:?}"),
+            },
+            8192
+        );
+        r_dae.close_query().await?;
+
+        assert_eq!(expect_int(&r_sel.next_row().await?.unwrap()), 3);
+        r_sel.close_query().await?;
+
+        client.close_connection().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_mars_concurrent_prepared_statements() -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = connect_mars(EncryptionSetting::On).await?;
+        let mut r1 = client.create_request()?;
+        let mut r2 = client.create_request()?;
+
+        let mut stmt1 = PreparedStatement::new("SELECT @a + 1");
+        let mut stmt2 = PreparedStatement::new("SELECT @b * 2");
+        let mut orphan1 = None;
+        let mut orphan2 = None;
+
+        r1.execute_prepared(
+            &mut stmt1,
+            vec![RpcParameter::new(
+                Some("@a".to_string()),
+                StatusFlags::NONE,
+                SqlType::Int(Some(10)),
+            )],
+            &mut orphan1,
+            (),
+        )
+        .await?;
+        r2.execute_prepared(
+            &mut stmt2,
+            vec![RpcParameter::new(
+                Some("@b".to_string()),
+                StatusFlags::NONE,
+                SqlType::Int(Some(21)),
+            )],
+            &mut orphan2,
+            (),
+        )
+        .await?;
+
+        assert_eq!(expect_int(&r1.next_row().await?.unwrap()), 11);
+        assert_eq!(expect_int(&r2.next_row().await?.unwrap()), 42);
+        r1.close_query().await?;
+        r2.close_query().await?;
+
+        if let Some(id) = stmt1.take_id() {
+            r1.unprepare(id, ()).await?;
+        }
+        if let Some(id) = stmt2.take_id() {
+            r2.unprepare(id, ()).await?;
+        }
+
+        client.close_connection().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_mars_bulk_copy_concurrent_with_select() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut client = connect_mars(EncryptionSetting::On).await?;
+        client
+            .execute("CREATE TABLE #mars_bcp (id INT NOT NULL)".to_string(), ())
+            .await?;
+        client.close_query().await?;
+
+        let mut r_sel = client.create_request()?;
+        r_sel
+            .execute(
+                "SELECT v FROM (VALUES (1),(2),(3)) AS t(v) ORDER BY v".to_string(),
+                (),
+            )
+            .await?;
+        assert_eq!(expect_int(&r_sel.next_row().await?.unwrap()), 1);
+
+        struct IdRow(i32);
+        #[async_trait::async_trait]
+        impl BulkLoadRow for IdRow {
+            async fn write_to_packet(
+                &self,
+                writer: &mut mssql_tds::message::bulk_load::StreamingBulkLoadWriter<'_>,
+                column_index: &mut usize,
+            ) -> mssql_tds::core::TdsResult<()> {
+                writer
+                    .write_column_value(*column_index, &ColumnValues::Int(self.0))
+                    .await?;
+                *column_index += 1;
+                Ok(())
+            }
+        }
+
+        let mut r_bcp = client.create_request()?;
+        {
+            let mut bcp: BulkCopy<'_> = r_bcp.bulk_copy("#mars_bcp").await?.batch_size(10);
+            let rows = vec![IdRow(10), IdRow(20)];
+            let result = bcp.write_to_server_zerocopy(rows).await?;
+            assert_eq!(result.rows_affected, 2);
+        }
+
+        assert_eq!(expect_int(&r_sel.next_row().await?.unwrap()), 2);
+        assert_eq!(expect_int(&r_sel.next_row().await?.unwrap()), 3);
+        r_sel.close_query().await?;
+
+        client.close_connection().await?;
+        Ok(())
+    }
+}

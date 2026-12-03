@@ -37,6 +37,20 @@ impl TdsVersion {
             TdsVersion::Unknown(value) => *value as u32,
         }
     }
+
+    /// Returns `true` when the server's `LOGINACK` TDS version is TDS 7.2
+    /// (SQL Server 2005, `0x72090002`) or newer (`MS-TDS Appendix A <72>`).
+    /// MARS requires SQL Server 2005 / TDS 7.2 or later.
+    pub(crate) fn supports_mars(&self) -> bool {
+        match *self {
+            TdsVersion::V7_4 | TdsVersion::V8_0 => true,
+            TdsVersion::Unknown(raw) => matches!(
+                raw as u32,
+                // TDS 7.2 (SQL 2005), TDS 7.3A (SQL 2008), TDS 7.3B (SQL 2008 R2)
+                0x7209_0002 | 0x730A_0003 | 0x730B_0003
+            ),
+        }
+    }
 }
 
 #[allow(clippy::upper_case_acronyms)]
