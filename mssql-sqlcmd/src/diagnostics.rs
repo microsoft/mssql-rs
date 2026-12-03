@@ -3979,7 +3979,7 @@ impl Diagnosis {
                     }
                 }
             }
-            self.enrich_driver_check(driver_check, endpoint.as_ref())
+            self.enrich_driver_check(driver_check, endpoint.as_ref(), self.request.timeout())
                 .await;
             return;
         }
@@ -4122,7 +4122,7 @@ impl Diagnosis {
             Skip::BlockedBy(CheckId::ConnectionAttempt)
         };
         self.skip_rest(CheckId::ConnectionAttempt, &skip);
-        self.enrich_driver_check(driver_check, endpoint.as_ref())
+        self.enrich_driver_check(driver_check, endpoint.as_ref(), self.request.timeout())
             .await;
         check = self.checks[driver_check].clone();
 
@@ -4136,6 +4136,9 @@ impl Diagnosis {
         // Whether the diagnostic client's login followed a routing redirect:
         // the SPN made for the endpoint is then the gateway's.
         let mut evidence_redirected = false;
+        // What that login, with its ticket cache lookup, left of the time
+        // limit.
+        let mut evidence_left = self.request.timeout();
         if evidence && !cancel_requested() {
             let (checks, errors) = (self.checks.len(), self.errors.len());
             // The driver's check keeps its own transport. Its SPN is the one
@@ -4167,6 +4170,17 @@ impl Diagnosis {
             self.server = None;
             if let Some(tds) = tds {
                 evidence_redirected = tds.field("redirected") == Some("true");
+                evidence_left = evidence_left
+                    .saturating_sub(Duration::from_millis(tds.duration_ms.unwrap_or_default()));
+                // The client's SSPI login looked for the ticket cache, which
+                // can be slow, within what was left of its time limit: the
+                // driver's check shows what it found, unless it has its own
+                // (`-E`), and the cache is not looked for again.
+                if check.field("kerberosTicketCache").is_none()
+                    && let Some(field) = tds.fields.iter().find(|f| f.key == "kerberosTicketCache")
+                {
+                    check.fields.push(field.clone());
+                }
                 check.subphases = tds.subphases;
                 for key in ["failedPhase", "tlsFailure", "fedAuthRequired"] {
                     if let Some(field) = tds.fields.iter().find(|f| f.key == key) {
@@ -4278,10 +4292,13 @@ impl Diagnosis {
         self.checks[driver_check] = check;
         // The Kerberos evidence of a login found to use SSPI only now. After a
         // routing redirect the SPN is the one the client requested where it
-        // was sent, if it got that far, never one made for the gateway.
+        // was sent, if it got that far, never one made for the gateway. An SPN
+        // made for the endpoint has only what the client's login left of the
+        // time limit.
         if choice_open && self.logs_in_with_sspi() {
             let endpoint = endpoint.as_ref().filter(|_| !evidence_redirected);
-            self.enrich_driver_check(driver_check, endpoint).await;
+            self.enrich_driver_check(driver_check, endpoint, evidence_left)
+                .await;
         }
     }
 
@@ -4310,13 +4327,17 @@ impl Diagnosis {
         }
     }
 
-    async fn enrich_driver_check(&mut self, index: usize, endpoint: Option<&(String, u16)>) {
+    async fn enrich_driver_check(
+        &mut self,
+        index: usize,
+        endpoint: Option<&(String, u16)>,
+        budget: Duration,
+    ) {
         if !self.logs_in_with_sspi() {
             return;
         }
         // The callback's result is already stored if optional evidence is canceled.
         let mut check = self.checks[index].clone();
-        let budget = self.request.timeout();
         // The SPN the diagnostic client recorded requesting, when it logged in,
         // or the one made for the endpoint.
         if self.spn.is_none()
@@ -5386,8 +5407,9 @@ impl Diagnosis {
     /// off Windows, whether a ticket cache exists. Windows keeps tickets in
     /// the logon session, which needs no cache. The cache may be on a slow
     /// (network) path, so it is looked for on a thread of its own within
-    /// `budget`, what is left of the attempt's time limit. Where it looked
-    /// (`KRB5CCNAME`, `default`, or the cache type), when it did.
+    /// `budget`, what is left of the attempt's time limit, and not again for a
+    /// check that shows it. Where it looked (`KRB5CCNAME`, `default`, or the
+    /// cache type), when it did.
     async fn kerberos_evidence(&mut self, check: &mut Check, budget: Duration) -> Option<String> {
         if let Some(spn) = self.spn.clone()
             && check.field("spn").is_none()
@@ -5395,6 +5417,9 @@ impl Diagnosis {
             check
                 .fields
                 .push(Field::identifier("spn", spn, Category::Spn));
+        }
+        if check.field("kerberosTicketCache").is_some() {
+            return None;
         }
         let mut looked_in = None;
         let found = match self.ticket_cache {
@@ -15926,6 +15951,60 @@ pub(crate) mod tests {
         );
         assert_eq!(count("kerberosTicketCache"), 1, "{attempt:#?}");
         assert_eq!(attempt.field("authenticationUsed"), None);
+    }
+
+    /// With sqlcmd's own driver connection, the ticket cache of a refused
+    /// ActiveDirectoryIntegrated login that the diagnostic client logs in with
+    /// Windows authentication (Kerberos elsewhere) is looked for once, by that
+    /// login: the driver's check shows what it found, whether the client
+    /// requested an SPN or, with no SSPI context made, one is made for the
+    /// endpoint.
+    #[test]
+    fn the_driver_check_shows_the_ticket_cache_the_diagnostic_client_looked_for() {
+        static LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let lookup: fn() -> (&'static str, String) = || {
+            LOOKUPS.fetch_add(1, Ordering::SeqCst);
+            ("found", "KRB5CCNAME".to_string())
+        };
+        let providers: [(
+            std::sync::Arc<dyn mssql_tds::security::SecurityContextProvider>,
+            &str,
+        ); 2] = [
+            (std::sync::Arc::new(MockCredentials), "connected"),
+            (std::sync::Arc::new(NoCredentials), "failed"),
+        ];
+        for (provider, client) in providers {
+            LOOKUPS.store(0, Ordering::SeqCst);
+            let server = EntraServer::start();
+            let (hook, _) = fake_driver(driver_failure(
+                "28000",
+                18456,
+                "Login failed for user 'CONTOSO\\alice'.",
+            ));
+            let mut request =
+                server.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
+            request.driver = Some(hook);
+            let report = run_with(request, |diagnosis| {
+                diagnosis.security_context_provider = Some(provider);
+                diagnosis.ticket_cache = Some(lookup);
+            });
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            assert_eq!(
+                attempt.field("diagnosticClient"),
+                Some(client),
+                "{report:#?}"
+            );
+            assert_eq!(LOOKUPS.load(Ordering::SeqCst), 1, "{attempt:#?}");
+            let count = |key: &str| attempt.fields.iter().filter(|f| f.key == key).count();
+            assert_eq!(count("kerberosTicketCache"), 1, "{attempt:#?}");
+            assert_eq!(attempt.field("kerberosTicketCache"), Some("found"));
+            assert!(
+                attempt
+                    .field("spn")
+                    .is_some_and(|spn| spn.starts_with("MSSQLSvc")),
+                "{attempt:#?}"
+            );
+        }
     }
 
     /// The diagnostic client logs an ActiveDirectoryIntegrated login in as the
