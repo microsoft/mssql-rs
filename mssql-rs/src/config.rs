@@ -331,6 +331,9 @@ impl Config {
     /// Set the overall login timeout, in seconds, including network connect,
     /// the TDS handshake, and token acquisition.
     ///
+    /// The deadline does not interrupt SQL Browser instance discovery or
+    /// LocalDB startup, so `Client::connect` can take longer than this timeout.
+    ///
     /// `None` restores the default of 15 seconds. `Some(0)` disables the overall
     /// deadline without changing the per-attempt timeout.
     pub fn login_timeout(&mut self, seconds: Option<u32>) -> &mut Self {
@@ -341,7 +344,8 @@ impl Config {
     /// Set the number of retries after a transient connection failure and the
     /// number of reconnection attempts after an idle connection failure.
     ///
-    /// `0` disables retries. Login retries are subject to the login deadline.
+    /// `0` disables both login retries and idle connection recovery.
+    /// Login retries are subject to the login deadline.
     pub fn connect_retry_count(&mut self, count: u32) -> &mut Self {
         self.connect_retry_count = Some(count);
         self
