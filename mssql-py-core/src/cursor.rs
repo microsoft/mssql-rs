@@ -819,11 +819,11 @@ impl PyCoreCursor {
             ColumnValues::BigInt(i) => (*i).into_pyobject(py).unwrap().to_owned().into_any(),
             ColumnValues::Float(f) => (*f).into_pyobject(py).unwrap().to_owned().into_any(),
             ColumnValues::Real(f) => (*f as f64).into_pyobject(py).unwrap().to_owned().into_any(),
-            ColumnValues::String(s) => s
-                .to_utf8_string()
-                .into_pyobject(py)
-                .unwrap()
-                .to_owned()
+            ColumnValues::String(s) => crate::row_writer::decode_string(s)
+                .map_err(|error| {
+                    crate::async_errors::map_tds_error("Failed to decode string", error, Vec::new())
+                })?
+                .into_pyobject(py)?
                 .into_any(),
             ColumnValues::Uuid(u) => {
                 // Convert Rust UUID to Python UUID object
@@ -1159,14 +1159,12 @@ impl PyCoreCursor {
                     .call_method1("astimezone", (timezone,))?
                     .into_any()
             }
-            ColumnValues::Json(json) => {
-                // Return JSON as a plain string (not wrapped with debug format)
-                json.as_string()
-                    .into_pyobject(py)
-                    .unwrap()
-                    .to_owned()
-                    .into_any()
-            }
+            ColumnValues::Json(json) => crate::row_writer::decode_utf8(&json.bytes)
+                .map_err(|error| {
+                    crate::async_errors::map_tds_error("Failed to decode JSON", error, Vec::new())
+                })?
+                .into_pyobject(py)?
+                .into_any(),
             ColumnValues::Xml(xml) => {
                 // Return XML as a plain string (convert from UTF-16LE bytes to UTF-8 string)
                 xml.as_string()
@@ -1813,6 +1811,84 @@ mod tests {
             assert!(error.to_string().contains("producer failed"));
             assert!(rows.next().is_none());
         });
+    }
+
+    #[test]
+    fn column_json_conversion_rejects_malformed_utf8() {
+        use mssql_tds::datatypes::sql_json::SqlJson;
+
+        let value = ColumnValues::Json(SqlJson::new(b"{\"value\":\"\x80\"}".to_vec()));
+        Python::attach(|py| {
+            let error = PyCoreCursor::column_value_to_python(py, &value).unwrap_err();
+            assert!(error.is_instance_of::<crate::async_errors::DataError>(py));
+            assert!(error.to_string().contains("Invalid UTF-8"));
+        });
+    }
+
+    #[test]
+    fn column_string_conversion_rejects_malformed_utf8() {
+        use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
+        use mssql_tds::token::tokens::SqlCollation;
+
+        for encoding in [
+            EncodingType::Utf8,
+            EncodingType::LcidBased(SqlCollation {
+                info: 0x0409,
+                lcid_language_id: 0x0409,
+                col_flags: 0x40,
+                sort_id: 0,
+            }),
+        ] {
+            for bytes in [
+                vec![0x80],
+                vec![0xc0, 0xaf],
+                vec![0xe2, 0x82],
+                vec![0xf0, 0x28, 0x8c, 0xbc],
+            ] {
+                let value = ColumnValues::String(SqlString::new(bytes, encoding));
+                Python::attach(|py| {
+                    let error = PyCoreCursor::column_value_to_python(py, &value).unwrap_err();
+                    assert!(error.is_instance_of::<crate::async_errors::DataError>(py));
+                    assert!(error.to_string().contains("Invalid UTF-8"));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn column_string_conversion_preserves_valid_text_and_non_utf8_replacement() {
+        use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
+        use mssql_tds::token::tokens::SqlCollation;
+
+        for (bytes, encoding, expected) in [
+            (
+                "valid:\u{6f22}\u{1f600}\0e\u{301}".as_bytes().to_vec(),
+                EncodingType::Utf8,
+                "valid:\u{6f22}\u{1f600}\0e\u{301}",
+            ),
+            (b"A\0\0\xd8".to_vec(), EncodingType::Utf16, "A\u{fffd}"),
+            (
+                vec![0x82],
+                EncodingType::LcidBased(SqlCollation {
+                    info: 0x0411,
+                    lcid_language_id: 0x0411,
+                    col_flags: 0,
+                    sort_id: 0,
+                }),
+                "\u{fffd}",
+            ),
+        ] {
+            let value = ColumnValues::String(SqlString::new(bytes, encoding));
+            Python::attach(|py| {
+                assert_eq!(
+                    PyCoreCursor::column_value_to_python(py, &value)
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    expected
+                );
+            });
+        }
     }
 
     #[test]
