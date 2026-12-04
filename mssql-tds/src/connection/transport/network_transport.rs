@@ -1486,6 +1486,9 @@ pub(crate) struct NetworkTransport {
     /// Set when the packet of the last `[MC-SMP]` send was committed to the
     /// multiplexer, which writes it whole even if that send is then dropped.
     smp_send_committed: bool,
+    /// The last committed `[MC-SMP]` packet did not end its message, so the
+    /// server holds part of one (MS-TDS 2.2.1.7).
+    smp_mid_message: bool,
     /// Cached liveness status. Set to `true` once the connection is explicitly
     /// closed or an I/O operation observes it broken. Surfaced by
     /// `connection_known_dead()` as a cheap, socket-free liveness check.
@@ -1578,9 +1581,11 @@ impl NetworkWriter for NetworkTransport {
                 };
                 let reset_dispatched = &mut self.reset_dispatched;
                 let committed = &mut self.smp_send_committed;
+                let mid_message = &mut self.smp_mid_message;
                 let res = session
                     .send_data_with_hook(data, None, None, is_eom, || {
                         *committed = true;
+                        *mid_message = !is_eom;
                         if carries_reset {
                             *reset_dispatched = true;
                             if let Some(cb) = &hook {
@@ -1672,6 +1677,7 @@ impl NetworkTransport {
             pending_reset: ResetConnectionMode::None,
             reset_dispatched: false,
             smp_send_committed: false,
+            smp_mid_message: false,
             known_dead: false,
             nbc_bitmap_scratch: None,
             column_encryption_supported: false,
@@ -1731,6 +1737,7 @@ impl NetworkTransport {
             pending_reset: ResetConnectionMode::None,
             reset_dispatched: false,
             smp_send_committed: false,
+            smp_mid_message: false,
             known_dead: false,
             nbc_bitmap_scratch: None,
             column_encryption_supported: template.column_encryption_supported,
@@ -1759,6 +1766,7 @@ impl NetworkTransport {
             pending_reset: ResetConnectionMode::None,
             reset_dispatched: false,
             smp_send_committed: false,
+            smp_mid_message: false,
             known_dead: false,
             nbc_bitmap_scratch: None,
             column_encryption_supported: template.column_encryption_supported,
@@ -1783,11 +1791,15 @@ impl NetworkTransport {
         self.reset_dispatched = false;
     }
 
+    pub(crate) fn smp_mid_message(&self) -> bool {
+        self.smp_mid_message
+    }
+
     /// Returns `true` when this SMP-backed transport is healthy and has no
-    /// unread/pending bytes or unsettled attention state, so it can safely be
-    /// returned to the MARS session cache.
+    /// unread/pending bytes, unsettled attention state, or partly sent message,
+    /// so it can safely be returned to the MARS session cache.
     pub(crate) fn is_smp_clean(&self) -> bool {
-        if self.known_dead || self.attention_settlement.is_some() {
+        if self.known_dead || self.attention_settlement.is_some() || self.smp_mid_message {
             return false;
         }
         if self.tds_read_buffer.get_remaining_byte_count() > 0

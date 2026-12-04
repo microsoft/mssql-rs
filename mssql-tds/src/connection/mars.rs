@@ -290,6 +290,19 @@ impl ResetCarrierGuard {
     }
 }
 
+/// Applies the reset outcome a session client recorded to its carrier guard.
+fn settle_carrier_guard(client: &mut TdsClient, guard: &mut Option<ResetCarrierGuard>) {
+    if client.take_mars_reset_withdrawn() {
+        if let Some(guard) = guard.take() {
+            guard.release_withdrawn();
+        }
+    } else if client.mars_reset_was_acknowledged()
+        && let Some(guard) = guard.as_mut()
+    {
+        guard.mark_acknowledged();
+    }
+}
+
 impl Drop for ResetCarrierGuard {
     fn drop(&mut self) {
         if self.acknowledged {
@@ -1341,15 +1354,69 @@ impl MarsConnection {
         }))
     }
 
-    /// Atomically hands off a dirty-dropped autocommit session and its existing
-    /// [`ActiveRequestToken`] to a bounded connection-owned `ATTENTION` cleanup task.
+    /// Settles the session of a request dropped before it finished. Only a
+    /// request that ran inside or changed the shared transaction retires the
+    /// connection: its transaction state after the cut is unknown.
+    ///
+    /// An interrupted operation left no parser state to drain with, and while
+    /// the server holds part of a message an ATTENTION would break MS-TDS
+    /// 2.2.1.7, so both sessions are closed (`FIN`), ending the response or the
+    /// partial message with them. Otherwise a bounded task withdraws a streamed
+    /// write or abandons the response, as the plain path does.
+    pub(crate) fn settle_dropped_session(
+        self: &Arc<Self>,
+        mut client: Box<TdsClient>,
+        token: Option<ActiveRequestToken>,
+        mut guard: Option<ResetCarrierGuard>,
+    ) {
+        settle_carrier_guard(&mut client, &mut guard);
+        let interrupted = client.mars_operation_interrupted();
+        let streamed = client.has_active_streamed_write();
+        if !interrupted && !streamed && !client.has_open_batch() && client.is_smp_transport_clean()
+        {
+            client.commit_mars_batch_env_if_dirty();
+            if let Some(net) = client.take_network_transport_for_mars_cache() {
+                self.checkin_session(net);
+            }
+            return;
+        }
+        client.abort_mars_batch_env_if_dirty();
+        if client.mars_request_in_transaction() {
+            warn!(
+                "MARS request dropped inside a transaction before settling; retiring physical connection"
+            );
+            self.mark_unrecoverable();
+            return;
+        }
+        let mid_message = client.smp_mid_message();
+        if interrupted || (mid_message && !streamed) {
+            if mid_message && let Some(guard) = guard.take() {
+                // The server discards the partial message, reset bit included.
+                guard.release_withdrawn();
+            }
+            debug!(
+                mid_message,
+                "Closing the session of an interrupted MARS request"
+            );
+            drop(client);
+            return;
+        }
+        match token {
+            Some(token) => self.handoff_dirty_drop(client, token, guard),
+            None => self.mark_unrecoverable(),
+        }
+    }
+
+    /// Hands a dropped request's session and [`ActiveRequestToken`] to a
+    /// bounded connection-owned task that settles its response.
     ///
     /// If spawning fails or the task is cancelled before finishing, synchronously
     /// marks `BrokenUnrecoverable` and aborts the physical transport.
-    pub(crate) fn handoff_dirty_drop(
+    fn handoff_dirty_drop(
         self: &Arc<Self>,
         mut client: Box<TdsClient>,
         token: ActiveRequestToken,
+        carrier: Option<ResetCarrierGuard>,
     ) {
         struct CleanupGuard {
             mars: Arc<MarsConnection>,
@@ -1381,27 +1448,29 @@ impl MarsConnection {
 
         let cleanup_fut = async move {
             let mut guard = guard;
-            let res = client
-                .send_attention_with_timeout(DIRTY_DROP_SETTLEMENT_TIMEOUT)
-                .await;
-            let txn_active = mars.current_transaction_descriptor() != 0;
-            match res {
-                Ok(true) if !txn_active && !client.is_connection_dead() => {
-                    if let Some(net) = client.take_network_transport_for_mars_cache()
-                        && net.is_smp_clean()
-                    {
-                        mars.checkin_session(net);
-                    }
-                    guard.settled = true;
-                }
-                _ => {
-                    warn!(
-                        "MARS dirty-drop ATTENTION settlement failed or observed transaction; retiring connection"
-                    );
-                    mars.mark_unrecoverable();
-                    guard.settled = true;
-                }
+            let mut carrier = carrier;
+            let settled = if client.has_active_streamed_write() {
+                client.cancel_streamed_write().await;
+                true
+            } else {
+                // Drains a fully received response locally; otherwise ATTENTION.
+                client
+                    .abandon_query(DIRTY_DROP_SETTLEMENT_TIMEOUT.as_secs() as u32)
+                    .await
+                    .is_ok()
+            };
+            settle_carrier_guard(&mut client, &mut carrier);
+            if settled
+                && !client.has_open_batch()
+                && !client.has_active_streamed_write()
+                && client.is_smp_transport_clean()
+                && let Some(net) = client.take_network_transport_for_mars_cache()
+            {
+                mars.checkin_session(net);
+            } else {
+                debug!("Closing a MARS session whose dropped request did not settle");
             }
+            guard.settled = true;
         };
 
         // Use JoinSet bound to the captured Tokio runtime handle. If the runtime is
@@ -1972,8 +2041,8 @@ impl MarsHandle {
 ///
 /// Designed for low-level drivers (like `mssql-odbc`) that drive the full
 /// `TdsClient` pull-cursor, DAE, and prepared-statement surface directly through
-/// a lease. Dropping a dirty lease runs the same fail-closed / bounded autocommit
-/// `ATTENTION` settlement as [`TdsRequest::drop`].
+/// a lease. Dropping a dirty lease settles its session like a dropped
+/// [`TdsRequest`].
 #[derive(Debug)]
 pub struct MarsSessionLease {
     mars: Arc<MarsConnection>,
@@ -1986,17 +2055,8 @@ pub struct MarsSessionLease {
 impl MarsSessionLease {
     /// Synchronizes post-token reset acknowledgement and batch-local env changes.
     pub fn sync_post_token_state(&mut self) {
-        let Some(client) = self.client.as_deref_mut() else {
-            return;
-        };
-        if client.take_mars_reset_withdrawn() {
-            if let Some(guard) = self.reset_guard.take() {
-                guard.release_withdrawn();
-            }
-        } else if client.mars_reset_was_acknowledged()
-            && let Some(guard) = self.reset_guard.as_mut()
-        {
-            guard.mark_acknowledged();
+        if let Some(client) = self.client.as_deref_mut() {
+            settle_carrier_guard(client, &mut self.reset_guard);
         }
     }
 
@@ -2036,51 +2096,22 @@ impl std::ops::DerefMut for MarsSessionLease {
 
 impl Drop for MarsSessionLease {
     fn drop(&mut self) {
-        self.sync_post_token_state();
-        let Some(mut client) = self.client.take() else {
-            return;
-        };
-
-        let mid_write = client.has_active_streamed_write();
-        let active_txn = self.mars.current_transaction_descriptor() != 0;
-        let unsettled_reset = self.reset_guard.as_ref().is_some_and(|g| !g.acknowledged);
-
-        if !client.has_open_batch()
-            && !mid_write
-            && !unsettled_reset
-            && client.is_smp_transport_clean()
-        {
-            client.commit_mars_batch_env_if_dirty();
-            if let Some(net) = client.take_network_transport_for_mars_cache() {
-                self.mars.checkin_session(net);
-            }
-            return;
-        }
-
-        if mid_write || active_txn || unsettled_reset {
-            warn!(
-                mid_write,
-                active_txn,
-                unsettled_reset,
-                "Dirty MarsSessionLease dropped in non-session-local state; retiring physical MARS connection"
+        if let Some(client) = self.client.take() {
+            self.mars.settle_dropped_session(
+                client,
+                self.active_token.take(),
+                self.reset_guard.take(),
             );
-            client.abort_mars_batch_env_if_dirty();
-            self.mars.mark_unrecoverable();
-            return;
-        }
-
-        client.abort_mars_batch_env_if_dirty();
-        if let Some(token) = self.active_token.take() {
-            self.mars.handoff_dirty_drop(client, token);
-        } else {
-            self.mars.mark_unrecoverable();
         }
     }
 }
 
-/// dirty `TdsRequest` fails closed (retiring the connection on mid-write /
-/// active-transaction / unsettled-reset drops, or handing autocommit open results
-/// to a bounded `ATTENTION` settlement task).
+/// A request handle on one `[MC-SMP]` session of a MARS connection.
+///
+/// A handle dropped before its response is settled hands its session to a
+/// bounded background settlement, which caches it again or closes it. Only a
+/// request that ran inside or changed the shared transaction retires the
+/// connection.
 #[derive(Debug)]
 pub struct TdsRequest {
     mars: Arc<MarsConnection>,
@@ -2127,7 +2158,10 @@ impl TdsRequest {
     /// Releases a clean, finished SMP session back to the 10-session cache.
     fn release_session_if_clean(&mut self) {
         let is_clean = self.inner.as_ref().is_some_and(|c| {
-            !c.has_open_batch() && !c.has_active_streamed_write() && c.is_smp_transport_clean()
+            !c.mars_operation_interrupted()
+                && !c.has_open_batch()
+                && !c.has_active_streamed_write()
+                && c.is_smp_transport_clean()
         });
         if !is_clean {
             return;
@@ -2146,18 +2180,43 @@ impl TdsRequest {
     /// Applies the reset outcome the session client recorded to this request's
     /// carrier guard.
     fn settle_reset_guard(&mut self) {
-        let Some(client) = self.inner.as_mut() else {
-            return;
-        };
-        if client.take_mars_reset_withdrawn() {
-            if let Some(guard) = self.reset_guard.take() {
-                guard.release_withdrawn();
-            }
-        } else if client.mars_reset_was_acknowledged()
-            && let Some(guard) = self.reset_guard.as_mut()
-        {
-            guard.mark_acknowledged();
+        if let Some(client) = self.inner.as_deref_mut() {
+            settle_carrier_guard(client, &mut self.reset_guard);
         }
+    }
+
+    /// Retires the session an operation whose future was dropped left behind:
+    /// its parser and send state went with that future.
+    fn discard_interrupted(&mut self) -> bool {
+        if !self
+            .inner
+            .as_ref()
+            .is_some_and(|client| client.mars_operation_interrupted())
+        {
+            return false;
+        }
+        if let Some(client) = self.inner.take() {
+            self.mars.settle_dropped_session(
+                client,
+                self.active_token.take(),
+                self.reset_guard.take(),
+            );
+        }
+        true
+    }
+
+    /// The attached session client for a call that continues the current
+    /// response, which an interrupted operation has discarded.
+    fn client_for_read(&mut self) -> TdsResult<Option<&mut TdsClient>> {
+        self.verify_generation()?;
+        if self.discard_interrupted() {
+            return Err(Error::UsageError(
+                "An earlier operation on this MARS request was interrupted before it returned; \
+                 its results were discarded"
+                    .to_string(),
+            ));
+        }
+        Ok(self.inner.as_deref_mut())
     }
 
     /// Admits a new command on this `TdsRequest`, checking out a cached SMP
@@ -2168,6 +2227,7 @@ impl TdsRequest {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<&mut TdsClient> {
+        self.discard_interrupted();
         if let Some(ref client) = self.inner
             && (client.has_open_batch() || client.has_active_streamed_write())
         {
@@ -2223,7 +2283,9 @@ impl TdsRequest {
         let client = self
             .prepare_for_command(true, timeout, cancel.as_ref())
             .await?;
+        client.begin_mars_operation();
         let res = client.execute(sql_command, opts).await;
+        client.end_mars_operation();
         self.sync_post_token_state();
         if matches!(res, Ok(StatementResult::End))
             || (res.is_err() && self.inner.as_ref().is_some_and(|c| !c.has_open_batch()))
@@ -2246,9 +2308,11 @@ impl TdsRequest {
         let client = self
             .prepare_for_command(true, timeout, cancel.as_ref())
             .await?;
+        client.begin_mars_operation();
         let res = client
             .execute_sp_executesql(sql_command, parameters, opts)
             .await;
+        client.end_mars_operation();
         self.sync_post_token_state();
         if matches!(res, Ok(StatementResult::End))
             || (res.is_err() && self.inner.as_ref().is_some_and(|c| !c.has_open_batch()))
@@ -2272,9 +2336,11 @@ impl TdsRequest {
         let client = self
             .prepare_for_command(true, timeout, cancel.as_ref())
             .await?;
+        client.begin_mars_operation();
         let res = client
             .execute_stored_procedure(proc_name, positional_params, named_params, opts)
             .await;
+        client.end_mars_operation();
         self.sync_post_token_state();
         if matches!(res, Ok(StatementResult::End))
             || (res.is_err() && self.inner.as_ref().is_some_and(|c| !c.has_open_batch()))
@@ -2301,9 +2367,11 @@ impl TdsRequest {
         let client = self
             .prepare_for_command(true, timeout, cancel.as_ref())
             .await?;
+        client.begin_mars_operation();
         let res = client
             .execute_prepared(statement, parameters, orphaned, opts)
             .await;
+        client.end_mars_operation();
         self.sync_post_token_state();
         if matches!(res, Ok(StatementResult::End))
             || (res.is_err() && self.inner.as_ref().is_some_and(|c| !c.has_open_batch()))
@@ -2325,7 +2393,9 @@ impl TdsRequest {
         let client = self
             .prepare_for_command(true, timeout, cancel.as_ref())
             .await?;
+        client.begin_mars_operation();
         let res = client.unprepare(statement_id, opts).await;
+        client.end_mars_operation();
         self.sync_post_token_state();
         self.release_session_if_clean();
         res
@@ -2345,9 +2415,11 @@ impl TdsRequest {
         let client = self
             .prepare_for_command(true, timeout, cancel.as_ref())
             .await?;
+        client.begin_mars_operation();
         let res = client
             .begin_sp_executesql(sql_command, parameters, opts)
             .await;
+        client.end_mars_operation();
         self.sync_post_token_state();
         if matches!(res, Ok(StreamedParamStatus::Complete(StatementResult::End))) {
             self.release_session_if_clean();
@@ -2357,17 +2429,18 @@ impl TdsRequest {
 
     /// Writes a chunk for the currently open streamed parameter on this MARS request.
     pub async fn write_streamed_chunk(&mut self, bytes: &[u8]) -> TdsResult<()> {
-        self.verify_generation()?;
-        let client = self.inner.as_deref_mut().ok_or_else(|| {
+        let client = self.client_for_read()?.ok_or_else(|| {
             Error::UsageError("No streamed parameter write is active on this MARS request".into())
         })?;
-        client.write_streamed_chunk(bytes).await
+        client.begin_mars_operation();
+        let res = client.write_streamed_chunk(bytes).await;
+        client.end_mars_operation();
+        res
     }
 
     /// Marks the currently open streamed parameter as SQL NULL.
     pub fn write_streamed_null(&mut self) -> TdsResult<()> {
-        self.verify_generation()?;
-        let client = self.inner.as_deref_mut().ok_or_else(|| {
+        let client = self.client_for_read()?.ok_or_else(|| {
             Error::UsageError("No streamed parameter write is active on this MARS request".into())
         })?;
         client.write_streamed_null()
@@ -2375,11 +2448,12 @@ impl TdsRequest {
 
     /// Finishes the currently open streamed parameter on this MARS request.
     pub async fn end_streamed_param(&mut self) -> TdsResult<StreamedParamStatus> {
-        self.verify_generation()?;
-        let client = self.inner.as_deref_mut().ok_or_else(|| {
+        let client = self.client_for_read()?.ok_or_else(|| {
             Error::UsageError("No streamed parameter write is active on this MARS request".into())
         })?;
+        client.begin_mars_operation();
         let res = client.end_streamed_param().await;
+        client.end_mars_operation();
         self.sync_post_token_state();
         if matches!(res, Ok(StreamedParamStatus::Complete(StatementResult::End))) {
             self.release_session_if_clean();
@@ -2390,8 +2464,13 @@ impl TdsRequest {
     /// Cancels an in-progress streamed parameter write on this MARS request.
     pub async fn cancel_streamed_write(&mut self) -> TdsResult<()> {
         self.verify_generation()?;
+        if self.discard_interrupted() {
+            return Ok(());
+        }
         if let Some(client) = self.inner.as_deref_mut() {
+            client.begin_mars_operation();
             client.cancel_streamed_write().await;
+            client.end_mars_operation();
             self.sync_post_token_state();
             self.release_session_if_clean();
         }
@@ -2410,11 +2489,12 @@ impl TdsRequest {
 
     /// Drains the remainder of the current result set.
     pub async fn complete_current_result(&mut self) -> TdsResult<bool> {
-        self.verify_generation()?;
-        let Some(client) = self.inner.as_deref_mut() else {
+        let Some(client) = self.client_for_read()? else {
             return Ok(false);
         };
+        client.begin_mars_operation();
         let res = client.complete_current_result().await;
+        client.end_mars_operation();
         self.sync_post_token_state();
         if matches!(res, Ok(false)) {
             self.release_session_if_clean();
@@ -2424,11 +2504,12 @@ impl TdsRequest {
 
     /// Completes a failed statement under `BatchErrorMode::Continue`.
     pub async fn complete_failed_statement(&mut self) -> TdsResult<bool> {
-        self.verify_generation()?;
-        let Some(client) = self.inner.as_deref_mut() else {
+        let Some(client) = self.client_for_read()? else {
             return Ok(false);
         };
+        client.begin_mars_operation();
         let res = client.complete_failed_statement().await;
+        client.end_mars_operation();
         self.sync_post_token_state();
         if matches!(res, Ok(false)) {
             self.release_session_if_clean();
@@ -2449,8 +2530,13 @@ impl TdsRequest {
     /// Abandons the current query on this request via per-SID `ATTENTION`.
     pub async fn abandon_query(&mut self, timeout_secs: u32) -> TdsResult<()> {
         self.verify_generation()?;
+        if self.discard_interrupted() {
+            return Ok(());
+        }
         if let Some(client) = self.inner.as_deref_mut() {
+            client.begin_mars_operation();
             let res = client.abandon_query(timeout_secs).await;
+            client.end_mars_operation();
             self.sync_post_token_state();
             self.release_session_if_clean();
             res
@@ -2468,7 +2554,7 @@ impl TdsRequest {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<&mut TdsClient> {
-        if self.inner.is_some() {
+        if self.inner.is_some() && !self.discard_interrupted() {
             self.verify_generation()?;
             return Ok(self.inner.as_deref_mut().expect("checked Some"));
         }
@@ -2488,11 +2574,12 @@ impl TdsRequest {
 
     /// Advances to the next navigable result boundary in the current batch.
     pub async fn advance(&mut self) -> TdsResult<StatementResult> {
-        self.verify_generation()?;
-        let Some(client) = self.inner.as_deref_mut() else {
+        let Some(client) = self.client_for_read()? else {
             return Ok(StatementResult::End);
         };
+        client.begin_mars_operation();
         let res = client.advance().await;
+        client.end_mars_operation();
         self.sync_post_token_state();
         if matches!(res, Ok(StatementResult::End)) {
             self.release_session_if_clean();
@@ -2502,11 +2589,12 @@ impl TdsRequest {
 
     /// Advances directly to the next row-returning result set.
     pub async fn advance_to_rows(&mut self) -> TdsResult<bool> {
-        self.verify_generation()?;
-        let Some(client) = self.inner.as_deref_mut() else {
+        let Some(client) = self.client_for_read()? else {
             return Ok(false);
         };
+        client.begin_mars_operation();
         let res = client.advance_to_rows().await;
+        client.end_mars_operation();
         self.sync_post_token_state();
         if matches!(res, Ok(false)) {
             self.release_session_if_clean();
@@ -2519,11 +2607,13 @@ impl TdsRequest {
     where
         W: RowWriter + Send + ?Sized,
     {
-        self.verify_generation()?;
-        let Some(client) = self.inner.as_deref_mut() else {
+        let Some(client) = self.client_for_read()? else {
             return Ok(false);
         };
-        client.next_row_into(writer).await
+        client.begin_mars_operation();
+        let res = client.next_row_into(writer).await;
+        client.end_mars_operation();
+        res
     }
 
     /// Non-blocking attempt to decode the next row from transport-buffered bytes.
@@ -2531,8 +2621,7 @@ impl TdsRequest {
     where
         W: RowWriter + Send + ?Sized,
     {
-        self.verify_generation()?;
-        let Some(client) = self.inner.as_deref_mut() else {
+        let Some(client) = self.client_for_read()? else {
             return Ok(BufferedRowPoll::Exhausted);
         };
         client.try_next_buffered_row_into(writer)
@@ -2543,27 +2632,29 @@ impl TdsRequest {
     where
         W: RowWriter + Send + ?Sized,
     {
-        self.verify_generation()?;
         let client = self
-            .inner
-            .as_deref_mut()
+            .client_for_read()?
             .ok_or_else(|| Error::UsageError("No active row on this MARS request".to_string()))?;
-        client.finish_row_into(writer).await
+        client.begin_mars_operation();
+        let res = client.finish_row_into(writer).await;
+        client.end_mars_operation();
+        res
     }
 
     /// Positions the pull cursor on the next row.
     pub async fn next_row_cursor(&mut self) -> TdsResult<bool> {
-        self.verify_generation()?;
-        let Some(client) = self.inner.as_deref_mut() else {
+        let Some(client) = self.client_for_read()? else {
             return Ok(false);
         };
-        client.next_row_cursor().await
+        client.begin_mars_operation();
+        let res = client.next_row_cursor().await;
+        client.end_mars_operation();
+        res
     }
 
     /// Non-blocking pull-cursor positioning attempt from buffered bytes.
     pub fn try_next_row_cursor(&mut self) -> TdsResult<CursorPoll<bool>> {
-        self.verify_generation()?;
-        let Some(client) = self.inner.as_deref_mut() else {
+        let Some(client) = self.client_for_read()? else {
             return Ok(CursorPoll::Ready(false));
         };
         client.try_next_row_cursor()
@@ -2571,27 +2662,36 @@ impl TdsRequest {
 
     /// Reads column `target` from the positioned pull-cursor row.
     pub async fn read_row_column(&mut self, target: usize) -> TdsResult<CursorColumn> {
-        self.verify_generation()?;
-        let Some(client) = self.inner.as_deref_mut() else {
+        let Some(client) = self.client_for_read()? else {
             return Ok(CursorColumn::RowEnded);
         };
-        client.read_row_column(target).await
+        client.begin_mars_operation();
+        let res = client.read_row_column(target).await;
+        client.end_mars_operation();
+        res
     }
 
     /// Reads the next chunk of an active PLP column stream.
     pub async fn read_active_plp_chunk(&mut self, out: &mut [u8]) -> TdsResult<PlpChunk> {
-        self.verify_generation()?;
-        let client = self.inner.as_deref_mut().ok_or_else(|| {
+        let client = self.client_for_read()?.ok_or_else(|| {
             Error::UsageError("No active PLP stream on this MARS request".to_string())
         })?;
-        client.read_active_plp_chunk(out).await
+        client.begin_mars_operation();
+        let res = client.read_active_plp_chunk(out).await;
+        client.end_mars_operation();
+        res
     }
 
     /// Drains any remaining results on this MARS request and returns its clean
     /// SMP session to the connection's 10-session cache.
     pub async fn close_query(&mut self) -> TdsResult<()> {
+        if self.discard_interrupted() {
+            return Ok(());
+        }
         if let Some(client) = self.inner.as_deref_mut() {
+            client.begin_mars_operation();
             let res = client.close_query().await;
+            client.end_mars_operation();
             self.sync_post_token_state();
             self.release_session_if_clean();
             res
@@ -2602,11 +2702,12 @@ impl TdsRequest {
 
     /// Sends TDS `ATTENTION` on this MARS request's SID only and drains to `DONE_ATTN`.
     pub async fn send_attention_with_timeout(&mut self, timeout: Duration) -> TdsResult<bool> {
-        self.verify_generation()?;
-        let Some(client) = self.inner.as_deref_mut() else {
+        let Some(client) = self.client_for_read()? else {
             return Ok(true);
         };
+        client.begin_mars_operation();
         let res = client.send_attention_with_timeout(timeout).await;
+        client.end_mars_operation();
         self.sync_post_token_state();
         if matches!(res, Ok(true)) {
             self.release_session_if_clean();
@@ -2744,19 +2845,23 @@ impl ResultSet for TdsRequest {
     }
 
     async fn next_row(&mut self) -> TdsResult<Option<Vec<ColumnValues>>> {
-        self.verify_generation()?;
-        let Some(client) = self.inner.as_deref_mut() else {
+        let Some(client) = self.client_for_read()? else {
             return Ok(None);
         };
-        client.next_row().await
+        client.begin_mars_operation();
+        let res = client.next_row().await;
+        client.end_mars_operation();
+        res
     }
 
     async fn next_row_into(&mut self, writer: &mut (dyn RowWriter + Send)) -> TdsResult<bool> {
-        self.verify_generation()?;
-        let Some(client) = self.inner.as_deref_mut() else {
+        let Some(client) = self.client_for_read()? else {
             return Ok(false);
         };
-        client.next_row_into(writer).await
+        client.begin_mars_operation();
+        let res = client.next_row_into(writer).await;
+        client.end_mars_operation();
+        res
     }
 
     fn maybe_has_unread_rows(&self) -> bool {
@@ -2772,49 +2877,12 @@ impl ResultSet for TdsRequest {
 
 impl Drop for TdsRequest {
     fn drop(&mut self) {
-        self.settle_reset_guard();
-        let Some(mut client) = self.inner.take() else {
-            // Idle/clean handle: drop reset_guard and active_token normally.
-            return;
-        };
-
-        // Fail-closed conditions: mid-write (partial TDS message without EOM),
-        // active explicit transaction, or unacknowledged RESETCONNECTION carrier.
-        let mid_write = client.has_active_streamed_write();
-        let active_txn = self.mars.current_transaction_descriptor() != 0;
-        let unsettled_reset = self.reset_guard.as_ref().is_some_and(|g| !g.acknowledged);
-
-        if !client.has_open_batch()
-            && !mid_write
-            && !unsettled_reset
-            && client.is_smp_transport_clean()
-        {
-            client.commit_mars_batch_env_if_dirty();
-            if let Some(net) = client.take_network_transport_for_mars_cache() {
-                self.mars.checkin_session(net);
-            }
-            return;
-        }
-
-        if mid_write || active_txn || unsettled_reset {
-            warn!(
-                mid_write,
-                active_txn,
-                unsettled_reset,
-                "Dirty TdsRequest dropped in non-session-local state; retiring physical MARS connection"
+        if let Some(client) = self.inner.take() {
+            self.mars.settle_dropped_session(
+                client,
+                self.active_token.take(),
+                self.reset_guard.take(),
             );
-            client.abort_mars_batch_env_if_dirty();
-            self.mars.mark_unrecoverable();
-            return;
-        }
-
-        // Autocommit open result set: atomically transfer ActiveRequestToken + client
-        // into connection-owned bounded ATTENTION settlement task.
-        client.abort_mars_batch_env_if_dirty();
-        if let Some(token) = self.active_token.take() {
-            self.mars.handoff_dirty_drop(client, token);
-        } else {
-            self.mars.mark_unrecoverable();
         }
     }
 }
@@ -3157,6 +3225,32 @@ mod tests {
         let mut reused = mars.checkout_session().unwrap();
         assert_eq!(reused.take_reset_mode(), ResetConnectionMode::None);
         assert!(!reused.take_reset_dispatched());
+    }
+
+    #[tokio::test]
+    async fn sessions_holding_part_of_a_message_are_not_cached() {
+        use crate::io::reader_writer::NetworkWriter;
+
+        let (client_stream, _server) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &ns,
+            RecoveryContext::new(),
+        );
+        let mut transport =
+            NetworkTransport::from_smp_session(mux.open_session().unwrap(), &test_template());
+        // An SQL batch packet without EOM (MS-TDS 2.2.3.1.2): the server now
+        // holds the start of a message.
+        transport
+            .send(&[0x01, 0x00, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00])
+            .await
+            .unwrap();
+        assert!(!transport.is_smp_clean());
+        mars.checkin_session(transport);
+        assert_eq!(mars.cached_session_count(), 0);
     }
 
     #[tokio::test]

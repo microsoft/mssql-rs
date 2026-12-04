@@ -6,7 +6,8 @@
 use std::time::Duration;
 
 use mssql_mock_tds::{
-    ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SmpMockConfig, SqlDataType,
+    ATTENTION_DELAY_KEY, ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row,
+    SmpMockConfig, SqlDataType,
 };
 use mssql_tds::connection::client_context::ClientContext;
 use mssql_tds::connection::tds_client::{ExecuteOptions, ResultSet, StatementResult, TdsClient};
@@ -522,8 +523,8 @@ async fn mock_mars_reset_connection_missing_ack_fails_closed() {
 }
 
 #[tokio::test]
-async fn mock_mars_dirty_drop_autocommit_recovers_via_attention() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+async fn mock_mars_dirty_drop_of_buffered_response_drains_locally() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     {
         let mut reg = registry.lock().await;
@@ -545,7 +546,7 @@ async fn mock_mars_dirty_drop_autocommit_recovers_via_attention() {
         assert_eq!(expect_int(&leaky.next_row().await.unwrap().unwrap()), 1);
     }
 
-    // The background ATTENTION cleanup task holds an active-request token.
+    // The background cleanup task holds an active-request token.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while client.active_mars_request_count() != 0 {
         assert!(
@@ -564,6 +565,130 @@ async fn mock_mars_dirty_drop_autocommit_recovers_via_attention() {
     assert_eq!(expect_int(&fresh.next_row().await.unwrap().unwrap()), 99);
     fresh.close_query().await.unwrap();
 
+    // The whole response had arrived, so it was drained without ATTENTION and
+    // the session went back to the cache.
+    let smp = first_smp_details(&store).await;
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    assert!(
+        smp.tds_packets.iter().all(|p| p.packet_type != 0x06),
+        "{smp:?}"
+    );
+    assert_eq!(smp.opened_sids, vec![0]);
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_dirty_drop_settles_while_a_sibling_begins_a_transaction() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    // More than the 64-frame receive window, so the response is still
+    // arriving when the request is dropped and settling needs ATTENTION.
+    let values: Vec<i32> = (0..100_000).collect();
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT BIG", int_rows_response("v", &values));
+        reg.register("SELECT OK", int_rows_response("v", &[99]));
+        reg.register(
+            ATTENTION_DELAY_KEY,
+            QueryResponse::select_one().with_delay(Duration::from_millis(500)),
+        );
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    {
+        let mut leaky = client.create_request().unwrap();
+        assert_eq!(
+            leaky.execute("SELECT BIG".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        assert_eq!(expect_int(&leaky.next_row().await.unwrap().unwrap()), 0);
+    }
+    // The dropped request ran in autocommit; a transaction a sibling begins
+    // while its DONE_ATTN is delayed is none of its business.
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    wait_for_smp_details(&store, |smp| {
+        smp.tds_packets.iter().any(|p| p.packet_type == 0x06)
+    })
+    .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while client.active_mars_request_count() != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cleanup did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!client.is_connection_dead());
+
+    let (mut fresh, res) = client
+        .execute_request("SELECT OK".to_string(), ())
+        .await
+        .unwrap();
+    assert_eq!(res, StatementResult::Rows);
+    assert_eq!(expect_int(&fresh.next_row().await.unwrap().unwrap()), 99);
+    fresh.close_query().await.unwrap();
+    drop(fresh);
+    client.commit_transaction_shared(None, ()).await.unwrap();
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_interrupted_execute_closes_its_session() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            "SELECT SLOW",
+            int_rows_response("v", &[1]).with_delay(Duration::from_millis(500)),
+        );
+        reg.register("SELECT 9", int_rows_response("v", &[9]));
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    let mut request = client.create_request().unwrap();
+    let interrupted = tokio::time::timeout(
+        Duration::from_millis(100),
+        request.execute("SELECT SLOW".to_string(), ()),
+    )
+    .await;
+    assert!(interrupted.is_err(), "the response is delayed");
+    // Its response is still owed on that session, so the session is closed
+    // rather than read from or cached.
+    assert!(matches!(
+        request.next_row().await,
+        Err(Error::UsageError(_))
+    ));
+    assert_eq!(
+        request.execute("SELECT 9".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 9);
+    request.close_query().await.unwrap();
+    assert!(!client.is_connection_dead());
+
+    let smp = wait_for_smp_details(&store, |smp| smp.smp_fin_count >= 1).await;
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    assert!(
+        smp.tds_packets.iter().all(|p| p.packet_type != 0x06),
+        "{smp:?}"
+    );
+    assert_eq!(smp.opened_sids, vec![0, 1]);
+
+    drop(request);
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
@@ -1110,6 +1235,63 @@ async fn mock_mars_withdrawn_reset_carrier_rearms_the_reset() {
     assert_eq!(statuses, vec![0x08, 0x00, 0x00, 0x00, 0x03, 0x09]);
 
     drop(carrier);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_request_dropped_mid_send_closes_its_session() {
+    // No ACKs on the first session: the carrier's first four packets go out
+    // and its future is dropped waiting for credit for the fifth.
+    let cfg = SmpMockConfig {
+        stall_ack_on_sid: Some(0),
+        ..Default::default()
+    };
+    let (addr, registry, store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 9", int_rows_response("v", &[9]));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client.try_prepare_reset_connection(false).unwrap();
+
+    let mut carrier = client.create_request().unwrap();
+    let interrupted = tokio::time::timeout(
+        Duration::from_millis(500),
+        carrier.execute(long_batch(5 * MOCK_PACKET_PAYLOAD / 2), ()),
+    )
+    .await;
+    assert!(interrupted.is_err(), "the fifth packet has no credit");
+    drop(carrier);
+    // MS-TDS 2.2.1.7 forbids ATTENTION before the message is complete; the
+    // session's FIN discards it, reset bit included.
+    assert!(client.reset_pending());
+    assert!(!client.is_connection_dead());
+
+    let (mut fresh, res) = client
+        .execute_request("SELECT 9".to_string(), ())
+        .await
+        .unwrap();
+    assert_eq!(res, StatementResult::Rows);
+    assert_eq!(expect_int(&fresh.next_row().await.unwrap().unwrap()), 9);
+    fresh.close_query().await.unwrap();
+    assert!(!client.reset_pending());
+
+    let smp = wait_for_smp_details(&store, |smp| smp.smp_fin_count >= 1).await;
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    assert!(
+        smp.tds_packets.iter().all(|p| p.packet_type != 0x06),
+        "{smp:?}"
+    );
+    assert_eq!(smp.opened_sids, vec![0, 1]);
+    let statuses = |sid| -> Vec<u8> { batch_packets(&smp, sid).iter().map(|p| p.0).collect() };
+    assert_eq!(statuses(0), vec![0x08, 0x00, 0x00, 0x00]);
+    assert_eq!(statuses(1), vec![0x09]);
+
+    drop(fresh);
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;

@@ -649,6 +649,12 @@ struct MarsClientState {
     /// The reset this session carried was withdrawn with its message, for the
     /// holder of the carrier guard to re-arm on the connection.
     reset_withdrawn: bool,
+    /// A batch on this session began, ended, or enlisted a transaction itself.
+    txn_envchange_applied: bool,
+    /// A `TdsRequest` operation started on this session and has not returned.
+    /// Still set once its future is dropped, when the parser and send state the
+    /// future held are gone.
+    operation_in_flight: bool,
     batch_env_dirty: bool,
     in_tm_request: bool,
 }
@@ -661,6 +667,8 @@ impl MarsClientState {
             primary_reset_guard: None,
             reset_acked: false,
             reset_withdrawn: false,
+            txn_envchange_applied: false,
+            operation_in_flight: false,
             batch_env_dirty: false,
             in_tm_request: false,
         }
@@ -673,6 +681,8 @@ impl MarsClientState {
             primary_reset_guard: None,
             reset_acked: false,
             reset_withdrawn: false,
+            txn_envchange_applied: false,
+            operation_in_flight: false,
             batch_env_dirty: false,
             in_tm_request: false,
         }
@@ -1352,6 +1362,51 @@ impl TdsClient {
             .is_some_and(|state| std::mem::take(&mut state.reset_withdrawn))
     }
 
+    /// Whether this session's request ran inside a transaction or changed one.
+    /// The descriptor is the one its last request was dispatched with, so a
+    /// sibling's later `BEGIN` does not count.
+    pub(crate) fn mars_request_in_transaction(&self) -> bool {
+        self.execution_context.get_transaction_descriptor() != 0
+            || self
+                .mars_state
+                .as_ref()
+                .is_some_and(|state| state.txn_envchange_applied)
+    }
+
+    pub(crate) fn begin_mars_operation(&mut self) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.operation_in_flight = true;
+        }
+    }
+
+    pub(crate) fn end_mars_operation(&mut self) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.operation_in_flight = false;
+        }
+    }
+
+    /// A `TdsRequest` operation on this session never returned: its future
+    /// was dropped mid-send or mid-response.
+    pub(crate) fn mars_operation_interrupted(&self) -> bool {
+        self.mars_state
+            .as_ref()
+            .is_some_and(|state| state.operation_in_flight)
+    }
+
+    /// The server holds part of a message on this `[MC-SMP]` session.
+    pub(crate) fn smp_mid_message(&self) -> bool {
+        matches!(&self.transport, AnyTransport::Network(net) if net.smp_mid_message())
+    }
+
+    /// A request session that never touched the shared transaction can fail on
+    /// its own: closing it (`FIN`) discards its work without affecting siblings.
+    fn mars_failure_is_session_local(&self) -> bool {
+        self.mars_state
+            .as_ref()
+            .is_some_and(|state| state.is_child_session)
+            && !self.mars_request_in_transaction()
+    }
+
     pub(crate) fn take_network_transport_for_mars_cache(&mut self) -> Option<NetworkTransport> {
         let template = self.mars.as_ref()?.template();
         let placeholder =
@@ -1503,6 +1558,11 @@ impl TdsClient {
                     *u64_change.new_value(),
                     from_tm,
                 )?;
+                if let Some(state) = self.mars_state.as_mut()
+                    && !from_tm
+                {
+                    state.txn_envchange_applied = true;
+                }
                 self.execution_context
                     .set_transaction_descriptor(mars.current_transaction_descriptor());
                 Ok(())
@@ -6636,6 +6696,10 @@ impl TdsClient {
     ///
     /// See [`Self::drain_failure_lost_the_transport`] for the split.
     ///
+    /// Under MARS only this request's `[MC-SMP]` session is retired when it never
+    /// touched the shared transaction: its `FIN` ends the work the drain gave up
+    /// on, and sibling sessions keep the physical connection.
+    ///
     /// What this does not do: it does not close the socket. A caller reusing
     /// this `TdsClient` directly is still stopped by the known-dead gate in
     /// [`Self::check_and_reconnect`]: after a desync it returns
@@ -6651,7 +6715,9 @@ impl TdsClient {
             return;
         }
         self.transport.mark_known_dead();
-        if let Some(mars) = &self.mars {
+        if let Some(mars) = &self.mars
+            && !self.mars_failure_is_session_local()
+        {
             mars.mark_unrecoverable();
         }
         if !Self::drain_failure_lost_the_transport(error) {
