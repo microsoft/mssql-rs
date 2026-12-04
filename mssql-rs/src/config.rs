@@ -23,11 +23,113 @@
 //! ```
 
 use mssql_tds::connection::client_context::{
-    ClientContext, DriverVersion, TdsAuthenticationMethod,
+    ClientContext, DEFAULT_CONNECT_TIMEOUT_SECS, DriverVersion,
+    EntraIdTokenFactory as TdsTokenFactory, TdsAuthenticationMethod,
 };
 use mssql_tds::core::EncryptionSetting;
+use mssql_tds::error::Error as TdsError;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+/// The Entra credential flow requested by the server challenge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntraAuthenticationMethod {
+    /// The caller owns the credential implementation and token acquisition flow.
+    TokenCredential,
+    /// Managed identity.
+    ManagedIdentity,
+    /// Workload identity.
+    WorkloadIdentity,
+    /// Service principal credentials.
+    ServicePrincipal,
+    /// Interactive browser-based authentication.
+    Interactive,
+    /// Device code authentication.
+    DeviceCode,
+}
+
+impl From<EntraAuthenticationMethod> for TdsAuthenticationMethod {
+    fn from(method: EntraAuthenticationMethod) -> Self {
+        match method {
+            EntraAuthenticationMethod::TokenCredential => Self::ActiveDirectoryTokenCredential,
+            EntraAuthenticationMethod::ManagedIdentity => Self::ActiveDirectoryManagedIdentity,
+            EntraAuthenticationMethod::WorkloadIdentity => Self::ActiveDirectoryWorkloadIdentity,
+            EntraAuthenticationMethod::ServicePrincipal => Self::ActiveDirectoryServicePrincipal,
+            EntraAuthenticationMethod::Interactive => Self::ActiveDirectoryInteractive,
+            EntraAuthenticationMethod::DeviceCode => Self::ActiveDirectoryDeviceCodeFlow,
+        }
+    }
+}
+
+/// The server-provided inputs needed to acquire an Entra access token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntraTokenChallenge {
+    /// The service principal name that identifies the token audience.
+    pub spn: String,
+    /// The security token service URL supplied by the server.
+    pub sts_url: String,
+    /// The credential flow requested by the connection configuration.
+    pub auth_method: EntraAuthenticationMethod,
+}
+
+/// How token acquisition failed.
+#[derive(Debug, thiserror::Error)]
+pub enum EntraTokenError {
+    /// The challenge or token configuration is invalid; login must not retry.
+    #[error("{0}")]
+    Rejected(String),
+    /// Token acquisition may succeed on a new connection attempt.
+    #[error("{0}")]
+    Transient(String),
+    /// The caller cancelled token acquisition; login must not retry.
+    #[error("Entra token acquisition cancelled")]
+    Cancelled,
+}
+
+/// Acquires an Entra access token after the server sends a FedAuth challenge.
+#[async_trait::async_trait]
+pub trait EntraIdTokenFactory: Send + Sync {
+    /// Returns a JWT for the challenged audience.
+    ///
+    /// Return [`EntraTokenError::Rejected`] for an unexpected SPN/STS URL or
+    /// invalid configuration, [`EntraTokenError::Transient`] for a retryable
+    /// acquisition failure, and [`EntraTokenError::Cancelled`] when acquisition
+    /// was cancelled by the provider.
+    async fn create_token(&self, challenge: EntraTokenChallenge)
+    -> Result<String, EntraTokenError>;
+}
+
+#[derive(Clone)]
+struct SharedEntraFactory {
+    factory: Arc<dyn EntraIdTokenFactory>,
+    auth_method: EntraAuthenticationMethod,
+}
+
+#[async_trait::async_trait]
+impl TdsTokenFactory for SharedEntraFactory {
+    async fn create_token(
+        &self,
+        spn: String,
+        sts_url: String,
+        _auth_method: TdsAuthenticationMethod,
+    ) -> mssql_tds::core::TdsResult<Vec<u8>> {
+        let token = self
+            .factory
+            .create_token(EntraTokenChallenge {
+                spn,
+                sts_url,
+                auth_method: self.auth_method,
+            })
+            .await
+            .map_err(|error| match error {
+                EntraTokenError::Rejected(message) => TdsError::UsageError(message),
+                EntraTokenError::Transient(message) => TdsError::ConnectionError(message),
+                EntraTokenError::Cancelled => TdsError::TokenAcquisitionCancelled,
+            })?;
+        Ok(token.encode_utf16().flat_map(u16::to_le_bytes).collect())
+    }
+}
 
 /// The driver name sent in the TDS Login7 packet and UserAgent feature extension.
 /// Follows the MS driver naming convention (e.g., `MS-TDS`, `MS-PYTHON`).
@@ -138,6 +240,14 @@ pub enum AuthMethod {
     /// pre-acquired access token (JWT). Acquire the token from MSAL /
     /// `azure_identity` / `oauth2`, scoped for `https://database.windows.net/.default`.
     AadToken { token: String },
+    /// Microsoft Entra ID authentication using a factory called on demand.
+    /// See [`Self::entra_token_factory`] for the challenge and validation contract.
+    EntraTokenFactory {
+        /// Factory shared by clones of the configuration.
+        factory: Arc<dyn EntraIdTokenFactory>,
+        /// Credential flow supplied to the factory and advertised during login.
+        auth_method: EntraAuthenticationMethod,
+    },
 }
 
 impl fmt::Debug for AuthMethod {
@@ -152,6 +262,10 @@ impl fmt::Debug for AuthMethod {
             Self::AadToken { .. } => formatter
                 .debug_struct("AadToken")
                 .field("token", &"<REDACTED>")
+                .finish(),
+            Self::EntraTokenFactory { auth_method, .. } => formatter
+                .debug_struct("EntraTokenFactory")
+                .field("auth_method", auth_method)
                 .finish(),
         }
     }
@@ -178,6 +292,36 @@ impl AuthMethod {
             token: token.into(),
         }
     }
+
+    /// Acquire an Entra ID token only when the server sends a FedAuthInfo challenge.
+    ///
+    /// The factory receives the server-provided SPN and STS URL. Validate them
+    /// against trusted configuration **before** acquiring a token. A
+    /// [`EntraTokenError::Rejected`] error aborts login without sending a token.
+    /// [`EntraTokenError::Transient`] failures are retried according to
+    /// [`Config::connect_retry_count`] while connecting to the initial endpoint.
+    /// Once the server redirects the client, a failure on the routed endpoint is
+    /// terminal and does not restart the initial connection. [`EntraTokenError::Cancelled`]
+    /// always stops login without retrying. Return the JWT as a string; the
+    /// driver performs the required UTF-16LE encoding.
+    ///
+    /// Clones share the factory, which can be called again on a new login,
+    /// including after routing or session recovery. No credential SDK is required
+    /// by the driver. Keep TLS certificate validation enabled in production.
+    pub fn entra_token_factory(factory: impl EntraIdTokenFactory + 'static) -> Self {
+        Self::entra_token_factory_for(EntraAuthenticationMethod::TokenCredential, factory)
+    }
+
+    /// Use a specific Entra credential flow with a challenge-time token factory.
+    pub fn entra_token_factory_for(
+        auth_method: EntraAuthenticationMethod,
+        factory: impl EntraIdTokenFactory + 'static,
+    ) -> Self {
+        Self::EntraTokenFactory {
+            factory: Arc::new(factory),
+            auth_method,
+        }
+    }
 }
 
 /// Fluent connection configuration builder, mirroring tiberius' `Config`.
@@ -194,6 +338,10 @@ impl AuthMethod {
 /// | Database | `master` |
 /// | Encryption | [`On`](EncryptionLevel::On) |
 /// | Trust cert | `false` |
+/// | Connect timeout | Native default (15 seconds) |
+/// | Login timeout | 15 seconds, independent of connect timeout |
+/// | Connect retry count | Native default (1 retry) |
+/// | Connect retry interval | Native default (10 seconds) |
 #[derive(Debug, Clone)]
 pub struct Config {
     host: String,
@@ -211,6 +359,10 @@ pub struct Config {
     send_string_parameters_as_unicode: bool,
     multi_subnet_failover: bool,
     transport: Transport,
+    connect_timeout: u32,
+    login_timeout: u32,
+    connect_retry_count: Option<u32>,
+    connect_retry_interval: Option<u32>,
 }
 
 impl Config {
@@ -235,6 +387,10 @@ impl Config {
             send_string_parameters_as_unicode: true,
             multi_subnet_failover: false,
             transport: Transport::Tcp,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT_SECS,
+            login_timeout: DEFAULT_CONNECT_TIMEOUT_SECS,
+            connect_retry_count: None,
+            connect_retry_interval: None,
         }
     }
 
@@ -259,6 +415,47 @@ impl Config {
     /// Set the authentication method (see [`AuthMethod`]).
     pub fn authentication(&mut self, auth: AuthMethod) -> &mut Self {
         self.auth = auth;
+        self
+    }
+
+    /// Set the timeout for each TCP connect attempt, in seconds.
+    ///
+    /// A value of `0` uses the native per-attempt timeout (15 seconds).
+    /// Changing this setting does not change the overall login deadline.
+    pub fn connect_timeout(&mut self, seconds: u32) -> &mut Self {
+        self.connect_timeout = match seconds {
+            0 => DEFAULT_CONNECT_TIMEOUT_SECS,
+            seconds => seconds,
+        };
+        self
+    }
+
+    /// Set the overall login timeout, in seconds, including network connect,
+    /// the TDS handshake, and token acquisition.
+    ///
+    /// The deadline does not interrupt SQL Browser instance discovery or
+    /// LocalDB startup, so `Client::connect` can take longer than this timeout.
+    ///
+    /// `None` restores the default of 15 seconds. `Some(0)` disables the overall
+    /// deadline without changing the per-attempt timeout.
+    pub fn login_timeout(&mut self, seconds: Option<u32>) -> &mut Self {
+        self.login_timeout = seconds.unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
+        self
+    }
+
+    /// Set the number of retries after a transient connection failure and the
+    /// number of reconnection attempts after an idle connection failure.
+    ///
+    /// `0` disables both login retries and idle connection recovery.
+    /// Login retries are subject to the login deadline.
+    pub fn connect_retry_count(&mut self, count: u32) -> &mut Self {
+        self.connect_retry_count = Some(count);
+        self
+    }
+
+    /// Set the delay between connection retries, in seconds.
+    pub fn connect_retry_interval(&mut self, seconds: u32) -> &mut Self {
+        self.connect_retry_interval = Some(seconds);
         self
     }
 
@@ -516,7 +713,28 @@ impl Config {
                 ctx.tds_authentication_method = TdsAuthenticationMethod::AccessToken;
                 ctx.access_token = Some(token.clone());
             }
+            AuthMethod::EntraTokenFactory {
+                factory,
+                auth_method,
+            } => {
+                let method: TdsAuthenticationMethod = (*auth_method).into();
+                ctx.tds_authentication_method = method.clone();
+                ctx.auth_method_map.insert(
+                    method,
+                    Box::new(SharedEntraFactory {
+                        factory: Arc::clone(factory),
+                        auth_method: *auth_method,
+                    }),
+                );
+            }
         }
+
+        ctx.connect_timeout = self.connect_timeout;
+        ctx.login_timeout = Some(self.login_timeout);
+        ctx.connect_retry_count = self.connect_retry_count.unwrap_or(ctx.connect_retry_count);
+        ctx.connect_retry_interval = self
+            .connect_retry_interval
+            .unwrap_or(ctx.connect_retry_interval);
 
         ctx.encryption_options.trust_server_certificate = self.trust_cert;
         ctx.encryption_options.server_certificate = self.server_certificate.clone();
@@ -571,13 +789,75 @@ impl Default for Config {
 #[cfg(test)]
 mod tests {
     use crate::config::*;
-    use mssql_tds::connection::client_context::TdsAuthenticationMethod;
 
     #[test]
     fn default_config() {
         let cfg = Config::new();
         assert_eq!(cfg.get_addr(), "localhost:1433");
         assert_eq!(cfg.datasource_string(), "tcp:localhost,1433");
+    }
+
+    #[test]
+    fn entra_authentication_methods_map_to_tds() {
+        let cases = [
+            (
+                EntraAuthenticationMethod::TokenCredential,
+                TdsAuthenticationMethod::ActiveDirectoryTokenCredential,
+            ),
+            (
+                EntraAuthenticationMethod::ManagedIdentity,
+                TdsAuthenticationMethod::ActiveDirectoryManagedIdentity,
+            ),
+            (
+                EntraAuthenticationMethod::WorkloadIdentity,
+                TdsAuthenticationMethod::ActiveDirectoryWorkloadIdentity,
+            ),
+            (
+                EntraAuthenticationMethod::ServicePrincipal,
+                TdsAuthenticationMethod::ActiveDirectoryServicePrincipal,
+            ),
+            (
+                EntraAuthenticationMethod::Interactive,
+                TdsAuthenticationMethod::ActiveDirectoryInteractive,
+            ),
+            (
+                EntraAuthenticationMethod::DeviceCode,
+                TdsAuthenticationMethod::ActiveDirectoryDeviceCodeFlow,
+            ),
+        ];
+
+        for (facade, tds) in cases {
+            assert_eq!(TdsAuthenticationMethod::from(facade), tds);
+        }
+    }
+
+    #[test]
+    fn connection_settings_preserve_native_defaults_and_explicit_values() {
+        let mut cfg = Config::new();
+        let native = ClientContext::default();
+        let ctx = cfg.to_client_context();
+        assert_eq!(ctx.connect_timeout, native.connect_timeout);
+        assert_eq!(ctx.login_timeout, Some(15));
+        assert_eq!(ctx.connect_retry_count, native.connect_retry_count);
+        assert_eq!(ctx.connect_retry_interval, native.connect_retry_interval);
+
+        cfg.connect_timeout(3)
+            .login_timeout(Some(0))
+            .connect_retry_count(0)
+            .connect_retry_interval(2);
+        let ctx = cfg.to_client_context();
+        assert_eq!(ctx.connect_timeout, 3);
+        assert_eq!(ctx.login_timeout, Some(0));
+        assert_eq!(ctx.connect_retry_count, 0);
+        assert_eq!(ctx.connect_retry_interval, 2);
+
+        cfg.login_timeout(None);
+        let ctx = cfg.to_client_context();
+        assert_eq!((ctx.connect_timeout, ctx.login_timeout), (3, Some(15)));
+
+        cfg.login_timeout(Some(60)).connect_timeout(0);
+        let ctx = cfg.to_client_context();
+        assert_eq!((ctx.connect_timeout, ctx.login_timeout), (15, Some(60)));
     }
 
     #[test]
