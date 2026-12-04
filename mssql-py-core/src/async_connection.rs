@@ -469,12 +469,16 @@ impl PyAsyncConnection {
         let dispatch = self.tracing_dispatch.clone();
         let future = async move {
             let mut guard = ConnectionOperationGuard::new(future_state, operation_id);
-            let mut client = client
+            let connection = client;
+            let mut client = connection
                 .lock_operation(operation_id)
                 .await
                 .map_err(map_claim_error)?;
+            let mars = client.is_mars_enabled();
             let result = async {
-                if !client.is_mars_enabled() {
+                if mars {
+                    connection.drain_mars_requests().await?;
+                } else {
                     client.close_query().await?;
                 }
                 if guard.session_state.is_broken() {
@@ -508,6 +512,9 @@ impl PyAsyncConnection {
             });
             drop(client);
             if result.is_ok() {
+                if mars {
+                    guard.session_state.forget_mars_result_sets();
+                }
                 guard.complete()?;
             }
             result?;
@@ -643,6 +650,50 @@ asyncio.run(run())",
         runtime.block_on(result).unwrap();
         assert_eq!(std::sync::Arc::strong_count(&transport), 1);
         assert!(transport.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mars_commit_drains_cursor_results_before_the_transaction_request() {
+        use pyo3::types::PyDict;
+
+        use crate::async_session::ClaimError;
+
+        let runtime = pyo3_async_runtimes::tokio::get_runtime();
+        let (connection, store, shutdown) =
+            runtime.block_on(crate::async_handle::mars_connection_with_pending_cursor());
+        let state = connection.state.clone();
+        let wrapper = PyAsyncConnection {
+            tds_client: Some(connection),
+            tracing_dispatch: None,
+            autocommit: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            session_state: state.clone(),
+            default_query_timeout: 0,
+        };
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals
+                .set_item("conn", Py::new(py, wrapper).unwrap())
+                .unwrap();
+            // Without the drain the mock, like SQL Server, refuses the COMMIT (3981).
+            py.run(
+                cr"import asyncio
+async def run():
+    await conn.commit()
+asyncio.run(run())",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+        assert!(!state.is_broken());
+        assert_eq!(
+            runtime.block_on(crate::async_handle::transaction_request_types(&store)),
+            vec![5, 7],
+            "BEGIN, then COMMIT"
+        );
+        // As on a single session, the drained cursor has no result set left.
+        assert_eq!(state.claim_fetch(1).unwrap_err(), ClaimError::NoResultSet);
+        let _ = shutdown.send(());
     }
 
     #[test]

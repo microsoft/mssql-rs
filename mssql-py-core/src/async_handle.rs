@@ -334,6 +334,28 @@ impl LogicalConnection {
         }
     }
 
+    /// Drains the pending results of every MARS cursor request, as a
+    /// single-session transaction request drains the shared session first.
+    /// SQL Server rejects COMMIT and ROLLBACK while requests of the
+    /// transaction have pending results (error 3981), and a request dropped
+    /// with unread results inside a transaction retires the connection.
+    pub(crate) async fn drain_mars_requests(&self) -> TdsResult<()> {
+        if !self.mars_enabled {
+            return Ok(());
+        }
+        let requests: Vec<_> = self
+            .mars_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for request in requests {
+            request.lock().await.close_query().await?;
+        }
+        Ok(())
+    }
+
     /// The first close owns teardown; cancelling a waiter does not cancel that owner.
     pub(crate) fn start_close(
         self: &Arc<Self>,
@@ -385,6 +407,14 @@ impl LogicalConnection {
                     "Connection cleanup timed out while settling operations; connection discarded",
                 ))
             } else {
+                let drained = match timeout_at(deadline, connection.drain_mars_requests()).await {
+                    Ok(result) => result.map_err(|error| {
+                        map_tds_error("Connection cleanup failed", error, Vec::new())
+                    }),
+                    Err(_) => Err(OperationalError::new_err(
+                        "Connection cleanup timed out; connection discarded",
+                    )),
+                };
                 connection
                     .mars_requests
                     .lock()
@@ -392,7 +422,12 @@ impl LogicalConnection {
                     .clear();
                 let handle = connection.handle.lock().await.take();
                 match handle {
-                    None => Ok(()),
+                    None => drained,
+                    Some(handle) if drained.is_err() => {
+                        connection.state.mark_broken();
+                        drop(handle);
+                        drained
+                    }
                     Some(handle) if connection.state.is_broken() => {
                         drop(handle);
                         match mode {
@@ -575,6 +610,97 @@ impl LogicalConnection {
         self.state.begin_close();
         self.handle.lock().await.take()
     }
+}
+
+/// A MARS connection to `mssql-mock-tds` inside a shared transaction whose
+/// cursor 1 has read one row of a result larger than the client's receive
+/// window, so the server still holds unsent output on that session.
+#[cfg(test)]
+pub(crate) async fn mars_connection_with_pending_cursor() -> (
+    Arc<LogicalConnection>,
+    Arc<Mutex<mssql_mock_tds::ConnectionStore>>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    use mssql_mock_tds::{
+        ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SmpMockConfig,
+        SqlDataType,
+    };
+    use mssql_tds::connection::client_context::ClientContext;
+    use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+    use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+
+    let server = MockTdsServer::new("127.0.0.1:0")
+        .await
+        .expect("bind mock server")
+        .with_smp_config(SmpMockConfig::default());
+    let addr = server.local_addr();
+    let rows = (0..100_000)
+        .map(|n| Row::new(vec![ColumnValue::Int(n)]))
+        .collect();
+    server.query_registry().lock().await.register(
+        "SELECT BIG",
+        QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
+    );
+    let store = server.connection_store();
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+
+    let mut ctx = ClientContext::default();
+    ctx.user_name = "sa".to_string();
+    ctx.password = "MockPass123!".to_string();
+    ctx.database = "master".to_string();
+    ctx.encryption_options = EncryptionOptions {
+        mode: EncryptionSetting::PreferOff,
+        trust_server_certificate: true,
+        host_name_in_cert: None,
+        server_certificate: None,
+    };
+    ctx.mars_enabled = true;
+    let datasource = format!("tcp:{},{}", addr.ip(), addr.port());
+    let client = TdsConnectionProvider {}
+        .create_client(ctx, &datasource, None)
+        .await
+        .expect("MARS connect");
+    let connection = Arc::new(LogicalConnection::new(client));
+
+    let (begin, _) = connection.state.claim_connection_operation().unwrap();
+    connection
+        .lock_operation(begin)
+        .await
+        .unwrap()
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .expect("BEGIN");
+    connection.state.release_operation(begin);
+
+    let claim = connection.state.claim_execute(1).unwrap();
+    {
+        let mut cursor = connection
+            .lock_cursor_operation(claim.operation_id)
+            .await
+            .unwrap();
+        cursor
+            .execute("SELECT BIG".into(), ExecuteOptions::default())
+            .await
+            .expect("execute on cursor 1");
+        let mut writer = mssql_tds::datatypes::row_writer::DefaultRowWriter::new(1);
+        assert!(cursor.next_row_into(&mut writer).await.unwrap());
+    }
+    assert!(connection.state.finish_execute(claim.operation_id, true));
+    (connection, store, shutdown)
+}
+
+/// Request types of the transaction manager requests the mock received.
+#[cfg(test)]
+pub(crate) async fn transaction_request_types(
+    store: &Mutex<mssql_mock_tds::ConnectionStore>,
+) -> Vec<u16> {
+    let store = store.lock().await;
+    let (_, info) = store.all().iter().next().expect("mock connection");
+    info.transaction_manager_requests
+        .iter()
+        .map(|&(request_type, _)| request_type)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1451,5 +1577,25 @@ mod tests {
 
         let _ = shutdown_tx.send(());
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn mars_close_with_commit_drains_cursor_results_first() {
+        let (connection, store, shutdown) = super::mars_connection_with_pending_cursor().await;
+        // Dropping cursor 1's request with unread results inside the transaction
+        // would retire the connection, and SQL Server rejects the COMMIT (3981).
+        LogicalConnection::wait_closed(connection.start_close(
+            CloseMode::Commit,
+            CLOSE_TIMEOUT,
+            None,
+        ))
+        .await
+        .expect("close drains cursor 1, then commits");
+        assert_eq!(
+            super::transaction_request_types(&store).await,
+            vec![5, 7],
+            "BEGIN, then COMMIT"
+        );
+        let _ = shutdown.send(());
     }
 }

@@ -446,6 +446,9 @@ impl AsyncConnectionState {
         }
 
         if state.mars_enabled {
+            if Self::connection_operation_active(&state) {
+                return Err(ClaimError::Busy);
+            }
             let drain_previous = match state.mars_operations.get(&cursor_id) {
                 None => false,
                 Some(active) if active.phase == OperationPhase::Fetching => true,
@@ -544,6 +547,15 @@ impl AsyncConnectionState {
         {
             return Err(ClaimError::Busy);
         }
+        // MARS cursors run on their own sessions; a transaction request must not
+        // overlap one that is still executing or fetching.
+        if state
+            .mars_operations
+            .values()
+            .any(|active| active.phase != OperationPhase::Fetching)
+        {
+            return Err(ClaimError::Busy);
+        }
 
         let operation_id = self.allocate_operation_id();
         let previous = state.active_operation.replace(ActiveOperation {
@@ -574,6 +586,20 @@ impl AsyncConnectionState {
         }
     }
 
+    /// Drops the pending result sets of MARS cursors after their requests were
+    /// drained for a transaction request, as the single-session path does.
+    pub(crate) fn forget_mars_result_sets(&self) {
+        let mut state = self.lock();
+        state
+            .mars_operations
+            .retain(|_, active| active.phase != OperationPhase::Fetching);
+    }
+
+    /// Whether a connection operation (transaction request) owns the connection.
+    fn connection_operation_active(state: &AsyncSessionState) -> bool {
+        state.mars_enabled && state.active_operation.is_some()
+    }
+
     pub(crate) fn claim_fetch(&self, cursor_id: CursorId) -> Result<FetchClaim, ClaimError> {
         let mut state = self.lock();
         match state.lifecycle {
@@ -584,6 +610,9 @@ impl AsyncConnectionState {
         }
 
         let active = if state.mars_enabled {
+            if Self::connection_operation_active(&state) {
+                return Err(ClaimError::Busy);
+            }
             let Some(active) = state.mars_operations.get_mut(&cursor_id) else {
                 return Err(ClaimError::NoResultSet);
             };
@@ -622,6 +651,9 @@ impl AsyncConnectionState {
         }
 
         if state.mars_enabled {
+            if Self::connection_operation_active(&state) {
+                return Err(ClaimError::Busy);
+            }
             let drain_previous = match state.mars_operations.get(&cursor_id) {
                 None => false,
                 Some(active) if active.phase == OperationPhase::Fetching => true,
@@ -1026,6 +1058,31 @@ mod tests {
         let cl2 = state.claim_cursor_close(2).expect("close 2");
         state.release_operation(cl1.operation_id);
         state.release_operation(cl2.operation_id);
+    }
+
+    #[test]
+    fn mars_transaction_request_excludes_running_cursor_operations() {
+        let state = AsyncConnectionState::new_with_mars(true);
+        let running = state.claim_execute(1).expect("cursor 1 execute");
+        // A transaction request must not overlap a request that is still executing.
+        assert_eq!(
+            state.claim_connection_operation().unwrap_err(),
+            ClaimError::Busy
+        );
+        assert!(state.finish_execute(running.operation_id, true));
+
+        // Pending results alone do not block it; they are drained first.
+        let (transaction, _) = state.claim_connection_operation().expect("transaction");
+        assert_eq!(state.claim_execute(2).unwrap_err(), ClaimError::Busy);
+        assert_eq!(state.claim_fetch(1).unwrap_err(), ClaimError::Busy);
+        assert_eq!(state.claim_cursor_close(1).unwrap_err(), ClaimError::Busy);
+
+        state.forget_mars_result_sets();
+        state.release_operation(transaction);
+        assert_eq!(state.claim_fetch(1).unwrap_err(), ClaimError::NoResultSet);
+        state
+            .claim_execute(2)
+            .expect("cursor 2 after the transaction request");
     }
 
     #[tokio::test(start_paused = true)]
