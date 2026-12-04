@@ -207,14 +207,19 @@ impl RecoveryContext {
     /// sequence 0): the FEATUREEXTACK payload replaces the current (delta)
     /// table, then the login's SESSIONSTATE tokens apply on top. The initial
     /// baseline is untouched; both blocks serialize on the next reconnect.
+    ///
+    /// The delta is replaced even when the acknowledgement carries no state:
+    /// the recovered session numbers its changes from 0 again, so a record kept
+    /// from the dead session would hide them. SqlClient likewise starts a
+    /// recovered session's delta empty (`SessionData(SessionData recoveryData)`
+    /// in `Connection/SessionData.cs`, used by `SqlConnectionInternal`).
     pub(crate) fn adopt_reconnection(
         &mut self,
         settings: &crate::handler::handler_factory::NegotiatedSettings,
         session_state_tokens: &[SessionStateToken],
     ) -> TdsResult<()> {
-        if let Some(ack) = settings.session_recovery_initial_state() {
-            self.session_state_table.apply_feature_ack_to_delta(ack);
-        }
+        self.session_state_table
+            .apply_feature_ack_to_delta(settings.session_recovery_initial_state().unwrap_or(&[]));
         for token in session_state_tokens {
             self.process_session_state(token)?;
         }
@@ -1279,6 +1284,30 @@ mod tests {
         let ctx = make_initialized_context();
         let settings = make_matching_negotiated_settings();
         assert!(ctx.validate_reconnection(&settings).is_ok());
+    }
+
+    /// A recovered session numbers its state changes from 0 again, so a
+    /// recovery whose acknowledgement carries no state still drops the dead
+    /// session's records; otherwise their higher sequence numbers would hide
+    /// the new session's changes.
+    #[test]
+    fn adopt_reconnection_drops_old_state_when_the_acknowledgement_is_empty() {
+        let mut ctx = make_initialized_context();
+        let state = |sequence, data| {
+            make_session_state_token(sequence, vec![make_entry(3, true, vec![data])])
+        };
+        ctx.process_session_state(&state(5, 0xAA)).unwrap();
+        let settings = make_matching_negotiated_settings();
+        assert!(settings.session_recovery_initial_state().is_none());
+
+        ctx.adopt_reconnection(&settings, &[]).unwrap();
+        assert!(ctx.session_state_table.delta[3].is_none());
+        ctx.process_session_state(&state(0, 0xBB)).unwrap();
+        assert_eq!(
+            ctx.session_state_table.delta[3].as_ref().unwrap().data,
+            [0xBB]
+        );
+        assert_eq!(ctx.recovery_count, 1);
     }
 
     #[test]
