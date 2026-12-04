@@ -914,6 +914,7 @@ impl Drop for TdsClient {
             return;
         };
         if state.is_child_session {
+            mars.recycle_session_settings(self.negotiated_settings.take());
             return;
         }
         // Settle any primary-client active request token before dropping.
@@ -1103,7 +1104,13 @@ impl TdsClient {
             let raw_stream = net.take_raw_stream()?;
             (template, raw_stream)
         };
-        let multiplexer = SmpMultiplexer::start(raw_stream);
+        let multiplexer = SmpMultiplexer::start(
+            raw_stream,
+            crate::connection::mars::mars_recv_window(
+                template.packet_size,
+                self.negotiated_settings.login_ack_server_version,
+            ),
+        );
         let recovery_context =
             std::mem::replace(&mut *self.recovery_context, RecoveryContext::new());
         let mars = MarsConnection::new(
@@ -1278,7 +1285,7 @@ impl TdsClient {
     /// Returns the current database name, always reflecting committed MARS changes.
     pub fn current_database(&self) -> Cow<'_, str> {
         if let Some(mars) = &self.mars {
-            Cow::Owned(mars.snapshot_env().database)
+            Cow::Owned(mars.with_env(|env| env.database.clone()))
         } else {
             Cow::Borrowed(&self.negotiated_settings.database)
         }
@@ -1287,7 +1294,7 @@ impl TdsClient {
     /// Returns the current session language, always reflecting committed MARS changes.
     pub fn current_language(&self) -> Cow<'_, str> {
         if let Some(mars) = &self.mars {
-            Cow::Owned(mars.snapshot_env().language)
+            Cow::Owned(mars.with_env(|env| env.language.clone()))
         } else {
             Cow::Borrowed(&self.negotiated_settings.language)
         }
@@ -1296,7 +1303,7 @@ impl TdsClient {
     /// Returns the current character set, always reflecting committed MARS changes.
     pub fn current_char_set(&self) -> Option<Cow<'_, str>> {
         if let Some(mars) = &self.mars {
-            mars.snapshot_env().char_set.map(Cow::Owned)
+            mars.with_env(|env| env.char_set.clone()).map(Cow::Owned)
         } else {
             self.negotiated_settings
                 .char_set
@@ -2028,7 +2035,7 @@ impl TdsClient {
     /// updated value is returned; otherwise the collation negotiated at login.
     pub fn get_collation(&self) -> SqlCollation {
         if let Some(mars) = &self.mars {
-            mars.snapshot_env().database_collation
+            mars.with_env(|env| env.database_collation)
         } else {
             self.negotiated_settings.database_collation
         }
@@ -2064,7 +2071,7 @@ impl TdsClient {
     /// token without comparing names (`sqlctokn.cpp:2866-2882`).
     pub fn database_change_count(&self) -> u64 {
         if let Some(mars) = &self.mars {
-            mars.snapshot_env().database_change_count
+            mars.with_env(|env| env.database_change_count)
         } else {
             self.negotiated_settings.database_change_count
         }
@@ -2096,7 +2103,7 @@ impl TdsClient {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut ctx = rec.client_context.as_deref()?.clone();
-            ctx.database = mars.snapshot_env().database;
+            ctx.database = mars.with_env(|env| env.database.clone());
             ctx
         } else {
             let mut ctx = self.recovery_context.client_context.as_deref()?.clone();

@@ -2,8 +2,7 @@
 // Licensed under the MIT License.
 
 import { codepageByLanguageId, codepageBySortId, Encoding } from './codepages';
-import { tdsToJsTransformers } from './datatypes';
-import { JsSqlDataTypes } from './datatypes/enums';
+import { tdsToJsTransformers, type TdsToJsTransformer } from './datatypes';
 import {
   connect,
   Connection,
@@ -205,7 +204,6 @@ export class SqlJsConnection implements QueryExecutor {
       | null
       | NapiSqlDateTime
       | NapiSqlTime
-      | NapiSqlDateTime
       | NapiSqlDateTime2
       | NapiSqlDateTimeOffset
       | NapiSqlMoney
@@ -213,24 +211,14 @@ export class SqlJsConnection implements QueryExecutor {
       | string
       | NapiF64,
   ): Row {
-    let jsdatatype = metadata.dataType as unknown as JsSqlDataTypes;
-
-    // Use transformer dictionary if available
-    const transformer = tdsToJsTransformers[jsdatatype];
-    if (transformer) {
-      return {
-        metadata,
-        rowVal: transformer(metadata, row),
-      };
-    }
-
-    switch (jsdatatype) {
-      default:
-        return {
-          metadata,
-          rowVal: null,
-        };
-    }
+    // The native output parameter pairs the type in metadata with its matching value.
+    const transformer = tdsToJsTransformers[metadata.dataType] as
+      | TdsToJsTransformer<typeof row>
+      | undefined;
+    return {
+      metadata,
+      rowVal: transformer ? transformer(metadata, row) : null,
+    };
   }
 }
 

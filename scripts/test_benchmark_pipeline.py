@@ -122,6 +122,48 @@ def test_mars_binding_job_dispatches_real_template(run_script, reason, expected)
     ]
 
 
+def test_windows_native_perf_launcher_is_not_the_bench_profile_executable(tmp_path):
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if os.name != "nt" and not (shell and shutil.which("cargo")):
+        pytest.skip("Requires PowerShell and Cargo to exercise the Windows launcher")
+    assert shell, "The Windows lab launcher requires PowerShell"
+    shutil.copyfile(_ROOT / "rust-toolchain.toml", tmp_path / "rust-toolchain.toml")
+    (tmp_path / "Cargo.toml").write_text(
+        '[workspace]\n[package]\nname = "mssql-tds-bench"\nversion = "0.0.0"\nedition = "2024"\n'
+        '[[bin]]\nname = "native-perf"\npath = "probe.rs"\n', encoding="utf-8",
+    )
+    (tmp_path / "probe.rs").write_text(
+        'fn main() {\n'
+        '    println!("{}", std::env::current_exe().unwrap().display());\n'
+        '    for arg in std::env::args().skip(1) { println!("{arg}"); }\n}\n',
+        encoding="utf-8",
+    )
+    runner = _ROOT / "mssql-tds-bench/perf-lab/run-benchmarks.ps1"
+    env = {**os.environ, "RUNNER": str(runner), "CARGO_TARGET_DIR": str(tmp_path / "target"),
+           "CARGO_NET_OFFLINE": "true"}
+
+    def output(*cmd):
+        result = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=90)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.splitlines()
+
+    # Load just the launcher: the full lab script swaps source trees and needs SQL Server.
+    launcher, *args = output(shell, "-NoProfile", "-Command", r"""
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:RUNNER, [ref]$null, [ref]$null)
+foreach ($name in 'Invoke-Native', 'Invoke-NativePerf') {
+    $fn = $ast.Find({ param($n)
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name
+    }, $true)
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+Invoke-NativePerf pairs full 'results with spaces'
+""")
+    assert args == ["pairs", "full", "results with spaces"]
+    bench, = output("cargo", "run", "--quiet", "--profile", "bench", "--bin", "native-perf")
+    assert not Path(launcher).samefile(bench), f"the nested benchmark build would replace {launcher}"
+
+
 def test_scheduled_mars_targets_match_both_fuzz_manifests_and_have_seeds():
     stages = yaml.safe_load((_ROOT / ".pipeline/templates/validation-stages.yml").read_text(encoding="utf-8"))
     fuzz = next(stage for stage in stages["stages"] if stage["displayName"] == "Fuzz Testing Stage")

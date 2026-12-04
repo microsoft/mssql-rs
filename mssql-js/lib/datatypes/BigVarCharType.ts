@@ -3,7 +3,6 @@
 
 import { DataType } from './DataType';
 import { JsSqlDataTypes } from './enums';
-import type { Encoding } from '../codepages';
 
 export class BigVarCharType extends DataType {
   constructor() {

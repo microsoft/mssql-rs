@@ -30,9 +30,9 @@ use crate::connection::tds_client::{
 };
 use crate::connection::transport::any_transport::AnyTransport;
 use crate::connection::transport::network_transport::{NetworkTransport, SmpTransportTemplate};
-use crate::connection::transport::smp::SmpMultiplexer;
+use crate::connection::transport::smp::{INITIAL_SMP_WINDOW, MAX_SMP_RECV_WINDOW, SmpMultiplexer};
 use crate::connection_provider::tds_connection_provider::TdsConnectionProvider;
-use crate::core::{CancelHandle, TdsResult};
+use crate::core::{CancelHandle, TdsResult, Version};
 use crate::datatypes::column_values::ColumnValues;
 use crate::datatypes::row_writer::RowWriter;
 use crate::error::{Error, SqlInfoMessage, TimeoutErrorType};
@@ -54,6 +54,41 @@ pub const DEFAULT_MARS_SESSION_CACHE_CAPACITY: usize = 10;
 
 /// Bounded settlement timeout for an autocommit dirty-drop `ATTENTION` drain.
 const DIRTY_DROP_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bound on a graceful `[MC-SMP]` shutdown before the physical stream is aborted.
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// First SQL Server major version (2017) verified to honor an `[MC-SMP]` receive
+/// window wider than the four packets of `MC-SMP 3.1.3.1`; see
+/// `docs/protocols/spec-ambiguities.md`.
+const MIN_SERVER_MAJOR_FOR_WIDE_SMP_WINDOW: u8 = 14;
+
+/// Bytes of receive credit each MARS session aims to keep in flight.
+const MARS_RECV_WINDOW_BYTES: u32 = 512 * 1024;
+
+/// `[MC-SMP]` receive window, in packets, advertised by every MARS session of a
+/// connection with the given negotiated packet size and LOGINACK server version.
+///
+/// Servers that are not verified to honor a wider window keep the spec default.
+pub(crate) fn mars_recv_window(packet_size: u32, server_version: Option<Version>) -> u32 {
+    if server_version.is_some_and(|v| v.major >= MIN_SERVER_MAJOR_FOR_WIDE_SMP_WINDOW) {
+        (MARS_RECV_WINDOW_BYTES / packet_size.max(1)).clamp(INITIAL_SMP_WINDOW, MAX_SMP_RECV_WINDOW)
+    } else {
+        INITIAL_SMP_WINDOW
+    }
+}
+
+/// Spawns `task` into `set` after dropping tasks that already finished. Only
+/// `close_graceful` joins the set, so without this a long-lived connection would
+/// retain one entry per dirty-drop settlement.
+fn spawn_reaping_finished(
+    set: &mut JoinSet<()>,
+    task: impl Future<Output = ()> + Send + 'static,
+    runtime: &tokio::runtime::Handle,
+) {
+    while set.try_join_next().is_some() {}
+    set.spawn_on(task, runtime);
+}
 
 /// `RESETCONNECTION` handshake phase within [`ConnectionLifecycleState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +118,74 @@ pub(crate) enum ConnectionLifecycleState {
     BrokenUnrecoverable,
 }
 
+impl ConnectionLifecycleState {
+    /// The checkout generation, or 0 once the connection is unrecoverable.
+    fn generation(&self) -> u64 {
+        match *self {
+            Self::Live { generation, .. }
+            | Self::BrokenIdle { generation }
+            | Self::Recovering { generation } => generation,
+            Self::BrokenUnrecoverable => 0,
+        }
+    }
+}
+
+/// [`ConnectionLifecycleState`] behind a mutex, with its generation mirrored in an
+/// atomic so per-row generation checks and liveness reads never take the lock.
+pub(crate) struct Lifecycle {
+    state: Mutex<ConnectionLifecycleState>,
+    /// Republished by every [`LifecycleGuard`] drop while the lock is still held.
+    generation: AtomicU64,
+}
+
+impl Lifecycle {
+    fn new(state: ConnectionLifecycleState) -> Self {
+        Self {
+            generation: AtomicU64::new(state.generation()),
+            state: Mutex::new(state),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> LifecycleGuard<'_> {
+        LifecycleGuard {
+            state: self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            generation: &self.generation,
+        }
+    }
+
+    /// The generation as of the last released lock; 0 once unrecoverable.
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) struct LifecycleGuard<'a> {
+    state: std::sync::MutexGuard<'a, ConnectionLifecycleState>,
+    generation: &'a AtomicU64,
+}
+
+impl std::ops::Deref for LifecycleGuard<'_> {
+    type Target = ConnectionLifecycleState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for LifecycleGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
+}
+
+impl Drop for LifecycleGuard<'_> {
+    fn drop(&mut self) {
+        // Runs before the `state` field releases the mutex.
+        self.generation
+            .store(self.state.generation(), Ordering::Release);
+    }
+}
+
 /// RAII token accounting for one active request or dirty-drop cleanup task.
 ///
 /// Decrements `active_requests` on drop and wakes `idle_notify` when reaching 0.
@@ -99,11 +202,7 @@ impl std::fmt::Debug for ActiveRequestToken {
 impl Drop for ActiveRequestToken {
     fn drop(&mut self) {
         let became_idle = {
-            let mut lc = self
-                .mars
-                .lifecycle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut lc = self.mars.lifecycle.lock();
             match &mut *lc {
                 ConnectionLifecycleState::Live {
                     active_requests, ..
@@ -164,11 +263,7 @@ impl ResetCarrierGuard {
         }
         self.acknowledged = true;
         {
-            let mut lc = self
-                .mars
-                .lifecycle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut lc = self.mars.lifecycle.lock();
             if let ConnectionLifecycleState::Live { reset, .. } = &mut *lc {
                 *reset = ResetPhase::Idle;
             }
@@ -185,11 +280,7 @@ impl Drop for ResetCarrierGuard {
         if !self.dispatched.load(Ordering::Acquire) {
             // Cancelled strictly before handing any packet to SmpDriver: safe to re-arm.
             {
-                let mut lc = self
-                    .mars
-                    .lifecycle
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut lc = self.mars.lifecycle.lock();
                 if let ConnectionLifecycleState::Live { reset, .. } = &mut *lc {
                     *reset = ResetPhase::Armed(self.mode);
                 }
@@ -432,7 +523,7 @@ pub(crate) struct MarsConnection {
     multiplexer: Mutex<Arc<SmpMultiplexer>>,
     template: Mutex<SmpTransportTemplate>,
     session_cache: Mutex<MarsSessionCache>,
-    pub(crate) lifecycle: Mutex<ConnectionLifecycleState>,
+    pub(crate) lifecycle: Lifecycle,
     pub(crate) reset_notify: Notify,
     pub(crate) idle_notify: Notify,
     reconnect_mutex: tokio::sync::Mutex<()>,
@@ -444,15 +535,15 @@ pub(crate) struct MarsConnection {
     pub(crate) shared_recovery: Mutex<Box<RecoveryContext>>,
     /// Immutable template of negotiated session settings (packet size, features, versions).
     negotiated_template: Mutex<NegotiatedSettings>,
+    /// Settings of dropped session clients, reused by later ones of the same login
+    /// instead of deep-cloning `negotiated_template` for every command.
+    spare_settings: Mutex<Vec<NegotiatedSettings>>,
     cleanup_tasks: Mutex<JoinSet<()>>,
 }
 
 impl std::fmt::Debug for MarsConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let lc = *self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let lc = *self.lifecycle.lock();
         f.debug_struct("MarsConnection")
             .field("lifecycle", &lc)
             .field("cached_sessions", &self.cached_session_count())
@@ -473,7 +564,7 @@ impl MarsConnection {
             multiplexer: Mutex::new(Arc::clone(&multiplexer)),
             template: Mutex::new(template),
             session_cache: Mutex::new(MarsSessionCache::new(DEFAULT_MARS_SESSION_CACHE_CAPACITY)),
-            lifecycle: Mutex::new(ConnectionLifecycleState::Live {
+            lifecycle: Lifecycle::new(ConnectionLifecycleState::Live {
                 active_requests: 0,
                 reset: ResetPhase::Idle,
                 generation: 1,
@@ -488,6 +579,7 @@ impl MarsConnection {
             shared_prepared: Mutex::new(SharedPreparedState::new()),
             shared_recovery: Mutex::new(Box::new(recovery_context)),
             negotiated_template: Mutex::new(negotiated_clone),
+            spare_settings: Mutex::new(Vec::new()),
             cleanup_tasks: Mutex::new(JoinSet::new()),
         });
 
@@ -533,10 +625,7 @@ impl MarsConnection {
         };
 
         {
-            let mut lc = self
-                .lifecycle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut lc = self.lifecycle.lock();
             match *lc {
                 ConnectionLifecycleState::Live {
                     active_requests: 0,
@@ -565,10 +654,7 @@ impl MarsConnection {
     /// and aborts the underlying `SmpMultiplexer`.
     pub(crate) fn mark_unrecoverable(&self) {
         {
-            let mut lc = self
-                .lifecycle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut lc = self.lifecycle.lock();
             *lc = ConnectionLifecycleState::BrokenUnrecoverable;
         }
         self.session_cache
@@ -586,46 +672,14 @@ impl MarsConnection {
         self.idle_notify.notify_waiters();
     }
 
+    /// True once the connection is `BrokenUnrecoverable`. An idle-broken connection
+    /// eligible for recovery is not reported dead, matching non-MARS `TdsClient`.
     pub(crate) fn is_dead(&self) -> bool {
-        let lc = *self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match lc {
-            ConnectionLifecycleState::BrokenUnrecoverable => true,
-            ConnectionLifecycleState::BrokenIdle { .. } => {
-                // Report dead only if recovery is no longer eligible; idle-broken
-                // recoverable connections still have cached `is_connection_dead() == false`
-                // until explicitly retired or recovery fails, matching non-MARS TdsClient.
-                false
-            }
-            ConnectionLifecycleState::Live { .. } | ConnectionLifecycleState::Recovering { .. } => {
-                self.multiplexer
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .is_dead()
-                    && matches!(
-                        *self
-                            .lifecycle
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner),
-                        ConnectionLifecycleState::BrokenUnrecoverable
-                    )
-            }
-        }
+        self.lifecycle.generation() == 0
     }
 
     pub(crate) fn current_generation(&self) -> u64 {
-        match *self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-        {
-            ConnectionLifecycleState::Live { generation, .. }
-            | ConnectionLifecycleState::BrokenIdle { generation }
-            | ConnectionLifecycleState::Recovering { generation } => generation,
-            ConnectionLifecycleState::BrokenUnrecoverable => 0,
-        }
+        self.lifecycle.generation()
     }
 
     pub(crate) fn cached_session_count(&self) -> usize {
@@ -636,11 +690,7 @@ impl MarsConnection {
     }
 
     pub(crate) fn active_request_count(&self) -> usize {
-        match *self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-        {
+        match *self.lifecycle.lock() {
             ConnectionLifecycleState::Live {
                 active_requests, ..
             } => active_requests as usize,
@@ -650,10 +700,7 @@ impl MarsConnection {
 
     pub(crate) fn reset_pending(&self) -> bool {
         matches!(
-            *self
-                .lifecycle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
+            *self.lifecycle.lock(),
             ConnectionLifecycleState::Live {
                 reset: ResetPhase::Armed(_) | ResetPhase::InFlight(_),
                 ..
@@ -665,10 +712,7 @@ impl MarsConnection {
     /// cleanup tasks remain, then bumps `checkout_generation` to revoke all idle
     /// stale [`TdsRequest`] handles. Used by both `Reset` and `Ping` pool recycle.
     pub(crate) fn try_revoke_if_idle(&self) -> TdsResult<u64> {
-        let mut lc = self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut lc = self.lifecycle.lock();
         match &mut *lc {
             ConnectionLifecycleState::Live {
                 active_requests,
@@ -714,10 +758,7 @@ impl MarsConnection {
         };
 
         let new_gen = {
-            let mut lc = self
-                .lifecycle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut lc = self.lifecycle.lock();
             match &mut *lc {
                 ConnectionLifecycleState::Live {
                     active_requests,
@@ -806,10 +847,7 @@ impl MarsConnection {
     /// to emit `FIN` if full or dirty).
     pub(crate) fn checkin_session(&self, transport: NetworkTransport) {
         if matches!(
-            *self
-                .lifecycle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
+            *self.lifecycle.lock(),
             ConnectionLifecycleState::Live { .. }
         ) {
             self.session_cache
@@ -823,23 +861,24 @@ impl MarsConnection {
     /// and sharing `self` (`Arc<MarsConnection>`).
     pub(crate) fn build_session_client(self: &Arc<Self>) -> TdsResult<Box<TdsClient>> {
         let transport = self.checkout_session()?;
+        let spare = self
+            .spare_settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
         let mut ns = {
             let tmpl = self
                 .negotiated_template
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            Self::clone_negotiated_settings(&tmpl)
+            match spare {
+                // Every PRELOGIN generates a new connection id, so this rejects
+                // settings negotiated by an earlier login of a reconnected connection.
+                Some(spare) if spare.client_connection_id == tmpl.client_connection_id => spare,
+                _ => Self::clone_negotiated_settings(&tmpl),
+            }
         };
-        let env = self
-            .shared_env
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        ns.database = env.database;
-        ns.language = env.language;
-        ns.char_set = env.char_set;
-        ns.database_collation = env.database_collation;
-        ns.database_change_count = env.database_change_count;
+        self.sync_env_into_settings(&mut ns);
 
         let mut exec = ExecutionContext::new();
         exec.set_transaction_descriptor(self.current_transaction_descriptor());
@@ -850,6 +889,21 @@ impl MarsConnection {
             exec,
             Arc::clone(self),
         )))
+    }
+
+    /// Keeps a dropped session client's settings for the next session client;
+    /// only the environment fields differ between them, and those are re-synced.
+    pub(crate) fn recycle_session_settings(&self, settings: NegotiatedSettings) {
+        if self.is_dead() {
+            return;
+        }
+        let mut spare = self
+            .spare_settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if spare.len() < DEFAULT_MARS_SESSION_CACHE_CAPACITY {
+            spare.push(settings);
+        }
     }
 
     /// Admits a MARS operation:
@@ -890,10 +944,7 @@ impl MarsConnection {
             }
 
             let step = {
-                let mut lc = self
-                    .lifecycle
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut lc = self.lifecycle.lock();
                 match &mut *lc {
                     ConnectionLifecycleState::Live {
                         active_requests,
@@ -1020,10 +1071,7 @@ impl MarsConnection {
 
         // Re-check under lock in case another waiter already recovered or failed.
         {
-            let mut lc = self
-                .lifecycle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut lc = self.lifecycle.lock();
             match *lc {
                 ConnectionLifecycleState::BrokenIdle { generation }
                     if generation == expected_gen =>
@@ -1110,6 +1158,10 @@ impl MarsConnection {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clear();
+                self.spare_settings
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear();
                 self.shared_prepared
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1140,10 +1192,7 @@ impl MarsConnection {
 
                 let new_gen = expected_gen.wrapping_add(1).max(1);
                 {
-                    let mut lc = self
-                        .lifecycle
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut lc = self.lifecycle.lock();
                     *lc = ConnectionLifecycleState::Live {
                         active_requests: 0,
                         reset: ResetPhase::Idle,
@@ -1233,7 +1282,13 @@ impl MarsConnection {
                     })?;
                     let template = net.smp_transport_template();
                     let raw = net.take_raw_stream()?;
-                    let mux = SmpMultiplexer::start(raw);
+                    let mux = SmpMultiplexer::start(
+                        raw,
+                        mars_recv_window(
+                            template.packet_size,
+                            negotiated_settings.login_ack_server_version,
+                        ),
+                    );
                     return Ok((mux, template, negotiated_settings, session_tokens));
                 }
                 Err(Error::OperationCancelledError(msg)) => {
@@ -1321,7 +1376,7 @@ impl MarsConnection {
                 .cleanup_tasks
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            set.spawn_on(cleanup_fut, &runtime_handle);
+            spawn_reaping_finished(&mut set, cleanup_fut, &runtime_handle);
         }));
         if spawned.is_err() {
             warn!("Failed to spawn MARS dirty-drop cleanup task; retiring physical connection");
@@ -1340,10 +1395,7 @@ impl MarsConnection {
             rec.session_recovery_negotiated = false;
         }
         {
-            let mut lc = self
-                .lifecycle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut lc = self.lifecycle.lock();
             *lc = ConnectionLifecycleState::BrokenUnrecoverable;
         }
         self.reset_notify.notify_waiters();
@@ -1375,7 +1427,18 @@ impl MarsConnection {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
-        mux.shutdown(true).await
+        // The shutdown command waits behind any frame the driver is writing; a
+        // peer that stopped reading would otherwise hold close open forever.
+        match tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, mux.shutdown(true)).await {
+            Ok(result) => result,
+            Err(_) => {
+                warn!("MARS graceful shutdown timed out; aborting the physical transport");
+                mux.abort();
+                Err(Error::TimeoutError(TimeoutErrorType::String(
+                    "MARS graceful shutdown timed out; the transport was aborted".to_string(),
+                )))
+            }
+        }
     }
 
     pub(crate) fn current_transaction_descriptor(&self) -> u64 {
@@ -1449,20 +1512,26 @@ impl MarsConnection {
             .query_metadata_cache = QueryMetadataCache::new();
     }
 
-    pub(crate) fn snapshot_env(&self) -> SharedEnvState {
-        self.shared_env
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    /// Reads the connection-default environment under its lock without cloning it.
+    pub(crate) fn with_env<R>(&self, read: impl FnOnce(&SharedEnvState) -> R) -> R {
+        read(
+            &self
+                .shared_env
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
+    /// Copies the five connection-default environment fields into `ns`, reusing
+    /// its string buffers.
     pub(crate) fn sync_env_into_settings(&self, ns: &mut NegotiatedSettings) {
-        let env = self.snapshot_env();
-        ns.database = env.database;
-        ns.language = env.language;
-        ns.char_set = env.char_set;
-        ns.database_collation = env.database_collation;
-        ns.database_change_count = env.database_change_count;
+        self.with_env(|env| {
+            ns.database.clone_from(&env.database);
+            ns.language.clone_from(&env.language);
+            ns.char_set.clone_from(&env.char_set);
+            ns.database_collation = env.database_collation;
+            ns.database_change_count = env.database_change_count;
+        });
     }
 
     pub(crate) fn template(&self) -> SmpTransportTemplate {
@@ -1755,11 +1824,7 @@ impl MarsHandle {
             return Ok(None);
         }
         let admitted = {
-            let mut lc = self
-                .mars
-                .lifecycle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut lc = self.mars.lifecycle.lock();
             match &mut *lc {
                 ConnectionLifecycleState::Live {
                     active_requests,
@@ -2537,7 +2602,7 @@ impl TdsRequest {
         if let Some(ref c) = self.inner {
             c.database().to_string()
         } else {
-            self.mars.snapshot_env().database
+            self.mars.with_env(|env| env.database.clone())
         }
     }
 
@@ -2546,7 +2611,7 @@ impl TdsRequest {
         if let Some(ref c) = self.inner {
             c.language().to_string()
         } else {
-            self.mars.snapshot_env().language
+            self.mars.with_env(|env| env.language.clone())
         }
     }
 
@@ -2555,7 +2620,7 @@ impl TdsRequest {
         if let Some(ref c) = self.inner {
             c.char_set().map(str::to_string)
         } else {
-            self.mars.snapshot_env().char_set
+            self.mars.with_env(|env| env.char_set.clone())
         }
     }
 
@@ -2564,7 +2629,7 @@ impl TdsRequest {
         if let Some(ref c) = self.inner {
             c.get_collation()
         } else {
-            self.mars.snapshot_env().database_collation
+            self.mars.with_env(|env| env.database_collation)
         }
     }
 
@@ -2724,6 +2789,20 @@ mod tests {
     }
 
     #[test]
+    fn recv_window_targets_bytes_only_on_verified_servers() {
+        let v = |major| Some(Version::new(major, 0, 0, 0));
+        // Unverified or unknown servers keep the MC-SMP 3.1.3.1 default.
+        assert_eq!(mars_recv_window(8000, None), INITIAL_SMP_WINDOW);
+        assert_eq!(mars_recv_window(8000, v(13)), INITIAL_SMP_WINDOW);
+        // SQL Server 2017+: about 512 KiB in flight, clamped to 4..=64 packets.
+        assert_eq!(mars_recv_window(8000, v(14)), 64);
+        assert_eq!(mars_recv_window(16_384, v(17)), 32);
+        assert_eq!(mars_recv_window(32_767, v(16)), 16);
+        assert_eq!(mars_recv_window(512, v(16)), MAX_SMP_RECV_WINDOW);
+        assert_eq!(mars_recv_window(0, v(16)), MAX_SMP_RECV_WINDOW);
+    }
+
+    #[test]
     fn transaction_state_cas_and_ambiguous_batch_begin() {
         let mut st = TransactionState::default();
         assert_eq!(st.descriptor, 0);
@@ -2817,7 +2896,7 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_active_failure_never_enters_broken_idle() {
         let (client_stream, _server_stream) = duplex(1024);
-        let mux = SmpMultiplexer::start(Box::new(client_stream));
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
         let ns = create_test_negotiated_settings_internal();
         let mut rec = RecoveryContext::new();
         rec.session_recovery_negotiated = true;
@@ -2833,22 +2912,110 @@ mod tests {
         // Physical failure while active_requests == 1 MUST go straight to BrokenUnrecoverable.
         mars.on_physical_transport_failure();
         assert!(matches!(
-            *mars.lifecycle.lock().unwrap(),
+            *mars.lifecycle.lock(),
             ConnectionLifecycleState::BrokenUnrecoverable
         ));
         // Even after dropping the active token, connection stays BrokenUnrecoverable.
         drop(op);
         assert!(matches!(
-            *mars.lifecycle.lock().unwrap(),
+            *mars.lifecycle.lock(),
             ConnectionLifecycleState::BrokenUnrecoverable
         ));
         assert!(mars.is_dead());
     }
 
     #[tokio::test]
+    async fn finished_cleanup_tasks_do_not_accumulate() {
+        let mut set = JoinSet::new();
+        let runtime = tokio::runtime::Handle::current();
+        for _ in 0..100 {
+            spawn_reaping_finished(&mut set, async {}, &runtime);
+            tokio::task::yield_now().await;
+        }
+        assert!(set.len() <= 1, "{} finished tasks retained", set.len());
+    }
+
+    /// Lock-free generation and liveness reads follow every lifecycle transition.
+    #[tokio::test]
+    async fn published_generation_tracks_lifecycle_transitions() {
+        let (client_stream, _server_stream) = duplex(1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mut rec = RecoveryContext::new();
+        rec.session_recovery_negotiated = true;
+        rec.client_context = Some(Box::new(ClientContext {
+            connect_retry_count: 1,
+            ..Default::default()
+        }));
+        let mars = MarsConnection::new(
+            mux,
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            rec,
+        );
+        let published = |mars: &MarsConnection| (mars.current_generation(), mars.is_dead());
+
+        assert_eq!(published(&mars), (1, false));
+        assert_eq!(mars.try_revoke_if_idle().unwrap(), 2);
+        assert_eq!(published(&mars), (2, false));
+
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        assert_eq!(op.generation, 2);
+        drop(op);
+
+        mars.on_physical_transport_failure();
+        assert!(matches!(
+            *mars.lifecycle.lock(),
+            ConnectionLifecycleState::BrokenIdle { generation: 2 }
+        ));
+        assert_eq!(published(&mars), (2, false));
+        assert_eq!(mars.try_revoke_if_idle().unwrap(), 3);
+        assert_eq!(published(&mars), (3, false));
+
+        mars.mark_unrecoverable();
+        assert_eq!(published(&mars), (0, true));
+    }
+
+    /// A dropped session client's settings serve the next client of the same
+    /// login with the environment re-synced; another login's settings never do.
+    #[tokio::test]
+    async fn session_settings_are_recycled_only_within_their_login() {
+        let (client_stream, _server_stream) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(mux, test_template(), &ns, RecoveryContext::new());
+        let marker = || Some("set on the first client".to_string());
+
+        let mut first = mars.build_session_client().unwrap();
+        first.negotiated_settings.server_reported_name = marker();
+        drop(first);
+        mars.begin_batch_env_mutation();
+        mars.commit_batch_env(
+            "db2".to_string(),
+            "us_english".to_string(),
+            None,
+            ns.database_collation,
+        );
+
+        let second = mars.build_session_client().unwrap();
+        assert_eq!(second.negotiated_settings.server_reported_name, marker());
+        assert_eq!(second.negotiated_settings.database, "db2");
+        drop(second);
+
+        let new_login = uuid::Uuid::new_v4();
+        mars.negotiated_template
+            .lock()
+            .unwrap()
+            .client_connection_id = new_login;
+        let third = mars.build_session_client().unwrap();
+        assert_eq!(third.negotiated_settings.client_connection_id, new_login);
+        assert_eq!(third.negotiated_settings.server_reported_name, None);
+        assert_eq!(third.negotiated_settings.database, "db2");
+    }
+
+    #[tokio::test]
     async fn lifecycle_idle_failure_with_recovery_enters_broken_idle() {
         let (client_stream, _server_stream) = duplex(1024);
-        let mux = SmpMultiplexer::start(Box::new(client_stream));
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
         let ns = create_test_negotiated_settings_internal();
         let mut rec = RecoveryContext::new();
         rec.session_recovery_negotiated = true;
@@ -2861,7 +3028,7 @@ mod tests {
         let mars = MarsConnection::new(mux, test_template(), &ns, rec);
         mars.on_physical_transport_failure();
         assert!(matches!(
-            *mars.lifecycle.lock().unwrap(),
+            *mars.lifecycle.lock(),
             ConnectionLifecycleState::BrokenIdle { generation: 1 }
         ));
         // BrokenIdle is not yet reported permanently dead so idle recovery can run.
@@ -2873,7 +3040,7 @@ mod tests {
         // Case 1: dropped BEFORE dispatch -> re-arms ResetPhase::Armed.
         let (s1, _p1) = duplex(1024);
         let mars1 = MarsConnection::new(
-            SmpMultiplexer::start(Box::new(s1)),
+            SmpMultiplexer::start(Box::new(s1), INITIAL_SMP_WINDOW),
             test_template(),
             &create_test_negotiated_settings_internal(),
             RecoveryContext::new(),
@@ -2888,7 +3055,7 @@ mod tests {
             // Drop without marking dispatched or acknowledged.
         }
         assert!(matches!(
-            *mars1.lifecycle.lock().unwrap(),
+            *mars1.lifecycle.lock(),
             ConnectionLifecycleState::Live {
                 reset: ResetPhase::Armed(ResetConnectionMode::Reset),
                 ..
@@ -2899,7 +3066,7 @@ mod tests {
         // Case 2: dropped AFTER dispatch without ack -> fails closed (BrokenUnrecoverable).
         let (s2, _p2) = duplex(1024);
         let mars2 = MarsConnection::new(
-            SmpMultiplexer::start(Box::new(s2)),
+            SmpMultiplexer::start(Box::new(s2), INITIAL_SMP_WINDOW),
             test_template(),
             &create_test_negotiated_settings_internal(),
             RecoveryContext::new(),
@@ -2912,5 +3079,92 @@ mod tests {
             // Drop without mark_acknowledged().
         }
         assert!(mars2.is_dead());
+    }
+
+    /// Accepts `limit` bytes, then holds every further write pending without
+    /// waking (a peer that stopped reading), recording a physical abort.
+    struct WedgedStream {
+        accepted: usize,
+        limit: usize,
+        aborted: Arc<AtomicBool>,
+    }
+
+    impl tokio::io::AsyncRead for WedgedStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl tokio::io::AsyncWrite for WedgedStream {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let take = (self.limit - self.accepted).min(buf.len());
+            if take == 0 {
+                return std::task::Poll::Pending;
+            }
+            self.accepted += take;
+            std::task::Poll::Ready(Ok(take))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl crate::connection::transport::network_transport::Stream for WedgedStream {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+        fn abort(&mut self) {
+            self.aborted.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A peer that stops reading mid-frame cannot hold `close_graceful` open: the
+    /// queued shutdown is abandoned at its bound and the physical stream aborted.
+    #[tokio::test(start_paused = true)]
+    async fn close_graceful_aborts_a_transport_wedged_mid_frame() {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let mux = SmpMultiplexer::start(
+            Box::new(WedgedStream {
+                accepted: 0,
+                limit: 8,
+                aborted: Arc::clone(&aborted),
+            }),
+            INITIAL_SMP_WINDOW,
+        );
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        // Its 16-byte SYN stalls after 8 bytes.
+        let session = mux.open_session().unwrap();
+
+        let started = tokio::time::Instant::now();
+        let closed = mars.close_graceful().await;
+        assert!(matches!(closed, Err(Error::TimeoutError(_))), "{closed:?}");
+        assert_eq!(started.elapsed(), GRACEFUL_SHUTDOWN_TIMEOUT);
+        assert!(matches!(
+            session.recv_data().await,
+            Err(Error::ConnectionClosed(_))
+        ));
+        tokio::task::yield_now().await;
+        assert!(aborted.load(Ordering::SeqCst), "physical stream aborted");
     }
 }

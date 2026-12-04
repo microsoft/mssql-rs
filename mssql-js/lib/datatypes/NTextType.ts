@@ -11,7 +11,7 @@ export class NTextType extends DataType {
   }
   transformForNapiWrites(
     value: bigint | number | string | Date | boolean | null,
-    encoding?: Encoding,
+    _encoding?: Encoding,
   ): unknown {
     return value;
   }

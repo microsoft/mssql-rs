@@ -8,7 +8,11 @@
 //! - Strict 3-state write machine (`Idle -> Writing -> Flushing`) so `poll_flush`
 //!   never interrupts a pending `poll_write` (required by `SchannelTlsStream`),
 //! - Bounded per-poll work budget (`MAX_FRAMES_PER_POLL`) for `current_thread` fairness,
-//! - Bounded-chunk inbound payload reading (`SMP_READ_CHUNK_SIZE`) after header validation,
+//! - Coalesced writes on plaintext streams: frames already queued behind the first
+//!   share its write and flush (`MAX_COALESCED_BYTES`); over TLS each frame is
+//!   written alone,
+//! - Buffered inbound reads (`SMP_READ_CHUNK_SIZE`) that decode and validate each
+//!   header in place before reserving room for its payload,
 //! - Write-stall watchdog aborting wedged physical streams past active deadlines.
 
 use std::collections::VecDeque;
@@ -18,8 +22,7 @@ use std::pin::Pin;
 use std::sync::{Arc, PoisonError};
 use std::task::{Context, Poll};
 
-use bytes::{Bytes, BytesMut};
-use tokio::io::ReadBuf;
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, Sleep};
 use tracing::{debug, trace, warn};
@@ -29,26 +32,35 @@ use crate::connection::transport::smp::header::{SMP_HEADER_SIZE, SmpFlags, SmpHe
 use crate::connection::transport::smp::multiplexer::{
     FatalSmpError, SendCreditGuard, SmpSessionEntry, SmpShared,
 };
+use crate::connection::transport::smp::session::MAX_LOCAL_INFLIGHT_SENDS_PER_SID;
 use crate::core::TdsResult;
 use crate::error::Error;
 
 /// Maximum frames processed per direction per `poll_fn` tick before self-waking.
 const MAX_FRAMES_PER_POLL: usize = 8;
 
-/// Chunk size bound for incremental inbound SMP payload reads.
-const SMP_READ_CHUNK_SIZE: usize = 32 * 1024;
+/// Queued frames gathered into one write and one flush; a batch exceeds it by at
+/// most the last frame added.
+const MAX_COALESCED_BYTES: usize = 64 * 1024;
+
+/// Free space requested from the stream per inbound read, so one read (or one
+/// TLS record drain) yields several frames instead of a header and a payload read
+/// per frame. A frame larger than this is read whole once its header validates.
+const SMP_READ_CHUNK_SIZE: usize = 64 * 1024;
 
 pub(crate) enum SmpDriverCmd {
     Syn {
         entry: Arc<SmpSessionEntry>,
-        done_tx: oneshot::Sender<TdsResult<()>>,
     },
     Data {
         entry: Arc<SmpSessionEntry>,
-        payload: Bytes,
+        /// The whole frame: a zeroed `SMP_HEADER_SIZE` slot the driver stamps at
+        /// wire-commit time, followed by the payload.
+        frame: Vec<u8>,
         deadline: Option<Instant>,
         credit: SendCreditGuard,
-        done_tx: oneshot::Sender<TdsResult<()>>,
+        /// `None` when the sender does not wait for the write.
+        done_tx: Option<oneshot::Sender<TdsResult<()>>>,
     },
     Ack {
         entry: Arc<SmpSessionEntry>,
@@ -61,35 +73,24 @@ pub(crate) enum SmpDriverCmd {
         graceful: bool,
         done_tx: oneshot::Sender<TdsResult<()>>,
     },
-    Abort,
-}
-
-enum ReadState {
-    Header {
-        buf: [u8; SMP_HEADER_SIZE],
-        filled: usize,
-    },
-    Payload {
-        header: SmpHeader,
-        payload: BytesMut,
-        remaining: usize,
-    },
 }
 
 enum WriteState {
     Idle,
     /// Calling `poll_write` ONLY until `cursor == buf.len()`. Never calls
-    /// `poll_flush` in this state (`SchannelTlsStream` duplicate-plaintext invariant).
+    /// `poll_flush` in this state (`SchannelTlsStream` duplicate-plaintext invariant)
+    /// and never changes `buf`, which the stream may have partially encrypted.
+    /// Completions of the frames in `buf` wait in `SmpDriver::batch_done`.
     Writing {
         buf: Vec<u8>,
         cursor: usize,
         deadline: Option<Instant>,
-        done_tx: Option<oneshot::Sender<TdsResult<()>>>,
+        /// `buf` is the driver's coalescing buffer, kept for reuse once written.
+        reusable: bool,
     },
     /// All bytes accepted by `poll_write`; now flushing transport buffers.
     Flushing {
         deadline: Option<Instant>,
-        done_tx: Option<oneshot::Sender<TdsResult<()>>>,
     },
     /// Graceful shutdown: all best-effort FINs flushed, calling `poll_shutdown`.
     ShuttingDown {
@@ -97,13 +98,62 @@ enum WriteState {
     },
 }
 
+/// One outbound frame stamped at wire-commit time.
+struct OutFrame {
+    bytes: FrameBytes,
+    done_tx: Option<oneshot::Sender<TdsResult<()>>>,
+    deadline: Option<Instant>,
+}
+
+impl OutFrame {
+    fn header(hdr: SmpHeader, done_tx: Option<oneshot::Sender<TdsResult<()>>>) -> Self {
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        hdr.encode(&mut raw);
+        Self {
+            bytes: FrameBytes::Header(raw),
+            done_tx,
+            deadline: None,
+        }
+    }
+}
+
+enum FrameBytes {
+    /// A `DATA` frame built by its sender, header stamped in place.
+    Data(Vec<u8>),
+    /// A header-only `SYN`, `ACK` or `FIN` frame.
+    Header([u8; SMP_HEADER_SIZE]),
+}
+
+impl FrameBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Data(frame) => frame,
+            Self::Header(raw) => raw,
+        }
+    }
+}
+
+enum CmdOutcome {
+    Frame(OutFrame),
+    /// Handled without a frame: an elided `ACK`, a failed stamp, or graceful shutdown.
+    Handled,
+    /// The driver must exit.
+    Exit,
+}
+
 pub(crate) struct SmpDriver {
     stream: Box<dyn Stream>,
     shared: Arc<SmpShared>,
     cmd_rx: mpsc::UnboundedReceiver<SmpDriverCmd>,
-    read_state: ReadState,
-    read_scratch: Vec<u8>,
+    /// Inbound bytes read from the stream but not yet dispatched as frames.
+    rx: BytesMut,
     write_state: WriteState,
+    /// Completions of the frames in the current `Writing`/`Flushing` batch.
+    batch_done: Vec<oneshot::Sender<TdsResult<()>>>,
+    /// Reused for multi-frame batches and header-only frames.
+    coalesce_buf: Vec<u8>,
+    /// Off for TLS streams, where SQL Server reads at most one frame per record.
+    coalesce_writes: bool,
     /// Best-effort FIN frames queued during graceful shutdown before `poll_shutdown`.
     shutdown_fins: VecDeque<[u8; SMP_HEADER_SIZE]>,
     pending_shutdown_done: Option<oneshot::Sender<TdsResult<()>>>,
@@ -118,15 +168,14 @@ impl SmpDriver {
         cmd_rx: mpsc::UnboundedReceiver<SmpDriverCmd>,
     ) -> Self {
         Self {
+            coalesce_writes: !stream.is_tls(),
             stream,
             shared,
             cmd_rx,
-            read_state: ReadState::Header {
-                buf: [0u8; SMP_HEADER_SIZE],
-                filled: 0,
-            },
-            read_scratch: vec![0u8; SMP_READ_CHUNK_SIZE],
+            rx: BytesMut::with_capacity(SMP_READ_CHUNK_SIZE),
             write_state: WriteState::Idle,
+            batch_done: Vec::new(),
+            coalesce_buf: Vec::new(),
             shutdown_fins: VecDeque::new(),
             pending_shutdown_done: None,
             stall_sleep: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(3600))),
@@ -139,6 +188,14 @@ impl SmpDriver {
     }
 
     fn poll_loop(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        // Checked before any I/O: an abort must preempt a write the stream holds
+        // pending, which a queued command would never reach.
+        if self.shared.poll_abort_requested(cx) {
+            self.fail_and_abort(FatalSmpError::Closed(
+                "SMP transport connection aborted".to_string(),
+            ));
+            return Poll::Ready(());
+        }
         let mut need_self_wake = false;
 
         // 1. Progress outbound writes (up to MAX_FRAMES_PER_POLL).
@@ -192,16 +249,27 @@ impl SmpDriver {
     }
 
     fn poll_writes(&mut self, cx: &mut Context<'_>) -> LoopStep {
-        let mut frames_completed = 0usize;
+        // Every command taken from `cmd_rx` counts, including those that write
+        // nothing, so a long queue cannot starve reads or the stall watchdog.
+        let mut dequeued = 0usize;
         loop {
             match &mut self.write_state {
                 WriteState::Idle => {
-                    if let Some(fin_bytes) = self.shutdown_fins.pop_front() {
+                    if !self.shutdown_fins.is_empty() {
+                        let mut buf = self.take_coalesce_buf();
+                        let count = if self.coalesce_writes {
+                            self.shutdown_fins.len()
+                        } else {
+                            1
+                        };
+                        for raw in self.shutdown_fins.drain(..count) {
+                            buf.extend_from_slice(&raw);
+                        }
                         self.write_state = WriteState::Writing {
-                            buf: fin_bytes.to_vec(),
+                            buf,
                             cursor: 0,
                             deadline: None,
-                            done_tx: None,
+                            reusable: true,
                         };
                         continue;
                     }
@@ -211,11 +279,21 @@ impl SmpDriver {
                         };
                         continue;
                     }
+                    if dequeued >= MAX_FRAMES_PER_POLL {
+                        return LoopStep::BudgetReached;
+                    }
 
                     match self.cmd_rx.poll_recv(cx) {
                         Poll::Ready(Some(cmd)) => {
-                            if self.handle_cmd(cmd) {
-                                return LoopStep::Done;
+                            dequeued += 1;
+                            match self.stamp_cmd(cmd) {
+                                CmdOutcome::Frame(frame) => {
+                                    if self.start_batch(frame, &mut dequeued) {
+                                        return LoopStep::Done;
+                                    }
+                                }
+                                CmdOutcome::Handled => {}
+                                CmdOutcome::Exit => return LoopStep::Done,
                             }
                         }
                         Poll::Ready(None) => {
@@ -233,65 +311,50 @@ impl SmpDriver {
                     buf,
                     cursor,
                     deadline,
-                    done_tx,
+                    reusable,
                 } => {
                     while *cursor < buf.len() {
                         match Pin::new(&mut *self.stream).poll_write(cx, &buf[*cursor..]) {
                             Poll::Ready(Ok(0)) => {
-                                let tx = done_tx.take();
-                                self.fail_and_abort_with_tx(
-                                    FatalSmpError::Closed(
-                                        "Physical stream accepted zero bytes during SMP write"
-                                            .to_string(),
-                                    ),
-                                    tx,
-                                );
+                                self.fail_and_abort(FatalSmpError::Closed(
+                                    "Physical stream accepted zero bytes during SMP write"
+                                        .to_string(),
+                                ));
                                 return LoopStep::Done;
                             }
                             Poll::Ready(Ok(n)) => {
                                 *cursor += n;
                             }
                             Poll::Ready(Err(err)) => {
-                                let tx = done_tx.take();
-                                self.fail_and_abort_with_tx(
-                                    FatalSmpError::Closed(format!("SMP write error: {err}")),
-                                    tx,
-                                );
+                                self.fail_and_abort(FatalSmpError::Closed(format!(
+                                    "SMP write error: {err}"
+                                )));
                                 return LoopStep::Done;
                             }
                             Poll::Pending => return LoopStep::Pending,
                         }
                     }
-                    let dl = *deadline;
-                    let tx = done_tx.take();
-                    self.write_state = WriteState::Flushing {
-                        deadline: dl,
-                        done_tx: tx,
-                    };
-                }
-                WriteState::Flushing { done_tx, .. } => {
-                    match Pin::new(&mut *self.stream).poll_flush(cx) {
-                        Poll::Ready(Ok(())) => {
-                            if let Some(tx) = done_tx.take() {
-                                let _ = tx.send(Ok(()));
-                            }
-                            self.write_state = WriteState::Idle;
-                            frames_completed += 1;
-                            if frames_completed >= MAX_FRAMES_PER_POLL {
-                                return LoopStep::BudgetReached;
-                            }
-                        }
-                        Poll::Ready(Err(err)) => {
-                            let tx = done_tx.take();
-                            self.fail_and_abort_with_tx(
-                                FatalSmpError::Closed(format!("SMP flush error: {err}")),
-                                tx,
-                            );
-                            return LoopStep::Done;
-                        }
-                        Poll::Pending => return LoopStep::Pending,
+                    let (written, reusable, deadline) = (std::mem::take(buf), *reusable, *deadline);
+                    if reusable {
+                        self.coalesce_buf = written;
                     }
+                    self.write_state = WriteState::Flushing { deadline };
                 }
+                WriteState::Flushing { .. } => match Pin::new(&mut *self.stream).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {
+                        for tx in self.batch_done.drain(..) {
+                            let _ = tx.send(Ok(()));
+                        }
+                        self.write_state = WriteState::Idle;
+                    }
+                    Poll::Ready(Err(err)) => {
+                        self.fail_and_abort(FatalSmpError::Closed(format!(
+                            "SMP flush error: {err}"
+                        )));
+                        return LoopStep::Done;
+                    }
+                    Poll::Pending => return LoopStep::Pending,
+                },
                 WriteState::ShuttingDown { done_tx } => {
                     match Pin::new(&mut *self.stream).poll_shutdown(cx) {
                         Poll::Ready(res) => {
@@ -310,22 +373,78 @@ impl SmpDriver {
         }
     }
 
-    /// Processes one `SmpDriverCmd`, returning `true` if the driver should exit immediately.
-    fn handle_cmd(&mut self, cmd: SmpDriverCmd) -> bool {
-        match cmd {
-            SmpDriverCmd::Abort => {
-                self.fail_and_abort(FatalSmpError::Closed(
-                    "SMP transport connection aborted".to_string(),
-                ));
-                true
+    /// Starts writing `first` together with the frames already queued behind it,
+    /// within `MAX_COALESCED_BYTES` and the per-poll command budget, so they share
+    /// one write sequence and one flush. Over TLS every frame is written alone:
+    /// SQL Server reads at most one SMP frame per TLS record. Returns `true` if
+    /// the driver must exit.
+    fn start_batch(&mut self, first: OutFrame, dequeued: &mut usize) -> bool {
+        let mut deadline = first.deadline;
+        self.batch_done.extend(first.done_tx);
+        // A lone DATA frame is written from its sender's buffer without a copy.
+        let (mut buf, mut reusable) = match first.bytes {
+            FrameBytes::Data(frame) => (frame, false),
+            FrameBytes::Header(raw) => {
+                let mut buf = self.take_coalesce_buf();
+                buf.extend_from_slice(&raw);
+                (buf, true)
             }
+        };
+        while self.coalesce_writes
+            && *dequeued < MAX_FRAMES_PER_POLL
+            && buf.len() < MAX_COALESCED_BYTES
+        {
+            let Ok(cmd) = self.cmd_rx.try_recv() else {
+                break;
+            };
+            *dequeued += 1;
+            // A shutdown's FINs and stream shutdown follow the frames before it.
+            let ends_batch = matches!(cmd, SmpDriverCmd::Shutdown { .. });
+            match self.stamp_cmd(cmd) {
+                CmdOutcome::Frame(next) => {
+                    if !reusable {
+                        let mut joined = self.take_coalesce_buf();
+                        joined.extend_from_slice(&buf);
+                        buf = joined;
+                        reusable = true;
+                    }
+                    buf.extend_from_slice(next.bytes.as_slice());
+                    self.batch_done.extend(next.done_tx);
+                    deadline = earliest(deadline, next.deadline);
+                }
+                CmdOutcome::Handled => {}
+                CmdOutcome::Exit => return true,
+            }
+            if ends_batch {
+                break;
+            }
+        }
+        self.write_state = WriteState::Writing {
+            buf,
+            cursor: 0,
+            deadline,
+            reusable,
+        };
+        false
+    }
+
+    fn take_coalesce_buf(&mut self) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.coalesce_buf);
+        buf.clear();
+        buf
+    }
+
+    /// Stamps one command's frame at wire-commit time (`MC-SMP 3.1.5.2.1`), so
+    /// `SEQNUM`/`WNDW` follow queue order.
+    fn stamp_cmd(&mut self, cmd: SmpDriverCmd) -> CmdOutcome {
+        match cmd {
             SmpDriverCmd::Shutdown { graceful, done_tx } => {
                 if !graceful {
                     self.fail_and_abort_with_tx(
                         FatalSmpError::Closed("SMP connection shut down".to_string()),
                         Some(done_tx),
                     );
-                    return true;
+                    return CmdOutcome::Exit;
                 }
                 // MC-SMP 3.1.1.2: emit best-effort FINs without blocking for peer FIN
                 // because the underlying transport is also closing.
@@ -339,39 +458,36 @@ impl SmpDriver {
                     }
                 }
                 self.pending_shutdown_done = Some(done_tx);
-                false
+                CmdOutcome::Handled
             }
-            SmpDriverCmd::Syn { entry, done_tx } => {
+            SmpDriverCmd::Syn { entry } => {
                 let hdr = {
                     let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
                     core.stamp_syn()
                 };
                 trace!(sid = hdr.sid, wndw = hdr.wndw, "SMP TX SYN");
-                let mut buf = vec![0u8; SMP_HEADER_SIZE];
-                hdr.encode((&mut buf[..SMP_HEADER_SIZE]).try_into().expect("16 bytes"));
-                self.write_state = WriteState::Writing {
-                    buf,
-                    cursor: 0,
-                    deadline: None,
-                    done_tx: Some(done_tx),
-                };
-                false
+                CmdOutcome::Frame(OutFrame::header(hdr, None))
             }
             SmpDriverCmd::Data {
                 entry,
-                payload,
+                mut frame,
                 deadline,
                 mut credit,
                 done_tx,
             } => {
-                let stamped = {
+                let payload_len = frame.len() - SMP_HEADER_SIZE;
+                let (stamped, frees_quota) = {
                     let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+                    // Stamping keeps `seq_num_for_send + reserved_sends` constant, so the
+                    // only sender it can unblock is one waiting on a full local quota.
+                    let frees_quota = core.reserved_sends >= MAX_LOCAL_INFLIGHT_SENDS_PER_SID;
                     // Disarm before stamp_data since stamp_data consumes the reservation.
                     credit.disarm();
-                    core.stamp_data(payload.len())
+                    (core.stamp_data(payload_len), frees_quota)
                 };
-                // Local reserved_sends decremented; wake senders waiting on local quota.
-                entry.send_window_notify.notify_waiters();
+                if frees_quota {
+                    entry.send_window_notify.notify_waiters();
+                }
 
                 match stamped {
                     Ok(hdr) => {
@@ -379,49 +495,45 @@ impl SmpDriver {
                             sid = hdr.sid,
                             seq = hdr.seqnum,
                             wndw = hdr.wndw,
-                            len = payload.len(),
+                            len = payload_len,
                             "SMP TX DATA"
                         );
-                        let mut buf = Vec::with_capacity(SMP_HEADER_SIZE + payload.len());
-                        let mut raw_hdr = [0u8; SMP_HEADER_SIZE];
-                        hdr.encode(&mut raw_hdr);
-                        buf.extend_from_slice(&raw_hdr);
-                        buf.extend_from_slice(&payload);
-                        self.write_state = WriteState::Writing {
-                            buf,
-                            cursor: 0,
+                        let header_slot: &mut [u8; SMP_HEADER_SIZE] = (&mut frame
+                            [..SMP_HEADER_SIZE])
+                            .try_into()
+                            .expect("frame starts with a header slot");
+                        hdr.encode(header_slot);
+                        CmdOutcome::Frame(OutFrame {
+                            bytes: FrameBytes::Data(frame),
+                            done_tx,
                             deadline,
-                            done_tx: Some(done_tx),
-                        };
+                        })
                     }
                     Err(err) => {
-                        let _ = done_tx.send(Err(err));
+                        if let Some(tx) = done_tx {
+                            let _ = tx.send(Err(err));
+                        }
+                        CmdOutcome::Handled
                     }
                 }
-                false
             }
             SmpDriverCmd::Ack { entry } => {
                 let maybe_hdr = {
                     let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
                     core.stamp_ack_if_needed()
                 };
-                if let Some(hdr) = maybe_hdr {
-                    trace!(
-                        sid = hdr.sid,
-                        seq = hdr.seqnum,
-                        wndw = hdr.wndw,
-                        "SMP TX ACK"
-                    );
-                    let mut buf = vec![0u8; SMP_HEADER_SIZE];
-                    hdr.encode((&mut buf[..SMP_HEADER_SIZE]).try_into().expect("16 bytes"));
-                    self.write_state = WriteState::Writing {
-                        buf,
-                        cursor: 0,
-                        deadline: None,
-                        done_tx: None,
-                    };
+                match maybe_hdr {
+                    Some(hdr) => {
+                        trace!(
+                            sid = hdr.sid,
+                            seq = hdr.seqnum,
+                            wndw = hdr.wndw,
+                            "SMP TX ACK"
+                        );
+                        CmdOutcome::Frame(OutFrame::header(hdr, None))
+                    }
+                    None => CmdOutcome::Handled,
                 }
-                false
             }
             SmpDriverCmd::Fin { entry, done_tx } => {
                 let stamped = {
@@ -440,20 +552,13 @@ impl SmpDriver {
                         if recycle_sid {
                             self.shared.remove_sid(hdr.sid);
                         }
-                        let mut buf = vec![0u8; SMP_HEADER_SIZE];
-                        hdr.encode((&mut buf[..SMP_HEADER_SIZE]).try_into().expect("16 bytes"));
-                        self.write_state = WriteState::Writing {
-                            buf,
-                            cursor: 0,
-                            deadline: None,
-                            done_tx: Some(done_tx),
-                        };
+                        CmdOutcome::Frame(OutFrame::header(hdr, Some(done_tx)))
                     }
                     None => {
                         let _ = done_tx.send(Ok(()));
+                        CmdOutcome::Handled
                     }
                 }
-                false
             }
         }
     }
@@ -461,102 +566,17 @@ impl SmpDriver {
     fn poll_reads(&mut self, cx: &mut Context<'_>) -> LoopStep {
         let mut frames_completed = 0usize;
         loop {
-            match &mut self.read_state {
-                ReadState::Header { buf, filled } => {
-                    while *filled < SMP_HEADER_SIZE {
-                        let mut read_buf = ReadBuf::new(&mut buf[*filled..]);
-                        match Pin::new(&mut *self.stream).poll_read(cx, &mut read_buf) {
-                            Poll::Ready(Ok(())) => {
-                                let n = read_buf.filled().len();
-                                if n == 0 {
-                                    self.fail_and_abort(FatalSmpError::Closed(
-                                        "Connection closed by server while reading SMP header"
-                                            .to_string(),
-                                    ));
-                                    return LoopStep::Done;
-                                }
-                                *filled += n;
-                            }
-                            Poll::Ready(Err(err)) => {
-                                self.fail_and_abort(FatalSmpError::Closed(format!(
-                                    "SMP read error while reading header: {err}"
-                                )));
-                                return LoopStep::Done;
-                            }
-                            Poll::Pending => return LoopStep::Pending,
-                        }
-                    }
-
-                    let header = match SmpHeader::decode(buf) {
-                        Ok(h) => h,
-                        Err(err) => {
-                            self.fail_and_abort(FatalSmpError::Protocol(err.to_string()));
-                            return LoopStep::Done;
-                        }
-                    };
+            // Dispatch every complete buffered frame before reading again, so a
+            // later EOF or read error never preempts frames that fully arrived.
+            let needed = match self.next_buffered_frame() {
+                Ok(BufferedFrame::Complete(header)) => {
                     let payload_len = header.payload_len();
-                    if payload_len == 0 {
-                        *filled = 0;
-                        if let Err(err) = self.dispatch_inbound_frame(header, Bytes::new()) {
-                            self.fail_and_abort(FatalSmpError::Protocol(err.to_string()));
-                            return LoopStep::Done;
-                        }
-                        frames_completed += 1;
-                        if frames_completed >= MAX_FRAMES_PER_POLL {
-                            return LoopStep::BudgetReached;
-                        }
-                    } else {
-                        self.read_state = ReadState::Payload {
-                            header,
-                            payload: BytesMut::with_capacity(payload_len.min(SMP_READ_CHUNK_SIZE)),
-                            remaining: payload_len,
-                        };
-                    }
-                }
-                ReadState::Payload {
-                    header,
-                    payload,
-                    remaining,
-                } => {
-                    while *remaining > 0 {
-                        let to_read = (*remaining).min(self.read_scratch.len());
-                        let mut read_buf = ReadBuf::new(&mut self.read_scratch[..to_read]);
-                        match Pin::new(&mut *self.stream).poll_read(cx, &mut read_buf) {
-                            Poll::Ready(Ok(())) => {
-                                let n = read_buf.filled().len();
-                                if n == 0 {
-                                    self.fail_and_abort(FatalSmpError::Closed(
-                                        "Connection closed by server while reading SMP DATA payload"
-                                            .to_string(),
-                                    ));
-                                    return LoopStep::Done;
-                                }
-                                payload.extend_from_slice(read_buf.filled());
-                                *remaining -= n;
-                            }
-                            Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {
-                                continue;
-                            }
-                            Poll::Ready(Err(err)) => {
-                                self.fail_and_abort(FatalSmpError::Closed(format!(
-                                    "SMP read error while reading payload: {err}"
-                                )));
-                                return LoopStep::Done;
-                            }
-                            Poll::Pending => return LoopStep::Pending,
-                        }
-                    }
-
-                    let completed_header = *header;
-                    let completed_payload = std::mem::take(payload).freeze();
-                    self.read_state = ReadState::Header {
-                        buf: [0u8; SMP_HEADER_SIZE],
-                        filled: 0,
-                    };
-
-                    if let Err(err) =
-                        self.dispatch_inbound_frame(completed_header, completed_payload)
-                    {
+                    // Exact-size copy: a payload shares no allocation with the read
+                    // buffer, so a paused session never pins other sessions' bytes.
+                    let payload =
+                        Bytes::copy_from_slice(&self.rx[SMP_HEADER_SIZE..][..payload_len]);
+                    self.rx.advance(SMP_HEADER_SIZE + payload_len);
+                    if let Err(err) = self.dispatch_inbound_frame(header, payload) {
                         self.fail_and_abort(FatalSmpError::Protocol(err.to_string()));
                         return LoopStep::Done;
                     }
@@ -564,9 +584,54 @@ impl SmpDriver {
                     if frames_completed >= MAX_FRAMES_PER_POLL {
                         return LoopStep::BudgetReached;
                     }
+                    continue;
                 }
+                Ok(BufferedFrame::Incomplete { needed }) => needed,
+                Err(err) => {
+                    self.fail_and_abort(FatalSmpError::Protocol(err.to_string()));
+                    return LoopStep::Done;
+                }
+            };
+
+            // `needed` is bounded by MAX_SMP_FRAME_LENGTH once a header validated.
+            self.rx.reserve(needed.max(SMP_READ_CHUNK_SIZE));
+            match tokio_util::io::poll_read_buf(Pin::new(&mut *self.stream), cx, &mut self.rx) {
+                Poll::Ready(Ok(0)) => {
+                    let section = if self.rx.len() < SMP_HEADER_SIZE {
+                        "header"
+                    } else {
+                        "DATA payload"
+                    };
+                    self.fail_and_abort(FatalSmpError::Closed(format!(
+                        "Connection closed by server while reading SMP {section}"
+                    )));
+                    return LoopStep::Done;
+                }
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {}
+                Poll::Ready(Err(err)) => {
+                    self.fail_and_abort(FatalSmpError::Closed(format!("SMP read error: {err}")));
+                    return LoopStep::Done;
+                }
+                Poll::Pending => return LoopStep::Pending,
             }
         }
+    }
+
+    /// Decodes and validates the header at the front of `rx` (`MC-SMP 2.2.1`),
+    /// reporting whether its whole frame is buffered or how many more bytes it needs.
+    fn next_buffered_frame(&self) -> TdsResult<BufferedFrame> {
+        let Some(raw) = self.rx.first_chunk::<SMP_HEADER_SIZE>() else {
+            return Ok(BufferedFrame::Incomplete {
+                needed: SMP_HEADER_SIZE - self.rx.len(),
+            });
+        };
+        let header = SmpHeader::decode(raw)?;
+        let total = header.length as usize;
+        Ok(match total.checked_sub(self.rx.len()) {
+            Some(missing) if missing > 0 => BufferedFrame::Incomplete { needed: missing },
+            _ => BufferedFrame::Complete(header),
+        })
     }
 
     fn dispatch_inbound_frame(&self, header: SmpHeader, payload: Bytes) -> TdsResult<()> {
@@ -612,17 +677,15 @@ impl SmpDriver {
             entry.send_window_notify.notify_waiters();
         }
         if outcome.wake_readers {
-            entry.recv_notify.notify_waiters();
+            entry.recv_waker.wake();
         }
         Ok(())
     }
 
     fn fail_and_abort(&mut self, error: FatalSmpError) {
         let tx = match &mut self.write_state {
-            WriteState::Writing { done_tx, .. }
-            | WriteState::Flushing { done_tx, .. }
-            | WriteState::ShuttingDown { done_tx } => done_tx.take(),
-            WriteState::Idle => None,
+            WriteState::ShuttingDown { done_tx } => done_tx.take(),
+            WriteState::Idle | WriteState::Writing { .. } | WriteState::Flushing { .. } => None,
         };
         self.fail_and_abort_with_tx(error, tx);
     }
@@ -638,6 +701,9 @@ impl SmpDriver {
         if let Some(tx) = active_tx {
             let _ = tx.send(Err(tds_err));
         }
+        for tx in self.batch_done.drain(..) {
+            let _ = tx.send(Err(self.shared.dead_error()));
+        }
         if let Some(tx) = self.pending_shutdown_done.take() {
             let _ = tx.send(Err(self.shared.dead_error()));
         }
@@ -645,15 +711,27 @@ impl SmpDriver {
         // fail cleanly immediately rather than lingering until receiver drop.
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
-                SmpDriverCmd::Syn { done_tx, .. }
-                | SmpDriverCmd::Data { done_tx, .. }
+                SmpDriverCmd::Data {
+                    done_tx: Some(done_tx),
+                    ..
+                }
                 | SmpDriverCmd::Fin { done_tx, .. }
                 | SmpDriverCmd::Shutdown { done_tx, .. } => {
                     let _ = done_tx.send(Err(self.shared.dead_error()));
                 }
-                SmpDriverCmd::Ack { .. } | SmpDriverCmd::Abort => {}
+                SmpDriverCmd::Data { done_tx: None, .. }
+                | SmpDriverCmd::Syn { .. }
+                | SmpDriverCmd::Ack { .. } => {}
             }
         }
+    }
+}
+
+/// The earlier of two optional deadlines, where `None` sets no deadline.
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -663,13 +741,21 @@ enum LoopStep {
     BudgetReached,
 }
 
+/// Progress of the frame at the front of the driver's inbound buffer.
+enum BufferedFrame {
+    /// Header validated and the whole frame (header + payload) is buffered.
+    Complete(SmpHeader),
+    /// More bytes are required before the frame can be dispatched.
+    Incomplete { needed: usize },
+}
+
 #[cfg(test)]
 mod tests {
     use std::io;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
     use super::*;
     use crate::connection::transport::smp::header::{INITIAL_SMP_WINDOW, MAX_SMP_FRAME_LENGTH};
@@ -704,7 +790,7 @@ mod tests {
     #[tokio::test]
     async fn delayed_ack_sent_every_two_consumed_packets() {
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
-        let mux = SmpMultiplexer::start(Box::new(client_io));
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let session = mux.open_session().expect("open sid 0");
 
         let (syn, _) = read_smp_frame(&mut server_io).await;
@@ -770,9 +856,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wide_receive_window_streams_without_acks_and_acks_every_quarter() {
+        let (client_io, mut server_io) = tokio::io::duplex(1024 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), 64);
+        let session = mux.open_session().expect("open sid 0");
+        let (syn, _) = read_smp_frame(&mut server_io).await;
+        assert_eq!(syn, SmpHeader::syn(0, 64));
+
+        // The peer spends all 64 credits before hearing anything back.
+        for seq in 1..=64u32 {
+            write_smp_frame(
+                &mut server_io,
+                SmpHeader::data(0, 4, seq, 4).unwrap(),
+                &seq.to_le_bytes(),
+            )
+            .await;
+        }
+        for seq in 1..=64u32 {
+            assert_eq!(
+                session.recv_data().await.unwrap().unwrap().as_ref(),
+                &seq.to_le_bytes()
+            );
+        }
+        // ACKs are stamped when the driver dequeues them, so ACKs queued while the
+        // reader raced ahead coalesce into fewer frames carrying the latest window.
+        let mut windows = Vec::new();
+        while let Ok((ack, _)) =
+            tokio::time::timeout(Duration::from_millis(50), read_smp_frame(&mut server_io)).await
+        {
+            assert_eq!((ack.flags, ack.sid, ack.seqnum), (SmpFlags::Ack, 0, 0));
+            windows.push(ack.wndw);
+        }
+        assert!(
+            (1..=4).contains(&windows.len()),
+            "at most one ACK per quarter window: {windows:?}"
+        );
+        assert!(windows.windows(2).all(|w| w[0] < w[1]), "{windows:?}");
+        // All 64 retrieved: at most threshold - 1 = 15 packets of credit stay unadvertised.
+        assert!((113..=128).contains(windows.last().unwrap()), "{windows:?}");
+    }
+
+    #[tokio::test]
     async fn data_piggybacks_wndw_and_elides_redundant_ack() {
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
-        let mux = SmpMultiplexer::start(Box::new(client_io));
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let session = mux.open_session().expect("open sid 0");
         let _ = read_smp_frame(&mut server_io).await; // SYN
 
@@ -799,7 +926,7 @@ mod tests {
     #[tokio::test]
     async fn paused_session_does_not_starve_sibling() {
         let (client_io, mut server_io) = tokio::io::duplex(256 * 1024);
-        let mux = SmpMultiplexer::start(Box::new(client_io));
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let s0 = mux.open_session().unwrap();
         let s1 = mux.open_session().unwrap();
         assert_eq!(s0.sid(), 0);
@@ -853,7 +980,7 @@ mod tests {
     #[tokio::test]
     async fn send_blocks_at_window_and_wakes_on_ack_and_cancel_writes_zero_bytes() {
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
-        let mux = SmpMultiplexer::start(Box::new(client_io));
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let session = Arc::new(mux.open_session().unwrap());
         let _ = read_smp_frame(&mut server_io).await; // SYN
 
@@ -902,7 +1029,7 @@ mod tests {
     #[tokio::test]
     async fn zero_byte_data_and_coalesced_over_32k_and_split_payloads() {
         let (client_io, mut server_io) = tokio::io::duplex(512 * 1024);
-        let mux = SmpMultiplexer::start(Box::new(client_io));
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let session = mux.open_session().unwrap();
         let _ = read_smp_frame(&mut server_io).await; // SYN
 
@@ -936,7 +1063,7 @@ mod tests {
     #[tokio::test]
     async fn fin_never_overtakes_committed_data_and_sid_not_reused_before_peer_fin() {
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
-        let mux = SmpMultiplexer::start(Box::new(client_io));
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let s0 = mux.open_session().unwrap();
         assert_eq!(s0.sid(), 0);
         let _ = read_smp_frame(&mut server_io).await; // SYN 0
@@ -970,7 +1097,7 @@ mod tests {
     async fn client_rejects_server_syn_and_unknown_sid() {
         // Case 1: Server sends SYN (MC-SMP 3.3.3.1)
         let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
-        let mux = SmpMultiplexer::start(Box::new(client_io));
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let s0 = mux.open_session().unwrap();
         let _ = read_smp_frame(&mut server_io).await;
         write_smp_frame(&mut server_io, SmpHeader::syn(9, 4), &[]).await;
@@ -979,7 +1106,7 @@ mod tests {
 
         // Case 2: Server sends DATA for unknown SID (MC-SMP 3.1.5.1)
         let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
-        let mux = SmpMultiplexer::start(Box::new(client_io));
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let s0 = mux.open_session().unwrap();
         let _ = read_smp_frame(&mut server_io).await;
         write_smp_frame(&mut server_io, SmpHeader::data(42, 1, 1, 4).unwrap(), b"x").await;
@@ -990,7 +1117,7 @@ mod tests {
     #[tokio::test]
     async fn transport_eof_fires_failure_hook_and_wakes_all_sessions() {
         let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-        let mux = SmpMultiplexer::start(Box::new(client_io));
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let hook_fired = Arc::new(AtomicUsize::new(0));
         let hook_clone = Arc::clone(&hook_fired);
         mux.set_on_physical_failure(move || {
@@ -1085,7 +1212,7 @@ mod tests {
             write_in_progress: false,
             flush_during_pending_write: Arc::clone(&violation),
         };
-        let mux = SmpMultiplexer::start(Box::new(mock));
+        let mux = SmpMultiplexer::start(Box::new(mock), INITIAL_SMP_WINDOW);
         let s = mux.open_session().unwrap();
         let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
         s.send_data(payload, None, None).await.unwrap();
@@ -1143,10 +1270,13 @@ mod tests {
         }
 
         let aborted = Arc::new(AtomicBool::new(false));
-        let mux = SmpMultiplexer::start(Box::new(WedgeAfterSyn {
-            syn_written: 0,
-            aborted: Arc::clone(&aborted),
-        }));
+        let mux = SmpMultiplexer::start(
+            Box::new(WedgeAfterSyn {
+                syn_written: 0,
+                aborted: Arc::clone(&aborted),
+            }),
+            INITIAL_SMP_WINDOW,
+        );
         let s = mux.open_session().unwrap();
         let deadline = Instant::now() + Duration::from_millis(50);
         let res = s.send_data(b"wedged", Some(deadline), None).await;
@@ -1161,10 +1291,471 @@ mod tests {
         assert!(mux.is_dead());
     }
 
+    /// Accepts `limit` bytes, then holds every further write pending forever
+    /// without waking: a peer that stopped reading mid-frame.
+    struct WedgeAfter {
+        accepted: usize,
+        limit: usize,
+        aborted: Arc<AtomicBool>,
+    }
+
+    impl AsyncRead for WedgeAfter {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for WedgeAfter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let room = self.limit - self.accepted;
+            if room == 0 {
+                return Poll::Pending;
+            }
+            let take = room.min(buf.len());
+            self.accepted += take;
+            Poll::Ready(Ok(take))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for WedgeAfter {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+        fn abort(&mut self) {
+            self.aborted.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// `abort` reaches a driver blocked mid-frame on a stream that stopped
+    /// accepting bytes, even though no deadline arms the stall watchdog.
+    #[tokio::test]
+    async fn abort_preempts_a_write_wedged_without_a_deadline() {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let mux = SmpMultiplexer::start(
+            Box::new(WedgeAfter {
+                accepted: 0,
+                limit: SMP_HEADER_SIZE + 10,
+                aborted: Arc::clone(&aborted),
+            }),
+            INITIAL_SMP_WINDOW,
+        );
+        let session = Arc::new(mux.open_session().unwrap());
+        let sender = Arc::clone(&session);
+        let send =
+            tokio::spawn(async move { sender.send_data(b"wedged mid-frame", None, None).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !send.is_finished(),
+            "the frame is wedged after a partial write"
+        );
+
+        mux.abort();
+        let sent = tokio::time::timeout(Duration::from_secs(1), send)
+            .await
+            .expect("abort must fail the wedged send")
+            .unwrap();
+        assert!(matches!(sent, Err(Error::ConnectionClosed(_))));
+        assert!(aborted.load(Ordering::SeqCst), "physical stream aborted");
+        assert!(matches!(
+            session.recv_data().await,
+            Err(Error::ConnectionClosed(_))
+        ));
+        tokio::time::timeout(Duration::from_secs(1), mux.shutdown(true))
+            .await
+            .expect("shutdown after abort returns at once")
+            .unwrap();
+    }
+
+    /// Delegates to a duplex stream, counting reads that delivered bytes and
+    /// handing out at most `max_read` bytes per read.
+    struct ChunkedReads {
+        inner: DuplexStream,
+        max_read: usize,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for ChunkedReads {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut chunk = vec![0u8; self.max_read.min(buf.remaining())];
+            let mut limited = ReadBuf::new(&mut chunk);
+            let polled = Pin::new(&mut self.inner).poll_read(cx, &mut limited);
+            if let Poll::Ready(Ok(())) = polled
+                && !limited.filled().is_empty()
+            {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                buf.put_slice(limited.filled());
+            }
+            polled
+        }
+    }
+
+    impl AsyncWrite for ChunkedReads {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    impl Stream for ChunkedReads {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+    }
+
+    fn chunked_mux(
+        max_read: usize,
+        recv_window: u32,
+    ) -> (Arc<SmpMultiplexer>, DuplexStream, Arc<AtomicUsize>) {
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let stream = ChunkedReads {
+            inner: client_io,
+            max_read,
+            reads: Arc::clone(&reads),
+        };
+        (
+            SmpMultiplexer::start(Box::new(stream), recv_window),
+            server_io,
+            reads,
+        )
+    }
+
+    /// Frames that arrive together are decoded from one buffered read rather
+    /// than one read for each header and another for each payload.
+    #[tokio::test]
+    async fn frames_arriving_together_need_few_stream_reads() {
+        let (mux, mut server_io, reads) = chunked_mux(usize::MAX, 64);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+
+        let mut burst = Vec::new();
+        for seq in 1..=32u32 {
+            let payload = [seq as u8; 100];
+            let mut raw = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(0, payload.len(), seq, 4)
+                .unwrap()
+                .encode(&mut raw);
+            burst.extend_from_slice(&raw);
+            burst.extend_from_slice(&payload);
+        }
+        server_io.write_all(&burst).await.unwrap();
+
+        for seq in 1..=32u32 {
+            assert_eq!(
+                session.recv_data().await.unwrap().unwrap().as_ref(),
+                &[seq as u8; 100]
+            );
+        }
+        let reads = reads.load(Ordering::SeqCst);
+        assert!(reads <= 4, "{reads} reads for 32 frames sent together");
+    }
+
+    /// Headers and payloads split at every byte boundary still reassemble,
+    /// including zero-length DATA, a payload larger than one read chunk, an ACK,
+    /// and a FIN that ends the session.
+    #[tokio::test]
+    async fn frames_reassemble_across_arbitrary_read_boundaries() {
+        let (mux, mut server_io, _reads) = chunked_mux(7, 64);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+
+        let big: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        write_smp_frame(&mut server_io, SmpHeader::data(0, 0, 1, 4).unwrap(), &[]).await;
+        write_smp_frame(&mut server_io, SmpHeader::data(0, 3, 2, 4).unwrap(), b"abc").await;
+        write_smp_frame(&mut server_io, SmpHeader::ack(0, 2, 6), &[]).await;
+        write_smp_frame(
+            &mut server_io,
+            SmpHeader::data(0, big.len(), 3, 6).unwrap(),
+            &big,
+        )
+        .await;
+        write_smp_frame(&mut server_io, SmpHeader::data(0, 1, 4, 6).unwrap(), b"z").await;
+        write_smp_frame(&mut server_io, SmpHeader::fin(0, 4, 6), &[]).await;
+
+        assert_eq!(session.recv_data().await.unwrap().unwrap().as_ref(), b"abc");
+        assert_eq!(
+            session.recv_data().await.unwrap().unwrap().as_ref(),
+            &big[..]
+        );
+        assert_eq!(session.recv_data().await.unwrap().unwrap().as_ref(), b"z");
+        assert!(session.recv_data().await.unwrap().is_none(), "FIN is EOF");
+        assert!(!mux.is_dead());
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_length_fails_the_transport() {
+        let (mux, mut server_io, _reads) = chunked_mux(usize::MAX, 4);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(0, 0, 1, 4).unwrap().encode(&mut raw);
+        raw[4..8].copy_from_slice(&((MAX_SMP_FRAME_LENGTH + 1) as u32).to_le_bytes());
+        server_io.write_all(&raw).await.unwrap();
+
+        assert!(matches!(
+            session.recv_data().await,
+            Err(Error::ProtocolError(_))
+        ));
+        assert!(mux.is_dead());
+    }
+
+    /// Counts the stream calls coalescing saves: writes that accepted bytes and flushes.
+    struct CountingWrites {
+        inner: DuplexStream,
+        tls: bool,
+        writes: Arc<AtomicUsize>,
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for CountingWrites {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for CountingWrites {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if matches!(polled, Poll::Ready(Ok(n)) if n > 0) {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+            }
+            polled
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    impl Stream for CountingWrites {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+        fn is_tls(&self) -> bool {
+            self.tls
+        }
+    }
+
+    /// Queues one DATA frame on each of four sessions before the driver runs and
+    /// returns the `(writes, flushes)` that sent them, after checking the frames
+    /// arrived byte-exact and in queue order.
+    async fn write_four_queued_frames(tls: bool) -> (usize, usize) {
+        let (client_io, mut server_io) = tokio::io::duplex(1024 * 1024);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let stream = CountingWrites {
+            inner: client_io,
+            tls,
+            writes: Arc::clone(&writes),
+            flushes: Arc::clone(&flushes),
+        };
+        let mux = SmpMultiplexer::start(Box::new(stream), INITIAL_SMP_WINDOW);
+        let sessions: Vec<_> = (0..4).map(|_| mux.open_session().unwrap()).collect();
+        for sid in 0..4u16 {
+            let (syn, _) = read_smp_frame(&mut server_io).await;
+            assert_eq!(syn, SmpHeader::syn(sid, INITIAL_SMP_WINDOW));
+        }
+        let writes_before = writes.load(Ordering::SeqCst);
+        let flushes_before = flushes.load(Ordering::SeqCst);
+
+        // Polled together, all four sends are queued before the driver runs again.
+        let payloads: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 100 + usize::from(i)]).collect();
+        let sends = sessions
+            .iter()
+            .zip(&payloads)
+            .map(|(session, payload)| session.send_data(payload, None, None));
+        for sent in futures::future::join_all(sends).await {
+            sent.unwrap();
+        }
+
+        for (sid, payload) in (0u16..).zip(&payloads) {
+            let (hdr, body) = read_smp_frame(&mut server_io).await;
+            assert_eq!(
+                hdr,
+                SmpHeader::data(sid, payload.len(), 1, INITIAL_SMP_WINDOW).unwrap()
+            );
+            assert_eq!(&body, payload);
+        }
+        (
+            writes.load(Ordering::SeqCst) - writes_before,
+            flushes.load(Ordering::SeqCst) - flushes_before,
+        )
+    }
+
+    /// Frames queued while the driver was busy leave in one write and one flush.
+    #[tokio::test]
+    async fn queued_frames_share_one_write_and_one_flush() {
+        assert_eq!(write_four_queued_frames(false).await, (1, 1));
+    }
+
+    /// SQL Server reads at most one SMP frame per TLS record, so over TLS every
+    /// queued frame keeps a write of its own.
+    #[tokio::test]
+    async fn tls_streams_never_share_a_write_between_frames() {
+        assert_eq!(write_four_queued_frames(true).await, (4, 4));
+    }
+
+    /// Graceful shutdown over TLS also writes each session's FIN on its own.
+    #[tokio::test]
+    async fn tls_shutdown_writes_each_fin_alone() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let stream = CountingWrites {
+            inner: client_io,
+            tls: true,
+            writes: Arc::clone(&writes),
+            flushes: Arc::new(AtomicUsize::new(0)),
+        };
+        let mux = SmpMultiplexer::start(Box::new(stream), INITIAL_SMP_WINDOW);
+        let _sessions: Vec<_> = (0..3).map(|_| mux.open_session().unwrap()).collect();
+        for _ in 0..3 {
+            let _ = read_smp_frame(&mut server_io).await; // SYN
+        }
+        let writes_before = writes.load(Ordering::SeqCst);
+
+        mux.shutdown(true).await.unwrap();
+
+        assert_eq!(writes.load(Ordering::SeqCst) - writes_before, 3);
+        let mut fin_sids = Vec::new();
+        for _ in 0..3 {
+            let (fin, _) = read_smp_frame(&mut server_io).await;
+            assert_eq!(fin.flags, SmpFlags::Fin);
+            fin_sids.push(fin.sid);
+        }
+        fin_sids.sort_unstable();
+        assert_eq!(fin_sids, [0, 1, 2]);
+    }
+
+    /// A coalesced batch is retried byte for byte across partial and pending
+    /// writes, and is never flushed while a write is pending.
+    #[tokio::test]
+    async fn coalesced_batch_never_flushes_during_a_pending_write() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let violation = Arc::new(AtomicBool::new(false));
+        let mock = StrictSchannelMockStream {
+            inner: client_io,
+            max_chunk: 7,
+            pending_every: 2,
+            write_calls: 0,
+            write_in_progress: false,
+            flush_during_pending_write: Arc::clone(&violation),
+        };
+        let mux = SmpMultiplexer::start(Box::new(mock), INITIAL_SMP_WINDOW);
+        let sessions: Vec<_> = (0..3).map(|_| mux.open_session().unwrap()).collect();
+        let payloads: Vec<Vec<u8>> = (0..3u8).map(|i| vec![b'a' + i; 20]).collect();
+        let sends = sessions
+            .iter()
+            .zip(&payloads)
+            .map(|(session, payload)| session.send_data(payload, None, None));
+        for sent in futures::future::join_all(sends).await {
+            sent.unwrap();
+        }
+
+        for sid in 0..3u16 {
+            let (syn, _) = read_smp_frame(&mut server_io).await;
+            assert_eq!(syn, SmpHeader::syn(sid, INITIAL_SMP_WINDOW));
+        }
+        for (sid, payload) in (0u16..).zip(&payloads) {
+            let (hdr, body) = read_smp_frame(&mut server_io).await;
+            assert_eq!(
+                hdr,
+                SmpHeader::data(sid, payload.len(), 1, INITIAL_SMP_WINDOW).unwrap()
+            );
+            assert_eq!(&body, payload);
+        }
+        assert!(!violation.load(Ordering::SeqCst));
+    }
+
+    /// A backlog of commands that write nothing still hands the poll back to
+    /// reads and the stall watchdog after the per-poll budget.
+    #[tokio::test]
+    async fn command_backlog_yields_after_the_per_poll_budget() {
+        let (client_io, _server_io) = tokio::io::duplex(1024);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let mut driver = SmpDriver::new(Box::new(client_io), Arc::new(SmpShared::new()), cmd_rx);
+        // Nothing has been received yet, so every ACK is elided at stamp time.
+        let entry = Arc::new(SmpSessionEntry::new(0, INITIAL_SMP_WINDOW));
+        for _ in 0..3 * MAX_FRAMES_PER_POLL {
+            cmd_tx
+                .send(SmpDriverCmd::Ack {
+                    entry: Arc::clone(&entry),
+                })
+                .unwrap();
+        }
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            driver.poll_writes(&mut cx),
+            LoopStep::BudgetReached
+        ));
+        assert_eq!(driver.cmd_rx.len(), 2 * MAX_FRAMES_PER_POLL);
+    }
+
+    /// A sender blocked only on the full local quota wakes once the driver commits
+    /// one of the queued frames; nothing else would wake it here.
+    #[tokio::test]
+    async fn sender_blocked_on_the_local_quota_wakes_when_a_frame_is_committed() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let s = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        write_smp_frame(&mut server_io, SmpHeader::ack(0, 0, 100), &[]).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // Polled together, the first sends fill the quota before the driver runs.
+        let count = MAX_LOCAL_INFLIGHT_SENDS_PER_SID + 1;
+        let payloads: Vec<[u8; 1]> = (1..=count).map(|i| [i as u8]).collect();
+        let sends = payloads.iter().map(|p| s.send_data(p, None, None));
+        let sent = tokio::time::timeout(Duration::from_secs(5), futures::future::join_all(sends))
+            .await
+            .expect("the sender over the quota must wake");
+        assert!(sent.iter().all(Result::is_ok));
+        for seq in 1..=count {
+            let (hdr, body) = read_smp_frame(&mut server_io).await;
+            assert_eq!((hdr.seqnum, body), (seq, vec![seq as u8]));
+        }
+    }
+
     #[tokio::test]
     async fn local_send_quota_bounds_large_peer_wndw() {
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
-        let mux = SmpMultiplexer::start(Box::new(client_io));
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let s = mux.open_session().unwrap();
         let _ = read_smp_frame(&mut server_io).await; // SYN
 
@@ -1191,7 +1782,7 @@ mod tests {
     #[tokio::test]
     async fn current_thread_read_write_fairness() {
         let (client_io, mut server_io) = tokio::io::duplex(256 * 1024);
-        let mux = SmpMultiplexer::start(Box::new(client_io));
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let s = Arc::new(mux.open_session().unwrap());
         let _ = read_smp_frame(&mut server_io).await; // SYN
 
@@ -1257,7 +1848,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_closes_all_sessions_and_try_recv_data_skips_empty() {
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
-        let mux = SmpMultiplexer::start(Box::new(client_io));
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let s0 = mux.open_session().unwrap();
         let s1 = mux.open_session().unwrap();
         assert_eq!(
@@ -1314,7 +1905,7 @@ mod tests {
     #[tokio::test]
     async fn abort_and_enqueue_failure_rolls_back_without_deadlock() {
         let (client_io, _server_io) = tokio::io::duplex(16 * 1024);
-        let mux = SmpMultiplexer::start(Box::new(client_io));
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let _ = mux.runtime_handle();
         let s = mux.open_session().unwrap();
         mux.abort();

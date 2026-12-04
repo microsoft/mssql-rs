@@ -3,7 +3,6 @@
 
 import { DataType } from './DataType';
 import { JsSqlDataTypes } from './enums';
-import type { Encoding } from '../codepages';
 import { fromJsToNapiDateTimeOffsetTransformer } from '../transformers/datetime';
 
 export class DateTimeOffsetType extends DataType {

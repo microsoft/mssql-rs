@@ -236,6 +236,30 @@ impl NegotiatedSettings {
             database_change_count: self.database_change_count,
         }
     }
+
+    /// Moves the settings out, leaving a stand-in that owns no allocations.
+    pub(crate) fn take(&mut self) -> Self {
+        let empty = SessionSettings {
+            packet_size: 0,
+            user_name: String::new(),
+            supported_features: Vec::new(),
+            mars_enabled: false,
+            pre_login_has_fedauth_supported: false,
+            negotiated_encryption_settings: NegotiatedEncryptionSetting::NoEncryption,
+        };
+        std::mem::replace(
+            self,
+            Self::new(
+                empty,
+                SqlCollation::default(),
+                String::new(),
+                String::new(),
+                None,
+                None,
+                None,
+            ),
+        )
+    }
 }
 
 // The settings of the session that are negotiated during the login process. They dont change after login.

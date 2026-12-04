@@ -264,7 +264,8 @@ function reshapeRawToIResult(rawResults: RawResult[]): IResult {
       columns.push({
         index: i,
         name,
-        type: name.length > 0 ? (raw.columns[i].typeId as SqlDataTypes) : undefined,
+        type:
+          name.length > 0 ? (raw.columns[i].typeId as SqlDataTypes) : undefined,
       });
     }
 

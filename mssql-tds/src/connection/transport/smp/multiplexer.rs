@@ -4,15 +4,19 @@
 //! `[MC-SMP]` connection multiplexer and per-session async handle.
 
 use std::collections::HashMap;
+use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
+use futures::task::AtomicWaker;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::connection::transport::network_transport::Stream;
 use crate::connection::transport::smp::driver::{SmpDriver, SmpDriverCmd};
+use crate::connection::transport::smp::header::SMP_HEADER_SIZE;
 use crate::connection::transport::smp::session::{SmpSessionCore, SmpSessionState};
 use crate::core::{CancelHandle, TdsResult};
 use crate::error::{Error, TimeoutErrorType};
@@ -38,7 +42,9 @@ impl FatalSmpError {
 pub(crate) struct SmpSessionEntry {
     pub(crate) sid: u16,
     pub(crate) core: Mutex<SmpSessionCore>,
-    pub(crate) recv_notify: Notify,
+    /// Waker of the session's single reader (the owning `NetworkTransport`), woken
+    /// on inbound `DATA`/`FIN` and when the physical transport dies.
+    pub(crate) recv_waker: AtomicWaker,
     pub(crate) send_window_notify: Notify,
 }
 
@@ -51,11 +57,11 @@ impl std::fmt::Debug for SmpSessionEntry {
 }
 
 impl SmpSessionEntry {
-    fn new(sid: u16) -> Self {
+    pub(crate) fn new(sid: u16, recv_window: u32) -> Self {
         Self {
             sid,
-            core: Mutex::new(SmpSessionCore::new(sid)),
-            recv_notify: Notify::new(),
+            core: Mutex::new(SmpSessionCore::new(sid, recv_window)),
+            recv_waker: AtomicWaker::new(),
             send_window_notify: Notify::new(),
         }
     }
@@ -122,16 +128,35 @@ pub(crate) struct SmpShared {
     pub(crate) fatal_error: Mutex<Option<FatalSmpError>>,
     pub(crate) sessions: Mutex<SessionTable>,
     on_physical_failure: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Set by [`SmpMultiplexer::abort`]. Unlike a queued command, the driver sees
+    /// it on its next poll even while a frame write is pending on the stream.
+    abort_requested: AtomicBool,
+    /// Waker of the driver task, woken by an abort request.
+    driver_waker: AtomicWaker,
 }
 
 impl SmpShared {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             dead: AtomicBool::new(false),
             fatal_error: Mutex::new(None),
             sessions: Mutex::new(SessionTable::default()),
             on_physical_failure: Mutex::new(None),
+            abort_requested: AtomicBool::new(false),
+            driver_waker: AtomicWaker::new(),
         }
+    }
+
+    /// Asks the driver to abort the physical stream at its next poll.
+    fn request_abort(&self) {
+        self.abort_requested.store(true, Ordering::Release);
+        self.driver_waker.wake();
+    }
+
+    /// Registers the driver's waker, then reports whether an abort was requested.
+    pub(crate) fn poll_abort_requested(&self, cx: &Context<'_>) -> bool {
+        self.driver_waker.register(cx.waker());
+        self.abort_requested.load(Ordering::Acquire)
     }
 
     pub(crate) fn is_dead(&self) -> bool {
@@ -178,7 +203,7 @@ impl SmpShared {
             table.entries.values().cloned().collect()
         };
         for entry in entries {
-            entry.recv_notify.notify_waiters();
+            entry.recv_waker.wake();
             entry.send_window_notify.notify_waiters();
         }
     }
@@ -204,6 +229,8 @@ pub(crate) struct SmpMultiplexer {
     pub(crate) shared: Arc<SmpShared>,
     pub(crate) cmd_tx: mpsc::UnboundedSender<SmpDriverCmd>,
     runtime_handle: tokio::runtime::Handle,
+    /// Receive window (`WNDW` packets) every session opened here advertises.
+    recv_window: u32,
 }
 
 impl std::fmt::Debug for SmpMultiplexer {
@@ -215,9 +242,10 @@ impl std::fmt::Debug for SmpMultiplexer {
 }
 
 impl SmpMultiplexer {
-    /// Starts the background full-duplex [`SmpDriver`] owning `stream`.
-    /// Must be called within an active Tokio runtime.
-    pub(crate) fn start(stream: Box<dyn Stream>) -> Arc<Self> {
+    /// Starts the background full-duplex [`SmpDriver`] owning `stream`; sessions
+    /// advertise `recv_window` packets of receive credit (see
+    /// [`SmpSessionCore::new`]). Must be called within an active Tokio runtime.
+    pub(crate) fn start(stream: Box<dyn Stream>, recv_window: u32) -> Arc<Self> {
         let runtime_handle = tokio::runtime::Handle::current();
         let shared = Arc::new(SmpShared::new());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -228,6 +256,7 @@ impl SmpMultiplexer {
             shared,
             cmd_tx,
             runtime_handle,
+            recv_window,
         })
     }
 
@@ -274,17 +303,15 @@ impl SmpMultiplexer {
             let sid = table.allocate_sid().ok_or_else(|| {
                 Error::UsageError("Exhausted all 65,536 SMP session IDs".to_string())
             })?;
-            let entry = Arc::new(SmpSessionEntry::new(sid));
+            let entry = Arc::new(SmpSessionEntry::new(sid, self.recv_window));
             table.entries.insert(sid, Arc::clone(&entry));
             entry
         };
 
-        let (done_tx, _done_rx) = oneshot::channel();
         if self
             .cmd_tx
             .send(SmpDriverCmd::Syn {
                 entry: Arc::clone(&entry),
-                done_tx,
             })
             .is_err()
         {
@@ -315,12 +342,13 @@ impl SmpMultiplexer {
         }
     }
 
-    /// Synchronously aborts the physical transport without awaiting graceful shutdown.
+    /// Synchronously aborts the physical transport without awaiting graceful
+    /// shutdown, including while the driver is blocked writing a frame.
     pub(crate) fn abort(&self) {
         self.shared.mark_dead(FatalSmpError::Closed(
             "SMP transport connection aborted".to_string(),
         ));
-        let _ = self.cmd_tx.send(SmpDriverCmd::Abort);
+        self.shared.request_abort();
     }
 
     #[cfg(test)]
@@ -366,18 +394,21 @@ impl SmpSession {
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        self.send_data_with_hook(payload, deadline, cancel, || {})
+        self.send_data_with_hook(payload, deadline, cancel, true, || {})
             .await
     }
 
     /// Same as [`Self::send_data`], invoking `on_enqueued` immediately after the
     /// packet is committed to `SmpDriver` (conservative dispatch boundary for
-    /// `RESETCONNECTION` verification).
+    /// `RESETCONNECTION` verification). Without `await_write` it returns once the
+    /// frame is committed; a failed write then fails the whole transport, which
+    /// every later send and read reports.
     pub(crate) async fn send_data_with_hook(
         &self,
         payload: &[u8],
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
+        await_write: bool,
         mut on_enqueued: impl FnMut(),
     ) -> TdsResult<()> {
         // Phase 1: wait for send credit and atomically enqueue under entry.core lock.
@@ -395,50 +426,20 @@ impl SmpSession {
                 )));
             }
 
+            // Credit is usually available, so try before registering for a wakeup.
+            if let Enqueued::Committed(done_rx) =
+                self.try_enqueue_data(payload, deadline, await_write, &mut on_enqueued)?
+            {
+                break done_rx;
+            }
             let notified = self.entry.send_window_notify.notified();
             tokio::pin!(notified);
-            // Register waiter BEFORE checking lock to prevent lost wakeups.
+            // Registered before re-checking, so credit freed in between still wakes it.
             notified.as_mut().enable();
-
+            if let Enqueued::Committed(done_rx) =
+                self.try_enqueue_data(payload, deadline, await_write, &mut on_enqueued)?
             {
-                let mut core = self
-                    .entry
-                    .core
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if self.mux.is_dead() {
-                    return Err(self.mux.dead_error());
-                }
-                if core.closing || core.state != SmpSessionState::Established {
-                    return Err(Error::ConnectionClosed(format!(
-                        "SMP session {} is closing or closed",
-                        self.entry.sid
-                    )));
-                }
-                if core.try_reserve_send() {
-                    let (done_tx, done_rx) = oneshot::channel();
-                    let guard = SendCreditGuard::new(Arc::clone(&self.entry));
-                    let cmd = SmpDriverCmd::Data {
-                        entry: Arc::clone(&self.entry),
-                        payload: Bytes::copy_from_slice(payload),
-                        deadline,
-                        credit: guard,
-                        done_tx,
-                    };
-                    if let Err(send_err) = self.mux.cmd_tx.send(cmd) {
-                        // Release credit while holding the lock and disarm guard to avoid
-                        // re-entrant mutex lock on SendCreditGuard::drop.
-                        if let SmpDriverCmd::Data { mut credit, .. } = send_err.0 {
-                            credit.disarm();
-                        }
-                        core.release_reserved_send();
-                        drop(core);
-                        return Err(self.mux.dead_error());
-                    }
-                    drop(core);
-                    on_enqueued();
-                    break done_rx;
-                }
+                break done_rx;
             }
 
             // Wait for window advancement, deadline, or cancellation.
@@ -473,6 +474,9 @@ impl SmpSession {
                 None => wait_fut.await?,
             }
         };
+        let Some(done_rx) = done_rx else {
+            return Ok(());
+        };
 
         // Phase 2: await driver write completion (respecting deadline/cancel).
         // The driver finishes the atomic SMP frame even if we stop awaiting early.
@@ -506,27 +510,102 @@ impl SmpSession {
         }
     }
 
-    /// Non-blocking pop of the next non-empty received `DATA` payload.
+    /// Reserves send credit and enqueues `payload` as one `DATA` frame, atomically
+    /// under the session lock so `FIN` cannot overtake it (`MC-SMP 3.1.4.3`).
+    fn try_enqueue_data(
+        &self,
+        payload: &[u8],
+        deadline: Option<Instant>,
+        await_write: bool,
+        on_enqueued: &mut impl FnMut(),
+    ) -> TdsResult<Enqueued> {
+        let mut core = self
+            .entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.mux.is_dead() {
+            return Err(self.mux.dead_error());
+        }
+        if core.closing || core.state != SmpSessionState::Established {
+            return Err(Error::ConnectionClosed(format!(
+                "SMP session {} is closing or closed",
+                self.entry.sid
+            )));
+        }
+        if !core.try_reserve_send() {
+            return Ok(Enqueued::NoCredit);
+        }
+        // The payload's only copy: the driver stamps the header slot in place and
+        // writes this buffer as is.
+        let mut frame = Vec::with_capacity(SMP_HEADER_SIZE + payload.len());
+        frame.resize(SMP_HEADER_SIZE, 0);
+        frame.extend_from_slice(payload);
+        let (done_tx, done_rx) = if await_write {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let cmd = SmpDriverCmd::Data {
+            entry: Arc::clone(&self.entry),
+            frame,
+            deadline,
+            credit: SendCreditGuard::new(Arc::clone(&self.entry)),
+            done_tx,
+        };
+        if let Err(send_err) = self.mux.cmd_tx.send(cmd) {
+            // Release credit while holding the lock and disarm guard to avoid
+            // re-entrant mutex lock on SendCreditGuard::drop.
+            if let SmpDriverCmd::Data { mut credit, .. } = send_err.0 {
+                credit.disarm();
+            }
+            core.release_reserved_send();
+            drop(core);
+            return Err(self.mux.dead_error());
+        }
+        drop(core);
+        on_enqueued();
+        Ok(Enqueued::Committed(done_rx))
+    }
+
+    /// Polls for the next non-empty received `DATA` payload (`MC-SMP 3.1.4.2`).
     ///
-    /// Consumes and ACKs any leading 0-byte `DATA` payloads without signaling EOF.
-    /// Returns `Ok(None)` when no payload is immediately buffered (does not distinguish
-    /// EOF — callers fall back to `recv_data().await`).
-    pub(crate) fn try_recv_data(&self) -> TdsResult<Option<Bytes>> {
+    /// Skips 0-byte `DATA` packets (`LENGTH == 16`, `MC-SMP 2.2.5`) without
+    /// reporting EOF. Returns `Ready(Ok(None))` only after peer `FIN` is received
+    /// and all queued `DATA` packets have been drained, and `Ready(Err(_))` once the
+    /// physical transport is dead and nothing remains queued. On `Pending` the
+    /// waker in `cx` is woken by the next inbound `DATA`/`FIN` or transport death.
+    pub(crate) fn poll_recv_data(&self, cx: &mut Context<'_>) -> Poll<TdsResult<Option<Bytes>>> {
+        if let ready @ Poll::Ready(_) = self.take_recv_data() {
+            return ready;
+        }
+        // Register before re-checking: a packet queued after the first attempt
+        // either shows up in the re-check or wakes the waker registered here.
+        self.entry.recv_waker.register(cx.waker());
+        self.take_recv_data()
+    }
+
+    /// One non-blocking receive attempt, without registering a waker.
+    fn take_recv_data(&self) -> Poll<TdsResult<Option<Bytes>>> {
         loop {
-            let (payload_opt, should_ack) = {
+            let (payload, should_ack) = {
                 let mut core = self
                     .entry
                     .core
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 match core.consume_recv_packet() {
-                    Some((payload, ack)) => (Some(payload), ack),
-                    None => {
-                        if self.mux.is_dead() {
-                            return Err(self.mux.dead_error());
-                        }
-                        (None, false)
+                    Some(consumed) => consumed,
+                    None if self.mux.is_dead() => return Poll::Ready(Err(self.mux.dead_error())),
+                    None if matches!(
+                        core.state,
+                        SmpSessionState::FinReceived | SmpSessionState::Closed
+                    ) =>
+                    {
+                        return Poll::Ready(Ok(None));
                     }
+                    None => return Poll::Pending,
                 }
             };
             if should_ack {
@@ -534,58 +613,26 @@ impl SmpSession {
                     entry: Arc::clone(&self.entry),
                 });
             }
-            match payload_opt {
-                Some(payload) if payload.is_empty() => continue, // MC-SMP 2.2.5: 0-byte DATA != EOF
-                Some(payload) => return Ok(Some(payload)),
-                None => return Ok(None),
+            if !payload.is_empty() {
+                return Poll::Ready(Ok(Some(payload)));
             }
         }
     }
 
-    /// Reads the next non-empty `DATA` payload for this session (`MC-SMP 3.1.4.2`).
-    ///
-    /// Skips 0-byte `DATA` packets (`LENGTH == 16`) without reporting EOF.
-    /// Returns `Ok(None)` only after peer `FIN` is received and all queued
-    /// `DATA` packets have been drained.
-    pub(crate) async fn recv_data(&self) -> TdsResult<Option<Bytes>> {
-        loop {
-            let notified = self.entry.recv_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            let (action, should_ack) = {
-                let mut core = self
-                    .entry
-                    .core
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some((payload, ack)) = core.consume_recv_packet() {
-                    (RecvAction::Payload(payload), ack)
-                } else if self.mux.is_dead() {
-                    return Err(self.mux.dead_error());
-                } else if matches!(
-                    core.state,
-                    SmpSessionState::FinReceived | SmpSessionState::Closed
-                ) {
-                    (RecvAction::Eof, false)
-                } else {
-                    (RecvAction::Wait, false)
-                }
-            };
-
-            if should_ack {
-                let _ = self.mux.cmd_tx.send(SmpDriverCmd::Ack {
-                    entry: Arc::clone(&self.entry),
-                });
-            }
-
-            match action {
-                RecvAction::Payload(payload) if payload.is_empty() => continue,
-                RecvAction::Payload(payload) => return Ok(Some(payload)),
-                RecvAction::Eof => return Ok(None),
-                RecvAction::Wait => notified.as_mut().await,
-            }
+    /// Non-blocking pop of the next non-empty received `DATA` payload; `Ok(None)`
+    /// both when nothing is buffered and at EOF.
+    #[cfg(test)]
+    pub(crate) fn try_recv_data(&self) -> TdsResult<Option<Bytes>> {
+        match self.take_recv_data() {
+            Poll::Ready(result) => result,
+            Poll::Pending => Ok(None),
         }
+    }
+
+    /// Reads the next non-empty `DATA` payload for this session; see
+    /// [`Self::poll_recv_data`].
+    pub(crate) async fn recv_data(&self) -> TdsResult<Option<Bytes>> {
+        poll_fn(|cx| self.poll_recv_data(cx)).await
     }
 
     /// Linearizes `FIN` behind all committed `DATA` on this SID without blocking
@@ -633,10 +680,12 @@ impl SmpSession {
     }
 }
 
-enum RecvAction {
-    Payload(Bytes),
-    Eof,
-    Wait,
+/// Outcome of one attempt to enqueue a `DATA` frame.
+enum Enqueued {
+    /// No send credit yet.
+    NoCredit,
+    /// Committed to the driver, with its write completion when one was requested.
+    Committed(Option<oneshot::Receiver<TdsResult<()>>>),
 }
 
 impl Drop for SmpSession {

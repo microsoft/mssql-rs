@@ -84,17 +84,18 @@ All multi-byte integers are **little-endian** (`MC-SMP 2`):
 | 2..4 | `SID` | `u16 LE` | Unique session ID (`0..=65535`); never reused until `Closed` (`MC-SMP 3.1.4.4`) |
 | 4..8 | `LENGTH` | `u32 LE` | Total bytes including 16-byte header (`== 16` for `SYN`/`ACK`/`FIN`; `>= 16` for `DATA`) |
 | 8..12 | `SEQNUM` | `u32 LE` | Increments by 1 (wrapping) on `DATA` only; `0` on `SYN`; equals `seq_num_for_send` on `ACK`/`FIN` (`MC-SMP 2.2.1`, `3.1.5.1.2`) |
-| 12..16 | `WNDW` | `u32 LE` | Receiver's `high_water_for_recv` (initially `4`) |
+| 12..16 | `WNDW` | `u32 LE` | Receiver's `high_water_for_recv` (initially the session's receive window `W`) |
 
 ### Sequence Arithmetic & Flow Control (`MC-SMP 3.1.1–3.1.5.2`, `Appendix A <3>`)
-- Per-SID variables initialized to: `seq_num_for_send = 0`, `high_water_for_send = 4`, `seq_num_for_recv = 0`, `high_water_for_recv = 4`, `last_high_water_for_recv = 4`.
+- Per-SID variables initialized to: `seq_num_for_send = 0`, `high_water_for_send = 4`, `seq_num_for_recv = 0`, `high_water_for_recv = W`, `last_high_water_for_recv = W`.
+- **Receive window `W` (`MC-SMP 3.1.3.1`):** every session of a connection advertises `W = clamp(512 KiB / packet_size, 4, 64)` packets in its `SYN` when LOGINACK reports SQL Server 2017 (major 14) or later, and the spec default `4` otherwise (`mars_recv_window`); 64 at the default packet size of 8000. With only 4 packets of credit the server stalls on every `ACK` round trip, capping MARS reads far below plain TDS. Server evidence is in [spec-ambiguities.md](protocols/spec-ambiguities.md).
 - All SMP sequence/window comparisons use 32-bit modular arithmetic:
   - `seq_lt(a, b) = (a.wrapping_sub(b) as i32) < 0`
   - `seq_le(a, b) = (a.wrapping_sub(b) as i32) <= 0`
   - `seq_ge(a, b) = (a.wrapping_sub(b) as i32) >= 0`
-- **Delayed ACK (`Appendix A <3>`):** `high_water_for_recv` increments by 1 only when the higher-layer session reader finishes consuming a `DATA` frame from `recv_queue` (never eagerly in `SmpDriver`). An `ACK` is enqueued when `high_water_for_recv.wrapping_sub(last_high_water_for_recv) >= 2` (or safety floor `high_water_for_recv.wrapping_sub(seq_num_for_recv) <= 1`). Outgoing `DATA` piggybacks `high_water_for_recv` and updates `last_high_water_for_recv`; redundant queued `ACK`s are elided by `SmpDriver`.
+- **Delayed ACK (`Appendix A <3>`, `MC-SMP 3.1.5.2.3`):** `high_water_for_recv` increments by 1 only when the higher-layer session reader finishes consuming a `DATA` frame from `recv_queue` (never eagerly in `SmpDriver`). An `ACK` is enqueued when `high_water_for_recv.wrapping_sub(last_high_water_for_recv) >= T`, with `T = max(2, W / 4)` (every 2 packets at `W = 4`). Because `T <= W`, retrieving everything the peer may send always advertises new credit, so flow control cannot deadlock. At most one `ACK` per session is queued at a time, and `SmpDriver` stamps it with the latest `high_water_for_recv` when it dequeues it. Outgoing `DATA` piggybacks `high_water_for_recv` and updates `last_high_water_for_recv`; redundant queued `ACK`s are elided by `SmpDriver`.
 - **Zero-byte `DATA` (`LENGTH == 16`):** Validated and counted against sequence/window, then skipped by the session reader without signaling EOF to `TdsReadBuffer`.
-- **Bounded memory & coalesced frames:** SQL Server emits one TDS packet per `DATA` frame (`<= 32_768 + 16`), while `[MC-SMP]` permits coalescing multiple TDS packets in one `DATA` frame. `SmpDriver` validates `LENGTH <= MAX_SMP_FRAME_LENGTH` (`256 KiB + 16`) immediately upon header decode **before allocating**, streams payloads in bounded chunks (`<= 32 KiB`), and enforces a per-SID byte budget (`MAX_SID_RECV_BUFFERED_BYTES`). Frames exceeding `MAX_SMP_FRAME_LENGTH` fail closed (`Error::ProtocolError`, transport aborted). Note that SMP shares one TCP byte stream, so one frame up to `MAX_SMP_FRAME_LENGTH` is the bounded head-of-line read unit.
+- **Bounded memory & coalesced frames:** SQL Server emits one TDS packet per `DATA` frame (`<= 32_768 + 16`), while `[MC-SMP]` permits coalescing multiple TDS packets in one `DATA` frame. `SmpDriver` validates `LENGTH <= MAX_SMP_FRAME_LENGTH` (`256 KiB + 16`) immediately upon header decode **before allocating**, reads into one buffer in chunks of at least 64 KiB (several frames per read), copies each payload out at its exact size so a paused session never pins other sessions' bytes, and enforces a per-SID byte budget of `W * MAX_SMP_FRAME_LENGTH`. Frames exceeding `MAX_SMP_FRAME_LENGTH` fail closed (`Error::ProtocolError`, transport aborted). Note that SMP shares one TCP byte stream, so one frame up to `MAX_SMP_FRAME_LENGTH` is the bounded head-of-line read unit.
 
 ### Single-Task Full-Duplex `SmpDriver`
 - Owns `Box<dyn Stream>` exclusively (no `BiLock`), driving both `poll_read` and `poll_write`/`poll_flush` in one `poll_fn` loop with a per-poll fairness cap (`MAX_FRAMES_PER_POLL = 8`; self-wakes when more ready work remains so `current_thread` runtimes cannot starve).
@@ -106,7 +107,12 @@ All multi-byte integers are **little-endian** (`MC-SMP 2`):
   - Under one `SmpSessionCore` mutex acquisition, the caller verifies `!closing`, increments `reserved_sends`, and pushes `SmpWriteOp::Data` to the single FIFO driver channel. On send failure (driver gone), `reserved_sends` is decremented before releasing the lock (never dropping a lock-acquiring guard while holding the mutex).
   - Enqueueing `FIN` sets `closing = true` under the same mutex and pushes `SmpWriteOp::Fin` onto the same FIFO channel, guaranteeing `FIN` always follows committed `DATA` on the wire and blocks any later `DATA`/`ACK`.
   - `SmpDriver` stamps `SEQNUM` and `WNDW` at wire-commit time immediately before entering `WriteState::Writing`, preventing `ACK`/`DATA` sequence inversion.
+- **Outbound frames built once:** the sender copies a TDS packet into its frame buffer behind a 16-byte header slot, and `SmpDriver` stamps the header in place and writes that buffer.
+- **Coalesced writes (plaintext only):** frames already queued behind the first share one write and one flush, up to 64 KiB, within a per-poll budget that counts every dequeued command. SQL Server resets the connection when a TLS record holds more than one SMP frame, so over TLS (`Stream::is_tls()`) every frame is written alone ([spec-ambiguities.md](protocols/spec-ambiguities.md)).
+- **Pipelined requests:** `NetworkTransport` waits only for the write of a request's EOM packet. Earlier packets return once committed to `SmpDriver`, still bounded by the send window and the local quota; a failed write kills the transport, which the EOM send or the next read reports.
 - **Write-stall watchdog:** Tracks the earliest active write deadline among queued/in-flight ops; if physical writes make no progress past that deadline, `SmpDriver` calls `stream.abort()`, marks the connection `BrokenUnrecoverable`, wakes all sessions/waiters, and exits.
+- **Out-of-band abort:** `SmpMultiplexer::abort()` marks the transport dead and sets an atomic abort flag that wakes `SmpDriver`, which checks it before any I/O. An abort therefore preempts a write that a wedged stream holds pending even when no deadline arms the watchdog, where a queued command would never be reached.
+- **Receive wakeups:** each session has a single reader, which parks in `recv_data` on a per-session `AtomicWaker` and re-checks `recv_queue` after registering, so a frame dispatched in between still wakes it.
 - **Driver-published liveness:** `SmpDriver` publishes liveness to an `AtomicBool` in `ConnectionLifecycleState`. `is_connection_dead()` NEVER peeks/reads the raw socket on a MARS connection (avoiding `TcpStream::is_connection_dead()` consuming a wire byte).
 
 ---
@@ -116,6 +122,7 @@ All multi-byte integers are **little-endian** (`MC-SMP 2`):
 ### Internal Split
 - **`TdsSessionCore`:** Per-session `AnyTransport` (`Network(NetworkTransport)` for non-MARS, `Smp(Box<SmpSessionTransport>)` boxed for MARS to preserve `size_of::<AnyTransport>()` and `large_futures` compliance), row/PLP/DAE/attention/prepared-capture state, and batch-local environment state (`batch_database`, `batch_language`, `batch_char_set`, `batch_collation`, `batch_env_dirty`).
 - **`SharedConnectionState`:** Inline in `TdsClient` for non-MARS; inside `Arc<MarsConnection>` for MARS. Holds `NegotiatedSettings` (including `login_char_set` and `env_state_uncertain`), `TransactionState`, `RecoveryContext`, `next_statement_id: AtomicU64`, `prepared_generation: AtomicU64`, `prepared_handles`, `prepared_param_encryption`, `query_metadata_cache`, `MarsSessionCache` (LIFO, max 10 clean `SmpSessionTransport`s), and `ConnectionLifecycleState`.
+- **Session clients:** every checkout builds a fresh internal `TdsClient`, so no per-command state carries over. Its `NegotiatedSettings` come from a dropped session client of the same login when one is available (matched by `client_connection_id`, which each PRELOGIN regenerates) with the five environment fields re-synced, instead of a deep clone of the negotiated template per command.
 
 ### Public `TdsClient` & `TdsRequest` Surface
 - Existing `&mut self` methods on `TdsClient` remain backward-compatible and execute transparently over a cached SMP session when `mars_enabled = true`.
@@ -127,12 +134,12 @@ All multi-byte integers are **little-endian** (`MC-SMP 2`):
   - `try_revoke_if_idle(&mut self) -> TdsResult<()>`
   - `begin_transaction_shared` / `commit_transaction_shared` / `rollback_transaction_shared` / `save_transaction_shared`
   - `mars_cached_session_count(&self) -> usize` / `active_mars_request_count(&self) -> usize`
-- `TdsRequest` (`Send`) exposes `ResultSet`, batch/RPC/prepared/DAE execution, `BulkCopy::new_on_request(&mut request, ...)`, cancellation, and explicit `close(self)`. Every entry point checks `checkout_generation` inside the lifecycle lock.
+- `TdsRequest` (`Send`) exposes `ResultSet`, batch/RPC/prepared/DAE execution, `BulkCopy::new_on_request(&mut request, ...)`, cancellation, and explicit `close(self)`. Every entry point checks `checkout_generation` against the published generation, and `admit_request` re-checks it inside the lifecycle lock.
 
 ### Dirty-Drop Settlement (Fail-Closed)
 - **Clean / idle / unsent drop:** Returns SMP session to `MarsSessionCache` (up to 10; excess sends `FIN`).
 - **Mid-write (partial TDS message without EOM), active transaction, or unsettled reset drop:** Synchronously transitions `ConnectionLifecycleState` to `BrokenUnrecoverable`, aborts `SmpDriver`, and releases active count.
-- **Autocommit open-result drop:** Transfers the request's existing `ActiveRequestToken` and close-barrier registration atomically (never decrementing `active_requests` early) into a bounded connection-owned cleanup task spawned on the captured Tokio runtime handle that sends `ATTENTION` and drains to `DONE_ATTN` via `AttentionSettlement`. If spawning fails, the runtime is shutting down, or cleanup is cancelled/times out/overflows/observes a transaction `ENVCHANGE`, it synchronously marks `BrokenUnrecoverable` and aborts `SmpDriver`.
+- **Autocommit open-result drop:** Transfers the request's existing `ActiveRequestToken` and close-barrier registration atomically (never decrementing `active_requests` early) into a bounded connection-owned cleanup task spawned on the captured Tokio runtime handle (each spawn first reaps finished cleanup tasks) that sends `ATTENTION` and drains to `DONE_ATTN` via `AttentionSettlement`. If spawning fails, the runtime is shutting down, or cleanup is cancelled/times out/overflows/observes a transaction `ENVCHANGE`, it synchronously marks `BrokenUnrecoverable` and aborts `SmpDriver`.
 
 ---
 
@@ -144,6 +151,8 @@ One short-locked state machine coordinates liveness, `active_requests` (user req
 - `BrokenIdle { generation: u64 }` — entered ONLY if physical failure occurs while `active_requests == 0 && !has_active_transaction() && reset == Idle && recovery_possible`.
 - `Recovering { generation: u64 }` — single caller under `reconnect_mutex` rebuilds `SmpMultiplexer`, clears `MarsSessionCache` + `prepared_handles`, bumps `generation` to `g + 1`, bumps `database_change_count`, and atomically rebinds ONLY the initiating `TdsRequest` (plus default session) to `g + 1` while revoking all sibling pre-reconnect handles.
 - `BrokenUnrecoverable` — terminal; dropping in-flight handles never returns it to `BrokenIdle`.
+- Every lifecycle lock guard republishes the generation (`0` once `BrokenUnrecoverable`) to an `AtomicU64` before unlocking, so per-call generation checks and `is_dead()` never take the lock.
+- Graceful close waits at most `GRACEFUL_SHUTDOWN_TIMEOUT` (5 s) for `SmpDriver` to send `FIN`s and shut the stream down, then aborts the transport and returns `Error::TimeoutError`.
 
 ### `RESETCONNECTION` Protocol (`MS-TDS 2.2.3.1.2`)
 - `try_prepare_reset_connection` atomically requires `active_requests == 0`, bumps `checkout_generation`, resets caches/`SessionStateTable`/defaults (including `char_set`)/`env_state_uncertain`, and sets `ResetPhase::Armed(mode)`. Infallible `prepare_reset_connection` delegates to it and fails closed (`BrokenUnrecoverable`) if active work exists.

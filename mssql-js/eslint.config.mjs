@@ -6,6 +6,7 @@ import prettierPlugin from 'eslint-plugin-prettier';
 export default [
   {
     ignores: [
+      'dist/**',
       'lib/generated/**',
       'lib/codepages.js',
       'lib/index.js',
@@ -33,6 +34,20 @@ export default [
     rules: {
       ...tseslint.configs.recommended.rules,
       'prettier/prettier': 'error',
+    },
+  },
+  {
+    // DataType overrides keep their public parameters even when a type ignores them.
+    files: ['lib/datatypes/*Type.ts'],
+    rules: {
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        {
+          args: 'all',
+          argsIgnorePattern: '^_(value|encoding)$',
+          reportUsedIgnorePattern: true,
+        },
+      ],
     },
   },
 ];

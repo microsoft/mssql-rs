@@ -135,6 +135,10 @@ impl Stream for SchannelTlsStream<Box<dyn Stream>> {
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         SchannelTlsStream::channel_binding_token(self)
     }
+
+    fn is_tls(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

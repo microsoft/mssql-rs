@@ -524,7 +524,8 @@ if ($script:BaseBins.Count -eq 0) { throw 'no baseline bench binaries found' }
 
 function Invoke-NativePerf {
     $toolArgs = $args
-    Invoke-Native { cargo run --quiet --release -p mssql-tds-bench --bin native-perf -- @toolArgs }
+    # The nested cargo bench may relink the release executable while this launcher is running.
+    Invoke-Native { cargo run --quiet -p mssql-tds-bench --bin native-perf -- @toolArgs }
 }
 
 # Without -Force an existing sample directory is a hard error, not evidence.

@@ -58,8 +58,8 @@ import {
 import { moneyTransformer, smallMoneyTransformer } from '../transformers/money';
 import { fromNapiToJsGuidTransformer } from '../transformers/guid';
 import { floatTransformer } from '../transformers/float';
-import { Encoding } from '../codepages.js';
-import { Metadata } from '../generated';
+import type { Row } from '../connection';
+import type { Metadata } from '../generated';
 import { JsSqlDataTypes } from './enums';
 
 export const TYPES = {
@@ -124,17 +124,17 @@ export const TYPES = {
   },
 };
 
-export interface TdsToJsTransformer {
-  (metadata: Metadata, row: any): any;
+export interface TdsToJsTransformer<Input = unknown> {
+  (metadata: Metadata, row: Input): Row['rowVal'];
 }
 
-export interface JsToTdsTransformer {
-  (row: any, encoding?: Encoding): any;
-}
+export type JsToTdsTransformer = typeof varCharTdsTransformer;
 
-export const tdsToJsTransformers: Partial<
-  Record<JsSqlDataTypes, TdsToJsTransformer>
-> = {
+type ReadTransformers = Partial<
+  Record<Metadata['dataType'], TdsToJsTransformer<null>>
+>;
+
+const readers = {
   [JsSqlDataTypes.Decimal]: fromNapiToJsDecimalTransformer,
   [JsSqlDataTypes.Numeric]: fromNapiToJsDecimalTransformer,
   [JsSqlDataTypes.SmallDateTime]: fromNapiToJsSmallDateTimeTransformer,
@@ -163,7 +163,9 @@ export const tdsToJsTransformers: Partial<
   [JsSqlDataTypes.Real]: floatTransformer,
   [JsSqlDataTypes.Float]: floatTransformer,
   [JsSqlDataTypes.FltN]: floatTransformer,
-};
+} satisfies ReadTransformers;
+
+export const tdsToJsTransformers: typeof readers & ReadTransformers = readers;
 
 export const jsToTdstransformers: Partial<
   Record<JsSqlDataTypes, JsToTdsTransformer>

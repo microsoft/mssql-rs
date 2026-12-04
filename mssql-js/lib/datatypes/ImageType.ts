@@ -9,12 +9,12 @@ export class ImageType extends DataType {
   constructor() {
     super(JsSqlDataTypes.Image);
   }
-  validate(value: bigint | number | string | Date | boolean | null): boolean {
+  validate(_value: bigint | number | string | Date | boolean | null): boolean {
     return true;
   }
   transformForNapiWrites(
     value: bigint | number | string | Date | boolean | null,
-    encoding?: Encoding,
+    _encoding?: Encoding,
   ): unknown {
     return value;
   }

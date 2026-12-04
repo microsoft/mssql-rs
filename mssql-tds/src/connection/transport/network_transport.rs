@@ -1116,6 +1116,14 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         None
     }
+
+    /// Whether this stream is TLS-encrypted, which makes every write its own
+    /// record (or records) on the wire. SQL Server parses at most one `[MC-SMP]`
+    /// frame per TLS record, so the SMP driver never merges frames into one
+    /// write on such a stream; see `docs/protocols/spec-ambiguities.md`.
+    fn is_tls(&self) -> bool {
+        false
+    }
 }
 
 impl Stream for TcpStream {
@@ -1165,6 +1173,10 @@ impl Stream for Box<dyn Stream> {
 
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         (**self).channel_binding_token()
+    }
+
+    fn is_tls(&self) -> bool {
+        (**self).is_tls()
     }
 }
 
@@ -1269,6 +1281,10 @@ impl Stream for SharedStream {
     /// Exposes the physical stream's TLS channel binding for authentication.
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         self.lock().channel_binding_token()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.lock().is_tls()
     }
 }
 
@@ -1548,6 +1564,10 @@ impl NetworkWriter for NetworkTransport {
                         & (PacketStatusFlags::ResetConnection as u8
                             | PacketStatusFlags::ResetConnectionSkipTran as u8))
                         != 0;
+                // The response cannot start before the EOM packet, so only it waits
+                // for the wire; a failed earlier write kills the transport, which this
+                // EOM send or the next read reports.
+                let is_eom = data.len() >= 2 && data[1] & PacketStatusFlags::Eom as u8 != 0;
                 let hook = if carries_reset {
                     on_reset_enqueued.clone()
                 } else {
@@ -1555,7 +1575,7 @@ impl NetworkWriter for NetworkTransport {
                 };
                 let reset_dispatched = &mut self.reset_dispatched;
                 let res = session
-                    .send_data_with_hook(data, None, None, || {
+                    .send_data_with_hook(data, None, None, is_eom, || {
                         if carries_reset {
                             *reset_dispatched = true;
                             if let Some(cb) = &hook {
@@ -1703,6 +1723,10 @@ impl NetworkTransport {
     /// Builds a parked [`NetworkTransport`] carrying negotiated metadata without
     /// an active stream, used by the primary MARS [`TdsClient`] while idle so
     /// cached `[MC-SMP]` sessions remain in [`MarsSessionCache`].
+    ///
+    /// Nothing is read through a parked transport, so its read buffer starts
+    /// empty; `reset_reader` sizes it on first use. A parked placeholder is built
+    /// on every MARS session release.
     pub(crate) fn from_smp_template_parked(template: &SmpTransportTemplate) -> Self {
         Self {
             encryption: template.encryption,
@@ -1710,7 +1734,7 @@ impl NetworkTransport {
             ssl_handler: None,
             packet_size: template.packet_size,
             encryption_setting: template.encryption_setting,
-            tds_read_buffer: TdsReadBuffer::new(template.packet_size as usize),
+            tds_read_buffer: TdsReadBuffer::new(0),
             use_tds74_tls_wrapping: template.use_tds74_tls_wrapping,
             extractable_stream_handle: None,
             pending_reset: ResetConnectionMode::None,
@@ -2422,8 +2446,8 @@ impl NetworkTransport {
                         bytes_available += take;
                         continue;
                     }
-                    match session.try_recv_data() {
-                        Ok(Some(chunk)) => {
+                    match session.poll_recv_data(context) {
+                        Poll::Ready(Ok(Some(chunk))) => {
                             let take = chunk.len().min(dst.len());
                             dst[..take].copy_from_slice(&chunk[..take]);
                             if take < chunk.len() {
@@ -2432,15 +2456,27 @@ impl NetworkTransport {
                             }
                             bytes_available += take;
                         }
-                        Ok(None) => {
-                            self.park_partial_packet(base_offset, bytes_available);
-                            return Ok(None);
+                        Poll::Ready(Ok(None)) => {
+                            // Peer FIN before the TDS packet completed, as in the async path.
+                            self.known_dead = true;
+                            let section = if bytes_available < PacketWriter::PACKET_HEADER_SIZE {
+                                "header"
+                            } else {
+                                "payload"
+                            };
+                            return Err(crate::error::Error::ConnectionClosed(format!(
+                                "Connection closed by server while reading TDS packet {section}"
+                            )));
                         }
-                        Err(error) => {
+                        Poll::Ready(Err(error)) => {
                             if session.is_dead() {
                                 self.known_dead = true;
                             }
                             return Err(error);
+                        }
+                        Poll::Pending => {
+                            self.park_partial_packet(base_offset, bytes_available);
+                            return Ok(None);
                         }
                     }
                 }
@@ -5695,6 +5731,136 @@ pub(crate) mod tests {
                     .unwrap()
             );
         }
+    }
+
+    /// A parked MARS placeholder, built on every session release, allocates no
+    /// read buffer until a reader is reset on it.
+    #[test]
+    fn parked_smp_transport_defers_its_read_buffer() {
+        use crate::connection::transport::tds_transport::TdsTransport;
+        let template = SmpTransportTemplate {
+            encryption: None,
+            packet_size: 4096,
+            encryption_setting: EncryptionSetting::PreferOff,
+            use_tds74_tls_wrapping: false,
+            column_encryption_supported: false,
+            data_classification_version: None,
+        };
+        let mut transport = NetworkTransport::from_smp_template_parked(&template);
+        assert_eq!(transport.tds_read_buffer.working_buffer.capacity(), 0);
+
+        TdsTransport::reset_reader(&mut transport);
+        assert_eq!(transport.tds_read_buffer.working_buffer.len(), 2 * 4096);
+        assert_eq!(transport.tds_read_buffer.max_packet_size, 4096);
+    }
+
+    /// An SMP-backed transport whose peer has already consumed the session's SYN.
+    async fn create_smp_network_transport(packet_size: u32) -> (NetworkTransport, DuplexStream) {
+        use crate::connection::transport::smp::{
+            INITIAL_SMP_WINDOW, SMP_HEADER_SIZE, SmpHeader, SmpMultiplexer,
+        };
+        let (client_side, mut server_side) = duplex(MAX_BUFFER_SIZE);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server_side.read_exact(&mut syn).await.unwrap();
+        assert_eq!(
+            SmpHeader::decode(&syn).unwrap(),
+            SmpHeader::syn(0, INITIAL_SMP_WINDOW)
+        );
+        let template = SmpTransportTemplate {
+            encryption: None,
+            packet_size,
+            encryption_setting: EncryptionSetting::PreferOff,
+            use_tds74_tls_wrapping: false,
+            column_encryption_supported: false,
+            data_classification_version: None,
+        };
+        (
+            NetworkTransport::from_smp_session(session, &template),
+            server_side,
+        )
+    }
+
+    async fn write_smp_frame(
+        peer: &mut DuplexStream,
+        header: crate::connection::transport::smp::SmpHeader,
+        payload: &[u8],
+    ) {
+        let mut raw = [0u8; crate::connection::transport::smp::SMP_HEADER_SIZE];
+        header.encode(&mut raw);
+        peer.write_all(&raw).await.unwrap();
+        peer.write_all(payload).await.unwrap();
+    }
+
+    /// A packet arriving after an SMP-backed wait began ends the wait: the poll
+    /// registers the caller's waker with the session rather than being polled
+    /// again only when the deadline fires.
+    #[tokio::test]
+    async fn waiting_for_a_wanted_token_wakes_on_a_later_smp_packet() {
+        use crate::connection::transport::smp::SmpHeader;
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let done_proc = [vec![TokenType::DoneProc as u8], vec![0; 12]].concat();
+        let packet = tabular_packet(&done_proc, true);
+        let peer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, packet.len(), 1, 4).unwrap(),
+                &packet,
+            )
+            .await;
+            server
+        });
+
+        let started = Instant::now();
+        let wanted = transport
+            .wanted_token_within(Duration::from_secs(10), None, |kind| {
+                kind == TokenType::DoneProc as u8
+            })
+            .await
+            .unwrap();
+        assert!(wanted, "the DONEPROC that arrived must end the wait");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let _server = peer.await.unwrap();
+        assert!(matches!(
+            transport
+                .receive_token(&ParserContext::None(()), None, None)
+                .await
+                .unwrap(),
+            Tokens::DoneProc(_)
+        ));
+    }
+
+    /// A peer FIN during an SMP-backed wait fails the read as an async read would,
+    /// instead of leaving the wait parked until its deadline.
+    #[tokio::test]
+    async fn a_smp_fin_during_a_wanted_token_wait_closes_the_transport() {
+        use crate::connection::transport::smp::SmpHeader;
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let peer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            write_smp_frame(&mut server, SmpHeader::fin(0, 0, 4), &[]).await;
+            server
+        });
+
+        let started = Instant::now();
+        let result = timeout(
+            Duration::from_secs(5),
+            transport.wanted_token_within(Duration::from_secs(10), None, |_| true),
+        )
+        .await
+        .expect("the FIN must end the wait");
+        assert!(matches!(
+            result,
+            Err(crate::error::Error::ConnectionClosed(_))
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the FIN must wake the wait"
+        );
+        assert!(is_known_dead(&transport));
+        let _server = peer.await.unwrap();
     }
 
     /// Test that demonstrates the multi-packet read bug WITHOUT checking internal fields.

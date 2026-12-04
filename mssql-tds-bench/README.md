@@ -64,6 +64,10 @@ BENCH_MARS=on cargo bench -p mssql-tds-bench --bench query_rows -- '^simple_sele
 BENCH_MARS=on cargo bench -p mssql-tds-bench --features mars-workloads --bench mars_overlap
 ```
 
+On Windows, omit `--release` from `cargo run` so the nested build does not try
+to replace the running `native-perf.exe`. The measured workloads still use
+Cargo's optimized `bench` profile.
+
 `smoke` selects `connect_only`, `row_iteration/iter_rows`, `simple_select_one_row`
 and both overlap cases, with short, non-gating samples. `full` runs all 32 normal
 workloads (one active request per connection) in both modes and measures overlap

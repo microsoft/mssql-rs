@@ -19,9 +19,12 @@ use crate::error::Error;
 /// cannot induce unbounded outbound queue growth in the driver channel.
 pub(crate) const MAX_LOCAL_INFLIGHT_SENDS_PER_SID: u32 = INITIAL_SMP_WINDOW;
 
-/// Per-SID buffered receive payload ceiling (`4 * MAX_SMP_FRAME_LENGTH`).
-pub(crate) const MAX_SID_RECV_BUFFERED_BYTES: usize =
-    (INITIAL_SMP_WINDOW as usize) * MAX_SMP_FRAME_LENGTH;
+/// Largest receive window (`WNDW` credit in packets) a session advertises.
+///
+/// `MC-SMP 3.1.3.1` initializes `HighWaterForRecv` to 4, which caps a session at
+/// roughly two to four packets per round trip. SQL Server honors a larger
+/// advertised window; see `docs/protocols/spec-ambiguities.md` (`MC-SMP 3.1.3.1`).
+pub(crate) const MAX_SMP_RECV_WINDOW: u32 = 64;
 
 /// `MC-SMP 3.1.5.2`: 32-bit wrapping sequence-number less-than comparison.
 #[inline]
@@ -89,11 +92,25 @@ pub(crate) struct SmpSessionCore {
     pub(crate) recv_queue: VecDeque<Bytes>,
     /// Cumulative payload bytes currently held in `recv_queue`.
     pub(crate) recv_buffered_bytes: usize,
+    /// Retrieved-packet advance that triggers a standalone `ACK` (`MC-SMP 3.1.5.2.3`).
+    ack_threshold: u32,
+    /// True while an `ACK` command is queued for the driver. It is stamped with the
+    /// latest window when dequeued, so further retrievals need not queue another.
+    ack_queued: bool,
+    /// Ceiling on `recv_buffered_bytes`: one maximum frame per window credit, so a
+    /// peer honoring both `WNDW` and [`MAX_SMP_FRAME_LENGTH`] never trips it.
+    /// SQL Server sends one TDS packet per frame, keeping actual use near
+    /// `window * packet_size`; a peer coalescing maximum frames can reach
+    /// `MAX_SMP_RECV_WINDOW * MAX_SMP_FRAME_LENGTH` (16 MiB) per unread session.
+    recv_budget: usize,
 }
 
 impl SmpSessionCore {
-    /// Initializes a new client SMP session (`MC-SMP 3.1.3.1`).
-    pub(crate) fn new(sid: u16) -> Self {
+    /// Initializes a new client SMP session (`MC-SMP 3.1.3.1`) advertising
+    /// `recv_window` packets of receive credit, clamped to
+    /// `INITIAL_SMP_WINDOW..=MAX_SMP_RECV_WINDOW`.
+    pub(crate) fn new(sid: u16, recv_window: u32) -> Self {
+        let recv_window = recv_window.clamp(INITIAL_SMP_WINDOW, MAX_SMP_RECV_WINDOW);
         Self {
             sid,
             state: SmpSessionState::Established,
@@ -101,11 +118,18 @@ impl SmpSessionCore {
             reserved_sends: 0,
             high_water_for_send: INITIAL_SMP_WINDOW,
             seq_num_for_recv: 0,
-            high_water_for_recv: INITIAL_SMP_WINDOW,
-            last_high_water_for_recv: INITIAL_SMP_WINDOW,
+            high_water_for_recv: recv_window,
+            last_high_water_for_recv: recv_window,
             closing: false,
-            recv_queue: VecDeque::with_capacity(INITIAL_SMP_WINDOW as usize),
+            recv_queue: VecDeque::with_capacity(recv_window as usize),
             recv_buffered_bytes: 0,
+            // MC-SMP Appendix A <3>: ACK every other retrieved packet at the default
+            // window. Larger windows ACK every quarter window; the threshold never
+            // exceeds the window, so retrieving every packet the peer may send
+            // always advertises new credit and flow control cannot deadlock.
+            ack_threshold: (recv_window / 4).max(2),
+            ack_queued: false,
+            recv_budget: recv_window as usize * MAX_SMP_FRAME_LENGTH,
         }
     }
 
@@ -175,6 +199,7 @@ impl SmpSessionCore {
     /// `last_high_water_for_recv`; returns `None` if an intervening `DATA`
     /// already piggybacked the latest window (`MC-SMP 3.1.5.2.3`, `Appendix A <3>`).
     pub(crate) fn stamp_ack_if_needed(&mut self) -> Option<SmpHeader> {
+        self.ack_queued = false;
         if self.state != SmpSessionState::Established {
             return None;
         }
@@ -273,10 +298,10 @@ impl SmpSessionCore {
         }
 
         let next_buffered = self.recv_buffered_bytes.saturating_add(payload.len());
-        if next_buffered > MAX_SID_RECV_BUFFERED_BYTES {
+        if next_buffered > self.recv_budget {
             return Err(Error::ProtocolError(format!(
-                "SMP receive buffer budget exceeded on session {} ({next_buffered} > {MAX_SID_RECV_BUFFERED_BYTES})",
-                self.sid
+                "SMP receive buffer budget exceeded on session {} ({next_buffered} > {})",
+                self.sid, self.recv_budget
             )));
         }
 
@@ -384,12 +409,16 @@ impl SmpSessionCore {
         self.recv_buffered_bytes = self.recv_buffered_bytes.saturating_sub(payload.len());
         self.high_water_for_recv = self.high_water_for_recv.wrapping_add(1);
 
-        // MC-SMP Appendix A <3>: delayed ACK when HighWaterForRecv - LastHighWaterForRecv >= 2.
+        // MC-SMP 3.1.5.2.3: delayed ACK once HighWaterForRecv - LastHighWaterForRecv
+        // reaches the threshold; DATA sent in between piggybacks the window instead.
         let unacked_advance = self
             .high_water_for_recv
             .wrapping_sub(self.last_high_water_for_recv);
-        let should_ack =
-            self.state == SmpSessionState::Established && !self.closing && unacked_advance >= 2;
+        let should_ack = self.state == SmpSessionState::Established
+            && !self.closing
+            && !self.ack_queued
+            && unacked_advance >= self.ack_threshold;
+        self.ack_queued |= should_ack;
         Some((payload, should_ack))
     }
 }
@@ -400,7 +429,7 @@ mod tests {
 
     #[test]
     fn initial_adm_values() {
-        let s = SmpSessionCore::new(0);
+        let s = SmpSessionCore::new(0, INITIAL_SMP_WINDOW);
         assert_eq!(s.state, SmpSessionState::Established);
         assert_eq!(s.seq_num_for_send, 0);
         assert_eq!(s.high_water_for_send, 4);
@@ -412,7 +441,7 @@ mod tests {
 
     #[test]
     fn seqnum_32bit_wraparound() {
-        let mut s = SmpSessionCore::new(1);
+        let mut s = SmpSessionCore::new(1, INITIAL_SMP_WINDOW);
         s.seq_num_for_send = u32::MAX - 1;
         s.high_water_for_send = 2; // 4 credits across wrap: FFFF_FFFF, 0, 1, 2
         s.seq_num_for_recv = u32::MAX - 1;
@@ -454,7 +483,7 @@ mod tests {
 
     #[test]
     fn rejects_out_of_order_data() {
-        let mut s = SmpSessionCore::new(2);
+        let mut s = SmpSessionCore::new(2, INITIAL_SMP_WINDOW);
         let bad = SmpHeader::data(2, 1, 2, 4).unwrap();
         assert!(matches!(
             s.on_recv_data(&bad, Bytes::from_static(b"x")),
@@ -464,7 +493,7 @@ mod tests {
 
     #[test]
     fn rejects_ack_seqnum_mismatch() {
-        let mut s = SmpSessionCore::new(2);
+        let mut s = SmpSessionCore::new(2, INITIAL_SMP_WINDOW);
         let bad_ack = SmpHeader::ack(2, 1, 6);
         assert!(matches!(
             s.on_recv_ack(&bad_ack),
@@ -474,7 +503,7 @@ mod tests {
 
     #[test]
     fn rejects_window_regression() {
-        let mut s = SmpSessionCore::new(2);
+        let mut s = SmpSessionCore::new(2, INITIAL_SMP_WINDOW);
         let bad_ack = SmpHeader::ack(2, 0, 3);
         assert!(matches!(
             s.on_recv_ack(&bad_ack),
@@ -490,7 +519,7 @@ mod tests {
 
     #[test]
     fn fin_sent_ignores_data_until_peer_fin() {
-        let mut s = SmpSessionCore::new(3);
+        let mut s = SmpSessionCore::new(3, INITIAL_SMP_WINDOW);
         assert!(s.mark_closing());
         let (fin_hdr, recycle) = s.stamp_fin().expect("emits FIN");
         assert_eq!(fin_hdr.seqnum, 0);
@@ -512,7 +541,7 @@ mod tests {
 
     #[test]
     fn fin_received_rejects_data_ack_fin() {
-        let mut s = SmpSessionCore::new(4);
+        let mut s = SmpSessionCore::new(4, INITIAL_SMP_WINDOW);
         let out = s.on_recv_fin(&SmpHeader::fin(4, 0, 4)).unwrap();
         assert!(!out.recycle_sid);
         assert_eq!(s.state, SmpSessionState::FinReceived);
@@ -541,11 +570,107 @@ mod tests {
 
     #[test]
     fn local_send_quota_bounds_large_peer_window() {
-        let mut s = SmpSessionCore::new(7);
+        let mut s = SmpSessionCore::new(7, INITIAL_SMP_WINDOW);
         s.on_recv_ack(&SmpHeader::ack(7, 0, 100)).unwrap();
         for _ in 0..MAX_LOCAL_INFLIGHT_SENDS_PER_SID {
             assert!(s.try_reserve_send());
         }
         assert!(!s.try_reserve_send());
+    }
+
+    /// Receives `count` DATA packets after `seq_num_for_recv`, then retrieves them
+    /// all, stamping each signaled ACK as the driver would. Returns the WNDW
+    /// values the ACKs advertised.
+    fn deliver_and_retrieve(s: &mut SmpSessionCore, count: u32) -> Vec<u32> {
+        let sid = s.sid;
+        for _ in 0..count {
+            let seq = s.seq_num_for_recv.wrapping_add(1);
+            let hdr = SmpHeader::data(sid, 1, seq, s.high_water_for_send).unwrap();
+            s.on_recv_data(&hdr, Bytes::from_static(b"x"))
+                .expect("DATA within the advertised window");
+        }
+        let mut acked = Vec::new();
+        while let Some((_, should_ack)) = s.consume_recv_packet() {
+            if should_ack {
+                acked.push(s.stamp_ack_if_needed().expect("ACK stamped").wndw);
+            }
+        }
+        acked
+    }
+
+    #[test]
+    fn wide_window_admits_full_credit_and_acks_every_quarter() {
+        let mut s = SmpSessionCore::new(9, 64);
+        assert_eq!(s.stamp_syn(), SmpHeader::syn(9, 64));
+
+        // The peer may send all 64 packets without hearing back.
+        assert_eq!(deliver_and_retrieve(&mut s, 64), vec![80, 96, 112, 128]);
+
+        // Credit beyond the advertised high-water mark is still refused.
+        for seq in 65..=128 {
+            let hdr = SmpHeader::data(9, 1, seq, 4).unwrap();
+            s.on_recv_data(&hdr, Bytes::from_static(b"x")).unwrap();
+        }
+        let over = SmpHeader::data(9, 1, 129, 4).unwrap();
+        assert!(matches!(
+            s.on_recv_data(&over, Bytes::from_static(b"x")),
+            Err(Error::ProtocolError(_))
+        ));
+    }
+
+    #[test]
+    fn one_queued_ack_per_session_carries_the_latest_window() {
+        let mut s = SmpSessionCore::new(2, 64);
+        for seq in 1..=56u32 {
+            let hdr = SmpHeader::data(2, 1, seq, 4).unwrap();
+            s.on_recv_data(&hdr, Bytes::from_static(b"x")).unwrap();
+        }
+        // The driver has not dequeued the ACK yet: later retrievals do not queue more.
+        let signals: Vec<bool> = (0..40)
+            .map(|_| s.consume_recv_packet().unwrap().1)
+            .collect();
+        assert_eq!(signals.iter().filter(|&&queued| queued).count(), 1);
+        assert!(signals[15], "the 16th retrieval reaches the threshold");
+        assert_eq!(s.stamp_ack_if_needed(), Some(SmpHeader::ack(2, 0, 104)));
+
+        // A fresh quarter window must be retrieved before the next ACK.
+        let signals: Vec<bool> = (0..16)
+            .map(|_| s.consume_recv_packet().unwrap().1)
+            .collect();
+        assert_eq!(signals.iter().filter(|&&queued| queued).count(), 1);
+        assert!(signals[15]);
+        assert_eq!(s.stamp_ack_if_needed(), Some(SmpHeader::ack(2, 0, 120)));
+    }
+
+    /// The delayed-ACK threshold never exceeds the window, so once the client
+    /// retrieves everything a compliant peer sent, the peer always holds at least
+    /// `window - threshold + 1` packets of credit (no flow-control deadlock).
+    #[test]
+    fn retrieving_everything_sent_always_leaves_peer_credit() {
+        for requested in [0, 1, 4, 5, 11, 12, 16, 63, 64, 65, 10_000] {
+            let mut s = SmpSessionCore::new(1, requested);
+            let window = s.high_water_for_recv;
+            assert!((INITIAL_SMP_WINDOW..=MAX_SMP_RECV_WINDOW).contains(&window));
+            let min_credit = window - s.ack_threshold + 1;
+            let mut advertised = s.stamp_syn().wndw;
+            let mut sent = 0u32;
+            for round in 0..8 {
+                let credit = advertised - sent;
+                assert!(
+                    credit >= min_credit,
+                    "window {window} round {round}: credit {credit} < {min_credit}"
+                );
+                for _ in 0..credit {
+                    sent += 1;
+                    let hdr = SmpHeader::data(1, 1, sent, 4).unwrap();
+                    s.on_recv_data(&hdr, Bytes::from_static(b"x")).unwrap();
+                }
+                while let Some((_, should_ack)) = s.consume_recv_packet() {
+                    if should_ack {
+                        advertised = s.stamp_ack_if_needed().expect("ACK stamped").wndw;
+                    }
+                }
+            }
+        }
     }
 }
