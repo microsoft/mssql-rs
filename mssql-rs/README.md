@@ -196,9 +196,10 @@ flow. Check the SPN against your expected audience, and validate the STS URL if
 your credential implementation uses it, before acquiring a token. Return a
 `EntraTokenError::Rejected` error to abort login without retrying or sending a
 token. `Transient` errors are retried according to `connect_retry_count`, and
-`Cancelled` stops without retrying. Return the JWT as a string; the driver
-encodes it as UTF-16LE. The driver does not require a credential SDK. Keep TLS
-certificate validation enabled in production.
+`Cancelled` stops without retrying. Retries apply before a server redirect;
+after routing, a failure on the target endpoint is terminal. Return the JWT as
+a string; the driver encodes it as UTF-16LE. The driver does not require a
+credential SDK. Keep TLS certificate validation enabled in production.
 
 ### Connection timeouts and retries
 

@@ -195,7 +195,9 @@ async fn example() -> mssql_rs::Result<()> {
 ```
 
 `Rejected` and `Cancelled` stop login without retrying. `Transient` may invoke
-the factory again, subject to `Config::connect_retry_count`.
+the factory again, subject to `Config::connect_retry_count`, while connecting
+to the initial endpoint. After a server redirect, failure on the routed endpoint
+is terminal and does not restart the gateway connection.
 
 ## Connection timeouts and retries
 

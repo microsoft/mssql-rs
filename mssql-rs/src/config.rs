@@ -299,9 +299,11 @@ impl AuthMethod {
     /// against trusted configuration **before** acquiring a token. A
     /// [`EntraTokenError::Rejected`] error aborts login without sending a token.
     /// [`EntraTokenError::Transient`] failures are retried according to
-    /// [`Config::connect_retry_count`], while [`EntraTokenError::Cancelled`]
-    /// stops login without retrying. Return the JWT as a string; the driver
-    /// performs the required UTF-16LE encoding.
+    /// [`Config::connect_retry_count`] while connecting to the initial endpoint.
+    /// Once the server redirects the client, a failure on the routed endpoint is
+    /// terminal and does not restart the initial connection. [`EntraTokenError::Cancelled`]
+    /// always stops login without retrying. Return the JWT as a string; the
+    /// driver performs the required UTF-16LE encoding.
     ///
     /// Clones share the factory, which can be called again on a new login,
     /// including after routing or session recovery. No credential SDK is required
