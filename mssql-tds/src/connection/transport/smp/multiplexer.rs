@@ -370,6 +370,17 @@ impl SmpMultiplexer {
         self.shared.request_abort();
     }
 
+    /// Receive-window growth steps granted to this connection's sessions so far.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn window_growths(&self) -> u64 {
+        self.growth_pool.grants()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn growth_pool_available(&self) -> u32 {
+        self.growth_pool.available()
+    }
+
     #[cfg(test)]
     pub(crate) fn active_sid_count(&self) -> usize {
         self.shared
@@ -403,6 +414,16 @@ impl SmpSession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .state
+    }
+
+    /// True while this session holds receive-window growth borrowed from its
+    /// connection's pool.
+    pub(crate) fn holds_grown_window(&self) -> bool {
+        self.entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .holds_grown_window()
     }
 
     /// Enqueues one SMP `DATA` packet after reserving send-window credit and

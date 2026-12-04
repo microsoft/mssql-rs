@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use tokio::time::Instant;
@@ -85,28 +85,41 @@ impl From<u32> for SmpRecvWindow {
 #[derive(Debug)]
 pub(crate) struct SmpRecvGrowthPool {
     available: AtomicU32,
+    /// Growth steps granted so far.
+    grants: AtomicU64,
 }
 
 impl SmpRecvGrowthPool {
     pub(crate) fn new(packets: u32) -> Self {
         Self {
             available: AtomicU32::new(packets),
+            grants: AtomicU64::new(0),
         }
     }
 
     /// Takes up to `want` packets and returns how many were granted.
     fn reserve(&self, want: u32) -> u32 {
-        self.available
+        let granted = self
+            .available
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |available| {
                 (available > 0 && want > 0).then(|| available - want.min(available))
             })
-            .map_or(0, |available| want.min(available))
+            .map_or(0, |available| want.min(available));
+        if granted > 0 {
+            self.grants.fetch_add(1, Ordering::Relaxed);
+        }
+        granted
     }
 
     fn release(&self, packets: u32) {
         if packets > 0 {
             self.available.fetch_add(packets, Ordering::Relaxed);
         }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn grants(&self) -> u64 {
+        self.grants.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -269,6 +282,11 @@ impl SmpSessionCore {
     #[cfg(test)]
     pub(crate) fn fixed(sid: u16, window: u32) -> Self {
         Self::new(sid, window.into(), Arc::new(SmpRecvGrowthPool::new(0)))
+    }
+
+    /// True while the session holds window growth borrowed from its pool.
+    pub(crate) fn holds_grown_window(&self) -> bool {
+        self.granted > 0
     }
 
     /// True if a caller can reserve a new outbound `DATA` send slot without blocking.

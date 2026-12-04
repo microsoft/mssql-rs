@@ -504,6 +504,13 @@ impl MarsSessionCache {
     }
 
     fn push(&mut self, mut transport: NetworkTransport) {
+        // A grown receive window is credit the server may fill while the session
+        // sits idle, so the session is closed (`FIN`) and the next request starts
+        // from the base window.
+        if transport.smp_holds_grown_window() {
+            debug!("Closing a MARS session with a grown receive window instead of caching it");
+            return;
+        }
         if self.sessions.len() < self.capacity && transport.is_smp_clean() {
             crate::io::packet_reader::TdsPacketReader::reset_reader(&mut transport);
             transport.set_on_reset_enqueued(None);
@@ -699,6 +706,15 @@ impl MarsConnection {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+
+    /// Receive-window growth steps granted to this connection's sessions so far.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn window_growths(&self) -> u64 {
+        self.multiplexer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .window_growths()
     }
 
     pub(crate) fn active_request_count(&self) -> usize {
@@ -3030,6 +3046,69 @@ mod tests {
         assert_eq!(third.negotiated_settings.client_connection_id, new_login);
         assert_eq!(third.negotiated_settings.server_reported_name, None);
         assert_eq!(third.negotiated_settings.database, "db2");
+    }
+
+    /// A session whose receive window grew is closed at check-in, returning its
+    /// growth to the pool once its `FIN` is stamped; an ungrown session is cached.
+    #[tokio::test(start_paused = true)]
+    async fn grown_sessions_are_closed_instead_of_cached() {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_stream, mut server) = duplex(4 * 1024 * 1024);
+        let window = SmpRecvWindow {
+            base: 64,
+            max: 1024,
+        };
+        let mux = SmpMultiplexer::start(Box::new(client_stream), window);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &ns,
+            RecoveryContext::new(),
+        );
+        let grown = mux.open_session().unwrap();
+        let ungrown = mux.open_session().unwrap();
+        let grown_sid = grown.sid();
+
+        // 64 packets retrieved at one instant grow the session to 256 packets.
+        let payload = [0u8; 8000];
+        for seq in 1..=64 {
+            let mut raw = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(grown_sid, payload.len(), seq, 4)
+                .unwrap()
+                .encode(&mut raw);
+            server.write_all(&raw).await.unwrap();
+            server.write_all(&payload).await.unwrap();
+        }
+        for _ in 0..64 {
+            grown.recv_data().await.unwrap().unwrap();
+        }
+        assert!(grown.holds_grown_window());
+        assert_eq!(mux.growth_pool_available(), 768);
+
+        mars.checkin_session(NetworkTransport::from_smp_session(grown, &test_template()));
+        mars.checkin_session(NetworkTransport::from_smp_session(
+            ungrown,
+            &test_template(),
+        ));
+        assert_eq!(mars.cached_session_count(), 1);
+
+        // Past both SYNs and the ACKs, the next FIN is the grown session's.
+        let fin = loop {
+            let mut raw = [0u8; SMP_HEADER_SIZE];
+            tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
+                .await
+                .expect("FIN in time")
+                .unwrap();
+            let hdr = SmpHeader::decode(&raw).unwrap();
+            if hdr.flags == SmpFlags::Fin {
+                break hdr;
+            }
+        };
+        assert_eq!(fin.sid, grown_sid);
+        assert_eq!(mux.growth_pool_available(), 960);
     }
 
     #[tokio::test]

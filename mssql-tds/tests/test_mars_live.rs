@@ -232,8 +232,8 @@ mod mars_live_tests {
         let mut r2 = client.create_request()?;
 
         // r1 opens a large multi-packet batch that mutates database context to tempdb
-        // and stalls server-side on SMP flow control (WNDW=4), so r1 is genuinely still
-        // mid-batch on SQL Server when r2 starts!
+        // and stalls server-side on SMP flow control (the 64-packet base window), so r1
+        // is genuinely still mid-batch on SQL Server when r2 starts!
         let first = r1
             .execute(
                 "USE tempdb; SELECT TOP (5000) DB_NAME() AS db, REPLICATE(N'P', 400) AS pad \
@@ -298,7 +298,15 @@ mod mars_live_tests {
             other => panic!("expected error 3997 for unclosed T-SQL batch tran, got {other:?}"),
         }
 
-        // Restore via RESETCONNECTION and empirically verify pre-cached SMP sessions survive reset!
+        // Restore via RESETCONNECTION and empirically verify pre-cached SMP sessions survive
+        // reset! r1's session grew while draining its large result and was closed rather
+        // than cached, so cache two idle sessions first.
+        let mut warm1 = client.create_request()?;
+        let mut warm2 = client.create_request()?;
+        warm1.execute("SELECT 1".to_string(), ()).await?;
+        warm2.execute("SELECT 2".to_string(), ()).await?;
+        warm1.close_query().await?;
+        warm2.close_query().await?;
         assert!(client.mars_cached_session_count() >= 2);
         client.try_prepare_reset_connection(false)?;
         let (mut r3, _) = client

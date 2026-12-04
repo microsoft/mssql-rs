@@ -1777,6 +1777,15 @@ impl NetworkTransport {
         }
     }
 
+    /// True when this transport's `[MC-SMP]` session holds a grown receive window,
+    /// which the MARS session cache never keeps.
+    pub(crate) fn smp_holds_grown_window(&self) -> bool {
+        matches!(
+            self.stream.as_ref(),
+            Some(TransportIo::Smp(smp)) if smp.session.holds_grown_window()
+        )
+    }
+
     /// Clones the out-of-band attention sender handle (Direct stream or SMP session).
     fn attention_sender(&self) -> Option<AttentionSender> {
         match self.stream.as_ref()? {

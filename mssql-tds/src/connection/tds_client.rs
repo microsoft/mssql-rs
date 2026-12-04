@@ -1202,6 +1202,13 @@ impl TdsClient {
             .map_or(0, |mars| mars.cached_session_count())
     }
 
+    /// Receive-window growth steps granted so far to this MARS connection's
+    /// `[MC-SMP]` sessions; `None` without MARS.
+    #[cfg(feature = "test-util")]
+    pub fn mars_window_growths(&self) -> Option<u64> {
+        self.mars.as_ref().map(|mars| mars.window_growths())
+    }
+
     /// Number of currently active MARS requests (including dirty-drop cleanup tasks).
     pub fn active_mars_request_count(&self) -> usize {
         self.mars
