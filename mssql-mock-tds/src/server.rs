@@ -7,17 +7,19 @@ use crate::protocol::{
     FEATURE_EXT_DATA_CLASSIFICATION, FEATURE_EXT_ENHANCED_ROUTING, FEATURE_EXT_JSON,
     FEATURE_EXT_SESSION_RECOVERY, PACKET_HEADER_SIZE, PacketHeader, PacketStatus, PacketType,
     ProtocolError, TM_BEGIN_NEW_XACT, TM_BEGIN_XACT, TM_COMMIT_XACT, TM_ROLLBACK_XACT,
-    build_attention_ack_packet, build_done_token, build_error_response, build_feature_ext_ack,
-    build_feature_ext_ack_fedauth, build_fedauth_challenge_response, build_login_ack,
-    build_login_ack_with_version, build_prelogin_response, build_prelogin_response_full,
-    build_query_results, build_routing_login_response, build_transaction_manager_response,
+    build_attention_ack_packet, build_commit_without_transaction_tokens, build_done_token,
+    build_error_response, build_feature_ext_ack, build_feature_ext_ack_fedauth,
+    build_fedauth_challenge_response, build_login_ack, build_login_ack_with_version,
+    build_prelogin_response, build_prelogin_response_full, build_query_results,
+    build_routing_login_response, build_transaction_manager_response,
     build_transaction_manager_response_for, parse_fedauth_token, parse_login7, parse_login7_auth,
     parse_prelogin_mars_requested, parse_sql_batch, parse_transaction_descriptor_header,
     parse_transaction_manager_flags, parse_transaction_manager_request,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY,
-    TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY, TM_ROLLBACK_DELAY_KEY,
+    TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY, TM_COMMIT_ERROR_KEY,
+    TM_ROLLBACK_DELAY_KEY,
 };
 use crate::smp::{SmpConnectionDetails, SmpMockConfig, run_smp_connection};
 use bytes::BytesMut;
@@ -877,10 +879,21 @@ impl ConnectionProcessor {
                     }
                 }
 
-                let mut tokens = build_transaction_manager_response_for(
-                    request_type,
-                    flags.is_some_and(|flags| flags & TM_BEGIN_NEW_XACT != 0),
-                );
+                let commit_fails = request_type == TM_COMMIT_XACT
+                    && self
+                        .query_registry
+                        .lock()
+                        .await
+                        .get(TM_COMMIT_ERROR_KEY)
+                        .is_some();
+                let mut tokens = if commit_fails {
+                    build_commit_without_transaction_tokens()
+                } else {
+                    build_transaction_manager_response_for(
+                        request_type,
+                        flags.is_some_and(|flags| flags & TM_BEGIN_NEW_XACT != 0),
+                    )
+                };
                 let mut packet_id = 1;
                 if request_type == TM_BEGIN_XACT {
                     let delay = self

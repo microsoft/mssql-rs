@@ -16,15 +16,16 @@ use tracing::{debug, warn};
 
 use crate::protocol::{
     PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError, TM_BEGIN_NEW_XACT, TM_BEGIN_XACT,
-    TM_COMMIT_XACT, TM_ROLLBACK_XACT, build_attention_ack_packet, build_done_token,
-    build_done_token_with_status, build_error_response, build_query_results,
-    build_terminal_error_tokens, build_transaction_manager_response_for, parse_sql_batch,
-    parse_transaction_descriptor_header, parse_transaction_manager_flags,
-    parse_transaction_manager_request, prepend_reset_connection_ack,
+    TM_COMMIT_XACT, TM_ROLLBACK_XACT, build_attention_ack_packet,
+    build_commit_without_transaction_tokens, build_done_token, build_done_token_with_status,
+    build_error_response, build_query_results, build_terminal_error_tokens,
+    build_transaction_manager_response_for, parse_sql_batch, parse_transaction_descriptor_header,
+    parse_transaction_manager_flags, parse_transaction_manager_request,
+    prepend_reset_connection_ack,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY,
-    TM_ROLLBACK_DELAY_KEY, TerminalError,
+    TM_COMMIT_ERROR_KEY, TM_ROLLBACK_DELAY_KEY, TerminalError,
 };
 
 /// `MC-SMP 2.2.1`: SMP magic byte (`SMID`).
@@ -947,10 +948,20 @@ async fn process_session_tds_packets(
                 } else {
                     None
                 };
-                let tokens = build_transaction_manager_response_for(
-                    request_type,
-                    flags.is_some_and(|f| f & TM_BEGIN_NEW_XACT != 0),
-                );
+                let commit_fails = request_type == TM_COMMIT_XACT
+                    && query_registry
+                        .lock()
+                        .await
+                        .get(TM_COMMIT_ERROR_KEY)
+                        .is_some();
+                let tokens = if commit_fails {
+                    build_commit_without_transaction_tokens()
+                } else {
+                    build_transaction_manager_response_for(
+                        request_type,
+                        flags.is_some_and(|f| f & TM_BEGIN_NEW_XACT != 0),
+                    )
+                };
                 let total = (PACKET_HEADER_SIZE + tokens.len()) as u16;
                 let mut pkt = BytesMut::with_capacity(total as usize);
                 PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);

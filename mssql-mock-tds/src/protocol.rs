@@ -1048,6 +1048,15 @@ pub fn build_leading_error_tokens(error: &crate::query_response::LeadingError) -
     buf
 }
 
+/// Tokens SQL Server answers a COMMIT with when no transaction is active.
+pub fn build_commit_without_transaction_tokens() -> BytesMut {
+    build_terminal_error_tokens(&crate::query_response::TerminalError::new(
+        3902,
+        16,
+        "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.",
+    ))
+}
+
 /// Build a raw ERROR token (0xAA) followed by a DONE token carrying only the
 /// ERROR flag. Models a statement that fails outright — no MORE flag, no
 /// further result set — e.g. SQL Server error 1222 on a lock-timed-out

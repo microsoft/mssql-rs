@@ -1969,17 +1969,19 @@ impl MarsConnection {
                 cancel: cancel.as_ref(),
                 ..Default::default()
             };
+            let mut in_flight = TmRequestInFlight {
+                mars: self,
+                armed: true,
+            };
             let res =
                 Box::pin(client.execute_transaction_request_mars_direct(transaction_params, opts))
                     .await;
+            in_flight.armed = false;
             let mut reset_guard = admitted.reset_guard;
-            if res.is_ok()
-                && let Some(guard) = reset_guard.as_mut()
-                && client.mars_reset_was_acknowledged()
-            {
-                guard.mark_acknowledged();
-            }
-            if res.is_ok()
+            settle_carrier_guard(&mut client, &mut reset_guard);
+            // A server error is read to the end of its response; any other error
+            // can leave the session out of step with the server.
+            if matches!(res, Ok(()) | Err(Error::SqlServerError { .. }))
                 && let Some(net) = client.take_network_transport_for_mars_cache()
             {
                 self.checkin_session(net);
@@ -1987,6 +1989,25 @@ impl MarsConnection {
             drop(reset_guard);
             drop(admitted.token);
             res
+        }
+    }
+}
+
+/// Retires the connection when a transaction manager request is dropped after it
+/// may have reached the server but before its response was read: the server can
+/// have changed the connection-wide transaction without the client seeing it.
+struct TmRequestInFlight<'a> {
+    mars: &'a MarsConnection,
+    armed: bool,
+}
+
+impl Drop for TmRequestInFlight<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            warn!(
+                "MARS transaction request dropped before its response was read; retiring physical connection"
+            );
+            self.mars.mark_unrecoverable();
         }
     }
 }

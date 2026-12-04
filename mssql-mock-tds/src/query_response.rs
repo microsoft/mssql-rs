@@ -385,6 +385,10 @@ pub const TM_COMMIT_DELAY_KEY: &str = "__MOCK_TDS_TM_COMMIT_DELAY__";
 /// Delays a transaction rollback response, using only [`QueryResponse::delay`].
 pub const TM_ROLLBACK_DELAY_KEY: &str = "__MOCK_TDS_TM_ROLLBACK_DELAY__";
 
+/// Makes a transaction commit fail with SQL Server's error 3902 instead of
+/// committing; only the key's presence is consulted.
+pub const TM_COMMIT_ERROR_KEY: &str = "__MOCK_TDS_TM_COMMIT_ERROR__";
+
 /// Delays ATTENTION acknowledgement to exercise cancellation settlement limits.
 pub const ATTENTION_DELAY_KEY: &str = "__MOCK_TDS_ATTENTION_DELAY__";
 /// Reserved [`QueryRegistry`] key that delays the mock server's answer to an

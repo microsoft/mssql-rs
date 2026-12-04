@@ -1101,6 +1101,147 @@ async fn mock_mars_admission_behind_a_reset_honours_the_command_timeout() {
     let _ = server_handle.await;
 }
 
+/// A server error on a transaction request that carried an acknowledged reset
+/// costs only that request: the reset settles and the session is reused.
+#[tokio::test]
+async fn mock_mars_failed_transaction_request_settles_its_reset_and_session() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            mssql_mock_tds::TM_COMMIT_ERROR_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()),
+        );
+        reg.register("SELECT 1", int_rows_response("v", &[1]));
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client.try_prepare_reset_connection(false).unwrap();
+
+    let error = client
+        .commit_transaction_shared(None, ())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::SqlServerError { diagnostics }
+            if diagnostics.errors.iter().any(|e| e.number == 3902)),
+        "{error:?}"
+    );
+    assert!(!client.reset_pending());
+    let mut request = client.create_request().unwrap();
+    request.execute("SELECT 1".to_string(), ()).await.unwrap();
+    request.close_query().await.unwrap();
+
+    let smp = first_smp_details(&store).await;
+    assert_eq!(reset_bits(&smp), vec![0x08], "the COMMIT carried the reset");
+    assert_eq!(smp.opened_sids, vec![0], "the COMMIT's session was reused");
+
+    drop(request);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A COMMIT whose future is dropped after the server received it may have ended
+/// the transaction unseen, so the connection is retired.
+#[tokio::test]
+async fn mock_mars_transaction_request_dropped_after_send_retires_the_connection() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry.lock().await.register(
+        mssql_mock_tds::TM_COMMIT_DELAY_KEY,
+        QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(5)),
+    );
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+
+    let commit = client.commit_transaction_shared(None, ());
+    let reached = async {
+        wait_for_smp_details(&store, |smp| {
+            smp.tds_packets
+                .iter()
+                .filter(|p| p.packet_type == 0x0E)
+                .count()
+                == 2
+        })
+        .await
+    };
+    tokio::select! {
+        result = commit => panic!("COMMIT finished despite its delayed response: {result:?}"),
+        _ = reached => {}
+    }
+
+    assert!(
+        matches!(client.create_request(), Err(Error::ConnectionClosed(_))),
+        "the connection is retired"
+    );
+
+    let _ = client.close_connection().await;
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A COMMIT dropped while it still waits for the transaction barrier has sent
+/// nothing, so the connection stays usable.
+#[tokio::test]
+async fn mock_mars_transaction_request_dropped_before_send_keeps_the_connection() {
+    use mssql_tds::connection::tds_client::StreamedParamStatus;
+    use mssql_tds::message::parameters::rpc_parameters::{
+        RpcParameter, StatusFlags, StreamedSqlType,
+    };
+
+    let (addr, _registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    let mut request = client.create_request().unwrap();
+    let value = RpcParameter::data_at_exec(
+        Some("@v".to_string()),
+        StatusFlags::NONE,
+        StreamedSqlType::VarBinaryMax,
+    );
+    let status = request
+        .begin_sp_executesql("SELECT @v".to_string(), vec![value], ())
+        .await
+        .unwrap();
+    assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+
+    let waited = tokio::time::timeout(
+        Duration::from_millis(200),
+        client.commit_transaction_shared(None, ()),
+    )
+    .await;
+    assert!(waited.is_err(), "COMMIT waits for the parked request");
+    request.write_streamed_chunk(&[1, 2, 3]).await.unwrap();
+    request.end_streamed_param().await.unwrap();
+    client.commit_transaction_shared(None, ()).await.unwrap();
+
+    let commits = first_smp_details(&store)
+        .await
+        .tds_packets
+        .iter()
+        .filter(|p| p.packet_type == 0x0E)
+        .count();
+    assert_eq!(commits, 2, "BEGIN and one COMMIT");
+
+    drop(request);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 #[tokio::test]
 async fn mock_mars_reset_connection_gates_sibling_until_ack() {
     let carrier_delay = Duration::from_millis(300);
