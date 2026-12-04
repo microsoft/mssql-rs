@@ -18,13 +18,13 @@ use crate::protocol::{
     PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError, TM_BEGIN_NEW_XACT, TM_BEGIN_XACT,
     TM_COMMIT_XACT, TM_ROLLBACK_XACT, build_attention_ack_packet, build_done_token,
     build_done_token_with_status, build_error_response, build_query_results,
-    build_transaction_manager_response_for, parse_sql_batch, parse_transaction_descriptor_header,
-    parse_transaction_manager_flags, parse_transaction_manager_request,
-    prepend_reset_connection_ack,
+    build_terminal_error_tokens, build_transaction_manager_response_for, parse_sql_batch,
+    parse_transaction_descriptor_header, parse_transaction_manager_flags,
+    parse_transaction_manager_request, prepend_reset_connection_ack,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY,
-    TM_ROLLBACK_DELAY_KEY,
+    TM_ROLLBACK_DELAY_KEY, TerminalError,
 };
 
 /// `MC-SMP 2.2.1`: SMP magic byte (`SMID`).
@@ -440,6 +440,15 @@ where
                             on_update(details, tx_headers, tm_requests).await;
                         }
                         SmpFlags::Data => {
+                            // SQL Server answers COMMIT or ROLLBACK with error 3981 while
+                            // another request of the connection still runs or has output
+                            // it cannot send.
+                            let requests_pending_elsewhere =
+                                sessions.iter().any(|(&sid, other)| {
+                                    sid != header.sid
+                                        && (other.in_flight_task.is_some()
+                                            || !other.pending_sends.is_empty())
+                                });
                             let session = sessions.get_mut(&header.sid).ok_or_else(|| {
                                 ProtocolError::Protocol(format!(
                                     "SMP DATA for unknown SID {}",
@@ -506,6 +515,7 @@ where
                                 details,
                                 tx_headers,
                                 tm_requests,
+                                requests_pending_elsewhere,
                             )
                             .await?;
                             on_update(details, tx_headers, tm_requests).await;
@@ -600,6 +610,7 @@ async fn write_smp_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_session_tds_packets(
     session: &mut ServerSmpSession,
     query_registry: &Arc<Mutex<QueryRegistry>>,
@@ -608,6 +619,7 @@ async fn process_session_tds_packets(
     details: &mut SmpConnectionDetails,
     tx_headers: &mut Vec<(u64, u32)>,
     tm_requests: &mut Vec<(u16, Option<u8>)>,
+    requests_pending_elsewhere: bool,
 ) -> Result<(), ProtocolError> {
     while session.tds_buffer.len() >= PACKET_HEADER_SIZE {
         let header = match PacketHeader::parse(&mut &session.tds_buffer[..]) {
@@ -835,6 +847,27 @@ async fn process_session_tds_packets(
                 let request_type = parse_transaction_manager_request(packet_body).unwrap_or(0);
                 let flags = parse_transaction_manager_flags(packet_body);
                 tm_requests.push((request_type, flags));
+                if requests_pending_elsewhere
+                    && matches!(request_type, TM_COMMIT_XACT | TM_ROLLBACK_XACT)
+                {
+                    let tokens = build_terminal_error_tokens(&TerminalError::new(
+                        3981,
+                        16,
+                        "The transaction operation cannot be performed because there are \
+                         pending requests working on this transaction.",
+                    ));
+                    let total = (PACKET_HEADER_SIZE + tokens.len()) as u16;
+                    let mut pkt = BytesMut::with_capacity(total as usize);
+                    PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
+                    pkt.extend_from_slice(&tokens);
+                    let resp = if wants_reset_ack {
+                        prepend_reset_connection_ack(pkt)
+                    } else {
+                        pkt
+                    };
+                    dispatch_response(session, resp_tx, config, sid, None, resp, false);
+                    continue;
+                }
                 let delay_key = match request_type {
                     TM_BEGIN_XACT => Some(TM_BEGIN_DELAY_KEY),
                     TM_COMMIT_XACT => Some(TM_COMMIT_DELAY_KEY),
@@ -1150,8 +1183,17 @@ mod tests {
         tokio::io::DuplexStream,
         tokio::task::JoinHandle<MockOutcome>,
     ) {
+        spawn_mock_with(config, Arc::new(Mutex::new(QueryRegistry::new())))
+    }
+
+    fn spawn_mock_with(
+        config: SmpMockConfig,
+        registry: Arc<Mutex<QueryRegistry>>,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<MockOutcome>,
+    ) {
         let (client_io, server_io) = tokio::io::duplex(256 * 1024);
-        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
         let server_task = tokio::spawn(async move {
             let mut details = SmpConnectionDetails::default();
             let mut tx = Vec::new();
@@ -1390,5 +1432,57 @@ mod tests {
         let (result, details) = server_task.await.unwrap();
         result.unwrap();
         assert_eq!(details.smp_fin_count, 1);
+    }
+
+    #[tokio::test]
+    async fn commit_while_another_request_has_unsent_output_fails_with_3981() {
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        let rows: Vec<Row> = (0..10_000)
+            .map(|i| Row::new(vec![ColumnValue::Int(i)]))
+            .collect();
+        registry.lock().await.register(
+            "SELECT BIG",
+            QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
+        );
+        let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
+        // SID 0's result outgrows the client's window of four frames and stalls.
+        let big = build_sql_batch_packet("SELECT BIG");
+        write_frame(&mut client_io, SmpHeader::data(0, big.len(), 1, 4), &big).await;
+
+        let mut commit_body = Vec::new();
+        commit_body.extend_from_slice(&22u32.to_le_bytes());
+        commit_body.extend_from_slice(&18u32.to_le_bytes());
+        commit_body.extend_from_slice(&2u16.to_le_bytes());
+        commit_body.extend_from_slice(&0x55u64.to_le_bytes());
+        commit_body.extend_from_slice(&1u32.to_le_bytes());
+        commit_body.extend_from_slice(&TM_COMMIT_XACT.to_le_bytes());
+        commit_body.extend_from_slice(&[0, 0]); // no name, no new transaction
+        let commit = tds_packet(PacketType::TransactionManager as u8, 0x01, &commit_body);
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(1, commit.len(), 1, 4),
+            &commit,
+        )
+        .await;
+
+        let answer = loop {
+            let (hdr, body) = read_frame_within(&mut client_io).await;
+            if hdr.sid == 1 {
+                break body;
+            }
+        };
+        assert_eq!(answer[PACKET_HEADER_SIZE], 0xAA, "ERROR token");
+        let number = u32::from_le_bytes(
+            answer[PACKET_HEADER_SIZE + 3..PACKET_HEADER_SIZE + 7]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(number, 3981);
+
+        drop(client_io);
+        let (result, _) = server_task.await.unwrap();
+        result.unwrap();
     }
 }

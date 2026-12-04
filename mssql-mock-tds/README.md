@@ -258,7 +258,7 @@ recovery.
 | SQL execution | No SQL engine or persistent data. Batch matching is case-insensitive and exact after parsing; no regex or wildcard matching. |
 | Unregistered requests | Unmatched SQL batches and RPCs return an empty DONE response, not an unknown-query error. Register expected responses explicitly. |
 | RPC | Matches registered text as uppercase UTF-16LE bytes within the raw request; send uppercase SQL on this path. No general parameter decoder, stored-procedure execution, or cursor engine. |
-| Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Isolation and data changes are not enforced. |
+| Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Under MARS, as in SQL Server, a commit or rollback fails with error 3981 while another request still runs or has output it could not send. Isolation and data changes are not enforced. |
 | Types and metadata | Only the types above are exposed, and every column is reported as nullable; metadata is simplified, not a full SQL Server schema model. |
 | Packet sizes | Query results are split across the advertised 4096-byte TDS packets, including under MARS. SQL batch requests spanning several packets are reassembled before matching; under MARS, RPC and bulk-load requests are reassembled too. Bulk-load rows are not stored; the mock answers with DONE. |
 | Authentication | Login flows and token inspection are test aids, not credential verification. |
