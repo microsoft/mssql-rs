@@ -321,7 +321,9 @@ impl PyCoreCursor {
     ///
     ///   **Note:** This setting only applies when detecting an active transaction on the same connection.
     ///   In mssql-python, BulkCopy operations use a separate connection, so external transactions
-    ///   from the parent connection do not affect BulkCopy behavior.
+    ///   from the parent connection do not affect BulkCopy behavior. On a MARS connection the
+    ///   transaction is shared by every cursor, so a True value fails while another cursor has an
+    ///   active request, and other cursors' requests fail while a batch runs.
     ///
     /// # Returns
     ///

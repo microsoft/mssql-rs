@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::sync::{Notify, RwLock, RwLockWriteGuard};
@@ -572,6 +572,10 @@ pub(crate) struct MarsConnection {
     /// and for writing by transaction manager requests (see
     /// `TdsClient::stamp_mars_transaction`).
     pub(crate) txn_barrier: Arc<RwLock<()>>,
+    /// Owner of an open internal bulk-copy transaction. While it is alive,
+    /// requests from every other session are refused instead of silently joining
+    /// a transaction the bulk copy commits or rolls back per batch.
+    internal_txn: Mutex<Weak<()>>,
     pub(crate) shared_env: Mutex<SharedEnvState>,
     pub(crate) shared_prepared: Mutex<SharedPreparedState>,
     pub(crate) shared_recovery: Mutex<Box<RecoveryContext>>,
@@ -617,6 +621,7 @@ impl MarsConnection {
             resync_mutex: tokio::sync::Mutex::new(()),
             txn_state: Mutex::new(TransactionState::default()),
             txn_barrier: Arc::new(RwLock::new(())),
+            internal_txn: Mutex::new(Weak::new()),
             shared_env: Mutex::new(shared_env),
             shared_prepared: Mutex::new(SharedPreparedState::new()),
             shared_recovery: Mutex::new(Box::new(recovery_context)),
@@ -747,6 +752,44 @@ impl MarsConnection {
             } => active_requests as usize,
             _ => 0,
         }
+    }
+
+    /// Claims the connection for an internal bulk-copy transaction. A transaction
+    /// begun on any session is connection-wide under MARS, so the claim requires
+    /// that no request other than the claimant's own `own_requests` is active.
+    pub(crate) fn claim_internal_transaction(&self, own_requests: usize) -> TdsResult<Arc<()>> {
+        let mut owner = self
+            .internal_txn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let others = self.active_request_count().saturating_sub(own_requests);
+        if owner.strong_count() > 0 || others > 0 {
+            return Err(crate::error::Error::UsageError(
+                "UseInternalTransaction requires exclusive use of a MARS connection: other \
+                 requests are active, and a transaction begun on one session is shared by all."
+                    .to_string(),
+            ));
+        }
+        let claim = Arc::new(());
+        *owner = Arc::downgrade(&claim);
+        Ok(claim)
+    }
+
+    /// Refuses a request from any session other than `owner` while an internal
+    /// bulk-copy transaction is open.
+    pub(crate) fn check_internal_transaction(&self, owner: &Weak<()>) -> TdsResult<()> {
+        let open = self
+            .internal_txn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if open.strong_count() > 0 && !open.ptr_eq(owner) {
+            return Err(crate::error::Error::UsageError(
+                "A bulk copy's internal transaction is open on this MARS connection; \
+                 retry when the bulk copy finishes."
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn reset_pending(&self) -> bool {
@@ -1855,11 +1898,14 @@ impl MarsConnection {
         self: &Arc<Self>,
         transaction_params: TransactionManagementType,
         options: ExecuteOptions<'_>,
+        owner: &Weak<()>,
     ) -> impl Future<Output = TdsResult<()>> + Send + '_ {
         let allow_recovery = matches!(transaction_params, TransactionManagementType::Begin(_));
         let timeout = options.timeout;
         let cancel = options.cancel.map(|c| c.child_handle());
+        let internal_txn = self.check_internal_transaction(owner);
         async move {
+            internal_txn?;
             // Serialize TM transition against concurrent request snapshot-to-EOM dispatches.
             let _txn_write = self.acquire_txn_write_guard().await;
             let admitted = self
@@ -2022,10 +2068,11 @@ impl MarsHandle {
         transaction_params: TransactionManagementType,
         options: ExecuteOptions<'a>,
     ) -> TdsResult<()> {
-        Box::pin(
-            self.mars
-                .execute_shared_transaction_request(transaction_params, options),
-        )
+        Box::pin(self.mars.execute_shared_transaction_request(
+            transaction_params,
+            options,
+            &Weak::new(),
+        ))
         .await
     }
 
@@ -2820,6 +2867,7 @@ impl TdsRequest {
                 },
             ),
             opts,
+            &Weak::new(),
         ))
         .await
     }

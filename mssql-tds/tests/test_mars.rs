@@ -1492,6 +1492,187 @@ async fn mock_mars_requests_carry_shared_transaction_descriptor() {
     let _ = server_handle.await;
 }
 
+struct BulkIntRow {
+    value: i32,
+    /// Notified when the row is reached, then waited on before writing it.
+    gate: Option<(
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    )>,
+}
+
+#[async_trait::async_trait]
+impl mssql_tds::connection::bulk_copy::BulkLoadRow for BulkIntRow {
+    async fn write_to_packet(
+        &self,
+        writer: &mut mssql_tds::message::bulk_load::StreamingBulkLoadWriter<'_>,
+        column_index: &mut usize,
+    ) -> mssql_tds::core::TdsResult<()> {
+        if let Some((reached, release)) = &self.gate {
+            reached.notify_one();
+            release.notified().await;
+        }
+        writer
+            .write_column_value(*column_index, &ColumnValues::Int(self.value))
+            .await?;
+        *column_index += 1;
+        Ok(())
+    }
+}
+
+fn bulk_int_destination() -> Vec<mssql_tds::datatypes::bulk_copy_metadata::BulkCopyColumnMetadata> {
+    use mssql_tds::datatypes::bulk_copy_metadata::{BulkCopyColumnMetadata, SqlDbType};
+    vec![BulkCopyColumnMetadata::new(
+        "id",
+        SqlDbType::Int,
+        SqlDbType::Int.to_tds_type(),
+    )]
+}
+
+/// A transaction begun on one MARS session is shared by all, so a bulk copy's
+/// internal transaction needs the connection to itself: with another request
+/// active it is refused before anything is sent.
+#[tokio::test]
+async fn mock_mars_internal_bulk_transaction_requires_exclusive_use() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 1", int_rows_response("v", &[1, 2]));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut open = client.create_request().unwrap();
+    open.execute("SELECT 1".to_string(), ()).await.unwrap();
+    let mut bulk = client.create_request().unwrap();
+
+    let error = bulk
+        .bulk_copy("dbo.t")
+        .await
+        .unwrap()
+        .use_internal_transaction(true)
+        .with_destination_metadata_for_test(bulk_int_destination())
+        .write_to_server_zerocopy([BulkIntRow {
+            value: 1,
+            gate: None,
+        }])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::UsageError(message) if message.contains("exclusive use")),
+        "{error:?}"
+    );
+    let smp = first_smp_details(&store).await;
+    assert!(
+        smp.tds_packets.iter().all(|p| p.packet_type != 0x0E),
+        "no BEGIN was sent: {:?}",
+        smp.tds_packets
+    );
+
+    open.close_query().await.unwrap();
+    bulk.bulk_copy("dbo.t")
+        .await
+        .unwrap()
+        .use_internal_transaction(true)
+        .with_destination_metadata_for_test(bulk_int_destination())
+        .write_to_server_zerocopy([BulkIntRow {
+            value: 1,
+            gate: None,
+        }])
+        .await
+        .unwrap();
+
+    let seen = stamped_descriptors(&first_smp_details(&store).await);
+    let types: Vec<u8> = seen.iter().map(|(t, _)| *t).collect();
+    assert_eq!(
+        types,
+        [0x01, 0x0E, 0x01, 0x0E],
+        "SELECT, BEGIN, INSERT BULK, COMMIT"
+    );
+    assert_ne!(seen[2].1, 0, "INSERT BULK runs in the internal transaction");
+    assert_eq!(seen[3].1, seen[2].1);
+
+    drop((open, bulk));
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// While a bulk copy's internal transaction is open, requests from other
+/// sessions are refused rather than run inside a transaction the bulk copy
+/// commits or rolls back on its own.
+#[tokio::test]
+async fn mock_mars_internal_bulk_transaction_refuses_other_sessions() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 1", int_rows_response("v", &[1, 2]));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut bulk = client.create_request().unwrap();
+    let mut sibling = client.create_request().unwrap();
+
+    let copy = async {
+        bulk.bulk_copy("dbo.t")
+            .await?
+            .use_internal_transaction(true)
+            .with_destination_metadata_for_test(bulk_int_destination())
+            .write_to_server_zerocopy([BulkIntRow {
+                value: 1,
+                gate: Some((Arc::clone(&reached), Arc::clone(&release))),
+            }])
+            .await
+    };
+    let others = async {
+        reached.notified().await;
+        let statement = sibling.execute("SELECT 1".to_string(), ()).await;
+        // Unrefused, the COMMIT would wait on the bulk copy's stamp, which the gate holds.
+        let commit = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.commit_transaction_shared(None, ()),
+        )
+        .await;
+        release.notify_one();
+        (statement, commit)
+    };
+    let (copied, (statement, commit)) = tokio::join!(copy, others);
+    copied.unwrap();
+    assert!(
+        matches!(&statement, Err(Error::UsageError(message))
+            if message.contains("internal transaction is open")),
+        "{statement:?}"
+    );
+    assert!(
+        matches!(&commit, Ok(Err(Error::UsageError(message)))
+            if message.contains("internal transaction is open")),
+        "COMMIT: {commit:?}"
+    );
+
+    sibling.execute("SELECT 1".to_string(), ()).await.unwrap();
+    sibling.close_query().await.unwrap();
+    let seen = stamped_descriptors(&first_smp_details(&store).await);
+    let types: Vec<u8> = seen.iter().map(|(t, _)| *t).collect();
+    assert_eq!(
+        types,
+        [0x0E, 0x01, 0x0E, 0x01],
+        "BEGIN, INSERT BULK, COMMIT, then the sibling's SELECT"
+    );
+    assert_eq!(seen[3].1, 0, "the sibling ran after the commit");
+
+    drop((bulk, sibling));
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 /// `(packet type, transaction descriptor)` of every request's `ALL_HEADERS`, in order.
 fn stamped_descriptors(smp: &mssql_mock_tds::SmpConnectionDetails) -> Vec<(u8, u64)> {
     smp.tds_packets
