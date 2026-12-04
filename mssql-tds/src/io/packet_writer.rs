@@ -1118,7 +1118,7 @@ pub(crate) mod tests {
         }
 
         fn get_encryption_setting(&self) -> NegotiatedEncryptionSetting {
-            unimplemented!()
+            NegotiatedEncryptionSetting::NoEncryption
         }
 
         fn set_reset_mode(&mut self, mode: ResetConnectionMode) {

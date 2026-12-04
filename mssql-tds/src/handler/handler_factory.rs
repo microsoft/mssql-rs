@@ -15,7 +15,7 @@ use crate::io::token_stream::TdsTokenStreamReader;
 use crate::message::login::{
     EnvChangeProperties, Feature, FeatureExtension, FeaturesRequest, FedAuthTokenRequest,
     LoginRequest, LoginRequestModel, LoginResponse, LoginResponseModel, LoginResponseStatus,
-    SspiRequest,
+    SspiRequest, mars_tls_packet_size,
 };
 use crate::message::login_options::TdsVersion;
 use crate::message::messages::Request;
@@ -1020,6 +1020,11 @@ impl LoginHandler<'_> {
                 .features_request
                 .bind_dns_caching(resolution.clone());
         }
+        request.model.packet_size = mars_tls_packet_size(
+            request.model.packet_size,
+            context.mars_enabled,
+            reader_writer.get_encryption_setting(),
+        );
 
         // Note that the login process uses a timeout at a higher level than the request.
         let mut packet_writer = request.create_packet_writer(reader_writer, None, None);

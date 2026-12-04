@@ -29,6 +29,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.3.1.2` | `RESETCONNECTION` with cached idle MARS `[MC-SMP]` sessions | Pre-existing idle cached SMP sessions survive `RESETCONNECTION` carried on another SID and remain usable for concurrent requests without needing `FIN` |
 | `MS-TDS` | `2.2.5.3.2` / `2.2.6.9` | MARS `ALL_HEADERS` `OutstandingRequestCount` & error 3981 on `TM_COMMIT` | Send `OutstandingRequestCount = 1`; `TM_COMMIT` while another MARS session has a pending multi-packet result fails with error 3981 and terminates the server transaction (`@@TRANCOUNT = 0`) with a transaction-end `ENVCHANGE` |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
+| `MS-TDS` | `2.2.6.4` | LOGIN7 `PacketSize` with MARS over TLS | An encrypted SQL Server grants 16,384 to larger requests and then resets a MARS connection on its first 16,400-byte SMP frame, so MARS over TLS requests at most 16,368 |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | `NEWVALUE` is 0 bytes and `OLDVALUE` is the 8-byte LE ended transaction descriptor (matching the section table, not the contradictory prose note) |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; MARS starts at ~512 KiB of credit, grows to ~8 MiB and ACKs every half window while a reader keeps up, and keeps 4 packets / ACK every 2 for other peers |
 | `MC-SMP` | `2.1` | SMP frames over a TLS-encrypted connection | SQL Server resets the connection when one TLS record carries more than one SMP frame, so frames are coalesced into one write only on plaintext streams |
@@ -107,6 +108,35 @@ uses a length-prefixed type and can carry `NULL`.
 `string_column_metadata_carries_the_sql_latin1_collation`;
 `mssql-mock-tds/tests/sqlclient_reference.rs` +
 `sqlclient_reads_plain_typed_error_and_mars_responses`.
+
+## MS-TDS 2.2.6.4 — LOGIN7 `PacketSize` with MARS over TLS
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.6.4` lets the client request any `PacketSize`,
+and the server answers with the size it grants in a packet-size `ENVCHANGE`. `[MC-SMP] 2.2.1` adds a
+16-byte header to every packet a MARS session sends. Neither spec bounds the packet size of an
+encrypted connection, nor says what happens when the packet and its SMP header exceed the 16,384
+bytes of plaintext one TLS record carries (RFC 8446 5.1).
+
+**What really happens.** On an encrypted connection SQL Server grants 16,384 to requests of 16,385,
+24,000 and 32,767, and 16,192 to requests of 16,368, 16,369, 16,383 and 16,384; 8,000 is granted as
+asked. Without MARS every granted size works. With MARS, a granted 16,384 makes each full-size
+packet a 16,400-byte SMP frame, and the server resets the connection (`WSAECONNRESET`) on the first
+one, while 16,192 works. Microsoft.Data.SqlClient refuses the same MARS connections before sending,
+with SNI error 32 ("Packet size too large for SSL Encrypt/Decrypt operations"), for every request
+above 16,384. The server-side reason is not established: the `MC-SMP 2.1` entry records that a frame
+continuing into the next TLS record can be accepted.
+
+**Resolution (what we do).** When MARS is enabled and traffic stays encrypted after login
+(`Mandatory` or `Strict`), LOGIN7 requests at most 16,368 bytes, the record size less the SMP
+header, so the server never grants 16,384. Every other connection requests the configured size.
+
+**Authoritative source.** Empirical, `mcr.microsoft.com/mssql/server:2025-latest`: `mssql-tds` and
+Microsoft.Data.SqlClient 8.0.0 (`Encrypt=Mandatory`, `TrustServerCertificate`), MARS off and on,
+requesting 8,000, 16,368, 16,369, 16,383, 16,384, 16,385, 24,000 and 32,767, each sending a 1 MiB
+batch and reading a 4 MiB value. With the cap, every MARS request size works.
+
+**Pinned by.** `mssql-tds/src/message/login.rs` + `mars_over_tls_caps_the_requested_packet_size`,
+`login7_requests_the_model_packet_size`.
 
 ## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
 
@@ -200,9 +230,8 @@ carries more than one SMP frame — for example a new session's `SYN` together w
 or `DATA` frames of several sessions written together, even when every frame is whole and the
 record is under 16 KiB. One frame per record works, and a frame may continue into the next record
 (a 16,385-byte frame sent as records of 16,384 and 1 bytes works). Over plaintext TCP any number of
-frames per write works. Separately, frames of 24,016 bytes or more (packet size 24,000 and above)
-are reset over TLS even when each frame is written alone, while plain TDS works at those packet
-sizes; that cause is not established.
+frames per write works. Separately, a MARS connection that is granted a packet size of 16,384 is
+reset on its first full-size frame; see `MS-TDS 2.2.6.4`.
 
 **Resolution (what we do).** `SmpDriver` coalesces queued frames into one write only when
 `Stream::is_tls()` is false. Over TLS every frame, including graceful-shutdown `FIN`s, is written
