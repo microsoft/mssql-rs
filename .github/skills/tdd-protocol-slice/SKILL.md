@@ -59,6 +59,9 @@ graph LR
    - Revert the temporary break and confirm green. If the test stayed green while broken, the
      oracle is weak or tautological — fix it per
      [`audit-test-honesty`](../audit-test-honesty/SKILL.md).
+   - Apply and revert breaks with an edit, or touch the file after restoring a copy: `Copy-Item`
+     and `cp -p` keep the old mtime, cargo then treats the file as unchanged, and the next run
+     silently tests the broken build.
 
 4. **SYNC — keep comments, ledger, and tracking current.**
    - Verify wire comments cite `MS-TDS` / `MC-SMP` section numbers
