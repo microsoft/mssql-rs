@@ -63,6 +63,7 @@ use crate::{
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::OwnedRwLockReadGuard;
 
 mod streamed_tvp;
 
@@ -587,6 +588,9 @@ struct StreamedWriteContext {
     /// Row position when the open parameter is a table-valued parameter. The
     /// PLP fields above then describe its open cell, if any.
     table: Option<Box<streamed_tvp::StreamedTableCursor>>,
+    /// The parked request's transaction stamp, held until its end-of-message is
+    /// sent or it is withdrawn (`TdsClient::stamp_mars_transaction`).
+    txn_guard: Option<OwnedRwLockReadGuard<()>>,
 }
 
 #[derive(Debug)]
@@ -1371,6 +1375,21 @@ impl TdsClient {
                 .mars_state
                 .as_ref()
                 .is_some_and(|state| state.txn_envchange_applied)
+    }
+
+    /// Stamps the next request with the transaction descriptor its `ALL_HEADERS`
+    /// carry (`MS-TDS 2.2.5.3.2`). On MARS the descriptor is connection-wide, so
+    /// the guard holds `txn_barrier` for reading until the request's end-of-message
+    /// is sent, keeping a transaction manager request on another session from
+    /// changing it in between. Take it after any nested request (an Always
+    /// Encrypted describe or an orphan unprepare) is sent: a second read lock on
+    /// the same task waits behind a queued writer.
+    pub(crate) async fn stamp_mars_transaction(&mut self) -> Option<OwnedRwLockReadGuard<()>> {
+        let mars = self.mars.as_ref()?;
+        let guard = Arc::clone(&mars.txn_barrier).read_owned().await;
+        self.execution_context
+            .set_transaction_descriptor(mars.current_transaction_descriptor());
+        Some(guard)
     }
 
     pub(crate) fn begin_mars_operation(&mut self) {
@@ -2889,16 +2908,7 @@ impl TdsClient {
 
         self.transport.reset_reader();
         let send_started = self.request_timeout_start();
-        let mars_txn_holder = self.mars.clone();
-        let _mars_txn_guard = match mars_txn_holder.as_ref() {
-            Some(mars) => {
-                let guard = mars.acquire_txn_read_guard().await;
-                self.execution_context
-                    .set_transaction_descriptor(mars.current_transaction_descriptor());
-                Some(guard)
-            }
-            None => None,
-        };
+        let _mars_txn_guard = self.stamp_mars_transaction().await;
         let batch = SqlBatch::new(sql_command, &self.execution_context);
         let mut packet_writer =
             batch.create_packet_writer(self.transport.as_writer(), timeout, cancel);
@@ -2981,16 +2991,7 @@ impl TdsClient {
             self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
         }
 
-        let mars_txn_holder = self.mars.clone();
-        let _mars_txn_guard = match mars_txn_holder.as_ref() {
-            Some(mars) => {
-                let guard = mars.acquire_txn_read_guard().await;
-                self.execution_context
-                    .set_transaction_descriptor(mars.current_transaction_descriptor());
-                Some(guard)
-            }
-            None => None,
-        };
+        let _mars_txn_guard = self.stamp_mars_transaction().await;
         let rpc =
             self.build_sp_executesql_rpc(statement, declaration, named_params, &database_collation);
         self.output_names_by_ordinal = rpc.output_names_by_ordinal(std::iter::empty());
@@ -3040,6 +3041,7 @@ impl TdsClient {
         let database_collation = self.negotiated_settings.database_collation;
         let vector_version = self.negotiated_settings.vector_version();
         let send_started = self.request_timeout_start();
+        let mars_txn_guard = self.stamp_mars_transaction().await;
         let rows = rows.into_iter();
         let mut packet_writer = PacketType::RpcRequest.create_packet_writer(
             self.transport.as_writer(),
@@ -3102,6 +3104,7 @@ impl TdsClient {
         .await;
         let message = packet_writer.suspend();
         self.finish_send(serialization_result, message).await?;
+        drop(mars_txn_guard);
         if let Some(start) = send_started {
             self.update_remaining_timeout(start);
         }
@@ -3591,6 +3594,7 @@ impl TdsClient {
         let (timeout_sec, _request_timeout, database_collation) =
             self.prepare_rpc_command(timeout_sec, cancel_handle).await?;
         self.ensure_parameter_features_supported(params.in_order())?;
+        let txn_guard = self.stamp_mars_transaction().await;
         let rpc = self.build_sp_executesql_rpc(
             statement,
             declaration,
@@ -3604,6 +3608,7 @@ impl TdsClient {
             timeout_sec,
             cancel_handle,
             database_collation,
+            txn_guard,
         )
         .await
     }
@@ -3715,6 +3720,7 @@ impl TdsClient {
 
     /// Sends the RPC prefix plus the first streamed parameter's header, then
     /// parks the half-written message so the caller can supply chunks.
+    /// `txn_guard` is the transaction stamp `rpc` was built under.
     async fn start_streamed_rpc(
         &mut self,
         rpc: SqlRpc<'_>,
@@ -3722,6 +3728,7 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
         database_collation: SqlCollation,
+        txn_guard: Option<OwnedRwLockReadGuard<()>>,
     ) -> TdsResult<StreamedParamStatus> {
         self.output_names_by_ordinal = rpc.output_names_by_ordinal(&pending);
         let first = pending
@@ -3780,6 +3787,7 @@ impl TdsClient {
             timeout_sec,
             prepared: None,
             table: streamed_tvp::StreamedTableCursor::open(first),
+            txn_guard,
         }));
 
         Ok(StreamedParamStatus::NeedData {
@@ -3853,6 +3861,7 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            txn_guard,
         } = *ctx;
         self.remaining_request_timeout = timeout_sec.map(|s| Duration::from_secs(u64::from(s)));
 
@@ -3874,6 +3883,7 @@ impl TdsClient {
                     timeout_sec,
                     prepared,
                     table,
+                    txn_guard,
                 }));
             return Err(UsageError(
                 "write_streamed_chunk called after the parameter was marked NULL.".to_string(),
@@ -3897,6 +3907,7 @@ impl TdsClient {
                     timeout_sec,
                     prepared,
                     table,
+                    txn_guard,
                 }));
             return Ok(());
         }
@@ -3927,6 +3938,7 @@ impl TdsClient {
                         timeout_sec,
                         prepared,
                         table,
+                        txn_guard,
                     }));
                 return Ok(());
             }
@@ -3987,6 +3999,7 @@ impl TdsClient {
                         timeout_sec,
                         prepared,
                         table,
+                        txn_guard,
                     }));
                 Ok(())
             }
@@ -4370,6 +4383,7 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            txn_guard,
         } = *ctx;
 
         if value_opened || xml_bom_state.has_pending_bytes() {
@@ -4387,6 +4401,7 @@ impl TdsClient {
                     timeout_sec,
                     prepared,
                     table,
+                    txn_guard,
                 }));
             return Err(UsageError(
                 "write_streamed_null called after value chunks were already written.".to_string(),
@@ -4404,6 +4419,7 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            txn_guard,
         }));
         Ok(())
     }
@@ -4494,6 +4510,7 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            txn_guard,
         } = *ctx;
         self.remaining_request_timeout = timeout_sec.map(|s| Duration::from_secs(u64::from(s)));
 
@@ -4597,6 +4614,7 @@ impl TdsClient {
                         timeout_sec,
                         prepared,
                         table,
+                        txn_guard,
                     }));
                 Ok(StreamedParamStatus::NeedData {
                     param_name: next_name,
@@ -4612,6 +4630,7 @@ impl TdsClient {
                 // chunks report through `note_code_page_conversion_loss`.
                 self.code_page_conversion_loss |= message.code_page_conversion_loss();
                 drop(message);
+                drop(txn_guard);
                 match self.position_on_first_result().await {
                     Ok(result) => Ok(StreamedParamStatus::Complete(result)),
                     // The server's error tokens were read like any response,
@@ -4780,6 +4799,9 @@ impl TdsClient {
         }
         let insert_bulk_command =
             build_insert_bulk_command(&table_name, &mapped_column_metadata, &options)?;
+        // Held until the data message is sent: the rows load in the transaction
+        // the preamble ran in.
+        let mars_txn_guard = self.stamp_mars_transaction().await;
         self.send_batch_and_consume_response(
             insert_bulk_command,
             timeout_sec,
@@ -4914,6 +4936,7 @@ impl TdsClient {
                 return Err(original_error);
             }
         };
+        drop(mars_txn_guard);
 
         // STEP 5: Drain the server response for error handling and INFO capture.
         if let Some(deadline) = operation_deadline {
@@ -5006,6 +5029,8 @@ impl TdsClient {
     ///
     /// Returns the DONE token row count. Its only caller (the INSERT BULK preamble)
     /// discards it; see `consume_done_token` for why the count is informational.
+    /// The caller holds the transaction stamp, which bulk load keeps through its
+    /// data message.
     async fn send_batch_and_consume_response(
         &mut self,
         sql_command: String,
@@ -5013,16 +5038,6 @@ impl TdsClient {
         operation_deadline: Option<Instant>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<u64> {
-        let mars_txn_holder = self.mars.clone();
-        let _mars_txn_guard = match mars_txn_holder.as_ref() {
-            Some(mars) => {
-                let guard = mars.acquire_txn_read_guard().await;
-                self.execution_context
-                    .set_transaction_descriptor(mars.current_transaction_descriptor());
-                Some(guard)
-            }
-            None => None,
-        };
         let batch = SqlBatch::new(sql_command, &self.execution_context);
         let mut packet_writer =
             batch.create_packet_writer(self.transport.as_writer(), timeout_sec, cancel_handle);
@@ -5030,7 +5045,6 @@ impl TdsClient {
         let serialize_result = batch.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
         self.finish_send(serialize_result, message).await?;
-        drop(_mars_txn_guard);
 
         // Consume the response
         if let Some(deadline) = operation_deadline {
@@ -5211,16 +5225,7 @@ impl TdsClient {
         }
         let database_collation = self.negotiated_settings.database_collation;
 
-        let mars_txn_holder = self.mars.clone();
-        let _mars_txn_guard = match mars_txn_holder.as_ref() {
-            Some(mars) => {
-                let guard = mars.acquire_txn_read_guard().await;
-                self.execution_context
-                    .set_transaction_descriptor(mars.current_transaction_descriptor());
-                Some(guard)
-            }
-            None => None,
-        };
+        let _mars_txn_guard = self.stamp_mars_transaction().await;
         let rpc = SqlRpc::new(
             RpcType::Named(stored_procedure_name),
             positional_parameters,
@@ -5371,16 +5376,7 @@ impl TdsClient {
         // sp_prepexec / sp_executesql). Forwarding `named_params` here causes the
         // server to surface "Procedure expects parameter '@options' of type 'int'."
         // for any non-int user parameter type.
-        let mars_txn_holder = self.mars.clone();
-        let _mars_txn_guard = match mars_txn_holder.as_ref() {
-            Some(mars) => {
-                let guard = mars.acquire_txn_read_guard().await;
-                self.execution_context
-                    .set_transaction_descriptor(mars.current_transaction_descriptor());
-                Some(guard)
-            }
-            None => None,
-        };
+        let _mars_txn_guard = self.stamp_mars_transaction().await;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::Prepare),
             positional_parameters,
@@ -5508,6 +5504,7 @@ impl TdsClient {
         let positional_parameters = Some(positional_parameters_vec);
 
         // Build the RPC request.
+        let mars_txn_guard = self.stamp_mars_transaction().await;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::Unprepare),
             positional_parameters,
@@ -5526,6 +5523,7 @@ impl TdsClient {
             self.prepared_param_encryption_remove(statement_id);
         }
         self.finish_send(serialize_result, message).await?;
+        drop(mars_txn_guard);
 
         // Drain the result set. A successful unprepare returns no results,
         // but surface any server errors collected during the drain instead of
@@ -5878,6 +5876,7 @@ impl TdsClient {
             self.cancel_handle = opts.cancel.map(CancelHandle::child_handle);
         }
 
+        let txn_guard = self.stamp_mars_transaction().await;
         let live_handle = statement.id.and_then(|id| self.prepared_handle_get(id));
         let (rpc, issued_id, declaration) = match live_handle {
             Some(handle) => {
@@ -5946,6 +5945,7 @@ impl TdsClient {
                 timeout_sec,
                 opts.cancel,
                 database_collation,
+                txn_guard,
             )
             .await?;
 
@@ -6239,16 +6239,7 @@ impl TdsClient {
         let positional_parameters = Some(positional_parameters_list);
 
         // Build the RPC request.
-        let mars_txn_holder = self.mars.clone();
-        let _mars_txn_guard = match mars_txn_holder.as_ref() {
-            Some(mars) => {
-                let guard = mars.acquire_txn_read_guard().await;
-                self.execution_context
-                    .set_transaction_descriptor(mars.current_transaction_descriptor());
-                Some(guard)
-            }
-            None => None,
-        };
+        let _mars_txn_guard = self.stamp_mars_transaction().await;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::PrepExec),
             positional_parameters,
@@ -6457,16 +6448,7 @@ impl TdsClient {
         let all_positional_parameters = Some(all_positional_parameters);
 
         // Build the RPC request.
-        let mars_txn_holder = self.mars.clone();
-        let _mars_txn_guard = match mars_txn_holder.as_ref() {
-            Some(mars) => {
-                let guard = mars.acquire_txn_read_guard().await;
-                self.execution_context
-                    .set_transaction_descriptor(mars.current_transaction_descriptor());
-                Some(guard)
-            }
-            None => None,
-        };
+        let _mars_txn_guard = self.stamp_mars_transaction().await;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::Execute),
             all_positional_parameters,
@@ -8316,6 +8298,7 @@ impl TdsClient {
             SqlType::NVarcharMax(Some(SqlString::from_utf8_string(params_decl.to_string()))),
         );
 
+        let mars_txn_guard = self.stamp_mars_transaction().await;
         let rpc = SqlRpc::new(
             RpcType::Named("sp_describe_parameter_encryption".to_string()),
             None,
@@ -8329,6 +8312,7 @@ impl TdsClient {
         let message = packet_writer.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(mars_txn_guard);
 
         let mut result = DescribeParameterEncryptionResult::new();
 
@@ -11116,34 +11100,12 @@ impl TdsClient {
                 "Cannot save transaction while another batch is executing.".to_string(),
             ));
         }
-        if let Some(mars) = self.mars.clone() {
-            let is_primary = self
-                .mars_state
-                .as_ref()
-                .is_some_and(|s| !s.is_child_session);
-            if is_primary {
-                let res = Box::pin(mars.execute_shared_transaction_request(
-                    TransactionManagementType::Save(name),
-                    ExecuteOptions::default(),
-                ))
-                .await;
-                self.execution_context
-                    .set_transaction_descriptor(mars.current_transaction_descriptor());
-                return res;
-            }
-        }
-        self.begin_command();
-        let transaction = TransactionManagementRequest::new(
+        self.execute_transaction_request(
             TransactionManagementType::Save(name),
-            &self.execution_context,
-        );
-        let mut packet_writer =
-            transaction.create_packet_writer(self.transport.as_writer(), None, None);
-        transaction.serialize(&mut packet_writer).await?;
-
-        self.consume_transaction_response().await?;
-
-        Ok(())
+            ExecuteOptions::default(),
+            None,
+        )
+        .await
     }
 
     /// Commit the current transaction.
@@ -11377,6 +11339,7 @@ impl TdsClient {
             ));
         }
         self.begin_command();
+        let mars_txn_guard = self.stamp_mars_transaction().await;
         let transaction = TransactionManagementRequest::new(
             TransactionManagementType::GetDtcAddress,
             &self.execution_context,
@@ -11384,6 +11347,7 @@ impl TdsClient {
         let mut packet_writer =
             transaction.create_packet_writer(self.transport.as_writer(), None, None);
         transaction.serialize(&mut packet_writer).await?;
+        drop(mars_txn_guard);
 
         // GetDtcAddress returns a result set, unlike other transaction commands
         // Set up execution state for result iteration (similar to execute())

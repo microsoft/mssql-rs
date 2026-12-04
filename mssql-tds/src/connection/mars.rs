@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{Notify, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio::sync::{Notify, RwLock, RwLockWriteGuard};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
@@ -568,7 +568,10 @@ pub(crate) struct MarsConnection {
     reconnect_mutex: tokio::sync::Mutex<()>,
     resync_mutex: tokio::sync::Mutex<()>,
     pub(crate) txn_state: Mutex<TransactionState>,
-    pub(crate) txn_barrier: RwLock<()>,
+    /// Held for reading from a request's transaction stamp to its end-of-message,
+    /// and for writing by transaction manager requests (see
+    /// `TdsClient::stamp_mars_transaction`).
+    pub(crate) txn_barrier: Arc<RwLock<()>>,
     pub(crate) shared_env: Mutex<SharedEnvState>,
     pub(crate) shared_prepared: Mutex<SharedPreparedState>,
     pub(crate) shared_recovery: Mutex<Box<RecoveryContext>>,
@@ -613,7 +616,7 @@ impl MarsConnection {
             reconnect_mutex: tokio::sync::Mutex::new(()),
             resync_mutex: tokio::sync::Mutex::new(()),
             txn_state: Mutex::new(TransactionState::default()),
-            txn_barrier: RwLock::new(()),
+            txn_barrier: Arc::new(RwLock::new(())),
             shared_env: Mutex::new(shared_env),
             shared_prepared: Mutex::new(SharedPreparedState::new()),
             shared_recovery: Mutex::new(Box::new(recovery_context)),
@@ -1568,10 +1571,6 @@ impl MarsConnection {
             self.mark_unrecoverable();
         }
         res
-    }
-
-    pub(crate) async fn acquire_txn_read_guard(&self) -> RwLockReadGuard<'_, ()> {
-        self.txn_barrier.read().await
     }
 
     pub(crate) async fn acquire_txn_write_guard(&self) -> RwLockWriteGuard<'_, ()> {

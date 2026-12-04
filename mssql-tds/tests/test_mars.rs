@@ -1491,3 +1491,180 @@ async fn mock_mars_requests_carry_shared_transaction_descriptor() {
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
 }
+
+/// `(packet type, transaction descriptor)` of every request's `ALL_HEADERS`, in order.
+fn stamped_descriptors(smp: &mssql_mock_tds::SmpConnectionDetails) -> Vec<(u8, u64)> {
+    smp.tds_packets
+        .iter()
+        .filter_map(|p| p.transaction_descriptor.map(|(d, _)| (p.packet_type, d)))
+        .collect()
+}
+
+/// A leased session client outlives transaction changes made on other
+/// sessions, so each request family stamps the transaction current when it is
+/// sent (`MS-TDS 2.2.5.3.2`), not the one the client was created with.
+#[tokio::test]
+async fn mock_mars_leased_requests_carry_the_current_transaction() {
+    use mssql_tds::connection::cursor_ops::CursorClient;
+    use mssql_tds::connection::tds_client::StreamedParamStatus;
+    use mssql_tds::message::parameters::rpc_parameters::{
+        RpcParameter, StatusFlags, StreamedSqlType,
+    };
+
+    let (addr, _registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let handle = client.mars_handle().unwrap();
+    let mut leases = Vec::new();
+    for _ in 0..7 {
+        leases.push(handle.acquire_session(false, None, None).await.unwrap());
+    }
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    // The mock answers several of these with a bare DONE; only what was sent matters.
+    let within = Duration::from_secs(5);
+
+    let mut batch = leases.pop().unwrap();
+    batch.execute("SELECT 1".to_string(), ()).await.unwrap();
+    batch.close_query().await.unwrap();
+
+    let mut unprepare = leases.pop().unwrap();
+    let id = unprepare.register_prepared_handle_for_test(7);
+    unprepare.unprepare(id, ()).await.unwrap();
+
+    let mut prepared_batch = leases.pop().unwrap();
+    let id = prepared_batch.register_prepared_handle_for_test(8);
+    let rows = [Ok((0, Vec::new()))];
+    let _ = tokio::time::timeout(
+        within,
+        prepared_batch.execute_sp_execute_batch_for_test(id, rows),
+    )
+    .await
+    .expect("sp_execute batch did not settle");
+
+    let mut streamed = leases.pop().unwrap();
+    let value = RpcParameter::data_at_exec(
+        Some("@v".to_string()),
+        StatusFlags::NONE,
+        StreamedSqlType::VarBinaryMax,
+    );
+    let status = streamed
+        .begin_sp_executesql("SELECT @v".to_string(), vec![value], ())
+        .await
+        .unwrap();
+    assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+    streamed.write_streamed_chunk(&[1, 2, 3]).await.unwrap();
+    let _ = tokio::time::timeout(within, streamed.end_streamed_param())
+        .await
+        .expect("streamed sp_executesql did not settle");
+
+    let mut cursor = leases.pop().unwrap();
+    cursor.cursor_close(-1, None, None).await.unwrap();
+
+    let mut dtc = leases.pop().unwrap();
+    let _ = tokio::time::timeout(within, dtc.get_dtc_address())
+        .await
+        .expect("GetDtcAddress did not settle");
+
+    let mut save = leases.pop().unwrap();
+    save.save_transaction("sp1".to_string()).await.unwrap();
+
+    let seen = stamped_descriptors(&first_smp_details(&store).await);
+    let types: Vec<u8> = seen.iter().map(|(t, _)| *t).collect();
+    // BEGIN, batch, sp_unprepare, sp_execute batch, streamed RPC, sp_cursorclose,
+    // GetDtcAddress and SAVE.
+    assert_eq!(types, [0x0E, 0x01, 0x03, 0x03, 0x03, 0x03, 0x0E, 0x0E]);
+    assert_eq!(seen[0].1, 0, "BEGIN runs outside a transaction");
+    let transaction = seen[1].1;
+    assert_ne!(transaction, 0);
+    let stale: Vec<usize> = (1..seen.len())
+        .filter(|&index| seen[index].1 != transaction)
+        .collect();
+    assert!(stale.is_empty(), "stale descriptors on requests {stale:?}");
+
+    drop((
+        batch,
+        unprepare,
+        prepared_batch,
+        streamed,
+        cursor,
+        dtc,
+        save,
+    ));
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A streamed request keeps its transaction stamp until its end-of-message is
+/// sent, so a transaction manager request on another session cannot end the
+/// transaction it names while it is parked between chunks.
+#[tokio::test]
+async fn mock_mars_commit_waits_for_a_parked_streamed_request() {
+    use mssql_tds::connection::tds_client::StreamedParamStatus;
+    use mssql_tds::message::parameters::rpc_parameters::{
+        RpcParameter, StatusFlags, StreamedSqlType,
+    };
+
+    let (addr, _registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    let mut request = client.create_request().unwrap();
+    let value = RpcParameter::data_at_exec(
+        Some("@v".to_string()),
+        StatusFlags::NONE,
+        StreamedSqlType::VarBinaryMax,
+    );
+    let status = request
+        .begin_sp_executesql("SELECT @v".to_string(), vec![value], ())
+        .await
+        .unwrap();
+    assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+
+    {
+        let commit = client.commit_transaction_shared(None, ());
+        tokio::pin!(commit);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut commit)
+                .await
+                .is_err(),
+            "COMMIT must wait for the parked request's end-of-message"
+        );
+        request.write_streamed_chunk(&[1, 2, 3]).await.unwrap();
+        request.end_streamed_param().await.unwrap();
+        commit.await.unwrap();
+    }
+
+    let smp = first_smp_details(&store).await;
+    let seen = stamped_descriptors(&smp);
+    let types: Vec<u8> = seen.iter().map(|(t, _)| *t).collect();
+    assert_eq!(types, [0x0E, 0x03, 0x0E], "BEGIN, streamed RPC, COMMIT");
+    assert_ne!(seen[1].1, 0);
+    assert_eq!(seen[2].1, seen[1].1, "COMMIT names the RPC's transaction");
+    let rpc_eom = smp
+        .tds_packets
+        .iter()
+        .position(|p| p.packet_type == 0x03 && p.status & 0x01 != 0)
+        .expect("RPC end-of-message");
+    let commit_at = smp
+        .tds_packets
+        .iter()
+        .rposition(|p| p.packet_type == 0x0E)
+        .unwrap();
+    assert!(rpc_eom < commit_at, "{:?}", smp.tds_packets);
+
+    drop(request);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
