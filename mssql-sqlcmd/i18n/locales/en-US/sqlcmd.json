@@ -39,8 +39,8 @@
     },
     {
       "id": "diagnose.client.line",
-      "message": "Client: {client}; time limit {seconds} s per step (-l), {browser_seconds} s for SQL Server Browser",
-      "translation": "Client: {client}; time limit {seconds} s per step (-l), {browser_seconds} s for SQL Server Browser",
+      "message": "Client: {client}",
+      "translation": "Client: {client}",
       "placeholders": [
         {
           "id": "client",
@@ -49,22 +49,6 @@
           "underlyingType": "string",
           "argNum": 1,
           "expr": "client"
-        },
-        {
-          "id": "seconds",
-          "string": "%[2]s",
-          "type": "string",
-          "underlyingType": "string",
-          "argNum": 2,
-          "expr": "seconds"
-        },
-        {
-          "id": "browser_seconds",
-          "string": "%[3]s",
-          "type": "string",
-          "underlyingType": "string",
-          "argNum": 3,
-          "expr": "browser_seconds"
         }
       ]
     },
@@ -3492,6 +3476,30 @@
       ]
     },
     {
+      "id": "diagnose.limitation.entra_token_failure_stage",
+      "message": "sqlcmd's driver reports that it could not get a Microsoft Entra token (FA004); its error does not tell acquiring the credential (a password, the Windows sign-in or a Kerberos ticket) apart from requesting the token.",
+      "translation": "sqlcmd's driver reports that it could not get a Microsoft Entra token (FA004); its error does not tell acquiring the credential (a password, the Windows sign-in or a Kerberos ticket) apart from requesting the token.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.integrated_choice_entra",
+      "message": "The diagnostic client (mssql-tds) found that the server requires Microsoft Entra on this encrypted connection; sqlcmd's driver, which decides the same way, logs in with Microsoft Entra.",
+      "translation": "The diagnostic client (mssql-tds) found that the server requires Microsoft Entra on this encrypted connection; sqlcmd's driver, which decides the same way, logs in with Microsoft Entra.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.integrated_choice_sspi",
+      "message": "The diagnostic client (mssql-tds) found that the server does not require Microsoft Entra on this connection, or the connection is not encrypted; sqlcmd's driver, which decides the same way, logs in with Windows authentication (Kerberos off Windows).",
+      "translation": "The diagnostic client (mssql-tds) found that the server does not require Microsoft Entra on this connection, or the connection is not encrypted; sqlcmd's driver, which decides the same way, logs in with Windows authentication (Kerberos off Windows).",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.integrated_choice_not_reported",
+      "message": "sqlcmd's driver does not report whether the ActiveDirectoryIntegrated login used Microsoft Entra or Windows authentication (Kerberos off Windows).",
+      "translation": "sqlcmd's driver does not report whether the ActiveDirectoryIntegrated login used Microsoft Entra or Windows authentication (Kerberos off Windows).",
+      "placeholders": []
+    },
+    {
       "id": "diagnose.detail.phases_then_skip",
       "message": "{phases}; {skip}",
       "translation": "{phases}; {skip}",
@@ -3526,6 +3534,684 @@
           "underlyingType": "string",
           "argNum": 1,
           "expr": "seconds"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.dac_port",
+      "message": "{server}: DAC port {port}",
+      "translation": "{server}: DAC port {port}",
+      "placeholders": [
+        {
+          "id": "server",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "server"
+        },
+        {
+          "id": "port",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "port"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.no_dac_port",
+      "message": "{server}: no DAC port",
+      "translation": "{server}: no DAC port",
+      "placeholders": [
+        {
+          "id": "server",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "server"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.error.not_connected",
+      "message": "it did not connect",
+      "translation": "it did not connect",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.browser_no_dac_port",
+      "message": "SQL Server Browser on {host} gave no dedicated administrator connection (DAC) port for instance {instance}: {problem}.",
+      "translation": "SQL Server Browser on {host} gave no dedicated administrator connection (DAC) port for instance {instance}: {problem}.",
+      "placeholders": [
+        {
+          "id": "host",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "host"
+        },
+        {
+          "id": "instance",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "instance"
+        },
+        {
+          "id": "problem",
+          "string": "%[3]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 3,
+          "expr": "problem"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.browser_no_default_dac_port",
+      "message": "Port 1434 did not connect, and SQL Server Browser on {host} gave no other dedicated administrator connection (DAC) port for the default instance: {problem}.",
+      "translation": "Port 1434 did not connect, and SQL Server Browser on {host} gave no other dedicated administrator connection (DAC) port for the default instance: {problem}.",
+      "placeholders": [
+        {
+          "id": "host",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "host"
+        },
+        {
+          "id": "problem",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "problem"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.dac_default_port_not_connected",
+      "message": "Port 1434, a default instance's dedicated administrator connection (DAC) port, did not connect ({reason}); as the client does, sqlcmd then asked SQL Server Browser for the DAC port, checked below.",
+      "translation": "Port 1434, a default instance's dedicated administrator connection (DAC) port, did not connect ({reason}); as the client does, sqlcmd then asked SQL Server Browser for the DAC port, checked below.",
+      "placeholders": [
+        {
+          "id": "reason",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "reason"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.dac_port_1434_again",
+      "message": "Port 1434 did not connect, and SQL Server Browser on {host} gave 1434 as the default instance's dedicated administrator connection (DAC) port: as the client does, sqlcmd does not try it again.",
+      "translation": "Port 1434 did not connect, and SQL Server Browser on {host} gave 1434 as the default instance's dedicated administrator connection (DAC) port: as the client does, sqlcmd does not try it again.",
+      "placeholders": [
+        {
+          "id": "host",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "host"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.dac_remote_admin_connections",
+      "message": "Unless its 'remote admin connections' option is on, SQL Server accepts a dedicated administrator connection (DAC) only from its own computer, on the loopback address.",
+      "translation": "Unless its 'remote admin connections' option is on, SQL Server accepts a dedicated administrator connection (DAC) only from its own computer, on the loopback address.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.ssrp_resolve_timed_out",
+      "message": "the server name did not resolve in the time limit",
+      "translation": "the server name did not resolve in the time limit",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.ssrp_instance_name_too_long",
+      "message": "the instance name is longer than a SQL Server Browser request carries (32 bytes in the system code page); no request was sent",
+      "translation": "the instance name is longer than a SQL Server Browser request carries (32 bytes in the system code page); no request was sent",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.instance_name_too_long",
+      "message": "The instance name {instance} is longer than a SQL Server Browser request carries (32 bytes in the system code page), so no request was sent to SQL Server Browser on {host}.",
+      "translation": "The instance name {instance} is longer than a SQL Server Browser request carries (32 bytes in the system code page), so no request was sent to SQL Server Browser on {host}.",
+      "placeholders": [
+        {
+          "id": "instance",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "instance"
+        },
+        {
+          "id": "host",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "host"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.instance_name_too_long",
+      "message": "{host}\\{instance}: instance name too long for a SQL Server Browser request",
+      "translation": "{host}\\{instance}: instance name too long for a SQL Server Browser request",
+      "placeholders": [
+        {
+          "id": "host",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "host"
+        },
+        {
+          "id": "instance",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "instance"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.listed_pipe_fallback",
+      "message": "TCP did not connect; without a protocol prefix sqlcmd then tries named pipes, so the connection attempt was made over the pipe SQL Server Browser listed.",
+      "translation": "TCP did not connect; without a protocol prefix sqlcmd then tries named pipes, so the connection attempt was made over the pipe SQL Server Browser listed.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.listed_pipe_fallback_untried",
+      "message": "TCP did not connect; without a protocol prefix sqlcmd then tries the pipe SQL Server Browser listed.",
+      "translation": "TCP did not connect; without a protocol prefix sqlcmd then tries the pipe SQL Server Browser listed.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.listed_pipe_fallback_after_attempt",
+      "message": "The connection attempt over TCP failed; without a protocol prefix sqlcmd then tries named pipes, so the connection attempt was made over the pipe SQL Server Browser listed.",
+      "translation": "The connection attempt over TCP failed; without a protocol prefix sqlcmd then tries named pipes, so the connection attempt was made over the pipe SQL Server Browser listed.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.detail.redirected_to",
+      "message": "redirected to {target}",
+      "translation": "redirected to {target}",
+      "placeholders": [
+        {
+          "id": "target",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "target"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.redirect_target_unreachable",
+      "message": "The server redirected the connection to {target}, but the TCP connection there did not succeed ({result}). The TCP check above is of the address the redirect started from; reaching it does not show that the redirect target is reachable.",
+      "translation": "The server redirected the connection to {target}, but the TCP connection there did not succeed ({result}). The TCP check above is of the address the redirect started from; reaching it does not show that the redirect target is reachable.",
+      "placeholders": [
+        {
+          "id": "target",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "target"
+        },
+        {
+          "id": "result",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "result"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.stage.certificate",
+      "message": "certificate",
+      "translation": "certificate",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.detail.certificate_valid",
+      "message": "certificate valid until {date} ({days} d)",
+      "translation": "certificate valid until {date} ({days} d)",
+      "placeholders": [
+        {
+          "id": "date",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "date"
+        },
+        {
+          "id": "days",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "days"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.certificate_expired",
+      "message": "certificate expired on {date}",
+      "translation": "certificate expired on {date}",
+      "placeholders": [
+        {
+          "id": "date",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "date"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.certificate_not_yet_valid",
+      "message": "certificate not valid before {date}",
+      "translation": "certificate not valid before {date}",
+      "placeholders": [
+        {
+          "id": "date",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "date"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.certificate_names",
+      "message": "certificate names {name}",
+      "translation": "certificate names {name}",
+      "placeholders": [
+        {
+          "id": "name",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "name"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.certificate_does_not_name",
+      "message": "certificate does not name {name}",
+      "translation": "certificate does not name {name}",
+      "placeholders": [
+        {
+          "id": "name",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "name"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.certificate_subject",
+      "message": "certificate subject {subject}",
+      "translation": "certificate subject {subject}",
+      "placeholders": [
+        {
+          "id": "subject",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "subject"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.certificate_alternative_names",
+      "message": "certificate alternative names {names}",
+      "translation": "certificate alternative names {names}",
+      "placeholders": [
+        {
+          "id": "names",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "names"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.certificate_expired",
+      "message": "The server certificate expired on {date} by this computer's clock; the clock here may differ from the server's.",
+      "translation": "The server certificate expired on {date} by this computer's clock; the clock here may differ from the server's.",
+      "placeholders": [
+        {
+          "id": "date",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "date"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.certificate_not_yet_valid",
+      "message": "The server certificate is not valid before {date} by this computer's clock; the clock here may differ from the server's.",
+      "translation": "The server certificate is not valid before {date} by this computer's clock; the clock here may differ from the server's.",
+      "placeholders": [
+        {
+          "id": "date",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "date"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.certificate_expires_soon",
+      "message": "The server certificate expires on {date}, in {days} d.",
+      "translation": "The server certificate expires on {date}, in {days} d.",
+      "placeholders": [
+        {
+          "id": "days",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "days"
+        },
+        {
+          "id": "date",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "date"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.limitation.certificate_details_unavailable",
+      "message": "The server certificate's subject, alternative names and validity are not available: the TLS stack rejected the connection before exposing the certificate, and diagnose does not accept a certificate it cannot validate in order to read it.",
+      "translation": "The server certificate's subject, alternative names and validity are not available: the TLS stack rejected the connection before exposing the certificate, and diagnose does not accept a certificate it cannot validate in order to read it.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.settings.server_spn",
+      "message": "SPN",
+      "translation": "SPN",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.settings.attach_db_file",
+      "message": "database file",
+      "translation": "database file",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.settings.server_certificate",
+      "message": "server certificate file",
+      "translation": "server certificate file",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.settings.failover_partner",
+      "message": "failover partner",
+      "translation": "failover partner",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.settings.ip_address_preference",
+      "message": "IP address preference",
+      "translation": "IP address preference",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.settings.transparent_network_ip_resolution",
+      "message": "transparent network IP resolution",
+      "translation": "transparent network IP resolution",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.failover_partner",
+      "message": "The data source sets Failover_Partner. The diagnostic client (mssql-tds) does not fail over to a partner server, and the native ODBC driver on Linux and macOS, where a data source is read, does not support database mirroring, so the evidence is of the principal server only.",
+      "translation": "The data source sets Failover_Partner. The diagnostic client (mssql-tds) does not fail over to a partner server, and the native ODBC driver on Linux and macOS, where a data source is read, does not support database mirroring, so the evidence is of the principal server only.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.transparent_network_ip_resolution",
+      "message": "The data source enables TransparentNetworkIPResolution. The ODBC driver honors it in sqlcmd's own connection; the diagnostic client (mssql-tds) does not model it and tries the server's addresses its own way.",
+      "translation": "The data source enables TransparentNetworkIPResolution. The ODBC driver honors it in sqlcmd's own connection; the diagnostic client (mssql-tds) does not model it and tries the server's addresses its own way.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.depth.server_spn",
+      "message": "; SPN {spn}",
+      "translation": "; SPN {spn}",
+      "placeholders": [
+        {
+          "id": "spn",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "spn"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.depth.attach_db_file",
+      "message": "; database file {file}",
+      "translation": "; database file {file}",
+      "placeholders": [
+        {
+          "id": "file",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "file"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.depth.server_certificate",
+      "message": "; server certificate file {file}",
+      "translation": "; server certificate file {file}",
+      "placeholders": [
+        {
+          "id": "file",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "file"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.depth.failover_partner",
+      "message": "; failover partner {name}",
+      "translation": "; failover partner {name}",
+      "placeholders": [
+        {
+          "id": "name",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "name"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.depth.ip_address_preference",
+      "message": "; IP address preference {preference}",
+      "translation": "; IP address preference {preference}",
+      "placeholders": [
+        {
+          "id": "preference",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "preference"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.depth.tnir_enabled",
+      "message": "; transparent network IP resolution enabled",
+      "translation": "; transparent network IP resolution enabled",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.depth.tnir_disabled",
+      "message": "; transparent network IP resolution disabled",
+      "translation": "; transparent network IP resolution disabled",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.diagnostic_client",
+      "message": "This evidence comes from the diagnostic client (mssql-tds), not from the ODBC driver sqlcmd uses for queries, so TLS and login behavior can differ from the connection a query would use.",
+      "translation": "This evidence comes from the diagnostic client (mssql-tds), not from the ODBC driver sqlcmd uses for queries, so TLS and login behavior can differ from the connection a query would use.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.client.sqlcmd_version",
+      "message": "; sqlcmd {version}",
+      "translation": "; sqlcmd {version}",
+      "placeholders": [
+        {
+          "id": "version",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "version"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.execution.duration",
+      "message": " in {ms} ms",
+      "translation": " in {ms} ms",
+      "placeholders": [
+        {
+          "id": "ms",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "ms"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.client.driver",
+      "message": "; driver {driver}",
+      "translation": "; driver {driver}",
+      "placeholders": [
+        {
+          "id": "driver",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "driver"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.certificate_chain_validated",
+      "message": "certificate chain validated",
+      "translation": "certificate chain validated",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.detail.certificate_chain_not_validated",
+      "message": "certificate chain not validated",
+      "translation": "certificate chain not validated",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.detail.certificate_name_validated",
+      "message": "certificate name validated",
+      "translation": "certificate name validated",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.detail.certificate_name_not_validated",
+      "message": "certificate name not validated",
+      "translation": "certificate name not validated",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.detail.certificate_pinned",
+      "message": "certificate pinned to a file",
+      "translation": "certificate pinned to a file",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.server_certificate_file_timed_out",
+      "message": "The server certificate file was not read within the {seconds} s time limit, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "translation": "The server certificate file was not read within the {seconds} s time limit, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "placeholders": [
+        {
+          "id": "seconds",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "seconds"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.limitation.server_certificate_file_not_regular",
+      "message": "The server certificate file is not a regular file, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "translation": "The server certificate file is not a regular file, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.server_certificate_file_too_large",
+      "message": "The server certificate file is larger than {limit}, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "translation": "The server certificate file is larger than {limit}, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "placeholders": [
+        {
+          "id": "limit",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "limit"
         }
       ]
     }

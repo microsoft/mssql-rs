@@ -8,9 +8,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-sqlcmd`/`mssql-tds`: sqlcmd diagnose reports the endpoint a routing
+  redirect sent the client to and the TCP connect there; the server
+  certificate's validity (by the client's clock), name match, validation
+  status and, with local detail, subject and alternative names; and the data
+  source settings `ServerSPN`, `AttachDBFileName`, `ServerCertificate`,
+  `Failover_Partner`, `IpAddressPreference` and `TransparentNetworkIPResolution`
+  with their sources. `mssql-tds` adds a `certificate` connect stage, the
+  redirect's `host` and `port` on the `login` stage, and a
+  `DiagnosticStop::Tls` diagnostic stop (after the TLS handshake, before
+  login), as trace fields and a diagnostic option only; no connection
+  behavior changes. sqlcmd uses that stop for one extra handshake after its
+  own driver connected, to report the certificate and the pre-login and TLS
+  times. The C request struct gains appended fields (AB#49439, AB#49441,
+  AB#50978).
+
 - `mssql-tds`: `SecurityContextProvider` trait and
   `ClientContext::security_context_provider` to replace the built-in
   SSPI/GSSAPI context for integrated auth, e.g. NTLM on Linux/macOS (#707).
+
+- `mssql-tds`: `ClientContext::entra_integrated_sspi_fallback`, off by
+  default: an `ActiveDirectoryIntegrated` login then uses SSPI (Kerberos off
+  Windows) unless the server's pre-login answer requires Microsoft Entra on an
+  encrypted connection, as the ODBC driver decides. The connect stages record
+  the server's answer (`fed_auth_required`) and the choice (`authentication`)
+  (AB#49431).
 
 - Shared MultiSubnetFailover (MSF) startup configuration: explicit connection
   setting > application default > `MSSQL_RS_MULTISUBNET_FAILOVER_DEFAULT`
@@ -106,6 +128,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Initial public release of the mssql-rs workspace.
 
 ### Changed
+
+- `mssql-sqlcmd`: sqlcmd diagnose tries a server's IPv4 addresses first when
+  no `IpAddressPreference` is given, as the ODBC driver does, so the address
+  order `tcpConnect` reports changes for every run; the text `Client:` line
+  names sqlcmd's version and the ODBC driver and no longer shows the per-step
+  time limit; a pinned certificate (`ServerCertificate`) that does not match is
+  classified `trustChain` instead of `hostnameMismatch`; and the JSON report
+  follows the text report: `login` holds the authentication method and
+  outcome, unset fields are left out, and `coverageMatrixVersion`,
+  `sqlcmd.platform`, `client.connectionClient` and `target.authentication` are
+  removed.
 
 - `mssql-tds`: `Error::TlsHandshakeError` now covers failures from all TLS
   engines. Its `source` is now boxed and the placeholder `cert_sans` field was
