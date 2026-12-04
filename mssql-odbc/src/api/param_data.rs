@@ -42,7 +42,7 @@ use crate::api::odbc_types::{
 };
 use crate::conversion::error::ConvOk;
 use crate::error::free_errors;
-use crate::handles::stmt::{DaeTarget, STMT_STATE_EXEC_STARTED};
+use crate::handles::stmt::{DaeState, DaeTarget, STMT_STATE_EXEC_STARTED};
 use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 /// Advances the data-at-execution parameter protocol.
 ///
@@ -172,6 +172,24 @@ fn collect_bound_tvp_cells(
     }
 }
 
+/// Buffered text is converted from its original bytes at close. Check any
+/// incomplete character against the encoded byte limit without consuming it
+/// before this call has claimed the parameter.
+fn buffered_tail_error(dae: &DaeState) -> Option<DiagMsg> {
+    if dae.progress.carry.is_empty() || !dae.current_collects() {
+        return None;
+    }
+    let param = dae.current_param()?;
+    let limit = param
+        .length_limit
+        .filter(|limit| limit.requires_encoded_input())?;
+    let tail = param.transcode?.finish(&dae.progress.carry);
+    limit
+        .fit(&tail.bytes, dae.progress.retained_units)
+        .err()
+        .map(|error| error.diag())
+}
+
 fn sql_param_data_operation(
     statement_handle: SqlHandle,
     stmt: &StmtHandle,
@@ -287,7 +305,7 @@ fn sql_param_data_operation(
                 Some(expected) if expected != dae.progress.bytes_sent => {
                     Some(ERR_DAE_LENGTH_MISMATCH)
                 }
-                _ => None,
+                _ => buffered_tail_error(dae),
             }
         } else {
             None
@@ -296,44 +314,6 @@ fn sql_param_data_operation(
 
     if let Some(diag) = close_error {
         error!("SQLParamData: current DAE parameter failed close-time validation");
-        return abort_dae_with_diag(dbc, stmt, statement_handle, diag);
-    }
-
-    let deferred_tail_error = {
-        let Ok(mut stmt_state) = stmt.inner.lock() else {
-            error!("SQLParamData: stmt mutex poisoned validating buffered transcoder tail");
-            return SQL_ERROR;
-        };
-        let Some(dae) = stmt_state.dae.as_mut() else {
-            error!("SQLParamData: DAE sequence vanished validating buffered transcoder tail");
-            return SQL_ERROR;
-        };
-        if !dae.deferred {
-            None
-        } else if let Some(limit) = dae
-            .current_param()
-            .and_then(|param| param.length_limit)
-            .filter(|limit| limit.requires_encoded_input())
-        {
-            let trailing = match dae.current_param().and_then(|param| param.transcode) {
-                Some(transcode) => transcode.finish(&mut dae.progress.carry).bytes,
-                None => Vec::new(),
-            };
-            let mut no_carry = Vec::new();
-            match limit.fit_chunk(&mut no_carry, &trailing, dae.progress.retained_units) {
-                Ok((_, consumed)) => {
-                    dae.progress.retained_units =
-                        dae.progress.retained_units.saturating_add(consumed);
-                    None
-                }
-                Err(error) => Some(error.diag()),
-            }
-        } else {
-            None
-        }
-    };
-    if let Some(diag) = deferred_tail_error {
-        error!("SQLParamData: buffered transcoder tail exceeds the parameter length");
         return abort_dae_with_diag(dbc, stmt, statement_handle, diag);
     }
 
@@ -571,8 +551,7 @@ fn sql_param_data_operation(
                     Some(transcode) => {
                         let mut carry = std::mem::take(&mut dae.progress.carry);
                         carry.extend_from_slice(&pending);
-                        let out = transcode.finish(&mut carry);
-                        dae.progress.carry = carry;
+                        let out = transcode.finish(&carry);
                         (out.bytes, out.had_loss)
                     }
                     None => (std::mem::take(&mut pending), false),
@@ -1950,6 +1929,91 @@ mod tests {
         let state = stmt.inner.lock().unwrap();
         assert_eq!(state.diag_records[0].sql_state, ERR_FUNCTION_SEQUENCE.state);
         assert_eq!(state.dae.as_ref().unwrap().progress.buffer, b"123");
+    }
+
+    #[test]
+    fn interleaved_buffered_char_tail_reports_truncation_and_releases_the_connection() {
+        use crate::api::exports::{SQLBindParameter, SQLExecDirectW, SQLParamData, SQLPutData};
+        use crate::api::odbc_types::{
+            SQL_C_BINARY, SQL_CHAR, SQL_DATA_AT_EXEC, SQL_NTS, SQL_PARAM_INPUT, SQL_SUCCESS,
+            SQL_VARBINARY,
+        };
+        use mssql_tds::test_client_support::{done_no_more, tds_client_from_tokens_capturing};
+        use mssql_tds::token::tokens::SqlCollation;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let (mut client, sent) =
+            tds_client_from_tokens_capturing(vec![done_no_more(), done_no_more()]);
+        client.set_database_collation_for_test(SqlCollation {
+            info: 0x0409,
+            col_flags: 0x40,
+            ..SqlCollation::default()
+        });
+        stmt.parent_dbc()
+            .inner
+            .lock()
+            .unwrap()
+            .wire
+            .put_client_for_test(client);
+
+        let mut tokens = [0u8; 2];
+        let mut indicators = [SQL_DATA_AT_EXEC; 2];
+        for (i, (c_type, sql_type, size)) in
+            [(SQL_C_BINARY, SQL_VARBINARY, 0), (SQL_C_CHAR, SQL_CHAR, 1)]
+                .into_iter()
+                .enumerate()
+        {
+            assert_eq!(
+                unsafe {
+                    SQLBindParameter(
+                        h.stmt,
+                        (i + 1) as u16,
+                        SQL_PARAM_INPUT,
+                        c_type,
+                        sql_type,
+                        size,
+                        0,
+                        (&raw mut tokens[i]).cast(),
+                        0,
+                        &mut indicators[i],
+                    )
+                },
+                SQL_SUCCESS
+            );
+        }
+        let execute = |text: &str| {
+            let sql: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            unsafe { SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) }
+        };
+        let mut token = std::ptr::null_mut();
+        assert_eq!(execute("SELECT ?, ?"), SQL_NEED_DATA);
+        assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_NEED_DATA);
+        let mut lob = vec![0xABu8; 16 * 1024];
+        assert_eq!(
+            unsafe { SQLPutData(h.stmt, lob.as_mut_ptr().cast(), lob.len() as SqlLen) },
+            SQL_SUCCESS
+        );
+        assert!(
+            sent.lock()
+                .unwrap()
+                .windows(64)
+                .any(|bytes| bytes == [0xAB; 64])
+        );
+        assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_NEED_DATA);
+        let mut partial = [0xC3u8];
+        assert_eq!(
+            unsafe { SQLPutData(h.stmt, partial.as_mut_ptr().cast(), 1) },
+            SQL_SUCCESS
+        );
+        assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_ERROR);
+        {
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.diag_records.len(), 1);
+            crate::test_support::assert_last_diag(&state.diag_records, ERR_PARAM_STRING_TRUNCATION);
+        }
+        assert_eq!(execute("SET NOCOUNT ON"), SQL_SUCCESS);
     }
 
     #[test]
