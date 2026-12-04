@@ -149,25 +149,53 @@ async fn example() -> mssql_rs::Result<()> {
 
 ### `authentication(AuthMethod::entra_token_factory(...))`
 
-Pass your own factory to acquire a token only after the server challenges the
-client. In `create_token`, check the SPN against your expected audience and
-validate the STS URL if you use it. Reject an unexpected challenge with
-`TdsError::UsageError` to stop login without sending a token. A transient error
-such as `TdsError::ConnectionError` may invoke the factory again on a login retry,
-subject to `connect_retry_count` and the login deadline. On success, return the
-JWT as UTF-16LE bytes without a BOM.
+Use a challenge-time factory when the token audience must be validated before
+acquisition. The callback returns a JWT string; encoding and TDS-specific error
+mapping stay inside `mssql-rs`.
 
 ```rust,no_run
-async fn example(factory: impl mssql_rs::EntraIdTokenFactory + 'static) -> mssql_rs::Result<()> {
-    use mssql_rs::{AuthMethod, Client, Config, EncryptionLevel};
+use async_trait::async_trait;
+use mssql_rs::{
+    AuthMethod, Client, Config, EntraIdTokenFactory, EntraTokenChallenge,
+    EntraTokenError,
+};
+
+struct TokenFactory;
+
+#[async_trait]
+impl EntraIdTokenFactory for TokenFactory {
+    async fn create_token(
+        &self,
+        challenge: EntraTokenChallenge,
+    ) -> Result<String, EntraTokenError> {
+        if challenge.spn != "https://database.windows.net/" {
+            return Err(EntraTokenError::Rejected(format!(
+                "unexpected audience: {}",
+                challenge.spn
+            )));
+        }
+
+        acquire_token(&challenge)
+            .await
+            .map_err(|error| EntraTokenError::Transient(error.to_string()))
+    }
+}
+
+async fn acquire_token(_: &EntraTokenChallenge) -> Result<String, std::io::Error> {
+    todo!()
+}
+
+async fn example() -> mssql_rs::Result<()> {
     let mut cfg = Config::new();
     cfg.host("myserver.database.windows.net")
-        .encryption(EncryptionLevel::Required)
-        .authentication(AuthMethod::entra_token_factory(factory));
+        .authentication(AuthMethod::entra_token_factory(TokenFactory));
     Client::connect(&cfg).await?;
     Ok(())
 }
 ```
+
+`Rejected` and `Cancelled` stop login without retrying. `Transient` may invoke
+the factory again, subject to `Config::connect_retry_count`.
 
 ## Connection timeouts and retries
 
