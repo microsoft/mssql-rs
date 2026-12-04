@@ -877,6 +877,7 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                 let id = match check.field("spnSource") {
                     Some(super::SPN_DERIVED) => "diagnose.detail.spn_derived",
                     Some(super::SPN_DIAGNOSTIC_CLIENT) => "diagnose.detail.spn_diagnostic_client",
+                    Some(super::SPN_SERVER_SPN) => "diagnose.detail.spn_server_spn",
                     _ => "diagnose.detail.spn",
                 };
                 parts.push(tr(locale, id, &[("spn", &spn.join(""))]));

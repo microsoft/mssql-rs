@@ -735,6 +735,9 @@ const SPN_DERIVED: &str = "derived";
 /// `spnSource`, on the check of sqlcmd's own driver connection, of the SPN
 /// the diagnostic client requested in the login it made for evidence.
 const SPN_DIAGNOSTIC_CLIENT: &str = "diagnosticClient";
+/// `spnSource`, on the check of sqlcmd's own driver connection, of the given
+/// `ServerSPN`, which the driver is given too.
+const SPN_SERVER_SPN: &str = "serverSpn";
 
 /// A check of the connection path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4514,17 +4517,18 @@ impl Diagnosis {
             let (checks, errors) = (self.checks.len(), self.errors.len());
             // The driver's check keeps its own transport. Its SPN is the one
             // made for the endpoint, unless mssql-tds logged in: then the SPN
-            // the client recorded requesting is the one shown.
+            // the client recorded requesting is the one shown. A given
+            // ServerSPN is the driver's own and stays.
             let (transport, spn, spn_source) = (self.transport, self.spn.take(), self.spn_source);
             let client = Box::pin(self.evidence_attempt(target)).await;
             self.transport = transport;
             match self.spn.take() {
-                Some(recorded) => {
+                Some(recorded) if self.request.server_spn.is_none() => {
                     diagnostic_client_spn(&mut check, &recorded);
                     self.spn = Some(recorded);
                     self.spn_source = SPN_DIAGNOSTIC_CLIENT;
                 }
-                None => (self.spn, self.spn_source) = (spn, spn_source),
+                _ => (self.spn, self.spn_source) = (spn, spn_source),
             }
             let tds = self.checks.drain(checks..).next();
             for error in &mut self.errors[errors..] {
@@ -4704,6 +4708,7 @@ impl Diagnosis {
         if let Some(spn) = &self.request.server_spn {
             // The driver is given the SPN as written; it is not rebuilt.
             self.spn = Some(spn.clone());
+            self.spn_source = SPN_SERVER_SPN;
         } else if self.spn.is_none()
             && let Some((host, port)) = endpoint
         {
@@ -6254,8 +6259,16 @@ impl Diagnosis {
         }
         if self.request.driver.is_some() {
             // The SPN and anything mssql-tds negotiated are its own, not what
-            // sqlcmd's driver requested or negotiated.
-            if self.spn.is_some() {
+            // sqlcmd's driver requested or negotiated; a given ServerSPN is
+            // the driver's too.
+            if self.request.server_spn.is_some() {
+                self.limitation_text(LocalizedText::new(
+                    "diagnose.limitation.spn_is_server_spn",
+                    "The SPN shown is the given ServerSPN, which sqlcmd's ODBC driver is also \
+                     given; the driver does not report the package it negotiated.",
+                    vec![],
+                ));
+            } else if self.spn.is_some() {
                 self.limitation_text(LocalizedText::new(
                     "diagnose.limitation.spn_is_diagnostic_clients",
                     "The SPN shown is the one the diagnostic client (mssql-tds) forms for this \
@@ -18673,12 +18686,14 @@ pub(crate) mod tests {
     }
 
     /// The driver's SPN is the one the data source gave, verbatim, not the
-    /// one derived from the endpoint.
+    /// one derived from the endpoint: its check shows it as the given
+    /// ServerSPN.
     #[test]
     fn a_given_server_spn_is_kept_for_the_driver_check() {
         let mut given = request("tcp:db01,1433", Depth::ConnectionAttempt);
         given.authentication = Authentication::Integrated;
         given.server_spn = Some("MSSQLSvc/alias.contoso.com:1433".to_string());
+        given.driver = Some(fake_driver(driver::DriverOutcome::default()).0);
         let mut diagnosis = Diagnosis::new(given);
         diagnosis
             .checks
@@ -18693,6 +18708,84 @@ pub(crate) mod tests {
             diagnosis.spn.as_deref(),
             Some("MSSQLSvc/alias.contoso.com:1433")
         );
+        assert_shows_the_given_server_spn(&diagnosis.finish(0, 0));
+    }
+
+    /// The driver's check shows the given ServerSPN once, as such, with the
+    /// limitation that says so: the driver does not report its package, but
+    /// it was given that SPN rather than forming its own.
+    fn assert_shows_the_given_server_spn(report: &Report) {
+        let attempt = checked(report, CheckId::ConnectionAttempt);
+        let spns: Vec<&str> = attempt
+            .fields
+            .iter()
+            .filter(|f| f.key == "spn")
+            .map(|f| f.value.as_str())
+            .collect();
+        assert_eq!(spns, ["MSSQLSvc/alias.contoso.com:1433"], "{attempt:#?}");
+        assert_eq!(
+            attempt.field("spnSource"),
+            Some("serverSpn"),
+            "{attempt:#?}"
+        );
+        assert!(
+            report.limitations.iter().any(|l| l.contains(
+                "The SPN shown is the given ServerSPN, which sqlcmd's ODBC driver is also given; \
+                 the driver does not report the package it negotiated."
+            )),
+            "{:#?}",
+            report.limitations
+        );
+        assert!(
+            !report
+                .limitations
+                .iter()
+                .any(|l| l.contains("forms its own SPN")),
+            "{:#?}",
+            report.limitations
+        );
+        let text = report::text(report);
+        assert!(
+            text.contains("SPN MSSQLSvc/alias.contoso.com:1433 (ServerSPN)"),
+            "{text}"
+        );
+    }
+
+    /// A given ServerSPN stays on the driver's check after the diagnostic
+    /// client logs in for evidence, after a refused ActiveDirectoryIntegrated
+    /// login as after another failure: it is the driver's own SPN, not the
+    /// one the diagnostic client's (mock) context recorded requesting.
+    #[test]
+    fn a_given_server_spn_stays_on_the_driver_check_after_an_evidence_login() {
+        for (authentication, failure) in [
+            (
+                Authentication::EntraIntegrated,
+                driver_failure("28000", 18456, "Login failed for user 'CONTOSO\\alice'."),
+            ),
+            (
+                Authentication::Integrated,
+                driver_failure(
+                    "08S01",
+                    0,
+                    "TCP Provider: An existing connection was forcibly closed by the remote host.",
+                ),
+            ),
+        ] {
+            let server = EntraServer::start();
+            let (hook, _) = fake_driver(failure);
+            let mut request = server.request(Depth::ConnectionAttempt, authentication);
+            request.driver = Some(hook);
+            request.server_spn = Some("MSSQLSvc/alias.contoso.com:1433".to_string());
+            let report = run_with(request, |diagnosis| {
+                diagnosis.security_context_provider = Some(std::sync::Arc::new(MockCredentials));
+            });
+            assert_eq!(
+                checked(&report, CheckId::ConnectionAttempt).field("diagnosticClient"),
+                Some("connected"),
+                "{report:#?}"
+            );
+            assert_shows_the_given_server_spn(&report);
+        }
     }
 
     /// After sqlcmd's own driver connected, the certificate the diagnostic

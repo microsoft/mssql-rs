@@ -4673,6 +4673,27 @@
           "expr": "code"
         }
       ]
+    },
+    {
+      "id": "diagnose.limitation.spn_is_server_spn",
+      "message": "The SPN shown is the given ServerSPN, which sqlcmd's ODBC driver is also given; the driver does not report the package it negotiated.",
+      "translation": "The SPN shown is the given ServerSPN, which sqlcmd's ODBC driver is also given; the driver does not report the package it negotiated.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.detail.spn_server_spn",
+      "message": "SPN {spn} (ServerSPN)",
+      "translation": "SPN {spn} (ServerSPN)",
+      "placeholders": [
+        {
+          "id": "spn",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "spn"
+        }
+      ]
     }
   ]
 }

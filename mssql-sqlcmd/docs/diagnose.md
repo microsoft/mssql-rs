@@ -323,10 +323,13 @@ authentication (as described for `-G` above), the connection attempt reports
 `spn` with `spnSource`: `requested`,
 as the client recorded requesting it at login (after a routing redirect, at
 the login where the client was sent); `derived` from the endpoint
-when sqlcmd's own driver made the attempt; or `diagnosticClient` when the
+when sqlcmd's own driver made the attempt; `diagnosticClient` when the
 driver failed and the diagnostic client then logged in for evidence and
-requested it. The driver forms its own SPN and reports neither it nor the
-package it negotiated, and a limitation says so.
+requested it; or `serverSpn`, the given `ServerSPN`, which sqlcmd's own driver
+is given too, also after the diagnostic client logged in for evidence. The
+driver forms its own SPN and reports neither it nor the package it negotiated,
+and a limitation says so; with a `ServerSPN`, the limitation says only that the
+driver does not report the package it negotiated.
 For the diagnostic client's own attempt it reports `securityPackage`, the
 package asked for (`Negotiate` on Windows, `Kerberos` elsewhere), also when its
 security context could not be made, and, once the
