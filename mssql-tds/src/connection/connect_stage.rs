@@ -136,8 +136,9 @@ pub const SPN: &str = "spn";
 /// The security package integrated authentication asked for: SSPI's
 /// `Negotiate`, `Kerberos` or `NTLM`, GSSAPI's `Kerberos`, or a custom
 /// context provider's. It is recorded before the security context is made,
-/// so a context that cannot be made still shows it; one that is made then
-/// names its own.
+/// so a context that cannot be made still shows it (a custom provider's only
+/// when it names one, with `SecurityContextProvider::requested_package`); one
+/// that is made then names its own.
 pub const PACKAGE: &str = "package";
 /// The package the security context reports negotiating: Negotiate's choice
 /// (`Kerberos` or `NTLM`) with SSPI, the mechanism GSSAPI used. While

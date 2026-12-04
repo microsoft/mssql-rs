@@ -144,8 +144,9 @@ impl IntegratedAuthConfig {
         self
     }
 
-    /// The package a TDS login asks for: on Windows the configured one, by
-    /// its SSPI name; elsewhere GSSAPI's Kerberos, whatever is configured.
+    /// The package the built-in context asks for in a TDS login: on Windows
+    /// the configured one, by its SSPI name; elsewhere GSSAPI's Kerberos,
+    /// whatever is configured.
     pub(crate) fn requested_package(&self) -> &'static str {
         if cfg!(windows) {
             self.security_package.display_name()
@@ -266,6 +267,16 @@ pub trait SecurityContextProvider: Send + Sync {
         server: &str,
         port: u16,
     ) -> Result<Box<dyn SecurityContext>, super::SecurityError>;
+
+    /// The security package a context this provider makes for `config` asks
+    /// for, as its [`SecurityContext::package_name`] would name it. The login
+    /// records it before the context is made, so connection diagnostics still
+    /// show it when the context cannot be made. The default, `None`, records
+    /// none until a context is made: a provider need not use the built-in
+    /// context's package.
+    fn requested_package(&self, _config: &IntegratedAuthConfig) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(test)]

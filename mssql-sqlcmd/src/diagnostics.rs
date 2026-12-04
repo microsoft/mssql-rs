@@ -18371,35 +18371,78 @@ pub(crate) mod tests {
         }
     }
 
-    /// An integrated login that a routing redirect sends to a server where its
-    /// security context cannot be made shows the package it asked for there,
-    /// recorded before the context was made, and nothing of the gateway's
-    /// login: neither its context's package (the mock's `Mock`) nor its SPN.
-    #[test]
-    fn a_routed_login_whose_context_cannot_be_made_shows_the_package_asked_for() {
+    /// [`NoCredentialsAt`], from a provider that names the package it asks
+    /// for: NTLM, as one built on the `sspi` crate might off Windows.
+    struct NtlmNoCredentialsAt(u16);
+
+    impl mssql_tds::security::SecurityContextProvider for NtlmNoCredentialsAt {
+        fn create_context(
+            &self,
+            config: &mssql_tds::security::IntegratedAuthConfig,
+            server: &str,
+            port: u16,
+        ) -> Result<Box<dyn mssql_tds::security::SecurityContext>, mssql_tds::security::SecurityError>
+        {
+            NoCredentialsAt(self.0).create_context(config, server, port)
+        }
+
+        fn requested_package(
+            &self,
+            _config: &mssql_tds::security::IntegratedAuthConfig,
+        ) -> Option<String> {
+            Some("NTLM".to_string())
+        }
+    }
+
+    /// Diagnoses an integrated login that a routing redirect sends to another
+    /// server, with the security context provider `at` returns for that
+    /// server's port.
+    fn routed_to_no_context(
+        at: impl FnOnce(u16) -> std::sync::Arc<dyn mssql_tds::security::SecurityContextProvider>,
+    ) -> Report {
         let destination = EntraServer::start();
         let gateway = EntraServer::start_routing(Some(destination.port));
-        let failing = destination.port;
-        let report = run_with(
+        let provider = at(destination.port);
+        run_with(
             gateway.request(Depth::ConnectionAttempt, Authentication::Integrated),
-            |diagnosis| {
-                diagnosis.security_context_provider =
-                    Some(std::sync::Arc::new(NoCredentialsAt(failing)));
-            },
-        );
+            |diagnosis| diagnosis.security_context_provider = Some(provider),
+        )
+    }
+
+    /// An integrated login that a routing redirect sends to a server where its
+    /// security context cannot be made shows the package its provider asked
+    /// for there, recorded before the context was made, on every platform,
+    /// and nothing of the gateway's login: neither its context's package (the
+    /// mock's `Mock`) nor its SPN.
+    #[test]
+    fn a_routed_login_whose_context_cannot_be_made_shows_the_package_asked_for() {
+        let report = routed_to_no_context(|port| std::sync::Arc::new(NtlmNoCredentialsAt(port)));
         let attempt = checked(&report, CheckId::ConnectionAttempt);
         assert_eq!(attempt.field("redirected"), Some("true"), "{report:#?}");
-        let asked_for = if cfg!(windows) {
-            "Negotiate"
-        } else {
-            "Kerberos"
-        };
         assert_eq!(
             attempt.field("securityPackage"),
-            Some(asked_for),
+            Some("NTLM"),
             "{attempt:#?}"
         );
         for key in [
+            "spn",
+            "spnSource",
+            "negotiatedPackage",
+            "negotiationComplete",
+        ] {
+            assert_eq!(attempt.field(key), None, "{key}: {attempt:#?}");
+        }
+    }
+
+    /// A provider that names no package has none reported for a context it
+    /// cannot make, not the built-in context's: it need not use that package.
+    #[test]
+    fn a_provider_that_names_no_package_shows_none_for_a_context_it_cannot_make() {
+        let report = routed_to_no_context(|port| std::sync::Arc::new(NoCredentialsAt(port)));
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("redirected"), Some("true"), "{report:#?}");
+        for key in [
+            "securityPackage",
             "spn",
             "spnSource",
             "negotiatedPackage",
