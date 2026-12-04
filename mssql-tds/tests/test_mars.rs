@@ -49,6 +49,16 @@ async fn first_smp_details(
     guard.smp_details(conn_id).expect("smp details").clone()
 }
 
+/// Reset bits (`MS-TDS 2.2.3.1.2`: 0x08 RESETCONNECTION, 0x10
+/// RESETCONNECTIONSKIPTRAN) of the request packets that carried one, in order.
+fn reset_bits(smp: &mssql_mock_tds::SmpConnectionDetails) -> Vec<u8> {
+    smp.tds_packets
+        .iter()
+        .map(|packet| packet.status & 0x18)
+        .filter(|&bits| bits != 0)
+        .collect()
+}
+
 async fn start_mars_server(
     config: SmpMockConfig,
 ) -> (
@@ -456,6 +466,11 @@ async fn mock_mars_reset_connection_quiescence_and_ack() {
 
     let smp = first_smp_details(&store).await;
     assert_eq!(smp.reset_connection_count, 1);
+    assert_eq!(
+        reset_bits(&smp),
+        vec![0x08],
+        "RESETCONNECTION, not SKIPTRAN"
+    );
 }
 
 #[tokio::test]
@@ -794,6 +809,7 @@ async fn mock_mars_reset_connection_skip_tran_preserves_transaction() {
 
     let smp = first_smp_details(&store).await;
     assert_eq!(smp.reset_connection_count, 1);
+    assert_eq!(reset_bits(&smp), vec![0x10], "RESETCONNECTIONSKIPTRAN");
 
     client.commit_transaction_shared(None, ()).await.unwrap();
     assert!(!client.has_active_transaction());
@@ -804,11 +820,15 @@ async fn mock_mars_reset_connection_skip_tran_preserves_transaction() {
 
 #[tokio::test]
 async fn mock_mars_reset_connection_gates_sibling_until_ack() {
+    let carrier_delay = Duration::from_millis(300);
     let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     {
         let mut reg = registry.lock().await;
-        reg.register("SELECT CARRY", int_rows_response("v", &[100]));
+        reg.register(
+            "SELECT CARRY",
+            int_rows_response("v", &[100]).with_delay(carrier_delay),
+        );
         reg.register("SELECT WAIT", int_rows_response("v", &[200]));
     }
 
@@ -821,6 +841,8 @@ async fn mock_mars_reset_connection_gates_sibling_until_ack() {
     let mut r1 = client.create_request().unwrap();
     let mut r2 = client.create_request().unwrap();
 
+    // `join!` polls r1 first, so r1 claims the armed reset.
+    let started = std::time::Instant::now();
     let (res1, res2) = tokio::join!(
         async {
             let r = r1.execute("SELECT CARRY".to_string(), ()).await?;
@@ -831,19 +853,36 @@ async fn mock_mars_reset_connection_gates_sibling_until_ack() {
         },
         async {
             let r = r2.execute("SELECT WAIT".to_string(), ()).await?;
+            let waited = started.elapsed();
             assert_eq!(r, StatementResult::Rows);
             let v = expect_int(&r2.next_row().await?.unwrap());
             r2.close_query().await?;
-            Ok::<i32, Error>(v)
+            Ok::<(i32, Duration), Error>((v, waited))
         },
     );
     assert_eq!(res1.unwrap(), 100);
-    assert_eq!(res2.unwrap(), 200);
+    let (value, waited) = res2.unwrap();
+    assert_eq!(value, 200);
+    // The sibling is admitted only after the carrier's acknowledgement, which
+    // the mock holds back with the carrier's response.
+    assert!(
+        waited >= carrier_delay,
+        "sibling ran before the reset was acknowledged ({waited:?})"
+    );
     assert!(!client.reset_pending());
 
-    // Exactly ONE of the two concurrent requests carried RESETCONNECTION.
+    // Exactly ONE of the two concurrent requests carried RESETCONNECTION, and
+    // it was the first request on the wire.
     let smp = first_smp_details(&store).await;
     assert_eq!(smp.reset_connection_count, 1);
+    assert_eq!(reset_bits(&smp), vec![0x08]);
+    let batches: Vec<u8> = smp
+        .tds_packets
+        .iter()
+        .filter(|packet| packet.packet_type == 0x01)
+        .map(|packet| packet.status)
+        .collect();
+    assert_eq!(batches, vec![0x09, 0x01]);
 
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
