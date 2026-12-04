@@ -3941,6 +3941,36 @@ mod tests {
     }
 
     #[test]
+    fn a_buffered_first_dae_parameter_prevents_early_streaming() {
+        let mut first = DaeParam::unbounded(0, std::ptr::null_mut(), None)
+            .with_binding_types(SQL_C_CHAR, SQL_INTEGER);
+        first.set_buffered(true);
+        let lob = DaeParam::unbounded(1, std::ptr::null_mut(), None);
+
+        assert!(!can_stream_before_buffered(&[first, lob]));
+    }
+
+    #[test]
+    fn a_buffered_tvp_prevents_early_streaming_of_mixed_scalars() {
+        let lob = DaeParam::unbounded(0, std::ptr::null_mut(), None);
+        let mut scalar = DaeParam::unbounded(1, std::ptr::null_mut(), None)
+            .with_binding_types(SQL_C_CHAR, SQL_INTEGER);
+        scalar.set_buffered(true);
+        let mut params = vec![lob, scalar];
+        assert!(can_stream_before_buffered(&params));
+
+        let mut cell =
+            DaeParam::unbounded(2, std::ptr::null_mut(), None).with_target(DaeTarget::TvpCell {
+                tvp_index: 2,
+                row_index: 0,
+                column_index: 0,
+            });
+        cell.set_buffered(true);
+        params.push(cell);
+        assert!(!can_stream_before_buffered(&params));
+    }
+
+    #[test]
     fn invalid_buffered_declaration_identifies_the_later_parameter_before_send() {
         let mut streamed_ind = SQL_DATA_AT_EXEC;
         let mut buffered_ind = SQL_DATA_AT_EXEC;
