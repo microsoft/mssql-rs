@@ -214,6 +214,27 @@ impl AnyTransport {
         }
     }
 
+    /// See [`NetworkTransport::peek_buffered_tail_token`]. Dynamic test
+    /// transports have no buffer, so they always defer to the async path.
+    pub(crate) fn peek_buffered_tail_token(&self, offset: usize) -> Option<(Tokens, usize)> {
+        match self {
+            Self::Network(transport) => transport.peek_buffered_tail_token(offset),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => None,
+        }
+    }
+
+    /// See [`NetworkTransport::consume_buffered_token`].
+    pub(crate) fn consume_buffered_token(&mut self, length: usize) -> TdsResult<()> {
+        match self {
+            Self::Network(transport) => transport.consume_buffered_token(length),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => Err(crate::error::Error::ImplementationError(
+                "Dynamic transports buffer no tokens".to_string(),
+            )),
+        }
+    }
+
     /// Attempts to position a row using only bytes already buffered by the active transport.
     pub(crate) fn try_receive_row_header(
         &mut self,
