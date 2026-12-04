@@ -247,6 +247,16 @@ def test_key_contracts_run_in_existing_build_jobs_on_pr_and_ci():
         assert publication["inputs"]["failTaskOnFailedTests"] is True
         assert publication["inputs"]["failTaskOnMissingResultsFile"] is True
 
+    native_publication = next(
+        s
+        for s in steps
+        if s.get("task") == "PublishTestResults@2"
+        and "pool-key" in s["inputs"]["testResultsFiles"]
+    )
+    assert native_publication["inputs"]["testResultsFiles"] == (
+        "$(Build.SourcesDirectory)/mssql-py-core/target/nextest/pool-key/junit.xml"
+    )
+
     requirements = ROOT / "mssql-py-core" / "tests" / "requirements-pool-key.txt"
     assert "mssql-python>=1.18.0" in requirements.read_text(encoding="utf-8").splitlines()
 

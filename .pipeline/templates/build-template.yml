@@ -262,9 +262,7 @@ steps:
     condition: succeededOrFailed()
     inputs:
       testResultsFormat: JUnit
-      # Under the job's CARGO_TARGET_DIR, which differs between Windows and macOS.
-      searchFolder: $(CARGO_TARGET_DIR)
-      testResultsFiles: '**/nextest/pool-key/junit.xml'
+      testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/target/nextest/pool-key/junit.xml
       testRunTitle: $(System.PhaseName)-PyCore-PoolKey
       failTaskOnFailedTests: true
       failTaskOnMissingResultsFile: true
