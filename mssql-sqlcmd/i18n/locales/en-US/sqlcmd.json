@@ -3744,6 +3744,24 @@
           "expr": "instance"
         }
       ]
+    },
+    {
+      "id": "diagnose.finding.listed_pipe_fallback",
+      "message": "TCP did not connect; without a protocol prefix sqlcmd then tries named pipes, so the connection attempt was made over the pipe SQL Server Browser listed.",
+      "translation": "TCP did not connect; without a protocol prefix sqlcmd then tries named pipes, so the connection attempt was made over the pipe SQL Server Browser listed.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.listed_pipe_fallback_untried",
+      "message": "TCP did not connect; without a protocol prefix sqlcmd then tries the pipe SQL Server Browser listed.",
+      "translation": "TCP did not connect; without a protocol prefix sqlcmd then tries the pipe SQL Server Browser listed.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.listed_pipe_fallback_after_attempt",
+      "message": "The connection attempt over TCP failed; without a protocol prefix sqlcmd then tries named pipes, so the connection attempt was made over the pipe SQL Server Browser listed.",
+      "translation": "The connection attempt over TCP failed; without a protocol prefix sqlcmd then tries named pipes, so the connection attempt was made over the pipe SQL Server Browser listed.",
+      "placeholders": []
     }
   ]
 }

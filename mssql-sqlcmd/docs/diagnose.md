@@ -160,7 +160,15 @@ depth, the `instanceResolution` check reports the Browser's `result`, carries
 `-S <host>,<port>`. The checks that need the port (`tcpConnect` and the ones
 after it) are skipped with `"reason": "explicitPortRequired"` and
 `"blockedBy": "instanceResolution"`. A pipe instance (`np:`) has no port to
-give: the checks after it are `blockedByPrerequisite`. When the Browser gave
+give: the checks after it are `blockedByPrerequisite`. That includes an answer
+that lists no pipe (`"result": "noTcpPort"`, no usable endpoint): as SNI does,
+the client opens only the pipe the Browser listed, on the server as given (or
+`.` for this computer) rather than the machine name in the answer, and never
+falls back to the instance's standard pipe. A listed value that is not a pipe
+path (`\\machine\...`, with backslashes), such as one with forward slashes,
+which Windows would open on the machine it names, fails the lookup as an
+answer that could not be parsed (`invalidResponse`), as SNI fails it,
+whenever the client would open that pipe (`np:`, or without a prefix). When the Browser gave
 the port but the time limit was spent before the client tried it, `tcpConnect`
 is `inconclusive`, with `"result": "notAttempted"` and the time-limit error;
 likewise for the pipe the Browser's answer pointed to (`np:`, or without a
@@ -367,7 +375,9 @@ errors of a transport the order moved past stay in the JSON report, marked
 connect and the named pipe the order then tries opens, the TCP checks that
 failed do not apply either (`notApplicable`: sqlcmd's connection did not use
 TCP), and neither the outcome, the execution status nor the specialist area
-counts them. With a port, or
+counts them. An informational finding names the pipe the order moved on to
+after TCP: for a named instance the one SQL Server Browser listed (as
+`pipeSource: sqlBrowser` says), otherwise the server's standard pipe. With a port, or
 elsewhere, it is TCP alone, and `lpc:` (on Windows, to this computer only)
 or `np:` diagnoses a transport directly. At `endpointResolution`, which opens
 no connection, a local named instance given this way is not looked up, as
