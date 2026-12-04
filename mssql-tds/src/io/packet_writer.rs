@@ -317,11 +317,6 @@ impl<'a> PacketWriter<'a> {
         self.code_page_conversion_loss
     }
 
-    /// An interrupted packet cannot be repaired with further protocol writes.
-    pub(crate) fn send_incomplete(&self) -> bool {
-        self.send_incomplete
-    }
-
     /// Detaches this writer's in-progress message state from the borrowed
     /// network writer so it can be parked as owned state (e.g. on the TDS
     /// client) across `await` points and multiple public calls, then later
@@ -339,19 +334,25 @@ impl<'a> PacketWriter<'a> {
     /// itself: [`resume`](Self::resume) always takes a fresh timestamp instead
     /// of restoring the suspended one (see its doc comment), so it is not
     /// carried in [`SuspendedMessage`].
-    pub(crate) fn suspend(self) -> SuspendedMessage {
+    pub(crate) fn suspend(mut self) -> SuspendedMessage {
+        self.take_message()
+    }
+
+    /// [`suspend`](Self::suspend) for a writer reachable only by reference.
+    /// Leaves the writer without a message; it must not be used again.
+    pub(crate) fn take_message(&mut self) -> SuspendedMessage {
         SuspendedMessage {
             packet_type: self.packet_type,
             max_payload_size: self.max_payload_size,
             packet_id: self.packet_id,
-            payload_cursor: self.payload_cursor,
+            payload_cursor: std::mem::take(&mut self.payload_cursor),
             packet_size: self.packet_size,
             is_first_packet: self.is_first_packet,
             send_incomplete: self.send_incomplete,
             send_attempted: self.send_attempted,
             message_complete: self.message_complete,
             max_timeout_sec: self.max_timeout_sec,
-            cancel_handle: self.cancel_handle,
+            cancel_handle: self.cancel_handle.take(),
             reset_mode: self.reset_mode,
             eom_pending: self.eom_pending,
             code_page_conversion_loss: self.code_page_conversion_loss,

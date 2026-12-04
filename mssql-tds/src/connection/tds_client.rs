@@ -4893,16 +4893,21 @@ impl TdsClient {
             Ok(()) => writer.finish().await,
             Err(error) => Err(error),
         };
-        let send_incomplete = writer.send_incomplete();
+        let message = writer.take_message();
         drop(writer);
         let rows_written = match write_result {
             Ok(rows_written) => rows_written,
             Err(original_error) => {
-                if send_incomplete {
+                if message.send_incomplete() {
                     // Neither ATTENTION nor TLS shutdown is safe after a
                     // partially written packet.
                     self.retire_without_writing();
+                } else if message.send_attempted() && !message.message_complete() {
+                    // MS-TDS 2.2.1.7: a request not completely sent is ended with
+                    // EOM | IGNORE; ATTENTION may only follow a complete one.
+                    self.retract_partial_request(message).await;
                 } else {
+                    drop(message);
                     let attention_timeout = Duration::from_secs(ATTENTION_TIMEOUT_SECONDS);
                     let _ = self.send_attention_with_timeout(attention_timeout).await;
                 }
@@ -18648,6 +18653,67 @@ mod tests {
             reported, 3,
             "must report the 3 client-written rows, not the server DONE_COUNT (999)"
         );
+    }
+
+    /// MS-TDS 2.2.1.7: a bulk load whose rows fail after a packet went out is
+    /// ended with EOM | IGNORE, which the server answers with a DONE_ERROR. An
+    /// ATTENTION would interrupt a request the server holds only in part.
+    #[tokio::test]
+    async fn bulk_load_failing_after_a_sent_packet_is_withdrawn_with_ignore() {
+        use crate::datatypes::bulk_copy_metadata::{SqlDbType, TypeLength};
+        use crate::datatypes::sqldatatypes::TdsDataType;
+
+        let transport = TestTransport::with_tokens(vec![
+            done_no_more(),
+            Tokens::Done(DoneToken {
+                status: DoneStatus::ERROR,
+                cur_cmd: CurrentCommand::None,
+                row_count: 0,
+            }),
+        ]);
+        let sent = Arc::clone(&transport.sent);
+        let attentions = Arc::clone(&transport.attentions);
+        let mut client = create_test_client_with_transport(transport);
+        let columns = vec![
+            BulkCopyColumnMetadata::new("id", SqlDbType::Int, TdsDataType::Int4 as u8)
+                .with_length(4, TypeLength::Fixed(4)),
+        ];
+        // Five bytes a row: these fill more than one packet before the failure.
+        let rows = (0..2000).map(|i| Ok(IntRow(i))).chain(std::iter::once(Err(
+            crate::error::Error::UsageError("bad row".to_string()),
+        )));
+
+        let error = client
+            .try_execute_bulk_load_streaming_zerocopy(
+                "#t".to_string(),
+                columns,
+                BulkCopyOptions::default(),
+                None,
+                None,
+                None,
+                rows,
+                &[],
+            )
+            .await
+            .expect_err("the failing row aborts the load");
+
+        assert!(matches!(error, UsageError(_)), "{error:?}");
+        assert_eq!(attentions.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let sent = sent.lock().unwrap();
+        let mut packets = Vec::new();
+        let mut offset = 0;
+        while offset + 8 <= sent.len() {
+            let length = usize::from(u16::from_be_bytes([sent[offset + 2], sent[offset + 3]]));
+            packets.push((sent[offset], sent[offset + 1], length));
+            offset += length;
+        }
+        let bulk: Vec<_> = packets
+            .iter()
+            .filter(|(kind, ..)| *kind == PacketType::BulkLoad as u8)
+            .collect();
+        assert!(bulk.len() > 2, "{packets:?}");
+        assert_eq!(*bulk[bulk.len() - 1], (PacketType::BulkLoad as u8, 0x03, 8));
+        assert!(!client.is_connection_dead());
     }
 
     #[tokio::test(start_paused = true)]
