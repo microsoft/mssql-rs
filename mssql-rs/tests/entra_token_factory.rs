@@ -24,6 +24,7 @@ struct TestFactory {
 
 #[derive(Clone, Copy)]
 enum Failure {
+    Cancelled,
     Transient,
 }
 
@@ -44,6 +45,7 @@ impl EntraIdTokenFactory for TestFactory {
             return Err(EntraTokenError::Rejected(REJECTED_SPN.to_string()));
         }
         match self.failure {
+            Some(Failure::Cancelled) => Err(EntraTokenError::Cancelled),
             Some(Failure::Transient) => Err(EntraTokenError::Transient(
                 "temporary identity outage".into(),
             )),
@@ -57,6 +59,7 @@ async fn connect_with_factory(
     auth_method: EntraAuthenticationMethod,
     failure: Option<Failure>,
     retry_count: u32,
+    expected_connections: usize,
 ) -> (usize, Option<Error>) {
     let server = MockTdsServer::new("127.0.0.1:0")
         .await
@@ -103,6 +106,9 @@ async fn connect_with_factory(
                 &err,
                 Error::Tds(mssql_tds::error::Error::ConnectionError(message))
                     if message == "temporary identity outage"
+            ) || matches!(
+                &err,
+                Error::Tds(mssql_tds::error::Error::TokenAcquisitionCancelled)
             ),
             "unexpected login error: {err}"
         );
@@ -110,11 +116,11 @@ async fn connect_with_factory(
     };
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        while connections.lock().await.count() < retry_count as usize + 1
+        while connections.lock().await.count() < expected_connections
             || !connections
                 .lock()
                 .await
-                .is_transport_closed(u64::from(retry_count))
+                .is_transport_closed(expected_connections as u64 - 1)
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -123,8 +129,8 @@ async fn connect_with_factory(
     .expect("mock server observed transport closure");
     {
         let store = connections.lock().await;
-        assert_eq!(store.count(), retry_count as usize + 1);
-        for index in 0..=u64::from(retry_count) {
+        assert_eq!(store.count(), expected_connections);
+        for index in 0..expected_connections as u64 {
             let connection = store.get(index).expect("mock server captured Login7");
             assert!(connection.fedauth_workflow.is_some());
             assert_eq!(connection.authenticated, should_accept);
@@ -154,6 +160,7 @@ async fn factory_can_supply_token_for_expected_spn() {
         EntraAuthenticationMethod::TokenCredential,
         None,
         0,
+        1,
     )
     .await;
     assert_eq!(calls, 1);
@@ -167,6 +174,7 @@ async fn factory_can_reject_spn_without_sending_token() {
         EntraAuthenticationMethod::TokenCredential,
         None,
         0,
+        1,
     )
     .await;
     assert_eq!(calls, 1);
@@ -180,6 +188,7 @@ async fn transient_token_error_retries_the_login() {
         EntraAuthenticationMethod::TokenCredential,
         Some(Failure::Transient),
         1,
+        2,
     )
     .await;
     assert_eq!(calls, 2);
@@ -198,8 +207,28 @@ async fn factory_receives_the_configured_auth_method() {
         EntraAuthenticationMethod::ManagedIdentity,
         None,
         0,
+        1,
     )
     .await;
     assert_eq!(calls, 1);
     assert!(error.is_none());
+}
+
+#[tokio::test]
+async fn cancelled_token_acquisition_does_not_retry() {
+    let (calls, error) = connect_with_factory(
+        CHALLENGED_SPN,
+        EntraAuthenticationMethod::TokenCredential,
+        Some(Failure::Cancelled),
+        1,
+        1,
+    )
+    .await;
+    assert_eq!(calls, 1);
+    assert!(matches!(
+        error,
+        Some(Error::Tds(
+            mssql_tds::error::Error::TokenAcquisitionCancelled
+        ))
+    ));
 }
