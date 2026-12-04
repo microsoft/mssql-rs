@@ -758,6 +758,7 @@ fn fetch<'py>(
             }
             Err(error) => {
                 record_result_set_status("error");
+                client.discard_on_error(&error);
                 fetch_guard.fail(has_open_batch || connection_dead);
                 fetch_state.set(FetchStatus::NoResultSet);
                 worker_control.complete_if_released();
@@ -1119,6 +1120,7 @@ pub(crate) fn nextset<'py>(
             }
             Err(error) => {
                 record_result_set_status("error");
+                client.discard_on_error(&error);
                 fetch_guard.fail(has_open_batch || connection_dead);
                 future_fetch_state.set(FetchStatus::NoResultSet);
                 worker_control.complete_if_released();
