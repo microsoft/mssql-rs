@@ -110,6 +110,54 @@ protected:
         return std::string(reinterpret_cast<const char*>(buf));
     }
 
+    // Streams the first five bytes of UTF-16 "abc" -- two whole code units and
+    // half of the third -- as a data-at-execution SQL_C_WCHAR value, split into
+    // |pieces|, and expects the trailing half unit to be dropped. A temporary
+    // table created first proves the session survived: losing the connection
+    // would also lose the table, and session recovery cannot restore it.
+    void ExpectOddStreamedWideValueIsFloored(SQLULEN column_size,
+                                             const std::vector<SQLLEN>& pieces) {
+        ExecDirect("CREATE TABLE #odd_put_data_session (i int)");
+        ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
+
+        SQLWCHAR abc[] = {'a', 'b', 'c'};
+        auto* bytes = reinterpret_cast<unsigned char*>(abc);
+        SQLCHAR token = 0;
+        SQLLEN ind = SQL_DATA_AT_EXEC;
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_WCHAR,
+                                       SQL_WVARCHAR, column_size, 0, &token, 0,
+                                       &ind),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+        SQLPOINTER value_ptr = nullptr;
+        ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+
+        SQLLEN offset = 0;
+        for (SQLLEN piece : pieces) {
+            ASSERT_SQL_OK(SQLPutData(stmt_, bytes + offset, piece), SQL_HANDLE_STMT, stmt_);
+            offset += piece;
+        }
+        ASSERT_EQ(5, offset);
+        SQLRETURN rc = SQLParamData(stmt_, &value_ptr);
+        EXPECT_EQ(SQL_SUCCESS, rc) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+        if (SQL_SUCCEEDED(rc)) {
+            EXPECT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ("ab", GetColumnChar(1));
+        }
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        SQLFreeStmt(stmt_, SQL_RESET_PARAMS);
+
+        SCOPED_TRACE("session check: the temporary table must still exist");
+        SqlTString check = ODBCTestUtils::ToSqlTStr("SELECT COUNT(*) FROM #odd_put_data_session");
+        rc = SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(check.c_str()), SQL_NTS);
+        EXPECT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
+        if (SQL_SUCCEEDED(rc)) {
+            EXPECT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ("0", GetColumnChar(1));
+            EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+        }
+    }
+
     // The engine's own `varchar` bytes for U+00E9 under the database collation,
     // as hex - empty when that collation cannot hold the character *exactly*,
     // and `std::nullopt` when the probe itself failed.
@@ -996,6 +1044,21 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountOnWideBufferIsFloored,
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("abc", GetColumnChar(1));
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+}
+
+// The SQLPutData counterpart: a streamed value whose total length ends part-way
+// through a UTF-16 unit. Measured on msodbcsql 18: the half unit is dropped and
+// the session is kept. Sending it instead makes the server reject the RPC as a
+// malformed TDS stream (42000) and close the connection. Single mode only,
+// because a closed connection would cascade into tests that share it.
+ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedInOnePieceIsFloored,
+                  odbc_concurrency::kSingle) {
+    ExpectOddStreamedWideValueIsFloored(0, {5});
+}
+
+ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedToBoundedWideIsFloored,
+                  odbc_concurrency::kSingle) {
+    ExpectOddStreamedWideValueIsFloored(10, {5});
 }
 
 // Truncation cuts on a UTF-16 unit boundary, which could split a surrogate pair
