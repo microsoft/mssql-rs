@@ -798,6 +798,40 @@ mod tests {
     }
 
     #[test]
+    fn entra_authentication_methods_map_to_tds() {
+        let cases = [
+            (
+                EntraAuthenticationMethod::TokenCredential,
+                TdsAuthenticationMethod::ActiveDirectoryTokenCredential,
+            ),
+            (
+                EntraAuthenticationMethod::ManagedIdentity,
+                TdsAuthenticationMethod::ActiveDirectoryManagedIdentity,
+            ),
+            (
+                EntraAuthenticationMethod::WorkloadIdentity,
+                TdsAuthenticationMethod::ActiveDirectoryWorkloadIdentity,
+            ),
+            (
+                EntraAuthenticationMethod::ServicePrincipal,
+                TdsAuthenticationMethod::ActiveDirectoryServicePrincipal,
+            ),
+            (
+                EntraAuthenticationMethod::Interactive,
+                TdsAuthenticationMethod::ActiveDirectoryInteractive,
+            ),
+            (
+                EntraAuthenticationMethod::DeviceCode,
+                TdsAuthenticationMethod::ActiveDirectoryDeviceCodeFlow,
+            ),
+        ];
+
+        for (facade, tds) in cases {
+            assert_eq!(TdsAuthenticationMethod::from(facade), tds);
+        }
+    }
+
+    #[test]
     fn connection_settings_preserve_native_defaults_and_explicit_values() {
         let mut cfg = Config::new();
         let native = ClientContext::default();
