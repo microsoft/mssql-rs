@@ -874,11 +874,21 @@ fn millis_between(from: Instant, to: Instant) -> u64 {
 /// Formats milliseconds since the Unix epoch as an RFC 3339 UTC timestamp with
 /// milliseconds, e.g. `2026-10-03T02:40:11.483Z`.
 pub(crate) fn utc_timestamp(unix_ms: u64) -> String {
-    let millis = unix_ms % 1000;
-    let seconds = unix_ms / 1000;
-    let (hour, minute, second) = (seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
+    utc_timestamp_signed(i64::try_from(unix_ms).unwrap_or(i64::MAX))
+}
+
+/// [`utc_timestamp`] for a time that may precede the epoch, as a certificate's
+/// validity may.
+pub(crate) fn utc_timestamp_signed(unix_ms: i64) -> String {
+    let millis = unix_ms.rem_euclid(1000);
+    let seconds = unix_ms.div_euclid(1000);
+    let (hour, minute, second) = (
+        seconds.rem_euclid(86_400) / 3600,
+        seconds.rem_euclid(3600) / 60,
+        seconds.rem_euclid(60),
+    );
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
-    let days = i64::try_from(seconds / 86_400).unwrap_or(i64::MAX) + 719_468;
+    let days = seconds.div_euclid(86_400) + 719_468;
     let era = days.div_euclid(146_097);
     let day_of_era = days.rem_euclid(146_097);
     let year_of_era =
@@ -1643,6 +1653,17 @@ mod tests {
         // Leap day, and the last millisecond of a century leap year.
         assert_eq!(utc_timestamp(1_709_164_800_007), "2024-02-29T00:00:00.007Z");
         assert_eq!(utc_timestamp(978_307_199_999), "2000-12-31T23:59:59.999Z");
+        // Before the epoch, the sign is kept: one second, and a day and a
+        // half, before 1970.
+        assert_eq!(utc_timestamp_signed(-1000), "1969-12-31T23:59:59.000Z");
+        assert_eq!(
+            utc_timestamp_signed(-129_600_001),
+            "1969-12-30T11:59:59.999Z"
+        );
+        assert_eq!(
+            utc_timestamp_signed(-2_208_988_800_000),
+            "1900-01-01T00:00:00.000Z"
+        );
     }
 
     #[test]
