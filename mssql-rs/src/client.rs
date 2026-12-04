@@ -140,7 +140,10 @@ impl Client {
         self.ensure_usable()?;
         let inner = self.inner.create_request().map_err(Error::Tds)?;
         Ok(Request {
-            inner,
+            state: RequestState {
+                inner,
+                interrupted: false,
+            },
             send_string_parameters_as_unicode: self.send_string_parameters_as_unicode,
             _client: PhantomData,
         })
@@ -816,10 +819,49 @@ impl Client {
 /// Created by [`Client::request`]. Multiple `Request<'a>` handles can execute
 /// queries and stream rows concurrently over the same underlying MARS-enabled
 /// physical connection.
+///
+/// # Cancellation safety
+///
+/// Dropping an operation of this request while its I/O is pending leaves the
+/// request's session mid-response, so later operations on the same `Request`
+/// fail without I/O; drop it and create a new one. The [`Client`] and sibling
+/// requests stay usable: dropping the `Request` hands its session to the
+/// driver's cleanup, which settles it or retires the connection. As on
+/// [`Client`], streams may be dropped between yielded rows.
 pub struct Request<'a> {
-    inner: TdsRequest,
+    state: RequestState,
     send_string_parameters_as_unicode: bool,
     _client: PhantomData<&'a Client>,
+}
+
+/// Health of one [`Request`]: an interrupted operation poisons the request,
+/// not the shared connection.
+struct RequestState {
+    inner: TdsRequest,
+    interrupted: bool,
+}
+
+impl crate::operation::ConnectionHealth for RequestState {
+    fn is_dead(&self) -> bool {
+        self.interrupted || self.inner.is_connection_dead()
+    }
+
+    fn mark_dead(&mut self) {
+        self.interrupted = true;
+    }
+}
+
+impl RequestState {
+    fn operation(&mut self) -> Result<Operation<'_, Self>> {
+        if self.interrupted {
+            return Err(Error::Tds(mssql_tds::error::Error::UsageError(
+                "an earlier operation on this MARS request was interrupted mid-I/O; \
+                 drop the request and create a new one"
+                    .into(),
+            )));
+        }
+        Operation::new(self)
+    }
 }
 
 impl Request<'_> {
@@ -830,13 +872,18 @@ impl Request<'_> {
     /// Returns [`Error::Tds`] on SQL errors or connection issues.
     pub async fn simple_query(&mut self, sql: impl Into<String>) -> Result<QueryResult> {
         let sql = sql.into();
-        Box::pin(self.inner.close_query())
-            .await
-            .map_err(Error::Tds)?;
-        let _ = Box::pin(self.inner.execute(sql, ()))
-            .await
-            .map_err(Error::Tds)?;
-        Self::collect_request_results(&mut self.inner).await
+        let mut operation = self.state.operation()?;
+        let result = async {
+            Box::pin(operation.inner.close_query())
+                .await
+                .map_err(Error::Tds)?;
+            let _ = Box::pin(operation.inner.execute(sql, ()))
+                .await
+                .map_err(Error::Tds)?;
+            Self::collect_request_results(&mut operation.inner).await
+        }
+        .await;
+        operation.complete(result)
     }
 
     /// Execute a parameterized query with positional `@P1, @P2, ...` parameters.
@@ -856,13 +903,18 @@ impl Request<'_> {
         }
         let rpc_params =
             build_params_with_string_encoding(params, self.send_string_parameters_as_unicode)?;
-        Box::pin(self.inner.close_query())
-            .await
-            .map_err(Error::Tds)?;
-        let _ = Box::pin(self.inner.execute_sp_executesql(sql, rpc_params, ()))
-            .await
-            .map_err(Error::Tds)?;
-        Self::collect_request_results(&mut self.inner).await
+        let mut operation = self.state.operation()?;
+        let result = async {
+            Box::pin(operation.inner.close_query())
+                .await
+                .map_err(Error::Tds)?;
+            let _ = Box::pin(operation.inner.execute_sp_executesql(sql, rpc_params, ()))
+                .await
+                .map_err(Error::Tds)?;
+            Self::collect_request_results(&mut operation.inner).await
+        }
+        .await;
+        operation.complete(result)
     }
 
     /// Execute a DML statement and return affected row counts.
@@ -885,41 +937,43 @@ impl Request<'_> {
                 self.send_string_parameters_as_unicode,
             )?)
         };
-        Box::pin(self.inner.close_query())
-            .await
-            .map_err(Error::Tds)?;
-        let mut result = match rpc_params {
-            None => Box::pin(self.inner.execute(sql, ()))
-                .await
-                .map_err(Error::Tds)?,
-            Some(p) => Box::pin(self.inner.execute_sp_executesql(sql, p, ()))
-                .await
-                .map_err(Error::Tds)?,
-        };
-        let mut counts = Vec::new();
-        loop {
-            match result {
-                StatementResult::Rows => {
-                    let mut count = 0;
-                    while Box::pin(self.inner.next_row())
-                        .await
-                        .map_err(Error::Tds)?
-                        .is_some()
-                    {
-                        count += 1;
-                    }
-                    counts.push(count);
-                }
-                StatementResult::NoRows { rows_affected } => {
-                    if let Some(count) = rows_affected {
+        let mut operation = self.state.operation()?;
+        let result = async {
+            let inner = &mut operation.inner;
+            Box::pin(inner.close_query()).await.map_err(Error::Tds)?;
+            let mut result = match rpc_params {
+                None => Box::pin(inner.execute(sql, ())).await.map_err(Error::Tds)?,
+                Some(p) => Box::pin(inner.execute_sp_executesql(sql, p, ()))
+                    .await
+                    .map_err(Error::Tds)?,
+            };
+            let mut counts = Vec::new();
+            loop {
+                match result {
+                    StatementResult::Rows => {
+                        let mut count = 0;
+                        while Box::pin(inner.next_row())
+                            .await
+                            .map_err(Error::Tds)?
+                            .is_some()
+                        {
+                            count += 1;
+                        }
                         counts.push(count);
                     }
+                    StatementResult::NoRows { rows_affected } => {
+                        if let Some(count) = rows_affected {
+                            counts.push(count);
+                        }
+                    }
+                    StatementResult::End => break,
                 }
-                StatementResult::End => break,
+                result = Box::pin(inner.advance()).await.map_err(Error::Tds)?;
             }
-            result = Box::pin(self.inner.advance()).await.map_err(Error::Tds)?;
+            Ok(ExecuteResult { counts })
         }
-        Ok(ExecuteResult { counts })
+        .await;
+        operation.complete(result)
     }
 
     /// Execute a parameterized query and stream rows incrementally from the wire.
@@ -935,40 +989,44 @@ impl Request<'_> {
             build_params_with_string_encoding(params, self.send_string_parameters_as_unicode)
                 .map(Some)
         };
+        let state = &mut self.state;
         Box::pin(async_stream::try_stream! {
             let rpc_params = rpc_params?;
-            Box::pin(self.inner.close_query()).await.map_err(Error::Tds)?;
-            let _ = match rpc_params {
-                None => Box::pin(self.inner.execute(sql, ())).await.map_err(Error::Tds)?,
-                Some(p) => Box::pin(self.inner.execute_sp_executesql(sql, p, ()))
-                    .await
-                    .map_err(Error::Tds)?,
-            };
+            let mut operation = state.operation()?;
+            let result: Result<()> = async {
+                Box::pin(operation.inner.close_query()).await.map_err(Error::Tds)?;
+                let _ = match rpc_params {
+                    None => Box::pin(operation.inner.execute(sql, ())).await.map_err(Error::Tds)?,
+                    Some(p) => Box::pin(operation.inner.execute_sp_executesql(sql, p, ()))
+                        .await
+                        .map_err(Error::Tds)?,
+                };
+                Ok(())
+            }.await;
+            operation.complete(result)?;
 
             let mut result_index = 0;
-            while self.inner.on_rows()
-                || Box::pin(self.inner.advance_to_rows())
-                    .await
-                    .map_err(Error::Tds)?
-            {
-                let schema = crate::row::RowSchema::from_metadata(self.inner.get_metadata());
+            while state.inner.on_rows() || Self::advance_to_rows(state).await? {
+                let schema = crate::row::RowSchema::from_metadata(state.inner.get_metadata());
                 let mut writer =
                     crate::row::DriverRowWriter::with_result_index(schema, result_index);
-                while Box::pin(self.inner.next_row_into(&mut writer))
-                    .await
-                    .map_err(Error::Tds)?
-                {
+                while {
+                    let mut operation = state.operation()?;
+                    let result = Box::pin(operation.inner.next_row_into(&mut writer))
+                        .await
+                        .map_err(Error::Tds);
+                    operation.complete(result)?
+                } {
                     yield writer.take_row();
                 }
                 result_index += 1;
-                if !Box::pin(self.inner.advance_to_rows())
-                    .await
-                    .map_err(Error::Tds)?
-                {
+                if !Self::advance_to_rows(state).await? {
                     break;
                 }
             }
-            Box::pin(self.inner.close_query()).await.map_err(Error::Tds)?;
+            let mut operation = state.operation()?;
+            let result = Box::pin(operation.inner.close_query()).await.map_err(Error::Tds);
+            operation.complete(result)?;
         })
     }
 
@@ -987,17 +1045,29 @@ impl Request<'_> {
     ///
     /// Returns [`Error::Tds`] if draining unread results fails.
     pub async fn close(&mut self) -> Result<()> {
-        Box::pin(self.inner.close_query()).await.map_err(Error::Tds)
+        let mut operation = self.state.operation()?;
+        let result = Box::pin(operation.inner.close_query())
+            .await
+            .map_err(Error::Tds);
+        operation.complete(result)
     }
 
     /// Returns `true` if the shared MARS connection currently has an active transaction.
     pub fn has_active_transaction(&self) -> bool {
-        self.inner.has_active_transaction()
+        self.state.inner.has_active_transaction()
     }
 
     /// Returns `true` if the underlying physical MARS connection is known dead.
     pub fn is_connection_dead(&self) -> bool {
-        self.inner.is_connection_dead()
+        self.state.inner.is_connection_dead()
+    }
+
+    async fn advance_to_rows(state: &mut RequestState) -> Result<bool> {
+        let mut operation = state.operation()?;
+        let result = Box::pin(operation.inner.advance_to_rows())
+            .await
+            .map_err(Error::Tds);
+        operation.complete(result)
     }
 
     async fn collect_request_results(inner: &mut TdsRequest) -> Result<QueryResult> {

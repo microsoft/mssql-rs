@@ -3,6 +3,8 @@
 
 //! End-to-end MARS tests for `mssql-rs` against `mssql-mock-tds`.
 
+use std::time::Duration;
+
 use futures_util::StreamExt;
 use mssql_mock_tds::{
     ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SmpMockConfig, SqlDataType,
@@ -201,6 +203,64 @@ async fn mars_deadpool_reset_and_ping_recycling() {
         assert!(smp.mars_negotiated);
         assert_eq!(smp.reset_connection_count, 1);
     }
+
+    tx.send(()).expect("shutdown mock server");
+    handle
+        .await
+        .expect("join mock server")
+        .expect("mock server exited cleanly");
+}
+
+#[tokio::test]
+async fn mars_request_interrupted_mid_operation_is_not_reused() {
+    let server = MockTdsServer::new("127.0.0.1:0")
+        .await
+        .expect("bind mock server")
+        .with_smp_config(SmpMockConfig::default());
+    let addr = server.local_addr();
+    {
+        let registry = server.query_registry();
+        let mut reg = registry.lock().await;
+        reg.register(
+            "SELECT SLOW",
+            int_rows("s", &[1]).with_delay(Duration::from_secs(5)),
+        );
+        reg.register("SELECT A", int_rows("a", &[1, 2, 3]));
+    }
+    let (tx, rx) = oneshot::channel();
+    let handle = tokio::spawn(async move { server.run_with_shutdown(rx).await });
+
+    let client = Client::connect(&mars_config(addr))
+        .await
+        .expect("MARS connect");
+    let mut request = client.request().expect("request");
+    let interrupted = tokio::time::timeout(
+        Duration::from_millis(200),
+        request.simple_query("SELECT SLOW"),
+    )
+    .await;
+    assert!(interrupted.is_err(), "the response is still pending");
+
+    // Reusing it would drain or misread the abandoned response.
+    let reused = request.simple_query("SELECT A").await;
+    assert!(
+        matches!(&reused, Err(mssql_rs::Error::Tds(mssql_tds::error::Error::UsageError(msg))) if msg.contains("interrupted")),
+        "an interrupted request is not reused: {:?}",
+        reused.as_ref().err()
+    );
+    assert!(!client.is_connection_dead());
+
+    // The connection and a new request are unaffected.
+    drop(request);
+    let mut sibling = client.request().expect("new request");
+    let rows = sibling
+        .simple_query("SELECT A")
+        .await
+        .expect("query on a new request")
+        .into_first_result();
+    assert_eq!(rows.len(), 3);
+    drop(sibling);
+    drop(client);
 
     tx.send(()).expect("shutdown mock server");
     handle
