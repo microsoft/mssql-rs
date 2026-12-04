@@ -30,7 +30,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.3.2` / `2.2.6.9` | MARS `ALL_HEADERS` `OutstandingRequestCount` & error 3981 on `TM_COMMIT` | Send `OutstandingRequestCount = 1`; `TM_COMMIT` while another MARS session has a pending multi-packet result fails with error 3981 and terminates the server transaction (`@@TRANCOUNT = 0`) with a transaction-end `ENVCHANGE` |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | `NEWVALUE` is 0 bytes and `OLDVALUE` is the 8-byte LE ended transaction descriptor (matching the section table, not the contradictory prose note) |
-| `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 64 packets; MARS advertises ~512 KiB of credit (ACK every quarter window) to SQL Server 2017+ and keeps 4 packets / ACK every 2 for other peers |
+| `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; MARS starts at ~512 KiB of credit, grows to ~8 MiB and ACKs every half window while a reader keeps up, and keeps 4 packets / ACK every 2 for other peers |
 | `MC-SMP` | `2.1` | SMP frames over a TLS-encrypted connection | SQL Server resets the connection when one TLS record carries more than one SMP frame, so frames are coalesced into one write only on plaintext streams |
 
 ## MS-TDS 2.2.3.1.2 — `RESETCONNECTION` with cached idle MARS `[MC-SMP]` sessions
@@ -146,16 +146,28 @@ every other retrieved packet). The spec does not say whether a peer honors a lar
 four packets per round trip: a 4 MiB MARS result ran at 57 MiB/s against 747 MiB/s over plain TDS
 on the same connection path. Advertising a larger initial `WNDW` (and therefore a larger
 `HighWaterForRecv` thereafter) works on SQL Server 2017 (`14.x`), 2019, 2022 and 2025 (Linux
-containers): the server streams up to the advertised credit with no error, and the same result
-runs at 430–460 MiB/s with 64 packets of credit (2025, 2022) and at 70–85% of plain TDS on 2017 and
-2019. All live MARS tests pass on each version. SQL Server itself still advertises four packets
-and ACKs every two, so client-to-server throughput is unchanged.
+containers): the server streams up to the advertised credit with no error, up to a 1024-packet
+`SYN` window on every version, and SQL Server 2025 also accepts a `WNDW` that jumps by hundreds of
+packets in one ACK. SQL Server itself still advertises four packets and ACKs every two, so
+client-to-server throughput is unchanged.
 
-**Resolution (what we do).** MARS sessions advertise `512 KiB / packet_size` packets of credit,
-clamped to 4..=64, when LOGINACK reports SQL Server major version 14 or later, and send a delayed
-ACK every quarter window (at least every 2 packets), keeping one queued ACK per session that is
-stamped with the latest window. Every other peer, including Azure SQL Database's fixed `12.0`
-version, keeps the spec default of 4 packets and an ACK every 2.
+Beyond about 64 packets, credit stops being the limit; **ACK frequency** is. With 64 packets of
+credit and an ACK every 16, the server still holds 31–60 credits after each burst of DATA, but its
+bursts start about 150 µs after each client ACK, and each ACK costs it about 140 µs of sending time.
+A 16 MiB read (SQL Server 2025, MiB/s with TLS off / on) runs at 373 / 252 with 64 packets and an
+ACK every 16, at 454 / 257 with 1024 packets and an ACK every 16, at 604 / 389 with 1024 and an ACK
+every 256, and at 667 / 382 with 512 and an ACK every 256, against about 700 / 485 over plain TDS.
+Too little headroom stalls again: 64 packets with an ACK every 48 runs at 264 / 218.
+
+**Resolution (what we do).** When LOGINACK reports SQL Server major version 14 or later, MARS
+sessions start with `512 KiB / packet_size` packets of credit (clamped to 4..=64) and a delayed ACK
+every quarter window (at least every 2 packets). A session whose reader retrieves a whole window of
+the current response at 32 MiB/s or faster grows its window ×4, up to `8 MiB / packet_size` packets
+(at most 1024), advertises the growth at once, and then ACKs every half window. Growth comes from a
+per-connection pool, so the sessions of one connection together hold at most one grown window
+beyond their base windows. One queued ACK per session is stamped with the latest window. Every
+other peer, including Azure SQL Database's fixed `12.0` version, keeps the spec default of 4 packets
+and an ACK every 2, and never grows.
 
 **Authoritative source.** Empirical measurement against `mcr.microsoft.com/mssql/server`
 `2017-latest`, `2019-latest`, `2022-latest`, and `2025-latest`.
@@ -163,9 +175,13 @@ version, keeps the spec default of 4 packets and an ACK every 2.
 **Pinned by.** `mssql-tds/src/connection/transport/smp/session.rs` +
 `wide_window_admits_full_credit_and_acks_every_quarter`,
 `retrieving_everything_sent_always_leaves_peer_credit`,
-`one_queued_ack_per_session_carries_the_latest_window`;
+`one_queued_ack_per_session_carries_the_latest_window`,
+`fast_reader_grows_its_window_and_acks_less_often`, `growth_needs_32_mib_per_second_of_payload`,
+`growth_is_advertised_at_once_even_off_the_ack_schedule`,
+`growth_pool_is_conserved_across_sessions`;
 `mssql-tds/src/connection/transport/smp/driver.rs` +
-`wide_receive_window_streams_without_acks_and_acks_every_quarter`;
+`wide_receive_window_streams_without_acks_and_acks_every_quarter`,
+`fast_reader_advertises_a_grown_window`, `slow_reader_keeps_its_base_window`;
 `mssql-tds/src/connection/mars.rs` + `recv_window_targets_bytes_only_on_verified_servers`;
 live `mssql-tds/tests/test_mars_live.rs` on each version.
 

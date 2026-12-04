@@ -15,4 +15,7 @@ pub(crate) use header::{
 #[allow(unused_imports)]
 pub(crate) use multiplexer::{SmpMultiplexer, SmpSession};
 #[allow(unused_imports)]
-pub(crate) use session::{MAX_LOCAL_INFLIGHT_SENDS_PER_SID, MAX_SMP_RECV_WINDOW, SmpSessionState};
+pub(crate) use session::{
+    MAX_GROWN_SMP_RECV_WINDOW, MAX_LOCAL_INFLIGHT_SENDS_PER_SID, MAX_SMP_RECV_WINDOW,
+    SmpRecvWindow, SmpSessionState,
+};

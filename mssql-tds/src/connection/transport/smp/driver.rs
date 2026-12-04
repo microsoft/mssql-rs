@@ -760,7 +760,9 @@ mod tests {
     use super::*;
     use crate::connection::transport::smp::header::{INITIAL_SMP_WINDOW, MAX_SMP_FRAME_LENGTH};
     use crate::connection::transport::smp::multiplexer::SmpMultiplexer;
-    use crate::connection::transport::smp::session::MAX_LOCAL_INFLIGHT_SENDS_PER_SID;
+    use crate::connection::transport::smp::session::{
+        MAX_LOCAL_INFLIGHT_SENDS_PER_SID, SmpRecvGrowthPool, SmpRecvWindow,
+    };
     use crate::core::CancelHandle;
 
     async fn read_smp_frame(stream: &mut DuplexStream) -> (SmpHeader, Vec<u8>) {
@@ -894,6 +896,109 @@ mod tests {
         assert!(windows.windows(2).all(|w| w[0] < w[1]), "{windows:?}");
         // All 64 retrieved: at most threshold - 1 = 15 packets of credit stay unadvertised.
         assert!((113..=128).contains(windows.last().unwrap()), "{windows:?}");
+    }
+
+    const GROWING: SmpRecvWindow = SmpRecvWindow {
+        base: 64,
+        max: 1024,
+    };
+
+    /// Writes DATA frames `seqs` on SID 0, each with `len` payload bytes.
+    async fn write_data_frames(
+        server_io: &mut DuplexStream,
+        seqs: std::ops::RangeInclusive<u32>,
+        len: usize,
+    ) {
+        let payload = vec![7u8; len];
+        for seq in seqs {
+            write_smp_frame(
+                server_io,
+                SmpHeader::data(0, len, seq, 4).unwrap(),
+                &payload,
+            )
+            .await;
+        }
+    }
+
+    /// Reads the client's ACKs until none arrives for 50 ms and returns their WNDW.
+    async fn drain_acks(server_io: &mut DuplexStream) -> Vec<u32> {
+        let mut windows = Vec::new();
+        while let Ok((ack, _)) =
+            tokio::time::timeout(Duration::from_millis(50), read_smp_frame(server_io)).await
+        {
+            assert_eq!(ack.flags, SmpFlags::Ack);
+            windows.push(ack.wndw);
+        }
+        windows
+    }
+
+    /// A reader that retrieves a whole base window at once grows it: the next ACK
+    /// advertises three more windows, and the peer may spend all of them.
+    #[tokio::test(start_paused = true)]
+    async fn fast_reader_advertises_a_grown_window() {
+        let (client_io, mut server_io) = tokio::io::duplex(4 * 1024 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), GROWING);
+        let session = mux.open_session().expect("open sid 0");
+        assert_eq!(
+            read_smp_frame(&mut server_io).await.0,
+            SmpHeader::syn(0, 64)
+        );
+
+        write_data_frames(&mut server_io, 1..=64, 8000).await;
+        for _ in 0..64 {
+            session.recv_data().await.unwrap().unwrap();
+        }
+        assert_eq!(drain_acks(&mut server_io).await.last(), Some(&320));
+
+        write_data_frames(&mut server_io, 65..=320, 8000).await;
+        for _ in 65..=320 {
+            session.recv_data().await.unwrap().unwrap();
+        }
+    }
+
+    /// A reader taking 1 ms per 8000-byte packet (8 MB/s) keeps its base window
+    /// over whole blocks: every ACK stays within 64 packets of what it retrieved.
+    #[tokio::test(start_paused = true)]
+    async fn slow_reader_keeps_its_base_window() {
+        let (client_io, mut server_io) = tokio::io::duplex(4 * 1024 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), GROWING);
+        let session = mux.open_session().expect("open sid 0");
+        let _ = read_smp_frame(&mut server_io).await;
+
+        for (seqs, advertised) in [(1..=64, 128), (65..=128, 192)] {
+            write_data_frames(&mut server_io, seqs, 8000).await;
+            for _ in 0..64 {
+                tokio::time::advance(Duration::from_millis(1)).await;
+                session.recv_data().await.unwrap().unwrap();
+            }
+            assert_eq!(drain_acks(&mut server_io).await.last(), Some(&advertised));
+        }
+    }
+
+    /// A reader polling from a thread outside any runtime reads the standard clock.
+    #[tokio::test]
+    async fn reader_outside_a_runtime_grows_its_window() {
+        let (client_io, mut server_io) = tokio::io::duplex(4 * 1024 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), GROWING);
+        let session = mux.open_session().expect("open sid 0");
+        let _ = read_smp_frame(&mut server_io).await;
+        write_data_frames(&mut server_io, 1..=64, 8000).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.recv_queue_len() < 64 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all 64 packets queued");
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..64 {
+                    session.try_recv_data().unwrap().expect("packet queued");
+                }
+            });
+        });
+        assert_eq!(drain_acks(&mut server_io).await.last(), Some(&320));
     }
 
     #[tokio::test]
@@ -1710,7 +1815,11 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let mut driver = SmpDriver::new(Box::new(client_io), Arc::new(SmpShared::new()), cmd_rx);
         // Nothing has been received yet, so every ACK is elided at stamp time.
-        let entry = Arc::new(SmpSessionEntry::new(0, INITIAL_SMP_WINDOW));
+        let entry = Arc::new(SmpSessionEntry::new(
+            0,
+            INITIAL_SMP_WINDOW.into(),
+            Arc::new(SmpRecvGrowthPool::new(0)),
+        ));
         for _ in 0..3 * MAX_FRAMES_PER_POLL {
             cmd_tx
                 .send(SmpDriverCmd::Ack {

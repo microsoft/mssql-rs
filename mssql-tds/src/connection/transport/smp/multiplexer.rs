@@ -17,7 +17,9 @@ use tokio::time::Instant;
 use crate::connection::transport::network_transport::Stream;
 use crate::connection::transport::smp::driver::{SmpDriver, SmpDriverCmd};
 use crate::connection::transport::smp::header::SMP_HEADER_SIZE;
-use crate::connection::transport::smp::session::{SmpSessionCore, SmpSessionState};
+use crate::connection::transport::smp::session::{
+    SmpRecvGrowthPool, SmpRecvWindow, SmpSessionCore, SmpSessionState,
+};
 use crate::core::{CancelHandle, TdsResult};
 use crate::error::{Error, TimeoutErrorType};
 
@@ -57,10 +59,14 @@ impl std::fmt::Debug for SmpSessionEntry {
 }
 
 impl SmpSessionEntry {
-    pub(crate) fn new(sid: u16, recv_window: u32) -> Self {
+    pub(crate) fn new(
+        sid: u16,
+        window: SmpRecvWindow,
+        growth_pool: Arc<SmpRecvGrowthPool>,
+    ) -> Self {
         Self {
             sid,
-            core: Mutex::new(SmpSessionCore::new(sid, recv_window)),
+            core: Mutex::new(SmpSessionCore::new(sid, window, growth_pool)),
             recv_waker: AtomicWaker::new(),
             send_window_notify: Notify::new(),
         }
@@ -229,8 +235,10 @@ pub(crate) struct SmpMultiplexer {
     pub(crate) shared: Arc<SmpShared>,
     pub(crate) cmd_tx: mpsc::UnboundedSender<SmpDriverCmd>,
     runtime_handle: tokio::runtime::Handle,
-    /// Receive window (`WNDW` packets) every session opened here advertises.
-    recv_window: u32,
+    /// Receive window bounds of every session opened here.
+    recv_window: SmpRecvWindow,
+    /// Window growth shared by those sessions.
+    growth_pool: Arc<SmpRecvGrowthPool>,
 }
 
 impl std::fmt::Debug for SmpMultiplexer {
@@ -242,10 +250,16 @@ impl std::fmt::Debug for SmpMultiplexer {
 }
 
 impl SmpMultiplexer {
-    /// Starts the background full-duplex [`SmpDriver`] owning `stream`; sessions
-    /// advertise `recv_window` packets of receive credit (see
-    /// [`SmpSessionCore::new`]). Must be called within an active Tokio runtime.
-    pub(crate) fn start(stream: Box<dyn Stream>, recv_window: u32) -> Arc<Self> {
+    /// Starts the background full-duplex [`SmpDriver`] owning `stream`. Sessions
+    /// advertise `recv_window.base` packets of receive credit and grow towards
+    /// `recv_window.max` while their readers keep up (see [`SmpSessionCore::new`]);
+    /// a plain `u32` is a window that never grows. Must be called within an active
+    /// Tokio runtime.
+    pub(crate) fn start(
+        stream: Box<dyn Stream>,
+        recv_window: impl Into<SmpRecvWindow>,
+    ) -> Arc<Self> {
+        let recv_window = recv_window.into().clamped();
         let runtime_handle = tokio::runtime::Handle::current();
         let shared = Arc::new(SmpShared::new());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -257,6 +271,7 @@ impl SmpMultiplexer {
             cmd_tx,
             runtime_handle,
             recv_window,
+            growth_pool: Arc::new(SmpRecvGrowthPool::new(recv_window.growth_pool_size())),
         })
     }
 
@@ -303,7 +318,11 @@ impl SmpMultiplexer {
             let sid = table.allocate_sid().ok_or_else(|| {
                 Error::UsageError("Exhausted all 65,536 SMP session IDs".to_string())
             })?;
-            let entry = Arc::new(SmpSessionEntry::new(sid, self.recv_window));
+            let entry = Arc::new(SmpSessionEntry::new(
+                sid,
+                self.recv_window,
+                Arc::clone(&self.growth_pool),
+            ));
             table.entries.insert(sid, Arc::clone(&entry));
             entry
         };
@@ -595,7 +614,7 @@ impl SmpSession {
                     .core
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                match core.consume_recv_packet() {
+                match core.consume_recv_packet(Instant::now) {
                     Some(consumed) => consumed,
                     None if self.mux.is_dead() => return Poll::Ready(Err(self.mux.dead_error())),
                     None if matches!(

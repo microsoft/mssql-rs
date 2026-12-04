@@ -30,7 +30,10 @@ use crate::connection::tds_client::{
 };
 use crate::connection::transport::any_transport::AnyTransport;
 use crate::connection::transport::network_transport::{NetworkTransport, SmpTransportTemplate};
-use crate::connection::transport::smp::{INITIAL_SMP_WINDOW, MAX_SMP_RECV_WINDOW, SmpMultiplexer};
+use crate::connection::transport::smp::{
+    INITIAL_SMP_WINDOW, MAX_GROWN_SMP_RECV_WINDOW, MAX_SMP_RECV_WINDOW, SmpMultiplexer,
+    SmpRecvWindow,
+};
 use crate::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use crate::core::{CancelHandle, TdsResult, Version};
 use crate::datatypes::column_values::ColumnValues;
@@ -59,22 +62,31 @@ const DIRTY_DROP_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// First SQL Server major version (2017) verified to honor an `[MC-SMP]` receive
-/// window wider than the four packets of `MC-SMP 3.1.3.1`; see
+/// window wider than the four packets of `MC-SMP 3.1.3.1`, up to 1024 packets; see
 /// `docs/protocols/spec-ambiguities.md`.
 const MIN_SERVER_MAJOR_FOR_WIDE_SMP_WINDOW: u8 = 14;
 
-/// Bytes of receive credit each MARS session aims to keep in flight.
+/// Bytes of receive credit each MARS session starts with.
 const MARS_RECV_WINDOW_BYTES: u32 = 512 * 1024;
 
-/// `[MC-SMP]` receive window, in packets, advertised by every MARS session of a
+/// Bytes of receive credit a MARS session grows to while its reader keeps up.
+const MARS_MAX_RECV_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
+
+/// `[MC-SMP]` receive window bounds, in packets, of every MARS session of a
 /// connection with the given negotiated packet size and LOGINACK server version.
 ///
-/// Servers that are not verified to honor a wider window keep the spec default.
-pub(crate) fn mars_recv_window(packet_size: u32, server_version: Option<Version>) -> u32 {
-    if server_version.is_some_and(|v| v.major >= MIN_SERVER_MAJOR_FOR_WIDE_SMP_WINDOW) {
-        (MARS_RECV_WINDOW_BYTES / packet_size.max(1)).clamp(INITIAL_SMP_WINDOW, MAX_SMP_RECV_WINDOW)
-    } else {
-        INITIAL_SMP_WINDOW
+/// Servers that are not verified to honor a wider window keep the spec default
+/// and never grow.
+pub(crate) fn mars_recv_window(packet_size: u32, server_version: Option<Version>) -> SmpRecvWindow {
+    if !server_version.is_some_and(|v| v.major >= MIN_SERVER_MAJOR_FOR_WIDE_SMP_WINDOW) {
+        return INITIAL_SMP_WINDOW.into();
+    }
+    let packet_size = packet_size.max(1);
+    let base =
+        (MARS_RECV_WINDOW_BYTES / packet_size).clamp(INITIAL_SMP_WINDOW, MAX_SMP_RECV_WINDOW);
+    SmpRecvWindow {
+        base,
+        max: (MARS_MAX_RECV_WINDOW_BYTES / packet_size).clamp(base, MAX_GROWN_SMP_RECV_WINDOW),
     }
 }
 
@@ -2791,15 +2803,23 @@ mod tests {
     #[test]
     fn recv_window_targets_bytes_only_on_verified_servers() {
         let v = |major| Some(Version::new(major, 0, 0, 0));
-        // Unverified or unknown servers keep the MC-SMP 3.1.3.1 default.
-        assert_eq!(mars_recv_window(8000, None), INITIAL_SMP_WINDOW);
-        assert_eq!(mars_recv_window(8000, v(13)), INITIAL_SMP_WINDOW);
-        // SQL Server 2017+: about 512 KiB in flight, clamped to 4..=64 packets.
-        assert_eq!(mars_recv_window(8000, v(14)), 64);
-        assert_eq!(mars_recv_window(16_384, v(17)), 32);
-        assert_eq!(mars_recv_window(32_767, v(16)), 16);
-        assert_eq!(mars_recv_window(512, v(16)), MAX_SMP_RECV_WINDOW);
-        assert_eq!(mars_recv_window(0, v(16)), MAX_SMP_RECV_WINDOW);
+        let window = |base, max| SmpRecvWindow { base, max };
+        // Unverified or unknown servers keep the MC-SMP 3.1.3.1 default and never grow.
+        assert_eq!(mars_recv_window(8000, None), window(4, 4));
+        assert_eq!(mars_recv_window(8000, v(13)), window(4, 4));
+        // SQL Server 2017+: about 512 KiB of credit, growing to about 8 MiB, clamped
+        // to 4..=64 and 1024 packets.
+        assert_eq!(mars_recv_window(8000, v(14)), window(64, 1024));
+        assert_eq!(mars_recv_window(16_384, v(17)), window(32, 512));
+        assert_eq!(mars_recv_window(32_767, v(16)), window(16, 256));
+        assert_eq!(
+            mars_recv_window(512, v(16)),
+            window(MAX_SMP_RECV_WINDOW, MAX_GROWN_SMP_RECV_WINDOW)
+        );
+        assert_eq!(
+            mars_recv_window(0, v(16)),
+            window(MAX_SMP_RECV_WINDOW, MAX_GROWN_SMP_RECV_WINDOW)
+        );
     }
 
     #[test]
