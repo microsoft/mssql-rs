@@ -6,3 +6,11 @@ path = "junit.xml"
 
 [profile.pool-sql.junit]
 path = "junit.xml"
+
+# SQL-auth pool-key contracts run after the `ci` suites in the same build jobs;
+# a separate profile keeps their JUnit file from overwriting those results.
+[profile.pool-key]
+retries = 5
+
+[profile.pool-key.junit]
+path = "junit.xml"

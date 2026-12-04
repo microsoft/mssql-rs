@@ -3,6 +3,7 @@
 
 """Run native key contracts against the active Python consumer installation."""
 
+import argparse
 import importlib.metadata
 import os
 from pathlib import Path
@@ -18,7 +19,15 @@ TEST_FILTER = (
 )
 
 
-def main():
+def main(argv=()):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--llvm-cov",
+        action="store_true",
+        help="run under cargo llvm-cov to reuse an instrumented build and add coverage",
+    )
+    args = parser.parse_args(argv)
+
     import mssql_python
 
     print(
@@ -57,19 +66,20 @@ def main():
         env=env,
         check=True,
     )
+    nextest = (
+        ["cargo", "llvm-cov", "nextest", "--no-report"]
+        if args.llvm_cov
+        else ["cargo", "nextest", "run"]
+    )
     subprocess.run(
         [
-            "cargo",
-            "nextest",
-            "run",
-            "--config-file",
-            str(ROOT / ".config" / "nextest.toml"),
+            *nextest,
             "--manifest-path",
             str(manifest),
             "--frozen",
             "--lib",
             "--profile",
-            "ci",
+            "pool-key",
             "--run-ignored",
             "all",
             "-E",
@@ -83,4 +93,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

@@ -268,6 +268,7 @@ def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
         "DB_PORT": "1433",
         "DB_USERNAME": "sa",
         "TRUST_SERVER_CERTIFICATE": "true",
+        "PYO3_PYTHON": "$(POOL_KEY_PYTHON)",
     }
     publish = next(
         step for step in steps

@@ -52,9 +52,9 @@ def test_runner_uses_active_consumer_and_runs_ignored_parser_contract(
         assert kwargs["env"]["PYO3_PYTHON"] == sys.executable
     args, kwargs = calls[-1]
     assert args[:3] == ["cargo", "nextest", "run"]
-    assert args[args.index("--config-file") + 1] == str(root / ".config" / "nextest.toml")
+    assert "--config-file" not in args
     assert args[args.index("--run-ignored") + 1] == "all"
-    assert args[args.index("--profile") + 1] == "ci"
+    assert args[args.index("--profile") + 1] == "pool-key"
     assert "test(connection_key::)" in args[args.index("-E") + 1]
     assert "not test(emit_process_key_digest)" in args[args.index("-E") + 1]
     assert "--frozen" in args
@@ -66,6 +66,17 @@ def test_runner_uses_active_consumer_and_runs_ignored_parser_contract(
     assert all(entry in paths for entry in sys.path if entry)
     if existing_lock:
         assert lock.read_text(encoding="utf-8") == "existing lock"
+
+
+def test_runner_llvm_cov_mode_reuses_instrumented_build(configured_runner, monkeypatch):
+    root, _ = configured_runner
+    (root / "mssql-py-core").mkdir()
+    (root / "mssql-py-core" / "Cargo.lock").write_text("", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(runner.subprocess, "run", lambda args, **kw: calls.append(args))
+    runner.main(["--llvm-cov"])
+    assert calls[-1][:4] == ["cargo", "llvm-cov", "nextest", "--no-report"]
+    assert calls[-1][calls[-1].index("--profile") + 1] == "pool-key"
 
 
 @pytest.mark.parametrize(
@@ -168,32 +179,83 @@ def test_windows_runner_preserves_existing_platform_environment(configured_runne
     assert all(call["env"]["MACOSX_DEPLOYMENT_TARGET"] == "26.0" for call in calls)
 
 
-def test_key_contract_ci_covers_three_platforms_without_changing_sql_jobs():
+def _steps(node):
+    if isinstance(node, list):
+        for item in node:
+            yield from _steps(item)
+    elif isinstance(node, dict):
+        if any(key in node for key in ("script", "pwsh", "bash", "task")):
+            yield node
+        for value in node.values():
+            yield from _steps(value)
+
+
+def _template_steps(name):
+    path = ROOT / ".pipeline" / "templates" / name
+    return list(_steps(yaml.safe_load(path.read_text(encoding="utf-8"))))
+
+
+def test_key_contracts_run_in_existing_build_jobs_on_pr_and_ci():
     stages = yaml.safe_load(
         (ROOT / ".pipeline" / "templates" / "validation-stages.yml").read_text(encoding="utf-8")
     )["stages"]
     stage = next(item for item in stages if item.get("stage") == "Build_mssql_python")
-    job = next(item for item in stage["jobs"] if item.get("job") == "Test_SQL_Pool_Keys")
-    assert set(job["strategy"]["matrix"]) == {"Windows", "Linux", "MacOS"}
-    assert "condition" not in job
-    assert "continueOnError" not in job
-    assert {leg["poolKeyImage"] for leg in job["strategy"]["matrix"].values()} == {
-        "windows-latest",
-        "ubuntu-latest",
-        "macOS-latest",
-    }
-    commands = [step["script"] for step in job["steps"] if "script" in step]
-    rust_path = next(step["pwsh"] for step in job["steps"] if "pwsh" in step)
-    assert "$env:CARGO_HOME" in rust_path
-    assert "##vso[task.prependpath]" in rust_path
-    assert "python .pipeline/scripts/run-sql-pool-keys.py" in commands
-    assert any("requirements-pool-key.txt" in command for command in commands)
+    assert all(item.get("job") != "Test_SQL_Pool_Keys" for item in stage["jobs"])
+    assert any(item.get("job") == "Build_mssql_python_MacOS" for item in stage["jobs"])
+
+    steps = _template_steps("build-template.yml")
+    run = next(s for s in steps if "run-sql-pool-keys.py" in str(s.get("script")))
+    assert run["script"].startswith("$(POOL_KEY_PYTHON) ")
+    assert run["condition"] == "succeeded()"
+    installs = [
+        s for s in steps if "requirements-pool-key.txt" in str(s.get("pwsh") or s.get("script"))
+    ]
+    assert len(installs) == 2
+    pool = next(s for s in steps if "--profile pool-sql" in str(s.get("script")))
+    assert pool["env"]["PYO3_PYTHON"] == "$(POOL_KEY_PYTHON)"
+
+    container = _template_steps("build-template-container.yml")
+    ci_run = next(s for s in container if "--pool-key-only" in str(s.get("script")))
+    assert "ne(variables['Build.Reason'], 'PullRequest')" in ci_run["condition"]
+    script = (ROOT / ".pipeline" / "scripts" / "containerized-pycore-rust-test.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "run-sql-pool-keys.py --llvm-cov" in script
+    assert script.index("run-sql-pool-keys.py --llvm-cov") < script.index("cargo llvm-cov report")
+
+    for publications in (steps, container):
+        publication = next(
+            s
+            for s in publications
+            if s.get("task") == "PublishTestResults@2"
+            and "pool-key" in s["inputs"]["testResultsFiles"]
+        )
+        assert "PullRequest" not in publication["condition"]
+        assert publication["inputs"]["failTaskOnFailedTests"] is True
+        assert publication["inputs"]["failTaskOnMissingResultsFile"] is True
+
     requirements = ROOT / "mssql-py-core" / "tests" / "requirements-pool-key.txt"
     assert "mssql-python>=1.18.0" in requirements.read_text(encoding="utf-8").splitlines()
-    publication = next(step for step in job["steps"] if step.get("task") == "PublishTestResults@2")
-    assert publication["inputs"]["failTaskOnFailedTests"] is True
-    assert publication["inputs"]["failTaskOnMissingResultsFile"] is True
-    assert any(item.get("job") == "Build_mssql_python_MacOS" for item in stage["jobs"])
+
+
+def _jobs(node):
+    if isinstance(node, dict):
+        if "job" in node:
+            yield node
+        for value in node.values():
+            yield from _jobs(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _jobs(item)
+
+
+def test_hosted_azure_pipelines_pool_is_reserved_for_macos():
+    for path in ("templates/validation-stages.yml", "validation-pipeline-ci.yml"):
+        document = yaml.safe_load((ROOT / ".pipeline" / path).read_text(encoding="utf-8"))
+        for job in _jobs(document):
+            pool = job.get("pool")
+            if isinstance(pool, dict) and pool.get("name") == "Azure Pipelines":
+                assert str(pool.get("vmImage", "")).startswith("macOS"), (path, job["job"])
 
 
 def test_runner_suite_is_selected_by_ci():
