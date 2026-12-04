@@ -52,12 +52,14 @@ pub const DNS: &str = "dns";
 pub const TCP: &str = "tcp";
 
 /// The SQL Server Browser lookup of a named instance. Fields: [`SERVER`],
-/// [`INSTANCE`], [`ADDRESSES`] once the server is resolved; on success
-/// [`PORT`] and/or [`PIPE`], what the Browser listed for the instance; on
-/// failure [`RESULT`], a stable code: `nameResolutionFailed`, `noAddresses`,
-/// `socketFailed`, `sendFailed`, `receiveFailed`, `noAnswer`, `timedOut`,
-/// `invalidResponse`, or [`NO_ENDPOINT`]; and [`OS_ERROR`] and [`ERROR`]
-/// when there are.
+/// [`INSTANCE`], [`ADDRESSES`] once the server is resolved; [`REQUEST`] when
+/// the Browser is asked for something other than the instance's endpoints;
+/// on success [`PORT`] and/or [`PIPE`], what the Browser listed for the
+/// instance (with [`REQUEST_DAC`], [`PORT`] is the dedicated administrator
+/// connection's); on failure [`RESULT`], a stable code:
+/// `nameResolutionFailed`, `noAddresses`, `socketFailed`, `sendFailed`,
+/// `receiveFailed`, `noAnswer`, `timedOut`, `invalidResponse`, or
+/// [`NO_ENDPOINT`]; and [`OS_ERROR`] and [`ERROR`] when there are.
 pub const INSTANCE_LOOKUP: &str = "instance_lookup";
 
 /// Opening a named pipe, the pipe shared memory uses, or a LocalDB
@@ -66,8 +68,10 @@ pub const INSTANCE_LOOKUP: &str = "instance_lookup";
 /// failure [`OS_ERROR`] and [`ERROR`].
 pub const PIPE: &str = "pipe";
 
-/// The PRELOGIN exchange. Fields: [`ENCRYPTION`], what was negotiated; on
-/// failure [`OS_ERROR`] and [`ERROR`].
+/// The PRELOGIN exchange. Fields: [`ENCRYPTION`], what was negotiated;
+/// [`FED_AUTH_REQUIRED`], the server's answer to whether federated
+/// authentication (Microsoft Entra) is required; on failure [`OS_ERROR`] and
+/// [`ERROR`].
 pub const PRELOGIN: &str = "prelogin";
 
 /// The TLS handshake. On failure: [`OS_ERROR`] and [`ERROR`]. On macOS, a
@@ -77,7 +81,9 @@ pub const TLS: &str = "tls";
 
 /// LOGIN7 and the server's response, up to a successful login. Fields:
 /// [`REDIRECTED`] when the server routed the login elsewhere; [`SPN`] with
-/// integrated authentication; on failure [`OS_ERROR`] and [`ERROR`].
+/// integrated authentication; [`AUTHENTICATION`] when the client chose how an
+/// `ActiveDirectoryIntegrated` login authenticates; on failure [`OS_ERROR`]
+/// and [`ERROR`].
 pub const LOGIN: &str = "login";
 
 /// The field the login stage records, as `true`, when the server ended the
@@ -111,6 +117,17 @@ pub const PIPE_PATH: &str = "pipe";
 pub const KIND: &str = "kind";
 /// The negotiated encryption.
 pub const ENCRYPTION: &str = "encryption";
+/// `true` when the server's pre-login answer requires federated
+/// authentication (Microsoft Entra).
+pub const FED_AUTH_REQUIRED: &str = "fed_auth_required";
+/// How an `ActiveDirectoryIntegrated` login authenticated when the client
+/// chose, as the ODBC driver does: [`AUTHENTICATION_SSPI`] or
+/// [`AUTHENTICATION_ENTRA`].
+pub const AUTHENTICATION: &str = "authentication";
+/// [`AUTHENTICATION`] of a login made with SSPI (Kerberos off Windows).
+pub const AUTHENTICATION_SSPI: &str = "sspi";
+/// [`AUTHENTICATION`] of a login made with Microsoft Entra.
+pub const AUTHENTICATION_ENTRA: &str = "entra";
 /// The SPN integrated authentication requested, in the form the platform
 /// takes (SSPI's `service/host:port`, GSSAPI's `service@host`).
 pub const SPN: &str = "spn";
@@ -134,6 +151,13 @@ pub const RESOLVER_IO_KIND: &str = "resolver_io_kind";
 pub const RESOLVER_ERROR: &str = "resolver_error";
 /// The stable code of a failed instance lookup.
 pub const RESULT: &str = "result";
+/// What an [`INSTANCE_LOOKUP`] asked SQL Server Browser for, when not the
+/// instance's endpoints: [`REQUEST_DAC`].
+pub const REQUEST: &str = "request";
+
+/// [`REQUEST`] for a named instance's dedicated administrator connection
+/// port (SSRP's CLNT_UCAST_DAC).
+pub const REQUEST_DAC: &str = "dac";
 
 /// [`KIND`] of a named pipe given or found.
 pub const KIND_NAMED_PIPE: &str = "namedPipe";

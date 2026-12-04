@@ -30,6 +30,44 @@ validation until connect; a successful cached set is not driver acceptance.
 [shared connection policy and migration guide](../../mssql-tds/docs/connection-behavior.md#connection-policy-and-migration)
 for the full precedence and applicability rules.
 
+## JSON feature negotiation
+
+ODBC connections advertise JSON feature version 1 in LOGIN7. A server
+acknowledgement of version 1 enables the capability; version 0 or an omitted
+acknowledgement leaves it disabled without failing the connection. Invalid
+acknowledgement lengths or versions fail login through the existing `08001`
+connection diagnostic path.
+
+The native driver's `feature/JsonFeature` test suite rejects version 0 and
+expects `HY000` for malformed acknowledgement payloads. This negotiation slice
+preserves the existing Rust disabled-version and login-diagnostic behavior;
+it does not establish full native negotiation parity. Those differences remain
+follow-up work under
+[the JSON capability task](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50718).
+
+The negotiated value belongs to the TDS client's current physical session,
+not an independently cached ODBC flag. A new login after routing, reconnect,
+or session recovery supplies a fresh value. A connection-pool reset does not
+renegotiate it. Connection tracing includes `json_version`.
+
+Native JSON result columns report `SQL_SS_JSON` (`-157`) with type name `json`,
+unlimited length (`0`), quoted literals, and `SQL_PRED_NONE` searchability.
+`SQLGetDescFieldW` returns `SQL_DESC_CASE_SENSITIVE` as false in a four-byte
+`SQLINTEGER`, with an output length of `4`.
+`SQL_C_DEFAULT` resolves to `SQL_C_WCHAR` at both supported ODBC versions.
+`SQLGetData` and bound fetch accept narrow text, wide text, and raw UTF-8 binary
+delivery, including PLP chunking and NULL indicators; other C targets report
+`07006` without consuming the row or value, including before fetch, after the
+value is consumed, or after advancing to a later column. A native JSON result
+without a current-session JSON acknowledgement reports `08S01` and retires the
+physical connection, so its unread response cannot contaminate another request.
+`SQL_ATTR_CONNECTION_DEAD` then reports `SQL_CD_TRUE`, and subsequent execution
+also reports `08S01`.
+
+JSON-specific parameter bindings are separate from result support. Native
+parity testing requires a JSON-enabled msodbcsql build and a JSON-capable server;
+the installed retail ODBC18 driver is not a substitute for that build.
+
 ## Connection-operation timeouts
 
 `SQL_ATTR_CONNECTION_TIMEOUT` bounds connection-scoped network requests,
@@ -70,9 +108,19 @@ parameters remain, subsequent PLP values stream normally. Validation that
 depends on the completed value can occur during `SQLPutData` or when
 `SQLParamData` closes the parameter rather than at bind time.
 
-TVP DAE cells are buffered until the complete table can be sent. Row-control
-staging grows with supplied batches rather than the bound row capacity; the
-collected table still requires memory proportional to its actual contents.
+TVP rows supplied at execution stream into the open request: bound cells are
+written as each batch is supplied, an `SQL_DATA_AT_EXEC` cell of an unbounded
+`varchar(max)`, `nvarchar(max)`, or `varbinary(max)` column (same-family C type)
+streams its chunks, and any other DAE cell is collected for that cell only and
+then written. For a table supplied in batches, the driver keeps only the current
+batch's row-control and cell tokens, so its memory follows the batch size rather
+than the table size. An error after rows have been sent withdraws the request;
+SQL Server never executes a partial table.
+
+The ordering rule above applies to tables too: a TVP before a buffered scalar
+DAE parameter is collected whole and sent with the deferred execute. So is a TVP
+whose type name or column metadata cannot be resolved at execute time; its
+diagnostic is reported when the table is materialized.
 
 See [Data-at-Execution Streaming](data-at-execution-streaming.md) for the call
 sequence, examples, and supported conversions.
@@ -200,6 +248,15 @@ unpadded month/day/time fields, and times without seconds. See
 for grammar and reference-driver measurements.
 
 ## Fetch buffering
+
+`SQL_ATTR_MAX_LENGTH` limits the bytes SQL Server sends for large character
+and binary values, before conversion to the requested C type. Zero (the
+default) means unlimited; nonzero values outside 8000–2147483647 are clamped
+with `01S02`. On a connection handle, the setter updates existing statements
+and the default for new ones. Before execution, the driver sends `SET TEXTSIZE`
+only if the executing statement's limit differs from the last one it applied.
+Reaching that server limit does not post `01004`; truncating the resulting
+value to fit an application buffer still does. XML is not limited by TEXTSIZE.
 
 Fetch reuses binding storage between calls while honoring descriptor changes on
 the next fetch. The connection retains one heap-allocated protocol client to

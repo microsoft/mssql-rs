@@ -201,6 +201,45 @@ def test_rust_coverage_publishes_only_cobertura():
         assert "--cobertura" in content, path
 
 
+@pytest.mark.skipif(_BASH is None, reason="needs Bash")
+@pytest.mark.parametrize("fetch_exit", [0, 1])
+def test_container_tests_fetch_locked_dependencies_before_frozen_run(tmp_path, fetch_exit):
+    script = (_ROOT / ".pipeline" / "scripts" / "containerized-test.sh").read_text(
+        encoding="utf-8"
+    )
+    script = script.replace("source ~/.cargo/env", ":")
+    script = script.replace("update-ca-certificates", ":")
+    script = script.replace("/workspace/scripts/generate_mock_tds_server_certs.sh", ":")
+    script = script.replace("/workspace", ".")
+    (tmp_path / "run.sh").write_text(
+        f"""cargo() {{
+    printf '%s\\n' "$*" >> calls
+    if [ "$1" = fetch ]; then
+        [ "$*" = "fetch --locked" ] || return 90
+        [ {fetch_exit} -eq 0 ] || return {fetch_exit}
+        touch fetched
+    elif [ "$2" = nextest ]; then
+        [ -f fetched ] || return 91
+        case " $* " in *" --frozen "*) ;; *) return 92 ;; esac
+    fi
+}}
+{script}""",
+        encoding="utf-8", newline="\n",
+    )
+    result = subprocess.run(
+        [_BASH, "run.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == fetch_exit, result.stdout + result.stderr
+    calls = (tmp_path / "calls").read_text(encoding="utf-8").splitlines()
+    assert calls[0] == "fetch --locked"
+    if fetch_exit:
+        assert calls == ["fetch --locked"]
+    else:
+        assert len(calls) == 3
+        assert calls[1].startswith("llvm-cov nextest ")
+        assert calls[2].startswith("llvm-cov report ")
+
+
 def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
     steps = next(
         step["${{ if eq(parameters.enableTests, true) }}"]
@@ -210,14 +249,17 @@ def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
     run = next(
         step for step in steps
         if isinstance(step, dict)
-        and step.get("displayName") == "Run pool contracts and live SQL tests (mssql-py-core)"
+        and step.get("displayName") == "Run pool contracts, stack regression and live SQL tests (mssql-py-core)"
     )
     assert steps.index(run) > steps.index("${{ parameters.beforeTestSteps }}")
     command = run["script"]
     assert command.startswith("cargo fetch && cargo nextest run --frozen ")
     assert '--lib -E "test(pool::)" --profile ci' in command
     assert " && cargo nextest run " in command
-    assert '--test pool_sql -E "test(live_)" --run-ignored only --profile pool-sql' in command
+    assert (
+        '--test pool_sql -E "test(live_) | test(mock_recovery_keeps)" '
+        '--run-ignored all --profile pool-sql'
+    ) in command
     assert run["workingDirectory"] == "$(Build.SourcesDirectory)/mssql-py-core"
     assert run["condition"] == _PR
     assert run["env"] == {
@@ -2307,12 +2349,13 @@ def test_non_windows_format_installs_rustfmt_first():
 
 
 def test_macos_builds_set_a_supported_deployment_target():
-    steps = load_template("build-template.yml")["steps"]
-    group = next(step for step in steps if "${{ if eq(parameters.osType, 'MacOS') }}" in step)
-    setup = group["${{ if eq(parameters.osType, 'MacOS') }}"][0]
-    assert setup["displayName"] == "Set macOS deployment target"
-    assert "${MACOSX_DEPLOYMENT_TARGET:-10.15}" in setup["bash"]
-    assert "task.setvariable variable=MACOSX_DEPLOYMENT_TARGET" in setup["bash"]
+    for template in ("build-template.yml", "native-json-parity-unix-template.yml"):
+        steps = load_template(template)["steps"]
+        group = next(step for step in steps if "${{ if eq(parameters.osType, 'MacOS') }}" in step)
+        setup = group["${{ if eq(parameters.osType, 'MacOS') }}"][0]
+        assert setup["displayName"] == "Set macOS deployment target"
+        assert "${MACOSX_DEPLOYMENT_TARGET:-10.15}" in setup["bash"]
+        assert "task.setvariable variable=MACOSX_DEPLOYMENT_TARGET" in setup["bash"]
     odbc = load_template("build-odbc-macos-template.yml")["steps"]
     build = next(step for step in odbc if "cargo build" in step.get("script", ""))
     assert build["script"].index("export MACOSX_DEPLOYMENT_TARGET") < build["script"].index("cargo build")

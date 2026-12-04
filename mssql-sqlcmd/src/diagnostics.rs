@@ -86,6 +86,12 @@ pub enum Authentication {
     /// A Microsoft Entra access token that sqlcmd reads from `file`, the `-P`
     /// value (`-G -P` without `-U`).
     EntraAccessToken { file: String },
+    /// Microsoft Entra integrated authentication (`-G` without `-U` or `-P`,
+    /// `ActiveDirectoryIntegrated`): Microsoft Entra when the server's
+    /// pre-login answer requires it on an encrypted connection, Windows
+    /// authentication (Kerberos off Windows) otherwise, as the ODBC driver
+    /// decides.
+    EntraIntegrated,
 }
 
 fn own_connection_succeeded_skip() -> Skip {
@@ -112,6 +118,7 @@ impl std::fmt::Debug for Authentication {
             Authentication::EntraAccessToken { .. } => {
                 f.debug_struct("EntraAccessToken").finish_non_exhaustive()
             }
+            Authentication::EntraIntegrated => f.write_str("EntraIntegrated"),
         }
     }
 }
@@ -123,6 +130,7 @@ impl Authentication {
             Authentication::Integrated => "Integrated",
             Authentication::EntraPassword { .. } => "ActiveDirectoryPassword",
             Authentication::EntraAccessToken { .. } => "ActiveDirectoryAccessToken",
+            Authentication::EntraIntegrated => "ActiveDirectoryIntegrated",
         }
     }
 
@@ -139,7 +147,9 @@ impl Authentication {
     pub fn is_entra(&self) -> bool {
         matches!(
             self,
-            Authentication::EntraPassword { .. } | Authentication::EntraAccessToken { .. }
+            Authentication::EntraPassword { .. }
+                | Authentication::EntraAccessToken { .. }
+                | Authentication::EntraIntegrated
         )
     }
 
@@ -150,6 +160,69 @@ impl Authentication {
         {
             *password = String::new();
         }
+    }
+}
+
+/// How an `ActiveDirectoryIntegrated` login authenticated, as the ODBC driver
+/// decides it from the server's pre-login answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntegratedChoice {
+    /// Microsoft Entra: the server required it on an encrypted connection.
+    Entra,
+    /// Windows authentication (SSPI), Kerberos off Windows.
+    Sspi,
+}
+
+impl IntegratedChoice {
+    /// As the report's `authenticationUsed` names it.
+    fn name(self) -> &'static str {
+        match self {
+            IntegratedChoice::Entra => "entra",
+            IntegratedChoice::Sspi if cfg!(windows) => "windows",
+            IntegratedChoice::Sspi => "kerberos",
+        }
+    }
+
+    /// The choice a login stage of the diagnostic client recorded, when it
+    /// made one.
+    fn recorded(step: &Step) -> Option<Self> {
+        match step.detail(connect_stage::AUTHENTICATION)? {
+            connect_stage::AUTHENTICATION_ENTRA => Some(IntegratedChoice::Entra),
+            connect_stage::AUTHENTICATION_SSPI => Some(IntegratedChoice::Sspi),
+            _ => None,
+        }
+    }
+}
+
+const ENTRA_DOMAIN: &str = "security.authentication.entra";
+const INTEGRATED_DOMAIN: &str = if cfg!(windows) {
+    "security.authentication.windows"
+} else {
+    "security.authentication.kerberos"
+};
+
+/// The areas a login failure of `authentication` can be in: one, unless an
+/// `ActiveDirectoryIntegrated` login's `choice` between Microsoft Entra and
+/// SSPI is not known.
+fn authentication_domains(
+    authentication: &Authentication,
+    choice: Option<IntegratedChoice>,
+) -> &'static [&'static str] {
+    match (authentication, choice) {
+        (Authentication::SqlPassword { .. }, _) => &["security.authentication.sql"],
+        (Authentication::Integrated, _)
+        | (Authentication::EntraIntegrated, Some(IntegratedChoice::Sspi)) => &[INTEGRATED_DOMAIN],
+        (Authentication::EntraPassword { .. } | Authentication::EntraAccessToken { .. }, _)
+        | (Authentication::EntraIntegrated, Some(IntegratedChoice::Entra)) => &[ENTRA_DOMAIN],
+        (Authentication::EntraIntegrated, None) => &[ENTRA_DOMAIN, INTEGRATED_DOMAIN],
+    }
+}
+
+/// The area `domains` name: the one, or undetermined between them.
+fn domain_of(domains: &[&'static str]) -> Domain {
+    match *domains {
+        [one] => Domain::specific(one),
+        _ => Domain::undetermined(domains),
     }
 }
 
@@ -455,7 +528,7 @@ impl Request {
 /// The version of the diagnostic coverage matrix this implementation follows
 /// (`docs/diagnose-coverage.md`): which phases are checked, with which signals,
 /// and which coverage states each can report.
-pub const COVERAGE_MATRIX_VERSION: &str = "1.5";
+pub const COVERAGE_MATRIX_VERSION: &str = "1.6";
 
 /// The link to driver-tracing guidance for `sqlcmd diagnose`, given when the
 /// client's own evidence cannot explain a failure. It is a Microsoft FWLink so
@@ -846,6 +919,11 @@ pub(crate) const REQUIRES: &str = "requires";
 /// [REQUIRES] on instance resolution when SQL Server Browser gave a named
 /// instance no usable port: an explicit `host,port`.
 pub(crate) const REQUIRES_EXPLICIT_PORT: &str = "explicitPort";
+/// The field of instance resolution that names the request SQL Server Browser
+/// was sent when it was not the instance request: `dac`, for a dedicated
+/// administrator connection's port. Without an `instance` field it is a
+/// default instance's, asked once port 1434 did not connect.
+pub(crate) const BROWSER_REQUEST: &str = "browserRequest";
 
 impl Skip {
     fn not_applicable(
@@ -1570,13 +1648,22 @@ fn run_until(request: Request, canceled: &dyn Fn() -> bool) -> Report {
 /// [`run_until`], parsing the server as the client does on Windows
 /// (`windows`) or elsewhere, so tests check either platform's.
 fn run_until_on(request: Request, canceled: &dyn Fn() -> bool, windows: bool) -> Report {
+    run_prepared(request, canceled, |diagnosis| diagnosis.windows = windows)
+}
+
+/// [`run_until`], with the diagnosis `prepare`d first.
+fn run_prepared(
+    request: Request,
+    canceled: &dyn Fn() -> bool,
+    prepare: impl FnOnce(&mut Diagnosis),
+) -> Report {
     let start_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0);
     let start = Instant::now();
     let mut diagnosis = Diagnosis::new(request);
-    diagnosis.windows = windows;
+    prepare(&mut diagnosis);
 
     if let Some(reason) = diagnosis.request.invalid.clone() {
         diagnosis.finding(
@@ -1655,6 +1742,10 @@ struct Diagnosis {
     /// How the client's Kerberos ticket cache is looked for: None on
     /// Windows, which keeps tickets in the logon session; tests set either.
     ticket_cache: Option<fn() -> (&'static str, String)>,
+    /// The SSPI/GSSAPI context the diagnostic client logs in with: None for
+    /// the platform's; tests set their own.
+    security_context_provider:
+        Option<std::sync::Arc<dyn mssql_tds::security::SecurityContextProvider>>,
     recorder: StageRecorder,
     target: Option<Target>,
     checks: Vec<Check>,
@@ -1679,6 +1770,9 @@ struct Diagnosis {
     /// Whether the server asked for a Microsoft Entra token that a credential
     /// provider would acquire, which diagnose does not.
     token_request: entra::TokenRequest,
+    /// How an `ActiveDirectoryIntegrated` login authenticated
+    /// ([`Authentication::EntraIntegrated`]), once the evidence shows it.
+    integrated_choice: Option<IntegratedChoice>,
     limitations: Vec<LocalizedText>,
     status: ExecutionStatus,
     /// The server the diagnostic client connects to: as sqlcmd gives it to
@@ -1836,6 +1930,7 @@ impl Diagnosis {
             request,
             windows: cfg!(windows),
             ticket_cache: (!cfg!(windows)).then_some(kerberos_ticket_cache as fn() -> _),
+            security_context_provider: None,
             recorder: StageRecorder::new(),
             target: None,
             checks: Vec::new(),
@@ -1848,6 +1943,7 @@ impl Diagnosis {
             own_failure: None,
             access_token: None,
             token_request: entra::TokenRequest::default(),
+            integrated_choice: None,
             limitations: Vec::new(),
             status: ExecutionStatus::Completed,
             client_server: String::new(),
@@ -1930,8 +2026,7 @@ impl Diagnosis {
 
     /// Reads the checks from the stages the client recorded before a cancel,
     /// when the connection attempt had started and no check past the
-    /// connection input was made from it yet. A named instance's DAC keeps
-    /// the name resolution the lookup finished; its port stays unchecked.
+    /// connection input was made from it yet.
     async fn observe_so_far(&mut self, steps: Vec<Step>) {
         let Some(target) = self.target.clone() else {
             return;
@@ -1942,10 +2037,6 @@ impl Diagnosis {
             return;
         }
         if steps.is_empty() {
-            return;
-        }
-        if target.protocol == Protocol::Admin && target.instance.is_some() {
-            self.dac_lookup(&target, &steps);
             return;
         }
         Box::pin(self.observe(&target, steps, &Ended::Canceled, 0, None, None)).await;
@@ -2025,9 +2116,6 @@ impl Diagnosis {
         if !self.wants(Depth::EndpointResolution) {
             return;
         }
-        // A named instance's DAC port comes from SQL Server Browser's DAC
-        // request, which the client does not make: only the name is checked.
-        let dac_lookup = target.protocol == Protocol::Admin && target.instance.is_some();
         // sqlcmd's own driver connection, which decides the connection attempt.
         let driver = self
             .request
@@ -2035,7 +2123,6 @@ impl Diagnosis {
             .clone()
             .filter(|_| self.wants(Depth::ConnectionAttempt));
         let stop_after = match self.request.depth {
-            _ if dac_lookup => Some(DiagnosticStop::Resolution),
             Depth::ConnectionInput | Depth::EndpointResolution => Some(DiagnosticStop::Resolution),
             Depth::NetworkReachability => Some(DiagnosticStop::Transport),
             // sqlcmd's own driver makes the connection attempt: the
@@ -2065,17 +2152,6 @@ impl Diagnosis {
         let attempt_ms = millis(started);
         let (client, ended) = self.attempt_ended(attempt);
         let steps = self.recorder.steps();
-        if dac_lookup {
-            self.dac_lookup(&target, &steps);
-            if let Some(mut client) = client {
-                let _ = client.close_connection().await;
-            }
-            if let Some(driver) = driver {
-                self.prepare_driver_checks();
-                Box::pin(self.driver_attempt(driver, &target, None)).await;
-            }
-            return;
-        }
         Box::pin(self.observe(&target, steps, &ended, attempt_ms, client.as_ref(), driver)).await;
         match client {
             Some(mut client) => {
@@ -2089,50 +2165,6 @@ impl Diagnosis {
                 &Skip::BlockedBy(CheckId::ConnectionAttempt),
             ),
         }
-    }
-
-    /// `admin:host\instance`: the name is checked; the DAC port, which only
-    /// SQL Server Browser's DAC request gives, is not guessed.
-    fn dac_lookup(&mut self, target: &Target, steps: &[Step]) {
-        let mut ordered: Vec<&Step> = steps.iter().collect();
-        ordered.sort_by_key(|s| s.started);
-        let groups = transports(&ordered);
-        let lookup = ordered
-            .iter()
-            .copied()
-            .find(|s| s.stage == Stage::InstanceLookup);
-        self.name_resolution(target, groups.first(), lookup, None, false, false);
-        let mut check = Check::new(CheckId::InstanceResolution, Coverage::Inconclusive);
-        check.fields.push(Field::identifier(
-            "host",
-            target.resolvable_host().to_string(),
-            Category::Host,
-        ));
-        check.fields.push(Field::identifier(
-            "instance",
-            target.instance.clone().unwrap_or_default(),
-            Category::Instance,
-        ));
-        check
-            .fields
-            .push(Field::plain("result", "dacLookupUnsupported"));
-        check.domain = Some(Domain::undetermined(&[
-            "connectivity.instanceResolution",
-            "client.driver",
-        ]));
-        self.checks.push(check);
-        self.limitation_text(LocalizedText::new(
-            "diagnose.limitation.admin_named_instance_dac_unsupported",
-            "The dedicated administrator connection to a named instance gets its port from \
-             SQL Server Browser's DAC request, which the diagnostic client does not make. \
-             Its endpoint evidence is unavailable; sqlcmd's own driver, when supplied, \
-             still checks the connection.",
-            vec![],
-        ));
-        self.skip_rest(
-            CheckId::InstanceResolution,
-            &Skip::BlockedBy(CheckId::InstanceResolution),
-        );
     }
 
     /// Reads the checks from the stages the attempt went through (`steps`)
@@ -2188,14 +2220,38 @@ impl Diagnosis {
             return;
         }
 
-        // Transports tried before SQL Server Browser was asked (shared
-        // memory first, without a prefix) were moved past.
-        let looked_up_after = lookup.map_or(0, |l| {
+        // Transports tried before SQL Server Browser was asked were moved
+        // past: shared memory first, without a prefix, or a default
+        // instance's dedicated administrator connection on port 1434, after
+        // which the client asks for its DAC port. When nothing was tried
+        // after that DAC lookup, port 1434 is the TCP path, unless the
+        // Browser gave another port, which the attempt then ended before.
+        let before_lookup = lookup.map_or(0, |l| {
             groups
                 .iter()
                 .take_while(|g| g.started().is_some_and(|s| s < l.started))
                 .count()
         });
+        let other_dac_port = lookup.is_some_and(|l| {
+            l.ok == Some(true)
+                && l.detail(connect_stage::PORT)
+                    .and_then(|p| p.parse::<u16>().ok())
+                    != Some(DAC_PORT)
+        });
+        let looked_up_after = if target.protocol == Protocol::Admin
+            && before_lookup == groups.len()
+            && !other_dac_port
+        {
+            0
+        } else {
+            before_lookup
+        };
+        // A default instance's DAC lookup that failed: the client reports
+        // that failure (SNI's error 43), not port 1434's, and it blocks the
+        // checks after it.
+        let dac_replaced = target.protocol == Protocol::Admin
+            && target.instance.is_none()
+            && lookup.is_some_and(|l| l.ok != Some(true));
         // The transport the attempt ended on, and the TCP path it tried (the
         // last one), which a later transport may have replaced.
         let primary_at = (groups.len() > looked_up_after).then(|| groups.len() - 1);
@@ -2206,6 +2262,25 @@ impl Diagnosis {
             .map(|i| i + looked_up_after);
         let tcp = tcp_at.map(|i| &groups[i]);
         let tcp_superseded = tcp_at.is_some_and(|i| Some(i) != primary_at);
+        // Port 1434's resolver failed (its name did not resolve, or the
+        // client went on with addresses its DNS cache kept), and the DAC
+        // lookup, which resolves without that cache, then resolved the name:
+        // name resolution is the lookup's, port 1434's failure kept,
+        // superseded. Without addresses no TCP path is left; cached ones were
+        // connected to, and are still checked. But a name that gave no
+        // address is the failure the client reports when SQL Server Browser
+        // gave 1434 again (SNI's error 42), and name resolution still reports
+        // it, as it does when the lookup could not resolve the name either.
+        // Another port moved past port 1434 (`dac_default_port_moved_past`).
+        let superseded_dns = tcp.and_then(|t| t.dns).filter(|dns| {
+            target.protocol == Protocol::Admin
+                && target.instance.is_none()
+                && !other_dac_port
+                && lookup.is_some_and(|l| l.detail(connect_stage::ADDRESSES).is_some())
+                && resolver_failed(dns)
+                && (dac_replaced || !dns.failed())
+        });
+        let tcp = tcp.filter(|_| !superseded_dns.is_some_and(Step::failed));
         // Without any stage the client was about to open a pipe (shared
         // memory first, without a prefix) when it stopped.
         let first_pipe = match groups.first() {
@@ -2223,6 +2298,9 @@ impl Diagnosis {
         });
 
         self.moved_past(target, &groups, primary_at, &all);
+        if let Some(dns) = superseded_dns {
+            self.superseded_resolver_failure(dns);
+        }
         let pipe_used = primary.and_then(|g| g.pipe).filter(|p| p.ok == Some(true));
         // A pipe the protocol order moved to opened: the TCP path it moved
         // past is not the connection's, so what failed there does not count.
@@ -2230,7 +2308,7 @@ impl Diagnosis {
         let (status, limitations) = (self.status, self.limitations.len());
         let name_failed = self.name_resolution(
             target,
-            tcp,
+            tcp.filter(|_| superseded_dns.is_none()),
             lookup,
             not_tcp.clone(),
             timed_out,
@@ -2323,7 +2401,7 @@ impl Diagnosis {
                     tcp,
                     blocked,
                     not_tcp,
-                    tcp_superseded,
+                    tcp_superseded || dac_replaced,
                     ended.canceled(),
                 ),
             }
@@ -2340,8 +2418,10 @@ impl Diagnosis {
             return;
         }
         // The attempt never got a transport to the target: the check that
-        // failed blocks it.
+        // failed blocks it. After port 1434, a default instance's DAC lookup
+        // that failed is that check.
         let blocked = match primary {
+            _ if dac_replaced => lookup_blocks.or(tcp_blocks),
             Some(group) if group.is_tcp() && !group.opened() && redirect_at.is_none() => {
                 Some(if group.dns.is_some_and(|d| d.ok != Some(true)) {
                     Skip::BlockedBy(CheckId::NameResolution)
@@ -2444,8 +2524,13 @@ impl Diagnosis {
             });
         }
         let text = self.failure_text(error);
-        let classified =
-            classify_connection_error(error, &text, None, &self.request.authentication);
+        let classified = classify_connection_error(
+            error,
+            &text,
+            None,
+            &self.request.authentication,
+            self.integrated_choice,
+        );
         let mut check = Check::new(carrier, classified.coverage);
         check.duration_ms = Some(attempt_ms);
         check.deadline_ms = Some(self.request.timeout_ms());
@@ -2611,10 +2696,6 @@ impl Diagnosis {
         check.deadline_ms = Some(deadline_ms);
         check.duration_ms = Some(step.duration_ms);
         let error_text = step.detail(connect_stage::ERROR);
-        let no_addresses = match step.stage {
-            Stage::Dns => error_text.is_none() && step.os_error().is_none(),
-            _ => step.detail(connect_stage::RESULT) == Some("noAddresses"),
-        };
         let (code, from_text, message) = if step.abandoned() {
             (
                 "timedOut",
@@ -2640,20 +2721,8 @@ impl Diagnosis {
                     |text| LocalizedText::literal(text.trim_end_matches('.')),
                 ),
             )
-        } else if no_addresses {
-            (
-                "noAddresses",
-                false,
-                LocalizedText::new(
-                    "diagnose.error.name_no_addresses",
-                    "the name resolved to no address",
-                    vec![],
-                ),
-            )
         } else {
-            let text = error_text.unwrap_or_default();
-            let (code, from_text) = dns_result_from(step.os_error(), text);
-            (code, from_text, LocalizedText::literal(text))
+            resolver_failure(step)
         };
         check.fields.push(Field::plain("result", code));
         if from_cache {
@@ -2802,17 +2871,29 @@ impl Diagnosis {
             .map(str::to_string)
             .or_else(|| target.instance.clone())
             .unwrap_or_default();
+        // The Browser's DAC request, for a dedicated administrator
+        // connection's port. A default instance's asks for `MSSQLServer`,
+        // once port 1434 did not connect: the check names no instance.
+        let dac = step.detail(connect_stage::REQUEST) == Some(connect_stage::REQUEST_DAC);
+        let default_dac = dac && target.instance.is_none();
         let mut check = Check::new(id, Coverage::Passed);
         check.deadline_ms = Some(BROWSER_TIMEOUT_MS);
         check.duration_ms = Some(step.duration_ms);
         check
             .fields
             .push(Field::identifier("host", host.clone(), Category::Host));
-        check.fields.push(Field::identifier(
-            "instance",
-            instance.clone(),
-            Category::Instance,
-        ));
+        if !default_dac {
+            check.fields.push(Field::identifier(
+                "instance",
+                instance.clone(),
+                Category::Instance,
+            ));
+        }
+        if dac {
+            check
+                .fields
+                .push(Field::plain(BROWSER_REQUEST, connect_stage::REQUEST_DAC));
+        }
         // An explicit TCP target needs a TCP port: an answer that lists only
         // a pipe gives it none.
         let no_tcp_port = step.ok == Some(true)
@@ -2843,6 +2924,29 @@ impl Diagnosis {
                 check.fields.push(Field::plain("pipeSource", source));
             }
             self.checks.push(check);
+            // The port that did not connect, again: the client does not try
+            // it twice and fails with SNI's error 42, the wording of the TCP
+            // connect's errors then.
+            if default_dac
+                && step
+                    .detail(connect_stage::PORT)
+                    .and_then(|p| p.parse::<u16>().ok())
+                    == Some(DAC_PORT)
+            {
+                self.finding(
+                    Certainty::Confirmed,
+                    id,
+                    LocalizedText::new(
+                        "diagnose.finding.dac_port_1434_again",
+                        format!(
+                            "Port 1434 did not connect, and SQL Server Browser on {host} gave \
+                             1434 as the default instance's dedicated administrator connection \
+                             (DAC) port: as the client does, sqlcmd does not try it again."
+                        ),
+                        vec![("host", host.clone())],
+                    ),
+                );
+            }
             return None;
         }
         if step.abandoned() && !timed_out {
@@ -2850,15 +2954,29 @@ impl Diagnosis {
             self.checks.push(Check::skipped(id, Skip::Canceled));
             return Some(Skip::Canceled);
         }
-        if lookup_unresolved(step, timed_out) {
-            // Name resolution reports it.
+        // Name resolution, checked first, reports a lookup that could not
+        // resolve the name, unless it passed on an earlier transport's
+        // resolving (a default instance's port 1434, before its DAC lookup):
+        // the lookup's own resolving failed then, which it reports itself.
+        let unresolved = lookup_unresolved(step, timed_out);
+        let name_resolved = self
+            .checks
+            .iter()
+            .rev()
+            .find(|c| c.id == CheckId::NameResolution)
+            .is_some_and(|c| c.coverage == Coverage::Passed);
+        if unresolved && !name_resolved {
             self.checks
                 .push(Check::skipped(id, Skip::BlockedBy(CheckId::NameResolution)));
             return Some(Skip::BlockedBy(CheckId::NameResolution));
         }
         // What is blocked without the endpoint: a port, which only the user
-        // can then give, or a pipe.
-        let needs_port = target.protocol.uses_tcp();
+        // can then give, or a pipe. A dedicated administrator connection
+        // takes no port: only the Browser can give it. An instance name
+        // longer than a request carries was never sent: the name, not the
+        // Browser, is what failed, and no port is asked for.
+        let name_too_long = step.detail(connect_stage::RESULT) == Some("instanceNameTooLong");
+        let needs_port = target.protocol.uses_tcp() && !dac && !name_too_long;
         let blocks = if needs_port {
             Skip::PortRequired
         } else {
@@ -2872,7 +2990,17 @@ impl Diagnosis {
             None => "failed",
         };
         let os_error = step.os_error();
-        let problem = ssrp_problem_text(code, step.detail(connect_stage::ERROR));
+        // A lookup whose own resolving ran out of time never asked SQL
+        // Server Browser: no answer of the Browser's was missed.
+        let problem = if unresolved && code == "timedOut" {
+            LocalizedText::new(
+                "diagnose.error.ssrp_resolve_timed_out",
+                "the server name did not resolve in the time limit",
+                vec![],
+            )
+        } else {
+            ssrp_problem_text(code, step.detail(connect_stage::ERROR))
+        };
         let mut record = ErrorRecord::new("sqlBrowser", id, "");
         record.message = problem.clone();
         record.code = Some(code.to_string());
@@ -2907,50 +3035,97 @@ impl Diagnosis {
             return Some(blocks);
         }
         // An answer that could not be used is evidence about the Browser; no
-        // answer at all is not.
+        // answer at all is not. A name too long to send is the input's.
         check.coverage = match code {
-            "invalidResponse" | "noTcpPort" => Coverage::Diagnosed,
+            "invalidResponse" | "noTcpPort" | "instanceNameTooLong" => Coverage::Diagnosed,
             _ => Coverage::Inconclusive,
         };
-        check.domain = Some(if check.coverage == Coverage::Diagnosed {
+        check.domain = Some(if name_too_long {
+            Domain::specific("client.inputConfiguration")
+        } else if check.coverage == Coverage::Diagnosed {
             Domain::specific("connectivity.instanceResolution")
+        } else if unresolved {
+            Domain::undetermined(&["connectivity.nameResolution", "connectivity.network"])
         } else {
             Domain::undetermined(&["connectivity.instanceResolution", "connectivity.network"])
         });
         self.checks.push(check);
-        self.quoting_finding(
-            Certainty::Confirmed,
-            id,
-            if target.protocol.uses_tcp() {
+        if name_too_long {
+            self.finding(
+                Certainty::Confirmed,
+                id,
                 LocalizedText::new_with_args(
-                    "diagnose.finding.browser_no_usable_port",
+                    "diagnose.finding.instance_name_too_long",
                     format!(
-                        "SQL Server Browser on {host} gave no usable port for instance \
-                         {instance}: {}.",
-                        problem.render("en-US")
+                        "The instance name {instance} is longer than a SQL Server Browser \
+                         request carries (32 bytes in the system code page), so no request was \
+                         sent to SQL Server Browser on {host}."
                     ),
                     vec![
-                        LocalizedArg::text("host", host.clone()),
                         LocalizedArg::text("instance", instance),
-                        LocalizedArg::localized_text("problem", &problem),
+                        LocalizedArg::text("host", host),
                     ],
-                )
-            } else {
-                LocalizedText::new_with_args(
-                    "diagnose.finding.browser_no_usable_pipe",
-                    format!(
-                        "SQL Server Browser on {host} gave no usable pipe for instance \
-                         {instance}: {}.",
-                        problem.render("en-US")
-                    ),
-                    vec![
-                        LocalizedArg::text("host", host.clone()),
-                        LocalizedArg::text("instance", instance),
-                        LocalizedArg::localized_text("problem", &problem),
-                    ],
-                )
-            },
-        );
+                ),
+            );
+            self.errors.push(record);
+            return Some(blocks);
+        }
+        let problem_arg = LocalizedArg::localized_text("problem", &problem);
+        let finding = if default_dac {
+            LocalizedText::new_with_args(
+                "diagnose.finding.browser_no_default_dac_port",
+                format!(
+                    "Port 1434 did not connect, and SQL Server Browser on {host} gave no other \
+                     dedicated administrator connection (DAC) port for the default instance: \
+                     {}.",
+                    problem.render("en-US")
+                ),
+                vec![LocalizedArg::text("host", host.clone()), problem_arg],
+            )
+        } else if dac {
+            LocalizedText::new_with_args(
+                "diagnose.finding.browser_no_dac_port",
+                format!(
+                    "SQL Server Browser on {host} gave no dedicated administrator connection \
+                     (DAC) port for instance {instance}: {}.",
+                    problem.render("en-US")
+                ),
+                vec![
+                    LocalizedArg::text("host", host.clone()),
+                    LocalizedArg::text("instance", instance),
+                    problem_arg,
+                ],
+            )
+        } else if target.protocol.uses_tcp() {
+            LocalizedText::new_with_args(
+                "diagnose.finding.browser_no_usable_port",
+                format!(
+                    "SQL Server Browser on {host} gave no usable port for instance \
+                     {instance}: {}.",
+                    problem.render("en-US")
+                ),
+                vec![
+                    LocalizedArg::text("host", host.clone()),
+                    LocalizedArg::text("instance", instance),
+                    problem_arg,
+                ],
+            )
+        } else {
+            LocalizedText::new_with_args(
+                "diagnose.finding.browser_no_usable_pipe",
+                format!(
+                    "SQL Server Browser on {host} gave no usable pipe for instance \
+                     {instance}: {}.",
+                    problem.render("en-US")
+                ),
+                vec![
+                    LocalizedArg::text("host", host.clone()),
+                    LocalizedArg::text("instance", instance),
+                    problem_arg,
+                ],
+            )
+        };
+        self.quoting_finding(Certainty::Confirmed, id, finding);
         if needs_port {
             self.explicit_port_request(&host);
         }
@@ -3294,6 +3469,15 @@ impl Diagnosis {
             .iter()
             .map(|a| format!("{} {}", a.address, a.result.name()))
             .collect();
+        // Refused away from the loopback address: the DAC listens there
+        // alone unless the server allows remote admin connections.
+        let dac_remote_refused = target.protocol == Protocol::Admin
+            && all(TcpResult::Refused)
+            && !check.attempts.iter().any(|a| {
+                a.address
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            });
         self.checks.push(check);
         self.finding(
             Certainty::Confirmed,
@@ -3318,6 +3502,19 @@ impl Diagnosis {
                     "diagnose.finding.no_tcp_listener",
                     format!("Nothing is listening on port {port} at those addresses."),
                     vec![("port", port.to_string())],
+                ),
+            );
+        }
+        if dac_remote_refused {
+            self.finding(
+                Certainty::Suspected,
+                id,
+                LocalizedText::new(
+                    "diagnose.finding.dac_remote_admin_connections",
+                    "Unless its 'remote admin connections' option is on, SQL Server accepts a \
+                     dedicated administrator connection (DAC) only from its own computer, on \
+                     the loopback address.",
+                    vec![],
                 ),
             );
         }
@@ -3366,8 +3563,13 @@ impl Diagnosis {
         } else {
             (error, self.failure_text(error))
         };
-        let classified =
-            classify_connection_error(error, &text, None, &self.request.authentication);
+        let classified = classify_connection_error(
+            error,
+            &text,
+            None,
+            &self.request.authentication,
+            self.integrated_choice,
+        );
         let mut check = Check::new(id, Coverage::Inconclusive);
         check.deadline_ms = Some(self.request.timeout_ms());
         let finding = match unreached {
@@ -3536,11 +3738,77 @@ impl Diagnosis {
         self.findings.retain(|f| !set_aside.contains(&f.check));
     }
 
+    /// A default instance's dedicated administrator connection did not
+    /// connect on port 1434 (`group`); as the client does, sqlcmd then asked
+    /// SQL Server Browser for its DAC port and connected there, checked
+    /// below. Its errors, a resolver that failed (whether or not the DNS
+    /// cache then gave addresses) or connects that failed, are kept,
+    /// superseded: the driver reports none of them.
+    fn dac_default_port_moved_past(&mut self, group: &Transport) {
+        let unresolved = group
+            .dns
+            .filter(|d| resolver_failed(d))
+            .map(|dns| self.superseded_resolver_failure(dns));
+        let mut reason = None;
+        for step in group.tcp.iter().filter(|s| s.ok != Some(true)) {
+            let address = step.detail(connect_stage::ADDRESS).unwrap_or_default();
+            let message = match step.detail(connect_stage::ERROR) {
+                Some(error) => LocalizedText::literal(error),
+                None => {
+                    LocalizedText::new("diagnose.error.not_connected", "it did not connect", vec![])
+                }
+            };
+            let mut record = ErrorRecord::new("os", CheckId::TcpConnect, "");
+            record.message = address_message(address, DAC_PORT, &message);
+            record.os_error = step.os_error();
+            record.superseded = true;
+            self.errors.push(record);
+            reason.get_or_insert(message);
+        }
+        // A connect's failure when there is one (after a failed resolving the
+        // client may still try cached addresses), else the name's.
+        let reason = reason.or(unresolved).unwrap_or_else(|| {
+            LocalizedText::new("diagnose.error.not_connected", "it did not connect", vec![])
+        });
+        let reason_english = reason.render("en-US");
+        self.finding_quoting(
+            Certainty::Informational,
+            CheckId::TcpConnect,
+            LocalizedText::new_with_args(
+                "diagnose.finding.dac_default_port_not_connected",
+                format!(
+                    "Port 1434, a default instance's dedicated administrator connection (DAC) \
+                     port, did not connect ({reason_english}); as the client does, sqlcmd then \
+                     asked SQL Server Browser for the DAC port, checked below."
+                ),
+                vec![LocalizedArg::localized_text("reason", &reason)],
+            ),
+            &reason,
+        );
+    }
+
+    /// Keeps the failure of port 1434's resolving (`dns`), which a default
+    /// instance's DAC lookup moved past, as evidence, superseded. What it
+    /// failed with.
+    fn superseded_resolver_failure(&mut self, dns: &Step) -> LocalizedText {
+        let (code, from_text, message) = resolver_failure(dns);
+        let mut record = ErrorRecord::new("os", CheckId::NameResolution, "");
+        record.message = message.clone();
+        record.os_error = dns.os_error();
+        record.code = Some(code.to_string());
+        record.from_message_text = from_text;
+        record.superseded = true;
+        self.errors.push(record);
+        message
+    }
+
     /// The transports the client moved past (shared memory that did not
     /// open, a TCP path that failed, without a prefix; for `np:host\instance`
-    /// the pipe SQL Server Browser listed, before the standard pipe): an
-    /// informational finding each, and their errors kept as evidence, marked
-    /// superseded, as a normal run reports only the last transport's.
+    /// the pipe SQL Server Browser listed, before the standard pipe; for a
+    /// default instance's dedicated administrator connection, port 1434
+    /// before its DAC port): an informational finding each, and their errors
+    /// kept as evidence, marked superseded, as a normal run reports only the
+    /// last transport's.
     fn moved_past(
         &mut self,
         target: &Target,
@@ -3550,6 +3818,12 @@ impl Diagnosis {
     ) {
         for (index, group) in groups.iter().enumerate() {
             if Some(index) == current {
+                continue;
+            }
+            // A default instance's dedicated administrator connection on
+            // port 1434, after which the client asked for its DAC port.
+            if target.protocol == Protocol::Admin && group.is_tcp() {
+                self.dac_default_port_moved_past(group);
                 continue;
             }
             // Without a next transport, SQL Server Browser was asked next,
@@ -3787,7 +4061,10 @@ impl Diagnosis {
     /// missing driver) and that transport opened, `mssql-tds` logs in too, for
     /// evidence only: phase timings, the TLS failure, Kerberos; or, when it
     /// connects where the driver could not, that the problem is in sqlcmd's
-    /// own connection.
+    /// own connection. An `ActiveDirectoryIntegrated` login whose choice
+    /// between Microsoft Entra and SSPI the driver did not show is tried after
+    /// a refused login too: it sends no password, and the attempt shows the
+    /// choice.
     async fn driver_attempt(
         &mut self,
         driver: driver::DriverHook,
@@ -3824,6 +4101,14 @@ impl Diagnosis {
                 .filter(|transport| *transport != "other");
             if let Some(transport) = transport {
                 check.fields.push(Field::plain("transport", transport));
+            }
+            if self.request.authentication == Authentication::EntraIntegrated {
+                self.limitation_text(LocalizedText::new(
+                    "diagnose.limitation.integrated_choice_not_reported",
+                    "sqlcmd's driver does not report whether the ActiveDirectoryIntegrated login \
+                     used Microsoft Entra or Windows authentication (Kerberos off Windows).",
+                    vec![],
+                ));
             }
 
             let driver_check = self.checks.len();
@@ -3867,7 +4152,7 @@ impl Diagnosis {
                     }
                 }
             }
-            self.enrich_driver_check(driver_check, endpoint.as_ref())
+            self.enrich_driver_check(driver_check, endpoint.as_ref(), self.request.timeout())
                 .await;
             return;
         }
@@ -3895,10 +4180,24 @@ impl Diagnosis {
         });
         let refused_login = any_error(&LOGIN_ERRORS);
         let refused_database = any_error(&DATABASE_ERRORS);
+        // The driver could not get a Microsoft Entra token for the login.
+        let token_failed = self.request.authentication.is_entra()
+            && outcome
+                .records
+                .iter()
+                .any(|r| r.sql_state == driver::ENTRA_TOKEN_FAILED);
+        if token_failed && self.request.authentication == Authentication::EntraIntegrated {
+            self.integrated_choice = Some(IntegratedChoice::Entra);
+        }
+        let choice_open = self.request.authentication == Authentication::EntraIntegrated
+            && self.integrated_choice.is_none();
         let (coverage, domain, auth) = if refused_login {
             (
                 Coverage::Diagnosed,
-                Domain::specific(authentication_domain(&self.request.authentication)),
+                domain_of(authentication_domains(
+                    &self.request.authentication,
+                    self.integrated_choice,
+                )),
                 AuthOutcome::Failed,
             )
         } else if refused_database {
@@ -3906,6 +4205,12 @@ impl Diagnosis {
                 Coverage::Diagnosed,
                 Domain::specific("target.sqlServer"),
                 AuthOutcome::Succeeded,
+            )
+        } else if token_failed {
+            (
+                Coverage::Diagnosed,
+                Domain::specific(ENTRA_DOMAIN),
+                AuthOutcome::Failed,
             )
         } else if missing_driver {
             (
@@ -3929,12 +4234,14 @@ impl Diagnosis {
         check.coverage = coverage;
         check.domain = Some(domain);
         self.authentication = Some(auth);
-        // SQL Server ending a Microsoft Entra login is its rejection, as the
-        // diagnostic client reports it when it makes the attempt.
-        if refused_login && server_refused && self.request.authentication.is_entra() {
-            check
-                .fields
-                .push(Field::plain("entraStage", "serverRejection"));
+        if token_failed {
+            self.limitation_text(LocalizedText::new(
+                "diagnose.limitation.entra_token_failure_stage",
+                "sqlcmd's driver reports that it could not get a Microsoft Entra token (FA004); \
+                 its error does not tell acquiring the credential (a password, the Windows \
+                 sign-in or a Kerberos ticket) apart from requesting the token.",
+                vec![],
+            ));
         }
         // The driver's own words, as they are: the finding quoting them is
         // flagged for review.
@@ -3958,6 +4265,28 @@ impl Diagnosis {
             &first,
         );
         self.errors.extend(records);
+        // What the driver's own error shows goes on the check before the
+        // diagnostic client's attempt, which a cancel can cut short: the stage
+        // of a Microsoft Entra login (SQL Server ending it, or the driver not
+        // getting its token), and how an ActiveDirectoryIntegrated login
+        // authenticated.
+        if refused_login && server_refused && self.logs_in_with_entra() {
+            check
+                .fields
+                .push(Field::plain("entraStage", "serverRejection"));
+        } else if token_failed {
+            check
+                .fields
+                .push(Field::plain("entraStage", "tokenAcquisition"));
+        }
+        if !choice_open
+            && self.request.authentication == Authentication::EntraIntegrated
+            && let Some(choice) = self.integrated_choice
+        {
+            check
+                .fields
+                .push(Field::plain("authenticationUsed", choice.name()));
+        }
         let driver_check = self.checks.len();
         self.checks.push(check.clone());
         let skip = if cancel_requested() {
@@ -3966,11 +4295,23 @@ impl Diagnosis {
             Skip::BlockedBy(CheckId::ConnectionAttempt)
         };
         self.skip_rest(CheckId::ConnectionAttempt, &skip);
-        self.enrich_driver_check(driver_check, endpoint.as_ref())
+        self.enrich_driver_check(driver_check, endpoint.as_ref(), self.request.timeout())
             .await;
         check = self.checks[driver_check].clone();
 
-        let evidence = transport_opened && !(refused_login || refused_database || missing_driver);
+        // A refused login or database is not repeated, unless an
+        // ActiveDirectoryIntegrated login's choice between Microsoft Entra and
+        // SSPI is open: it sends no password, and the diagnostic client's
+        // attempt shows the choice.
+        let evidence = transport_opened
+            && !missing_driver
+            && (choice_open || !(refused_login || refused_database));
+        // Whether the diagnostic client's login followed a routing redirect:
+        // the SPN made for the endpoint is then the gateway's.
+        let mut evidence_redirected = false;
+        // What that login, with its ticket cache lookup, left of the time
+        // limit.
+        let mut evidence_left = self.request.timeout();
         if evidence && !cancel_requested() {
             let (checks, errors) = (self.checks.len(), self.errors.len());
             // The driver's check keeps its own transport. Its SPN is the one
@@ -4001,8 +4342,20 @@ impl Diagnosis {
             self.authentication = Some(auth);
             self.server = None;
             if let Some(tds) = tds {
+                evidence_redirected = tds.field("redirected") == Some("true");
+                evidence_left = evidence_left
+                    .saturating_sub(Duration::from_millis(tds.duration_ms.unwrap_or_default()));
+                // The client's SSPI login looked for the ticket cache, which
+                // can be slow, within what was left of its time limit: the
+                // driver's check shows what it found, unless it has its own
+                // (`-E`), and the cache is not looked for again.
+                if check.field("kerberosTicketCache").is_none()
+                    && let Some(field) = tds.fields.iter().find(|f| f.key == "kerberosTicketCache")
+                {
+                    check.fields.push(field.clone());
+                }
                 check.subphases = tds.subphases;
-                for key in ["failedPhase", "tlsFailure"] {
+                for key in ["failedPhase", "tlsFailure", "fedAuthRequired"] {
                     if let Some(field) = tds.fields.iter().find(|f| f.key == key) {
                         check.fields.push(field.clone());
                     }
@@ -4069,17 +4422,100 @@ impl Diagnosis {
                 }
             }
         }
+        // The choice the diagnostic client made for an ActiveDirectoryIntegrated
+        // login, from the server's pre-login answer: sqlcmd's driver decides
+        // the same way.
+        if choice_open && let Some(choice) = self.integrated_choice {
+            let undecided = domain_of(authentication_domains(&self.request.authentication, None));
+            if check.domain.as_ref() == Some(&undecided) {
+                check.domain = Some(domain_of(authentication_domains(
+                    &self.request.authentication,
+                    Some(choice),
+                )));
+            }
+            self.finding(
+                Certainty::Informational,
+                CheckId::ConnectionAttempt,
+                match choice {
+                    IntegratedChoice::Entra => LocalizedText::new(
+                        "diagnose.finding.integrated_choice_entra",
+                        "The diagnostic client (mssql-tds) found that the server requires \
+                         Microsoft Entra on this encrypted connection; sqlcmd's driver, which \
+                         decides the same way, logs in with Microsoft Entra.",
+                        vec![],
+                    ),
+                    IntegratedChoice::Sspi => LocalizedText::new(
+                        "diagnose.finding.integrated_choice_sspi",
+                        "The diagnostic client (mssql-tds) found that the server does not \
+                         require Microsoft Entra on this connection, or the connection is not \
+                         encrypted; sqlcmd's driver, which decides the same way, logs in with \
+                         Windows authentication (Kerberos off Windows).",
+                        vec![],
+                    ),
+                },
+            );
+        }
+        // SQL Server ending an ActiveDirectoryIntegrated login the diagnostic
+        // client found to use Microsoft Entra.
+        if choice_open && refused_login && server_refused && self.logs_in_with_entra() {
+            check
+                .fields
+                .push(Field::plain("entraStage", "serverRejection"));
+        }
         self.checks[driver_check] = check;
+        // The Kerberos evidence of a login found to use SSPI only now. After a
+        // routing redirect the SPN is the one the client requested where it
+        // was sent, if it got that far, never one made for the gateway. An SPN
+        // made for the endpoint has only what the client's login left of the
+        // time limit.
+        if choice_open && self.logs_in_with_sspi() {
+            let endpoint = endpoint.as_ref().filter(|_| !evidence_redirected);
+            self.enrich_driver_check(driver_check, endpoint, evidence_left)
+                .await;
+        }
     }
 
-    async fn enrich_driver_check(&mut self, index: usize, endpoint: Option<&(String, u16)>) {
-        if self.request.authentication != Authentication::Integrated {
+    /// Whether the login authenticates with SSPI (Kerberos off Windows): `-E`,
+    /// or an `ActiveDirectoryIntegrated` login that chose it.
+    fn logs_in_with_sspi(&self) -> bool {
+        match self.request.authentication {
+            Authentication::Integrated => true,
+            Authentication::EntraIntegrated => {
+                self.integrated_choice == Some(IntegratedChoice::Sspi)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the login authenticates with Microsoft Entra: `-G` with a login
+    /// or an access token, or an `ActiveDirectoryIntegrated` login that chose
+    /// it.
+    fn logs_in_with_entra(&self) -> bool {
+        match self.request.authentication {
+            Authentication::EntraPassword { .. } | Authentication::EntraAccessToken { .. } => true,
+            Authentication::EntraIntegrated => {
+                self.integrated_choice == Some(IntegratedChoice::Entra)
+            }
+            _ => false,
+        }
+    }
+
+    async fn enrich_driver_check(
+        &mut self,
+        index: usize,
+        endpoint: Option<&(String, u16)>,
+        budget: Duration,
+    ) {
+        if !self.logs_in_with_sspi() {
             return;
         }
         // The callback's result is already stored if optional evidence is canceled.
         let mut check = self.checks[index].clone();
-        let budget = self.request.timeout();
-        if let Some((host, port)) = endpoint {
+        // The SPN the diagnostic client recorded requesting, when it logged in,
+        // or the one made for the endpoint.
+        if self.spn.is_none()
+            && let Some((host, port)) = endpoint
+        {
             let spn = self.requested_spn(host, *port, budget).await;
             self.spn = Some(platform_spn(&spn));
         }
@@ -4790,10 +5226,24 @@ impl Diagnosis {
                     .insert(method.clone(), Box::new(self.token_request.clone()));
                 context.tds_authentication_method = method;
             }
+            // The client chooses as the ODBC driver does, from the server's
+            // pre-login answer: SSPI, or Microsoft Entra as far as the
+            // server's request for a token.
+            Authentication::EntraIntegrated => {
+                let method = TdsAuthenticationMethod::ActiveDirectoryIntegrated;
+                context
+                    .auth_method_map
+                    .insert(method.clone(), Box::new(self.token_request.clone()));
+                context.tds_authentication_method = method;
+                context.entra_integrated_sspi_fallback = true;
+            }
         }
         if let Some(database) = &request.database {
             context.database = database.clone();
         }
+        context
+            .security_context_provider
+            .clone_from(&self.security_context_provider);
         context.encryption_options = EncryptionOptions {
             mode: match request.encrypt {
                 Encrypt::Optional => EncryptionSetting::PreferOff,
@@ -4884,6 +5334,23 @@ impl Diagnosis {
         // when encryption starts at login, follows it.
         phases.sort_by_key(|s| s.ended);
         let redirected = followed_redirect(&mut phases) || redirected;
+        // An ActiveDirectoryIntegrated login: the server's pre-login answer
+        // the client chose from, as the ODBC driver does, and the choice, on
+        // the connection these phases are of. A routed login chooses again
+        // where it was sent, so the gateway's answer and choice never stand for
+        // that connection, even when it ended before the server answered.
+        // The client records the choice once TLS is up, so a login whose TLS
+        // handshake failed, having sent nothing to authenticate with, has none.
+        let integrated =
+            (self.request.authentication == Authentication::EntraIntegrated).then(|| {
+                let latest = |stage| phases.iter().rev().filter(move |s| s.stage == stage);
+                (
+                    latest(Stage::Prelogin)
+                        .find_map(|s| s.detail(connect_stage::FED_AUTH_REQUIRED))
+                        .map(str::to_string),
+                    latest(Stage::Login).find_map(IntegratedChoice::recorded),
+                )
+            });
         if matches!(ended, Ended::Failed(_)) {
             drop_enclosing_failures(&mut phases);
         }
@@ -4913,12 +5380,25 @@ impl Diagnosis {
         if let Some(last) = last {
             self.transport = Some(last.protocol());
         }
+        // The SPN is the login's on that transport too: a gateway's login
+        // before a routing redirect is not the target's.
         self.spn = all
             .iter()
             .rev()
-            .filter(|s| s.stage == Stage::Login)
+            .filter(|s| s.stage == Stage::Login && from.is_none_or(|f| s.started >= f))
             .find_map(|s| s.detail(connect_stage::SPN))
             .map(str::to_string);
+        if let Some((required, choice)) = integrated {
+            if let Some(required) = required {
+                check.fields.push(Field::plain("fedAuthRequired", required));
+            }
+            if let Some(choice) = choice {
+                check
+                    .fields
+                    .push(Field::plain("authenticationUsed", choice.name()));
+                self.integrated_choice.get_or_insert(choice);
+            }
+        }
         // When sqlcmd's own driver made the attempt, mssql-tds logged in only
         // for evidence.
         if self.request.driver.is_none() {
@@ -4932,7 +5412,7 @@ impl Diagnosis {
         }
         // The ticket cache is looked for within what is left of the attempt's
         // time limit, not a fresh one, and the time it takes is the check's.
-        let cache_location = if self.request.authentication == Authentication::Integrated {
+        let cache_location = if self.logs_in_with_sspi() {
             let budget = self
                 .request
                 .timeout()
@@ -4959,6 +5439,7 @@ impl Diagnosis {
                     &text,
                     failed_phase,
                     &self.request.authentication,
+                    self.integrated_choice,
                 );
                 check.coverage = classified.coverage;
                 check.domain = Some(classified.domain);
@@ -4970,7 +5451,7 @@ impl Diagnosis {
                 }
                 // The server ended a Microsoft Entra login: the stage the
                 // client can see is the server's rejection.
-                if self.request.authentication.is_entra()
+                if self.logs_in_with_entra()
                     && classified.auth == AuthOutcome::Failed
                     && matches!(error, Error::SqlServerError { .. })
                 {
@@ -5099,13 +5580,19 @@ impl Diagnosis {
     /// off Windows, whether a ticket cache exists. Windows keeps tickets in
     /// the logon session, which needs no cache. The cache may be on a slow
     /// (network) path, so it is looked for on a thread of its own within
-    /// `budget`, what is left of the attempt's time limit. Where it looked
-    /// (`KRB5CCNAME`, `default`, or the cache type), when it did.
+    /// `budget`, what is left of the attempt's time limit, and not again for a
+    /// check that shows it. Where it looked (`KRB5CCNAME`, `default`, or the
+    /// cache type), when it did.
     async fn kerberos_evidence(&mut self, check: &mut Check, budget: Duration) -> Option<String> {
-        if let Some(spn) = self.spn.clone() {
+        if let Some(spn) = self.spn.clone()
+            && check.field("spn").is_none()
+        {
             check
                 .fields
                 .push(Field::identifier("spn", spn, Category::Spn));
+        }
+        if check.field("kerberosTicketCache").is_some() {
+            return None;
         }
         let mut looked_in = None;
         let found = match self.ticket_cache {
@@ -5485,6 +5972,38 @@ fn aggregate(checks: &[Check]) -> DiagnosticOutcome {
 #[cfg(test)]
 fn dns_result(error: &std::io::Error) -> (&'static str, bool) {
     dns_result_from(error.raw_os_error(), &error.to_string())
+}
+
+/// Whether the resolver failed for `dns`, a `dns` stage: the name did not
+/// resolve, or the client went on with addresses its DNS cache kept.
+fn resolver_failed(dns: &Step) -> bool {
+    dns.failed() || dns.detail(connect_stage::SOURCE) == Some(connect_stage::SOURCE_FALLBACK_CACHE)
+}
+
+/// A resolving that gave no address (a `dns` stage, or an instance lookup's
+/// own resolving): its result, whether that was read from the resolver's
+/// message, and the message.
+fn resolver_failure(step: &Step) -> (&'static str, bool, LocalizedText) {
+    let error = step.detail(connect_stage::ERROR);
+    let no_addresses = match step.stage {
+        Stage::Dns => error.is_none() && step.os_error().is_none(),
+        _ => step.detail(connect_stage::RESULT) == Some("noAddresses"),
+    };
+    if no_addresses {
+        (
+            "noAddresses",
+            false,
+            LocalizedText::new(
+                "diagnose.error.name_no_addresses",
+                "the name resolved to no address",
+                vec![],
+            ),
+        )
+    } else {
+        let text = error.unwrap_or_default();
+        let (code, from_text) = dns_result_from(step.os_error(), text);
+        (code, from_text, LocalizedText::literal(text))
+    }
 }
 
 /// [`dns_result`] from the operating-system code and the message, as the
@@ -5924,25 +6443,15 @@ struct Classified {
     errors: Vec<ErrorRecord>,
 }
 
-fn authentication_domain(authentication: &Authentication) -> &'static str {
-    match authentication {
-        Authentication::SqlPassword { .. } => "security.authentication.sql",
-        Authentication::Integrated if cfg!(windows) => "security.authentication.windows",
-        Authentication::Integrated => "security.authentication.kerberos",
-        Authentication::EntraPassword { .. } | Authentication::EntraAccessToken { .. } => {
-            "security.authentication.entra"
-        }
-    }
-}
-
 fn classify_connection_error(
     error: &Error,
     text: &LocalizedText,
     phase: Option<Stage>,
     authentication: &Authentication,
+    choice: Option<IntegratedChoice>,
 ) -> Classified {
     let errors = error_records(error, text, CheckId::ConnectionAttempt);
-    let auth_domain = authentication_domain(authentication);
+    let auth_domains = authentication_domains(authentication, choice);
     let reached_login = phase == Some(Stage::Login);
 
     if let Error::SqlServerError { diagnostics } = error {
@@ -5950,12 +6459,12 @@ fn classify_connection_error(
         let number = first.map_or(0, |e| e.number);
         let text = first.map_or_else(|| error.to_string(), |e| e.message.clone());
         let (domain, auth) = if LOGIN_ERRORS.contains(&number) {
-            (Domain::specific(auth_domain), AuthOutcome::Failed)
+            (domain_of(auth_domains), AuthOutcome::Failed)
         } else if DATABASE_ERRORS.contains(&number) {
             (Domain::specific("target.sqlServer"), AuthOutcome::Succeeded)
         } else {
             (
-                Domain::undetermined(&[auth_domain, "target.sqlServer"]),
+                Domain::undetermined(&[auth_domains, &["target.sqlServer"]].concat()),
                 if reached_login {
                     AuthOutcome::Failed
                 } else {
@@ -6003,7 +6512,7 @@ fn classify_connection_error(
     if let Error::Security(security) = error {
         return Classified {
             coverage: Coverage::Diagnosed,
-            domain: Domain::specific(auth_domain),
+            domain: domain_of(auth_domains),
             auth: AuthOutcome::Failed,
             tls_category: None,
             from_message_text: false,
@@ -6338,6 +6847,12 @@ fn ssrp_problem_text(code: &str, detail: Option<&str>) -> LocalizedText {
             "it answered but listed no endpoint the client can use",
             vec![],
         ),
+        "instanceNameTooLong" => LocalizedText::new(
+            "diagnose.error.ssrp_instance_name_too_long",
+            "the instance name is longer than a SQL Server Browser request carries (32 bytes in \
+             the system code page); no request was sent",
+            vec![],
+        ),
         _ => detailed(
             "diagnose.error.ssrp_failed",
             "the lookup failed",
@@ -6443,6 +6958,7 @@ pub(crate) mod tests {
             &LocalizedText::literal(error.to_string()),
             phase,
             authentication,
+            None,
         )
     }
 
@@ -8739,8 +9255,11 @@ pub(crate) mod tests {
         }
     }
 
+    /// sqlcmd's own driver decides the connection even when the diagnostic
+    /// connection's DAC lookup fails (no SQL Server Browser answers here):
+    /// once it connects, the failed lookup is set aside.
     #[test]
-    fn the_driver_is_called_even_when_diagnostic_dac_resolution_is_unavailable() {
+    fn the_driver_is_called_even_when_the_diagnostic_dac_lookup_fails() {
         let (hook, calls) = fake_driver(driver::DriverOutcome {
             connected: true,
             ..driver::DriverOutcome::default()
@@ -8749,6 +9268,11 @@ pub(crate) mod tests {
         request.driver = Some(hook);
         let report = run(request);
         assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            checked(&report, CheckId::InstanceResolution).coverage,
+            Coverage::NotApplicable,
+            "{report:#?}"
+        );
         assert_eq!(
             checked(&report, CheckId::ConnectionAttempt).coverage,
             Coverage::Passed,
@@ -9607,19 +10131,55 @@ pub(crate) mod tests {
         );
     }
     /// The dedicated administrator connection goes over TCP to port 1434, so
-    /// its name resolution and TCP connect run against that port.
+    /// its name resolution and TCP connect run against that port. Where port
+    /// 1434 does not connect, the client then asks SQL Server Browser for the
+    /// default instance's DAC port: when the Browser gives none, port 1434
+    /// stays the TCP path.
     #[test]
     fn the_admin_connection_is_checked_on_port_1434() {
-        let report = run(request("admin:127.0.0.1", Depth::NetworkReachability));
-        let check = |id: CheckId| report.checks.iter().find(|c| c.id == id).unwrap();
-        assert_eq!(check(CheckId::NameResolution).coverage, Coverage::Passed);
-        assert_eq!(
-            check(CheckId::InstanceResolution).coverage,
-            Coverage::NotApplicable
-        );
-        let tcp = check(CheckId::TcpConnect);
-        assert_eq!(tcp.field("port"), Some("1434"), "{report:#?}");
-        assert!(tcp.attempts.iter().all(|a| a.port == 1434));
+        let connected = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                2,
+                &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1434")],
+            );
+        let no_dac_port = default_dac_stages(Some(false), &[RESOLVED, (cs::RESULT, "noAnswer")]);
+        let failed = Ended::Failed(Error::ConnectionError("no answer".to_string()));
+        for (stages, ended, tcp_coverage) in [
+            (connected, Ended::Stopped, Coverage::Passed),
+            (no_dac_port, failed, Coverage::Diagnosed),
+        ] {
+            let report = observed(
+                request("admin:db01", Depth::NetworkReachability),
+                stages,
+                ended,
+            );
+            assert_eq!(
+                checked(&report, CheckId::NameResolution).coverage,
+                Coverage::Passed,
+                "{report:#?}"
+            );
+            let tcp = checked(&report, CheckId::TcpConnect);
+            assert_eq!(tcp.coverage, tcp_coverage, "{report:#?}");
+            assert_eq!(tcp.field("port"), Some("1434"), "{report:#?}");
+            assert!(tcp.attempts.iter().all(|a| a.port == 1434), "{tcp:#?}");
+            let lookup = checked(&report, CheckId::InstanceResolution);
+            if tcp_coverage == Coverage::Passed {
+                assert_eq!(lookup.coverage, Coverage::NotApplicable, "{report:#?}");
+            } else {
+                assert_eq!(lookup.field(BROWSER_REQUEST), Some("dac"), "{report:#?}");
+                assert_eq!(lookup.field("instance"), None);
+            }
+        }
     }
     /// A named instance whose port SQL Server Browser does not give: nothing
     /// that needs a port is tried, and the findings state evidence only, no
@@ -9655,15 +10215,19 @@ pub(crate) mod tests {
             }
         }
     }
-    /// A named instance's DAC port comes from a Browser request the client
-    /// does not make: no port is guessed, and nothing past it is checked.
+    /// A named instance's DAC port comes from SQL Server Browser's DAC
+    /// request: without an answer no port is guessed, none is asked for
+    /// (`admin:` takes none), and nothing past it is checked.
     #[test]
     fn a_named_instance_admin_connection_is_not_guessed() {
         let report = run(request("admin:127.0.0.1\\INST", Depth::SessionValidation));
         let check = |id: CheckId| report.checks.iter().find(|c| c.id == id).unwrap();
         let lookup = check(CheckId::InstanceResolution);
-        assert_eq!(lookup.coverage, Coverage::Inconclusive);
-        assert_eq!(lookup.field("result"), Some("dacLookupUnsupported"));
+        assert_ne!(lookup.coverage, Coverage::Passed, "{report:#?}");
+        assert!(lookup.field("result").is_some(), "{lookup:#?}");
+        assert_eq!(lookup.field(BROWSER_REQUEST), Some("dac"));
+        assert_eq!(lookup.field("instance"), Some("INST"));
+        assert_eq!(lookup.field(REQUIRES), None);
         for id in [
             CheckId::TcpConnect,
             CheckId::ConnectionAttempt,
@@ -9675,8 +10239,1073 @@ pub(crate) mod tests {
                 "{id:?}"
             );
         }
-        assert!(report.limitations.iter().any(|l| l.contains("DAC request")));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.text.render("en-US").starts_with(
+                    "SQL Server Browser on 127.0.0.1 gave no dedicated administrator"
+                )),
+            "{:#?}",
+            report.findings
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| !f.text.contains("port explicitly")),
+            "{:#?}",
+            report.findings
+        );
+        assert!(report.limitations.is_empty(), "{:#?}", report.limitations);
         assert_eq!(report.exit_code(), 2, "{report:#?}");
+    }
+
+    /// An instance name longer than a SQL Server Browser request carries
+    /// (32 bytes in the system code page) is not sent: instance resolution
+    /// is the input's failure, not the Browser's, asks for no port, and
+    /// blocks the checks after it. The errors read as the driver words a
+    /// failed lookup.
+    #[test]
+    fn an_instance_name_too_long_for_a_browser_request_is_the_inputs_failure() {
+        let long = "A".repeat(33);
+        for (server, lookup_error) in [
+            (
+                format!("admin:127.0.0.1\\{long}"),
+                "An error occurred while obtaining the dedicated administrator connection (DAC) \
+                 port.",
+            ),
+            (
+                format!("tcp:127.0.0.1\\{long}"),
+                "Error Locating Server/Instance Specified",
+            ),
+        ] {
+            let report = run(request(&server, Depth::SessionValidation));
+            let lookup = checked(&report, CheckId::InstanceResolution);
+            assert_eq!(
+                lookup.coverage,
+                Coverage::Diagnosed,
+                "{server}: {report:#?}"
+            );
+            assert_eq!(lookup.field("result"), Some("instanceNameTooLong"));
+            assert_eq!(lookup.field(REQUIRES), None);
+            assert_eq!(
+                lookup.domain,
+                Some(Domain::specific("client.inputConfiguration"))
+            );
+            for id in [
+                CheckId::TcpConnect,
+                CheckId::ConnectionAttempt,
+                CheckId::SessionValidation,
+            ] {
+                assert_eq!(
+                    checked(&report, id).skip,
+                    Some(Skip::BlockedBy(CheckId::InstanceResolution)),
+                    "{server}: {id:?}"
+                );
+            }
+            let findings: Vec<String> = report
+                .findings
+                .iter()
+                .map(|f| f.text.render("en-US"))
+                .collect();
+            assert_eq!(
+                findings,
+                [format!(
+                    "The instance name {long} is longer than a SQL Server Browser request \
+                     carries (32 bytes in the system code page), so no request was sent to SQL \
+                     Server Browser on 127.0.0.1."
+                )],
+                "{server}"
+            );
+            let text = report::text(&report);
+            assert!(
+                text.contains(&format!(
+                    "127.0.0.1\\{long}: instance name too long for a SQL Server Browser request"
+                )),
+                "{text}"
+            );
+            let errors = error_lines(&text);
+            assert_eq!(errors.len(), 2, "{text}");
+            assert!(errors[0].contains(lookup_error), "{text}");
+            assert!(errors[1].contains("A network-related"), "{text}");
+            assert_eq!(report.exit_code(), 1, "{server}");
+        }
+    }
+
+    /// A default instance's dedicated administrator connection to db01: port
+    /// 1434 refused, then SQL Server Browser's DAC lookup for `MSSQLServer`,
+    /// ended (`ok`) with `lookup`'s details. A lookup that resolved the name
+    /// lists its addresses there (see [`RESOLVED`]).
+    fn default_dac_stages(ok: Option<bool>, lookup: &[(&'static str, &'static str)]) -> Stages {
+        refused_default_dac_stages(&[], ok, lookup)
+    }
+
+    /// [`default_dac_stages`], with port 1434's resolver failing and the
+    /// client going on with the address its DNS cache kept, which refused.
+    fn cached_default_dac_stages(
+        ok: Option<bool>,
+        lookup: &[(&'static str, &'static str)],
+    ) -> Stages {
+        refused_default_dac_stages(
+            &[
+                (cs::SOURCE, cs::SOURCE_FALLBACK_CACHE),
+                (cs::OS_ERROR, "11001"),
+                (cs::IO_KIND, "Uncategorized"),
+                (cs::ERROR, "No such host is known. (os error 11001)"),
+            ],
+            ok,
+            lookup,
+        )
+    }
+
+    /// [`default_dac_stages`], with `resolving`'s details added to port
+    /// 1434's resolving.
+    fn refused_default_dac_stages(
+        resolving: &[(&'static str, &'static str)],
+        ok: Option<bool>,
+        lookup: &[(&'static str, &'static str)],
+    ) -> Stages {
+        let mut dns = vec![(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")];
+        dns.extend_from_slice(resolving);
+        let refused = Stages::new().add(Stage::Dns, Some(true), 0, 1, &dns).add(
+            Stage::Tcp,
+            Some(false),
+            1,
+            2,
+            &[
+                (cs::ADDRESS, "10.0.0.1"),
+                (cs::PORT, "1434"),
+                (cs::OS_ERROR, "10061"),
+                (cs::IO_KIND, "ConnectionRefused"),
+                (cs::ERROR, "refused"),
+            ],
+        );
+        then_default_dac_lookup(refused, 2, ok, lookup)
+    }
+
+    /// [`default_dac_stages`], with port 1434's name not resolving (it
+    /// resolves again for the lookup, which lists the addresses).
+    fn unresolved_default_dac_stages(
+        ok: Option<bool>,
+        lookup: &[(&'static str, &'static str)],
+    ) -> Stages {
+        let unresolved = Stages::new().add(
+            Stage::Dns,
+            Some(false),
+            0,
+            1,
+            &[
+                (cs::HOST, "db01"),
+                (cs::OS_ERROR, "11001"),
+                (cs::ERROR, "No such host is known. (os error 11001)"),
+            ],
+        );
+        then_default_dac_lookup(unresolved, 1, ok, lookup)
+    }
+
+    /// `stages`, then SQL Server Browser's DAC lookup for db01's
+    /// `MSSQLServer`, from `at` ms for 3 ms, ended (`ok`) with `lookup`'s
+    /// details.
+    fn then_default_dac_lookup(
+        stages: Stages,
+        at: u64,
+        ok: Option<bool>,
+        lookup: &[(&'static str, &'static str)],
+    ) -> Stages {
+        let mut details = vec![
+            (cs::SERVER, "db01"),
+            (cs::INSTANCE, "MSSQLServer"),
+            (cs::REQUEST, cs::REQUEST_DAC),
+        ];
+        details.extend_from_slice(lookup);
+        stages.add(Stage::InstanceLookup, ok, at, at + 3, &details)
+    }
+
+    /// The addresses a lookup that resolved db01 records.
+    const RESOLVED: (&str, &str) = (cs::ADDRESSES, "10.0.0.1");
+
+    fn error_lines(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|l| l.trim_start().starts_with("Sqlcmd: Error:"))
+            .collect()
+    }
+
+    /// A named instance's DAC port, from SQL Server Browser's DAC request, is
+    /// the TCP path's port.
+    #[test]
+    fn a_named_instance_admin_connection_connects_to_its_dac_port() {
+        let stages = Stages::new()
+            .add(
+                Stage::InstanceLookup,
+                Some(true),
+                0,
+                3,
+                &[
+                    (cs::SERVER, "db01"),
+                    (cs::INSTANCE, "INST"),
+                    (cs::REQUEST, cs::REQUEST_DAC),
+                    (cs::ADDRESSES, "10.0.0.1"),
+                    (cs::PORT, "1500"),
+                ],
+            )
+            .add(
+                Stage::Dns,
+                Some(true),
+                3,
+                4,
+                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                4,
+                5,
+                &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1500")],
+            );
+        let report = observed(
+            request(r"admin:db01\INST", Depth::NetworkReachability),
+            stages,
+            Ended::Stopped,
+        );
+        let lookup = checked(&report, CheckId::InstanceResolution);
+        assert_eq!(lookup.coverage, Coverage::Passed, "{report:#?}");
+        assert_eq!(lookup.field(BROWSER_REQUEST), Some("dac"));
+        assert_eq!(lookup.field("port"), Some("1500"));
+        let tcp = checked(&report, CheckId::TcpConnect);
+        assert_eq!(tcp.coverage, Coverage::Passed, "{report:#?}");
+        assert_eq!(tcp.field("port"), Some("1500"));
+        assert!(report.findings.is_empty(), "{:#?}", report.findings);
+        let text = report::text(&report);
+        assert!(text.contains(r"db01\INST: DAC port 1500"), "{text}");
+    }
+
+    /// An answer to the DAC request that is not a DAC port: evidence about
+    /// the Browser, reported as SNI reports it (error 43), with no port asked
+    /// for and no timeout line.
+    #[test]
+    fn a_named_instance_dac_answer_that_is_not_a_port_is_sni_error_43() {
+        let stages = Stages::new().add(
+            Stage::InstanceLookup,
+            Some(false),
+            0,
+            3,
+            &[
+                (cs::SERVER, "db01"),
+                (cs::INSTANCE, "INST"),
+                (cs::REQUEST, cs::REQUEST_DAC),
+                (cs::ADDRESSES, "10.0.0.1"),
+                (cs::RESULT, "invalidResponse"),
+                (
+                    cs::ERROR,
+                    "SQL Server Browser's DAC answer is 5 bytes, not 6",
+                ),
+            ],
+        );
+        let report = observed(
+            request(r"admin:db01\INST", Depth::SessionValidation),
+            stages,
+            Ended::Failed(Error::ConnectionError("no DAC port".to_string())),
+        );
+        let lookup = checked(&report, CheckId::InstanceResolution);
+        assert_eq!(lookup.coverage, Coverage::Diagnosed, "{report:#?}");
+        assert_eq!(lookup.field("result"), Some("invalidResponse"));
+        assert_eq!(lookup.field(REQUIRES), None);
+        assert_eq!(
+            checked(&report, CheckId::TcpConnect).skip,
+            Some(Skip::BlockedBy(CheckId::InstanceResolution))
+        );
+        let text = report::text(&report);
+        assert!(text.contains(r"db01\INST: no DAC port"), "{text}");
+        let errors = error_lines(&text);
+        assert_eq!(errors.len(), 2, "{text}");
+        assert!(
+            errors[0].contains(
+                "An error occurred while obtaining the dedicated administrator connection (DAC) \
+                 port. Make sure that SQL Browser is running, or check the error log for the \
+                 port number [xFFFFFFFF]."
+            ),
+            "{text}"
+        );
+        assert!(errors[1].contains("A network-related"), "{text}");
+    }
+
+    /// The DAC lookup's failures keep their classes: no answer, and a time
+    /// limit spent on it, are inconclusive, with the timeout line; a request
+    /// this computer would not send makes the run partial; a name that does
+    /// not resolve is name resolution's. None asks for a port, and each
+    /// reads as SNI's error 43.
+    #[test]
+    fn a_named_instance_dac_lookup_keeps_its_failure_classes() {
+        const NOT_OBTAINED: &str = "SQL Server Network Interfaces: An error occurred while \
+             obtaining the dedicated administrator connection (DAC) port.";
+        let lookup = |ok: Option<bool>, details: &[(&'static str, &'static str)]| {
+            let mut all = vec![
+                (cs::SERVER, "db01"),
+                (cs::INSTANCE, "INST"),
+                (cs::REQUEST, cs::REQUEST_DAC),
+            ];
+            all.extend_from_slice(details);
+            Stages::new().add(Stage::InstanceLookup, ok, 0, 2000, &all)
+        };
+        let failed = || Ended::Failed(Error::ConnectionError("no DAC port".to_string()));
+        let dac = || request(r"admin:db01\INST", Depth::SessionValidation);
+        let no_port_asked = |report: &Report| {
+            assert_eq!(
+                checked(report, CheckId::InstanceResolution).field(REQUIRES),
+                None
+            );
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .all(|f| !f.text.contains("port explicitly")),
+                "{:#?}",
+                report.findings
+            );
+        };
+
+        for (stages, ended, result) in [
+            (
+                lookup(
+                    Some(false),
+                    &[(cs::ADDRESSES, "10.0.0.1"), (cs::RESULT, "noAnswer")],
+                ),
+                failed(),
+                "noAnswer",
+            ),
+            (
+                lookup(None, &[(cs::ADDRESSES, "10.0.0.1")]),
+                timed_out(),
+                "timedOut",
+            ),
+        ] {
+            let report = observed(dac(), stages, ended);
+            let check = checked(&report, CheckId::InstanceResolution);
+            assert_eq!(check.coverage, Coverage::Inconclusive, "{report:#?}");
+            assert_eq!(check.field("result"), Some(result));
+            assert_eq!(
+                checked(&report, CheckId::TcpConnect).skip,
+                Some(Skip::BlockedBy(CheckId::InstanceResolution)),
+                "{result}"
+            );
+            no_port_asked(&report);
+            let text = report::text(&report);
+            assert!(text.contains(NOT_OBTAINED), "{text}");
+            assert!(text.contains("Login timeout expired"), "{text}");
+        }
+
+        let report = observed(
+            dac(),
+            lookup(
+                Some(false),
+                &[(cs::RESULT, "socketFailed"), (cs::OS_ERROR, "10055")],
+            ),
+            failed(),
+        );
+        assert_eq!(report.execution_status, ExecutionStatus::Partial);
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|l| l.contains("did not let sqlcmd ask SQL Server Browser")),
+            "{:#?}",
+            report.limitations
+        );
+        assert_eq!(
+            checked(&report, CheckId::TcpConnect).skip,
+            Some(Skip::BlockedBy(CheckId::InstanceResolution))
+        );
+        no_port_asked(&report);
+        assert!(report::text(&report).contains(NOT_OBTAINED));
+
+        let report = observed(
+            dac(),
+            lookup(
+                Some(false),
+                &[
+                    (cs::RESULT, "nameResolutionFailed"),
+                    (cs::OS_ERROR, "11001"),
+                    (cs::ERROR, "No such host is known."),
+                ],
+            ),
+            failed(),
+        );
+        assert_eq!(
+            checked(&report, CheckId::NameResolution).field("result"),
+            Some("notFound")
+        );
+        assert_eq!(
+            checked(&report, CheckId::InstanceResolution).skip,
+            Some(Skip::BlockedBy(CheckId::NameResolution))
+        );
+        let text = report::text(&report);
+        let errors = error_lines(&text);
+        assert!(errors[0].contains(NOT_OBTAINED), "{text}");
+        assert!(!text.contains("Error Locating Server"), "{text}");
+    }
+
+    /// Port 1434 refused and SQL Server Browser gave no DAC port: SNI
+    /// reports the lookup's failure (error 43), not port 1434's, whose
+    /// error is kept, superseded, and the lookup blocks the checks after it.
+    /// Refused away from the loopback address, the DAC may be accepted only
+    /// on it.
+    #[test]
+    fn a_default_dac_lookup_that_fails_is_reported_instead_of_port_1434() {
+        let report = observed(
+            request("admin:db01", Depth::SessionValidation),
+            default_dac_stages(Some(false), &[RESOLVED, (cs::RESULT, "noAnswer")]),
+            Ended::Failed(Error::ConnectionError("no answer".to_string())),
+        );
+        let lookup = checked(&report, CheckId::InstanceResolution);
+        assert_eq!(lookup.coverage, Coverage::Inconclusive, "{report:#?}");
+        assert_eq!(lookup.field(BROWSER_REQUEST), Some("dac"));
+        assert_eq!(lookup.field("instance"), None);
+        assert_eq!(lookup.field("result"), Some("noAnswer"));
+        assert_eq!(lookup.field(REQUIRES), None);
+        let tcp = checked(&report, CheckId::TcpConnect);
+        assert_eq!(tcp.coverage, Coverage::Diagnosed, "{report:#?}");
+        assert_eq!(tcp.field("port"), Some("1434"));
+        for id in [CheckId::ConnectionAttempt, CheckId::SessionValidation] {
+            assert_eq!(
+                checked(&report, id).skip,
+                Some(Skip::BlockedBy(CheckId::InstanceResolution)),
+                "{id:?}: {report:#?}"
+            );
+        }
+        let port_1434: Vec<&ErrorRecord> = report
+            .errors
+            .iter()
+            .filter(|e| e.check == CheckId::TcpConnect)
+            .collect();
+        assert!(
+            !port_1434.is_empty() && port_1434.iter().all(|e| e.superseded),
+            "{:#?}",
+            report.errors
+        );
+        let rendered: Vec<String> = report
+            .findings
+            .iter()
+            .map(|f| f.text.render("en-US"))
+            .collect();
+        assert!(
+            rendered.iter().any(|f| f.starts_with(
+                "Port 1434 did not connect, and SQL Server Browser on db01 gave no other \
+                 dedicated administrator connection (DAC) port for the default instance: "
+            )),
+            "{rendered:#?}"
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.certainty == Certainty::Suspected
+                    && f.text.contains("'remote admin connections'")),
+            "{rendered:#?}"
+        );
+        let text = report::text(&report);
+        assert!(text.contains("db01: no DAC port"), "{text}");
+        let errors = error_lines(&text);
+        assert_eq!(errors.len(), 3, "{text}");
+        assert!(
+            errors.iter().any(|l| l.contains(
+                "An error occurred while obtaining the dedicated administrator connection (DAC) \
+                 port."
+            )),
+            "{text}"
+        );
+        assert!(
+            errors.iter().any(|l| l.contains("Login timeout expired")),
+            "{text}"
+        );
+        assert!(errors[2].contains("A network-related"), "{text}");
+        assert!(!text.contains("TCP Provider"), "{text}");
+    }
+
+    /// Port 1434 refused after its name resolved, and then the DAC lookup's
+    /// own resolving failed (another resolution of the same name, within the
+    /// Browser's time limit): name resolution passed, so the lookup reports
+    /// its failure itself, worded as SNI's error 43, rather than deferring
+    /// to name resolution and leaving no error current.
+    #[test]
+    fn a_default_dac_lookup_that_cannot_resolve_the_name_again_reports_it() {
+        const NOT_OBTAINED: &str = "SQL Server Network Interfaces: An error occurred while \
+             obtaining the dedicated administrator connection (DAC) port.";
+        let not_found = || {
+            default_dac_stages(
+                Some(false),
+                &[
+                    (cs::RESULT, "nameResolutionFailed"),
+                    (cs::OS_ERROR, "11001"),
+                    (cs::ERROR, "No such host is known. (os error 11001)"),
+                ],
+            )
+        };
+        let failed = || Ended::Failed(Error::ConnectionError("no DAC port".to_string()));
+        for (stages, ended, result, problem, timeout_line) in [
+            (
+                not_found(),
+                failed(),
+                "nameResolutionFailed",
+                "the server name did not resolve: No such host is known. (os error 11001)",
+                false,
+            ),
+            (
+                default_dac_stages(Some(false), &[(cs::RESULT, "timedOut")]),
+                failed(),
+                "timedOut",
+                "the server name did not resolve in the time limit",
+                true,
+            ),
+            (
+                default_dac_stages(None, &[]),
+                timed_out(),
+                "timedOut",
+                "the server name did not resolve in the time limit",
+                true,
+            ),
+        ] {
+            let report = observed(
+                request("admin:db01", Depth::SessionValidation),
+                stages,
+                ended,
+            );
+            assert_eq!(
+                checked(&report, CheckId::NameResolution).coverage,
+                Coverage::Passed,
+                "{result}: {report:#?}"
+            );
+            let lookup = checked(&report, CheckId::InstanceResolution);
+            assert_eq!(lookup.skip, None, "{result}: {report:#?}");
+            assert_eq!(lookup.coverage, Coverage::Inconclusive, "{result}");
+            assert_eq!(lookup.field("result"), Some(result));
+            assert_eq!(lookup.field(BROWSER_REQUEST), Some("dac"));
+            assert_eq!(
+                lookup.domain,
+                Some(Domain::undetermined(&[
+                    "connectivity.nameResolution",
+                    "connectivity.network"
+                ])),
+                "{result}"
+            );
+            assert!(
+                report.findings.iter().any(|f| f.text.render("en-US")
+                    == format!(
+                        "Port 1434 did not connect, and SQL Server Browser on db01 gave no \
+                         other dedicated administrator connection (DAC) port for the default \
+                         instance: {problem}."
+                    )),
+                "{result}: {:#?}",
+                report.findings
+            );
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .filter(|e| e.check == CheckId::TcpConnect)
+                    .all(|e| e.superseded),
+                "{result}: {:#?}",
+                report.errors
+            );
+            let text = report::text(&report);
+            let errors = error_lines(&text);
+            // `Login timeout expired` comes first outside Windows.
+            assert!(
+                errors.iter().any(|l| l.contains(NOT_OBTAINED)),
+                "{result}: {text}"
+            );
+            assert_eq!(
+                errors.iter().any(|l| l.contains("Login timeout expired")),
+                timeout_line,
+                "{result}: {text}"
+            );
+            assert!(
+                errors
+                    .last()
+                    .is_some_and(|l| l.contains("A network-related")),
+                "{result}: {text}"
+            );
+        }
+
+        // Port 1434's own resolving failed too: name resolution reports it,
+        // in SNI's words for the DAC lookup, as before.
+        let stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(false),
+                0,
+                1,
+                &[
+                    (cs::HOST, "db01"),
+                    (cs::OS_ERROR, "11001"),
+                    (cs::ERROR, "No such host is known. (os error 11001)"),
+                ],
+            )
+            .add(
+                Stage::InstanceLookup,
+                Some(false),
+                1,
+                2,
+                &[
+                    (cs::SERVER, "db01"),
+                    (cs::INSTANCE, "MSSQLServer"),
+                    (cs::REQUEST, cs::REQUEST_DAC),
+                    (cs::RESULT, "nameResolutionFailed"),
+                    (cs::OS_ERROR, "11001"),
+                    (cs::ERROR, "No such host is known. (os error 11001)"),
+                ],
+            );
+        let report = observed(
+            request("admin:db01", Depth::SessionValidation),
+            stages,
+            failed(),
+        );
+        assert_eq!(
+            checked(&report, CheckId::NameResolution).field("result"),
+            Some("notFound")
+        );
+        assert_eq!(
+            checked(&report, CheckId::InstanceResolution).skip,
+            Some(Skip::BlockedBy(CheckId::NameResolution))
+        );
+        let text = report::text(&report);
+        assert!(error_lines(&text)[0].contains(NOT_OBTAINED), "{text}");
+    }
+
+    /// Port 1434 refused and SQL Server Browser gave 1434 again: the client
+    /// stops there, and reports port 1434's failure as SNI's error 42. When
+    /// the client went on with the address its DNS cache kept after the
+    /// resolver failed, the lookup resolved the name: name resolution is the
+    /// lookup's, the resolver's error is kept, superseded, and the report is
+    /// the same, with the refused connect's error 42 alone.
+    #[test]
+    fn a_default_dac_port_given_again_is_port_1434s_failure() {
+        for (stages, resolver_errors) in [
+            (
+                default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1434")]),
+                0,
+            ),
+            (
+                cached_default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1434")]),
+                1,
+            ),
+        ] {
+            let report = observed(
+                request("admin:db01", Depth::SessionValidation),
+                stages,
+                Ended::Failed(Error::ConnectionError(
+                    "Could not establish dedicated administrator connection (DAC) on default port."
+                        .to_string(),
+                )),
+            );
+            assert_eq!(
+                checked(&report, CheckId::NameResolution).coverage,
+                Coverage::Passed,
+                "{report:#?}"
+            );
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .all(|f| f.check != CheckId::NameResolution),
+                "{:#?}",
+                report.findings
+            );
+            let resolver: Vec<&ErrorRecord> = report
+                .errors
+                .iter()
+                .filter(|e| e.check == CheckId::NameResolution)
+                .collect();
+            assert_eq!(resolver.len(), resolver_errors, "{:#?}", report.errors);
+            assert!(
+                resolver.iter().all(|e| e.superseded && e.text.is_none()),
+                "{:#?}",
+                report.errors
+            );
+            let lookup = checked(&report, CheckId::InstanceResolution);
+            assert_eq!(lookup.coverage, Coverage::Passed, "{report:#?}");
+            assert_eq!(lookup.field("port"), Some("1434"));
+            assert_eq!(lookup.field("instance"), None);
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.certainty == Certainty::Confirmed
+                        && f.check == CheckId::InstanceResolution
+                        && f.text.render("en-US")
+                            == "Port 1434 did not connect, and SQL Server Browser on db01 gave \
+                            1434 as the default instance's dedicated administrator connection \
+                            (DAC) port: as the client does, sqlcmd does not try it again."),
+                "{:#?}",
+                report.findings
+            );
+            let tcp = checked(&report, CheckId::TcpConnect);
+            assert_eq!(tcp.coverage, Coverage::Diagnosed, "{report:#?}");
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.check == CheckId::TcpConnect && !e.superseded),
+                "{:#?}",
+                report.errors
+            );
+            assert_eq!(
+                checked(&report, CheckId::ConnectionAttempt).skip,
+                Some(Skip::BlockedBy(CheckId::TcpConnect))
+            );
+            let text = report::text(&report);
+            assert!(text.contains("db01: DAC port 1434"), "{text}");
+            let errors = error_lines(&text);
+            assert_eq!(errors.len(), 2, "{text}");
+            assert!(
+                errors[0].contains(
+                    "SQL Server Network Interfaces: Could not establish dedicated administrator \
+                     connection (DAC) on default port. Make sure that DAC is enabled [10061]."
+                ),
+                "{text}"
+            );
+            assert!(errors[1].contains("A network-related"), "{text}");
+        }
+    }
+
+    /// Port 1434 refused and SQL Server Browser gave another DAC port, which
+    /// connected: port 1434 was moved past, its error kept, superseded.
+    #[test]
+    fn a_default_dac_moves_past_port_1434_to_the_port_the_browser_gave() {
+        let stages = default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1500")])
+            .add(
+                Stage::Dns,
+                Some(true),
+                5,
+                6,
+                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                6,
+                7,
+                &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1500")],
+            );
+        let report = observed(
+            request("admin:db01", Depth::NetworkReachability),
+            stages,
+            Ended::Stopped,
+        );
+        assert_eq!(
+            checked(&report, CheckId::InstanceResolution).field("port"),
+            Some("1500")
+        );
+        let tcp = checked(&report, CheckId::TcpConnect);
+        assert_eq!(tcp.coverage, Coverage::Passed, "{report:#?}");
+        assert_eq!(tcp.field("port"), Some("1500"));
+        assert!(tcp.attempts.iter().all(|a| a.port == 1500), "{tcp:#?}");
+        assert!(
+            report.checks.iter().all(|c| !c.coverage.failed()),
+            "{report:#?}"
+        );
+        assert!(
+            report.findings.iter().any(|f| f.certainty == Certainty::Informational
+                && f.text.render("en-US")
+                    == "Port 1434, a default instance's dedicated administrator connection (DAC) \
+                        port, did not connect (refused); as the client does, sqlcmd then asked \
+                        SQL Server Browser for the DAC port, checked below."),
+            "{:#?}",
+            report.findings
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .all(|e| e.superseded && e.text.is_none()),
+            "{:#?}",
+            report.errors
+        );
+    }
+
+    /// Port 1434's resolver failed, and SQL Server Browser gave another DAC
+    /// port, which connected: port 1434 was moved past, its resolver error
+    /// kept, superseded, whether its name did not resolve, given as the
+    /// reason, or the client went on with the address its DNS cache kept,
+    /// whose refused connect is then the reason.
+    #[test]
+    fn a_default_dac_port_1434_whose_name_did_not_resolve_is_moved_past_with_its_error() {
+        for (stages, reason) in [
+            (
+                unresolved_default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1500")]),
+                "No such host is known. (os error 11001)",
+            ),
+            (
+                cached_default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1500")]),
+                "refused",
+            ),
+        ] {
+            let stages = stages
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    5,
+                    6,
+                    &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+                )
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    6,
+                    7,
+                    &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1500")],
+                );
+            let report = observed(
+                request("admin:db01", Depth::NetworkReachability),
+                stages,
+                Ended::Stopped,
+            );
+            assert!(
+                report.checks.iter().all(|c| !c.coverage.failed()),
+                "{reason}: {report:#?}"
+            );
+            assert_eq!(
+                checked(&report, CheckId::TcpConnect).field("port"),
+                Some("1500")
+            );
+            let unresolved: Vec<&ErrorRecord> = report
+                .errors
+                .iter()
+                .filter(|e| e.check == CheckId::NameResolution)
+                .collect();
+            assert_eq!(unresolved.len(), 1, "{reason}: {:#?}", report.errors);
+            assert!(unresolved[0].superseded && unresolved[0].text.is_none());
+            assert_eq!(unresolved[0].os_error, Some(11001));
+            assert_eq!(unresolved[0].code.as_deref(), Some("notFound"));
+            assert!(
+                report.errors.iter().all(|e| e.superseded),
+                "{reason}: {:#?}",
+                report.errors
+            );
+            assert!(
+                report.findings.iter().any(|f| f.certainty == Certainty::Informational
+                    && f.text.render("en-US")
+                        == format!(
+                            "Port 1434, a default instance's dedicated administrator connection \
+                             (DAC) port, did not connect ({reason}); as the client does, sqlcmd \
+                             then asked SQL Server Browser for the DAC port, checked below."
+                        )),
+                "{reason}: {:#?}",
+                report.findings
+            );
+        }
+    }
+
+    /// Port 1434's name did not resolve, and SQL Server Browser gave 1434
+    /// again: SNI's error 42, with the resolver's code, not a TCP provider
+    /// line.
+    #[test]
+    fn a_default_dac_port_given_again_after_its_name_did_not_resolve_is_sni_error_42() {
+        let report = observed(
+            request("admin:db01", Depth::SessionValidation),
+            unresolved_default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1434")]),
+            Ended::Failed(Error::ConnectionError(
+                "Could not establish dedicated administrator connection (DAC) on default port."
+                    .to_string(),
+            )),
+        );
+        assert_eq!(
+            checked(&report, CheckId::NameResolution).field("result"),
+            Some("notFound"),
+            "{report:#?}"
+        );
+        let text = report::text(&report);
+        let errors = error_lines(&text);
+        assert_eq!(errors.len(), 2, "{text}");
+        assert!(
+            errors[0].contains(
+                "SQL Server Network Interfaces: Could not establish dedicated administrator \
+                 connection (DAC) on default port. Make sure that DAC is enabled [11001]."
+            ),
+            "{text}"
+        );
+        assert!(errors[1].contains("A network-related"), "{text}");
+        assert!(!text.contains("TCP Provider"), "{text}");
+    }
+
+    /// Port 1434's name did not resolve, the DAC lookup resolved it again,
+    /// and SQL Server Browser gave no DAC port: name resolution is the
+    /// lookup's, which passed, and port 1434's resolver error is kept,
+    /// superseded. The lookup's failure is the report's, blocks the checks
+    /// after it, and is what SNI reports (error 43), with the time-limit
+    /// line.
+    #[test]
+    fn a_default_dac_lookup_that_resolved_the_name_again_is_reported_instead_of_it() {
+        const NOT_OBTAINED: &str = "SQL Server Network Interfaces: An error occurred while \
+             obtaining the dedicated administrator connection (DAC) port.";
+        let report = observed(
+            request("admin:db01", Depth::SessionValidation),
+            unresolved_default_dac_stages(Some(false), &[RESOLVED, (cs::RESULT, "noAnswer")]),
+            Ended::Failed(Error::ConnectionError("no answer".to_string())),
+        );
+        let name = checked(&report, CheckId::NameResolution);
+        assert_eq!(name.coverage, Coverage::Passed, "{report:#?}");
+        assert_eq!(name.field("result"), Some("resolved"));
+        assert_eq!(name.field("addresses"), Some("10.0.0.1"));
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| f.check != CheckId::NameResolution),
+            "{:#?}",
+            report.findings
+        );
+        assert_eq!(
+            checked(&report, CheckId::InstanceResolution).field("result"),
+            Some("noAnswer"),
+            "{report:#?}"
+        );
+        assert_eq!(
+            report.domain,
+            Some(Domain::undetermined(&[
+                "connectivity.instanceResolution",
+                "connectivity.network"
+            ])),
+            "{report:#?}"
+        );
+        for id in [
+            CheckId::TcpConnect,
+            CheckId::ConnectionAttempt,
+            CheckId::SessionValidation,
+        ] {
+            assert_eq!(
+                checked(&report, id).skip,
+                Some(Skip::BlockedBy(CheckId::InstanceResolution)),
+                "{id:?}: {report:#?}"
+            );
+        }
+        let unresolved: Vec<&ErrorRecord> = report
+            .errors
+            .iter()
+            .filter(|e| e.check == CheckId::NameResolution)
+            .collect();
+        assert_eq!(unresolved.len(), 1, "{:#?}", report.errors);
+        assert!(unresolved[0].superseded && unresolved[0].text.is_none());
+        assert_eq!(unresolved[0].os_error, Some(11001));
+        assert_eq!(unresolved[0].code.as_deref(), Some("notFound"));
+        let text = report::text(&report);
+        let errors = error_lines(&text);
+        assert_eq!(errors.len(), 3, "{text}");
+        // `Login timeout expired` comes first outside Windows.
+        assert!(errors.iter().any(|l| l.contains(NOT_OBTAINED)), "{text}");
+        assert!(
+            errors.iter().any(|l| l.contains("Login timeout expired")),
+            "{text}"
+        );
+        assert!(
+            errors
+                .last()
+                .is_some_and(|l| l.contains("A network-related")),
+            "{text}"
+        );
+        assert!(!text.contains("TCP Provider"), "{text}");
+    }
+
+    /// Port 1434's resolver failed and the client went on with the address
+    /// its DNS cache kept, which refused; the DAC lookup, which resolves
+    /// without that cache, then resolved the name, and SQL Server Browser
+    /// gave no DAC port: name resolution is the lookup's, port 1434's
+    /// resolver error is kept, superseded, and its refused connect is still
+    /// checked. The lookup's failure is the report's and blocks the checks
+    /// after it.
+    #[test]
+    fn a_default_dac_lookup_that_resolved_the_name_supersedes_port_1434s_cache_fallback() {
+        let report = observed(
+            request("admin:db01", Depth::SessionValidation),
+            cached_default_dac_stages(Some(false), &[RESOLVED, (cs::RESULT, "noAnswer")]),
+            Ended::Failed(Error::ConnectionError("no answer".to_string())),
+        );
+        let name = checked(&report, CheckId::NameResolution);
+        assert_eq!(name.coverage, Coverage::Passed, "{report:#?}");
+        assert_eq!(name.field("result"), Some("resolved"));
+        assert_eq!(name.field("source"), None);
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| f.check != CheckId::NameResolution),
+            "{:#?}",
+            report.findings
+        );
+        let tcp = checked(&report, CheckId::TcpConnect);
+        assert_eq!(tcp.coverage, Coverage::Diagnosed, "{report:#?}");
+        assert_eq!(tcp.field("port"), Some("1434"));
+        let results: Vec<TcpResult> = tcp.attempts.iter().map(|a| a.result).collect();
+        assert_eq!(results, [TcpResult::Refused], "{tcp:#?}");
+        assert_eq!(
+            report.domain,
+            Some(Domain::undetermined(&[
+                "connectivity.instanceResolution",
+                "connectivity.network"
+            ])),
+            "{report:#?}"
+        );
+        for id in [CheckId::ConnectionAttempt, CheckId::SessionValidation] {
+            assert_eq!(
+                checked(&report, id).skip,
+                Some(Skip::BlockedBy(CheckId::InstanceResolution)),
+                "{id:?}: {report:#?}"
+            );
+        }
+        let resolver: Vec<&ErrorRecord> = report
+            .errors
+            .iter()
+            .filter(|e| e.check == CheckId::NameResolution)
+            .collect();
+        assert_eq!(resolver.len(), 1, "{:#?}", report.errors);
+        assert!(resolver[0].superseded && resolver[0].text.is_none());
+        assert_eq!(resolver[0].os_error, Some(11001));
+        assert_eq!(resolver[0].code.as_deref(), Some("notFound"));
+        assert!(
+            report
+                .errors
+                .iter()
+                .filter(|e| e.check == CheckId::TcpConnect)
+                .all(|e| e.superseded),
+            "{:#?}",
+            report.errors
+        );
+        let text = report::text(&report);
+        assert_eq!(error_lines(&text).len(), 3, "{text}");
+        assert!(!text.contains("TCP Provider"), "{text}");
+    }
+
+    /// The time limit ran out after SQL Server Browser gave another DAC port,
+    /// before the client tried it: port 1434 was moved past, and the port
+    /// the Browser gave is not attempted.
+    #[test]
+    fn a_default_dac_port_the_time_limit_left_untried_is_not_attempted() {
+        let report = observed(
+            request("admin:db01", Depth::SessionValidation),
+            default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1500")]),
+            timed_out(),
+        );
+        let tcp = checked(&report, CheckId::TcpConnect);
+        assert_eq!(tcp.coverage, Coverage::Inconclusive, "{report:#?}");
+        assert_eq!(tcp.field("result"), Some("notAttempted"));
+        assert_eq!(tcp.field("port"), Some("1500"));
+        assert!(
+            report
+                .errors
+                .iter()
+                .filter(|e| e.code.as_deref() == Some("refused"))
+                .all(|e| e.superseded),
+            "{:#?}",
+            report.errors
+        );
+        assert!(
+            report.findings.iter().any(|f| f
+                .text
+                .render("en-US")
+                .starts_with("Port 1434, a default instance's")),
+            "{:#?}",
+            report.findings
+        );
     }
     /// Work that blocks (a slow DNS server, say) does not block the runtime:
     /// a cancel racing it is seen at once, and the work gets only its budget.
@@ -9739,12 +11368,16 @@ pub(crate) mod tests {
 
     /// A cancel while SQL Server Browser is asked for a named instance's DAC:
     /// the addresses the lookup already resolved still pass name resolution,
-    /// and the DAC port stays unchecked. Without them, name resolution was
+    /// and the DAC lookup was canceled. Without them, name resolution was
     /// canceled.
     #[test]
     fn a_canceled_named_admin_connection_keeps_its_name_resolution() {
         let pending = |addresses: Option<&'static str>| {
-            let mut details = vec![(cs::SERVER, "db01"), (cs::INSTANCE, "INST")];
+            let mut details = vec![
+                (cs::SERVER, "db01"),
+                (cs::INSTANCE, "INST"),
+                (cs::REQUEST, cs::REQUEST_DAC),
+            ];
             details.extend(addresses.map(|a| (cs::ADDRESSES, a)));
             Stages::new().add(Stage::InstanceLookup, None, 0, 900, &details)
         };
@@ -9765,7 +11398,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(addresses, ["10.0.0.1", "10.0.0.2"]);
         let lookup = checked(&report, CheckId::InstanceResolution);
-        assert_eq!(lookup.field("result"), Some("dacLookupUnsupported"));
+        assert_eq!(lookup.skip, Some(Skip::Canceled), "{report:#?}");
         for id in [
             CheckId::TcpConnect,
             CheckId::ConnectionAttempt,
@@ -15036,6 +16669,11 @@ pub(crate) mod tests {
                 "ActiveDirectoryAccessToken",
                 None,
             ),
+            (
+                Authentication::EntraIntegrated,
+                "ActiveDirectoryIntegrated",
+                None,
+            ),
         ];
         for (authentication, name, user) in cases {
             assert!(authentication.is_entra());
@@ -15319,6 +16957,619 @@ pub(crate) mod tests {
         assert_eq!(attempt.field("entraStage"), None);
     }
 
+    /// [`run`], with the diagnosis `prepare`d first.
+    fn run_with(request: Request, prepare: impl FnOnce(&mut Diagnosis)) -> Report {
+        let _only = RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct InProgress;
+        impl Drop for InProgress {
+            fn drop(&mut self) {
+                end_run();
+            }
+        }
+        begin_run();
+        let _in_progress = InProgress;
+        run_prepared(request, &cancel_requested, prepare)
+    }
+
+    /// An SSPI/GSSAPI context that cannot be made: the client's integrated
+    /// login fails at once, whatever this computer's own credentials.
+    struct NoCredentials;
+
+    impl mssql_tds::security::SecurityContextProvider for NoCredentials {
+        fn create_context(
+            &self,
+            _config: &mssql_tds::security::IntegratedAuthConfig,
+            _server: &str,
+            _port: u16,
+        ) -> Result<Box<dyn mssql_tds::security::SecurityContext>, mssql_tds::security::SecurityError>
+        {
+            Err(
+                mssql_tds::security::SecurityError::AcquireCredentialsFailed {
+                    code: 0x8009_030E,
+                    message: "No credentials are available in the security package".to_string(),
+                },
+            )
+        }
+    }
+
+    /// With sqlcmd's own driver connection, an ActiveDirectoryIntegrated login
+    /// that succeeds passes. ODBC Driver 18 does not show whether it used
+    /// Microsoft Entra or Windows authentication (Kerberos elsewhere): the
+    /// report says so, and claims neither.
+    #[test]
+    fn with_sqlcmds_driver_an_integrated_entra_login_passes_without_showing_its_choice() {
+        let (hook, _) = fake_driver(driver::DriverOutcome {
+            connected: true,
+            ..driver::DriverOutcome::default()
+        });
+        let mut request = request("tcp:nosuchhost.invalid,1433", Depth::ConnectionAttempt);
+        request.authentication = Authentication::EntraIntegrated;
+        request.driver = Some(hook);
+        let report = run(request);
+        assert_eq!(report.outcome, DiagnosticOutcome::Passed, "{report:#?}");
+        assert_eq!(report.authentication, Some(AuthOutcome::Succeeded));
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("authenticationUsed"), None, "{attempt:#?}");
+        assert!(
+            report.limitations.iter().any(|l| l
+                .render("en-US")
+                .starts_with("sqlcmd's driver does not report whether")),
+            "{:#?}",
+            report.limitations
+        );
+        let json = report::json(&report, "v").unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["authentication"],
+            serde_json::json!({ "method": "ActiveDirectoryIntegrated", "outcome": "succeeded" })
+        );
+    }
+
+    /// sqlcmd's driver failing to get a Microsoft Entra token (FA004) is a
+    /// failed token acquisition: the login is Microsoft Entra, and the
+    /// driver's error does not tell its credential and token requests apart.
+    #[test]
+    fn a_driver_that_gets_no_entra_token_failed_to_acquire_it() {
+        for (authentication, used) in [
+            (Authentication::EntraIntegrated, Some("entra")),
+            (entra_password(), None),
+        ] {
+            let (hook, _) = fake_driver(driver_failure(
+                "FA004",
+                0,
+                "Failed to authenticate the user '' in Entra ID (Authentication option is \
+                 'ActiveDirectoryIntegrated'). Error code 0xCAA2000C; state 10",
+            ));
+            let mut request = request("tcp:nosuchhost.invalid,1433", Depth::ConnectionAttempt);
+            request.authentication = authentication;
+            request.driver = Some(hook);
+            let report = run(request);
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            assert_eq!(attempt.coverage, Coverage::Diagnosed, "{report:#?}");
+            assert_eq!(attempt.domain, Some(Domain::specific(ENTRA_DOMAIN)));
+            assert_eq!(attempt.field("entraStage"), Some("tokenAcquisition"));
+            assert_eq!(attempt.field("authenticationUsed"), used);
+            assert_eq!(report.authentication, Some(AuthOutcome::Failed));
+            assert_eq!(report.exit_code(), 1);
+            assert!(
+                report
+                    .limitations
+                    .iter()
+                    .any(|l| l.render("en-US").contains("(FA004)")),
+                "{:#?}",
+                report.limitations
+            );
+        }
+    }
+
+    /// A cancel during the diagnostic client's attempt keeps what the driver's
+    /// own error showed: that it could not get a Microsoft Entra token (FA004),
+    /// and so that the ActiveDirectoryIntegrated login used Microsoft Entra.
+    #[test]
+    fn a_cancel_during_evidence_keeps_what_the_drivers_error_showed() {
+        let (_listener, server) = silent_listener();
+        let canceled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = canceled.clone();
+        let mut request = request(&server, Depth::ConnectionAttempt);
+        request.authentication = Authentication::EntraIntegrated;
+        request.driver = Some(driver::DriverHook::new(move |_, _| {
+            seen.store(true, Ordering::SeqCst);
+            driver_failure(
+                "FA004",
+                0,
+                "Failed to authenticate the user '' in Entra ID (Authentication option is \
+                 'ActiveDirectoryIntegrated'). Error code 0xCAA2000C; state 10",
+            )
+        }));
+        let report = run_until(request, &|| canceled.load(Ordering::SeqCst));
+        assert_eq!(report.execution_status, ExecutionStatus::Canceled);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(
+            attempt.domain,
+            Some(Domain::specific(ENTRA_DOMAIN)),
+            "{report:#?}"
+        );
+        assert_eq!(attempt.field("entraStage"), Some("tokenAcquisition"));
+        assert_eq!(attempt.field("authenticationUsed"), Some("entra"));
+    }
+
+    /// With sqlcmd's own driver connection, a refused ActiveDirectoryIntegrated
+    /// login whose choice between Microsoft Entra and Windows authentication
+    /// nothing showed is in either area, and no Microsoft Entra stage is
+    /// claimed.
+    #[test]
+    fn a_refused_integrated_entra_login_whose_choice_is_unknown_is_in_either_area() {
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'CONTOSO\\alice'.",
+        ));
+        let mut request = request("tcp:nosuchhost.invalid,1433", Depth::ConnectionAttempt);
+        request.authentication = Authentication::EntraIntegrated;
+        request.driver = Some(hook);
+        let report = run(request);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.coverage, Coverage::Diagnosed, "{report:#?}");
+        assert_eq!(
+            attempt.domain,
+            Some(Domain::undetermined(&[ENTRA_DOMAIN, INTEGRATED_DOMAIN]))
+        );
+        assert_eq!(attempt.field("entraStage"), None);
+        assert_eq!(attempt.field("authenticationUsed"), None);
+        assert_eq!(report.authentication, Some(AuthOutcome::Failed));
+    }
+
+    /// With sqlcmd's own driver connection, a refused ActiveDirectoryIntegrated
+    /// login is tried by the diagnostic client too: it sends no password, and
+    /// the server's pre-login answer shows the driver's choice. Over a
+    /// connection that is not encrypted that is Windows authentication
+    /// (Kerberos elsewhere), whatever the answer, and the login's Kerberos
+    /// evidence follows.
+    #[test]
+    fn the_diagnostic_client_shows_how_sqlcmds_driver_chose() {
+        let server = EntraServer::start();
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'CONTOSO\\alice'.",
+        ));
+        let mut request = server.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
+        request.driver = Some(hook);
+        let report = run_with(request, |diagnosis| {
+            diagnosis.security_context_provider = Some(std::sync::Arc::new(NoCredentials));
+        });
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(
+            attempt.domain,
+            Some(Domain::specific(INTEGRATED_DOMAIN)),
+            "{report:#?}"
+        );
+        assert_eq!(attempt.field("fedAuthRequired"), Some("true"));
+        assert_eq!(attempt.field("entraStage"), None);
+        assert_eq!(attempt.field("authenticationUsed"), None);
+        assert!(attempt.field("spn").is_some(), "{attempt:#?}");
+        let findings: Vec<String> = report
+            .findings
+            .iter()
+            .map(|f| f.text.render("en-US"))
+            .collect();
+        assert!(
+            findings.iter().any(|f| f.starts_with(
+                "The diagnostic client (mssql-tds) found that the server does not require \
+                 Microsoft Entra"
+            )),
+            "{findings:#?}"
+        );
+        assert_eq!(report.authentication, Some(AuthOutcome::Failed));
+    }
+
+    /// An SSPI/GSSAPI context the client's integrated login completes with:
+    /// mssql-tds records the SPN it requested.
+    struct MockCredentials;
+
+    impl mssql_tds::security::SecurityContextProvider for MockCredentials {
+        fn create_context(
+            &self,
+            _config: &mssql_tds::security::IntegratedAuthConfig,
+            _server: &str,
+            _port: u16,
+        ) -> Result<Box<dyn mssql_tds::security::SecurityContext>, mssql_tds::security::SecurityError>
+        {
+            Ok(Box::new(
+                mssql_tds::security::mock::MockSecurityContext::single_round(b"t".to_vec()),
+            ))
+        }
+    }
+
+    /// [`MockCredentials`], except at the port given: there, as with
+    /// [`NoCredentials`], no context can be made.
+    struct NoCredentialsAt(u16);
+
+    impl mssql_tds::security::SecurityContextProvider for NoCredentialsAt {
+        fn create_context(
+            &self,
+            config: &mssql_tds::security::IntegratedAuthConfig,
+            server: &str,
+            port: u16,
+        ) -> Result<Box<dyn mssql_tds::security::SecurityContext>, mssql_tds::security::SecurityError>
+        {
+            if port == self.0 {
+                NoCredentials.create_context(config, server, port)
+            } else {
+                MockCredentials.create_context(config, server, port)
+            }
+        }
+    }
+
+    /// With sqlcmd's own driver connection, a refused ActiveDirectoryIntegrated
+    /// login that the diagnostic client follows through a routing redirect to
+    /// a server where its SSPI context cannot be made shows no SPN: neither
+    /// the one it requested at the gateway nor one made for the gateway's
+    /// endpoint.
+    #[test]
+    fn a_routed_driver_check_shows_no_spn_made_for_the_gateway() {
+        let destination = EntraServer::start();
+        let gateway = EntraServer::start_routing(Some(destination.port));
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'CONTOSO\\alice'.",
+        ));
+        let mut request =
+            gateway.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
+        request.driver = Some(hook);
+        let failing = destination.port;
+        let report = run_with(request, |diagnosis| {
+            diagnosis.security_context_provider =
+                Some(std::sync::Arc::new(NoCredentialsAt(failing)));
+        });
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(
+            attempt.field("diagnosticClient"),
+            Some("failed"),
+            "{report:#?}"
+        );
+        assert_eq!(attempt.field("spn"), None, "{attempt:#?}");
+        let findings: Vec<String> = report
+            .findings
+            .iter()
+            .map(|f| f.text.render("en-US"))
+            .collect();
+        assert!(
+            findings.iter().any(|f| f.starts_with(
+                "The diagnostic client (mssql-tds) found that the server does not require \
+                 Microsoft Entra"
+            )),
+            "{findings:#?}"
+        );
+    }
+
+    /// When the diagnostic client logs a refused ActiveDirectoryIntegrated
+    /// login in with Windows authentication (Kerberos elsewhere), the driver's
+    /// check shows the SPN the client requested and the login's Kerberos
+    /// evidence, each once.
+    #[test]
+    fn the_driver_check_shows_the_spn_the_diagnostic_client_requested_once() {
+        let server = EntraServer::start();
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'CONTOSO\\alice'.",
+        ));
+        let mut request = server.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
+        request.driver = Some(hook);
+        let report = run_with(request, |diagnosis| {
+            diagnosis.security_context_provider = Some(std::sync::Arc::new(MockCredentials));
+        });
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(
+            attempt.field("diagnosticClient"),
+            Some("connected"),
+            "{report:#?}"
+        );
+        let count = |key: &str| attempt.fields.iter().filter(|f| f.key == key).count();
+        assert_eq!(count("spn"), 1, "{attempt:#?}");
+        assert!(
+            attempt
+                .field("spn")
+                .is_some_and(|spn| spn.starts_with("MSSQLSvc/")),
+            "{attempt:#?}"
+        );
+        assert_eq!(count("kerberosTicketCache"), 1, "{attempt:#?}");
+        assert_eq!(attempt.field("authenticationUsed"), None);
+    }
+
+    /// With sqlcmd's own driver connection, the ticket cache of a refused
+    /// ActiveDirectoryIntegrated login that the diagnostic client logs in with
+    /// Windows authentication (Kerberos elsewhere) is looked for once, by that
+    /// login: the driver's check shows what it found, whether the client
+    /// requested an SPN or, with no SSPI context made, one is made for the
+    /// endpoint.
+    #[test]
+    fn the_driver_check_shows_the_ticket_cache_the_diagnostic_client_looked_for() {
+        static LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let lookup: fn() -> (&'static str, String) = || {
+            LOOKUPS.fetch_add(1, Ordering::SeqCst);
+            ("found", "KRB5CCNAME".to_string())
+        };
+        let providers: [(
+            std::sync::Arc<dyn mssql_tds::security::SecurityContextProvider>,
+            &str,
+        ); 2] = [
+            (std::sync::Arc::new(MockCredentials), "connected"),
+            (std::sync::Arc::new(NoCredentials), "failed"),
+        ];
+        for (provider, client) in providers {
+            LOOKUPS.store(0, Ordering::SeqCst);
+            let server = EntraServer::start();
+            let (hook, _) = fake_driver(driver_failure(
+                "28000",
+                18456,
+                "Login failed for user 'CONTOSO\\alice'.",
+            ));
+            let mut request =
+                server.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
+            request.driver = Some(hook);
+            let report = run_with(request, |diagnosis| {
+                diagnosis.security_context_provider = Some(provider);
+                diagnosis.ticket_cache = Some(lookup);
+            });
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            assert_eq!(
+                attempt.field("diagnosticClient"),
+                Some(client),
+                "{report:#?}"
+            );
+            assert_eq!(LOOKUPS.load(Ordering::SeqCst), 1, "{attempt:#?}");
+            let count = |key: &str| attempt.fields.iter().filter(|f| f.key == key).count();
+            assert_eq!(count("kerberosTicketCache"), 1, "{attempt:#?}");
+            assert_eq!(attempt.field("kerberosTicketCache"), Some("found"));
+            assert!(
+                attempt
+                    .field("spn")
+                    .is_some_and(|spn| spn.starts_with("MSSQLSvc")),
+                "{attempt:#?}"
+            );
+        }
+    }
+
+    /// The diagnostic client logs an ActiveDirectoryIntegrated login in as the
+    /// ODBC driver does: with Windows authentication (Kerberos elsewhere) when
+    /// the server does not require Microsoft Entra, its failure then in that
+    /// area; otherwise with Microsoft Entra, up to the server's request for a
+    /// token. It reports the server's answer and its choice.
+    #[test]
+    fn the_diagnostic_client_chooses_as_the_odbc_driver_does() {
+        let stages = |required: &'static str, chose: &'static str| {
+            Stages::new()
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    0,
+                    1,
+                    &[(cs::HOST, "db01.contoso.com"), (cs::ADDRESSES, "10.0.0.1")],
+                )
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    1,
+                    2,
+                    &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+                )
+                .add(
+                    Stage::Prelogin,
+                    Some(true),
+                    2,
+                    3,
+                    &[(cs::FED_AUTH_REQUIRED, required)],
+                )
+                .add(
+                    Stage::Login,
+                    Some(false),
+                    3,
+                    4,
+                    &[(cs::AUTHENTICATION, chose)],
+                )
+        };
+        let mut integrated = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+        integrated.authentication = Authentication::EntraIntegrated;
+
+        let report = observed(
+            integrated.clone(),
+            stages("false", cs::AUTHENTICATION_SSPI),
+            Ended::Failed(server_error(
+                18456,
+                "Login failed for user 'CONTOSO\\alice'.",
+            )),
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(
+            attempt.domain,
+            Some(Domain::specific(INTEGRATED_DOMAIN)),
+            "{attempt:#?}"
+        );
+        assert_eq!(attempt.field("fedAuthRequired"), Some("false"));
+        assert_eq!(
+            attempt.field("authenticationUsed"),
+            Some(IntegratedChoice::Sspi.name())
+        );
+        assert_eq!(attempt.field("entraStage"), None);
+        assert_eq!(report.authentication, Some(AuthOutcome::Failed));
+
+        let report = observed_with(
+            integrated,
+            stages("true", cs::AUTHENTICATION_ENTRA),
+            Ended::Failed(Error::UsageError("no token".to_string())),
+            |diagnosis| diagnosis.token_request = entra::TokenRequest::already_made(),
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.coverage, Coverage::Skipped, "{attempt:#?}");
+        assert_eq!(attempt.field("fedAuthRequired"), Some("true"));
+        assert_eq!(attempt.field("authenticationUsed"), Some("entra"));
+        assert_eq!(report.authentication, Some(AuthOutcome::NotEvaluated));
+        assert_eq!(report.execution_status, ExecutionStatus::Partial);
+    }
+
+    /// A routed `ActiveDirectoryIntegrated` login chooses again where it was
+    /// sent, so the connection attempt reports the pre-login answer, the
+    /// choice and the SPN of that connection, never the gateway's, and
+    /// neither when that connection ended before the server answered or
+    /// before it requested an SPN.
+    #[test]
+    fn a_routed_integrated_login_reports_the_choice_made_where_it_was_sent() {
+        let refused = if cfg!(windows) {
+            10061
+        } else if cfg!(target_os = "macos") {
+            61
+        } else {
+            111
+        };
+        // The gateway does not require Microsoft Entra, so its login used
+        // SSPI, requesting its SPN, and it routed the login to node7.
+        let gateway = || {
+            Stages::new()
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    0,
+                    1,
+                    &[(cs::HOST, "db01.contoso.com"), (cs::ADDRESSES, "10.0.0.1")],
+                )
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    1,
+                    2,
+                    &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+                )
+                .add(
+                    Stage::Prelogin,
+                    Some(true),
+                    2,
+                    3,
+                    &[(cs::FED_AUTH_REQUIRED, "false")],
+                )
+                .add(
+                    Stage::Login,
+                    None,
+                    3,
+                    6,
+                    &[
+                        (cs::AUTHENTICATION, cs::AUTHENTICATION_SSPI),
+                        (cs::SPN, "MSSQLSvc/db01.contoso.com:1433"),
+                        (cs::REDIRECTED, "true"),
+                    ],
+                )
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    7,
+                    8,
+                    &[(cs::HOST, "node7.contoso.com"), (cs::ADDRESSES, "10.0.0.9")],
+                )
+        };
+        let mut integrated = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+        integrated.authentication = Authentication::EntraIntegrated;
+
+        let routed = gateway()
+            .add(
+                Stage::Tcp,
+                Some(true),
+                8,
+                9,
+                &[(cs::ADDRESS, "10.0.0.9"), (cs::PORT, "11000")],
+            )
+            .add(
+                Stage::Prelogin,
+                Some(true),
+                9,
+                10,
+                &[(cs::FED_AUTH_REQUIRED, "true")],
+            )
+            .add(Stage::Tls, Some(true), 11, 12, &[])
+            .add(
+                Stage::Login,
+                Some(true),
+                10,
+                20,
+                &[(cs::AUTHENTICATION, cs::AUTHENTICATION_ENTRA)],
+            );
+        let report = observed(integrated.clone(), routed, Ended::Connected);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("redirected"), Some("true"), "{attempt:#?}");
+        assert_eq!(attempt.field("fedAuthRequired"), Some("true"));
+        assert_eq!(attempt.field("authenticationUsed"), Some("entra"));
+
+        let refused_route = gateway().add(
+            Stage::Tcp,
+            Some(false),
+            8,
+            9,
+            &[
+                (cs::ADDRESS, "10.0.0.9"),
+                (cs::PORT, "11000"),
+                (cs::OS_ERROR, &refused.to_string()),
+                (cs::ERROR, "Connection refused"),
+            ],
+        );
+        let report = observed(
+            integrated.clone(),
+            refused_route,
+            Ended::Failed(Error::Io(std::io::Error::from_raw_os_error(refused))),
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("redirected"), Some("true"), "{attempt:#?}");
+        assert_eq!(attempt.field("fedAuthRequired"), None, "{attempt:#?}");
+        assert_eq!(attempt.field("authenticationUsed"), None, "{attempt:#?}");
+
+        // node7 does not require Microsoft Entra either, and the login there
+        // failed to create its SSPI context, before it requested an SPN.
+        let sspi_failed = gateway()
+            .add(
+                Stage::Tcp,
+                Some(true),
+                8,
+                9,
+                &[(cs::ADDRESS, "10.0.0.9"), (cs::PORT, "11000")],
+            )
+            .add(
+                Stage::Prelogin,
+                Some(true),
+                9,
+                10,
+                &[(cs::FED_AUTH_REQUIRED, "false")],
+            )
+            .add(
+                Stage::Login,
+                Some(false),
+                10,
+                11,
+                &[
+                    (cs::AUTHENTICATION, cs::AUTHENTICATION_SSPI),
+                    (cs::ERROR, "No credentials are available"),
+                ],
+            );
+        let report = observed(
+            integrated,
+            sspi_failed,
+            Ended::Failed(Error::Security(
+                mssql_tds::security::SecurityError::AcquireCredentialsFailed {
+                    code: 0x8009_030E,
+                    message: "No credentials are available in the security package".to_string(),
+                },
+            )),
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("redirected"), Some("true"), "{attempt:#?}");
+        assert_eq!(
+            attempt.field("authenticationUsed"),
+            Some(IntegratedChoice::Sspi.name())
+        );
+        assert_eq!(attempt.field("spn"), None, "{attempt:#?}");
+    }
+
     /// When the server asked for a token diagnose does not acquire, the
     /// connection attempt keeps the phases it went through and says why it
     /// stopped there.
@@ -15365,6 +17616,12 @@ pub(crate) mod tests {
 
     impl EntraServer {
         fn start() -> Self {
+            Self::start_routing(None)
+        }
+
+        /// [`start`](Self::start), routing every login with Enhanced Routing
+        /// to the server on 127.0.0.1 at `port`, when one is given.
+        fn start_routing(to: Option<u16>) -> Self {
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
             let thread = std::thread::spawn(move || {
@@ -15373,9 +17630,21 @@ pub(crate) mod tests {
                     .build()
                     .unwrap();
                 runtime.block_on(async move {
-                    let server = mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
+                    let server = match to {
+                        Some(port) => mssql_mock_tds::MockTdsServer::new_with_redirection_config(
+                            "127.0.0.1:0",
+                            mssql_mock_tds::RedirectionConfig::enhanced(
+                                "127.0.0.1",
+                                port,
+                                "routed",
+                            ),
+                        )
                         .await
-                        .unwrap();
+                        .unwrap(),
+                        None => mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
+                            .await
+                            .unwrap(),
+                    };
                     ready_tx
                         .send((server.local_addr().port(), server.connection_store()))
                         .unwrap();

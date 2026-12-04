@@ -32,7 +32,7 @@ SCIPY_VERSION="1.15.3"
 # Scenario catalog. The C++ harness filters its workloads by scenario, and every
 # downstream step - ordering, comparison, confirmation - iterates this list, so a
 # new scenario needs no other change here.
-SCENARIOS=(narrow wide rowset varwidth getdata write pywrite)
+SCENARIOS=(narrow wide rowset varwidth getdata write pywrite latency params lobwrite cursorfetch orm connect)
 
 BASELINE_TEMP_DIR=""
 BASELINE_TREE=""
@@ -153,9 +153,10 @@ export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:--1}"          # never t
 # --- No connection-churn network tuning here (deliberate) ---
 # mssql-tds-bench widens the ephemeral port range and enables TIME_WAIT reuse
 # because its concurrent_connects benchmark opens tens of thousands of
-# short-lived TCP connections. This harness opens ONE connection in OdbcSession,
-# holds it for the whole process, and measures only statement execution and
-# fetching, so there is no port pressure to relieve. The CPU/server diagnostics
+# short-lived TCP connections. This harness holds ONE OdbcSession connection for
+# the whole process; only connect/sql_login_tls/connect_close opens more (1
+# validation + 10 warm-up + 100 per sample = 511 at five repetitions), far below
+# the ephemeral port range, so there is no port pressure to relieve. The CPU/server diagnostics
 # and the large-buffer allocator control above do apply and are enabled.
 
 read_positive_int() {

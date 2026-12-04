@@ -109,6 +109,7 @@ pub struct PacketWriter<'a> {
     message_complete: bool,
     start_time: Instant,
     max_timeout_sec: Option<u32>,
+    operation_deadline: Option<Instant>,
     cancel_handle: Option<CancelHandle>,
     /// Connection-reset request to set on the first packet of this message.
     /// Only honored for SQL Batch, RPC, and Transaction Manager messages.
@@ -245,6 +246,10 @@ impl SuspendedMessage {
 }
 
 impl<'a> PacketWriter<'a> {
+    pub(crate) fn set_operation_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.operation_deadline = deadline.map(Instant::from_std);
+    }
+
     pub(crate) const PACKET_HEADER_SIZE: usize = 8;
 
     pub(crate) fn new(
@@ -288,6 +293,7 @@ impl<'a> PacketWriter<'a> {
             message_complete: false,
             start_time: Instant::now(),
             max_timeout_sec: effective_timeout,
+            operation_deadline: None,
             cancel_handle: cancel_handle.map(|handle| handle.child_handle()),
             reset_mode,
             eom_pending: false,
@@ -377,6 +383,7 @@ impl<'a> PacketWriter<'a> {
             message_complete: state.message_complete,
             start_time: Instant::now(),
             max_timeout_sec: state.max_timeout_sec,
+            operation_deadline: None,
             cancel_handle: state.cancel_handle,
             reset_mode: state.reset_mode,
             eom_pending: state.eom_pending,
@@ -516,6 +523,10 @@ impl<'a> PacketWriter<'a> {
         let deadline = self
             .max_timeout_sec
             .map(|seconds| self.start_time + Duration::from_secs(u64::from(seconds)));
+        let deadline = match (deadline, self.operation_deadline) {
+            (Some(write), Some(operation)) => Some(write.min(operation)),
+            (write, operation) => write.or(operation),
+        };
         // The timer driver may not have observed expiry during synchronous work.
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(TimeoutError(TimeoutErrorType::String(

@@ -26,6 +26,8 @@ pub enum SqlDataType {
     VarCharMax,
     /// VarBinary(MAX) with caller-chosen PLP chunk boundaries.
     VarBinaryMax,
+    /// Native JSON with UTF-8 PLP chunks and no collation in TYPE_INFO.
+    Json,
 }
 
 impl SqlDataType {
@@ -39,6 +41,7 @@ impl SqlDataType {
             SqlDataType::NVarChar | SqlDataType::NVarCharMax => 0xE7, // NVarCharType
             SqlDataType::VarCharMax => 0xA7,
             SqlDataType::VarBinaryMax => 0xA5,
+            SqlDataType::Json => 0xF4,
         }
     }
 
@@ -50,7 +53,7 @@ impl SqlDataType {
             SqlDataType::Int => 4,
             SqlDataType::BigInt => 8,
             SqlDataType::NVarChar | SqlDataType::NVarCharMax => 255, // Handled specially
-            SqlDataType::VarCharMax | SqlDataType::VarBinaryMax => 255,
+            SqlDataType::VarCharMax | SqlDataType::VarBinaryMax | SqlDataType::Json => 255,
         }
     }
 }
@@ -71,6 +74,9 @@ pub enum ColumnValue {
     VarCharMax(Vec<Vec<u8>>),
     /// Nonempty chunks of opaque bytes.
     VarBinaryMax(Vec<Vec<u8>>),
+    /// Native JSON UTF-8 bytes with caller-chosen PLP boundaries.
+    Json(Vec<Vec<u8>>),
+    JsonNull,
     Null,
 }
 
@@ -86,6 +92,7 @@ impl ColumnValue {
             ColumnValue::NVarCharMax(_) | ColumnValue::NVarCharMaxNull => SqlDataType::NVarCharMax,
             ColumnValue::VarCharMax(_) => SqlDataType::VarCharMax,
             ColumnValue::VarBinaryMax(_) => SqlDataType::VarBinaryMax,
+            ColumnValue::Json(_) | ColumnValue::JsonNull => SqlDataType::Json,
             ColumnValue::Null => SqlDataType::Int, // Default to Int for NULL
         }
     }
@@ -129,8 +136,10 @@ impl ColumnValue {
                 }
                 buf.put_u32_le(0);
             }
-            ColumnValue::NVarCharMaxNull => buf.put_u64_le(u64::MAX),
-            ColumnValue::VarCharMax(chunks) | ColumnValue::VarBinaryMax(chunks) => {
+            ColumnValue::NVarCharMaxNull | ColumnValue::JsonNull => buf.put_u64_le(u64::MAX),
+            ColumnValue::VarCharMax(chunks)
+            | ColumnValue::VarBinaryMax(chunks)
+            | ColumnValue::Json(chunks) => {
                 let total: u64 = chunks.iter().map(|chunk| chunk.len() as u64).sum();
                 buf.put_u64_le(total);
                 for chunk in chunks {
@@ -426,6 +435,7 @@ pub struct QueryRegistry {
     /// Whether Login7's session-recovery request (feature `0x01`) is acknowledged.
     session_recovery: bool,
     data_classification_ack: DataClassificationAck,
+    json_ack: Option<Vec<u8>>,
 }
 
 /// How the mock answers a Login7 that requests Data Classification (feature `0x09`).
@@ -451,6 +461,7 @@ impl QueryRegistry {
             closing_queries: HashSet::new(),
             session_recovery: false,
             data_classification_ack: DataClassificationAck::default(),
+            json_ack: None,
         };
 
         // Add default responses
@@ -510,6 +521,16 @@ impl QueryRegistry {
     /// The Data Classification acknowledgement sent to the next login.
     pub fn data_classification_ack(&self) -> DataClassificationAck {
         self.data_classification_ack
+    }
+
+    /// JSON FEATUREEXTACK payload for subsequent logins, including reconnects.
+    /// `None` omits the acknowledgement; arbitrary bytes allow malformed-ACK tests.
+    pub fn set_json_ack(&mut self, payload: Option<Vec<u8>>) {
+        self.json_ack = payload;
+    }
+
+    pub(crate) fn json_ack(&self) -> Option<&[u8]> {
+        self.json_ack.as_deref()
     }
 
     /// Register a response of several result sets, each with optional raw
