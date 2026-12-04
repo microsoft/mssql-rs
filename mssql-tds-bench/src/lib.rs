@@ -29,6 +29,8 @@
 use std::env;
 use std::time::Duration;
 
+pub mod mode;
+
 use criterion::Criterion;
 use mssql_tds::{
     connection::{
@@ -75,6 +77,12 @@ pub fn bench_env() -> Option<BenchEnv> {
 pub fn create_context() -> ClientContext {
     dotenv::dotenv().ok();
     let mut context = ClientContext::default();
+    context.mars_enabled = mode::mars_enabled();
+    #[cfg(not(feature = "mars"))]
+    assert!(
+        !context.mars_enabled,
+        "the pinned harness only supports OFF"
+    );
     context.user_name = env::var("DB_USERNAME").expect("DB_USERNAME environment variable not set");
     context.password = env::var("SQL_PASSWORD")
         .or_else(|_| {
@@ -109,11 +117,25 @@ pub fn runtime() -> tokio::runtime::Runtime {
 
 /// Connect a fresh [`TdsClient`] against the configured datasource.
 pub async fn connect(env: &BenchEnv) -> TdsClient {
-    let provider = TdsConnectionProvider {};
-    provider
-        .create_client(create_context(), &env.datasource(), None)
+    connect_context(env, create_context()).await
+}
+
+async fn connect_context(env: &BenchEnv, context: ClientContext) -> TdsClient {
+    let client = TdsConnectionProvider {}
+        .create_client(context, &env.datasource(), None)
         .await
-        .expect("failed to connect to SQL Server")
+        .expect("failed to connect to SQL Server");
+    check_mode(&client);
+    client
+}
+
+fn check_mode(_client: &TdsClient) {
+    #[cfg(feature = "mars")]
+    assert_eq!(
+        _client.is_mars_enabled(),
+        mode::mars_enabled(),
+        "negotiated MARS mode does not match BENCH_MARS"
+    );
 }
 
 /// Connect with an explicit requested TDS packet size (512–32768).
@@ -124,38 +146,16 @@ pub async fn connect_with_packet_size(env: &BenchEnv, packet_size: u16) -> TdsCl
     );
     let mut context = create_context();
     context.packet_size = packet_size;
-    let provider = TdsConnectionProvider {};
-    provider
-        .create_client(context, &env.datasource(), None)
-        .await
-        .expect("failed to connect to SQL Server")
+    connect_context(env, context).await
 }
 
-/// Whether a reachable server is mandatory. The perf-lab runners set
-/// `BENCH_REQUIRE_SERVER=1` because a server is always provisioned and injected
-/// there; when it is set (to a non-empty, non-`0` value) [`try_connect`] panics
-/// instead of skipping, so a broken connection fails the run loudly rather than
-/// skipping every benchmark and leaving the comparison empty and spuriously green.
-fn require_server() -> bool {
-    matches!(env::var("BENCH_REQUIRE_SERVER"), Ok(v) if !v.is_empty() && v != "0")
-}
-
-/// Probe whether the benchmark DB is reachable, returning a connected client on
-/// success and `None` otherwise. Use at the top of a benchmark to skip
-/// gracefully when no server is available.
-///
-/// When `BENCH_REQUIRE_SERVER` is set (the perf-lab runners set it), a missing
-/// connection environment or an unreachable server is a hard error instead of a
-/// skip: in the lab a server is required and injected, so failing to connect
-/// must fail the run rather than silently skip and leave the gate green.
+/// Only implicit test discovery without a configured server can skip.
+/// A benchmark run, an explicitly selected mode or a failed login is fatal.
 pub fn try_connect(rt: &tokio::runtime::Runtime, bench_name: &str) -> Option<TdsClient> {
-    let require = require_server();
-    let Some(env) = bench_env() else {
-        if require {
-            panic!(
-                "{bench_name}: BENCH_REQUIRE_SERVER is set but the connection environment is not \
-                 configured (need DB_HOST/DB_PORT/DB_USERNAME and SQL_PASSWORD or /tmp/password)"
-            );
+    let env = bench_env();
+    let Some(env) = env else {
+        if mode::require_server() {
+            panic!("{bench_name}: missing DB_HOST/DB_PORT/DB_USERNAME or SQL_PASSWORD");
         }
         eprintln!(
             "{bench_name}: skipped — connection env not set \
@@ -163,27 +163,7 @@ pub fn try_connect(rt: &tokio::runtime::Runtime, bench_name: &str) -> Option<Tds
         );
         return None;
     };
-    let client = rt.block_on(async {
-        let provider = TdsConnectionProvider {};
-        provider
-            .create_client(create_context(), &env.datasource(), None)
-            .await
-            .ok()
-    });
-    if client.is_none() {
-        if require {
-            panic!(
-                "{bench_name}: BENCH_REQUIRE_SERVER is set but the server at {} is unreachable; \
-                 failing the run instead of skipping",
-                env.datasource()
-            );
-        }
-        eprintln!(
-            "{bench_name}: skipped — DB unreachable or connection env not set \
-             (expected when running benches without a server)"
-        );
-    }
-    client
+    Some(rt.block_on(connect(&env)))
 }
 
 /// Run a statement and drain every row of every result set, then close the

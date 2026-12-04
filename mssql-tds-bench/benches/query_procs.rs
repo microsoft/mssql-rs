@@ -11,6 +11,7 @@
 //! - `stored_procedure_output`     — a temp proc with an OUTPUT parameter.
 
 use criterion::{Criterion, criterion_group, criterion_main};
+use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::datatypes::sqltypes::SqlType;
 use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
 use mssql_tds_bench::{bench_env, connect, criterion_config, drain, runtime, try_connect};
@@ -35,7 +36,7 @@ fn parameterized_sp_executesql(c: &mut Criterion) {
                     .execute_sp_executesql("SELECT @id AS v".to_string(), params, ())
                     .await
                     .expect("sp_executesql failed");
-                drain(&mut client).await;
+                assert_eq!(drain(&mut client).await, 1);
             });
         });
     });
@@ -69,7 +70,7 @@ fn stored_procedure(c: &mut Criterion) {
                     .execute_stored_procedure("#bench_proc".to_string(), None, None, ())
                     .await
                     .expect("exec proc failed");
-                drain(&mut client).await;
+                assert_eq!(drain(&mut client).await, 1);
             });
         });
     });
@@ -120,7 +121,14 @@ fn stored_procedure_output(c: &mut Criterion) {
                     .await
                     .expect("exec proc failed");
                 // Read the OUTPUT parameter, then reset for the next iteration.
-                let _out = client.get_return_values();
+                assert!(
+                    !client
+                        .advance_to_rows()
+                        .await
+                        .expect("finish output parameter response")
+                );
+                let out = client.get_return_values();
+                assert!(matches!(out.as_slice(), [value] if value.value == ColumnValues::Int(42)));
                 client.close_query().await.expect("close_query failed");
             });
         });

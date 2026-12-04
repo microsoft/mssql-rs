@@ -1,17 +1,15 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Offline tests for the ODBC benchmark comparator's policy and reporting.
+"""Synthetic tests for the ODBC benchmark comparator's policy and reporting.
 
 The comparator decides whether a perf run passes, so the parts worth testing are
 the ones that can be wrong without anything crashing: a benchmark silently
 dropped from one leg, a confirmed regression that fails to gate, an unconfirmed
 one that gates anyway, and a report that omits a whole workload family.
 
-Everything here is synthetic - no SQL Server, no ODBC driver, no Google Benchmark
-build. Google Benchmark's own ``tools/compare.py`` is exercised only when a
-checkout and NumPy/SciPy happen to be present; the default path uses the
-comparator's built-in medians so the suite runs anywhere.
+No SQL Server, ODBC driver or C++ build is required. The official-tool check
+requires the source and Python packages documented in mssql-odbc-bench/README.md.
 
 Run with ``python -m unittest discover .pipeline/scripts``.
 """
@@ -19,19 +17,21 @@ Run with ``python -m unittest discover .pipeline/scripts``.
 from __future__ import annotations
 
 import json
+import importlib.util
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+from prepare_odbc_comparator import check_checkout, comparator_path, pinned_revision
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPARATOR = REPO_ROOT / ".pipeline" / "scripts" / "compare-odbc-benchmarks.py"
 
-# The C++ workload catalog. Written out rather than imported so a rename in the
-# harness shows up here as a failing expectation instead of being silently
-# mirrored.
+# Stable fetch workloads used by the legacy comparator fixtures.
 BENCHMARKS = (
     "fetch/narrow_2m_c15_fixed/bound_rowset_1000",
     "fetch/wide_40k_c600_fixed/bound_rowset_1000",
@@ -54,6 +54,22 @@ GETDATA_BENCHMARKS = tuple(
 
 NAME_SUFFIX = "/iterations:1/manual_time"
 REPETITIONS = 5
+OVERLAP = "mars/overlap_2x32768_int/interleaved_fetch"
+NATIVE_CATALOG = {
+    "narrow": BENCHMARKS[:1], "wide": BENCHMARKS[1:2], "rowset": BENCHMARKS[2:7],
+    "varwidth": BENCHMARKS[7:9], "getdata": BENCHMARKS[9:],
+    "write": ["write/insert_2000_c3/executemany"],
+    "pywrite": ["write/insert_1000_rows_c3_33kb/prepare_bind_execute",
+                "write/insert_1000_rows_c10_128kb/prepare_bind_execute"],
+    "latency": ["latency/exec_direct_select1", "latency/exec_direct_16k_text"],
+    "params": ["param/bind_1_int_4b/execute_fetchone", "param/bind_100_int_400b/execute_fetchone",
+               "param/bind_1000_int_4kb/execute_fetchone", "param/bind_100_nvarchar20_4kb/execute_fetchone",
+               "param/bind_10_mixed_types_100b/execute_fetchone"],
+    "lobwrite": ["write/stream_varbinary_1mb/insert_putdata", "write/stream_nvarchar_1mb/insert_putdata"],
+    "cursorfetch": ["fetch/mixed_1k_rows_c4_63kb/fetchmany_100"],
+    "orm": ["orm/select1_4b/sqlalchemy_checkout_rollback", "orm/get_by_pk_1_row_c2_8b/django_get"],
+    "connect": ["connect/sql_login_tls/connect_close"],
+}
 
 
 def run_name(benchmark_id):
@@ -93,6 +109,7 @@ def make_document(benchmark_ids, milliseconds, rows=1000):
                     "time_unit": "ms",
                     "rows": float(rows),
                     "cells": float(rows * 15),
+                    "logical_bytes": float(rows * 100),
                     "rows_per_second": rows / (value / 1000.0),
                     "cells_per_second": rows * 15 / (value / 1000.0),
                     "logical_bytes_per_second": rows * 100 / (value / 1000.0),
@@ -122,8 +139,7 @@ class ComparatorTestCase(unittest.TestCase):
     """Shared plumbing: write synthetic legs and invoke the comparator."""
 
     def setUp(self):
-        if not COMPARATOR.is_file():
-            self.skipTest(f"comparator not found at {COMPARATOR}")
+        self.assertTrue(COMPARATOR.is_file(), f"comparator not found at {COMPARATOR}")
         self._temp = tempfile.TemporaryDirectory()
         self.root = Path(self._temp.name)
         self.addCleanup(self._temp.cleanup)
@@ -490,38 +506,253 @@ class LegacyTwoWayTests(ComparatorTestCase):
         self.assertEqual(code, 2)
 
 
+class SameCandidateMarsTests(ComparatorTestCase):
+    def write_matrix(self, catalog=None, on_times=None):
+        catalog = catalog or NATIVE_CATALOG
+        directory = self.root / "mars"
+        directory.mkdir(exist_ok=True)
+        manifest = {"run": "run42", "driver": "registered candidate", "repetitions": REPETITIONS,
+                    "catalog": dict(catalog, mars_overlap=[OVERLAP])}
+        (directory / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        def raw(path, scenario, mode, number, position, times):
+            ids = manifest["catalog"][scenario]
+            doc = make_document(ids, times)
+            doc["context"] = {
+                "odbc_driver": "registered candidate", "odbc_run": "run42", "odbc_mars": mode,
+                "odbc_round": str(number), "odbc_position": str(position), "odbc_scenario": scenario,
+                "odbc_write_mode": "parameter_array", "odbc_packet_size": "16192", "odbc_calls_override": "0",
+            }
+            for record in doc["benchmarks"]:
+                if scenario == "connect":
+                    record.update(connect_packet_size=4096, calls=100, rows=0, cells=0, logical_bytes=0)
+                elif scenario == "mars_overlap":
+                    record.update(rows=65536, cells=65536, logical_bytes=262144)
+            path.write_text(json.dumps(doc), encoding="utf-8")
+
+        for i, scenario in enumerate(catalog):
+            orders = ("off", "on", "off", "on") if i % 2 == 0 else ("on", "off", "on", "off")
+            for number, first in enumerate(orders, 1):
+                group = directory / f"round{number}"
+                group.mkdir(exist_ok=True)
+                for mode in ("off", "on"):
+                    times = {name: (on_times or {}).get(name, [100]*4)[number-1] if mode == "on"
+                             else 100 for name in catalog[scenario]}
+                    raw(group / f"{scenario}-{mode}.json", scenario, mode, number,
+                        1 if mode == first else 2, times)
+        raw(directory / "overlap-on.json", "mars_overlap", "on", 0, 1, 200.0)
+        return ["--mars-dir", str(directory), "--repetitions", str(REPETITIONS)]
+
+    def test_quorum_is_per_workload_and_strictly_greater_than_five_percent(self):
+        hit = NATIVE_CATALOG["pywrite"][1]
+        noise = NATIVE_CATALOG["params"][0]
+        boundary = NATIVE_CATALOG["orm"][1]
+        arguments = self.write_matrix(on_times={
+            hit: [107, 105.000001, 110, 30], noise: [150, 200, 101, 100],
+            boundary: [105]*4,
+        })
+        code, message, out = self.compare(arguments)
+        self.assertEqual(code, 2, message)
+        report = json.loads((out / "comparison.json").read_text(encoding="utf-8"))["mars"]
+        rows = {r["name"]: r for r in report["benchmarks"]}
+        self.assertEqual(len(rows), 29)
+        self.assertEqual(set(rows), {run_name(n) for ids in NATIVE_CATALOG.values() for n in ids})
+        self.assertEqual([r["name"] for r in rows.values() if r["regression"]], [run_name(hit)])
+        self.assertEqual(rows[run_name(hit)]["regression_hits"], 3)
+        self.assertEqual(rows[run_name(noise)]["regression_hits"], 2)
+        self.assertEqual(rows[run_name(boundary)]["regression_hits"], 0)
+        self.assertEqual(report["overlap"], {"name": run_name(OVERLAP), "rows": 65536, "median_seconds": 0.2})
+        self.assertIn("3/4", (out / "summary.md").read_text(encoding="utf-8"))
+
+    def test_incomplete_or_mislabelled_evidence_cannot_be_a_clean_result(self):
+        arguments = self.write_matrix({"latency": NATIVE_CATALOG["latency"]})
+        path = self.root / "mars" / "round4" / "latency-on.json"
+        original = path.read_text(encoding="utf-8")
+        for changes, error in [
+            ({"odbc_mars": "off"}, "expected odbc_mars"),
+            ({"odbc_driver": "other driver"}, "expected odbc_driver"),
+            ({"odbc_round": "3"}, "expected odbc_round"),
+            ({"odbc_position": "2"}, "expected odbc_position"),
+            ({"odbc_run": "stale"}, "expected odbc_run"),
+            ({"odbc_packet_size": "4096"}, "packet size or calls override changed"),
+        ]:
+            with self.subTest(changes=changes):
+                doc = json.loads(original)
+                doc["context"].update(changes)
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                code, msg, _ = self.compare(arguments)
+                self.assertEqual(code, 1)
+                self.assertIn(error, msg)
+        for transform, error in [
+            (lambda rows: [], "no raw benchmark iteration"),
+            (lambda rows: [r for r in rows if r["run_type"] == "aggregate"], "no raw benchmark iteration"),
+            (lambda rows: rows[1:], "missing or duplicate repetitions"),
+            (lambda rows: [dict(rows[0], error_occurred=True)] + rows[1:], "failed or skipped"),
+        ]:
+            doc = json.loads(original)
+            doc["benchmarks"] = transform(doc["benchmarks"])
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            code, msg, _ = self.compare(arguments)
+            self.assertEqual(code, 1)
+            self.assertIn(error, msg)
+        path.unlink()
+        code, msg, _ = self.compare(arguments)
+        self.assertEqual(code, 1)
+        self.assertIn(path.name, msg)
+
+    def test_both_modes_omitting_the_same_id_still_fails(self):
+        arguments = self.write_matrix({"latency": NATIVE_CATALOG["latency"]})
+        missing = run_name("latency/exec_direct_16k_text")
+        for mode in ("off", "on"):
+            path = self.root / "mars" / "round1" / f"latency-{mode}.json"
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            doc["benchmarks"] = [r for r in doc["benchmarks"] if r["run_name"] != missing]
+            path.write_text(json.dumps(doc), encoding="utf-8")
+        code, msg, _ = self.compare(arguments)
+        self.assertEqual(code, 1)
+        self.assertIn(missing, msg)
+
+    def test_changed_physical_login_packet_size_and_short_overlap_fail(self):
+        arguments = self.write_matrix({"connect": NATIVE_CATALOG["connect"]})
+        path = self.root / "mars" / "round4" / "connect-on.json"
+        original = path.read_text(encoding="utf-8")
+        doc = json.loads(original)
+        for record in doc["benchmarks"]:
+            record["connect_packet_size"] = 8192
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        code, msg, _ = self.compare(arguments)
+        self.assertEqual(code, 1)
+        self.assertIn("workload counters differ", msg)
+        path.write_text(original, encoding="utf-8")
+        path = self.root / "mars" / "overlap-on.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        for record in doc["benchmarks"]:
+            record["rows"] = 1
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        code, msg, _ = self.compare(arguments)
+        self.assertEqual(code, 1)
+        self.assertIn("both 32768-row streams", msg)
+
+    def test_combined_gate_does_not_compare_on_with_an_older_driver(self):
+        ids = NATIVE_CATALOG["latency"]
+        historical = self.three_way(100, 100, 10, ids)
+        for filename, driver, mode in [("candidate.json", "registered candidate", "off"),
+                                       ("baseline.json", "pre-MARS baseline", "legacy-default"),
+                                       ("reference.json", "pinned Microsoft", "off")]:
+            path = self.root / filename
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            doc["context"].update(odbc_driver=driver, odbc_mars=mode)
+            path.write_text(json.dumps(doc), encoding="utf-8")
+        args = historical + self.write_matrix({"latency": ids})
+        code, msg, out = self.compare(args)
+        self.assertEqual(code, 0, msg)
+        report = json.loads((out / "comparison.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["benchmarks"][0]["candidate_vs_reference_ratio"], 10)
+        self.assertEqual(report["mars"]["benchmarks"][0]["median_ratio"], 1)
+        path = self.root / "candidate.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["context"]["odbc_mars"] = "on"
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        code, msg, _ = self.compare(args)
+        self.assertEqual(code, 1)
+        self.assertIn("wrong historical driver or MARS mode", msg)
+
+    def test_collector_invokes_only_the_configured_candidate_in_balanced_order(self):
+        runner_path = REPO_ROOT / "mssql-odbc-bench" / "perf-lab" / "run-mars-pairs.py"
+        spec = importlib.util.spec_from_file_location("mars_collector", runner_path)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        seen = []
+
+        def record(argv, env, check):
+            path = Path(next(a.split("=", 1)[1] for a in argv[1:] if a.startswith("--benchmark_out=")))
+            path.write_text("native probe output", encoding="utf-8")
+            seen.append((env["ODBC_BENCH_SCENARIO"], env["ODBC_BENCH_MARS"]))
+            self.assertTrue(check)
+            self.assertEqual(env["ODBC_BENCH_DRIVER"], "my candidate")
+            self.assertEqual(env["ODBC_BENCH_WRITE_MODE"], "parameter_array")
+
+        argv = ["collector", "--benchmark", "bench", "--driver", "my candidate",
+                "--output-dir", str(self.root), "--collect-only"]
+        catalog = "narrow\twork/a\nwrite\twork/b\nmars_overlap\twork/c\n"
+        with mock.patch.object(sys, "argv", argv), mock.patch("builtins.print"), \
+             mock.patch.object(runner.subprocess, "check_output", return_value=catalog), \
+             mock.patch.object(runner.subprocess, "run", side_effect=record):
+            self.assertEqual(runner.main(), 0)
+        odd = [("narrow", "off"), ("narrow", "on"), ("write", "on"), ("write", "off")]
+        even = [("narrow", "on"), ("narrow", "off"), ("write", "off"), ("write", "on")]
+        self.assertEqual(seen, odd + even + odd + even + [("mars_overlap", "on")])
+
+    def test_smoke_checks_one_pair_and_overlap_but_cannot_be_a_lab_verdict(self):
+        runner_path = REPO_ROOT / "mssql-odbc-bench" / "perf-lab" / "run-mars-pairs.py"
+        spec = importlib.util.spec_from_file_location("mars_collector", runner_path)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        ids = {"latency": NATIVE_CATALOG["latency"], "mars_overlap": [OVERLAP]}
+        catalog = "".join(f"{s}\t{n}\n" for s, names in ids.items() for n in names)
+        seen = []
+
+        def produce(argv, env, check):
+            scenario, mode = env["ODBC_BENCH_SCENARIO"], env["ODBC_BENCH_MARS"]
+            options = dict(a[2:].split("=", 1) for a in argv[1:])
+            self.assertEqual(options["benchmark_repetitions"], "1")
+            self.assertEqual(env["ODBC_BENCH_CALLS"], "4")
+            seen.append((scenario, mode))
+            doc = make_document(ids[scenario], 100 if mode == "off" else 400)
+            doc["context"] = dict(item.split("=") for item in options["benchmark_context"].split(","))
+            doc["context"].update(
+                odbc_driver=env["ODBC_BENCH_DRIVER"], odbc_mars=mode, odbc_scenario=scenario,
+                odbc_write_mode="parameter_array", odbc_packet_size="16192", odbc_calls_override="4",
+            )
+            samples = [r for r in doc["benchmarks"] if r.get("repetition_index") == 0]
+            for record in samples:
+                record["repetitions"] = 1
+                if scenario == "mars_overlap":
+                    record.update(rows=65536, cells=65536, logical_bytes=262144)
+                else:
+                    record.update(calls=4, rows=4, cells=4, logical_bytes=16)
+            doc["benchmarks"] = samples
+            Path(options["benchmark_out"]).write_text(json.dumps(doc), encoding="utf-8")
+
+        argv = ["collector", "--benchmark", "bench", "--driver", "my candidate",
+                "--output-dir", str(self.root), "--smoke"]
+        with mock.patch.object(sys, "argv", argv), mock.patch("builtins.print"), \
+             mock.patch.object(runner.subprocess, "check_output", return_value=catalog), \
+             mock.patch.object(runner.subprocess, "run", side_effect=produce):
+            self.assertEqual(runner.main(), 0)
+        self.assertEqual(seen, [("latency", "off"), ("latency", "on"), ("mars_overlap", "on")])
+        raw = self.root / "mars-smoke"
+        report = json.loads((raw / "smoke.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["performance_verdict"], "not measured")
+        self.assertEqual(report["checked_off_and_on"], [run_name(n) for n in ids["latency"]])
+        self.assertEqual(report["overlap_rows"], 65536)
+        code, message, _ = self.compare(["--mars-dir", str(raw)])
+        self.assertEqual(code, 1)
+        self.assertIn("expected a lab measurement", message)
+
+
 class OfficialComparatorTests(ComparatorTestCase):
-    """Same policy, but with Google Benchmark's own tool doing the pairwise math.
-
-    Skipped unless a fetched v1.9.1 checkout and its NumPy/SciPy imports are both
-    available, because that is a build artifact rather than a repo file.
-    """
-
-    def setUp(self):
-        super().setUp()
-        candidates = list(REPO_ROOT.glob("target/**/googlebenchmark-src/tools/compare.py"))
-        if not candidates:
-            self.skipTest("no fetched Google Benchmark checkout in target/")
-        self.gbench_compare = candidates[0]
-        probe = subprocess.run(
-            [sys.executable, "-c", "import numpy, scipy"],
-            capture_output=True,
-            check=False,
-        )
-        if probe.returncode != 0:
-            self.skipTest("NumPy/SciPy not importable for gbench's comparator")
+    """Same policy, with Google Benchmark's own tool doing the pairwise math."""
 
     def test_official_medians_cover_the_whole_set(self):
+        script = comparator_path()
+        check_checkout(script, pinned_revision())
         arguments = self.three_way(100.0, 110.0, 40.0)
         code, output, out = self.compare(
             arguments
-            + ["--gbench-compare", str(self.gbench_compare), "--no-fail-on-regression"]
+            + ["--gbench-compare", str(script), "--no-fail-on-regression"]
         )
-        self.assertEqual(code, 0, output)
+        if code:
+            logs = "\n".join(p.read_text(encoding="utf-8") for p in out.glob("gbench-*.txt"))
+            self.fail(f"{output}\n{logs}\nInstall .pipeline/scripts/requirements-odbc-comparator.txt "
+                      "with this Python interpreter.")
         report = json.loads((out / "comparison.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(report["benchmarks"]), len(BENCHMARKS))
+        self.assertCountEqual(
+            (row["name"] for row in report["benchmarks"]), map(run_name, BENCHMARKS)
+        )
         for row in report["benchmarks"]:
             self.assertAlmostEqual(row["initial_ratio"], 1.1, places=3)
+            self.assertAlmostEqual(row["candidate_vs_reference_ratio"], 2.75, places=3)
         self.assertTrue((out / "gbench-baseline-vs-candidate.json").is_file())
         self.assertTrue((out / "gbench-reference-vs-candidate.txt").is_file())
 

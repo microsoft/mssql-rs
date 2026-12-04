@@ -3,9 +3,8 @@
 
 //! Live SQL Server MARS (`[MC-SMP]`) integration tests (Slices 3–5).
 //!
-//! Connects via TCP + SQL auth when `SQL_PASSWORD` (or `/tmp/password`) is configured,
-//! or falls back on Windows to `(localdb)\MSSQLLocalDB` with Windows SSPI integrated
-//! auth when `MARS_LIVE_DATASOURCE` is set or `SQL_PASSWORD` is absent.
+//! Uses the shared SQL-auth TCP fixture on every platform. An explicit
+//! `MARS_LIVE_DATASOURCE` selects an integrated-auth endpoint instead.
 
 #[cfg(test)]
 mod common;
@@ -50,41 +49,12 @@ mod mars_live_tests {
             ctx.mars_enabled = true;
             return provider.create_client(ctx, &ds, None).await;
         }
-        let has_sql_password =
-            std::env::var("SQL_PASSWORD").is_ok() || std::path::Path::new("/tmp/password").exists();
-        if has_sql_password {
-            let mut ctx = create_context();
-            ctx.mars_enabled = true;
-            ctx.encryption_options.mode = encryption_mode;
-            return provider
-                .create_client(ctx, &build_tcp_datasource(), None)
-                .await;
-        }
-        #[cfg(windows)]
-        {
-            let mut ctx = ClientContext::default();
-            ctx.database = "master".to_string();
-            ctx.tds_authentication_method = TdsAuthenticationMethod::SSPI;
-            ctx.encryption_options = EncryptionOptions {
-                mode: EncryptionSetting::PreferOff,
-                trust_server_certificate: true,
-                host_name_in_cert: None,
-                server_certificate: None,
-            };
-            ctx.mars_enabled = true;
-            provider
-                .create_client(ctx, r"(localdb)\MSSQLLocalDB", None)
-                .await
-        }
-        #[cfg(not(windows))]
-        {
-            let mut ctx = create_context();
-            ctx.mars_enabled = true;
-            ctx.encryption_options.mode = encryption_mode;
-            provider
-                .create_client(ctx, &build_tcp_datasource(), None)
-                .await
-        }
+        let mut ctx = create_context();
+        ctx.mars_enabled = true;
+        ctx.encryption_options.mode = encryption_mode;
+        provider
+            .create_client(ctx, &build_tcp_datasource(), None)
+            .await
     }
 
     fn expect_int(row: &[ColumnValues]) -> i32 {

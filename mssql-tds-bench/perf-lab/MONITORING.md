@@ -4,7 +4,7 @@ How the weekly perf-lab runs are triaged, and when the baseline is advanced.
 
 ## The pipelines
 
-| Platform | Definition | Schedule (UTC) | Typical duration |
+| Platform | Definition | Schedule (UTC) | Historical OFF-only duration |
 |----------|-----------:|----------------|------------------|
 | Linux    | [2294](https://sqlclientdrivers.visualstudio.com/mssql-rs/_build?definitionId=2294) | Mon 08:00 | ~1h |
 | Windows  | [2298](https://sqlclientdrivers.visualstudio.com/mssql-rs/_build?definitionId=2298) | Mon 10:00 | ~1h40m |
@@ -12,6 +12,9 @@ How the weekly perf-lab runs are triaged, and when the baseline is advanced.
 Both run against `refs/heads/main` of the ADO mirror, which can lag GitHub `main`
 by a few commits. Both compare that commit against the single SHA in
 [`baseline-commit.txt`](baseline-commit.txt), shared by the two platforms.
+The full jobs also run a separate same-candidate OFF/ON screen and its
+confirmations; both allow 600 minutes. Total runtime depends on the number
+of workloads that need four new pairs, not just first-pass sampling time.
 
 ## Reading a run
 
@@ -19,6 +22,13 @@ by a few commits. Both compare that commit against the single SHA in
 on perf VM" step log, fenced by `===== summary.md =====` markers, so triage needs
 no artifact download. The same file is also published in the `perf-results`
 artifact and rendered on the run's Summary tab.
+
+`summary.md` concerns the pinned **OFF** gate only. For the independent
+same-candidate gate, inspect `mars-results.json` and the raw `mars-criterion`
+directory. Verify `scope: full`, `status: complete` and the fixture before
+interpreting a verdict. Smoke, mock, partial and missing results cannot clear a
+SQL Server performance gate. Genuine overlap is reported separately, never
+compared against a serial OFF workload.
 
 The gate is already noise-hardened: a benchmark slower than the threshold
 (`BENCH_REGRESSION_RATIO`, default `1.05` = 5%) trips it, is then re-measured 4×

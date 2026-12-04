@@ -6,7 +6,7 @@
 use bytes::{Buf, BufMut, BytesMut};
 use std::io;
 use thiserror::Error;
-use tracing::{debug, trace};
+use tracing::debug;
 
 /// TDS Packet Header size (8 bytes)
 pub const PACKET_HEADER_SIZE: usize = 8;
@@ -532,7 +532,7 @@ pub fn build_prelogin_response_full(
         response.put_u8(0x01);
     }
 
-    wrap_in_packet(PacketType::TabularResult, response)
+    frame_message(PacketType::TabularResult, response)
 }
 
 /// Build an `ENVCHANGE` type 18 (`ResetConnection`) acknowledgement token (`MS-TDS 2.2.7.9`).
@@ -566,28 +566,7 @@ pub fn prepend_reset_connection_ack(packets: BytesMut) -> BytesMut {
         pos += len;
     }
 
-    let max_payload = MAX_PACKET_SIZE - PACKET_HEADER_SIZE;
-    let mut out = BytesMut::with_capacity(payload.len() + PACKET_HEADER_SIZE * 2);
-    let mut offset = 0usize;
-    let mut packet_id: u8 = 1;
-    while offset < payload.len() {
-        let end = (offset + max_payload).min(payload.len());
-        let chunk = &payload[offset..end];
-        let is_last = end == payload.len();
-        let mut hdr = PacketHeader::new(
-            PacketType::TabularResult,
-            (PACKET_HEADER_SIZE + chunk.len()) as u16,
-            packet_id,
-        );
-        if !is_last {
-            hdr.status = PacketStatus::normal();
-        }
-        hdr.write(&mut out);
-        out.extend_from_slice(chunk);
-        offset = end;
-        packet_id = packet_id.wrapping_add(1);
-    }
-    out
+    frame_message(PacketType::TabularResult, payload)
 }
 
 /// Build a FeatureExtAck token for FedAuth acknowledgment
@@ -669,7 +648,7 @@ pub fn parse_fedauth_token(packet_data: &[u8]) -> Result<Vec<u8>, ProtocolError>
 pub fn build_fedauth_challenge_response(sts_url: &str, spn: &str) -> BytesMut {
     let mut response = build_feature_ext_ack_fedauth();
     response.extend_from_slice(&build_fedauth_info_token(sts_url, spn));
-    wrap_in_packet(PacketType::TabularResult, response)
+    frame_message(PacketType::TabularResult, response)
 }
 
 fn build_fedauth_info_token(sts_url: &str, spn: &str) -> BytesMut {
@@ -858,7 +837,7 @@ pub fn build_done_token(row_count: u64) -> BytesMut {
 /// acknowledgment that it stopped processing the cancelled request.
 pub fn build_attention_ack_packet() -> BytesMut {
     let response = build_done_token_with_status(0x0020, 0); // DONE_ATTN
-    wrap_in_packet(PacketType::TabularResult, response)
+    frame_message(PacketType::TabularResult, response)
 }
 
 /// Transaction Manager request types (MS-TDS SQLTransactionManagerRequest).
@@ -1143,7 +1122,7 @@ pub fn build_query_results(
     // rows, no trailing DONE — the error's own DONE ends the batch.
     if let Some(terminal_error) = &response.terminal_error {
         result.extend_from_slice(&build_terminal_error_tokens(terminal_error));
-        return wrap_in_packet(PacketType::TabularResult, result);
+        return frame_message(PacketType::TabularResult, result);
     }
 
     // A statement-scoped error preceding the result set: emit the ERROR token
@@ -1168,7 +1147,7 @@ pub fn build_query_results(
             !is_last,
         );
     }
-    wrap_in_packet(PacketType::TabularResult, result)
+    frame_message(PacketType::TabularResult, result)
 }
 
 /// Appends ColMetadata, an optional DATACLASSIFICATION token, rows,
@@ -1260,23 +1239,30 @@ pub fn build_error_response(message: &str) -> BytesMut {
     let response = build_terminal_error_tokens(&crate::query_response::TerminalError::new(
         50000, 16, message,
     ));
-    wrap_in_packet(PacketType::TabularResult, response)
+    frame_message(PacketType::TabularResult, response)
 }
 
-/// Wrap token data in a TDS packet
-fn wrap_in_packet(packet_type: PacketType, data: BytesMut) -> BytesMut {
-    let total_length = (PACKET_HEADER_SIZE + data.len()) as u16;
-
-    let mut packet = BytesMut::with_capacity(total_length as usize);
-    let header = PacketHeader::new(packet_type, total_length, 1);
-    header.write(&mut packet);
-    packet.extend_from_slice(&data);
-
-    trace!(
-        "Built packet: type={:?}, length={}",
-        packet_type, total_length
-    );
-    packet
+/// MS-TDS 2.2.3.1.2-.5: length and ID are per packet; only the last carries EOM.
+fn frame_message(packet_type: PacketType, data: BytesMut) -> BytesMut {
+    let max_payload = MAX_PACKET_SIZE - PACKET_HEADER_SIZE;
+    let count = data.len().div_ceil(max_payload).max(1);
+    let mut out = BytesMut::with_capacity(data.len() + count * PACKET_HEADER_SIZE);
+    let mut remaining = data.as_ref();
+    for index in 0..count {
+        let (chunk, rest) = remaining.split_at(remaining.len().min(max_payload));
+        let mut header = PacketHeader::new(
+            packet_type,
+            (PACKET_HEADER_SIZE + chunk.len()) as u16,
+            (index as u8).wrapping_add(1),
+        );
+        if !rest.is_empty() {
+            header.status = PacketStatus::normal();
+        }
+        header.write(&mut out);
+        out.extend_from_slice(chunk);
+        remaining = rest;
+    }
+    out
 }
 
 /// EnvChange subtype for Routing
@@ -1436,7 +1422,7 @@ pub fn build_routing_login_response(
     }
     response.extend_from_slice(&build_done_token(0));
 
-    wrap_in_packet(PacketType::TabularResult, response)
+    frame_message(PacketType::TabularResult, response)
 }
 
 /// Parse a SQL batch from packet data
@@ -1744,6 +1730,55 @@ mod tests {
     }
 
     #[test]
+    fn query_response_fragments_only_after_advertised_packet_limit() {
+        use crate::query_response::{
+            ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType,
+        };
+
+        for (characters, frames) in [(2027, 1), (2028, 2)] {
+            let response = QueryResponse::new(
+                vec![ColumnDefinition::new("", SqlDataType::NVarChar)],
+                vec![Row::new(vec![ColumnValue::NVarChar(
+                    "x".repeat(characters),
+                )])],
+            );
+            let packet = build_query_result(&response);
+            let mut chunks = packet.chunks(4096);
+            assert_eq!(chunks.len(), frames);
+            let first = chunks.next().unwrap();
+            assert_eq!(
+                &first[..8],
+                &[4, u8::from(frames == 1), 0x10, 0, 0, 0, 1, 0]
+            );
+            let mut payload = first[8..].to_vec();
+            if frames == 2 {
+                let last = chunks.next().unwrap();
+                assert_eq!(last, &[4, 1, 0, 10, 0, 0, 2, 0, 0, 0]);
+                payload.extend_from_slice(&last[8..]);
+            }
+            assert_eq!(
+                &payload[payload.len() - 13..],
+                &[0xfd, 0, 0, 0xc1, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+            );
+        }
+    }
+
+    #[test]
+    fn large_response_keeps_payload_and_wraps_packet_id() {
+        let payload: Vec<u8> = (0..4088 * 256 + 3).map(|i| (i % 251) as u8).collect();
+        let wire = frame_message(
+            PacketType::TabularResult,
+            BytesMut::from(payload.as_slice()),
+        );
+        assert_eq!(wire.len(), 4096 * 256 + 11);
+        assert_eq!(&wire[4096 * 255..][..8], &[4, 0, 0x10, 0, 0, 0, 0, 0]);
+        assert_eq!(&wire[4096 * 256..][..8], &[4, 1, 0, 11, 0, 0, 1, 0]);
+        for (packet, expected) in wire.chunks(4096).zip(payload.chunks(4088)) {
+            assert_eq!(&packet[8..], expected);
+        }
+    }
+
+    #[test]
     fn test_routing_envchange_token() {
         let token = build_routing_envchange_token("sqlserver.database.windows.net", 1433);
 
@@ -1784,7 +1819,7 @@ mod tests {
             body.extend_from_slice(token);
         }
         body.extend_from_slice(&build_done_token(0));
-        wrap_in_packet(PacketType::TabularResult, body)
+        frame_message(PacketType::TabularResult, body)
     }
 
     #[test]

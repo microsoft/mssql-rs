@@ -46,7 +46,7 @@
 //   27. ConnectionOnlyAttributeIsRejectedOnAStatement  - the mirror image
 //   28. RowNumberIsNotSettable                         - operation-keyed HY092
 //   29. EveryImplementedStatementAttributeIsAnswered   - no unexpected HY092/HYC00
-//   30. UnimplementedConnectionAttributeIsNotImplemented - HYC00 on the get path
+//   30. MarsConnectionKeywordIsReadable - OFF/ON readback on a connected HDBC
 //   31. HostileAttributePayloadDoesNotFault            - HYC00, session survives
 //   32. KeystoreDataGetIsRecognizedNotUnknown          - recognized on both, never HY092
 //
@@ -147,9 +147,7 @@ constexpr SQLINTEGER kSsColumnEncryption = 1238;
 // asymmetry that Variation 13 pins down.
 constexpr SQLINTEGER kRowNumberAttr = 14;
 
-// SQL_COPT_SS_MARS_ENABLED - readable on msodbcsql. MARS is a deferred feature
-// here (plan §4.12), and "is MARS available?" is exactly the question a caller
-// needs a distinguishable answer to.
+// SQL_COPT_SS_MARS_ENABLED, from the SQL Server driver header.
 constexpr SQLINTEGER kMarsEnabledAttr = 1224;
 
 // SQL_COPT_SS_CEKEYSTOREDATA - on the set path msodbcsql dereferences the
@@ -1156,17 +1154,32 @@ TEST_F(AttributesTest, EveryImplementedStatementAttributeIsAnswered) {
 }
 
 // -------------------------------------------------------------------
-// Variation 30 - the connection-side equivalent, on the get path. MARS is
-// deferred here, so a caller probing for it gets "not implemented" rather
-// than "no such attribute" and can fall back deliberately.
+// Variation 30 - read the effective setting after login on each driver.
 // -------------------------------------------------------------------
-TEST_F(AttributesTest, UnimplementedConnectionAttributeIsNotImplemented) {
-    SKIP_IF_COMPARING_MSODBCSQL();
-
-    SQLULEN out = 0;
-    EXPECT_EQ(SQL_ERROR, SQLGetConnectAttr(dbc_, kMarsEnabledAttr, &out,
-                                           sizeof(out), nullptr));
-    EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc_, "HYC00");
+TEST_F(AttributesTest, MarsConnectionKeywordIsReadable) {
+    const auto& config = ODBCTestConfig::Instance();
+    if (!config.HasConnStr() && !config.HasDSN()) {
+        SQLULEN default_mode = 0xff;
+        ASSERT_SQL_OK(SQLGetConnectAttr(dbc_, kMarsEnabledAttr, &default_mode,
+                                        sizeof(default_mode), nullptr), SQL_HANDLE_DBC, dbc_);
+        EXPECT_EQ(0u, default_mode);
+    }
+    for (const bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        AccessModeConnection connection;
+        ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &connection.dbc),
+                      SQL_HANDLE_ENV, env_);
+        auto connstr = ODBCTestUtils::ToSqlTStr(enabled ? "MARS_Connection=Yes;" :
+                                                        "MARS_Connection=No;") +
+                       ODBCTestUtils::BuildConnectionString();
+        ASSERT_SQL_OK(SQLDriverConnect(connection.dbc, nullptr, connstr.data(), SQL_NTS,
+                                       nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT),
+                      SQL_HANDLE_DBC, connection.dbc);
+        SQLULEN out = 0xff;
+        ASSERT_SQL_OK(SQLGetConnectAttr(connection.dbc, kMarsEnabledAttr, &out,
+                                        sizeof(out), nullptr), SQL_HANDLE_DBC, connection.dbc);
+        EXPECT_EQ(enabled ? 1u : 0u, out);
+    }
 }
 
 // -------------------------------------------------------------------

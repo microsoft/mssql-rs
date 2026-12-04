@@ -44,6 +44,9 @@ void set_counters(benchmark::State& state, const RetrievalMetrics& metrics) {
     if (metrics.execute_calls != 0) {
         state.counters["execute_calls"] = static_cast<double>(metrics.execute_calls);
     }
+    if (metrics.connect_packet_size != 0) {
+        state.counters["connect_packet_size"] = metrics.connect_packet_size;
+    }
     // Zero for the bound modes. On the row-at-a-time workloads it is the number of
     // driver round trips the consumer's access pattern forced, which is the thing
     // that actually differs between drivers there.
@@ -84,6 +87,10 @@ void register_runner(Runner* runner, std::string& benchmark_error) {
 // Register only the selected scenario after an untimed correctness preflight, then
 // let Google Benchmark own repetition and raw JSON emission.
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--odbc-list-workloads") {
+        mssql::odbc::bench::print_workload_catalog(std::cout);
+        return 0;
+    }
     benchmark::Initialize(&argc, argv);
     if (benchmark::ReportUnrecognizedArguments(argc, argv)) {
         return 2;
@@ -92,6 +99,12 @@ int main(int argc, char** argv) {
     try {
         const auto config = mssql::odbc::bench::Config::from_environment();
         mssql::odbc::bench::OdbcSession session(config);
+        benchmark::AddCustomContext("odbc_driver", config.driver);
+        benchmark::AddCustomContext("odbc_mars", config.mars_mode);
+        benchmark::AddCustomContext("odbc_scenario", config.scenario);
+        benchmark::AddCustomContext("odbc_packet_size", config.packet_size);
+        benchmark::AddCustomContext("odbc_write_mode", config.write_mode);
+        benchmark::AddCustomContext("odbc_calls_override", std::to_string(config.calls_override));
         std::vector<std::unique_ptr<WorkloadRunner>> runners;
         runners.reserve(mssql::odbc::bench::workloads().size());
 
@@ -188,8 +201,18 @@ int main(int argc, char** argv) {
             orm_runners.push_back(std::move(runner));
         }
 
-        benchmark::RunSpecifiedBenchmarks();
+        mssql::odbc::bench::MarsOverlapRunner overlap(session);
+        if (config.scenario == mssql::odbc::bench::kMarsOverlapScenario) {
+            overlap.execute();  // untimed preflight
+            register_runner(&overlap, benchmark_error);
+        }
+
+        const auto count = benchmark::RunSpecifiedBenchmarks();
         benchmark::Shutdown();
+        if (count == 0) {
+            std::cerr << "No ODBC benchmarks matched the filter\n";
+            return 1;
+        }
         if (!benchmark_error.empty()) {
             std::cerr << "ODBC benchmark failed: " << benchmark_error << '\n';
             return 1;

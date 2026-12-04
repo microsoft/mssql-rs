@@ -172,11 +172,11 @@ function Invoke-WarmupPass {
     $env:BENCH_WARMUP_SECS = '1'; $env:BENCH_SECS = '1'; $env:BENCH_SAMPLES = '10'
     $wargs = @('bench', '-p', 'mssql-tds-bench', '--', '--save-baseline', 'warmup')
     if ($Filter) { $wargs += $Filter }
-    & {
-        $ErrorActionPreference = 'Continue'
-        cargo @wargs *> $null
+    try {
+        Invoke-Native { cargo @wargs > $null }
+    } finally {
+        $env:BENCH_WARMUP_SECS = $ow; $env:BENCH_SECS = $os; $env:BENCH_SAMPLES = $oa
     }
-    $env:BENCH_WARMUP_SECS = $ow; $env:BENCH_SECS = $os; $env:BENCH_SAMPLES = $oa
 }
 
 $RepoRoot   = (Get-Location).Path
@@ -207,6 +207,7 @@ if (-not $env:TRUST_SERVER_CERTIFICATE){ $env:TRUST_SERVER_CERTIFICATE = 'true' 
 # unreachable server would skip every benchmark, leave comparison.txt empty, and
 # the gate would pass spuriously green.
 $env:BENCH_REQUIRE_SERVER = '1'
+$env:BENCH_MARS = 'off'
 
 # --- SQL Server configuration snapshot (validate the instance is tuned) ---
 # Dump the effective memory / MAXDOP / cost-threshold / affinity, tempdb file
@@ -354,14 +355,16 @@ if ($null -ne $script:BenchAffinity) {
 # Returns @{ bench-name = exe-path } for the built bench binaries. $TargetDir
 # sets CARGO_TARGET_DIR so the two sides build into distinct trees.
 function Get-BenchBinaries {
-    param([Parameter(Mandatory)][string]$TargetDir)
+    param([Parameter(Mandatory)][string]$TargetDir, [switch]$Pinned)
     $bins = @{}
     $prev = $env:CARGO_TARGET_DIR
     $env:CARGO_TARGET_DIR = $TargetDir
     try {
+        $options = if ($Pinned) { @('--no-default-features') } else { @() }
         $lines = & {
             $ErrorActionPreference = 'Continue'
-            cargo bench -p mssql-tds-bench --no-run --message-format=json 2>$null
+            cargo bench -p mssql-tds-bench --no-run @options --message-format=json 2>$null
+            if ($LASTEXITCODE -ne 0) { throw 'could not enumerate bench binaries' }
         }
         foreach ($line in $lines) {
             if (-not $line) { continue }
@@ -381,12 +384,13 @@ function Get-BenchBinaries {
 # surfaces in the log and fails the run loudly; Get-BenchBinaries above discards
 # cargo's stderr and only extracts paths.
 function Invoke-CompileBenches {
-    param([Parameter(Mandatory)][string]$TargetDir, [Parameter(Mandatory)][string]$Label)
+    param([Parameter(Mandatory)][string]$TargetDir, [Parameter(Mandatory)][string]$Label, [switch]$Pinned)
     Write-Host ">>> Compiling $Label bench binaries ($TargetDir)..."
     $prev = $env:CARGO_TARGET_DIR
     $env:CARGO_TARGET_DIR = $TargetDir
     try {
-        Invoke-Native { cargo bench -p mssql-tds-bench --no-run }
+        $options = if ($Pinned) { @('--no-default-features') } else { @() }
+        Invoke-Native { cargo bench -p mssql-tds-bench --no-run @options }
     } catch {
         throw "$Label bench compilation failed - see the cargo errors above. $($_.Exception.Message)"
     } finally {
@@ -406,7 +410,7 @@ function Invoke-Interleave {
         foreach ($name in @($script:CandBins.Keys)) {
             $cpath = $script:CandBins[$name]
             $bpath = $script:BaseBins[$name]
-            if (-not $bpath) { Write-Host ">>> WARN: no baseline binary for '$name'; skipping"; continue }
+            if (-not $bpath) { throw "missing OFF baseline binary for '$name'" }
             $cargs = @('--bench', '--save-baseline', $CandName); if ($Filter) { $cargs += $Filter }
             $bargs = @('--bench', '--save-baseline', $BaseName); if ($Filter) { $bargs += $Filter }
             Write-Host ">>> [$name] candidate..."
@@ -510,14 +514,21 @@ Write-Host '>>> Building baseline bench binaries (target-base/)...'
 # finally. Restore-CandidateSource is a no-op until the stash exists.
 try {
     Set-BaselineSource
-    Invoke-CompileBenches (Join-Path $RepoRoot 'target-base') 'baseline'
-    $script:BaseBins = Get-BenchBinaries (Join-Path $RepoRoot 'target-base')
+    Invoke-CompileBenches (Join-Path $RepoRoot 'target-base') 'baseline' -Pinned
+    $script:BaseBins = Get-BenchBinaries (Join-Path $RepoRoot 'target-base') -Pinned
 } finally {
     Restore-CandidateSource
     git worktree remove --force $BaselineTree 2>&1 | Out-Null
 }
 if ($script:BaseBins.Count -eq 0) { throw 'no baseline bench binaries found' }
 
+function Invoke-NativePerf {
+    $toolArgs = $args
+    Invoke-Native { cargo run --quiet --release -p mssql-tds-bench --bin native-perf -- @toolArgs }
+}
+
+# Without -Force an existing sample directory is a hard error, not evidence.
+New-Item -ItemType Directory -Path (Join-Path $RepoRoot 'target/criterion') | Out-Null
 # Warm-up once; interleaving keeps each candidate/baseline pair adjacent so one
 # warm-up is enough to prime SQL Server / the OS caches.
 Invoke-WarmupPass
@@ -545,6 +556,7 @@ $comparison = & {
 $comparison = $comparison.TrimEnd()
 Write-Host $comparison
 [System.IO.File]::WriteAllText((Join-Path $ResultsDir 'comparison.txt'), $comparison + "`n", $Utf8NoBom)
+Invoke-NativePerf check 'target/criterion' fixed base candidate (Join-Path $ResultsDir 'comparison.txt')
 
 $thr = [double]($env:BENCH_REGRESSION_RATIO)
 if (-not $thr) { $thr = 1.05 }
@@ -616,6 +628,7 @@ if ($verifyNames.Count -gt 0) {
         $ct = $ct.TrimEnd()
         Write-Host $ct
         [System.IO.File]::WriteAllText((Join-Path $ResultsDir "confirm-run$run.txt"), $ct + "`n", $Utf8NoBom)
+        Invoke-NativePerf check 'target/criterion' fixed "base_confirm$run" "candidate_confirm$run" (Join-Path $ResultsDir "confirm-run$run.txt") @verifyNames
         $confirmRunComparisons += , $ct
         foreach ($r in @(Get-CritcmpRegressions $ct $thr)) {
             if ($tally.ContainsKey($r.Name)) { $tally[$r.Name]++ } else { $tally[$r.Name] = 1 }
@@ -822,7 +835,9 @@ Write-Host $summary
 Write-Host '===== end summary.md ====='
 Write-Host ''
 
-Copy-Item -Recurse -Force 'target/criterion' (Join-Path $ResultsDir 'criterion') -ErrorAction SilentlyContinue
+Copy-Item -Recurse -Force 'target/criterion' (Join-Path $ResultsDir 'criterion')
+
+Invoke-NativePerf pairs full $ResultsDir
 
 Write-Host ">>> Done. Results in $ResultsDir"
 

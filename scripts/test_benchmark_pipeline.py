@@ -4,6 +4,7 @@
 """Benchmark ref handling, executed with mocked network and build commands."""
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -101,6 +102,47 @@ def test_bash_script_uses_lf_newlines(run_script, tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout == "first\nsecond\n"
     assert b"\r" not in (tmp_path / "run-step.sh").read_bytes()
+
+
+@pytest.mark.parametrize("reason, expected", [
+    ("PullRequest", ["--smoke"]), ("Schedule", []), ("Manual", []),
+])
+def test_mars_binding_job_dispatches_real_template(run_script, reason, expected):
+    pipeline = yaml.safe_load((_ROOT / ".pipeline/benchmark-pipeline.yml").read_text(encoding="utf-8"))
+    job = next(item for item in pipeline["stages"][0]["jobs"] if "template" in item)
+    template = yaml.safe_load((_ROOT / ".pipeline" / job["template"]).read_text(encoding="utf-8"))
+    run = next(s for s in template["jobs"][0]["steps"] if "run_mars_binding_benchmarks.py" in s.get("bash", ""))
+    result, _ = run_script(
+        'source() { :; }\nfnm() { :; }\npython() { printf "arg:%s\\n" "$@"; }\n' + run["bash"],
+        AGENT_TEMPDIRECTORY="unused", BUILD_REASON=reason, RESULTS="results with spaces",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "arg:" + arg for arg in ["scripts/run_mars_binding_benchmarks.py", *expected, "--out", "results with spaces"]
+    ]
+
+
+def test_scheduled_mars_targets_match_both_fuzz_manifests_and_have_seeds():
+    stages = yaml.safe_load((_ROOT / ".pipeline/templates/validation-stages.yml").read_text(encoding="utf-8"))
+    fuzz = next(stage for stage in stages["stages"] if stage["displayName"] == "Fuzz Testing Stage")
+    registered = []
+    for job in fuzz["jobs"]:
+        for step in job["steps"]:
+            args = step.get("parameters", {})
+            target = args.get("fuzzTarget", "")
+            if target.startswith("fuzz_mars_"):
+                assert step["template"] == "fuzz-template.yml" and args["retainedSeeds"] is True
+                assert args["fuzzDurationSeconds"] > 0
+                registered.append((args["fuzzDir"], target))
+    expected = []
+    for directory in ("mssql-tds/fuzz", "mssql-odbc/fuzz"):
+        manifest = (_ROOT / directory / "Cargo.toml").read_text(encoding="utf-8")
+        targets = re.findall(r'^name = "(fuzz_mars_[^"]+)"$', manifest, re.MULTILINE)
+        assert targets, directory
+        for target in targets:
+            assert any(p.is_file() for p in (_ROOT / directory / "seeds" / target).iterdir())
+            expected.append((directory, target))
+    assert sorted(registered) == sorted(expected)
 
 
 def test_fixture_inputs_survive_launcher_environment_loss(run_script, tmp_path, monkeypatch):

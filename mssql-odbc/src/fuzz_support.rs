@@ -57,6 +57,8 @@ use mssql_tds::token::tokens::SqlCollation;
 use std::ffi::c_void;
 use std::sync::LazyLock;
 
+pub mod mars;
+
 /// Drive the `SQLDriverConnect` connection-string state machine, then the
 /// redacted re-rendering path on any accepted parse.
 pub fn fuzz_connection_string(input: &str) {

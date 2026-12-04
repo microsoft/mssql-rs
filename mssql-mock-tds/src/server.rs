@@ -1219,6 +1219,10 @@ impl MockTdsServer {
                 let mut builder = native_tls::TlsAcceptor::builder(id);
                 if strict_mode {
                     builder.accept_alpn(&[mssql_tds::core::TDS_8_ALPN_PROTOCOL]);
+                } else {
+                    // SQL Server's TDS 7.x PRELOGIN handshake supports TLS through 1.2:
+                    // https://learn.microsoft.com/sql/relational-databases/security/networking/tds-8
+                    builder.max_protocol_version(Some(native_tls::Protocol::Tlsv12));
                 }
                 builder.build().map(TlsAcceptor::from).map_err(|error| {
                     std::io::Error::other(format!("Failed to build TLS acceptor: {}", error))

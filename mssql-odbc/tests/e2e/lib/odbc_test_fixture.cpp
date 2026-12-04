@@ -63,10 +63,11 @@ void ODBCTest::TearDown() {
 // Connect
 // ---------------------------------------------------------------------------
 
-void ODBCTest::Connect() {
+void ODBCTest::Connect(const std::string& leading_options) {
     ASSERT_TRUE(env_ != SQL_NULL_HENV) << "Call SetUp() before Connect()";
 
     if (lent_dbc_ != SQL_NULL_HDBC) {
+        ASSERT_TRUE(leading_options.empty()) << "Cannot reconfigure a lent connection";
         dbc_ = lent_dbc_;
         SQLRETURN rc = SQLAllocHandle(SQL_HANDLE_STMT, dbc_, &stmt_);
         ASSERT_SQL_OK(rc, SQL_HANDLE_DBC, dbc_);
@@ -79,6 +80,9 @@ void ODBCTest::Connect() {
 
     // Connect
     SqlTString connstr = ODBCTestUtils::BuildConnectionString();
+    if (!leading_options.empty()) {
+        connstr = ODBCTestUtils::ToSqlTStr(leading_options) + connstr;
+    }
     SQLTCHAR outStr[1024] = {};
     SQLSMALLINT outLen = 0;
 

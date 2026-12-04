@@ -55,6 +55,8 @@ struct Config {
     std::string packet_size_keyword;
     std::string scenario;
     std::string write_mode;
+    // Only the pinned pre-MARS driver uses legacy-default (no keyword or getter).
+    std::string mars_mode;
     /// Operations per `latency`, `params`, `lobwrite`, and `cursorfetch` sample;
     /// 0 keeps the catalog size.
     std::size_t calls_override = 0;
@@ -63,7 +65,7 @@ struct Config {
     static Config from_environment();
 
     /// Build a braced ODBC string so credentials and names remain single values.
-    std::string connection_string() const;
+    std::string connection_string(bool include_packet_size = true) const;
 };
 
 /// Column families a benchmark table can be built from.
@@ -297,6 +299,9 @@ void cleanup_benchmark_tables(OdbcSession& session);
 /// way to check the generators offline, since they are assembled in C++.
 void print_benchmark_sql(std::ostream& output);
 
+/// Emit scenario and stable workload id, tab-separated, without connecting.
+void print_workload_catalog(std::ostream& output);
+
 /// Separates the end-to-end timing boundary from diagnostic phase timings.
 ///
 /// Regression decisions use total_seconds; phase values help explain a change.
@@ -319,6 +324,20 @@ struct RetrievalMetrics {
     /// Operations in a `LatencyRunner` or `PyCursorRunner` sample, which record no
     /// phase timestamps; zero for every other workload.
     std::uint64_t calls = 0;
+    /// Actual login packet size of the short-lived HDBCs in the connect workload.
+    SQLUINTEGER connect_packet_size = 0;
+};
+
+inline constexpr char kMarsOverlapScenario[] = "mars_overlap";
+
+class MarsOverlapRunner {
+public:
+    explicit MarsOverlapRunner(OdbcSession& session) : session_(session) {}
+    static const char* name();
+    RetrievalMetrics execute();
+
+private:
+    OdbcSession& session_;
 };
 
 /// Drives one workload and validates that the timed work stays correct.

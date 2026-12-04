@@ -53,9 +53,14 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 fn spec() -> ConnectSpec {
+    spec_with_mars(false)
+}
+
+fn spec_with_mars(mars: bool) -> ConnectSpec {
     let mut context = common::create_context();
     context.data_source = common::build_tcp_datasource();
     context.connect_retry_count = 0;
+    context.mars_enabled = mars;
     ConnectSpec::new(
         context,
         AuthBinding::new(vec![1].into_boxed_slice()).unwrap(),
@@ -110,6 +115,26 @@ async fn scalar(client: &mut TdsClient, sql: &str) -> i32 {
 async fn exec(client: &mut TdsClient, sql: &str) {
     client.execute(sql.into(), ()).await.unwrap();
     client.close_query().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the shared SQL Server TCP fixture"]
+async fn live_mars_pool_reuses_a_quiescent_physical_connection() {
+    let owner = manager();
+    let spec = spec_with_mars(true);
+    let isolation = || TransactionIsolationLevel::ReadCommitted.try_into().unwrap();
+    let mut first = acquire(&owner, &spec, isolation()).await;
+    assert!(first.client_mut().is_mars_enabled());
+    let spid = scalar(first.client_mut(), "SELECT @@SPID").await;
+    let physical = first.client_mut().client_connection_id();
+    first.release().await.unwrap();
+
+    let mut reused = acquire(&owner, &spec, isolation()).await;
+    assert_eq!(reused.client_mut().client_connection_id(), physical);
+    assert!(reused.client_mut().is_mars_enabled());
+    assert_eq!(scalar(reused.client_mut(), "SELECT @@SPID").await, spid);
+    reused.release().await.unwrap();
+    owner.shutdown().await.unwrap();
 }
 
 #[test]

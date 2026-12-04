@@ -124,6 +124,7 @@ steps:
 
 - ${{ if eq(parameters.osType, 'Linux') }}:
   - bash: |
+      set -e
       echo "Installing Rust nightly toolchain..."
       rustup toolchain install nightly --profile minimal
       echo "Installing cargo-fuzz..."
@@ -132,6 +133,7 @@ steps:
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
   - bash: |
+      set -e
       cd mssql-tds/fuzz
       echo "Building all fuzz targets to verify they compile..."
       RUSTFLAGS="--cfg fuzzing" cargo +nightly fuzz build
@@ -140,11 +142,30 @@ steps:
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
   - bash: |
+      set -e
       cd mssql-odbc/fuzz
       echo "Building all mssql-odbc fuzz targets to verify they compile..."
       RUSTFLAGS="--cfg fuzzing" cargo +nightly fuzz build
       echo "mssql-odbc fuzz targets built successfully"
     displayName: Build ODBC Fuzz Targets
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+
+  - bash: |
+      set -euo pipefail
+      root=$PWD
+      replay() (
+        cd "$root/$1/fuzz"
+        seeds=("seeds/$2/"*)
+        test -f "${seeds[0]}"
+        cargo +nightly fuzz run "$2" "${seeds[@]}" -- -runs=1 -timeout=10
+      )
+      replay mssql-tds fuzz_mars_sessions
+      replay mssql-odbc fuzz_mars_keyword
+      replay mssql-odbc fuzz_mars_statements
+    displayName: Replay retained MARS session, keyword and statement seeds
+    workingDirectory: $(Build.SourcesDirectory)
+    env:
+      RUSTFLAGS: --cfg fuzzing
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
 - ${{ if eq(parameters.enableTests, true) }}:

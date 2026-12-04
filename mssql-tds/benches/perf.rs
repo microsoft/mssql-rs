@@ -17,12 +17,16 @@
 //! - `DB_HOST`, `DB_PORT`, `DB_USERNAME`, `SQL_PASSWORD` — connection target.
 //! - `TRUST_SERVER_CERTIFICATE` (`true`/`false`), `CERT_HOST_NAME` — TLS validation.
 //! - `BENCH_ENCRYPT` (`strict`|`on`|`off`, default `on`) — encryption setting.
+//! - `BENCH_MARS` (`off`|`on`, default `off`) — requested and verified on each connection.
 //! - `BENCH_SECS` (default `30`) — Criterion measurement time, seconds.
 //! - `BENCH_SAMPLES` (default `10`) — Criterion sample size.
 //! - `BENCH_FETCH_ROWS` (default `20000`) — rows for `fetch_large_encrypted`
 //!   (each row ≈ 8 KB, so total bytes ≈ rows × 8 KB).
 
 use std::env;
+
+#[path = "../../mssql-tds-bench/src/mode.rs"]
+mod mode;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use mssql_tds::{
@@ -60,6 +64,7 @@ fn fetch_large_encrypted(c: &mut Criterion) {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(20_000);
+    assert!(fetch_rows > 0, "BENCH_FETCH_ROWS must be positive");
     // Each row carries an ~8 KB payload, so total bytes through the decrypt
     // path ≈ fetch_rows * 8 KB. Default ≈ 160 MB.
     let payload_len: u64 = 8000;
@@ -87,15 +92,16 @@ fn fetch_large_encrypted(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 client.execute(query.clone(), ()).await.unwrap();
-                let mut _row_count = 0u64;
+                let mut row_count = 0u64;
                 loop {
                     while client.next_row().await.unwrap().is_some() {
-                        _row_count += 1;
+                        row_count += 1;
                     }
                     if !client.advance_to_rows().await.unwrap() {
                         break;
                     }
                 }
+                assert_eq!(row_count, fetch_rows);
             });
         })
     });
@@ -118,21 +124,7 @@ fn connect_only(c: &mut Criterion) {
 
     c.bench_function("connect_only", |b| {
         b.iter(|| {
-            let context = create_context();
-            rt.block_on(async move {
-                let provider = TdsConnectionProvider {};
-                let host = env::var("DB_HOST").expect("DB_HOST environment variable not set");
-                let port = env::var("DB_PORT")
-                    .expect("DB_PORT environment variable not set")
-                    .parse::<u16>()
-                    .expect("DB_PORT must be a valid u16");
-                let datasource = format!("tcp:{},{}", host, port);
-                let client = provider
-                    .create_client(context, &datasource, None)
-                    .await
-                    .unwrap();
-                drop(client);
-            });
+            rt.block_on(async { drop(connect().await) });
         })
     });
 }
@@ -144,31 +136,21 @@ fn iter_rows(c: &mut Criterion) {
     group.throughput(Throughput::Elements(ROW_COUNT));
     group.bench_function("iter_rows", |b| {
         b.iter(|| {
-            let context = create_context();
-            rt.block_on(async move {
-                let provider = TdsConnectionProvider {};
-                let host = env::var("DB_HOST").expect("DB_HOST environment variable not set");
-                let port = env::var("DB_PORT")
-                    .expect("DB_PORT environment variable not set")
-                    .parse::<u16>()
-                    .expect("DB_PORT must be a valid u16");
-                let datasource = format!("tcp:{},{}", host, port);
-                let mut client = provider
-                    .create_client(context, &datasource, None)
-                    .await
-                    .unwrap();
+            rt.block_on(async {
+                let mut client = connect().await;
 
                 client.execute(iter_rows_query(), ()).await.unwrap();
 
-                let mut _row_count = 0u64;
+                let mut row_count = 0u64;
                 loop {
                     while client.next_row().await.unwrap().is_some() {
-                        _row_count += 1;
+                        row_count += 1;
                     }
                     if !client.advance_to_rows().await.unwrap() {
                         break;
                     }
                 }
+                assert_eq!(row_count, ROW_COUNT);
             });
         })
     });
@@ -179,67 +161,62 @@ fn connect_fetch_multiple_packets(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     c.bench_function("connect_fetch_multiple_packets", |b| {
         b.iter(|| {
-            let context = create_context();
-            rt.block_on(async move {
-                let provider = TdsConnectionProvider {};
-                let host = env::var("DB_HOST").expect("DB_HOST environment variable not set");
-                let port = env::var("DB_PORT")
-                    .expect("DB_PORT environment variable not set")
-                    .parse::<u16>()
-                    .expect("DB_PORT must be a valid u16");
-                let datasource = format!("tcp:{},{}", host, port);
-                let mut client = provider
-                    .create_client(context, &datasource, None)
-                    .await
-                    .unwrap();
+            rt.block_on(async {
+                let mut client = connect().await;
 
-                let mut _row_count = 0;
+                let mut sets = 0;
                 client
                     .execute(QUERY_TO_BENCHMARK.to_string(), ())
                     .await
                     .unwrap();
-                // let mut row_count = 0;
                 loop {
+                    let mut row_count = 0;
                     while client.next_row().await.unwrap().is_some() {
-                        _row_count += 1;
+                        row_count += 1;
                     }
-
+                    assert!(row_count > 0);
+                    sets += 1;
                     if !client.advance_to_rows().await.unwrap() {
                         break;
                     }
                 }
+                assert_eq!(sets, 2);
             });
         })
     });
 }
 
-/// Probe whether a benchmark DB is reachable, returning the connected client on
-/// success. Returns `None` when connection env/credentials are missing or the
-/// connect fails. Lets DB-dependent benches skip gracefully when Criterion runs
-/// their closures once as a test (e.g. `nextest` in CI with no server) instead
-/// of panicking.
+async fn connect() -> TdsClient {
+    let context = create_context();
+    let host = env::var("DB_HOST").expect("DB_HOST environment variable not set");
+    let port: u16 = env::var("DB_PORT")
+        .expect("DB_PORT not set")
+        .parse()
+        .expect("invalid DB_PORT");
+    let client = TdsConnectionProvider {}
+        .create_client(context, &format!("tcp:{host},{port}"), None)
+        .await
+        .expect("failed to connect to SQL Server");
+    assert_eq!(
+        client.is_mars_enabled(),
+        mode::mars_enabled(),
+        "MARS negotiation mismatch"
+    );
+    client
+}
+
 fn try_connect(rt: &tokio::runtime::Runtime) -> Option<TdsClient> {
-    rt.block_on(async {
-        dotenv::dotenv().ok();
-        let host = env::var("DB_HOST").ok()?;
-        let port = env::var("DB_PORT").ok()?.parse::<u16>().ok()?;
-        env::var("DB_USERNAME").ok()?;
-        if env::var("SQL_PASSWORD").is_err() && std::fs::read_to_string("/tmp/password").is_err() {
-            return None;
-        }
-        let context = create_context();
-        let provider = TdsConnectionProvider {};
-        let datasource = format!("tcp:{host},{port}");
-        provider
-            .create_client(context, &datasource, None)
-            .await
-            .ok()
-    })
+    dotenv::dotenv().ok();
+    if !mode::require_server() && env::var_os("DB_HOST").is_none() {
+        return None;
+    }
+    Some(rt.block_on(connect()))
 }
 
 pub fn create_context() -> ClientContext {
     dotenv::dotenv().ok();
     let mut context = ClientContext::default();
+    context.mars_enabled = mode::mars_enabled();
     context.user_name = env::var("DB_USERNAME").expect("DB_USERNAME environment variable not set");
     context.password = env::var("SQL_PASSWORD")
         .or_else(|_| {

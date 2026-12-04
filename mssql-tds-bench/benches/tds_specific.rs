@@ -68,7 +68,7 @@ fn packet_size_sensitivity(c: &mut Criterion) {
                             .execute(query.clone(), ())
                             .await
                             .expect("execute failed");
-                        drain(&mut client).await;
+                        assert_eq!(drain(&mut client).await, 1);
                     });
                 });
             },
@@ -89,6 +89,7 @@ fn row_iteration_throughput(c: &mut Criterion) {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(50_000);
+    assert!(rows > 0, "BENCH_ITER_ROWS must be positive");
 
     // Pre-populate a deterministic heap once (un-measured), then scan it back so
     // the benchmark times per-row decode throughput rather than the server-side
@@ -105,7 +106,7 @@ fn row_iteration_throughput(c: &mut Criterion) {
                     .execute(query.clone(), ())
                     .await
                     .expect("execute failed");
-                drain(&mut client).await;
+                assert_eq!(drain(&mut client).await, rows);
             });
         });
     });

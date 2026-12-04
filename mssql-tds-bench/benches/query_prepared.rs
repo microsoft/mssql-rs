@@ -57,7 +57,7 @@ fn prepared_execute(c: &mut Criterion) {
                     .execute_sp_execute_for_test(statement, None, Some(params), ())
                     .await
                     .expect("sp_execute failed");
-                drain(&mut client).await;
+                assert_eq!(drain(&mut client).await, 1);
             });
         });
     });
@@ -102,7 +102,7 @@ fn prepared_prepexec(c: &mut Criterion) {
                     )
                     .await
                     .expect("sp_prepexec failed");
-                drain(&mut client).await;
+                assert_eq!(drain(&mut client).await, 1);
                 client
                     .execute_sp_unprepare_for_test(statement_id, ())
                     .await
@@ -127,7 +127,7 @@ fn batched_statements(c: &mut Criterion) {
                     .execute("SELECT 1; SELECT 2; SELECT 3".to_string(), ())
                     .await
                     .expect("batch failed");
-                drain(&mut client).await;
+                assert_eq!(drain(&mut client).await, 3);
             });
         });
     });
@@ -220,7 +220,7 @@ fn prepared_params(c: &mut Criterion) {
                 "{}: {row:?}",
                 workload.name
             );
-            drain(&mut client).await;
+            assert_eq!(drain(&mut client).await, 1);
         });
 
         // Building the parameter list is the caller's cost, not the driver's.

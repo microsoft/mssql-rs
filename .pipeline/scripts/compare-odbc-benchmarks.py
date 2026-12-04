@@ -18,8 +18,10 @@ instead.
 """
 
 import argparse
+from decimal import Decimal
 import json
 import math
+import re
 import statistics
 import subprocess
 import sys
@@ -39,14 +41,20 @@ BAR_MAX_SQUARES = 20
 DEFAULT_REGRESSION_RATIO = 1.05
 DEFAULT_IMPROVEMENT_MAX = 3
 GEOMEAN_ENTRY = "OVERALL_GEOMEAN"
+MARS_OVERLAP = "mars_overlap"
+MANUAL_TIME = "/iterations:1/manual_time"
+WORK_FIELDS = ("rows", "cells", "logical_bytes", "calls", "execute_calls", "connect_packet_size")
 
 
-def read_samples(path):
+def read_samples(path, document=None, exact_time=False):
     """Read only raw iteration records so aggregate rows cannot skew the median."""
-    with path.open(encoding="utf-8-sig") as stream:
-        document = json.load(stream)
+    if document is None:
+        with path.open(encoding="utf-8-sig") as stream:
+            document = json.load(stream)
     grouped = {}
     for record in document.get("benchmarks", []):
+        if record.get("error_occurred") or record.get("error_message") or record.get("skipped"):
+            raise ValueError(f"{path}: failed or skipped benchmark {record.get('name')}")
         if record.get("aggregate_name") is not None:
             continue
         if record.get("run_type", "iteration") != "iteration":
@@ -57,14 +65,24 @@ def read_samples(path):
         if not name or unit not in TIME_TO_SECONDS:
             raise ValueError(f"{path}: benchmark record has no usable name/time_unit")
 
+        duration = record["real_time"]
+        if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
+            raise ValueError(f"{path}: '{name}' duration must be finite and positive")
+        seconds = (Decimal(str(duration)) * Decimal(str(TIME_TO_SECONDS[unit]))
+                   if exact_time else float(duration) * TIME_TO_SECONDS[unit])
         sample = {
-            "real_seconds": float(record["real_time"]) * TIME_TO_SECONDS[unit],
+            "real_seconds": seconds,
+            "repetition_index": record.get("repetition_index"),
         }
-        for field in RATE_FIELDS:
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError(f"{path}: '{name}' duration must be finite and positive")
+        for field in RATE_FIELDS + WORK_FIELDS:
             value = record.get(field)
             if isinstance(value, (int, float)) and math.isfinite(value):
                 sample[field] = float(value)
         grouped.setdefault(name, []).append(sample)
+    if not grouped:
+        raise ValueError(f"{path}: no raw benchmark iteration samples found")
     return grouped
 
 
@@ -275,6 +293,150 @@ def medians_from_samples(baseline, candidate):
             "ratio": candidate_seconds / base_seconds,
         }
     return medians
+
+
+def read_mars_leg(path, run, scenario, mode, round_no, position):
+    with path.open(encoding="utf-8-sig") as stream:
+        document = json.load(stream)
+    context = document.get("context", {})
+    expected = {
+        "odbc_driver": run["driver"], "odbc_run": run["run"], "odbc_mars": mode,
+        "odbc_round": str(round_no), "odbc_position": str(position), "odbc_scenario": scenario,
+        "odbc_write_mode": "parameter_array",
+    }
+    for key, value in expected.items():
+        if context.get(key) != value:
+            raise ValueError(f"{path}: expected {key}={value!r}, found {context.get(key)!r}")
+    packet = int(context["odbc_packet_size"])
+    calls = int(context["odbc_calls_override"])
+    if not 512 <= packet <= 32767 or not 0 <= calls <= 1_000_000:
+        raise ValueError(f"{path}: invalid packet size or calls override")
+    samples = read_samples(path, document, exact_time=True)
+    names = {name + MANUAL_TIME for name in run["catalog"][scenario]}
+    require_matching_benchmarks(names, samples, path.name)
+
+    shape = {}
+    repetitions = run["repetitions"]
+    for name, records in samples.items():
+        indices = {r["repetition_index"] for r in records}
+        if len(records) != repetitions or not (
+            indices == set(range(repetitions)) or (repetitions == 1 and indices == {None})
+        ):
+            raise ValueError(f"{path}: missing or duplicate repetitions for {name}")
+        measured = {tuple(r.get(key) for key in WORK_FIELDS) for r in records}
+        if len(measured) != 1 or any(records[0].get(key, -1) < 0 for key in WORK_FIELDS[:3]):
+            raise ValueError(f"{path}: missing or inconsistent work counters for {name}")
+        if scenario == "connect" and not 512 <= records[0].get("connect_packet_size", 0) <= 32767:
+            raise ValueError(f"{path}: missing or invalid login packet size")
+        shape[name] = measured.pop()
+    return samples, (packet, calls), shape
+
+
+def compare_mars(directory, selected, repetitions, *, smoke=False):
+    with (directory / "run.json").open(encoding="utf-8") as stream:
+        run = json.load(stream)
+    catalog = run["catalog"]
+    profile = "smoke" if smoke else "lab"
+    if run.get("profile", "lab") != profile:
+        raise ValueError(f"{directory}: expected a {profile} measurement")
+    if not run["run"] or not run["driver"] or type(run["repetitions"]) is not int or run["repetitions"] < 1:
+        raise ValueError("invalid MARS run identity, driver, or repetitions")
+    if repetitions is not None and run["repetitions"] != repetitions:
+        raise ValueError("MARS repetitions do not match the requested measurement")
+    ids = set()
+    for scenario, names in catalog.items():
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", scenario) or not isinstance(names, list) or not names:
+            raise ValueError(f"invalid or empty MARS catalog scenario: {scenario!r}")
+        for name in names:
+            if not isinstance(name, str) or not name or name in ids:
+                raise ValueError(f"missing or duplicate MARS catalog id: {name!r}")
+            ids.add(name)
+    if len(catalog.get(MARS_OVERLAP, [])) != 1:
+        raise ValueError("MARS catalog must contain exactly one ON-only overlap workload")
+    paired = [s for s in catalog if s != MARS_OVERLAP]
+    scenarios = selected or paired
+    if not scenarios or len(scenarios) != len(set(scenarios)) or set(scenarios) - set(paired):
+        raise ValueError("MARS measurement requires distinct paired catalog scenarios")
+    if smoke and (scenarios != ["latency"] or run["repetitions"] != 1):
+        raise ValueError("MARS smoke requires one latency sample per mode")
+
+    rows = {}
+    config = None
+    for index, scenario in enumerate(scenarios):
+        initial_shape = None
+        for number in range(1, 2 if smoke else 5):
+            first = "off" if (number + index) % 2 else "on"
+            samples = {}
+            for mode in ("off", "on"):
+                path = directory / f"round{number}" / f"{scenario}-{mode}.json"
+                samples[mode], observed, shape = read_mars_leg(
+                    path, run, scenario, mode, number, 1 if first == mode else 2
+                )
+                if smoke and any(
+                    (sample.get("calls"), sample["rows"], sample["cells"], sample["logical_bytes"])
+                    != (4, 4, 4, 16)
+                    for entries in samples[mode].values() for sample in entries
+                ):
+                    raise ValueError(f"{path}: each smoke latency workload must deliver four INTs")
+                if config is not None and config != observed:
+                    raise ValueError(f"{path}: MARS packet size or calls override changed")
+                if initial_shape is not None and initial_shape != shape:
+                    raise ValueError(f"{path}: MARS workload counters differ across paired legs")
+                config, initial_shape = observed, shape
+            for name, pair in medians_from_samples(samples["off"], samples["on"]).items():
+                row = rows.setdefault(name, {"name": name, "scenario": scenario, "pairs": []})
+                off, on = pair["baseline_seconds"], pair["candidate_seconds"]
+                row["pairs"].append({
+                    "round": number, "first": first, "ratio": float(pair["ratio"]),
+                    "off_seconds": float(off), "on_seconds": float(on),
+                    # Binary unit conversions can move an exact 5% change above the threshold.
+                    "above_threshold": on > off * Decimal(str(DEFAULT_REGRESSION_RATIO)),
+                })
+    overlap, observed, _ = read_mars_leg(directory / "overlap-on.json", run, MARS_OVERLAP, "on", 0, 1)
+    if observed != config:
+        raise ValueError("ON-only overlap used different connection or operation settings")
+    name, records = next(iter(overlap.items()))
+    if records[0]["rows"] != 65536 or records[0]["cells"] != 65536:
+        raise ValueError("ON-only overlap must consume both 32768-row streams")
+    if smoke:
+        if config[1] != 4:
+            raise ValueError("MARS smoke requires four calls per latency sample")
+        return {"driver": run["driver"], "checked_off_and_on": list(rows),
+                "on_only": name, "overlap_rows": records[0]["rows"],
+                "performance_verdict": "not measured"}
+    for row in rows.values():
+        ratios = [pair["ratio"] for pair in row["pairs"]]
+        row["median_ratio"] = statistics.median(ratios)
+        row["regression_hits"] = sum(pair["above_threshold"] for pair in row["pairs"])
+        row["regression"] = row["regression_hits"] >= 3
+    return {
+        "driver": run["driver"], "repetitions": run["repetitions"],
+        "regression_ratio": DEFAULT_REGRESSION_RATIO, "confirm_runs": 4, "confirm_quorum": 3,
+        "benchmarks": list(rows.values()),
+        "overlap": {"name": name, "median_seconds": float(median_field(records, "real_seconds")),
+                    "rows": records[0]["rows"]},
+    }
+
+
+def mars_summary(report):
+    failed = sum(row["regression"] for row in report["benchmarks"])
+    lines = [
+        "### Same candidate: confirmed MARS ON vs explicit OFF", "",
+        f"**{'FAIL' if failed else 'PASS'}: {failed} regression(s)** on `{report['driver']}`. "
+        "ON must take strictly more than 5% longer in at least 3 of 4 adjacent pairs. "
+        "Each mode runs first twice. Neither the pinned baseline nor Microsoft votes.", "",
+        "| Workload | Pair 1 ON/OFF | Pair 2 | Pair 3 | Pair 4 | Median change | Hits |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for row in report["benchmarks"]:
+        ratios = " | ".join(f"{p['ratio']:.4f}" for p in row["pairs"])
+        lines.append(f"| `{row['name']}` | {ratios} | {(row['median_ratio']-1)*100:+.2f}% "
+                     f"| {row['regression_hits']}/4 |")
+    overlap = report["overlap"]
+    lines.extend(["", f"ON only: `{overlap['name']}` — {overlap['median_seconds']*1000:.2f} ms, "
+                  f"{int(overlap['rows'])} checked rows on one HDBC; no OFF ratio.",
+                  "Raw samples: `mars/round{1..4}/<scenario>-{off,on}.json` and `mars/overlap-on.json`."])
+    return "\n".join(lines) + "\n"
 
 
 def require_official_coverage(medians, expected, source):
@@ -640,7 +802,7 @@ def summary_markdown(
     lines = [
         "# ODBC performance comparison",
         "",
-        "This report contains two separate comparisons:",
+        "Historical driver comparisons (MARS off):",
         "",
         "1. **Regression gate — candidate vs pinned mssql-odbc baseline.** "
         "This compares the current Rust driver with the pinned older Rust driver "
@@ -846,7 +1008,7 @@ def summary_markdown(
     lines.append("")
     if reference_paths:
         lines.append(
-            f"Only candidate vs pinned mssql-odbc baseline controls the "
+            f"Only candidate vs pinned mssql-odbc baseline controls the historical "
             f"{(threshold - 1.0) * 100:.0f}% regression gate, and only after "
             f"confirmation. The {reference_label} comparison quantifies the "
             "non-gating reference gap."
@@ -862,8 +1024,10 @@ def summary_markdown(
 def parse_args():
     """Define additive policy flags without changing the legacy two-way contract."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline", required=True, type=Path, action="append")
-    parser.add_argument("--candidate", required=True, type=Path, action="append")
+    parser.add_argument("--baseline", type=Path, action="append")
+    parser.add_argument("--candidate", type=Path, action="append")
+    parser.add_argument("--mars-dir", type=Path, help="directory of four balanced raw candidate pairs")
+    parser.add_argument("--mars-scenario", action="append", help="focused MARS comparison (default: full catalog)")
     parser.add_argument("--reference", type=Path, action="append")
     parser.add_argument("--reference-label", default="Reference")
     parser.add_argument("--baseline-commit")
@@ -927,6 +1091,12 @@ def parse_confirmations(raw):
 
 def validate_args(args):
     """Reject settings that would silently publish an unusable verdict."""
+    if bool(args.baseline) != bool(args.candidate) or not (args.baseline or args.mars_dir):
+        raise ValueError("supply both --baseline and --candidate, or a --mars-dir")
+    if args.reference and not args.candidate:
+        raise ValueError("--reference requires --baseline and --candidate")
+    if args.mars_scenario and not args.mars_dir:
+        raise ValueError("--mars-scenario requires --mars-dir")
     if args.fail_on_regression and args.no_fail_on_regression:
         raise ValueError(
             "--fail-on-regression and --no-fail-on-regression are mutually exclusive"
@@ -996,10 +1166,7 @@ def official_pairwise(args, output_dir):
     return baseline_medians, reference_medians
 
 
-def main():
-    """Write log, Markdown, and JSON artifacts from one validated comparison."""
-    args = parse_args()
-    validate_args(args)
+def pinned_report(args):
     confirmations = parse_confirmations(args.confirmation)
     if args.confirm_runs is not None:
         excessive_hits = sorted(
@@ -1013,7 +1180,6 @@ def main():
                 f"confirmation hits exceed --confirm-runs for {excessive_hits}"
             )
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
     baseline_medians, reference_medians = official_pairwise(args, args.output_dir)
 
     baseline = load_samples(args.baseline)
@@ -1035,26 +1201,13 @@ def main():
 
     reference_label = args.reference_label.strip() if reference else None
     text = comparison_text(results, reference_label)
-    (args.output_dir / "comparison.txt").write_text(text, encoding="utf-8")
+    summary = ""
     if not args.no_summary:
-        (args.output_dir / "summary.md").write_text(
-            summary_markdown(
-                results,
-                args.regression_ratio,
-                args.improvement_ratio or args.regression_ratio,
-                args.baseline,
-                args.candidate,
-                args.reference,
-                reference_label,
-                args.baseline_commit,
-                args.reference_version,
-                args.repetitions,
-                args.confirm_runs,
-                args.confirm_quorum,
-                improvements_skipped,
-                args.gbench_compare is not None,
-            ),
-            encoding="utf-8",
+        summary = summary_markdown(
+            results, args.regression_ratio, args.improvement_ratio or args.regression_ratio,
+            args.baseline, args.candidate, args.reference, reference_label, args.baseline_commit,
+            args.reference_version, args.repetitions, args.confirm_runs, args.confirm_quorum,
+            improvements_skipped, args.gbench_compare is not None,
         )
     output = {
         "regression_ratio": args.regression_ratio,
@@ -1073,10 +1226,6 @@ def main():
     if args.confirm_runs is not None:
         output["confirm_runs"] = args.confirm_runs
         output["confirm_quorum"] = args.confirm_quorum
-    (args.output_dir / "comparison.json").write_text(
-        json.dumps(output, indent=2) + "\n",
-        encoding="utf-8",
-    )
     if args.plan_out is not None:
         args.plan_out.parent.mkdir(parents=True, exist_ok=True)
         args.plan_out.write_text(
@@ -1092,12 +1241,45 @@ def main():
             ),
             encoding="utf-8",
         )
-    sys.stdout.write(text)
+    return output, text, summary
 
-    gate_enabled = not args.no_fail_on_regression
-    if gate_enabled and any(result["regression"] for result in results):
-        return 2
-    return 0
+
+def main():
+    args = parse_args()
+    validate_args(args)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    output, text, summary = pinned_report(args) if args.baseline else ({}, "", "# ODBC MARS comparison\n")
+    regressions = any(row["regression"] for row in output.get("benchmarks", []))
+    if args.mars_dir:
+        mars = compare_mars(args.mars_dir, args.mars_scenario, args.repetitions)
+        if args.baseline:
+            require_matching_benchmarks(
+                {row["name"] for row in output["benchmarks"]},
+                {row["name"] for row in mars["benchmarks"]}, "MARS pairs",
+            )
+            for paths, modes, driver in (
+                (args.candidate, {"off"}, mars["driver"]),
+                (args.baseline, {"off", "legacy-default"}, None),
+                (args.reference or [], {"off", "legacy-default"}, None),
+            ):
+                for path in paths:
+                    with path.open(encoding="utf-8-sig") as stream:
+                        context = json.load(stream).get("context", {})
+                    if context.get("odbc_mars") not in modes or (
+                        driver is not None and context.get("odbc_driver") != driver
+                    ):
+                        raise ValueError(f"{path}: wrong historical driver or MARS mode")
+        output["mars"] = mars
+        regressions |= any(row["regression"] for row in mars["benchmarks"])
+        report = mars_summary(mars)
+        summary += "\n" + report
+        text += "\n" + report
+    (args.output_dir / "comparison.json").write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
+    (args.output_dir / "comparison.txt").write_text(text, encoding="utf-8")
+    if not args.no_summary:
+        (args.output_dir / "summary.md").write_text(summary, encoding="utf-8")
+    sys.stdout.write(text)
+    return 2 if regressions and not args.no_fail_on_regression else 0
 
 
 if __name__ == "__main__":

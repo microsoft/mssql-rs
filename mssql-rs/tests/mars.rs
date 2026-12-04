@@ -38,6 +38,35 @@ fn int_rows(col: &str, values: &[i32]) -> QueryResponse {
 }
 
 #[tokio::test]
+async fn mars_preserves_ordinary_sequential_queries() {
+    let server = MockTdsServer::new("127.0.0.1:0").await.expect("bind");
+    let addr = server.local_addr();
+    server
+        .query_registry()
+        .lock()
+        .await
+        .register("SELECT seq", int_rows("seq", &[11, 12]));
+    let (shutdown, rx) = oneshot::channel();
+    let task = tokio::spawn(server.run_with_shutdown(rx));
+    for enabled in [false, true] {
+        let mut cfg = mars_config(addr);
+        cfg.mars(enabled);
+        let mut client = Client::connect(&cfg).await.expect("connect");
+        assert_eq!(client.is_mars_enabled(), enabled);
+        for _ in 0..2 {
+            let mut rows = client.simple_query_streamed("SELECT seq");
+            for expected in [11, 12] {
+                let row = rows.next().await.expect("row").expect("fetch");
+                assert_eq!(row.get::<i32, _>("seq"), Some(expected));
+            }
+            assert!(rows.next().await.is_none());
+        }
+    }
+    shutdown.send(()).expect("shutdown");
+    task.await.expect("join server").expect("server");
+}
+
+#[tokio::test]
 async fn mars_concurrent_interleaved_streams_and_shared_transaction() {
     let server = MockTdsServer::new("127.0.0.1:0")
         .await

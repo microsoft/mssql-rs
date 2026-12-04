@@ -9,8 +9,8 @@ for the full design and rationale.
 
 ## How isolation works
 
-The harness code, Criterion version, and toolchain stay byte-for-byte identical
-across runs. The `mssql-tds` dependency in [`Cargo.toml`](Cargo.toml) always points
+The workload source, Criterion version, and toolchain are held constant.
+The `mssql-tds` dependency in [`Cargo.toml`](Cargo.toml) always points
 at `../mssql-tds`; isolation comes from swapping the **source** at that path between
 runs rather than building a different harness:
 
@@ -37,6 +37,8 @@ that file, so every move is reviewed and recorded in git history.
 | `datatypes` | primitives; VARCHAR/NVARCHAR; temporal types; LOB (1 MB/20 MB, byte throughput) |
 | `bulk` | `BulkCopy` insert across batch sizes 500/5,000 |
 | `tds_specific` | packet-size sensitivity (4096/8192/32768); zero-copy `next_row` row-iteration throughput |
+| `tds_perf` | the existing `mssql-tds --bench perf` sources and IDs: login, mixed row iteration, multi-result fetch and encrypted large fetch |
+| `mars_overlap` | two active requests on one physical connection, interleaved over 128 × 2 KiB tagged rows on each request; cold and cached logical sessions |
 
 Each benchmark creates its own session temp tables / temp procedures, so **no
 server-side setup script is required** — the objects vanish when the connection
@@ -49,26 +51,40 @@ The full suite requires SQL Server 2022 or later and database compatibility
 level 160 or later for `GENERATE_SERIES`.
 
 ```sh
-# Require a server rather than silently skipping benchmarks (POSIX shell)
-export BENCH_REQUIRE_SERVER=1
+# Candidate OFF and ON, plus cold and warm genuine overlap. Use a fresh output directory.
+cargo run -p mssql-tds-bench --bin native-perf -- pairs smoke target/native-tds-pr
+cargo run -p mssql-tds-bench --bin native-perf -- pairs full target/native-tds-lab
 
-# Run everything
-cargo bench -p mssql-tds-bench
+# Functional validation without SQL Server, vendor driver or credentials:
+cargo run -p mssql-tds-bench --features mock-smoke --bin native-perf -- pairs mock-smoke target/mars-native-tds-smoke
+cargo nextest run -p mssql-tds-bench --bin native-perf
 
-# A single bench file
-cargo bench -p mssql-tds-bench --bench query_rows
-
-# Save a named baseline, then compare
-cargo bench -p mssql-tds-bench -- --save-baseline base
-# (swap the ../mssql-tds source to the candidate, re-run — see perf-lab/run-benchmarks.sh)
-cargo bench -p mssql-tds-bench -- --save-baseline candidate
-critcmp base candidate
+# An individual normal workload (POSIX shell; in PowerShell set $env:BENCH_MARS).
+BENCH_MARS=on cargo bench -p mssql-tds-bench --bench query_rows -- '^simple_select_one_row$'
+BENCH_MARS=on cargo bench -p mssql-tds-bench --features mars-workloads --bench mars_overlap
 ```
 
-`BENCH_REQUIRE_SERVER=1` makes missing connection settings or an unreachable
-server fatal; use it for validation and baseline comparisons, as the perf-lab
-runners do. In PowerShell, set `$env:BENCH_REQUIRE_SERVER = '1'`. Without it,
-benchmarks skip gracefully, allowing CI to run the bench binaries without a DB.
+`smoke` selects `connect_only`, `row_iteration/iter_rows`, `simple_select_one_row`
+and both overlap cases, with short, non-gating samples. `full` runs all 32 normal
+workloads (one active request per connection) in both modes and measures overlap
+separately. For `mars_overlap/cold`, login is outside the timer on each iteration;
+`mars_overlap/warm` primes two reusable logical sessions before timing.
+`mock-smoke` runs `connect_only`, `connect_close` and **both actual overlap
+benchmarks** against the in-tree TCP responder. The mock emits a single TDS
+packet per result; its smaller fixture uses 16 × 200-byte PLP payloads per
+request, split into 192-byte SMP frames. The SQL workload remains 128 × 2 KiB
+per request across multiple TDS packets. Normal SQL measurements never substitute
+the mock when SQL Server is unavailable.
+
+Workload IDs and timing boundaries are unchanged across each OFF/ON pair. Within
+a binary the same candidate executable is used; screen order alternates by
+binary, then reverses on successive confirmation pairs. `mars-results.json`
+records OS, revision, driver/server versions, fixture, elapsed means (ns per
+iteration), throughput units/quantity, `on_over_off` and the verdict. The raw
+Criterion variants are named `mars_off` and `mars_on`, under `mars-criterion`.
+Overlap has no OFF counterpart. Missing samples, mismatched IDs or throughput
+units, a refused negotiation, and missing TCP SQL settings fail the run.
+Only implicit test discovery can skip an unconfigured database.
 
 ## Environment contract
 
@@ -80,6 +96,7 @@ Connection settings shared with `mssql-tds/benches/perf.rs`:
 | `DB_USERNAME`, `SQL_PASSWORD` | credentials (`SQL_PASSWORD` falls back to `/tmp/password`) |
 | `TRUST_SERVER_CERTIFICATE`, `CERT_HOST_NAME` | TLS validation |
 | `BENCH_ENCRYPT` (`strict`\|`on`\|`off`, default `on`) | encryption setting |
+| `BENCH_MARS` (`off`\|`on`, default `off`) | request and assert the negotiated transport on every candidate connection, including packet-size and fresh connection cases |
 
 Criterion tuning knobs (defaults chosen for noisy, network-bound runs):
 
@@ -108,15 +125,17 @@ per platform (`.pipeline/perf-baseline-linux-pipeline.yml` and
 `.pipeline/perf-baseline-windows-pipeline.yml`). They run on a dedicated perf-lab
 VM and:
 
-1. Build and run the candidate (`mssql-tds` = working tree) with `--save-baseline candidate`.
-2. Replace the `mssql-tds` source at `../mssql-tds` in place with a local
-   `git worktree` checkout of the commit in `perf-lab/baseline-commit.txt`, and run
-   `--save-baseline base`.
-3. `critcmp base candidate` into `results/comparison.txt`.
+1. Build both sets of fixed-harness binaries. The pinned OFF build uses
+   `--no-default-features`: it explicitly disables MARS without importing the
+   later driver's negotiation or request APIs.
+2. Measure the historical OFF binaries back-to-back, comparing `base` against
+   `candidate` with `critcmp` (`results/comparison.txt` and `summary.md`).
+3. Independently run `pairs full` against the candidate. A slowdown strictly
+   greater than 5% is confirmed only when it recurs in at least 3 of 4 new
+   confirmation pairs by default; the screen does not vote.
 
 The harness is always built from the candidate tree (it does not exist at the
-baseline commit); only the `mssql-tds` *source* is swapped, so the harness, Criterion
-version, and toolchain stay constant. `SQL_SERVER` and `SQL_PASSWORD` are injected
+baseline commit). `SQL_SERVER` and `SQL_PASSWORD` are injected
 by the lab template. The baseline commit is advanced via a pull request that edits
 `perf-lab/baseline-commit.txt`; see [`perf-lab/MONITORING.md`](perf-lab/MONITORING.md)
 for how the weekly runs are triaged and when the baseline may be advanced.

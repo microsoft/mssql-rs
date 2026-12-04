@@ -36,7 +36,7 @@ fn bench_query(c: &mut Criterion, name: &str, query: &str) {
                     .execute(query.clone(), ())
                     .await
                     .expect("execute failed");
-                drain(&mut client).await;
+                assert_eq!(drain(&mut client).await, 1);
             });
         });
     });
@@ -85,7 +85,7 @@ fn bench_decode_rows(
                     .execute(query.clone(), ())
                     .await
                     .expect("execute failed");
-                drain(&mut client).await;
+                assert_eq!(drain(&mut client).await, DECODE_ROWS);
             });
         });
     });
@@ -217,7 +217,7 @@ fn lob(c: &mut Criterion) {
                         .execute(query.clone(), ())
                         .await
                         .expect("execute failed");
-                    drain(&mut client).await;
+                    assert_eq!(drain(&mut client).await, 1);
                 });
             });
         });

@@ -349,7 +349,11 @@ stages:
           osType: Linux
       - bash: |
           set -euo pipefail
-          python3 -m unittest discover -s .pipeline/scripts -p 'test_*.py' -v
+          python3 -m venv "$AGENT_TEMPDIRECTORY/odbc-comparator-tests"
+          test_python="$AGENT_TEMPDIRECTORY/odbc-comparator-tests/bin/python"
+          "$test_python" -m pip install --only-binary=:all: -r .pipeline/scripts/requirements-odbc-comparator.txt
+          "$test_python" .pipeline/scripts/prepare_odbc_comparator.py
+          "$test_python" -m unittest discover -s .pipeline/scripts -p 'test_*.py' -v
         displayName: Test pipeline helper scripts
       # Windows agents can omit Bash; enforce the executable benchmark regressions here.
       - bash: |
@@ -846,6 +850,13 @@ stages:
           osType: Linux
           fuzzDurationSeconds: 300
           fuzzTarget: fuzz_data_classification
+      - template: fuzz-template.yml
+        parameters:
+          osType: Linux
+          fuzzDir: mssql-tds/fuzz
+          fuzzTarget: fuzz_mars_sessions
+          fuzzDurationSeconds: 300
+          retainedSeeds: true
 
   - job: Fuzz_Odbc_Ffi_Linux
     displayName: Fuzz Test ODBC FFI Execute Linux (30 min)
@@ -928,6 +939,20 @@ stages:
           fuzzDurationSeconds: 300
           fuzzTarget: fuzz_bound_param
           fuzzDir: mssql-odbc/fuzz
+      - template: fuzz-template.yml
+        parameters:
+          osType: Linux
+          fuzzDir: mssql-odbc/fuzz
+          fuzzTarget: fuzz_mars_keyword
+          fuzzDurationSeconds: 300
+          retainedSeeds: true
+      - template: fuzz-template.yml
+        parameters:
+          osType: Linux
+          fuzzDir: mssql-odbc/fuzz
+          fuzzTarget: fuzz_mars_statements
+          fuzzDurationSeconds: 300
+          retainedSeeds: true
 
 - stage: Build_mssql_python
   dependsOn:

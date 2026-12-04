@@ -186,8 +186,6 @@ mod mock_server_tls_tests {
     /// 1. TLS connection is properly established
     /// 2. SQL queries can be executed over the encrypted connection
     /// 3. Results are correctly returned through the encrypted channel
-    // Disabled on Windows: intermittent 15s timeout in TDS 7.4 mock server TLS (Bug #42534)
-    #[cfg(not(target_os = "windows"))]
     #[tokio::test]
     async fn test_execute_query_over_tls_with_trust_certificate()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -224,23 +222,18 @@ mod mock_server_tls_tests {
         // Execute SELECT 1 over encrypted connection
         client.execute("SELECT 1".to_string(), ()).await?;
 
-        // Read result
-        let mut row_count = 0;
-        if client.on_rows() {
-            while let Some(row) = client.next_row().await? {
-                row_count += 1;
-                println!("Row over TLS: {:?}", row);
-            }
-        }
-
-        assert_eq!(row_count, 1, "Expected 1 row from SELECT 1");
-        println!("✓ Successfully executed query over TLS connection");
+        let row = client.next_row().await?.expect("one SELECT 1 row");
+        assert_eq!(
+            row.as_slice(),
+            &[mssql_tds::datatypes::column_values::ColumnValues::Int(1)]
+        );
+        assert!(client.next_row().await?.is_none());
 
         client.close_query().await?;
         client.close_connection().await?;
 
-        let _ = shutdown_tx.send(());
-        let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), server_handle).await;
+        shutdown_tx.send(()).expect("mock server stopped early");
+        tokio::time::timeout(tokio::time::Duration::from_secs(2), server_handle).await???;
 
         Ok(())
     }

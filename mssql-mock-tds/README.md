@@ -63,7 +63,8 @@ Run `mssql-mock-tds --help` for all options.
 | `-v, --verbose...` | `-v` for debug logging, `-vv` for trace | Info |
 | `-h, --help` | Show help | - |
 
-TLS modes require either `--pfx` or both `--cert` and `--key`. The CLI ignores
+Like SQL Server, the TDS 7.4 listener negotiates at most TLS 1.2; use the TDS 8.0
+strict listener for TLS 1.3. TLS modes require either `--pfx` or both `--cert` and `--key`. The CLI ignores
 redirection options in TLS modes. `RUST_LOG`, when set to a valid filter,
 overrides the verbosity flags.
 
@@ -255,7 +256,7 @@ recovery.
 | RPC | Matches registered text as uppercase UTF-16LE bytes within the raw request; send uppercase SQL on this path. No general parameter decoder, stored-procedure execution, or cursor engine. |
 | Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Isolation and data changes are not enforced. |
 | Types and metadata | Only the types above are exposed, and every column is reported as nullable; metadata is simplified, not a full SQL Server schema model. |
-| Packet sizes | Responses are not fragmented. Keep each complete response within the advertised 4096-byte packet size, including the 8-byte header and all tokens; clients such as `TdsClient` reject larger packets. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
+| Packet sizes | Query results are split across the advertised 4096-byte TDS packets, including under MARS. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
 | Authentication | Login flows and token inspection are test aids, not credential verification. |
 | TLS redirection | CLI redirection is ignored in TLS modes; public constructors do not combine TLS with redirection. |
 

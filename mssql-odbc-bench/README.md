@@ -472,29 +472,83 @@ The one Python in this lab is reporting tooling: Google Benchmark's `compare.py`
 and `.pipeline/scripts/compare-odbc-benchmarks.py`, which run after the
 measurements and never touch the driver.
 
-```bash
-python -m unittest discover .pipeline/scripts -p 'test_compare*.py'
+### Comparator tests
+
+The official-tool cross-check uses synthetic timings. From the repository root,
+in an activated Python virtual environment (for example, CPython 3.12), run:
+
+```text
+python -m pip install --only-binary=:all: -r .pipeline/scripts/requirements-odbc-comparator.txt
+python .pipeline/scripts/prepare_odbc_comparator.py
+python -m unittest discover -s .pipeline/scripts -p "test_compare_odbc_benchmarks.py" -v
 ```
+
+The setup uses Git to fetch the Google Benchmark revision pinned in
+`CMakeLists.txt`, or reuses the checkout from a standard CMake build directory.
+For a checkout elsewhere, set `GBENCH_COMPARE` to the path of its
+`tools/compare.py`. Once provisioned, the tests run offline: no C++ build, SQL
+Server, or ODBC driver is required. A missing official tool is an error, not a skip.
 
 ## Dedicated perf lab
 
 `perf-lab/run-benchmarks.sh` and `perf-lab/run-benchmarks.ps1` build the harness
-once, then measure three drivers side by side: the candidate, the mssql-odbc
-commit in `perf-lab/baseline-commit.txt`, and Microsoft ODBC Driver 18 from the
-version in `perf-lab/msodbcsql-version.txt`. Each runs one leg per scenario per
-driver and alternates candidate and baseline order per scenario, with Microsoft
-ODBC between them. The result summary reports candidate changes relative to both
-comparison drivers; only
-the candidate-versus-mssql-odbc-baseline result participates in the regression
-gate. Raw Google Benchmark JSON and every comparison artifact are written to
-the repository-level `results` directory.
+once. Two independent comparisons gate: the candidate OFF vs the pinned Rust
+baseline and MARS ON vs OFF on the **same candidate**. A third, informational
+comparison uses the pinned Microsoft version only when already present. Neither
+runner installs a vendor driver. An absent, differently versioned, disabled, or
+failed reference leg is identified in `results/reference-status.txt`; incomplete
+reference data does not enter the comparison.
 
-The initial baseline pin is the production `main` commit where this benchmark
-harness is introduced. This PR changes no production driver files, so its first
-candidate and baseline have identical `mssql-odbc` and `mssql-tds` sources.
-Future baseline advances are reviewed changes to `baseline-commit.txt`.
+Linux uses a run-private unixODBC catalog. Windows uses existing Driver Manager
+aliases `MSSQL Rust ODBC Perf Candidate` and `MSSQL Rust ODBC Perf Baseline`.
+The runner checks each alias against the corresponding repository-built DLL
+before setup and never changes the registry. A missing or stale alias means
+**not measured**, not a passing Windows run. The ordinary candidate/baseline
+legs still alternate order per scenario, with the optional reference between
+them. Advance the historical baseline via `perf-lab/baseline-commit.txt`.
 
-### Gate and confirmation
+### Same-candidate MARS and the PR smoke invocation
+
+`mssql_odbc_bench --odbc-list-workloads` lists the native catalog without a
+connection: 29 ordinary workloads in 13 scenarios, plus `mars_overlap`. The
+same executable, registered candidate, tables, queries, operation counts, and
+bindings serve both ordinary legs. `ODBC_BENCH_MARS=off` or `on` sends
+`MARS_Connection=No` or `Yes`. A connected `SQL_COPT_SS_MARS_ENABLED` readback
+must match, including on every short-lived `connect` handle; its extra checks
+are outside the timer. `connect` retains the historical driver's default packet
+size, recorded and required to match between candidate modes. The older Rust
+baseline uses `legacy-default`: **no** MARS keyword or unsupported getter.
+
+The only ON-only scenario submits two ordered 32,768-row queries on two HSTMTs
+of one HDBC. It fetches A's first row before submitting B, then interleaves
+positive A and negative B values to exhaustion and verifies both end markers.
+It is reported separately and never used as an OFF comparison.
+
+For a **PR smoke**, use the configured TCP SQL environment above, the built
+benchmark executable and the in-tree candidate known to the host Driver
+Manager. No fixture-table setup, baseline, vendor reference or NumPy/SciPy
+is needed for this invocation:
+
+```text
+python mssql-odbc-bench/perf-lab/run-mars-pairs.py --benchmark <bench-executable> --driver "<candidate>" --smoke --output-dir results
+```
+
+This runs one pair of both latency workloads (four calls per sample) and
+the overlap. Wrong/missing modes, missing samples, unequal counters and
+incomplete overlap fail the smoke. Its `results/mars-smoke/smoke.json`
+records the checks, **not** a performance verdict; the lab comparator rejects
+smoke artifacts.
+
+**Scheduled runs** leave the scenario and operation overrides unset and collect
+four adjacent pairs for **every** ordinary workload. ON runs first twice and
+OFF first twice. A workload regresses only if the ON median exceeds the OFF
+median by **strictly more than 5% in at least 3 of 4 pairs**. No historical or
+Microsoft sample votes. The combined `results/comparison.json` retains the
+historical `benchmarks` and adds `mars.benchmarks` and `mars.overlap`. Native
+JSON is retained separately in `results/mars/round{1..4}/<scenario>-{off,on}.json`
+and `results/mars/overlap-on.json`. Each host has its own verdict.
+
+### Historical baseline gate and confirmation
 
 The default regression threshold is **5%** (`1.05`), matching the fixed-baseline
 `mssql-tds` runner, and a confirmed regression **fails the run by default**.
@@ -520,10 +574,10 @@ Confirmation raw JSON, ratios, and per-round comparisons are kept under
 
 ### Comparison engine
 
-Pairwise comparison is done by Google Benchmark's own `tools/compare.py` and
+Historical pairwise comparison is done by Google Benchmark's own `tools/compare.py` and
 `gbench.report`, taken from the pinned v1.9.1 checkout in the CMake build tree,
-so the tool and the harness stay on the same version. It is run twice — Rust
-baseline vs candidate and Microsoft vs candidate — and both its text and JSON
+so the tool and the harness stay on the same version. It runs for the Rust
+baseline vs candidate and, if available, Microsoft vs candidate; its text and JSON
 outputs are retained. `.pipeline/scripts/compare-odbc-benchmarks.py` remains a
 thin policy/report wrapper: exact benchmark-set validation, the combined
 three-way report, custom throughput counters and pins, the gate, the
@@ -587,9 +641,11 @@ log.
 | Variable | Default | Purpose |
 |---|---|---|
 | `ODBC_BENCH_REPETITIONS` | `5` | Samples per driver/workload |
-| `ODBC_BENCH_REGRESSION_RATIO` | `1.05` | Regression threshold |
+| `ODBC_BENCH_REFERENCE` | `auto` | Use an already installed, exactly pinned Microsoft reference; `off` disables the optional leg |
+| `ODBC_BENCH_CANDIDATE_DRIVER`, `ODBC_BENCH_BASELINE_DRIVER` | named aliases above | Override the two pre-provisioned Windows lab aliases; the DLL checks still apply |
+| `ODBC_BENCH_REGRESSION_RATIO` | `1.05` | Historical candidate-vs-baseline threshold |
 | `ODBC_BENCH_IMPROVEMENT_VERIFY_RATIO` | regression ratio | Threshold for verifying apparent wins |
 | `ODBC_BENCH_IMPROVEMENT_VERIFY_MAX` | `3` | Cap on re-measured improvements |
-| `ODBC_BENCH_CONFIRM_RUNS` | `4` | Confirmation rounds |
-| `ODBC_BENCH_CONFIRM_QUORUM` | majority (`3`) | Rounds required to confirm |
+| `ODBC_BENCH_CONFIRM_RUNS` | `4` | Historical confirmation rounds |
+| `ODBC_BENCH_CONFIRM_QUORUM` | majority (`3`) | Historical rounds required to confirm |
 | `ODBC_BENCH_FAIL_ON_REGRESSION` | `1` | Set `0` to publish the report without gating |

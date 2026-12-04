@@ -8,8 +8,10 @@
 //! - Start a mock TDS server with FedAuth support
 //! - Verify that access tokens were correctly received by the server
 
-use mssql_mock_tds::MockTdsServer;
-use pyo3::exceptions::PyRuntimeError;
+use mssql_mock_tds::{
+    ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SqlDataType,
+};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,6 +29,11 @@ fn load_test_identity() -> Result<native_tls::Identity, Box<dyn std::error::Erro
     ];
 
     for base_path in &possible_paths {
+        // A prebuilt identity needs no platform-specific PEM conversion.
+        let pfx_path = format!("{}/identity.pfx", base_path);
+        if Path::new(&pfx_path).exists() {
+            return mssql_mock_tds::load_identity_from_file(&pfx_path, "");
+        }
         let cert_path = format!("{}/valid_cert.pem", base_path);
         let key_path = format!("{}/key.pem", base_path);
 
@@ -34,12 +41,6 @@ fn load_test_identity() -> Result<native_tls::Identity, Box<dyn std::error::Erro
             let cert_pem = std::fs::read(&cert_path)?;
             let key_pem = std::fs::read(&key_path)?;
             return mssql_mock_tds::create_test_identity(&cert_pem, &key_pem);
-        }
-
-        // Also try .pfx file (for Windows compatibility)
-        let pfx_path = format!("{}/identity.pfx", base_path);
-        if Path::new(&pfx_path).exists() {
-            return mssql_mock_tds::load_identity_from_file(&pfx_path, "");
         }
     }
 
@@ -71,6 +72,10 @@ pub struct PyConnectionInfo {
     /// Number of SQL batch and RPC requests received.
     #[pyo3(get)]
     pub request_count: usize,
+    #[pyo3(get)]
+    pub mars_negotiated: bool,
+    #[pyo3(get)]
+    pub opened_sids: Vec<u16>,
     /// Whether Login7 carried session-recovery state.
     #[pyo3(get)]
     pub recovery_login: bool,
@@ -251,6 +256,31 @@ impl PyMockTdsServer {
         });
     }
 
+    /// Register integer rows with known values for cursor isolation tests.
+    pub fn register_int_rows(
+        &self,
+        query: String,
+        columns: Vec<String>,
+        rows: Vec<Vec<i32>>,
+    ) -> PyResult<()> {
+        if columns.is_empty() || rows.iter().any(|row| row.len() != columns.len()) {
+            return Err(PyValueError::new_err("each row must match the column list"));
+        }
+        let response = QueryResponse::new(
+            columns
+                .into_iter()
+                .map(|column| ColumnDefinition::new(column, SqlDataType::Int))
+                .collect(),
+            rows.into_iter()
+                .map(|row| Row::new(row.into_iter().map(ColumnValue::Int).collect()))
+                .collect(),
+        );
+        self.runtime.block_on(async {
+            self.query_registry.lock().await.register(query, response);
+        });
+        Ok(())
+    }
+
     /// Return SELECT 1 for this batch, then close its connection.
     pub fn close_connection_after(&self, query: &str) {
         self.runtime.block_on(async {
@@ -270,16 +300,21 @@ impl PyMockTdsServer {
             store
                 .all()
                 .iter()
-                .map(|(id, info)| PyConnectionInfo {
-                    addr: info.addr.to_string(),
-                    access_token: info.received_token_as_string(),
-                    authenticated: info.authenticated,
-                    user_agent: info.user_agent.clone(),
-                    request_count: info.transaction_descriptor_headers.len(),
-                    recovery_login: store
-                        .login_details(*id)
-                        .is_some_and(|details| details.recovery_login),
-                    transport_closed: store.is_transport_closed(*id),
+                .map(|(id, info)| {
+                    let smp = store.smp_details(*id);
+                    PyConnectionInfo {
+                        addr: info.addr.to_string(),
+                        access_token: info.received_token_as_string(),
+                        authenticated: info.authenticated,
+                        user_agent: info.user_agent.clone(),
+                        request_count: info.transaction_descriptor_headers.len(),
+                        mars_negotiated: smp.is_some_and(|s| s.mars_negotiated),
+                        opened_sids: smp.map_or_else(Vec::new, |s| s.opened_sids.clone()),
+                        recovery_login: store
+                            .login_details(*id)
+                            .is_some_and(|details| details.recovery_login),
+                        transport_closed: store.is_transport_closed(*id),
+                    }
                 })
                 .collect()
         }))

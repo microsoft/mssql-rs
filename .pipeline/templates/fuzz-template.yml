@@ -22,8 +22,14 @@ parameters:
   type: string
   default: mssql-tds/fuzz
 
+- name: retainedSeeds
+  displayName: Require seeds/<target> as an additional read-only corpus
+  type: boolean
+  default: false
+
 steps:
 - bash: |
+    set -e
     echo "Installing Rust nightly toolchain..."
     rustup toolchain install nightly
     echo "Installing cargo-fuzz..."
@@ -32,13 +38,19 @@ steps:
   condition: succeeded()
 
 - bash: |
+    set -e
     cd ${{ parameters.fuzzDir }}
     
     # Extract corpus if it exists
     CORPUS_ARCHIVE="corpus-${{ parameters.fuzzTarget }}.tar.gz"
     CORPUS_DIR="corpus/${{ parameters.fuzzTarget }}"
     
-    if [ -f "$CORPUS_ARCHIVE" ]; then
+    if [[ "$RETAINED_SEEDS" == true ]]; then
+      mkdir -p "$CORPUS_DIR"
+      seeds=("seeds/${{ parameters.fuzzTarget }}/"*)
+      test -f "${seeds[0]}"
+      echo "Using ${#seeds[@]} retained seeds"
+    elif [ -f "$CORPUS_ARCHIVE" ]; then
       if [ ! -d "$CORPUS_DIR" ] || [ -z "$(ls -A $CORPUS_DIR 2>/dev/null)" ]; then
         echo "Extracting corpus from archive..."
         tar -xzf $CORPUS_ARCHIVE
@@ -53,24 +65,28 @@ steps:
   displayName: Setup Fuzz Corpus
   condition: succeeded()
   workingDirectory: $(Build.SourcesDirectory)
+  env:
+    RETAINED_SEEDS: ${{ lower(parameters.retainedSeeds) }}
 
 - bash: |
+    set -euo pipefail
     cd ${{ parameters.fuzzDir }}
     
     echo "Running fuzzer for ${{ parameters.fuzzDurationSeconds }} seconds..."
     echo "Target: ${{ parameters.fuzzTarget }}"
     echo "Timeout per input: 10s"
     
-    # Run fuzzer and capture exit code
-    set +e
-    RUSTFLAGS="--cfg fuzzing" cargo +nightly fuzz run ${{ parameters.fuzzTarget }} -- \
+    corpus=()
+    options=(-fork=1 -ignore_crashes=0 -ignore_timeouts=0 -ignore_ooms=0)
+    if [[ "$RETAINED_SEEDS" == true ]]; then
+      corpus=("corpus/${{ parameters.fuzzTarget }}" "seeds/${{ parameters.fuzzTarget }}")
+      options=()
+    fi
+    FUZZ_EXIT_CODE=0
+    RUSTFLAGS="--cfg fuzzing" cargo +nightly fuzz run ${{ parameters.fuzzTarget }} "${corpus[@]}" -- \
       -max_total_time=${{ parameters.fuzzDurationSeconds }} \
       -timeout=10 \
-      -fork=1 \
-      -ignore_crashes=1
-    
-    FUZZ_EXIT_CODE=$?
-    set -e
+      "${options[@]}" || FUZZ_EXIT_CODE=$?
     
     # Check for crashes
     CRASH_COUNT=0
@@ -113,6 +129,8 @@ steps:
   condition: succeeded()
   workingDirectory: $(Build.SourcesDirectory)
   continueOnError: false
+  env:
+    RETAINED_SEEDS: ${{ lower(parameters.retainedSeeds) }}
 
 - bash: |
     cd ${{ parameters.fuzzDir }}

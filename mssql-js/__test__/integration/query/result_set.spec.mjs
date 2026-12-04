@@ -5,6 +5,63 @@ import test from 'ava';
 import { createContext } from '../../db.mjs';
 
 import { create_connection, Request } from '../../../dist/index.js';
+import { decodeRawResult } from '../../../dist/decode.js';
+
+for (const marsEnabled of [false, true]) {
+  test(`ordinary query with negotiated MARS ${marsEnabled}`, async (t) => {
+    const conn = await create_connection({
+      ...(await createContext()),
+      marsEnabled,
+    });
+    try {
+      t.is(conn.isMarsEnabled(), marsEnabled);
+      const { IRecordSet, rowCount } = await new Request(conn).query(
+        'SELECT n FROM (VALUES (11),(12)) AS a(n) ORDER BY n',
+      );
+      t.is(rowCount, 2);
+      t.deepEqual(
+        IRecordSet.map((row) => row.n),
+        [11, 12],
+      );
+    } finally {
+      await conn.close();
+    }
+  });
+}
+
+test('MARS preserves unread rows on a sibling request', async (t) => {
+  const conn = await create_connection({
+    ...(await createContext()),
+    marsEnabled: true,
+  });
+  try {
+    t.true(conn.isMarsEnabled());
+    const a = await conn.createRequest();
+    const b = await conn.createRequest();
+    await a.execute(
+      'SELECT @@SPID, n FROM (VALUES (11),(12)) AS a(n) ORDER BY n',
+    );
+    const first = await a.fetchChunk(1);
+    const [[spid, value]] = decodeRawResult(first.data).rows;
+    t.true(spid > 0);
+    t.is(value, 11);
+    t.true(first.hasMore);
+    await b.execute(
+      'SELECT @@SPID, n FROM (VALUES (21),(22)) AS b(n) ORDER BY n',
+    );
+    t.deepEqual(decodeRawResult((await b.fetchChunk(1)).data).rows, [
+      [spid, 21],
+    ]);
+    await a.close();
+    t.deepEqual(decodeRawResult((await b.fetchChunk(1024)).data).rows, [
+      [spid, 22],
+    ]);
+    t.is(await b.nextResultSet(), false);
+    await b.close();
+  } finally {
+    await conn.close();
+  }
+});
 
 test('testing use keyword', async (t) => {
   try {
