@@ -1506,7 +1506,7 @@ mod tests {
     fn closing_an_early_released_cursor_reports_busy_to_a_concurrent_execute() {
         use std::{sync::mpsc, time::Duration};
 
-        use crate::api::exec_common::{claim_connection, return_client_idle};
+        use crate::api::exec_common::{claim_connection_unbounded, return_client_idle};
         use crate::api::odbc_types::{SQL_ERROR, SqlHandle};
         use crate::handles::dbc::DbcHandle;
         use mssql_tds::test_client_support::tds_client_from_tokens;
@@ -1557,7 +1557,7 @@ mod tests {
                 );
             }
 
-            let claim = claim_connection(dbc, other, stmt_b, "SQLExecDirectW");
+            let claim = claim_connection_unbounded(dbc, other, stmt_b, "SQLExecDirectW");
             assert!(matches!(claim, Err(SQL_ERROR)));
             {
                 let ss = other.inner.lock().unwrap();
@@ -1576,7 +1576,7 @@ mod tests {
             assert_eq!(ds.wire.owner(), None, "the close must release the wire");
             assert!(ds.wire.client().is_some());
         }
-        let lease = claim_connection(dbc, other, stmt_b, "SQLExecDirectW")
+        let lease = claim_connection_unbounded(dbc, other, stmt_b, "SQLExecDirectW")
             .expect("the other statement can execute once the close finishes");
         return_client_idle(dbc, stmt_b, lease);
     }

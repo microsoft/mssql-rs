@@ -179,12 +179,20 @@ fn sql_get_type_info_w_operation(
     // `@data_type` is positional and uses the ODBC 3.x identifier unchanged.
     let (positional, named) = type_info_rpc_params(data_type);
 
-    let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLGetTypeInfoW") {
-        Ok(client) => client,
-        Err(rc) => return rc,
-    };
     let budget = query_timeout;
     let started = Instant::now();
+    let (mut client, query_timeout) = match claim_connection(
+        dbc,
+        stmt,
+        statement_handle,
+        "SQLGetTypeInfoW",
+        budget,
+        started,
+        &cancel_handle,
+    ) {
+        Ok(claimed) => claimed,
+        Err(rc) => return rc,
+    };
 
     // Release any handle orphaned by the reset above before running the RPC.
     // `SQL_ATTR_QUERY_TIMEOUT` bounds this call: msodbcsql runs SQLGetTypeInfo

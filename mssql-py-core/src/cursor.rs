@@ -33,6 +33,11 @@ use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi};
 /// Rows scanned for a vector column's first non-NULL value when choosing its bulk input type.
 const VECTOR_BULK_INPUT_LOOKAHEAD_ROWS: usize = 1000;
 
+fn mars_bulk_copy_start_error(error: mssql_tds::error::Error) -> PyErr {
+    error!("bulkcopy: Failed to open MARS bulk copy session: {}", error);
+    pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to start MARS bulk copy: {error}"))
+}
+
 /// Python Cursor class for Core TDS backend
 #[pyclass]
 pub struct PyCoreCursor {
@@ -296,7 +301,8 @@ impl PyCoreCursor {
     ///   - When 0: All rows are sent in a single batch
     ///   - When N > 0: Rows are sent in batches of N rows each
     ///   - Each batch sends a DONE token to the server, enabling partial commit behavior
-    /// * `timeout` - Timeout in seconds (default: 30)
+    /// * `timeout` - Timeout in seconds (default: 30). On a MARS connection it also bounds
+    ///   the wait for a session, which can last as long as another cursor's reset or recovery.
     /// * `column_mappings` - Optional list for column mapping. Can be:
     ///   - List of column names: `['id', 'name', 'email']` - maps by ordinal position
     ///   - List of (ordinal, name) tuples: `[(0, 'id'), (1, 'name')]` - explicit mapping
@@ -416,22 +422,35 @@ impl PyCoreCursor {
             );
         }
 
-        // Execute async bulk copy while keeping the GIL
-        // This blocks the Python interpreter but allows true streaming from Python iterator
-        info!("bulkcopy: Starting async execution with GIL held");
+        // Waiting for a MARS session can last as long as another thread's reset
+        // or recovery, so it runs without the GIL. Streaming from the Python
+        // iterator below holds the GIL.
         let runtime_handle = self.runtime_handle.clone();
+        let session_timeout = u32::try_from(timeout).unwrap_or(u32::MAX);
+        let mut mars_guard = match mars_request {
+            Some(req_arc) => Some(py.detach(|| {
+                runtime_handle.block_on(async {
+                    let mut guard = req_arc.lock_owned().await;
+                    guard
+                        .acquire_session_mut(true, Some(session_timeout), None)
+                        .await
+                        .map_err(mars_bulk_copy_start_error)?;
+                    Ok::<_, PyErr>(guard)
+                })
+            })?),
+            None => None,
+        };
+
+        info!("bulkcopy: Starting async execution with GIL held");
         let result = runtime_handle.block_on(async {
             info!("bulkcopy: Inside async block, acquiring TDS session");
-            let mut mars_guard;
             let mut single_guard;
-            let base_bulk_copy = if let Some(ref req_arc) = mars_request {
-                mars_guard = req_arc.lock().await;
-                mars_guard.bulk_copy(table_name).await.map_err(|e| {
-                    error!("bulkcopy: Failed to open MARS bulk copy session: {}", e);
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Failed to start MARS bulk copy: {e}"
-                    ))
-                })?
+            let base_bulk_copy = if let Some(guard) = mars_guard.as_mut() {
+                let client = guard
+                    .acquire_session_mut(true, Some(session_timeout), None)
+                    .await
+                    .map_err(mars_bulk_copy_start_error)?;
+                BulkCopy::new(client, table_name)
             } else {
                 single_guard = tds_client.lock().await;
                 BulkCopy::new(&mut single_guard, table_name)
@@ -735,6 +754,7 @@ impl PyCoreCursor {
         let tds_client = self.tds_client.clone();
         let mars_request = self.mars_request.clone();
         let runtime_handle = self.runtime_handle.clone();
+        let session_timeout = u32::try_from(timeout).unwrap_or(u32::MAX);
 
         // D2: release the GIL while the Tokio runtime drives the bulk-copy
         // network I/O. `ArrowRowIter` re-acquires the GIL via `Python::attach`
@@ -746,15 +766,11 @@ impl PyCoreCursor {
                 let mut single_guard;
                 let base_bulk_copy = if let Some(ref req_arc) = mars_request {
                     mars_guard = req_arc.lock().await;
-                    mars_guard.bulk_copy(table_name).await.map_err(|e| {
-                        error!(
-                            "bulkcopy_arrow: Failed to open MARS bulk copy session: {}",
-                            e
-                        );
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Failed to start MARS bulk copy: {e}"
-                        ))
-                    })?
+                    let client = mars_guard
+                        .acquire_session_mut(true, Some(session_timeout), None)
+                        .await
+                        .map_err(mars_bulk_copy_start_error)?;
+                    BulkCopy::new(client, table_name)
                 } else {
                     single_guard = tds_client.lock().await;
                     BulkCopy::new(&mut single_guard, table_name)
@@ -1971,5 +1987,132 @@ mod tests {
             let error = PyCoreCursor::column_value_to_python(py, &value).unwrap_err();
             assert!(error.is_instance_of::<PyOverflowError>(py));
         });
+    }
+
+    /// Waiting for a MARS session behind another cursor's connection reset ends
+    /// with the bulk copy's timeout and does not hold the GIL, so other Python
+    /// threads run meanwhile.
+    #[test]
+    fn mars_bulkcopy_waits_for_its_session_without_the_gil_and_within_its_timeout() {
+        use mssql_mock_tds::{MockTdsServer, QueryResponse, SmpMockConfig};
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+        use pyo3::types::PyList;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        const RESET_ANSWERED_AFTER: Duration = Duration::from_secs(3);
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (client, carrier, shutdown) = runtime.block_on(async {
+            let server = MockTdsServer::new("127.0.0.1:0")
+                .await
+                .unwrap()
+                .with_smp_config(SmpMockConfig::default());
+            let addr = server.local_addr();
+            server.query_registry().lock().await.register(
+                "SELECT SLOW",
+                QueryResponse::select_one().with_delay(RESET_ANSWERED_AFTER),
+            );
+            let store = server.connection_store();
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+
+            let mut ctx = ClientContext::default();
+            ctx.user_name = "sa".to_string();
+            ctx.password = "MockPass123!".to_string();
+            ctx.database = "master".to_string();
+            ctx.encryption_options = EncryptionOptions {
+                mode: EncryptionSetting::PreferOff,
+                trust_server_certificate: true,
+                host_name_in_cert: None,
+                server_certificate: None,
+            };
+            ctx.mars_enabled = true;
+            let datasource = format!("tcp:{},{}", addr.ip(), addr.port());
+            let client = TdsConnectionProvider {}
+                .create_client(ctx, &datasource, None)
+                .await
+                .unwrap();
+            client.try_prepare_reset_connection(false).unwrap();
+            let mut request = client.create_request().unwrap();
+            let carrier = tokio::spawn(async move {
+                request.execute("SELECT SLOW".to_string(), ()).await?;
+                request.close_query().await
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let store = store.lock().await;
+                let resets: u64 = store
+                    .all()
+                    .keys()
+                    .filter_map(|&id| store.smp_details(id))
+                    .map(|smp| smp.reset_connection_count)
+                    .sum();
+                if resets > 0 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the reset was not sent");
+                drop(store);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            (client, carrier, shutdown)
+        });
+        let client = Arc::new(tokio::sync::Mutex::new(client));
+        let request = runtime
+            .block_on(async { client.lock().await.create_request() })
+            .unwrap();
+        let mut cursor =
+            PyCoreCursor::new_mars(Arc::clone(&client), request, runtime.handle().clone());
+
+        let gil_taken_at = std::sync::Mutex::new(None);
+        let (result, started, returned_at) = std::thread::scope(|scope| {
+            Python::attach(|py| {
+                // This thread holds the GIL, so the helper gets it only when
+                // the bulk copy lets it go.
+                scope.spawn(|| {
+                    Python::attach(|_| *gil_taken_at.lock().unwrap() = Some(Instant::now()));
+                });
+                let rows = PyList::new(py, [(1,)]).unwrap();
+                let rows = rows.as_any().try_iter().unwrap();
+                let started = Instant::now();
+                let result = cursor.bulkcopy(
+                    py,
+                    "T".to_string(),
+                    &rows,
+                    0,
+                    1,
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                );
+                // Before anything runs Python code, which would hand the GIL over.
+                let returned_at = Instant::now();
+                let result = result.map(|_| ()).map_err(|error| error.to_string());
+                (result, started, returned_at)
+            })
+        });
+
+        let elapsed = returned_at - started;
+        assert!(
+            matches!(&result, Err(message) if message.contains("Failed to start MARS bulk copy")),
+            "{result:?}"
+        );
+        assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+        let gil_taken_at = gil_taken_at.into_inner().unwrap().expect("helper ran");
+        assert!(gil_taken_at < returned_at);
+
+        runtime.block_on(async {
+            carrier.await.unwrap().unwrap();
+            drop(cursor);
+            client.lock().await.close_connection().await.unwrap();
+        });
+        let _ = shutdown.send(());
     }
 }

@@ -575,12 +575,20 @@ fn run_catalog_operation(
         (stmt_state.query_timeout, cancel_handle)
     };
 
-    let mut client = match claim_connection(dbc, stmt, statement_handle, name) {
-        Ok(client) => client,
-        Err(rc) => return rc,
-    };
     let budget = query_timeout;
     let started = Instant::now();
+    let (mut client, query_timeout) = match claim_connection(
+        dbc,
+        stmt,
+        statement_handle,
+        name,
+        budget,
+        started,
+        &cancel_handle,
+    ) {
+        Ok(claimed) => claimed,
+        Err(rc) => return rc,
+    };
 
     // A catalog function is a result-set-generating statement like any other, so
     // `SQL_ATTR_QUERY_TIMEOUT` bounds it: msodbcsql runs every one of these

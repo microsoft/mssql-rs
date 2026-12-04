@@ -93,10 +93,13 @@ pub(super) fn claim_dbc_client(dbc: &DbcHandle, op: &str) -> Result<WireLease, S
                 return Err(SQL_ERROR);
             };
             drop(state);
-            let session = match dbc
-                .runtime
-                .block_on(mars_handle.acquire_session(true, None, None))
-            {
+            // `SQL_ATTR_CONNECTION_TIMEOUT` bounds connection-scoped work, waiting
+            // for a MARS session included.
+            let session = match dbc.runtime.block_on(mars_handle.acquire_session(
+                true,
+                Some(dbc.connection_timeout()),
+                None,
+            )) {
                 Ok(session) => session,
                 Err(error) => {
                     error!(%error, "{op}: async MARS session acquisition failed");
@@ -3306,7 +3309,7 @@ mod tests {
 
     #[test]
     fn a_connection_operation_in_flight_reports_busy_to_an_execute() {
-        use crate::api::exec_common::{claim_connection, return_client_idle};
+        use crate::api::exec_common::{claim_connection_unbounded, return_client_idle};
         use crate::api::sqlstate::ERR_CONNECTION_BUSY;
         use crate::handles::wire::WireLease;
         use crate::test_support::TestHandles;
@@ -3335,7 +3338,7 @@ mod tests {
             let lease = claim(dbc);
             assert!(
                 matches!(
-                    claim_connection(dbc, stmt, h.stmt, "SQLExecDirectW"),
+                    claim_connection_unbounded(dbc, stmt, h.stmt, "SQLExecDirectW"),
                     Err(SQL_ERROR)
                 ),
                 "{name}"
@@ -3353,7 +3356,7 @@ mod tests {
             }
 
             assert!(release_dbc_client(dbc, lease));
-            let lease = claim_connection(dbc, stmt, h.stmt, "SQLExecDirectW")
+            let lease = claim_connection_unbounded(dbc, stmt, h.stmt, "SQLExecDirectW")
                 .unwrap_or_else(|_| panic!("{name}: the released wire must be claimable"));
             return_client_idle(dbc, h.stmt, lease);
         }

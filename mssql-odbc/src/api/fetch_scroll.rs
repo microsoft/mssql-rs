@@ -6368,7 +6368,8 @@ mod tests {
         }
 
         let stmt_b_handle = unsafe { handle_from_raw::<StmtHandle>(stmt_b) };
-        let claimed = crate::api::exec_common::claim_connection(dbc, stmt_b_handle, stmt_b, "test");
+        let claimed =
+            crate::api::exec_common::claim_connection_unbounded(dbc, stmt_b_handle, stmt_b, "test");
         assert!(
             claimed.is_ok(),
             "statement B must claim the connection instead of seeing HY000 busy"

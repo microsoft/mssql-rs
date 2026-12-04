@@ -519,6 +519,31 @@ impl MockServer {
         })
     }
 
+    /// Waits until the server has received `count` MARS requests carrying a
+    /// reset (`MS-TDS 2.2.3.1.2`); fails after 5 s.
+    pub(crate) fn wait_for_mars_resets(&self, count: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let seen: u64 = self.server_runtime.block_on(async {
+                let store = self.connection_store.lock().await;
+                store
+                    .all()
+                    .keys()
+                    .filter_map(|&id| store.smp_details(id))
+                    .map(|smp| smp.reset_connection_count)
+                    .sum()
+            });
+            if seen >= count {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the server saw {seen} of {count} resets"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// Registers a delay for the server's answer to any RPC request that
     /// matched no specific registration.
     ///

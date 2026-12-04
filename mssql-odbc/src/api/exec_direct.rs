@@ -385,15 +385,22 @@ fn sql_exec_direct_w_operation(
         fractional_truncated,
     } = named_params;
 
-    let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecDirectW") {
-        Ok(client) => client,
-        Err(rc) => return rc,
-    };
     let budget = query_timeout;
     let started = Instant::now();
+    let (mut client, query_timeout) = match claim_connection(
+        dbc,
+        stmt,
+        statement_handle,
+        "SQLExecDirectW",
+        budget,
+        started,
+        &cancel_handle,
+    ) {
+        Ok(claimed) => claimed,
+        Err(rc) => return rc,
+    };
 
     // Release any handle orphaned by the reset above before running the batch.
-    // Bounded by the full budget: nothing has run yet to charge against it.
     if let Err(e) = flush_pending_unprepare(
         dbc,
         stmt,
@@ -1808,6 +1815,33 @@ mod tests {
         assert!(ss.pending_fetch_error.is_none());
     }
 
+    /// Connects `h`'s DBC to `mock` with `MARS_Connection=Yes`.
+    fn connect_mars(h: &TestHandles, mock: &crate::test_support::MockServer) {
+        use crate::api::driver_connect::sql_driver_connect_w;
+        use crate::api::odbc_types::{SQL_DRIVER_NOPROMPT, SQL_SUCCESS, SqlSmallInt};
+
+        let addr = mock.local_addr();
+        let conn_str = crate::test_support::cs(&format!(
+            "Server={},{};UID=sa;<PW>=MockPass123!;Encrypt=no;TrustServerCertificate=yes;MARS_Connection=Yes",
+            addr.ip(),
+            addr.port()
+        ));
+        let wide: Vec<u16> = conn_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            sql_driver_connect_w(
+                h.dbc,
+                std::ptr::null_mut(),
+                wide.as_ptr(),
+                (wide.len() - 1) as SqlSmallInt,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                SQL_DRIVER_NOPROMPT,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS, "MARS SQLDriverConnectW failed");
+    }
+
     /// End-to-end MARS ODBC test against `mssql-mock-tds`:
     /// connects with `MARS_Connection=Yes`, asserts `SQL_COPT_SS_MARS_ENABLED == 1`
     /// and `SQL_ACTIVE_STATEMENTS == 0`, executes two statements concurrently on
@@ -1818,18 +1852,17 @@ mod tests {
     fn mars_two_statements_execute_fetch_and_reset_concurrently() {
         use crate::api::close_cursor::sql_close_cursor;
         use crate::api::disconnect::sql_disconnect;
-        use crate::api::driver_connect::sql_driver_connect_w;
         use crate::api::fetch::sql_fetch;
         use crate::api::get_connect_attr::sql_get_connect_attr_w;
         use crate::api::get_data::sql_get_data;
         use crate::api::get_info::sql_get_info_w;
         use crate::api::odbc_types::{
             SQL_ACTIVE_STATEMENTS, SQL_ATTR_RESET_CONNECTION, SQL_C_SLONG,
-            SQL_COPT_SS_MARS_ENABLED, SQL_DRIVER_NOPROMPT, SQL_NO_DATA, SQL_RESET_CONNECTION_YES,
-            SQL_SUCCESS, SqlLen, SqlPointer, SqlSmallInt,
+            SQL_COPT_SS_MARS_ENABLED, SQL_NO_DATA, SQL_RESET_CONNECTION_YES, SQL_SUCCESS, SqlLen,
+            SqlPointer,
         };
         use crate::api::set_connect_attr::sql_set_connect_attr_w;
-        use crate::test_support::{MockServer, cs};
+        use crate::test_support::MockServer;
         use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
 
         let mock = MockServer::start();
@@ -1862,26 +1895,7 @@ mod tests {
         );
 
         let mut h = TestHandles::with_env_dbc();
-        let addr = mock.local_addr();
-        let conn_str = cs(&format!(
-            "Server={},{};UID=sa;<PW>=MockPass123!;Encrypt=no;TrustServerCertificate=yes;MARS_Connection=Yes",
-            addr.ip(),
-            addr.port()
-        ));
-        let wide: Vec<u16> = conn_str.encode_utf16().chain(std::iter::once(0)).collect();
-        let rc = unsafe {
-            sql_driver_connect_w(
-                h.dbc,
-                std::ptr::null_mut(),
-                wide.as_ptr(),
-                (wide.len() - 1) as SqlSmallInt,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                SQL_DRIVER_NOPROMPT,
-            )
-        };
-        assert_eq!(rc, SQL_SUCCESS, "MARS SQLDriverConnectW failed");
+        connect_mars(&h, &mock);
 
         // Verify SQL_COPT_SS_MARS_ENABLED == 1 and SQL_ACTIVE_STATEMENTS == 0.
         let mut mars_out: u32 = 0;
@@ -1982,6 +1996,113 @@ mod tests {
         assert_eq!(fetch_int(stmt1), Some(99));
         assert_eq!(unsafe { sql_close_cursor(stmt1) }, SQL_SUCCESS);
 
+        assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
+    }
+
+    /// Waiting for a MARS session belongs to the call that waits: behind another
+    /// statement carrying a connection reset, a statement's wait ends with its
+    /// `SQL_ATTR_QUERY_TIMEOUT` (HYT00) or `SQLCancel` (HY008), and a
+    /// connection attribute's with `SQL_ATTR_CONNECTION_TIMEOUT` (HYT00),
+    /// instead of lasting until the reset is acknowledged.
+    #[test]
+    fn mars_session_wait_ends_with_the_callers_timeout_or_cancel() {
+        use crate::api::disconnect::sql_disconnect;
+        use crate::api::odbc_types::{
+            SQL_ATTR_CONNECTION_TIMEOUT, SQL_ATTR_RESET_CONNECTION, SQL_ATTR_TXN_ISOLATION,
+            SQL_ERROR, SQL_RESET_CONNECTION_YES, SQL_SUCCESS, SQL_TXN_SERIALIZABLE, SqlPointer,
+        };
+        use crate::api::set_connect_attr::sql_set_connect_attr_w;
+        use crate::handles::dbc::DbcHandle;
+        use crate::test_support::MockServer;
+        use mssql_mock_tds::QueryResponse;
+        use std::time::{Duration, Instant};
+
+        // Each bounded wait ends well before the reset it waits behind.
+        const RESET_ANSWERED_AFTER: Duration = Duration::from_secs(5);
+        const BOUND: Duration = Duration::from_millis(2500);
+
+        let mock = MockServer::start();
+        mock.register_query(
+            "SELECT SLOW",
+            QueryResponse::select_one().with_delay(RESET_ANSWERED_AFTER),
+        );
+        let mut h = TestHandles::with_env_dbc();
+        connect_mars(&h, &mock);
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let carrier = h.alloc_extra_stmt();
+        let timed = h.alloc_extra_stmt();
+        let cancelled = h.alloc_extra_stmt();
+        let timed_ref = unsafe { handle_from_raw::<StmtHandle>(timed) };
+        let cancelled_ref = unsafe { handle_from_raw::<StmtHandle>(cancelled) };
+        timed_ref.inner.lock().unwrap().query_timeout = 1;
+        let set_connect_attr = |attribute, value: usize| unsafe {
+            sql_set_connect_attr_w(h.dbc, attribute, value as SqlPointer, 0)
+        };
+        assert_eq!(
+            set_connect_attr(SQL_ATTR_CONNECTION_TIMEOUT, 1),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            set_connect_attr(SQL_ATTR_RESET_CONNECTION, SQL_RESET_CONNECTION_YES as usize),
+            SQL_SUCCESS
+        );
+
+        std::thread::scope(|scope| {
+            let carrier_raw = carrier as usize;
+            let carrying = scope.spawn(move || {
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(carrier_raw as SqlHandle) };
+                sql_exec_direct_w_safe(carrier_raw as SqlHandle, stmt, "SELECT SLOW".to_string())
+            });
+            mock.wait_for_mars_resets(1);
+
+            let started = Instant::now();
+            let rc = sql_exec_direct_w_safe(timed, timed_ref, "SELECT 1".to_string());
+            let elapsed = started.elapsed();
+            assert_eq!(rc, SQL_ERROR);
+            assert!(elapsed < BOUND, "{elapsed:?}");
+            assert_eq!(
+                timed_ref.inner.lock().unwrap().diag_records[0].sql_state,
+                *b"HYT00"
+            );
+
+            let started = Instant::now();
+            let rc = set_connect_attr(SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE as usize);
+            let elapsed = started.elapsed();
+            assert_eq!(rc, SQL_ERROR);
+            assert!(elapsed < BOUND, "{elapsed:?}");
+            assert_eq!(
+                dbc.inner.lock().unwrap().diag_records[0].sql_state,
+                *b"HYT00"
+            );
+
+            let cancelled_raw = cancelled as usize;
+            let canceller = scope.spawn(move || {
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(cancelled_raw as SqlHandle) };
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !stmt.cancellation_state_for_test().0 {
+                    assert!(Instant::now() < deadline, "the execution did not start");
+                    std::thread::yield_now();
+                }
+                unsafe { crate::api::SQLCancel(cancelled_raw as SqlHandle) }
+            });
+            let started = Instant::now();
+            let rc = sql_exec_direct_w_safe(cancelled, cancelled_ref, "SELECT 1".to_string());
+            let elapsed = started.elapsed();
+            assert_eq!(rc, SQL_ERROR);
+            assert!(elapsed < BOUND, "{elapsed:?}");
+            assert_eq!(canceller.join().unwrap(), SQL_SUCCESS);
+            assert_eq!(
+                cancelled_ref.inner.lock().unwrap().diag_records[0].sql_state,
+                *b"HY008"
+            );
+
+            assert_eq!(carrying.join().unwrap(), SQL_SUCCESS);
+        });
+
+        assert_eq!(
+            unsafe { crate::api::close_cursor::sql_close_cursor(carrier) },
+            SQL_SUCCESS
+        );
         assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
     }
 

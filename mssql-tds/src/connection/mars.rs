@@ -2151,6 +2151,10 @@ impl MarsHandle {
 
     /// Full async session checkout (handles `ResetPhase::InFlight` wait,
     /// `BrokenIdle` idle session recovery, and `env_state_uncertain` resync).
+    ///
+    /// `timeout_sec` and `cancel_handle` bound the checkout. A lease runs many
+    /// commands, so the checkout's time is not charged to any of them: a caller
+    /// whose budget covers it starts its clock before this call.
     pub async fn acquire_session(
         &self,
         allow_recovery: bool,
@@ -2175,7 +2179,6 @@ impl MarsHandle {
         if let Some(guard) = admitted.reset_guard.as_ref() {
             client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
         }
-        client.charge_mars_admission(started.elapsed());
         Ok(MarsSessionLease {
             mars: Arc::clone(&self.mars),
             client: Some(client),
@@ -2738,6 +2741,11 @@ impl TdsRequest {
 
     /// Opens a [`BulkCopy`] operation running on this MARS request handle so bulk
     /// loads can run concurrently with open `SELECT` requests on the same connection.
+    ///
+    /// Admission has no deadline here, because the bulk copy's timeout is set
+    /// afterwards. To bound it, admit with
+    /// [`acquire_session_mut`](Self::acquire_session_mut) and pass the client to
+    /// [`BulkCopy::new`].
     pub async fn bulk_copy<'a>(
         &'a mut self,
         table_name: impl Into<String>,
