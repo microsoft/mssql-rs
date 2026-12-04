@@ -9,7 +9,7 @@ use mssql_mock_tds::{
     ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SmpMockConfig, SqlDataType,
 };
 use mssql_tds::connection::client_context::ClientContext;
-use mssql_tds::connection::tds_client::{ResultSet, StatementResult, TdsClient};
+use mssql_tds::connection::tds_client::{ExecuteOptions, ResultSet, StatementResult, TdsClient};
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
 use mssql_tds::datatypes::column_values::ColumnValues;
@@ -885,6 +885,147 @@ async fn mock_mars_reset_connection_gates_sibling_until_ack() {
     assert_eq!(batches, vec![0x09, 0x01]);
 
     client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// The mock negotiates 4096-byte packets (README): 4088 payload bytes each.
+const MOCK_PACKET_PAYLOAD: usize = 4096 - 8;
+
+fn long_batch(chars: usize) -> String {
+    let prefix = "SELECT 7 --";
+    format!("{prefix}{}", "x".repeat(chars - prefix.len()))
+}
+
+/// `(status, length)` of the SQL batch packets the mock received on `sid`.
+fn batch_packets(smp: &mssql_mock_tds::SmpConnectionDetails, sid: u16) -> Vec<(u8, u16)> {
+    smp.tds_packets
+        .iter()
+        .filter(|packet| packet.sid == sid && packet.packet_type == 0x01)
+        .map(|packet| (packet.status, packet.length))
+        .collect()
+}
+
+#[tokio::test]
+async fn mock_mars_multi_packet_request_waits_for_send_window() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    // Six packets: more than the initial window of four (MC-SMP 3.1.3.1).
+    let sql = long_batch(5 * MOCK_PACKET_PAYLOAD / 2);
+    registry
+        .lock()
+        .await
+        .register(sql.clone(), int_rows_response("v", &[7]));
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let (mut request, result) =
+        tokio::time::timeout(Duration::from_secs(10), client.execute_request(sql, ()))
+            .await
+            .expect("the window opens as the mock ACKs")
+            .unwrap();
+    assert_eq!(result, StatementResult::Rows);
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 7);
+    request.close_query().await.unwrap();
+
+    let smp = first_smp_details(&store).await;
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    let sid = smp.opened_sids[0];
+    let statuses: Vec<u8> = batch_packets(&smp, sid).iter().map(|p| p.0).collect();
+    assert_eq!(statuses, vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x01]);
+
+    drop(request);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_request_ending_on_packet_boundary_sends_empty_eom() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    // The ALL_HEADERS size is the client's choice; learn it from a probe.
+    let probe = "SELECT 1";
+    let (mut request, _) = client.execute_request(probe.to_string(), ()).await.unwrap();
+    request.close_query().await.unwrap();
+    let smp = first_smp_details(&store).await;
+    let (_, probe_length) = *batch_packets(&smp, smp.opened_sids[0]).last().unwrap();
+    let all_headers = usize::from(probe_length) - 8 - 2 * probe.len();
+
+    // Five exactly full packets, then the EOM packet with no payload (issue #73).
+    let sql = long_batch((5 * MOCK_PACKET_PAYLOAD - all_headers) / 2);
+    assert_eq!((all_headers + 2 * sql.len()) % MOCK_PACKET_PAYLOAD, 0);
+    registry
+        .lock()
+        .await
+        .register(sql.clone(), int_rows_response("v", &[8]));
+    let result = tokio::time::timeout(Duration::from_secs(10), request.execute(sql, ()))
+        .await
+        .expect("the mock answers only after the EOM packet")
+        .unwrap();
+    assert_eq!(result, StatementResult::Rows);
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 8);
+    request.close_query().await.unwrap();
+
+    let smp = first_smp_details(&store).await;
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    let packets = batch_packets(&smp, smp.opened_sids[0]);
+    assert_eq!(
+        packets[1..],
+        [
+            (0x00, 4096),
+            (0x00, 4096),
+            (0x00, 4096),
+            (0x00, 4096),
+            (0x00, 4096),
+            (0x01, 8)
+        ]
+    );
+
+    drop(request);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_stalled_send_window_stops_sender_at_window() {
+    // No ACKs on the first session: only the initial window of four packets
+    // may be sent, and the request times out waiting for credit.
+    let cfg = SmpMockConfig {
+        stall_ack_on_sid: Some(0),
+        ..Default::default()
+    };
+    let (addr, _registry, store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    let mut request = client.create_request().unwrap();
+    let options = ExecuteOptions {
+        timeout: Some(1),
+        ..Default::default()
+    };
+    let started = std::time::Instant::now();
+    let err = request
+        .execute(long_batch(5 * MOCK_PACKET_PAYLOAD / 2), options)
+        .await
+        .expect_err("a stalled window must time out");
+    assert!(matches!(err, Error::TimeoutError(_)), "{err:?}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    let smp = first_smp_details(&store).await;
+    assert_eq!(smp.opened_sids[0], 0);
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    assert_eq!(batch_packets(&smp, 0).len(), 4);
+
+    drop(request);
+    let _ = client.close_connection().await;
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
 }
