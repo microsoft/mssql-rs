@@ -3738,6 +3738,9 @@ impl TdsClient {
         } = *ctx;
         self.remaining_request_timeout = timeout_sec.map(|s| Duration::from_secs(u64::from(s)));
 
+        // Check the supplied value before the writer borrows the transport, but
+        // handle a rejection like a write failure so the partial RPC is retracted.
+        let deferred_features = self.ensure_parameter_features_supported(deferred_value.iter());
         let mut packet_writer = PacketWriter::resume(message, self.transport.as_writer());
 
         // Close the current value, write the materialized values up to the next
@@ -3761,6 +3764,7 @@ impl TdsClient {
                             .to_string(),
                     ));
                 }
+                deferred_features?;
                 value
                     .serialize(
                         &mut packet_writer,
@@ -26468,6 +26472,63 @@ mod tests {
             );
             client.execute("SELECT 1".into(), ()).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn unsupported_deferred_vector_retracts_the_partially_sent_rpc() {
+        use crate::datatypes::sql_vector::SqlVector;
+        use crate::datatypes::sqldatatypes::VectorBaseType;
+        use crate::message::messages::PacketStatusFlags;
+
+        let (mut client, sent) = create_capturing_client(vec![done_no_more(), done_no_more()]);
+        set_vector_ack(&mut client, Some((1, true)));
+        let vector = |value, base| {
+            RpcParameter::new(
+                Some("@v".into()),
+                StatusFlags::NONE,
+                SqlType::Vector(value, 2, base),
+            )
+        };
+        let marker = vector(None, VectorBaseType::Float32)
+            .into_deferred_data_at_exec()
+            .unwrap();
+        client
+            .begin_sp_executesql(
+                "SELECT @lob, @v".into(),
+                vec![streamed_varbinary("@lob"), marker],
+                (),
+            )
+            .await
+            .unwrap();
+        client
+            .write_streamed_chunk(&vec![0xAB; 10_000])
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.end_streamed_param().await.unwrap(),
+            StreamedParamStatus::NeedData { param_name } if param_name == "@v"
+        ));
+        let prefix_len = sent.lock().unwrap().len();
+        assert!(prefix_len > 0);
+
+        let value = vector(
+            Some(SqlVector::try_from_f16(vec![1.0, -2.0]).unwrap()),
+            VectorBaseType::Float16,
+        );
+        assert!(matches!(
+            client.end_streamed_param_with_deferred_value(value).await,
+            Err(UsageError(message)) if message.contains("negotiated vector version 2")
+        ));
+        {
+            let wire = sent.lock().unwrap();
+            let withdrawal = &wire[prefix_len..];
+            assert_eq!(withdrawal.len(), PacketWriter::PACKET_HEADER_SIZE);
+            assert_eq!(
+                withdrawal[1],
+                PacketStatusFlags::Eom as u8 | PacketStatusFlags::Ignore as u8
+            );
+        }
+        client.execute("SELECT 1".into(), ()).await.unwrap();
     }
 
     #[tokio::test]
