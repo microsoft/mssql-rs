@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 from types import SimpleNamespace
 
 import pytest
@@ -87,6 +88,16 @@ def test_runner_parser_only_selects_ignored_parser_contract(configured_runner, m
     assert args[args.index("--run-ignored") + 1] == "only"
     assert args[args.index("-E") + 1] == (
         "test(connection_key::tests::python_parser_builds_compatible_keys)"
+    )
+
+
+def test_pool_key_profile_preserves_ci_timeout():
+    root_config = tomllib.loads((ROOT / ".config" / "nextest.toml").read_text(encoding="utf-8"))
+    pycore_config = tomllib.loads(
+        (ROOT / "mssql-py-core" / ".config" / "nextest.toml").read_text(encoding="utf-8")
+    )
+    assert pycore_config["profile"]["pool-key"]["slow-timeout"] == (
+        root_config["profile"]["ci"]["slow-timeout"]
     )
 
 

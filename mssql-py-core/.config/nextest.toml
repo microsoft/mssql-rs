@@ -11,6 +11,7 @@ path = "junit.xml"
 # a separate profile keeps their JUnit file from overwriting those results.
 [profile.pool-key]
 retries = 5
+slow-timeout = { period = "60s", terminate-after = 3 }
 
 [profile.pool-key.junit]
 path = "junit.xml"
