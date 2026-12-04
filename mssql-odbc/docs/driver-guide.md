@@ -93,8 +93,9 @@ Scale carries the base type (`0=FLOAT32`, `1=FLOAT16`), and the display size is
 18 characters per dimension. FLOAT32 supports up to 1998 dimensions; FLOAT16
 supports up to 3996.
 
-`SQL_CA_SS_VECTOR_DIMENSION` (1239) reports a result column's dimensions as an
-`SQLINTEGER` (also through `SQLColAttribute`). On the IPD and application
+`SQL_CA_SS_VECTOR_DIMENSION` (1239) reports a result column's dimensions: the
+IRD's `SQLGetDescField` returns an `SQLINTEGER`, and `SQLColAttribute` returns
+them through its `SQLLEN` numeric attribute. On the IPD and application
 descriptors it is a `SQLSMALLINT` that reads 0 on a new binding; setting it
 stores the value without changing the parameter declaration, and setting it on
 an application record unbinds that record, as in msodbcsql. Rebinding resets
