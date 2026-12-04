@@ -28,6 +28,7 @@ and pin them with a unit test rather than adding ledger noise.
 | --- | --- | --- | --- |
 | `MS-TDS` | `2.2.3.1.2` | `RESETCONNECTION` with cached idle MARS `[MC-SMP]` sessions | Pre-existing idle cached SMP sessions survive `RESETCONNECTION` carried on another SID and remain usable for concurrent requests without needing `FIN` |
 | `MS-TDS` | `2.2.5.3.2` / `2.2.6.9` | MARS `ALL_HEADERS` `OutstandingRequestCount` & error 3981 on `TM_COMMIT` | Send `OutstandingRequestCount = 1`; `TM_COMMIT` while another MARS session has a pending multi-packet result fails with error 3981 and terminates the server transaction (`@@TRANCOUNT = 0`) with a transaction-end `ENVCHANGE` |
+| `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | `NEWVALUE` is 0 bytes and `OLDVALUE` is the 8-byte LE ended transaction descriptor (matching the section table, not the contradictory prose note) |
 
 ## MS-TDS 2.2.3.1.2 — `RESETCONNECTION` with cached idle MARS `[MC-SMP]` sessions
@@ -60,8 +61,9 @@ requests for MARS, without stating whether modern SQL Server requires a dynamic 
 rejecting `TM_COMMIT` with error 3981 leaves the transaction active or ends it.
 
 **What really happens.** On live SQL Server 2025 (`17.0.4025.3`), sending
-`OutstandingRequestCount = 1` on every MARS batch/RPC (matching `Microsoft.Data.SqlClient` and
-`msodbcsql`) works for concurrent requests inside explicit transactions, and issuing `TM_COMMIT`
+`OutstandingRequestCount = 1` on every MARS batch/RPC (as `msodbcsql` does) works for concurrent
+requests inside explicit transactions. `Microsoft.Data.SqlClient` instead sends its count of open
+results, so a second concurrent autocommit reader carries `2`. Issuing `TM_COMMIT`
 while a sibling MARS session still has a pending multi-packet result fails with SQL Server error
 3981 (`class 16`), ends the transaction server-side (`@@TRANCOUNT = 0`), and emits a
 transaction-end `ENVCHANGE`.
@@ -72,10 +74,37 @@ transaction-end `ENVCHANGE`.
 matches server `@@TRANCOUNT` even after error 3981.
 
 **Authoritative source.** Empirical measurement on live SQL Server 2025 (`17.0.4025.3`);
-`Microsoft.Data.SqlClient` (`TdsParser.cs`).
+`Microsoft.Data.SqlClient` (`TdsParser.cs` `WriteMarsHeaderData`, which writes
+`IncrementAndObtainOpenResultCount`).
 
 **Pinned by.** `mssql-tds/tests/test_mars_live.rs` +
-`live_mars_shared_transaction_visibility_and_error_3981`.
+`live_mars_shared_transaction_visibility_and_error_3981`; SqlClient's counts by
+`mssql-mock-tds/tests/sqlclient_reference.rs` +
+`sqlclient_reads_plain_typed_error_and_mars_responses`.
+
+## MS-TDS 2.2.5.4.3 / 2.2.7.4 — `INTNTYPE` columns without `fNullable`
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.5.4.3` gives `INTNTYPE` (`0x26`) values a
+length byte and says nullable values use it, while `2.2.5.4.2` returns non-nullable values with
+fixed-length types such as `INT4TYPE`. Neither section nor the `COLMETADATA` `fNullable` flag in
+`2.2.7.4` says how a client reads an `INTNTYPE` column whose `fNullable` is `0`.
+
+**What really happens.** `Microsoft.Data.SqlClient` derives each column's row encoding from
+`fNullable` and reads a non-nullable `INTNTYPE` column as its fixed-length counterpart. It then
+takes the length byte as data — an `int` value of `1` arrives as `260` — and fails on the leftover
+byte with "Internal connection fatal error. Error state: 15, Token : 0".
+
+**Resolution (what we do).** `mssql-mock-tds` sets `fNullable` on every column it describes: each
+uses a length-prefixed type and can carry `NULL`.
+
+**Authoritative source.** `Microsoft.Data.SqlClient` (`TdsParser.cs`:
+`col.TdsType = col.IsNullable ? col.MetaType.NullableType : col.MetaType.TDSType`), observed with
+`Microsoft.Data.SqlClient` 8.0.0 against `mssql-mock-tds`.
+
+**Pinned by.** `mssql-mock-tds/src/protocol.rs` + `test_select_one_result`,
+`string_column_metadata_carries_the_sql_latin1_collation`;
+`mssql-mock-tds/tests/sqlclient_reference.rs` +
+`sqlclient_reads_plain_typed_error_and_mars_responses`.
 
 ## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
 

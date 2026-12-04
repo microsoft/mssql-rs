@@ -310,6 +310,47 @@ def test_container_pool_validation_receives_sql_and_preserves_unit_results():
         assert f"/target/nextest/{profile}/junit.xml" in publish["inputs"]["testResultsFiles"]
 
 
+def test_container_sqlclient_reference_check_runs_and_reports():
+    steps = load_template("build-template-container.yml")["steps"]
+    run = next(
+        step for step in steps
+        if step.get("displayName") == "Run SqlClient reference check (mssql-mock-tds)"
+    )
+    assert run["condition"] == (
+        "and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'), "
+        "ne('${{ parameters.architecture }}', 'ARM64'))"
+    )
+    assert "bash /workspace/.pipeline/scripts/containerized-sqlclient-reference.sh" in run["script"]
+    script = (
+        _ROOT / ".pipeline" / "scripts" / "containerized-sqlclient-reference.sh"
+    ).read_text(encoding="utf-8")
+    assert "set -euo pipefail\n" in script
+    command = script[script.index("cargo nextest run"):]
+    # The test is ignored by default, so only --run-ignored with --no-tests=fail
+    # proves it ran rather than passing vacuously.
+    for argument in (
+        "--package mssql-mock-tds",
+        "--test sqlclient_reference",
+        "--run-ignored only",
+        "--no-tests=fail",
+        "--profile sqlclient-reference",
+    ):
+        assert argument in command
+    publish = next(
+        step for step in steps
+        if step.get("displayName") == "Publish SqlClient reference check results (mssql-mock-tds)"
+    )
+    assert publish["condition"] == (
+        "and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'), "
+        "ne('${{ parameters.architecture }}', 'ARM64'))"
+    )
+    assert publish["inputs"]["testResultsFiles"].endswith(
+        "/target/nextest/sqlclient-reference/junit.xml"
+    )
+    config = (_ROOT / ".config" / "nextest.toml").read_text(encoding="utf-8")
+    assert "[profile.sqlclient-reference.junit]" in config
+
+
 def test_kerberos_archive_flag_matches_bash_comparison():
     template = (_TEMPLATES / "kerberos-test-template.yml").read_text(encoding="utf-8")
     # Template expressions render booleans as True/False.
@@ -1561,8 +1602,8 @@ def test_build_template_test_overlap_parameters():
     prebuild = steps[keys.index(prebuild_key)][prebuild_key][0]
     assert prebuild["script"] == (
         "cargo llvm-cov nextest -E 'none()' --no-tests=pass --frozen --no-report "
-        "--all-targets --package mssql-tds --package mssql-rs --package mssqlodbc "
-        "--package mssql-sqlcmd --features "
+        "--all-targets --package mssql-tds --package mssql-mock-tds --package mssql-rs "
+        "--package mssqlodbc --package mssql-sqlcmd --features "
         "mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time "
         "--profile ci"
     )
@@ -1795,7 +1836,7 @@ def test_alpine_gssapi_compilation_still_runs_on_prs():
         (".pipeline/templates/build-template.yml", "cargo llvm-cov report", 2),
     ],
 )
-def test_rust_driver_is_included_in_ci_archives_and_pr_tests(
+def test_rust_driver_and_mock_are_included_in_ci_archives_and_pr_tests(
     relative_path, command, expected_count
 ):
     source = (_ROOT / relative_path).read_text(encoding="utf-8")
@@ -1803,6 +1844,7 @@ def test_rust_driver_is_included_in_ci_archives_and_pr_tests(
     assert len(commands) == expected_count
     for selected in commands:
         assert "--package mssql-tds" in selected
+        assert "--package mssql-mock-tds" in selected
         assert "--package mssql-rs" in selected
         if command == "cargo llvm-cov report":
             assert "--features" not in selected

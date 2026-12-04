@@ -18,6 +18,11 @@ const PLP_TYPE_LENGTH_MARKER: u16 = 0xFFFF;
 const MAX_BOUNDED_STRING_BYTES: u16 = 8000;
 /// DONE status flag: more result sets follow in this response.
 const DONE_MORE: u16 = 0x0001;
+/// SQL_Latin1_General_CP1_CI_AS per `MS-TDS 2.2.5.1.2`: LCID 0x0409 in the low
+/// 20 bits of a little-endian DWORD, case-, kana- and width-insensitive
+/// ColFlags (0x0D), version 0, then SortId 52. The `MS-TDS 4.4` Login Response
+/// example sends these bytes in its SQL Collation ENVCHANGE.
+pub(crate) const DEFAULT_COLLATION: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -754,10 +759,7 @@ pub fn build_login_ack_with_version(tds_version: u32, server_major_version: u8) 
 
     // New value length: 5 bytes for collation
     token_data.put_u8(5);
-
-    // Collation data: SQL_Latin1_General_CP1_CI_AS (LCID: 0x0409, flags: 0x00D001, sortId: 0x00)
-    token_data.put_u32_le(0x09040000); // LCID (little endian)
-    token_data.put_u8(0xD0); // Flags
+    token_data.put_slice(&DEFAULT_COLLATION);
 
     // Old value length: 0 (no old value)
     token_data.put_u8(0);
@@ -1184,7 +1186,11 @@ fn append_result_set(
     // Serialize each column
     for col in &response.columns {
         result.put_u32_le(0); // UserType
-        result.put_u16_le(0x0000); // Flags: not nullable, no special flags
+        // MS-TDS 2.2.5.4.2-2.2.5.4.3: SQL Server sends INTN only for nullable
+        // columns, and SqlClient reads a non-nullable INTN column as fixed-length
+        // INT4, skipping the length byte (docs/protocols/spec-ambiguities.md).
+        // Every column here accepts NULL, so all carry fNullable.
+        result.put_u16_le(0x0001);
         result.put_u8(col.data_type.tds_type_code());
         if matches!(
             col.data_type,
@@ -1212,8 +1218,8 @@ fn append_result_set(
             result.put_u8(col.data_type.max_length());
         }
 
-        // Column name (UTF-16LE)
-        let name_len = col.name.chars().count() as u8;
+        // MS-TDS 2.2.5.1 and 2.2.7.4: B_VARCHAR length counts 16-bit units.
+        let name_len = col.name.encode_utf16().count() as u8;
         result.put_u8(name_len);
         for ch in col.name.encode_utf16() {
             result.put_u16_le(ch);
@@ -1251,47 +1257,9 @@ fn append_result_set(
 
 /// Build an error response
 pub fn build_error_response(message: &str) -> BytesMut {
-    let mut response = BytesMut::new();
-
-    // Error token (0xAA)
-    response.put_u8(TokenType::Error as u8);
-
-    // Calculate token length (we'll update this)
-    let length_pos = response.len();
-    response.put_u16(0); // Placeholder for length
-
-    // Error number
-    response.put_u32_le(50000);
-
-    // State
-    response.put_u8(1);
-
-    // Class (severity)
-    response.put_u8(16);
-
-    // Message
-    response.put_u16_le(message.len() as u16);
-    for ch in message.encode_utf16() {
-        response.put_u16_le(ch);
-    }
-
-    // Server name (empty)
-    response.put_u8(0);
-
-    // Procedure name (empty)
-    response.put_u8(0);
-
-    // Line number
-    response.put_u32_le(1);
-
-    // Update the length field
-    let token_length = (response.len() - length_pos - 2) as u16;
-    let mut length_bytes = &mut response[length_pos..length_pos + 2];
-    length_bytes.put_u16(token_length);
-
-    // Add DONE token
-    response.extend_from_slice(&build_done_token(0));
-
+    let response = build_terminal_error_tokens(&crate::query_response::TerminalError::new(
+        50000, 16, message,
+    ));
     wrap_in_packet(PacketType::TabularResult, response)
 }
 
@@ -1477,9 +1445,6 @@ pub fn parse_sql_batch(data: &[u8]) -> Result<String, ProtocolError> {
         return Err(ProtocolError::Protocol("Empty SQL batch".to_string()));
     }
 
-    // Skip the ALL_HEADERS section
-    let mut offset = 0;
-
     // Read total length of ALL_HEADERS (DWORD)
     if data.len() < 4 {
         return Err(ProtocolError::Protocol(
@@ -1488,21 +1453,23 @@ pub fn parse_sql_batch(data: &[u8]) -> Result<String, ProtocolError> {
     }
 
     let all_headers_len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
-    offset += all_headers_len;
-
-    if offset > data.len() {
+    if !(4..=data.len()).contains(&all_headers_len) {
         return Err(ProtocolError::Protocol(
             "Invalid ALL_HEADERS length".to_string(),
         ));
     }
 
     // The rest is the SQL text in UTF-16LE
-    let sql_bytes = &data[offset..];
+    let sql_bytes = &data[all_headers_len..];
+    let (chunks, remainder) = sql_bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(ProtocolError::Protocol(
+            "Invalid UTF-16 in SQL batch".to_string(),
+        ));
+    }
 
     // Convert UTF-16LE to String
-    let u16_vec: Vec<u16> = sql_bytes
-        .as_chunks::<2>()
-        .0
+    let u16_vec: Vec<u16> = chunks
         .iter()
         .map(|chunk| u16::from_le_bytes(*chunk))
         .collect();
@@ -1594,15 +1561,186 @@ mod tests {
 
     #[test]
     fn test_prelogin_response() {
-        let response = build_prelogin_response();
-        assert!(response.len() >= PACKET_HEADER_SIZE);
+        // MS-TDS 2.2.6.5: option offsets and lengths are big-endian.
+        assert_eq!(
+            build_prelogin_response().as_ref(),
+            [
+                0x04, 0x01, 0x00, 0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x06, 0x01,
+                0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17, 0x00, 0x01, 0xff, 0x10, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x02, 0x00,
+            ]
+        );
+        assert_eq!(
+            build_prelogin_response_full(true, true, true, 16).as_ref(),
+            [
+                0x04, 0x01, 0x00, 0x26, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x15, 0x00, 0x06, 0x01,
+                0x00, 0x1b, 0x00, 0x01, 0x04, 0x00, 0x1c, 0x00, 0x01, 0x06, 0x00, 0x1d, 0x00, 0x01,
+                0xff, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01,
+            ]
+        );
     }
 
     #[test]
     fn test_select_one_result() {
         use crate::query_response::QueryResponse;
-        let response = build_query_result(&QueryResponse::select_one());
-        assert!(response.len() >= PACKET_HEADER_SIZE);
+        // MS-TDS 2.2.7.4, 2.2.7.20 and 2.2.7.6: metadata, row and DONE.
+        assert_eq!(
+            build_query_result(&QueryResponse::select_one()).as_ref(),
+            [
+                0x04, 0x01, 0x00, 0x27, 0x00, 0x00, 0x01, 0x00, 0x81, 0x01, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x01, 0x00, 0x26, 0x04, 0x00, 0xd1, 0x04, 0x01, 0x00, 0x00, 0x00, 0xfd, 0x00,
+                0x00, 0xc1, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ]
+        );
+    }
+
+    #[test]
+    fn column_name_length_counts_utf16_units() {
+        use crate::query_response::{ColumnDefinition, QueryResponse, SqlDataType};
+
+        // MS-TDS 2.2.7.4: column names use B_VARCHAR.
+        let response = QueryResponse::new(
+            vec![ColumnDefinition::new("\u{1f4a1}", SqlDataType::Int)],
+            Vec::new(),
+        );
+        assert_eq!(
+            build_query_result(&response).as_ref(),
+            [
+                0x04, 0x01, 0x00, 0x25, 0x00, 0x00, 0x01, 0x00, 0x81, 0x01, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x01, 0x00, 0x26, 0x04, 0x02, 0x3d, 0xd8, 0xa1, 0xdc, 0xfd, 0x00, 0x00, 0xc1,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ]
+        );
+        for (name, expected) in [
+            ("", &[0][..]),
+            ("\u{e9}", &[1, 0xe9, 0][..]),
+            ("A\u{1f4a1}", &[3, 0x41, 0, 0x3d, 0xd8, 0xa1, 0xdc][..]),
+        ] {
+            let response = QueryResponse::new(
+                vec![ColumnDefinition::new(name, SqlDataType::Int)],
+                Vec::new(),
+            );
+            let packet = build_query_result(&response);
+            assert_eq!(&packet[19..packet.len() - 13], expected);
+        }
+    }
+
+    #[test]
+    fn string_column_metadata_carries_the_sql_latin1_collation() {
+        use crate::query_response::{ColumnDefinition, QueryResponse, SqlDataType};
+
+        // MS-TDS 2.2.7.4; the collation and the "bar" name follow the MS-TDS 4.7
+        // SQL Batch Server Response, whose column is a BIGVARCHR (0xA7).
+        for (data_type, type_info) in [
+            (SqlDataType::VarCharMax, [0xa7, 0xff, 0xff]),
+            (SqlDataType::NVarChar, [0xe7, 0x40, 0x1f]),
+            (SqlDataType::NVarCharMax, [0xe7, 0xff, 0xff]),
+        ] {
+            let response =
+                QueryResponse::new(vec![ColumnDefinition::new("bar", data_type)], Vec::new());
+            let mut expected = vec![0x81, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00];
+            expected.extend(type_info);
+            expected.extend([
+                0x09, 0x04, 0xd0, 0x00, 0x34, 0x03, b'b', 0x00, b'a', 0x00, b'r', 0x00,
+            ]);
+            let packet = build_query_result(&response);
+            assert_eq!(&packet[8..8 + expected.len()], expected, "{data_type:?}");
+        }
+    }
+
+    #[test]
+    fn login_ack_and_envchanges_have_fixed_wire_bytes() {
+        // MS-TDS 2.2.7.14 and 2.2.7.9; the SQL Collation ENVCHANGE
+        // (E3 08 00 07 05 09 04 D0 00 34 00) is copied from the MS-TDS 4.4
+        // Login Response example.
+        assert_eq!(
+            build_login_ack().as_ref(),
+            [
+                0xad, 0x24, 0x00, 0x01, 0x74, 0x00, 0x00, 0x04, 0x0d, b'M', 0x00, b'o', 0x00, b'c',
+                0x00, b'k', 0x00, b'T', 0x00, b'd', 0x00, b's', 0x00, b'S', 0x00, b'e', 0x00, b'r',
+                0x00, b'v', 0x00, b'e', 0x00, b'r', 0x00, 0x10, 0x00, 0x00, 0x00, 0xe3, 0x08, 0x00,
+                0x07, 0x05, 0x09, 0x04, 0xd0, 0x00, 0x34, 0x00, 0xe3, 0x0f, 0x00, 0x01, 0x06, b'm',
+                0x00, b'a', 0x00, b's', 0x00, b't', 0x00, b'e', 0x00, b'r', 0x00, 0x00, 0xe3, 0x13,
+                0x00, 0x04, 0x04, b'4', 0x00, b'0', 0x00, b'9', 0x00, b'6', 0x00, 0x04, b'4', 0x00,
+                b'0', 0x00, b'9', 0x00, b'6', 0x00,
+            ]
+        );
+    }
+
+    #[test]
+    fn info_and_routing_have_fixed_wire_bytes() {
+        // MS-TDS 2.2.7.13 (INFO) and 2.2.7.9 (routing ENVCHANGE).
+        let info = crate::query_response::InfoMessage::new(0x0102_0304, 5, "Hi");
+        assert_eq!(
+            build_info_token(&info).as_ref(),
+            [
+                0xab, 0x12, 0x00, 0x04, 0x03, 0x02, 0x01, 0x01, 0x05, 0x02, 0x00, b'H', 0x00, b'i',
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ]
+        );
+        assert_eq!(
+            build_routing_envchange_token("srv", 1433).as_ref(),
+            [
+                0xe3, 0x10, 0x00, 0x14, 0x0b, 0x00, 0x00, 0x99, 0x05, 0x03, 0x00, b's', 0x00, b'r',
+                0x00, b'v', 0x00, 0x00, 0x00,
+            ]
+        );
+        let mut unicode = crate::query_response::InfoMessage::new(1, 5, "\u{1f4a1}");
+        unicode.server_name = "\u{1f642}".to_string();
+        unicode.proc_name = "\u{e9}".to_string();
+        unicode.line_number = 3;
+        assert_eq!(
+            build_info_token(&unicode).as_ref(),
+            [
+                0xab, 0x18, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x02, 0x00, 0x3d, 0xd8, 0xa1,
+                0xdc, 0x02, 0x3d, 0xd8, 0x42, 0xde, 0x01, 0xe9, 0x00, 0x03, 0x00, 0x00, 0x00,
+            ]
+        );
+    }
+
+    #[test]
+    fn error_response_has_little_endian_length_and_utf16_character_count() {
+        // MS-TDS 2.2.7.10 and 2.2.7.6.
+        assert_eq!(
+            build_error_response("\u{e9}\u{1f4a1}").as_ref(),
+            [
+                0x04, 0x01, 0x00, 0x2c, 0x00, 0x00, 0x01, 0x00, 0xaa, 0x14, 0x00, 0x50, 0xc3, 0x00,
+                0x00, 0x01, 0x10, 0x03, 0x00, 0xe9, 0x00, 0x3d, 0xd8, 0xa1, 0xdc, 0x00, 0x00, 0x01,
+                0x00, 0x00, 0x00, 0xfd, 0x02, 0x00, 0xc1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+            ]
+        );
+    }
+
+    #[test]
+    fn sql_batch_rejects_invalid_header_lengths_and_truncated_utf16() {
+        // MS-TDS 2.2.5.3 and 2.2.6.7.
+        for invalid in [
+            &[0x00, 0x00, 0x00, 0x00, b'S', 0x00][..],
+            &[0x03, 0x00, 0x00, 0x00, b'S', 0x00][..],
+            &[0x07, 0x00, 0x00, 0x00, b'S', 0x00][..],
+        ] {
+            assert!(matches!(
+                parse_sql_batch(invalid),
+                Err(ProtocolError::Protocol(message)) if message == "Invalid ALL_HEADERS length"
+            ));
+        }
+        assert!(matches!(
+            parse_sql_batch(&[0x04, 0x00, 0x00, 0x00, b'S', 0x00, 0xff]),
+            Err(ProtocolError::Protocol(message)) if message == "Invalid UTF-16 in SQL batch"
+        ));
+        assert!(matches!(
+            parse_sql_batch(&[0x04, 0x00, 0x00, 0x00, 0x00, 0xd8]),
+            Err(ProtocolError::Protocol(message)) if message == "Invalid UTF-16 in SQL batch"
+        ));
+        assert_eq!(
+            parse_sql_batch(&[
+                0x04, 0x00, 0x00, 0x00, b' ', 0x00, b'S', 0x00, b'E', 0x00, b'L', 0x00, b'E', 0x00,
+                b'C', 0x00, b'T', 0x00, b' ', 0x00, b'1', 0x00, b' ', 0x00,
+            ])
+            .unwrap(),
+            "SELECT 1"
+        );
     }
 
     #[test]
@@ -1948,19 +2086,17 @@ mod tests {
     #[test]
     fn test_build_leading_error_tokens_layout() {
         use crate::query_response::LeadingError;
-        let tokens = build_leading_error_tokens(&LeadingError::new(1222, 16, "lock timeout"));
-
-        // Starts with an ERROR token carrying the supplied error number.
-        assert_eq!(tokens[0], TokenType::Error as u8);
-        let number = u32::from_le_bytes([tokens[3], tokens[4], tokens[5], tokens[6]]);
-        assert_eq!(number, 1222);
-
-        // Ends with a DONE token whose status carries DONE_MORE | DONE_ERROR,
-        // signalling the batch continues after the statement-scoped error.
-        let done_pos = tokens.len() - 13;
-        assert_eq!(tokens[done_pos], TokenType::Done as u8);
-        let status = u16::from_le_bytes([tokens[done_pos + 1], tokens[done_pos + 2]]);
-        assert_eq!(status, 0x0003);
+        // MS-TDS 2.2.7.10 and 2.2.7.6: ERROR and DONE_MORE | DONE_ERROR.
+        let tokens = build_leading_error_tokens(&LeadingError::new(1222, 16, "lock \u{1f4a1}"));
+        assert_eq!(
+            tokens.as_ref(),
+            [
+                0xaa, 0x1c, 0x00, 0xc6, 0x04, 0x00, 0x00, 0x01, 0x10, 0x07, 0x00, b'l', 0x00, b'o',
+                0x00, b'c', 0x00, b'k', 0x00, b' ', 0x00, 0x3d, 0xd8, 0xa1, 0xdc, 0x00, 0x00, 0x01,
+                0x00, 0x00, 0x00, 0xfd, 0x03, 0x00, 0xc1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+            ]
+        );
     }
 
     #[test]

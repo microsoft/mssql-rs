@@ -23,6 +23,8 @@ not as a database or authentication service.
   `nvarchar(max)`, `varchar(max)`, and `varbinary(max)` values, including NULLs.
 - **Fault injection:** response delays, informational messages, errors, and
   raw data-classification tokens through the library API.
+- **MARS:** concurrent SMP sessions, flow control, cancellation, and
+  configurable frame splitting or stalls.
 - **Redirection:** plain and enhanced login routing through the library API.
 - **Test lifecycle:** concurrent connections, connection inspection, and
   shutdown signalling.
@@ -252,7 +254,7 @@ recovery.
 | Unregistered requests | Unmatched SQL batches and RPCs return an empty DONE response, not an unknown-query error. Register expected responses explicitly. |
 | RPC | Matches registered text as uppercase UTF-16LE bytes within the raw request; send uppercase SQL on this path. No general parameter decoder, stored-procedure execution, or cursor engine. |
 | Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Isolation and data changes are not enforced. |
-| Types and metadata | Only the types above are exposed; metadata is simplified, not a full SQL Server schema model. |
+| Types and metadata | Only the types above are exposed, and every column is reported as nullable; metadata is simplified, not a full SQL Server schema model. |
 | Packet sizes | Responses are not fragmented. Keep each complete response within the advertised 4096-byte packet size, including the 8-byte header and all tokens; clients such as `TdsClient` reject larger packets. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
 | Authentication | Login flows and token inspection are test aids, not credential verification. |
 | TLS redirection | CLI redirection is ignored in TLS modes; public constructors do not combine TLS with redirection. |
@@ -262,13 +264,27 @@ recovery.
 From the repository root:
 
 ```sh
-cargo nextest run --frozen -p mssql-mock-tds --lib
+cargo nextest run --frozen -p mssql-mock-tds
 cargo nextest run --frozen -p mssql-tds --test test_mock_server
+cargo nextest run --frozen -p mssql-tds --test test_mars
 ```
 
+The mock crate includes fixed-byte TDS cases and a raw SMP peer independent of
+the mock's SMP encoder/decoder; no platform-specific database driver is needed.
 TLS tests in this integration target and `test_mock_server_tls` require
 [test certificates](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/tests/test_certificates/README.md).
 No live SQL Server is needed for the mock-server tests.
+
+`tests/sqlclient_reference.rs` also runs an independent client,
+[Microsoft.Data.SqlClient](https://www.nuget.org/packages/Microsoft.Data.SqlClient),
+through plain, typed, error, and MARS scenarios. It forces SqlClient's managed
+networking, so every OS runs the same client code. The test needs the
+[.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) and NuGet
+access, so it is ignored by default; CI runs it on Linux x64 pull requests:
+
+```sh
+cargo nextest run --frozen -p mssql-mock-tds --test sqlclient_reference --run-ignored only
+```
 
 | Module | Responsibility |
 |---|---|

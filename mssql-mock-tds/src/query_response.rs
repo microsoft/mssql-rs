@@ -162,7 +162,7 @@ impl ColumnDefinition {
         Self {
             name: name.into(),
             data_type,
-            collation: [0x09, 0x04, 0xD0, 0x00, 0x34], // SQL_Latin1_General_CP1_CI_AS
+            collation: crate::protocol::DEFAULT_COLLATION,
         }
     }
 }
@@ -738,6 +738,49 @@ mod tests {
         assert_eq!(int_val.data_type(), SqlDataType::Int);
         int_val.write_to_buffer(&mut buf);
         assert_eq!(&buf[..], &[4, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn scalar_and_plp_values_have_fixed_wire_bytes() {
+        // MS-TDS 2.2.5.4.4, 2.2.5.5 and 2.2.7.20.
+        let cases: Vec<(ColumnValue, &[u8])> = vec![
+            (ColumnValue::TinyInt(255), &[1, 0xff]),
+            (ColumnValue::SmallInt(-12345), &[2, 0xc7, 0xcf]),
+            (ColumnValue::Int(0x1234_5678), &[4, 0x78, 0x56, 0x34, 0x12]),
+            (
+                ColumnValue::BigInt(0x0102_0304_0506_0708),
+                &[8, 8, 7, 6, 5, 4, 3, 2, 1],
+            ),
+            (ColumnValue::Null, &[0]),
+            (ColumnValue::NVarChar(String::new()), &[0, 0]),
+            (
+                ColumnValue::NVarChar("A\u{1f642}".to_string()),
+                &[6, 0, 0x41, 0, 0x3d, 0xd8, 0x42, 0xde],
+            ),
+            (
+                ColumnValue::NVarCharMax(Vec::new()),
+                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            (ColumnValue::NVarCharMaxNull, &[0xff; 8]),
+            (
+                ColumnValue::NVarCharMax(vec![vec![0x41, 0xd83d], vec![0xde42]]),
+                &[
+                    6, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0x41, 0, 0x3d, 0xd8, 2, 0, 0, 0, 0x42,
+                    0xde, 0, 0, 0, 0,
+                ],
+            ),
+            (
+                ColumnValue::VarBinaryMax(vec![vec![1, 2], vec![0xff]]),
+                &[
+                    3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0xff, 0, 0, 0, 0,
+                ],
+            ),
+        ];
+        for (value, expected) in cases {
+            let mut actual = BytesMut::new();
+            value.write_to_buffer(&mut actual);
+            assert_eq!(actual.as_ref(), expected, "{value:?}");
+        }
     }
 
     #[test]

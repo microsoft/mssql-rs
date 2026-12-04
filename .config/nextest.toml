@@ -18,6 +18,11 @@ slow-timeout = { period = "120s", terminate-after = 3 }
 [profile.miri-odbc.junit]
 path = "junit.xml"
 
+# mssql-mock-tds's ignored Microsoft.Data.SqlClient check reports to its own
+# JUnit file, which keeps the ci report intact.
+[profile.sqlclient-reference.junit]
+path = "junit.xml"
+
 # Test groups for tests that need to run sequentially
 # TLS tests have race conditions with macOS Security.framework when creating
 # PKCS12 identities in parallel, so they must run one at a time.
@@ -31,6 +36,12 @@ test-group = "tls-tests"
 [[profile.ci.overrides]]
 filter = "test(mock_server_tls_tests::)"
 test-group = "tls-tests"
+
+# Restores and builds a .NET client before running it. Default overrides apply
+# to every profile; binary() predicates fail in workspaces without the mock.
+[[profile.default.overrides]]
+filter = "test(=sqlclient_reads_plain_typed_error_and_mars_responses)"
+slow-timeout = { period = "60s", terminate-after = 10 }
 
 # Compile fixtures rebuild dependencies on cold runners.
 [[profile.ci.overrides]]

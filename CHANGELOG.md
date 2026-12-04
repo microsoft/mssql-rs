@@ -235,6 +235,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   answered once, after its last packet. Before, each packet was answered as
   its own batch (AB#50015).
 
+- `mssql-mock-tds`: responses now decode in `Microsoft.Data.SqlClient`. The
+  login SQL collation ENVCHANGE carries `SQL_Latin1_General_CP1_CI_AS`
+  (`09 04 D0 00 34`), and result columns are marked nullable, as SQL Server
+  marks `INTN` columns. Before, SqlClient rejected the login collation and
+  read each integer's length byte as data. The mock's own error responses,
+  such as for an unparsable batch, now use a little-endian ERROR token length
+  and end with DONE_ERROR. Message and column-name lengths count UTF-16 code
+  units, and a SQL batch whose text has an odd byte count is rejected instead
+  of truncated.
+
 - `mssql-tds`: a parallel TCP connect now aborts its remaining attempts when it is cancelled
   or the login deadline expires. Before, those attempts kept their sockets
   open until the OS connect timeout (AB#49293).
