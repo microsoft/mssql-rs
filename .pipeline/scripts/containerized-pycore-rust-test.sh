@@ -34,7 +34,7 @@ cargo llvm-cov nextest --frozen --test pool_sql -E 'test(live_)' \
   --run-ignored only --profile pool-sql --no-fail-fast --no-report
 
 echo '==> Running SQL-auth pool-key contracts with coverage...'
-"$PYO3_PYTHON" /workspace/.pipeline/scripts/run-sql-pool-keys.py --llvm-cov
+"$PYO3_PYTHON" /workspace/.pipeline/scripts/run-sql-pool-keys.py --llvm-cov --parser-only
 
 echo '==> Generating mssql-py-core Rust coverage report...'
 # Scope to mssql-py-core's own sources: the mssql-tds path dependency is covered

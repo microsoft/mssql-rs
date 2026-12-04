@@ -14,6 +14,9 @@ steps:
 # Linux runs on the self-hosted Azure Linux pool. The comparison itself runs in
 # the Ubuntu build container, which provides Rust, apt and dpkg-deb.
 - ${{ if eq(parameters.osType, 'Linux') }}:
+  - template: generate-sql-password-template.yml
+    parameters:
+      osType: Linux
   - task: DockerInstaller@0
     inputs:
       dockerVersion: '29.0.0'
@@ -130,6 +133,9 @@ steps:
     displayName: Compare native JSON results (Linux, no skips)
     env:
       ODBC_TEST_PWD: $(SQL_PASSWORD)
+      ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
+        CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
+        CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
 
 - ${{ if eq(parameters.osType, 'MacOS') }}:
   - bash: bash .pipeline/scripts/run-native-json-parity-unix.sh

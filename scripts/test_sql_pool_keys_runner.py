@@ -79,6 +79,17 @@ def test_runner_llvm_cov_mode_reuses_instrumented_build(configured_runner, monke
     assert calls[-1][calls[-1].index("--profile") + 1] == "pool-key"
 
 
+def test_runner_parser_only_selects_ignored_parser_contract(configured_runner, monkeypatch):
+    calls = []
+    monkeypatch.setattr(runner.subprocess, "run", lambda args, **kw: calls.append(args))
+    runner.main(["--llvm-cov", "--parser-only"])
+    args = calls[-1]
+    assert args[args.index("--run-ignored") + 1] == "only"
+    assert args[args.index("-E") + 1] == (
+        "test(connection_key::tests::python_parser_builds_compatible_keys)"
+    )
+
+
 @pytest.mark.parametrize(
     ("existing_lock", "failing_command"),
     [
@@ -220,8 +231,10 @@ def test_key_contracts_run_in_existing_build_jobs_on_pr_and_ci():
     script = (ROOT / ".pipeline" / "scripts" / "containerized-pycore-rust-test.sh").read_text(
         encoding="utf-8"
     )
-    assert "run-sql-pool-keys.py --llvm-cov" in script
-    assert script.index("run-sql-pool-keys.py --llvm-cov") < script.index("cargo llvm-cov report")
+    assert "run-sql-pool-keys.py --llvm-cov --parser-only" in script
+    assert script.index("run-sql-pool-keys.py --llvm-cov --parser-only") < script.index(
+        "cargo llvm-cov report"
+    )
 
     for publications in (steps, container):
         publication = next(

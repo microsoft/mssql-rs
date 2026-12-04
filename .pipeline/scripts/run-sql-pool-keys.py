@@ -17,6 +17,7 @@ TEST_FILTER = (
     "test(async_connection::tests::) | test(odbc_auth::)) "
     "& not test(emit_process_key_digest)"
 )
+PARSER_FILTER = "test(connection_key::tests::python_parser_builds_compatible_keys)"
 
 
 def main(argv=()):
@@ -25,6 +26,11 @@ def main(argv=()):
         "--llvm-cov",
         action="store_true",
         help="run under cargo llvm-cov to reuse an instrumented build and add coverage",
+    )
+    parser.add_argument(
+        "--parser-only",
+        action="store_true",
+        help="run only the ignored consumer-parser contract",
     )
     args = parser.parse_args(argv)
 
@@ -81,9 +87,9 @@ def main(argv=()):
             "--profile",
             "pool-key",
             "--run-ignored",
-            "all",
+            "only" if args.parser_only else "all",
             "-E",
-            TEST_FILTER,
+            PARSER_FILTER if args.parser_only else TEST_FILTER,
             "--no-fail-fast",
         ],
         cwd=ROOT,

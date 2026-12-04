@@ -500,6 +500,10 @@ steps:
       /workspace/.pipeline/scripts/containerized-pycore-rust-test.sh --pool-key-only
   displayName: Run SQL-auth pool-key contracts (mssql-py-core)
   condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), ne('${{ parameters.architecture }}', 'ARM64'))
+  env:
+    ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
+      CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
+      CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
 
 - task: PublishTestResults@2
   condition: and(succeededOrFailed(), ne('${{ parameters.architecture }}', 'ARM64'))

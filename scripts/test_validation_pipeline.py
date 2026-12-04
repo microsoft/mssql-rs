@@ -2369,6 +2369,17 @@ def test_macos_builds_set_a_supported_deployment_target():
     assert "${MACOSX_DEPLOYMENT_TARGET:-10.15}" in build["script"]
 
 
+def test_linux_native_json_parity_generates_password_before_starting_sql():
+    steps = load_template("native-json-parity-unix-template.yml")["steps"]
+    group = next(step for step in steps if "${{ if eq(parameters.osType, 'Linux') }}" in step)
+    linux = group["${{ if eq(parameters.osType, 'Linux') }}"]
+    generate = next(step for step in linux if step.get("template") == "generate-sql-password-template.yml")
+    setup = next(step for step in linux if step.get("displayName") == "Setup SQL Server in Docker")
+    assert generate["parameters"]["osType"] == "Linux"
+    assert linux.index(generate) < linux.index(setup)
+    assert setup["env"]["SQL_PASSWORD"] == "$(SQL_PASSWORD)"
+
+
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
 @pytest.mark.parametrize(
     ("deployment_target", "expected"),

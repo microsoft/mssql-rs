@@ -185,23 +185,34 @@ def wrapper_steps(value):
 
 
 @pytest.mark.parametrize(
-    ("template", "count", "shared"),
+    ("template", "count", "shared", "non_pr"),
     [
-        ("build-template-container.yml", 11, {"Build in Container", "Build JavaScript bindings"}),
-        ("build-template-alpine.yml", 1, {"Rust Alpine container build"}),
-        ("test-mssql-python-odbc-template.yml", 1, {"Build mssql-odbc driver"}),
-        ("validation-stages.yml", 1, set()),
+        (
+            "build-template-container.yml", 12,
+            {"Build in Container", "Build JavaScript bindings"},
+            {"Run SQL-auth pool-key contracts (mssql-py-core)"},
+        ),
+        ("build-template-alpine.yml", 1, {"Rust Alpine container build"}, set()),
+        ("test-mssql-python-odbc-template.yml", 1, {"Build mssql-odbc driver"}, set()),
+        ("validation-stages.yml", 1, set(), set()),
+        (
+            "native-json-parity-unix-template.yml", 1, set(),
+            {"Compare native JSON results (Linux, no skips)"},
+        ),
     ],
 )
-def test_pr_capable_callers_do_not_receive_feed_credentials(template, count, shared):
+def test_pr_capable_callers_do_not_receive_feed_credentials(template, count, shared, non_pr):
     steps = list(wrapper_steps(load_template(template)))
     assert len(steps) == count
     assert {step["displayName"] for step in steps} >= shared
+    assert {step["displayName"] for step in steps} >= non_pr
     for step in steps:
         env = step.get("env", {})
         assert not any(name in env for name in (*_TOKENS, *_PROVIDERS))
-        if step["displayName"] in shared:
+        if step["displayName"] in shared | non_pr:
             assert env[_NON_PR_ENV] == {name: f"$({name})" for name in _TOKENS}
+            if step["displayName"] in non_pr and "condition" in step:
+                assert "ne(variables['Build.Reason'], 'PullRequest')" in step["condition"]
         else:
             assert "eq(variables['Build.Reason'], 'PullRequest')" in step["condition"]
             assert _NON_PR_ENV not in env
