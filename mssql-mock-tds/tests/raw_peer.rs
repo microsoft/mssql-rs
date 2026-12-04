@@ -376,7 +376,7 @@ async fn raw_peer_protocol_errors_close_the_transport() {
         (frame(8, 99, 1, 4, &[]), "SMP DATA for unknown SID 99"),
         (
             [frame(1, 1, 0, 4, &[]), frame(8, 1, 2, 4, &[])].concat(),
-            "SMP DATA SEQNUM error on SID 1: expected 1 (wndw 4), got 2",
+            "SMP DATA SEQNUM error on SID 1: expected 1, got 2",
         ),
         (
             [frame(1, 1, 0, 4, &[]), frame(2, 1, 0, 3, &[])].concat(),
