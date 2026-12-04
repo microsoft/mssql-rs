@@ -193,8 +193,11 @@ and pass your factory to `cfg.authentication(AuthMethod::entra_token_factory(fac
 `Client::connect` calls `create_token` only after receiving a FedAuthInfo
 challenge, passing the server's SPN and STS URL. Check the SPN against your
 expected audience, and validate the STS URL if your credential implementation
-uses it, before acquiring a token. Return an error to abort login without sending
-a token, or return the JWT as UTF-16LE bytes without a BOM. The driver does not
+uses it, before acquiring a token. Return `TdsError::UsageError` to reject the
+challenge without sending a token or retrying login. A transient error such as
+`TdsError::ConnectionError` may cause a retry and another factory call, subject
+to `connect_retry_count` and the login deadline. On success, return the JWT as
+UTF-16LE bytes without a BOM. The driver does not
 require a credential SDK. Keep TLS certificate validation enabled in production.
 
 ### Connection timeouts and retries
