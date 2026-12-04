@@ -26,7 +26,7 @@ use crate::connection::execution_context::ExecutionContext;
 use crate::connection::session_recovery::{RecoveryContext, SessionRecoveryData};
 use crate::connection::tds_client::{
     BufferedRowPoll, CursorColumn, CursorPoll, ExecuteOptions, PlpChunk, PreparedStatement,
-    ResultSet, StatementId, StatementResult, StreamedParamStatus, TdsClient,
+    ResultSet, StatementId, StatementResult, StreamedParamStatus, TdsClient, reconnect_with_policy,
 };
 use crate::connection::transport::any_transport::AnyTransport;
 use crate::connection::transport::network_transport::{NetworkTransport, SmpTransportTemplate};
@@ -34,7 +34,6 @@ use crate::connection::transport::smp::{
     INITIAL_SMP_WINDOW, MAX_GROWN_SMP_RECV_WINDOW, MAX_SMP_RECV_WINDOW, SmpMultiplexer,
     SmpRecvWindow,
 };
-use crate::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use crate::core::{CancelHandle, TdsResult, Version};
 use crate::datatypes::column_values::ColumnValues;
 use crate::datatypes::row_writer::RowWriter;
@@ -362,6 +361,39 @@ impl Drop for ResetCarrierGuard {
             );
             self.mars.mark_unrecoverable();
         }
+    }
+}
+
+/// Holds a MARS connection in `Recovering` for one recovery attempt.
+///
+/// Unless the recovery is settled, dropping the guard (failure, cancellation,
+/// or the recovering future being dropped) returns the connection to
+/// `BrokenIdle` at the same generation and wakes the requests waiting on it,
+/// so a later request recovers again. A connection closed meanwhile stays
+/// closed.
+struct RecoveringGuard<'a> {
+    mars: &'a MarsConnection,
+    generation: u64,
+    settled: bool,
+}
+
+impl Drop for RecoveringGuard<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        {
+            let mut lc = self.mars.lifecycle.lock();
+            if matches!(
+                *lc,
+                ConnectionLifecycleState::Recovering { generation } if generation == self.generation
+            ) {
+                *lc = ConnectionLifecycleState::BrokenIdle {
+                    generation: self.generation,
+                };
+            }
+        }
+        self.mars.reset_notify.notify_waiters();
     }
 }
 
@@ -761,6 +793,27 @@ impl MarsConnection {
     /// eligible for recovery is not reported dead, matching non-MARS `TdsClient`.
     pub(crate) fn is_dead(&self) -> bool {
         self.lifecycle.generation() == 0
+    }
+
+    /// Aborts the physical transport as a network failure would.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn abort_transport(&self) {
+        let mux = Arc::clone(
+            &self
+                .multiplexer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        mux.abort();
+    }
+
+    /// Whether the connection broke while idle and waits for a request to recover it.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn awaits_recovery(&self) -> bool {
+        matches!(
+            *self.lifecycle.lock(),
+            ConnectionLifecycleState::BrokenIdle { .. }
+        )
     }
 
     pub(crate) fn current_generation(&self) -> u64 {
@@ -1173,7 +1226,7 @@ impl MarsConnection {
                 Step::NeedsRecovery(broken_gen) => {
                     let new_gen = Box::pin(self.recover_from_broken_idle(
                         broken_gen,
-                        timeout_sec,
+                        deadline,
                         cancel_handle,
                     ))
                     .await?;
@@ -1187,16 +1240,23 @@ impl MarsConnection {
         }
     }
 
-    /// Performs idle `SessionRecovery` serialized under `reconnect_mutex`.
+    /// Performs idle `SessionRecovery` serialized under `reconnect_mutex`, with
+    /// the plain connection's retry policy ([`reconnect_with_policy`]) within
+    /// what is left before the admitting command's `deadline` (the connect
+    /// timeout when it has none).
+    ///
+    /// As on a plain connection, a recovery that fails, is cancelled, or is
+    /// dropped leaves the connection for a later request to recover again; only
+    /// a session that cannot be recovered retires it.
     async fn recover_from_broken_idle(
         self: &Arc<Self>,
         expected_gen: u64,
-        timeout_sec: Option<u32>,
+        deadline: Option<tokio::time::Instant>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<u64> {
         let _guard = bounded_wait(
             self.reconnect_mutex.lock(),
-            command_deadline(timeout_sec),
+            deadline,
             cancel_handle,
             "waiting for MARS connection recovery",
         )
@@ -1221,8 +1281,13 @@ impl MarsConnection {
                 }
             }
         }
+        let mut recovering = RecoveringGuard {
+            mars: self,
+            generation: expected_gen,
+            settled: false,
+        };
 
-        let (client_context, snapshot, timeout_budget) = {
+        let (client_context, snapshot) = {
             let rec = self
                 .shared_recovery
                 .lock()
@@ -1246,108 +1311,120 @@ impl MarsConnection {
                 Some(&env.language),
                 Some(env.database_collation),
             );
-            let budget_secs = timeout_sec
-                .filter(|&s| s > 0)
-                .unwrap_or(ctx.connect_timeout)
-                .max(1);
-            (ctx, snapshot, Duration::from_secs(u64::from(budget_secs)))
+            (ctx, snapshot)
         };
+        let timeout = deadline.map_or(
+            Duration::from_secs(u64::from(client_context.connect_timeout)),
+            |at| at.saturating_duration_since(tokio::time::Instant::now()),
+        );
 
-        let result = Box::pin(self.perform_mars_reconnect(
-            client_context,
-            *snapshot,
-            timeout_budget,
+        let reconnected = Box::pin(self.perform_mars_reconnect(
+            &client_context,
+            &snapshot,
+            timeout,
             cancel_handle,
         ))
         .await;
-
-        match result {
-            Ok((new_mux, new_template, new_settings, new_tokens)) => {
-                {
-                    let mut rec = self
-                        .shared_recovery
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if let Err(err) = rec.validate_reconnection(&new_settings) {
-                        drop(rec);
-                        new_mux.abort();
-                        self.mark_unrecoverable();
-                        return Err(err);
-                    }
-                    rec.recovery_count = rec.recovery_count.saturating_add(1);
-                    if let Some(ack) = new_settings
-                        .session_recovery_initial_state()
-                        .map(|s| s.to_vec())
-                    {
-                        rec.session_state_table.apply_feature_ack_to_delta(&ack);
-                    }
-                    for tok in &new_tokens {
-                        let _ = rec.process_session_state(tok);
-                    }
-                }
-
-                // Clear stale sessions and prepared handles, install fresh multiplexer.
-                self.session_cache
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clear();
-                self.spare_settings
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clear();
-                self.shared_prepared
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clear_for_reset_or_reconnect();
-                {
-                    let mut env = self
-                        .shared_env
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    env.database = new_settings.database.clone();
-                    env.language = new_settings.language.clone();
-                    env.char_set = new_settings.char_set.clone();
-                    env.database_collation = new_settings.database_collation;
-                    env.database_change_count = env.database_change_count.wrapping_add(1);
-                    env.env_state_uncertain = false;
-                }
-                *self
-                    .negotiated_template
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) =
-                    Self::clone_negotiated_settings(&new_settings);
-                *self.template.lock().unwrap_or_else(PoisonError::into_inner) = new_template;
-                Self::install_failure_hook(self, &new_mux);
-                *self
-                    .multiplexer
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = new_mux;
-
-                let new_gen = expected_gen.wrapping_add(1).max(1);
-                {
-                    let mut lc = self.lifecycle.lock();
-                    *lc = ConnectionLifecycleState::Live {
-                        active_requests: 0,
-                        reset: ResetPhase::Idle,
-                        generation: new_gen,
-                    };
-                }
-                self.reset_notify.notify_waiters();
-                info!(new_gen, "MARS idle session recovery succeeded");
-                Ok(new_gen)
+        let (new_mux, new_template, new_settings, new_tokens) = match reconnected {
+            Ok(parts) => parts,
+            Err(err @ Error::SessionNotRecoverable(_)) => {
+                warn!(%err, "MARS session cannot be recovered; marking connection unrecoverable");
+                self.mark_unrecoverable();
+                return Err(err);
             }
             Err(err) => {
-                warn!(%err, "MARS idle session recovery failed; marking connection unrecoverable");
-                self.mark_unrecoverable();
-                Err(err)
+                warn!(%err, "MARS idle session recovery failed");
+                return Err(err);
+            }
+        };
+        {
+            let mut rec = self
+                .shared_recovery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let adopted = rec
+                .validate_reconnection(&new_settings)
+                .and_then(|()| rec.adopt_reconnection(&new_settings, &new_tokens));
+            if let Err(err) = adopted {
+                drop(rec);
+                warn!(%err, "MARS idle session recovery failed");
+                new_mux.abort();
+                return Err(err);
             }
         }
+
+        // Clear stale sessions and prepared handles, install fresh multiplexer.
+        self.session_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.spare_settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.shared_prepared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear_for_reset_or_reconnect();
+        {
+            let mut env = self
+                .shared_env
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            env.database = new_settings.database.clone();
+            env.language = new_settings.language.clone();
+            env.char_set = new_settings.char_set.clone();
+            env.database_collation = new_settings.database_collation;
+            env.database_change_count = env.database_change_count.wrapping_add(1);
+            env.env_state_uncertain = false;
+        }
+        *self
+            .negotiated_template
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Self::clone_negotiated_settings(&new_settings);
+        *self.template.lock().unwrap_or_else(PoisonError::into_inner) = new_template;
+        Self::install_failure_hook(self, &new_mux);
+        *self
+            .multiplexer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::clone(&new_mux);
+
+        let new_gen = expected_gen.wrapping_add(1).max(1);
+        // A close while the login ran must not be undone.
+        let live = {
+            let mut lc = self.lifecycle.lock();
+            let recovering_now = matches!(
+                *lc,
+                ConnectionLifecycleState::Recovering { generation } if generation == expected_gen
+            );
+            if recovering_now {
+                *lc = ConnectionLifecycleState::Live {
+                    active_requests: 0,
+                    reset: ResetPhase::Idle,
+                    generation: new_gen,
+                };
+            }
+            recovering_now
+        };
+        if !live {
+            new_mux.abort();
+            return Err(Error::ConnectionClosed(
+                "MARS connection was closed during recovery".to_string(),
+            ));
+        }
+        recovering.settled = true;
+        self.reset_notify.notify_waiters();
+        info!(new_gen, "MARS idle session recovery succeeded");
+        Ok(new_gen)
     }
 
+    /// Logs in again under [`reconnect_with_policy`] and starts the new
+    /// connection's `[MC-SMP]` multiplexer.
     async fn perform_mars_reconnect(
         &self,
-        client_context: ClientContext,
-        snapshot: SessionRecoveryData,
+        client_context: &ClientContext,
+        snapshot: &SessionRecoveryData,
         timeout: Duration,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<(
@@ -1356,87 +1433,27 @@ impl MarsConnection {
         NegotiatedSettings,
         Vec<SessionStateToken>,
     )> {
-        let deadline = std::time::Instant::now() + timeout;
-        let retry_count = client_context.connect_retry_count.max(1);
-        let retry_interval = Duration::from_secs(u64::from(client_context.connect_retry_interval));
-        let transport_context = client_context.transport_context.clone();
-        let mut last_error: Option<Error> = None;
-
-        for attempt in 0..retry_count {
-            if attempt > 0 {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining < retry_interval {
-                    break;
-                }
-                CancelHandle::run_until_cancelled(cancel_handle, async {
-                    tokio::time::sleep(retry_interval).await;
-                    Ok(())
-                })
-                .await?;
-            }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-
-            let mut attempt_ctx = client_context.clone();
-            attempt_ctx.connect_timeout = attempt_ctx
-                .connect_timeout
-                .min(remaining.as_secs().max(1) as u32);
-
-            let fut = TdsConnectionProvider::connect_with_transport_context(
-                &attempt_ctx,
-                &transport_context,
-                Some(Box::new(snapshot.clone())),
-                None,
-            );
-            let res = CancelHandle::run_until_cancelled(cancel_handle, async {
-                tokio::time::timeout(remaining, fut)
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(Error::TimeoutError(TimeoutErrorType::String(
-                            "MARS reconnection attempt timed out".to_string(),
-                        )))
-                    })
-            })
-            .await;
-
-            match res {
-                Ok((mut transport, negotiated_settings, _exec, _info, session_tokens)) => {
-                    if !negotiated_settings.session_settings.mars_enabled {
-                        return Err(Error::SessionNotRecoverable(
-                            "Server declined MARS during session recovery".to_string(),
-                        ));
-                    }
-                    let net = transport.as_network_mut().ok_or_else(|| {
-                        Error::ImplementationError(
-                            "MARS recovery requires NetworkTransport".to_string(),
-                        )
-                    })?;
-                    let template = net.smp_transport_template();
-                    let raw = net.take_raw_stream()?;
-                    let mux = SmpMultiplexer::start(
-                        raw,
-                        mars_recv_window(
-                            template.packet_size,
-                            negotiated_settings.login_ack_server_version,
-                        ),
-                    );
-                    return Ok((mux, template, negotiated_settings, session_tokens));
-                }
-                Err(Error::OperationCancelledError(msg)) => {
-                    return Err(Error::OperationCancelledError(msg));
-                }
-                Err(err) => {
-                    debug!(attempt, %err, "MARS reconnect attempt failed");
-                    last_error = Some(err);
-                }
-            }
+        let (mut transport, negotiated_settings, _exec, _info, session_tokens) =
+            reconnect_with_policy(client_context, snapshot, timeout, cancel_handle).await?;
+        if !negotiated_settings.session_settings.mars_enabled {
+            transport.abort_transport();
+            return Err(Error::SessionNotRecoverable(
+                "Server declined MARS during session recovery".to_string(),
+            ));
         }
-
-        Err(last_error.unwrap_or_else(|| {
-            Error::ConnectionClosed("MARS session recovery exhausted retry budget".to_string())
-        }))
+        let net = transport.as_network_mut().ok_or_else(|| {
+            Error::ImplementationError("MARS recovery requires NetworkTransport".to_string())
+        })?;
+        let template = net.smp_transport_template();
+        let raw = net.take_raw_stream()?;
+        let mux = SmpMultiplexer::start(
+            raw,
+            mars_recv_window(
+                template.packet_size,
+                negotiated_settings.login_ack_server_version,
+            ),
+        );
+        Ok((mux, template, negotiated_settings, session_tokens))
     }
 
     /// Settles the session of a request dropped before it finished. Only a

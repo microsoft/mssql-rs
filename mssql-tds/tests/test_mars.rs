@@ -1512,6 +1512,176 @@ async fn mock_mars_environment_resync_discards_an_answer_made_stale_meanwhile() 
     let _ = server_handle.await;
 }
 
+/// What one login does with a [`ScriptedCredential`].
+#[derive(Clone, Copy)]
+enum LoginStep {
+    Fail(fn() -> Error),
+    /// Waits forever, after waking `ScriptedCredential::blocked`.
+    Block,
+}
+
+/// Token credential whose logins follow `script` (the first login is the
+/// connection's own); logins past its end succeed.
+#[derive(Clone)]
+struct ScriptedCredential {
+    logins: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    script: std::sync::Arc<Vec<Option<LoginStep>>>,
+    blocked: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl mssql_tds::connection::client_context::EntraIdTokenFactory for ScriptedCredential {
+    async fn create_token(
+        &self,
+        _spn: String,
+        _sts_url: String,
+        _auth_method: mssql_tds::connection::client_context::TdsAuthenticationMethod,
+    ) -> mssql_tds::core::TdsResult<Vec<u8>> {
+        let login = self
+            .logins
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.script.get(login).copied().flatten() {
+            None => Ok("token".encode_utf16().flat_map(u16::to_le_bytes).collect()),
+            Some(LoginStep::Fail(error)) => Err(error()),
+            Some(LoginStep::Block) => {
+                self.blocked.notify_one();
+                std::future::pending().await
+            }
+        }
+    }
+}
+
+/// MARS session recovery runs the plain connection's retry policy: transient
+/// login failures are retried within `connect_retry_count`, while cancellation
+/// and other failures end the recovery at once. A recovery that did not
+/// succeed, including one whose future was dropped, leaves the connection for
+/// the next request to recover.
+#[tokio::test]
+async fn mock_mars_recovery_follows_the_plain_reconnect_policy() {
+    use mssql_tds::connection::client_context::TdsAuthenticationMethod;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Interrupt {
+        None,
+        Cancel,
+        Drop,
+    }
+    fn transient() -> Error {
+        Error::ConnectionError("transient login failure".into())
+    }
+    fn permanent() -> Error {
+        Error::UsageError("credential rejected".into())
+    }
+    fn token_cancelled() -> Error {
+        Error::TokenAcquisitionCancelled
+    }
+    let cases: [(LoginStep, u32, Interrupt, &str); 6] = [
+        (LoginStep::Fail(transient), 3, Interrupt::None, "retried"),
+        (LoginStep::Fail(transient), 1, Interrupt::None, "exhausted"),
+        (
+            LoginStep::Fail(token_cancelled),
+            3,
+            Interrupt::None,
+            "token cancelled",
+        ),
+        (
+            LoginStep::Fail(permanent),
+            3,
+            Interrupt::None,
+            "not transient",
+        ),
+        (LoginStep::Block, 3, Interrupt::Cancel, "command cancelled"),
+        (LoginStep::Block, 3, Interrupt::Drop, "dropped"),
+    ];
+    for (step, retry_count, interrupt, case) in cases {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        registry.lock().await.set_session_recovery(true);
+        let logins = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let blocked = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut ctx = mars_context(addr);
+        ctx.connect_retry_count = retry_count;
+        ctx.connect_retry_interval = 0;
+        ctx.tds_authentication_method = TdsAuthenticationMethod::ActiveDirectoryTokenCredential;
+        ctx.auth_method_map.insert(
+            TdsAuthenticationMethod::ActiveDirectoryTokenCredential,
+            Box::new(ScriptedCredential {
+                logins: logins.clone(),
+                script: std::sync::Arc::new(vec![None, Some(step)]),
+                blocked: blocked.clone(),
+            }),
+        );
+        let mut client = connect_client(ctx, addr).await.expect("MARS connect");
+        assert!(client.is_session_recovery_enabled(), "{case}");
+        client.abort_mars_transport();
+        assert!(client.mars_awaits_recovery(), "{case}");
+
+        let handle = client.mars_handle().unwrap();
+        let cancel = CancelHandle::new();
+        let first: Option<Result<(), Error>> = match interrupt {
+            Interrupt::None => Some(handle.acquire_session(true, None, None).await.map(drop)),
+            Interrupt::Cancel => {
+                let (result, ()) =
+                    tokio::join!(handle.acquire_session(true, None, Some(&cancel)), async {
+                        blocked.notified().await;
+                        cancel.cancel();
+                    });
+                Some(result.map(drop))
+            }
+            Interrupt::Drop => {
+                tokio::select! {
+                    result = handle.acquire_session(true, None, None) => {
+                        panic!("{case}: recovery finished: {:?}", result.map(drop));
+                    }
+                    () = blocked.notified() => None,
+                }
+            }
+        };
+        match (case, &first) {
+            ("retried", Some(Ok(()))) => {}
+            ("exhausted", Some(Err(Error::SessionRecoveryFailed { attempts: 1, .. })))
+            | ("token cancelled", Some(Err(Error::TokenAcquisitionCancelled)))
+            | ("not transient", Some(Err(Error::UsageError(_))))
+            | ("command cancelled", Some(Err(Error::OperationCancelledError(_))))
+            | ("dropped", None) => {
+                assert!(client.mars_awaits_recovery(), "{case}");
+                let mut lease = handle
+                    .acquire_session(true, None, None)
+                    .await
+                    .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                lease.execute("SELECT 1".to_string(), ()).await.unwrap();
+                lease.close_query().await.unwrap();
+            }
+            (_, first) => panic!("{case}: unexpected first recovery {first:?}"),
+        }
+        assert!(!client.mars_awaits_recovery(), "{case}");
+        assert_eq!(client.connection_recovery_count(), 1, "{case}");
+        // The connection's own login, the scripted attempt, and the one that recovered.
+        assert_eq!(
+            logins.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "{case}"
+        );
+        let recovery_logins = {
+            let store = store.lock().await;
+            store
+                .all()
+                .keys()
+                .filter(|&&id| {
+                    store
+                        .login_details(id)
+                        .is_some_and(|login| login.recovery_login)
+                })
+                .count()
+        };
+        assert_eq!(recovery_logins, 2, "{case}");
+
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+    }
+}
+
 #[tokio::test]
 async fn mock_mars_reset_connection_gates_sibling_until_ack() {
     let carrier_delay = Duration::from_millis(300);

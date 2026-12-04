@@ -199,6 +199,28 @@ impl RecoveryContext {
         }
         Ok(())
     }
+
+    /// Adopts a validated recovery login's session state, for the plain and
+    /// MARS recovery paths alike, and counts the recovery.
+    ///
+    /// Mirrors msodbcsql's recovery-login handling (`ReadUpdatedSessionState`,
+    /// sequence 0): the FEATUREEXTACK payload replaces the current (delta)
+    /// table, then the login's SESSIONSTATE tokens apply on top. The initial
+    /// baseline is untouched; both blocks serialize on the next reconnect.
+    pub(crate) fn adopt_reconnection(
+        &mut self,
+        settings: &crate::handler::handler_factory::NegotiatedSettings,
+        session_state_tokens: &[SessionStateToken],
+    ) -> TdsResult<()> {
+        if let Some(ack) = settings.session_recovery_initial_state() {
+            self.session_state_table.apply_feature_ack_to_delta(ack);
+        }
+        for token in session_state_tokens {
+            self.process_session_state(token)?;
+        }
+        self.recovery_count = self.recovery_count.saturating_add(1);
+        Ok(())
+    }
 }
 
 /// A single session state entry tracked by the server.
