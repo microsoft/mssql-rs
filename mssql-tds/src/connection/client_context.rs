@@ -274,6 +274,14 @@ pub struct ClientContext {
     /// Default: 10 seconds per SQL Server client defaults.
     /// Note: Not yet implemented internally - this field is reserved for future use.
     pub connect_retry_interval: u32,
+    /// Least time between live socket probes in the pre-request recovery
+    /// check, counted from the last probe, login or recovery. Zero (the
+    /// default) probes before every request. Inside the interval an unobserved
+    /// server close is not detected first: that request fails with a
+    /// connection error, the connection is marked dead, and recovery happens
+    /// only if the caller sends another request on it instead of discarding
+    /// it. mssql-odbc sets 5 ms, msodbcsql's `CHECK_CONNECTION_INTERVAL`.
+    pub liveness_check_interval: std::time::Duration,
     /// Connection timeout in seconds.
     ///
     /// Bounds each individual TCP-connect attempt (the network reach), not the
@@ -575,6 +583,7 @@ impl ClientContext {
             change_password: "".to_string(),
             connect_retry_count: 1,
             connect_retry_interval: 10,
+            liveness_check_interval: std::time::Duration::ZERO,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT_SECS,
             login_timeout: None,
             database: "".to_string(),
@@ -643,6 +652,7 @@ impl ClientContext {
             change_password: "".to_string(),
             connect_retry_count: 1,
             connect_retry_interval: 10,
+            liveness_check_interval: std::time::Duration::ZERO,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT_SECS,
             login_timeout: None,
             database: "".to_string(),
@@ -971,6 +981,7 @@ impl Clone for ClientContext {
             change_password: self.change_password.clone(),
             connect_retry_count: self.connect_retry_count,
             connect_retry_interval: self.connect_retry_interval,
+            liveness_check_interval: self.liveness_check_interval,
             connect_timeout: self.connect_timeout,
             login_timeout: self.login_timeout,
             database: self.database.clone(),
