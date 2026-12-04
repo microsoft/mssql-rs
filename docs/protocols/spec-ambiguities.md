@@ -147,8 +147,8 @@ four packets per round trip: a 4 MiB MARS result ran at 57 MiB/s against 747 MiB
 on the same connection path. Advertising a larger initial `WNDW` (and therefore a larger
 `HighWaterForRecv` thereafter) works on SQL Server 2017 (`14.x`), 2019, 2022 and 2025 (Linux
 containers): the server streams up to the advertised credit with no error, up to a 1024-packet
-`SYN` window on every version, and SQL Server 2025 also accepts a `WNDW` that jumps by hundreds of
-packets in one ACK. SQL Server itself still advertises four packets and ACKs every two, so
+`SYN` window, and accepts a `WNDW` that jumps by hundreds of packets in one ACK, on every one of
+these versions. SQL Server itself still advertises four packets and ACKs every two, so
 client-to-server throughput is unchanged.
 
 Beyond about 64 packets, credit stops being the limit; **ACK frequency** is. With 64 packets of
@@ -182,8 +182,11 @@ and an ACK every 2, and never grows.
 `mssql-tds/src/connection/transport/smp/driver.rs` +
 `wide_receive_window_streams_without_acks_and_acks_every_quarter`,
 `fast_reader_advertises_a_grown_window`, `slow_reader_keeps_its_base_window`;
-`mssql-tds/src/connection/mars.rs` + `recv_window_targets_bytes_only_on_verified_servers`;
-live `mssql-tds/tests/test_mars_live.rs` on each version.
+`mssql-tds/src/connection/mars.rs` + `recv_window_targets_bytes_only_on_verified_servers`,
+`grown_sessions_are_closed_instead_of_cached`;
+live `mssql-tds/tests/test_mars_live.rs` on each version, including
+`live_mars_large_reads_grow_per_request_and_keep_growth_per_lease` and
+`live_mars_interleaved_large_reads_share_window_growth`.
 
 ## MC-SMP 2.1 — SMP frames over a TLS-encrypted connection
 

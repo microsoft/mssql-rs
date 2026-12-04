@@ -520,4 +520,98 @@ mod mars_live_tests {
         client.close_connection().await?;
         Ok(())
     }
+
+    /// 2048 rows of 8000 bytes (16 MiB) from a row source every supported version has.
+    const LARGE_READ: &str = "SELECT TOP (2048) CAST(REPLICATE('x', 8000) AS VARBINARY(8000)) AS v \
+                              FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+    const LARGE_ROWS: usize = 2048;
+
+    fn check_large_row(row: &[ColumnValues]) {
+        match row.first() {
+            Some(ColumnValues::Bytes(v)) => {
+                assert!(v.len() == 8000 && v[0] == b'x' && v[7999] == b'x');
+            }
+            other => panic!("expected 8000 bytes, got {other:?}"),
+        }
+    }
+
+    /// Reads the rest of the current result, checking every row.
+    async fn read_large(rs: &mut impl ResultSet) -> mssql_tds::core::TdsResult<usize> {
+        let mut rows = 0;
+        while let Some(row) = rs.next_row().await? {
+            check_large_row(&row);
+            rows += 1;
+        }
+        Ok(rows)
+    }
+
+    /// A fast 16 MiB read grows its session's receive window. The session is closed
+    /// when the request ends, so the next request on the same handle starts small and
+    /// grows again, while a lease keeps one session, and its grown window, across
+    /// commands.
+    #[tokio::test]
+    async fn live_mars_large_reads_grow_per_request_and_keep_growth_per_lease()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for encryption in [EncryptionSetting::PreferOff, EncryptionSetting::On] {
+            let mut client = connect_mars(encryption).await?;
+            let growths = |client: &TdsClient| client.mars_window_growths().expect("MARS");
+
+            let mut req = client.create_request()?;
+            for round in 0..2 {
+                let before = growths(&client);
+                req.execute(LARGE_READ.to_string(), ()).await?;
+                assert_eq!(read_large(&mut req).await?, LARGE_ROWS);
+                req.close_query().await?;
+                assert_eq!(
+                    growths(&client) - before,
+                    2,
+                    "{encryption:?} request {round}"
+                );
+            }
+
+            let handle = client.mars_handle().expect("MARS");
+            let mut lease = handle.acquire_session(true, None, None).await?;
+            let before = growths(&client);
+            for _ in 0..2 {
+                lease.execute(LARGE_READ.to_string(), ()).await?;
+                assert_eq!(read_large(&mut *lease).await?, LARGE_ROWS);
+                lease.close_query().await?;
+            }
+            assert_eq!(growths(&client) - before, 2, "{encryption:?} lease");
+            lease.release();
+
+            client.close_connection().await?;
+        }
+        Ok(())
+    }
+
+    /// Two fast readers share the connection's window growth while a third request
+    /// waits unread; every result arrives intact.
+    #[tokio::test]
+    async fn live_mars_interleaved_large_reads_share_window_growth()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = connect_mars(EncryptionSetting::On).await?;
+        let before = client.mars_window_growths().expect("MARS");
+        let mut paused = client.create_request()?;
+        let mut r1 = client.create_request()?;
+        let mut r2 = client.create_request()?;
+        paused.execute(LARGE_READ.to_string(), ()).await?;
+        r1.execute(LARGE_READ.to_string(), ()).await?;
+        r2.execute(LARGE_READ.to_string(), ()).await?;
+
+        for _ in 0..LARGE_ROWS {
+            check_large_row(&r1.next_row().await?.expect("r1 row"));
+            check_large_row(&r2.next_row().await?.expect("r2 row"));
+        }
+        assert!(r1.next_row().await?.is_none());
+        assert!(r2.next_row().await?.is_none());
+        r1.close_query().await?;
+        r2.close_query().await?;
+        assert!(client.mars_window_growths().expect("MARS") > before);
+
+        assert_eq!(read_large(&mut paused).await?, LARGE_ROWS);
+        paused.close_query().await?;
+        client.close_connection().await?;
+        Ok(())
+    }
 }
