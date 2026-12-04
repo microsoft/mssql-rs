@@ -178,8 +178,13 @@ pub struct SmpMockConfig {
     pub split_smp_data_chunk_size: Option<usize>,
     /// When true, emit a 0-byte SMP DATA frame (`LENGTH = 16`) before each response.
     pub emit_zero_byte_data_before_response: bool,
-    /// Optional SID on which server suppresses delayed ACKs (tests client send-window stall/cancel).
+    /// Optional SID on which the server withholds receive-window credit, in ACKs
+    /// and in the WNDW of its DATA frames (tests client send-window stall/cancel).
     pub stall_ack_on_sid: Option<u16>,
+    /// Ends the `stall_ack_on_sid` stall this long after the first `DATA` frame
+    /// it receives on that SID, sending the withheld ACKs and acknowledging
+    /// normally afterwards.
+    pub stall_ack_release_after: Option<std::time::Duration>,
     /// Optional SID on which server sends `FIN` immediately after sending its response.
     pub server_fin_after_response_on_sid: Option<u16>,
 }
@@ -194,6 +199,7 @@ impl Default for SmpMockConfig {
             split_smp_data_chunk_size: None,
             emit_zero_byte_data_before_response: false,
             stall_ack_on_sid: None,
+            stall_ack_release_after: None,
             server_fin_after_response_on_sid: None,
         }
     }
@@ -350,12 +356,40 @@ where
     let mut sessions: HashMap<u16, ServerSmpSession> = HashMap::new();
     let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<CompletedResponse>();
     let mut read_buf = BytesMut::with_capacity(8192);
+    let mut stall_release: Option<tokio::time::Instant> = None;
+    let mut stall_released = false;
 
     loop {
         // Flush any outbound SMP frames whose send window is currently open.
-        flush_all_outbound(&mut writer, &mut sessions).await?;
+        flush_all_outbound(
+            &mut writer,
+            &mut sessions,
+            stalled_sid(&config, stall_released),
+        )
+        .await?;
 
+        let release_at = stall_release;
         tokio::select! {
+            () = async {
+                match release_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                stall_release = None;
+                stall_released = true;
+                for session in sessions.values_mut() {
+                    if session.high_water_for_recv != session.last_high_water_for_recv {
+                        session.last_high_water_for_recv = session.high_water_for_recv;
+                        let ack = SmpHeader::ack(
+                            session.sid,
+                            session.seq_num_for_send,
+                            session.high_water_for_recv,
+                        );
+                        write_smp_frame(&mut writer, ack, &[]).await?;
+                    }
+                }
+            }
             read_res = reader.read_buf(&mut read_buf) => {
                 let n = read_res?;
                 if n == 0 {
@@ -490,7 +524,14 @@ where
                             // Higher layer immediately consumes the DATA frame into TDS buffer;
                             // advance receive window and send delayed ACK every 2 frames unless stalled.
                             session.high_water_for_recv = session.high_water_for_recv.wrapping_add(1);
-                            let stall = config.stall_ack_on_sid == Some(header.sid);
+                            let stall =
+                                config.stall_ack_on_sid == Some(header.sid) && !stall_released;
+                            if stall
+                                && stall_release.is_none()
+                                && let Some(after) = config.stall_ack_release_after
+                            {
+                                stall_release = Some(tokio::time::Instant::now() + after);
+                            }
                             if !stall
                                 && session
                                     .high_water_for_recv
@@ -521,7 +562,7 @@ where
                             on_update(details, tx_headers, tm_requests).await;
                         }
                     }
-                    flush_all_outbound(&mut writer, &mut sessions).await?;
+                    flush_all_outbound(&mut writer, &mut sessions, stalled_sid(&config, stall_released)).await?;
                 }
             }
             Some(completed) = resp_rx.recv() => {
@@ -532,7 +573,7 @@ where
                         session.pending_server_fin = true;
                     }
                 }
-                flush_all_outbound(&mut writer, &mut sessions).await?;
+                flush_all_outbound(&mut writer, &mut sessions, stalled_sid(&config, stall_released)).await?;
                 if completed.close_connection {
                     break;
                 }
@@ -548,9 +589,15 @@ where
     Ok(())
 }
 
+/// The SID whose receive window the mock currently withholds, if any.
+fn stalled_sid(config: &SmpMockConfig, stall_released: bool) -> Option<u16> {
+    config.stall_ack_on_sid.filter(|_| !stall_released)
+}
+
 async fn flush_all_outbound<W: AsyncWrite + Unpin>(
     writer: &mut W,
     sessions: &mut HashMap<u16, ServerSmpSession>,
+    stalled: Option<u16>,
 ) -> Result<(), ProtocolError> {
     let mut sids: Vec<u16> = sessions.keys().copied().collect();
     sids.sort_unstable();
@@ -565,12 +612,16 @@ async fn flush_all_outbound<W: AsyncWrite + Unpin>(
                 break;
             };
             session.seq_num_for_send = session.seq_num_for_send.wrapping_add(1);
-            session.last_high_water_for_recv = session.high_water_for_recv;
+            // Every packet's WNDW grants credit (MC-SMP 2.2.1), so a stalled
+            // session keeps advertising the window it last granted.
+            if stalled != Some(sid) {
+                session.last_high_water_for_recv = session.high_water_for_recv;
+            }
             let hdr = SmpHeader::data(
                 session.sid,
                 payload.len(),
                 session.seq_num_for_send,
-                session.high_water_for_recv,
+                session.last_high_water_for_recv,
             );
             write_smp_frame(writer, hdr, &payload).await?;
         }

@@ -1483,6 +1483,9 @@ pub(crate) struct NetworkTransport {
     /// `ResetConnection` ENVCHANGE, which is what makes the acknowledgement
     /// verifiable.
     reset_dispatched: bool,
+    /// Set when the packet of the last `[MC-SMP]` send was committed to the
+    /// multiplexer, which writes it whole even if that send is then dropped.
+    smp_send_committed: bool,
     /// Cached liveness status. Set to `true` once the connection is explicitly
     /// closed or an I/O operation observes it broken. Surfaced by
     /// `connection_known_dead()` as a cheap, socket-free liveness check.
@@ -1574,8 +1577,10 @@ impl NetworkWriter for NetworkTransport {
                     None
                 };
                 let reset_dispatched = &mut self.reset_dispatched;
+                let committed = &mut self.smp_send_committed;
                 let res = session
                     .send_data_with_hook(data, None, None, is_eom, || {
+                        *committed = true;
                         if carries_reset {
                             *reset_dispatched = true;
                             if let Some(cb) = &hook {
@@ -1623,6 +1628,18 @@ impl NetworkWriter for NetworkTransport {
         std::mem::replace(&mut self.reset_dispatched, false)
     }
 
+    fn atomic_packet_sends(&self) -> bool {
+        matches!(self.stream, Some(TransportIo::Smp(_)))
+    }
+
+    fn begin_packet_send(&mut self) {
+        self.smp_send_committed = false;
+    }
+
+    fn take_last_send_committed(&mut self) -> bool {
+        std::mem::replace(&mut self.smp_send_committed, false)
+    }
+
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         // After a successful TLS handshake `self.stream` holds the encrypted
         // stream; the call forwards through `Box<dyn Stream>` to the TLS
@@ -1654,6 +1671,7 @@ impl NetworkTransport {
             extractable_stream_handle: None,
             pending_reset: ResetConnectionMode::None,
             reset_dispatched: false,
+            smp_send_committed: false,
             known_dead: false,
             nbc_bitmap_scratch: None,
             column_encryption_supported: false,
@@ -1712,6 +1730,7 @@ impl NetworkTransport {
             extractable_stream_handle: None,
             pending_reset: ResetConnectionMode::None,
             reset_dispatched: false,
+            smp_send_committed: false,
             known_dead: false,
             nbc_bitmap_scratch: None,
             column_encryption_supported: template.column_encryption_supported,
@@ -1739,6 +1758,7 @@ impl NetworkTransport {
             extractable_stream_handle: None,
             pending_reset: ResetConnectionMode::None,
             reset_dispatched: false,
+            smp_send_committed: false,
             known_dead: false,
             nbc_bitmap_scratch: None,
             column_encryption_supported: template.column_encryption_supported,
@@ -1753,6 +1773,14 @@ impl NetworkTransport {
         if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
             smp.on_reset_enqueued = hook;
         }
+    }
+
+    /// Drops a reset armed on this transport and the record of one dispatched.
+    /// A MARS reset is armed per request by its carrier guard, so a cached
+    /// session must not keep one for whichever request checks it out next.
+    pub(crate) fn clear_reset_arm(&mut self) {
+        self.pending_reset = ResetConnectionMode::None;
+        self.reset_dispatched = false;
     }
 
     /// Returns `true` when this SMP-backed transport is healthy and has no

@@ -533,6 +533,12 @@ impl<'a> PacketWriter<'a> {
                 "Timeout expired".to_string(),
             )));
         }
+        // MC-SMP 3.1.4.3: the multiplexer writes a committed DATA frame whole, so
+        // a dropped send leaves the packet either fully committed or never sent.
+        let atomic = self.network_writer.atomic_packet_sends();
+        if atomic {
+            self.network_writer.begin_packet_send();
+        }
         let elapsed = async {
             match deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -540,12 +546,36 @@ impl<'a> PacketWriter<'a> {
             }
         };
         let send_data_fut = async {
-            self.send_attempted = true;
-            self.send_incomplete = true;
+            if !atomic {
+                self.send_attempted = true;
+                self.send_incomplete = true;
+            }
             self.network_writer.send(data_slice).await
         };
         let mut cancelled = false;
-        if let Some(handle) = handle
+        if atomic {
+            // Neither expiry nor cancellation waits for the packet: a committed
+            // frame goes out regardless, and an uncommitted one must not.
+            let outcome = tokio::select! {
+                biased;
+                () = elapsed => Err(TimeoutError(TimeoutErrorType::String(
+                    "Timeout expired".to_string(),
+                ))),
+                result = CancelHandle::run_until_cancelled(handle, send_data_fut) => result,
+            };
+            let committed = self.network_writer.take_last_send_committed() || outcome.is_ok();
+            match outcome {
+                Ok(()) => {}
+                // Accounted below, where the expiry check reports it.
+                Err(TimeoutError(_)) if committed => {}
+                Err(OperationCancelledError(_)) if committed => cancelled = true,
+                Err(error) => {
+                    self.send_attempted |= committed;
+                    return Err(error);
+                }
+            }
+            self.send_attempted = true;
+        } else if let Some(handle) = handle
             && handle.has_settlement_budget()
         {
             tokio::pin!(send_data_fut);
@@ -1010,12 +1040,24 @@ pub(crate) mod tests {
     use async_trait::async_trait;
     use futures::executor::block_on;
 
+    /// How a [`MockNetworkWriter`] with atomic sends parks its `send`.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum CommitStall {
+        /// Never commits, like an `[MC-SMP]` send waiting for window credit.
+        BeforeCommit,
+        /// Commits, then waits, like an `[MC-SMP]` send flushing a committed frame.
+        AfterCommit,
+    }
+
     pub(crate) struct MockNetworkWriter {
         pub(crate) size: u32,
         pub(crate) data: Vec<u8>,
         pub(crate) reset_mode: ResetConnectionMode,
         pub(crate) reset_dispatched: bool,
         blocking_send: Option<Duration>,
+        /// `Some` makes sends atomic, as on an `[MC-SMP]` session.
+        atomic_stall: Option<CommitStall>,
+        committed: bool,
     }
 
     impl MockNetworkWriter {
@@ -1026,6 +1068,15 @@ pub(crate) mod tests {
                 reset_mode: ResetConnectionMode::None,
                 reset_dispatched: false,
                 blocking_send: None,
+                atomic_stall: None,
+                committed: false,
+            }
+        }
+
+        pub(crate) fn atomic(size: u32, stall: CommitStall) -> Self {
+            Self {
+                atomic_stall: Some(stall),
+                ..Self::new(size)
             }
         }
     }
@@ -1034,11 +1085,31 @@ pub(crate) mod tests {
     impl NetworkWriter for MockNetworkWriter {
         #[allow(clippy::type_complexity, clippy::type_repetition_in_bounds)]
         async fn send(&mut self, _data: &[u8]) -> TdsResult<()> {
+            if let Some(stall) = self.atomic_stall {
+                if matches!(stall, CommitStall::BeforeCommit) {
+                    std::future::pending::<()>().await;
+                }
+                self.committed = true;
+                self.data.extend_from_slice(_data);
+                std::future::pending::<()>().await;
+            }
             if let Some(duration) = self.blocking_send {
                 std::thread::sleep(duration);
             }
             self.data.extend_from_slice(_data);
             Ok(())
+        }
+
+        fn atomic_packet_sends(&self) -> bool {
+            self.atomic_stall.is_some()
+        }
+
+        fn begin_packet_send(&mut self) {
+            self.committed = false;
+        }
+
+        fn take_last_send_committed(&mut self) -> bool {
+            std::mem::replace(&mut self.committed, false)
         }
 
         fn packet_size(&self) -> u32 {
@@ -2168,6 +2239,61 @@ pub(crate) mod tests {
             "the first-packet flag is still set on this path"
         );
         assert!(message.nothing_sent());
+    }
+
+    /// An `[MC-SMP]` packet is committed whole or not at all (MC-SMP 3.1.4.3), so
+    /// expiry and cancellation settle it from the commit record at once, even
+    /// with a cancellation budget, and never report a torn packet.
+    #[tokio::test(start_paused = true)]
+    async fn atomic_sends_settle_from_the_commit_record() {
+        for (stall, final_packet, cancelled) in [
+            (CommitStall::BeforeCommit, true, false),
+            (CommitStall::BeforeCommit, false, true),
+            (CommitStall::AfterCommit, false, false),
+            (CommitStall::AfterCommit, true, false),
+            (CommitStall::AfterCommit, true, true),
+        ] {
+            let mut cancel = CancelHandle::new();
+            cancel.set_cancel_timeout_secs(30);
+            let mut mock = MockNetworkWriter::atomic(16, stall);
+            let mut writer =
+                PacketWriter::new(PacketType::RpcRequest, &mut mock, Some(1), Some(&cancel));
+            if cancelled {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    cancel.cancel();
+                });
+            }
+            let started = Instant::now();
+            let result = if final_packet {
+                writer.write_async(&[0xAB; 4]).await.unwrap();
+                writer.finalize().await
+            } else {
+                writer.write_async(&[0xAB; 9]).await
+            };
+            let waited = started.elapsed();
+            let message = writer.suspend();
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            if cancelled {
+                assert!(
+                    matches!(result, Err(OperationCancelledError(_))),
+                    "{result:?}"
+                );
+                assert_eq!(waited, Duration::from_millis(100));
+            } else {
+                assert!(matches!(result, Err(TimeoutError(_))), "{result:?}");
+                assert_eq!(waited, Duration::from_secs(1));
+            }
+            assert!(!message.send_incomplete());
+            assert_eq!(message.nothing_sent(), !committed);
+            assert_eq!(message.message_complete(), committed && final_packet);
+            let sent = match (committed, final_packet) {
+                (false, _) => 0,
+                (true, true) => 8 + 4,
+                (true, false) => 16,
+            };
+            assert_eq!(mock.data.len(), sent);
+        }
     }
 
     /// The per-unit encoder `write_string_unicode_async` replaced, kept as its

@@ -282,6 +282,12 @@ impl ResetCarrierGuard {
         }
         self.mars.reset_notify.notify_waiters();
     }
+
+    /// Re-arms the reset on the connection after the server discarded the
+    /// carrying message whole (`EOM | IGNORE`, MS-TDS 2.2.3.1.2), reset bit included.
+    pub(crate) fn release_withdrawn(self) {
+        self.dispatched.store(false, Ordering::Release);
+    }
 }
 
 impl Drop for ResetCarrierGuard {
@@ -514,6 +520,7 @@ impl MarsSessionCache {
         if self.sessions.len() < self.capacity && transport.is_smp_clean() {
             crate::io::packet_reader::TdsPacketReader::reset_reader(&mut transport);
             transport.set_on_reset_enqueued(None);
+            transport.clear_reset_arm();
             self.sessions.push(transport);
         } else {
             // Overflow beyond capacity or dirty transport: drop SmpSession -> enqueues FIN.
@@ -1979,8 +1986,14 @@ pub struct MarsSessionLease {
 impl MarsSessionLease {
     /// Synchronizes post-token reset acknowledgement and batch-local env changes.
     pub fn sync_post_token_state(&mut self) {
-        if let Some(client) = self.client.as_deref()
-            && client.mars_reset_was_acknowledged()
+        let Some(client) = self.client.as_deref_mut() else {
+            return;
+        };
+        if client.take_mars_reset_withdrawn() {
+            if let Some(guard) = self.reset_guard.take() {
+                guard.release_withdrawn();
+            }
+        } else if client.mars_reset_was_acknowledged()
             && let Some(guard) = self.reset_guard.as_mut()
         {
             guard.mark_acknowledged();
@@ -2119,12 +2132,7 @@ impl TdsRequest {
         if !is_clean {
             return;
         }
-        if let Some(client) = self.inner.as_mut()
-            && let Some(guard) = self.reset_guard.as_mut()
-            && client.mars_reset_was_acknowledged()
-        {
-            guard.mark_acknowledged();
-        }
+        self.settle_reset_guard();
         if let Some(mut client) = self.inner.take() {
             client.commit_mars_batch_env_if_dirty();
             if let Some(net) = client.take_network_transport_for_mars_cache() {
@@ -2133,6 +2141,23 @@ impl TdsRequest {
         }
         self.reset_guard = None;
         self.active_token = None;
+    }
+
+    /// Applies the reset outcome the session client recorded to this request's
+    /// carrier guard.
+    fn settle_reset_guard(&mut self) {
+        let Some(client) = self.inner.as_mut() else {
+            return;
+        };
+        if client.take_mars_reset_withdrawn() {
+            if let Some(guard) = self.reset_guard.take() {
+                guard.release_withdrawn();
+            }
+        } else if client.mars_reset_was_acknowledged()
+            && let Some(guard) = self.reset_guard.as_mut()
+        {
+            guard.mark_acknowledged();
+        }
     }
 
     /// Admits a new command on this `TdsRequest`, checking out a cached SMP
@@ -2177,15 +2202,12 @@ impl TdsRequest {
     }
 
     fn sync_post_token_state(&mut self) {
-        if let Some(client) = self.inner.as_mut() {
-            if let Some(guard) = self.reset_guard.as_mut()
-                && client.mars_reset_was_acknowledged()
-            {
-                guard.mark_acknowledged();
-            }
-            if !client.has_open_batch() && !client.has_active_streamed_write() {
-                client.commit_mars_batch_env_if_dirty();
-            }
+        self.settle_reset_guard();
+        if let Some(client) = self.inner.as_mut()
+            && !client.has_open_batch()
+            && !client.has_active_streamed_write()
+        {
+            client.commit_mars_batch_env_if_dirty();
         }
     }
 
@@ -2750,6 +2772,7 @@ impl ResultSet for TdsRequest {
 
 impl Drop for TdsRequest {
     fn drop(&mut self) {
+        self.settle_reset_guard();
         let Some(mut client) = self.inner.take() else {
             // Idle/clean handle: drop reset_guard and active_token normally.
             return;
@@ -3109,6 +3132,31 @@ mod tests {
         };
         assert_eq!(fin.sid, grown_sid);
         assert_eq!(mux.growth_pool_available(), 960);
+    }
+
+    #[tokio::test]
+    async fn cached_sessions_drop_a_reset_armed_on_them() {
+        use crate::io::reader_writer::NetworkWriter;
+
+        let (client_stream, _server) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &ns,
+            RecoveryContext::new(),
+        );
+        // A carrier whose message never left hands its reset back to the session.
+        let mut transport =
+            NetworkTransport::from_smp_session(mux.open_session().unwrap(), &test_template());
+        transport.set_reset_mode(ResetConnectionMode::Reset);
+        transport.note_reset_dispatched();
+        mars.checkin_session(transport);
+
+        let mut reused = mars.checkout_session().unwrap();
+        assert_eq!(reused.take_reset_mode(), ResetConnectionMode::None);
+        assert!(!reused.take_reset_dispatched());
     }
 
     #[tokio::test]

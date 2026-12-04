@@ -1014,39 +1014,157 @@ async fn mock_mars_request_ending_on_packet_boundary_sends_empty_eom() {
     let _ = server_handle.await;
 }
 
-#[tokio::test]
-async fn mock_mars_stalled_send_window_stops_sender_at_window() {
-    // No ACKs on the first session: only the initial window of four packets
-    // may be sent, and the request times out waiting for credit.
-    let cfg = SmpMockConfig {
+/// No ACKs on the first session until `release` after its first DATA frame.
+fn stalled_first_session(release: Duration) -> SmpMockConfig {
+    SmpMockConfig {
         stall_ack_on_sid: Some(0),
+        stall_ack_release_after: Some(release),
         ..Default::default()
-    };
-    let (addr, _registry, store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+    }
+}
+
+fn timeout_after(seconds: u32) -> ExecuteOptions<'static> {
+    ExecuteOptions {
+        timeout: Some(seconds),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn mock_mars_request_timed_out_on_stalled_window_is_withdrawn() {
+    // Only the initial window of four packets goes out before the request
+    // times out waiting for credit. An `[MC-SMP]` frame is never torn, so the
+    // request is withdrawn with EOM | IGNORE once credit returns, and its
+    // session stays in use.
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(stalled_first_session(Duration::from_secs(2))).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 9", int_rows_response("v", &[9]));
     let mut client = connect_client(mars_context(addr), addr)
         .await
         .expect("MARS connect");
 
     let mut request = client.create_request().unwrap();
-    let options = ExecuteOptions {
-        timeout: Some(1),
-        ..Default::default()
-    };
     let started = std::time::Instant::now();
     let err = request
-        .execute(long_batch(5 * MOCK_PACKET_PAYLOAD / 2), options)
+        .execute(long_batch(5 * MOCK_PACKET_PAYLOAD / 2), timeout_after(1))
         .await
         .expect_err("a stalled window must time out");
     assert!(matches!(err, Error::TimeoutError(_)), "{err:?}");
     assert!(started.elapsed() < Duration::from_secs(10));
 
+    assert_eq!(
+        request.execute("SELECT 9".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 9);
+    request.close_query().await.unwrap();
+
     let smp = first_smp_details(&store).await;
-    assert_eq!(smp.opened_sids[0], 0);
     assert!(smp.protocol_violations.is_empty(), "{smp:?}");
-    assert_eq!(batch_packets(&smp, 0).len(), 4);
+    assert_eq!(smp.opened_sids, vec![0]);
+    let statuses: Vec<u8> = batch_packets(&smp, 0).iter().map(|p| p.0).collect();
+    assert_eq!(statuses, vec![0x00, 0x00, 0x00, 0x00, 0x03, 0x01]);
 
     drop(request);
-    let _ = client.close_connection().await;
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_withdrawn_reset_carrier_rearms_the_reset() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(stalled_first_session(Duration::from_secs(2))).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 9", int_rows_response("v", &[9]));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client.try_prepare_reset_connection(false).unwrap();
+
+    let mut carrier = client.create_request().unwrap();
+    let err = carrier
+        .execute(long_batch(5 * MOCK_PACKET_PAYLOAD / 2), timeout_after(1))
+        .await
+        .expect_err("a stalled window must time out");
+    assert!(matches!(err, Error::TimeoutError(_)), "{err:?}");
+    // The server discarded the ignored message with the reset bit in it.
+    assert!(client.reset_pending());
+
+    assert_eq!(
+        carrier.execute("SELECT 9".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&carrier.next_row().await.unwrap().unwrap()), 9);
+    carrier.close_query().await.unwrap();
+    assert!(!client.reset_pending());
+
+    let smp = first_smp_details(&store).await;
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    let statuses: Vec<u8> = batch_packets(&smp, 0).iter().map(|p| p.0).collect();
+    assert_eq!(statuses, vec![0x08, 0x00, 0x00, 0x00, 0x03, 0x09]);
+
+    drop(carrier);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_request_blocked_before_its_first_packet_sends_nothing() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(stalled_first_session(Duration::from_secs(2))).await;
+    // Four packets: the whole initial window (MC-SMP 3.1.3.1), none returned.
+    let fill = long_batch(7 * MOCK_PACKET_PAYLOAD / 4);
+    {
+        let mut reg = registry.lock().await;
+        reg.register(fill.clone(), int_rows_response("v", &[1]));
+        reg.register("SELECT 9", int_rows_response("v", &[9]));
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    let mut request = client.create_request().unwrap();
+    assert_eq!(
+        request.execute(fill, ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 1);
+    request.close_query().await.unwrap();
+    drop(request);
+
+    client.try_prepare_reset_connection(false).unwrap();
+    // The arm revokes earlier handles; this one carries the reset.
+    let mut request = client.create_request().unwrap();
+    let err = request
+        .execute("SELECT 9".to_string(), timeout_after(1))
+        .await
+        .expect_err("no credit is left for the first packet");
+    assert!(matches!(err, Error::TimeoutError(_)), "{err:?}");
+    assert!(client.reset_pending());
+
+    assert_eq!(
+        request.execute("SELECT 9".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 9);
+    request.close_query().await.unwrap();
+    assert!(!client.reset_pending());
+
+    let smp = first_smp_details(&store).await;
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    assert_eq!(smp.opened_sids, vec![0]);
+    let statuses: Vec<u8> = batch_packets(&smp, 0).iter().map(|p| p.0).collect();
+    assert_eq!(statuses, vec![0x00, 0x00, 0x00, 0x01, 0x09]);
+
+    drop(request);
+    client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
 }

@@ -646,6 +646,9 @@ struct MarsClientState {
     primary_token: Option<ActiveRequestToken>,
     primary_reset_guard: Option<ResetCarrierGuard>,
     reset_acked: bool,
+    /// The reset this session carried was withdrawn with its message, for the
+    /// holder of the carrier guard to re-arm on the connection.
+    reset_withdrawn: bool,
     batch_env_dirty: bool,
     in_tm_request: bool,
 }
@@ -657,6 +660,7 @@ impl MarsClientState {
             primary_token: None,
             primary_reset_guard: None,
             reset_acked: false,
+            reset_withdrawn: false,
             batch_env_dirty: false,
             in_tm_request: false,
         }
@@ -668,6 +672,7 @@ impl MarsClientState {
             primary_token: None,
             primary_reset_guard: None,
             reset_acked: false,
+            reset_withdrawn: false,
             batch_env_dirty: false,
             in_tm_request: false,
         }
@@ -1338,6 +1343,13 @@ impl TdsClient {
         self.mars_state
             .as_ref()
             .is_some_and(|state| state.reset_acked)
+    }
+
+    /// Takes the record that this session's carried reset was withdrawn.
+    pub(crate) fn take_mars_reset_withdrawn(&mut self) -> bool {
+        self.mars_state
+            .as_mut()
+            .is_some_and(|state| std::mem::take(&mut state.reset_withdrawn))
     }
 
     pub(crate) fn take_network_transport_for_mars_cache(&mut self) -> Option<NetworkTransport> {
@@ -4176,6 +4188,18 @@ impl TdsClient {
     /// notices, having no reset-acknowledgement check to break.
     fn rearm_withdrawn_reset(&mut self, carried_reset: ResetConnectionMode) {
         if carried_reset == ResetConnectionMode::None {
+            return;
+        }
+        if let Some(state) = self.mars_state.as_mut() {
+            // A MARS reset is armed on the connection and its carrier guard
+            // re-arms it there. Arming this session instead would hand the bit
+            // to whichever request checks the session out next.
+            self.transport.as_writer().take_reset_dispatched();
+            self.reset_state = ResetAckState::Idle;
+            match state.primary_reset_guard.take() {
+                Some(guard) => guard.release_withdrawn(),
+                None => state.reset_withdrawn = true,
+            }
             return;
         }
         // Also clears the dispatch record packet 1 left behind.
