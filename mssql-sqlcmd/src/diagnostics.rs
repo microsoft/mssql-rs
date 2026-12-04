@@ -20487,6 +20487,77 @@ pub(crate) mod tests {
         }
     }
 
+    /// A provider that names the package it asks for only once the sender
+    /// of its receiver is dropped (or after 30 s); its context is the mock's.
+    struct PackageThatBlocks(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+
+    impl mssql_tds::security::SecurityContextProvider for PackageThatBlocks {
+        fn create_context(
+            &self,
+            config: &mssql_tds::security::IntegratedAuthConfig,
+            server: &str,
+            port: u16,
+        ) -> Result<Box<dyn mssql_tds::security::SecurityContext>, mssql_tds::security::SecurityError>
+        {
+            MockCredentials.create_context(config, server, port)
+        }
+
+        fn requested_package(
+            &self,
+            _config: &mssql_tds::security::IntegratedAuthConfig,
+        ) -> Option<String> {
+            let _ = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv_timeout(Duration::from_secs(30));
+            Some("NTLM".to_string())
+        }
+    }
+
+    /// A provider that blocks naming the package it asks for does not hold up
+    /// the diagnosis: naming it runs off the runtime's thread, as making the
+    /// context does, so the connection attempt's time limit still ends the
+    /// attempt, and a cancel the run. It reports no package.
+    #[test]
+    fn a_provider_that_blocks_naming_its_package_keeps_the_time_limit_and_cancel() {
+        for cancel_after in [None, Some(Duration::from_millis(300))] {
+            let server = EntraServer::start();
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let provider: std::sync::Arc<dyn mssql_tds::security::SecurityContextProvider> =
+                std::sync::Arc::new(PackageThatBlocks(std::sync::Mutex::new(blocked)));
+            let mut integrated =
+                server.request(Depth::ConnectionAttempt, Authentication::Integrated);
+            integrated.login_timeout_seconds = 1;
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let report = run_prepared(
+                    integrated,
+                    &|| cancel_after.is_some_and(|after| started.elapsed() > after),
+                    |diagnosis| diagnosis.security_context_provider = Some(provider),
+                );
+                let _ = sender.send((report, started.elapsed()));
+            });
+            let (report, took) = receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the run did not end within 10 s");
+            drop(release);
+            assert!(took < Duration::from_secs(5), "{took:?}");
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            assert_eq!(attempt.field("securityPackage"), None, "{attempt:#?}");
+            if cancel_after.is_some() {
+                assert_eq!(
+                    report.execution_status,
+                    ExecutionStatus::Canceled,
+                    "{report:#?}"
+                );
+            } else {
+                assert_ne!(attempt.coverage, Coverage::Passed, "{attempt:#?}");
+            }
+        }
+    }
+
     /// With sqlcmd's own driver connection, a refused ActiveDirectoryIntegrated
     /// login that the diagnostic client follows through a routing redirect to
     /// a server where its SSPI context cannot be made shows no SPN: neither

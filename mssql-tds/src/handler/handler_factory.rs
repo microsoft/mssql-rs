@@ -916,23 +916,24 @@ impl LoginHandler<'_> {
             );
 
             let provider = context.security_context_provider.clone();
-            // The package asked for, before the security context is made: a
-            // context that cannot be made (no credentials, for one) still
-            // shows it. A custom provider's is the one it names, if any; it
-            // need not be the built-in context's. A context that is made names
-            // its own below.
-            let requested = match provider.as_deref() {
-                None => Some(config.requested_package().to_string()),
-                Some(provider) => provider.requested_package(&config),
-            };
-            if let Some(package) = requested {
-                self.login_stage
-                    .record(connect_stage::PACKAGE, package.as_str());
-            }
             // The handler records what its security context negotiates on the
             // login's stage itself: a failed round consumes it.
             let stage = self.login_stage.clone();
             let handler = off_runtime_thread(move || {
+                // The package asked for, before the security context is made:
+                // a context that cannot be made (no credentials, for one), or
+                // is not made in time, still shows it. A custom provider's is
+                // the one it names, if any; it need not be the built-in
+                // context's. A provider may block naming it, as making its
+                // context may, so neither runs on the runtime's thread. A
+                // context that is made names its own below.
+                let requested = match provider.as_deref() {
+                    None => Some(config.requested_package().to_string()),
+                    Some(provider) => provider.requested_package(&config),
+                };
+                if let Some(package) = requested {
+                    stage.record(connect_stage::PACKAGE, package.as_str());
+                }
                 SspiAuthHandler::new(&config, &server, port, provider.as_deref(), stage)
             })
             .await?;

@@ -273,7 +273,9 @@ pub trait SecurityContextProvider: Send + Sync {
     /// records it before the context is made, so connection diagnostics still
     /// show it when the context cannot be made. The default, `None`, records
     /// none until a context is made: a provider need not use the built-in
-    /// context's package.
+    /// context's package. Called just before
+    /// [`create_context`](Self::create_context), on the same thread, which is
+    /// not the async runtime's: like it, it may block.
     fn requested_package(&self, _config: &IntegratedAuthConfig) -> Option<String> {
         None
     }
