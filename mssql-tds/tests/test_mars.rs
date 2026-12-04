@@ -1029,3 +1029,144 @@ async fn mock_mars_stalled_send_window_stops_sender_at_window() {
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
 }
+
+/// 20,000 bytes in three uneven PLP chunks: the value spans several 4096-byte
+/// TDS packets and its chunk headers fall at arbitrary packet offsets.
+fn plp_bytes() -> Vec<u8> {
+    (0..20_000u32).map(|i| (i % 251) as u8).collect()
+}
+
+fn plp_response() -> QueryResponse {
+    let bytes = plp_bytes();
+    let text: Vec<u16> = "plp text ".repeat(900).encode_utf16().collect();
+    QueryResponse::new(
+        vec![
+            ColumnDefinition::new("b", SqlDataType::VarBinaryMax),
+            ColumnDefinition::new("t", SqlDataType::NVarCharMax),
+        ],
+        vec![Row::new(vec![
+            ColumnValue::VarBinaryMax(vec![
+                bytes[..7_000].to_vec(),
+                bytes[7_000..15_001].to_vec(),
+                bytes[15_001..].to_vec(),
+            ]),
+            ColumnValue::NVarCharMax(vec![text[..4_001].to_vec(), text[4_001..].to_vec()]),
+        ])],
+    )
+}
+
+async fn read_all_rows(client: &mut TdsClient, sql: &str) -> Vec<Vec<ColumnValues>> {
+    let result = client.execute(sql.to_string(), ()).await.unwrap();
+    assert_eq!(result, StatementResult::Rows);
+    let mut rows = Vec::new();
+    while let Some(row) = client.next_row().await.unwrap() {
+        rows.push(row);
+    }
+    client.close_query().await.unwrap();
+    rows
+}
+
+#[tokio::test]
+async fn mock_mars_reads_match_registered_data_across_frame_layouts() {
+    let ints: Vec<i32> = (1..=400).collect();
+    // Direct TDS, then SMP with one packet per frame, several packets per frame
+    // (frames end mid-packet), and packets split across many frames.
+    for (mars, split) in [
+        (false, None),
+        (true, None),
+        (true, Some(10_000)),
+        (true, Some(1_000)),
+    ] {
+        let cfg = SmpMockConfig {
+            split_smp_data_chunk_size: split,
+            ..Default::default()
+        };
+        let (addr, registry, store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+        {
+            let mut reg = registry.lock().await;
+            reg.register("SELECT INTS", int_rows_response("n", &ints));
+            reg.register("SELECT PLP", plp_response());
+        }
+        let mut ctx = mars_context(addr);
+        ctx.mars_enabled = mars;
+        let mut client = connect_client(ctx, addr).await.expect("connect");
+        assert_eq!(client.is_mars_enabled(), mars);
+
+        let got: Vec<i32> = read_all_rows(&mut client, "SELECT INTS")
+            .await
+            .iter()
+            .map(|row| expect_int(row))
+            .collect();
+        assert_eq!(got, ints, "mars={mars} split={split:?}");
+
+        let rows = read_all_rows(&mut client, "SELECT PLP").await;
+        assert_eq!(rows.len(), 1);
+        match &rows[0][..] {
+            [ColumnValues::Bytes(bytes), ColumnValues::String(text)] => {
+                assert!(*bytes == plp_bytes(), "mars={mars} split={split:?}");
+                assert_eq!(text.to_utf8_string(), "plp text ".repeat(900));
+            }
+            other => panic!("mars={mars} split={split:?}: {other:?}"),
+        }
+
+        if mars {
+            let smp = first_smp_details(&store).await;
+            assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+        }
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+    }
+}
+
+#[tokio::test]
+async fn mock_mars_requests_carry_shared_transaction_descriptor() {
+    let (addr, _registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut request = client.create_request().unwrap();
+
+    // MS-TDS 2.2.5.3.2: every request names the transaction it runs in.
+    let descriptors = |smp: &mssql_mock_tds::SmpConnectionDetails| -> Vec<(u8, u64)> {
+        smp.tds_packets
+            .iter()
+            .filter_map(|p| p.transaction_descriptor.map(|(d, _)| (p.packet_type, d)))
+            .collect()
+    };
+    request.execute("SELECT 1".to_string(), ()).await.unwrap();
+    request.close_query().await.unwrap();
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    request.execute("SELECT 1".to_string(), ()).await.unwrap();
+    request.close_query().await.unwrap();
+    request
+        .execute_sp_executesql("SELECT 1".to_string(), Vec::new(), ())
+        .await
+        .unwrap();
+    request.close_query().await.unwrap();
+    client.commit_transaction_shared(None, ()).await.unwrap();
+    request.execute("SELECT 1".to_string(), ()).await.unwrap();
+    request.close_query().await.unwrap();
+
+    let smp = first_smp_details(&store).await;
+    let seen = descriptors(&smp);
+    // Batch, BEGIN, batch, RPC, COMMIT, batch.
+    let types: Vec<u8> = seen.iter().map(|(t, _)| *t).collect();
+    assert_eq!(types, vec![0x01, 0x0E, 0x01, 0x03, 0x0E, 0x01]);
+    let transaction = seen[2].1;
+    assert_ne!(transaction, 0);
+    assert_eq!(seen[0].1, 0, "autocommit before BEGIN");
+    assert_eq!(seen[1].1, 0, "BEGIN runs outside a transaction");
+    assert_eq!(seen[3].1, transaction, "RPC inside the transaction");
+    assert_eq!(seen[4].1, transaction, "COMMIT names the transaction");
+    assert_eq!(seen[5].1, 0, "autocommit after COMMIT");
+
+    drop(request);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
