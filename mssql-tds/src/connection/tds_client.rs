@@ -94,13 +94,6 @@ const MAX_TOKENS_AFTER_STATEMENT_ERROR: u32 = 100_000;
 /// look-ahead (`OnDone` in `sqlctokn.cpp`, `TdsParser.h`).
 const PROCEDURE_TAIL_WAIT: Duration = Duration::from_secs(1);
 
-/// Least time between live socket probes in the pre-request recovery check,
-/// counted from the last probe, login or recovery: msodbcsql's
-/// `CHECK_CONNECTION_INTERVAL` for `CheckConnection(false)` (`TdsParser.h`). A
-/// server close inside the window fails that request instead of reconnecting
-/// first; the failure marks the transport dead, so the next request can recover.
-const LIVENESS_PROBE_INTERVAL: Duration = Duration::from_millis(5);
-
 /// The tokens that end a procedure after one of its statements failed, and the
 /// connection state that can arrive among them.
 fn is_procedure_tail_token(kind: u8) -> bool {
@@ -668,7 +661,8 @@ pub struct TdsClient {
     count_map: HashMap<CurrentCommand, u64>,
     /// See [`requests_admitted`](Self::requests_admitted).
     requests_admitted: u64,
-    /// When liveness was last established; see [`LIVENESS_PROBE_INTERVAL`].
+    /// When liveness was last established; see
+    /// [`ClientContext::liveness_check_interval`].
     last_liveness_check: Instant,
     /// Rows affected by the most recent statement; see [`last_rows_affected`](Self::last_rows_affected).
     last_rows_affected: i64,
@@ -1682,9 +1676,9 @@ impl TdsClient {
     /// - the underlying socket is actually dead (a non-blocking poll), or the
     ///   connection is already known dead.
     ///
-    /// The poll runs at most once per [`LIVENESS_PROBE_INTERVAL`] since the last
-    /// poll, login or recovery, as msodbcsql does; inside that window a live
-    /// connection is assumed.
+    /// With a nonzero [`ClientContext::liveness_check_interval`] the poll runs at
+    /// most once per interval since the last poll, login or recovery, as
+    /// msodbcsql does; inside that window a live connection is assumed.
     ///
     /// `timeout_sec` is the overall budget for recovery **and** the subsequent
     /// execution, matching ODBC's `CheckOrRecoverConnection` (which deducts
@@ -1763,11 +1757,13 @@ impl TdsClient {
             return Ok(self.admit(elapsed));
         }
 
-        let connect_retry_count = self
+        let (connect_retry_count, liveness_check_interval) = self
             .recovery_context
             .client_context
             .as_ref()
-            .map_or(0, |ctx| ctx.connect_retry_count);
+            .map_or((0, Duration::ZERO), |ctx| {
+                (ctx.connect_retry_count, ctx.liveness_check_interval)
+            });
 
         // A cached dead verdict is authoritative. Without this gate, callers
         // with recovery disabled (including intentionally closed clients and
@@ -1790,23 +1786,30 @@ impl TdsClient {
             return Ok(self.admit(Duration::ZERO));
         }
 
-        // Non-blocking poll, at most once per `LIVENESS_PROBE_INTERVAL`. Skipped
-        // once the verdict is already in: a session retired by a fatal ERROR
-        // token or a failed drain stays unusable however healthy its socket
-        // still looks.
+        // Non-blocking poll, at most once per `liveness_check_interval`.
+        // Skipped once the verdict is already in: a session retired by a fatal
+        // ERROR token or a failed drain stays unusable however healthy its
+        // socket still looks.
         if !known_dead {
-            let now = Instant::now();
-            if !self.liveness_probe_due(now) {
-                return Ok(self.admit(Duration::ZERO));
+            if liveness_check_interval.is_zero() {
+                if !self.transport.is_connection_dead() {
+                    return Ok(self.admit(Duration::ZERO));
+                }
+            } else {
+                let now = Instant::now();
+                if !self.liveness_probe_due(now, liveness_check_interval) {
+                    return Ok(self.admit(Duration::ZERO));
+                }
+                let dead = self.transport.is_connection_dead();
+                self.last_liveness_check = now;
+                if !dead {
+                    return Ok(self.admit(Duration::ZERO));
+                }
+                // Cache the verdict, as msodbcsql's `SetFIsDead`: a request
+                // inside the next interval skips the probe and must not reach
+                // this socket.
+                self.transport.mark_known_dead();
             }
-            let dead = self.transport.is_connection_dead();
-            self.last_liveness_check = now;
-            if !dead {
-                return Ok(self.admit(Duration::ZERO));
-            }
-            // Cache the verdict, as msodbcsql's `SetFIsDead`: a request inside
-            // the next interval skips the probe and must not reach this socket.
-            self.transport.mark_known_dead();
         }
 
         // Connection is dead. Check if recovery is possible.
@@ -1861,8 +1864,8 @@ impl TdsClient {
         elapsed
     }
 
-    fn liveness_probe_due(&self, now: Instant) -> bool {
-        now.duration_since(self.last_liveness_check) > LIVENESS_PROBE_INTERVAL
+    fn liveness_probe_due(&self, now: Instant, interval: Duration) -> bool {
+        now.duration_since(self.last_liveness_check) > interval
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -1875,13 +1878,18 @@ impl TdsClient {
         self.check_and_reconnect(timeout_sec, cancel_handle).await
     }
 
-    /// Makes the next pre-request check probe the socket, as if
-    /// [`LIVENESS_PROBE_INTERVAL`] had passed since the last one.
+    /// Makes the next pre-request check probe the socket, as if the liveness
+    /// check interval had passed since the last one.
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub fn expire_liveness_check_for_test(&mut self) {
+        let interval = self
+            .recovery_context
+            .client_context
+            .as_ref()
+            .map_or(Duration::ZERO, |ctx| ctx.liveness_check_interval);
         self.last_liveness_check = Instant::now()
-            .checked_sub(LIVENESS_PROBE_INTERVAL * 2)
+            .checked_sub(interval + Duration::from_millis(1))
             .expect("the monotonic clock predates the probe interval");
     }
 
@@ -18436,7 +18444,6 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let mut client = create_test_client();
         client.transport.close_transport().await.unwrap();
-        client.expire_liveness_check_for_test();
         client.recovery_context.session_recovery_negotiated = true;
         let context = client.recovery_context.client_context.as_mut().unwrap();
         context
@@ -18654,7 +18661,6 @@ mod tests {
         let mut client = create_test_client();
         client.recovery_context.session_recovery_negotiated = true;
         client.transport.close_transport().await.unwrap();
-        client.expire_liveness_check_for_test();
         // Make it not recoverable by starting a transaction
         client.execution_context.set_transaction_descriptor(42);
 
@@ -18666,15 +18672,6 @@ mod tests {
             "Expected ConnectionClosed, got: {err}"
         );
         assert_eq!(client.requests_admitted(), 0);
-
-        // The next request falls inside the probe interval; the dead verdict
-        // must still reject it.
-        client.last_liveness_check = Instant::now() + Duration::from_secs(3600);
-        assert!(matches!(
-            client.check_and_reconnect(Some(5), None).await,
-            Err(crate::error::Error::ConnectionClosed(_))
-        ));
-        assert_eq!(client.requests_admitted(), 0);
     }
 
     #[tokio::test]
@@ -18682,7 +18679,6 @@ mod tests {
         let mut client = create_test_client();
         client.recovery_context.session_recovery_negotiated = true;
         client.transport.close_transport().await.unwrap();
-        client.expire_liveness_check_for_test();
         // The closed TestTransport returns is_connection_dead() = true,
         // recovery is possible (no txn, no open batch, negotiated=true).
         // Recovery is attempted, then rejects the unresolved synthetic context.
@@ -18734,21 +18730,43 @@ mod tests {
         );
     }
 
+    const TEST_LIVENESS_INTERVAL: Duration = Duration::from_millis(5);
+
+    fn create_throttled_test_client() -> TdsClient {
+        let mut client = create_test_client();
+        client.recovery_context.session_recovery_negotiated = true;
+        client
+            .recovery_context
+            .client_context
+            .as_mut()
+            .unwrap()
+            .liveness_check_interval = TEST_LIVENESS_INTERVAL;
+        client
+    }
+
     #[test]
     fn liveness_probe_is_due_only_after_the_interval() {
         let client = create_test_client();
         let last = client.last_liveness_check;
-        assert!(!client.liveness_probe_due(last));
-        assert!(!client.liveness_probe_due(last + LIVENESS_PROBE_INTERVAL));
-        assert!(
-            client.liveness_probe_due(last + LIVENESS_PROBE_INTERVAL + Duration::from_nanos(1))
-        );
+        let interval = TEST_LIVENESS_INTERVAL;
+        assert!(!client.liveness_probe_due(last, interval));
+        assert!(!client.liveness_probe_due(last + interval, interval));
+        assert!(client.liveness_probe_due(last + interval + Duration::from_nanos(1), interval));
+    }
+
+    #[tokio::test]
+    async fn zero_liveness_interval_probes_every_request() {
+        let mut client = create_test_client();
+        client.recovery_context.session_recovery_negotiated = true;
+        client.transport.close_transport().await.unwrap();
+        client.last_liveness_check = Instant::now() + Duration::from_secs(3600);
+
+        assert_reconnect_attempted(client.check_and_reconnect(Some(1), None).await);
     }
 
     #[tokio::test]
     async fn liveness_probe_is_skipped_within_the_interval() {
-        let mut client = create_test_client();
-        client.recovery_context.session_recovery_negotiated = true;
+        let mut client = create_throttled_test_client();
         client.transport.close_transport().await.unwrap();
         // Hold the window open regardless of scheduling delays.
         client.last_liveness_check = Instant::now() + Duration::from_secs(3600);
@@ -18763,11 +18781,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn throttled_dead_verdict_rejects_requests_inside_the_interval() {
+        let mut client = create_throttled_test_client();
+        client.transport.close_transport().await.unwrap();
+        client.execution_context.set_transaction_descriptor(42);
+        client.expire_liveness_check_for_test();
+        assert!(matches!(
+            client.check_and_reconnect(Some(1), None).await,
+            Err(crate::error::Error::ConnectionClosed(_))
+        ));
+
+        client.last_liveness_check = Instant::now() + Duration::from_secs(3600);
+        assert!(matches!(
+            client.check_and_reconnect(Some(1), None).await,
+            Err(crate::error::Error::ConnectionClosed(_))
+        ));
+        assert_eq!(client.requests_admitted(), 0);
+    }
+
+    #[tokio::test]
     async fn liveness_interval_restarts_at_login_probe_and_recovery() {
         let before = Instant::now();
-        let mut client = create_test_client();
+        let mut client = create_throttled_test_client();
         assert!(client.last_liveness_check >= before, "login");
-        client.recovery_context.session_recovery_negotiated = true;
 
         client.expire_liveness_check_for_test();
         let before = Instant::now();
@@ -18787,7 +18823,6 @@ mod tests {
             .unwrap();
         assert!(client.last_liveness_check >= before, "recovery");
     }
-
     // ── deduct_timeout tests ──
 
     #[test]

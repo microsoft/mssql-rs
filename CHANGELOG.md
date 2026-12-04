@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-tds`: `ClientContext::liveness_check_interval`, zero by default
+  (probe the socket before every request, unchanged). A nonzero interval
+  probes at most once per interval; a server close inside it fails that
+  request, and the next request recovers. `mssql-odbc` uses 5 ms, matching
+  msodbcsql (AB#51038).
+
 - `mssql-tds`: `SecurityContextProvider` trait and
   `ClientContext::security_context_provider` to replace the built-in
   SSPI/GSSAPI context for integrated auth, e.g. NTLM on Linux/macOS (#707).
