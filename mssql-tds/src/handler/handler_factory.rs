@@ -891,6 +891,11 @@ impl LoginHandler<'_> {
             );
 
             let provider = context.security_context_provider.clone();
+            // The package asked for, before the security context is made: a
+            // context that cannot be made (no credentials, for one) still
+            // shows it. A context that is made names its own below.
+            self.login_stage
+                .record(connect_stage::PACKAGE, config.requested_package());
             // The handler records what its security context negotiates on the
             // login's stage itself: a failed round consumes it.
             let stage = self.login_stage.clone();

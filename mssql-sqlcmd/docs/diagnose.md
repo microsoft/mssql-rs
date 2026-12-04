@@ -257,7 +257,8 @@ driver failed and the diagnostic client then logged in for evidence and
 requested it. The driver forms its own SPN and reports neither it nor the
 package it negotiated, and a limitation says so.
 For the diagnostic client's own attempt it reports `securityPackage`, the
-package asked for (`Negotiate` on Windows, `Kerberos` elsewhere), and, once the
+package asked for (`Negotiate` on Windows, `Kerberos` elsewhere), also when its
+security context could not be made, and, once the
 security context reports them, `negotiatedPackage` (Negotiate's choice of
 `Kerberos` or `NTLM`), `negotiationComplete`, and `retriedWithoutSpn` when it
 retried a connection to this computer without an SPN; off Windows, whether a

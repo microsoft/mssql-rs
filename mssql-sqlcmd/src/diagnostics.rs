@@ -5408,12 +5408,16 @@ impl Diagnosis {
             self.transport = Some(last.protocol());
         }
         // The SPN and security context are the login's on that transport too:
-        // a gateway's login before a routing redirect is not the target's.
+        // a gateway's login before a routing redirect is not the target's. A
+        // login whose security context could not be made has only the package
+        // it asked for.
         let login = all
             .iter()
             .rev()
             .filter(|s| s.stage == Stage::Login && from.is_none_or(|f| s.started >= f))
-            .find(|s| s.detail(connect_stage::SPN).is_some())
+            .find(|s| {
+                s.detail(connect_stage::SPN).is_some() || s.detail(connect_stage::PACKAGE).is_some()
+            })
             .copied();
         self.spn = login
             .and_then(|s| s.detail(connect_stage::SPN))
@@ -13950,7 +13954,8 @@ pub(crate) mod tests {
 
     /// After a routing redirect, the SPN and security context reported are
     /// the login's where the client was sent: a target whose security context
-    /// could not be created reports none, not the gateway's.
+    /// could not be made reports the package it asked for there, and none of
+    /// the gateway's SPN or negotiation.
     #[test]
     fn a_redirect_does_not_report_the_gateways_security_context_as_the_targets() {
         let mut integrated = request("tcp:db01,1433", Depth::ConnectionAttempt);
@@ -13999,7 +14004,13 @@ pub(crate) mod tests {
                 &[(cs::ADDRESS, "10.0.0.9"), (cs::PORT, "11000")],
             )
             .add(Stage::Prelogin, Some(true), 9, 10, &[])
-            .add(Stage::Login, Some(false), 10, 11, &[]);
+            .add(
+                Stage::Login,
+                Some(false),
+                10,
+                11,
+                &[(cs::PACKAGE, "Negotiate")],
+            );
         let report = observed_with(
             integrated,
             stages,
@@ -14013,10 +14024,10 @@ pub(crate) mod tests {
         );
         let attempt = checked(&report, CheckId::ConnectionAttempt);
         assert_eq!(attempt.field("redirected"), Some("true"));
+        assert_eq!(attempt.field("securityPackage"), Some("Negotiate"));
         for key in [
             "spn",
             "spnSource",
-            "securityPackage",
             "negotiatedPackage",
             "negotiationComplete",
         ] {
@@ -18229,6 +18240,44 @@ pub(crate) mod tests {
             } else {
                 MockCredentials.create_context(config, server, port)
             }
+        }
+    }
+
+    /// An integrated login that a routing redirect sends to a server where its
+    /// security context cannot be made shows the package it asked for there,
+    /// recorded before the context was made, and nothing of the gateway's
+    /// login: neither its context's package (the mock's `Mock`) nor its SPN.
+    #[test]
+    fn a_routed_login_whose_context_cannot_be_made_shows_the_package_asked_for() {
+        let destination = EntraServer::start();
+        let gateway = EntraServer::start_routing(Some(destination.port));
+        let failing = destination.port;
+        let report = run_with(
+            gateway.request(Depth::ConnectionAttempt, Authentication::Integrated),
+            |diagnosis| {
+                diagnosis.security_context_provider =
+                    Some(std::sync::Arc::new(NoCredentialsAt(failing)));
+            },
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("redirected"), Some("true"), "{report:#?}");
+        let asked_for = if cfg!(windows) {
+            "Negotiate"
+        } else {
+            "Kerberos"
+        };
+        assert_eq!(
+            attempt.field("securityPackage"),
+            Some(asked_for),
+            "{attempt:#?}"
+        );
+        for key in [
+            "spn",
+            "spnSource",
+            "negotiatedPackage",
+            "negotiationComplete",
+        ] {
+            assert_eq!(attempt.field(key), None, "{key}: {attempt:#?}");
         }
     }
 

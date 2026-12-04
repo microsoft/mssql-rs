@@ -143,6 +143,16 @@ impl IntegratedAuthConfig {
         self.is_loopback = is_loopback;
         self
     }
+
+    /// The package a TDS login asks for: on Windows the configured one, by
+    /// its SSPI name; elsewhere GSSAPI's Kerberos, whatever is configured.
+    pub(crate) fn requested_package(&self) -> &'static str {
+        if cfg!(windows) {
+            self.security_package.display_name()
+        } else {
+            "Kerberos"
+        }
+    }
 }
 
 /// What a security context reports about its negotiation, for connection

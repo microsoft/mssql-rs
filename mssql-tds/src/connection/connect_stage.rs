@@ -81,8 +81,8 @@ pub const TLS: &str = "tls";
 
 /// LOGIN7 and the server's response, up to a successful login. Fields:
 /// [`REDIRECTED`] when the server routed the login elsewhere; with
-/// integrated authentication, [`SPN`] and [`PACKAGE`], and, once the
-/// security context reports them, [`NEGOTIATED_PACKAGE`],
+/// integrated authentication, [`PACKAGE`], [`SPN`] once the security context
+/// is made, and, once it reports them, [`NEGOTIATED_PACKAGE`],
 /// [`NEGOTIATION_COMPLETE`] and [`SPN_RETRY`]; [`AUTHENTICATION`] when the
 /// client chose how an `ActiveDirectoryIntegrated` login authenticates; on
 /// failure [`OS_ERROR`] and [`ERROR`].
@@ -135,7 +135,9 @@ pub const AUTHENTICATION_ENTRA: &str = "entra";
 pub const SPN: &str = "spn";
 /// The security package integrated authentication asked for: SSPI's
 /// `Negotiate`, `Kerberos` or `NTLM`, GSSAPI's `Kerberos`, or a custom
-/// context provider's.
+/// context provider's. It is recorded before the security context is made,
+/// so a context that cannot be made still shows it; one that is made then
+/// names its own.
 pub const PACKAGE: &str = "package";
 /// The package the security context reports negotiating: Negotiate's choice
 /// (`Kerberos` or `NTLM`) with SSPI, the mechanism GSSAPI used. While
