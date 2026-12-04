@@ -396,7 +396,7 @@ ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
                   SQL_HANDLE_STMT, stmt_);
     ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
     ASSERT_EQ(&buffered_token, value_ptr);
-    ASSERT_SQL_OK(SQLCancel(stmt_), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(CancelIdleStatement(), SQL_HANDLE_STMT, stmt_);
 
     ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
     ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
