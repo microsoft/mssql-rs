@@ -664,6 +664,9 @@ struct MarsClientState {
     /// Set while this client's bulk copy holds the connection's internal
     /// transaction claim (`MarsConnection::claim_internal_transaction`).
     internal_txn_owner: std::sync::Weak<()>,
+    /// Time this session client's command already spent being admitted, charged
+    /// to the command's budget by the next `check_connection`.
+    admission_elapsed: Duration,
 }
 
 impl MarsClientState {
@@ -679,6 +682,7 @@ impl MarsClientState {
             batch_env_dirty: false,
             in_tm_request: false,
             internal_txn_owner: std::sync::Weak::new(),
+            admission_elapsed: Duration::ZERO,
         }
     }
 
@@ -694,6 +698,7 @@ impl MarsClientState {
             batch_env_dirty: false,
             in_tm_request: false,
             internal_txn_owner: std::sync::Weak::new(),
+            admission_elapsed: Duration::ZERO,
         }
     }
 }
@@ -1412,6 +1417,14 @@ impl TdsClient {
         self.mars_state
             .as_ref()
             .map_or(&NONE, |state| &state.internal_txn_owner)
+    }
+
+    /// Records the time this session client's command spent being admitted, so
+    /// the command's budget covers it.
+    pub(crate) fn charge_mars_admission(&mut self, elapsed: Duration) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.admission_elapsed = elapsed;
+        }
     }
 
     /// Claims the MARS connection for one batch of a bulk copy's internal
@@ -2547,7 +2560,10 @@ impl TdsClient {
                 }
                 self.execution_context
                     .set_transaction_descriptor(mars.current_transaction_descriptor());
-                return Ok(self.admit(Duration::ZERO));
+                let admission = self.mars_state.as_mut().map_or(Duration::ZERO, |state| {
+                    std::mem::take(&mut state.admission_elapsed)
+                });
+                return Ok(self.admit(admission));
             }
 
             return Box::pin(self.mars_admit_primary(
@@ -2619,11 +2635,11 @@ impl TdsClient {
         let admitted = mars
             .admit_request(None, allow_recovery, timeout_sec, cancel_handle)
             .await?;
-        let elapsed = started.elapsed();
 
         if mars.is_env_state_uncertain() {
             Box::pin(mars.resync_uncertain_env_if_needed()).await?;
         }
+        let elapsed = started.elapsed();
 
         let net = mars.checkout_session()?;
         self.transport = AnyTransport::network(net);

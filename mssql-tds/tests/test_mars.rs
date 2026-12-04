@@ -1242,6 +1242,57 @@ async fn mock_mars_transaction_request_dropped_before_send_keeps_the_connection(
     let _ = server_handle.await;
 }
 
+/// Time spent waiting for admission comes out of the command's budget, so a
+/// command admitted late has only what is left of its timeout to run. Budgets
+/// are charged in whole elapsed seconds.
+#[tokio::test]
+async fn mock_mars_admission_wait_is_charged_to_the_command_timeout() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            "SELECT CARRY",
+            int_rows_response("v", &[100]).with_delay(Duration::from_secs(2)),
+        );
+        reg.register(
+            "SELECT SLOW",
+            int_rows_response("v", &[200]).with_delay(Duration::from_secs(2)),
+        );
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client.try_prepare_reset_connection(false).unwrap();
+    let mut carrier = client.create_request().unwrap();
+    let mut late = client.create_request().unwrap();
+
+    // Admitted after 2 s of a 3 s budget, the query has 1 s for a 2 s answer.
+    let started = std::time::Instant::now();
+    let (carried, waited) = tokio::join!(carrier.execute("SELECT CARRY".to_string(), ()), async {
+        let result = late
+            .execute(
+                "SELECT SLOW".to_string(),
+                ExecuteOptions {
+                    timeout: Some(3),
+                    ..Default::default()
+                },
+            )
+            .await;
+        (result, started.elapsed())
+    },);
+    carried.unwrap();
+    let (result, elapsed) = waited;
+    assert!(matches!(result, Err(Error::TimeoutError(_))), "{result:?}");
+    assert!(elapsed < Duration::from_millis(3800), "{elapsed:?}");
+
+    carrier.close_query().await.unwrap();
+    drop((carrier, late));
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 #[tokio::test]
 async fn mock_mars_reset_connection_gates_sibling_until_ack() {
     let carrier_delay = Duration::from_millis(300);

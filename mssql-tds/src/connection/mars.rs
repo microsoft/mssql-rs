@@ -1194,7 +1194,13 @@ impl MarsConnection {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<u64> {
-        let _guard = self.reconnect_mutex.lock().await;
+        let _guard = bounded_wait(
+            self.reconnect_mutex.lock(),
+            command_deadline(timeout_sec),
+            cancel_handle,
+            "waiting for MARS connection recovery",
+        )
+        .await?;
 
         // Re-check under lock in case another waiter already recovered or failed.
         {
@@ -2108,6 +2114,7 @@ impl MarsHandle {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<MarsSessionLease> {
+        let started = std::time::Instant::now();
         let admitted =
             Box::pin(
                 self.mars
@@ -2121,6 +2128,7 @@ impl MarsHandle {
         if let Some(guard) = admitted.reset_guard.as_ref() {
             client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
         }
+        client.charge_mars_admission(started.elapsed());
         Ok(MarsSessionLease {
             mars: Arc::clone(&self.mars),
             client: Some(client),
@@ -2352,6 +2360,7 @@ impl TdsRequest {
             ));
         }
         self.release_session_if_clean();
+        let started = std::time::Instant::now();
 
         // Resync uncertain environment state before starting a dependent command.
         self.mars.resync_uncertain_env_if_needed().await?;
@@ -2371,6 +2380,7 @@ impl TdsRequest {
         if let Some(ref guard) = admitted.reset_guard {
             client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
         }
+        client.charge_mars_admission(started.elapsed());
         self.active_token = Some(admitted.token);
         self.reset_guard = admitted.reset_guard;
         self.inner = Some(client);
