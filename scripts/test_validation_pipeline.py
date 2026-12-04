@@ -75,6 +75,72 @@ def test_native_json_catalog_comparison_requires_executed_unskipped_cases(
     assert result.returncode == expected_exit, result.stdout + result.stderr
 
 
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="PowerShell is required")
+@pytest.mark.parametrize(
+    "fault",
+    [None, "missing-entry", "duplicate-entry", "failed-entry", "skipped-entry",
+     "inner-skip", "zero-tests", "missing-summary", "missing-output"],
+)
+def test_windows_json_gate_rejects_incomplete_execution(tmp_path, fault):
+    root = ET.Element("testsuite")
+    for name in (
+        "json_result_test", "json_result_test_mt",
+        "json_catalog_test", "json_catalog_test_mt",
+    ):
+        case = ET.SubElement(root, "testcase", name=name)
+        ET.SubElement(case, "system-out").text = "[  PASSED  ] 3 tests."
+    case = root[-1]
+    if fault == "missing-entry":
+        root.remove(case)
+    elif fault == "duplicate-entry":
+        case.set("name", root[0].get("name"))
+    elif fault in ("failed-entry", "skipped-entry"):
+        ET.SubElement(case, "failure" if fault == "failed-entry" else "skipped")
+    elif fault == "inner-skip":
+        case.find("system-out").text += "\n[  SKIPPED ] 1 test."
+    elif fault == "zero-tests":
+        case.find("system-out").text = "[  PASSED  ] 0 tests."
+    elif fault == "missing-summary":
+        case.find("system-out").text = "[==========] Running 3 tests."
+    elif fault == "missing-output":
+        case.remove(case.find("system-out"))
+    path = tmp_path / "junit.xml"
+    ET.ElementTree(root).write(path, encoding="utf-8")
+    result = subprocess.run(
+        ["pwsh", "-NoProfile", "-File",
+         str(_ROOT / ".pipeline" / "scripts" / "assert-json-test-results.ps1"),
+         "-Path", str(path)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert (result.returncode == 0) == (fault is None), result.stdout + result.stderr
+
+
+def test_temporary_json_stage_keeps_private_references_out_of_pr_validation():
+    pipeline = yaml.safe_load(
+        (_ROOT / ".pipeline" / "validation-pipeline.yml").read_text(encoding="utf-8")
+    )
+    stage = next(s for s in pipeline["stages"] if s.get("stage") == "Json_Catalog_PR_Validation")
+    for scope in (
+        "eq(variables['System.TeamProject'], 'public')",
+        "eq(variables['Build.Reason'], 'PullRequest')",
+        "eq(variables['Build.Repository.Name'], 'microsoft/mssql-rs')",
+        "eq(variables['System.PullRequest.PullRequestNumber'], '920')",
+        "eq(variables['System.PullRequest.SourceBranch'], 'dev/parulmahajan/json-catalog-discovery')",
+    ):
+        assert scope in stage["condition"]
+    job = stage["jobs"][0]
+    assert job["pool"]["name"] == "RUST-PUBLIC-X64-WUS3"
+    assert not any(step.get("task") == "DownloadPipelineArtifact@2" for step in job["steps"])
+    run = next(s for s in job["steps"] if "pwsh" in s)
+    assert "-CompareWithMsodbcsql" not in run["pwsh"]
+    assert "-MsodbcsqlDll" not in run["pwsh"]
+    assert "-FilterTests '^json_(result|catalog)_test(_mt)?$'" in run["pwsh"]
+    assert "assert-json-test-results.ps1" in run["pwsh"]
+    assert run["env"]["ODBC_E2E_FULL_TEST_OUTPUT"] == "1"
+    assert run["env"]["MSSQL_ODBC_MT_SKIP_MODES"] == "none"
+    assert all("native-json-parity" not in s.get("template", "") for s in job["steps"])
+
+
 @pytest.fixture
 def stress_pipeline():
     return yaml.safe_load(

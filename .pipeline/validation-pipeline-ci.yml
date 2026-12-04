@@ -141,14 +141,11 @@ stages:
           ./mssql-odbc/tests/e2e/run_e2e.ps1 -CompareWithMsodbcsql `
             -MsodbcsqlDll $reference -FilterTests '^json_result_test(_mt)?$' `
             -BuildJobs $buildJobs
-          foreach ($leg in @('mssql-odbc', 'msodbcsql')) {
-            [xml]$results = Get-Content -Raw "mssql-odbc/tests/e2e/build/junit-$leg.xml"
-            $tests = @($results.SelectNodes('//testcase'))
-            if ($tests.Count -ne 2 -or $results.SelectNodes('//testcase/skipped | //testcase/failure | //testcase/error').Count -ne 0) {
-              throw "$leg must execute both JSON CTest entries without skips or failures."
-            }
-          }
-        displayName: Compare JSON results against pinned development driver (no skips)
+          ./.pipeline/scripts/assert-json-test-results.ps1 -Path @(
+            'mssql-odbc/tests/e2e/build/junit-mssql-odbc.xml',
+            'mssql-odbc/tests/e2e/build/junit-msodbcsql.xml'
+          )
+        displayName: Compare JSON results and catalogs against pinned development driver (no skips)
         env:
           SQL_PASSWORD: $(SQL_PASSWORD)
           RUST_BACKTRACE: full
