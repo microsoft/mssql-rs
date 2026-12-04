@@ -41,3 +41,6 @@ Crate-specific rules for `mssql-py-core/` (published as `mssql-python-rs`, consu
   do not invent new connection-setup patterns.
 - Run Python suites via `./dev/test-python.sh` (or `--skip-integration` / `--mssql-python` as
   needed) and Rust unit tests via `cargo nextest` inside `mssql-py-core/`.
+- To prove a call releases the GIL, take the GIL on another thread while the test thread holds it,
+  and timestamp the call's return before anything runs Python code (such as formatting a `PyErr`):
+  CPython hands the GIL to a waiting thread there, which makes the check pass either way.
