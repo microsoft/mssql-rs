@@ -844,8 +844,14 @@ Accepted execute/executemany cancellation also marks discard, including during
 description materialization or before result publication. Successful protocol
 settlement preserves direct-session usability but cannot make a cancelled pooled
 session reusable.
-Successful cursor close releases that cursor's logical-parent reference;
-retained closed cursor objects do not keep the last pooled lease borrowed.
+Admitted cursor close leaves its logical-parent reference with cleanup, not the
+Python cursor. Retained cursor objects therefore do not keep the last pooled
+lease borrowed after cleanup succeeds, fails, or is cancelled. Failed admission
+or awaitable construction preserves the cursor's parent for a later close.
+Completed query settlement hooks release their recovery ownership after native
+work and result delivery/cancellation recovery finish. Retaining a completed
+query future does not itself keep the logical parent alive; an open cursor
+returned by that future still does.
 The delivery bridge retains the attempt and lease until publication on the
 owning Python loop; cancelled or failed delivery revokes the undelivered handle.
 Publication owns a discard guard and checks scheduling failures itself, so a

@@ -788,6 +788,318 @@ asyncio.run(run())
 }
 
 #[test]
+fn terminal_cursor_cleanup_releases_a_retained_cursors_parent() {
+    use mssql_tds::connection::tds_client::ExecuteOptions;
+    use mssql_tds::test_client_support::{col_metadata_empty, sql_error};
+    use tokio::sync::oneshot;
+    use tracing::{Subscriber, span::Id};
+    use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::LookupSpan};
+
+    struct Started(Mutex<Option<oneshot::Sender<()>>>);
+    impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Started {
+        fn on_enter(&self, id: &Id, context: Context<'_, S>) {
+            if context.span(id).unwrap().metadata().name()
+                == crate::async_tracing::CURSOR_OPERATION_SPAN_NAME
+                && let Some(sender) = self.0.lock().unwrap().take()
+            {
+                let _ = sender.send(());
+            }
+        }
+    }
+
+    let runtime = pyo3_async_runtimes::tokio::get_runtime();
+    for cancelled in [false, true] {
+        let manager = runtime.block_on(async { manager() });
+        let mut tokens = vec![done_no_more()];
+        if !cancelled {
+            tokens.extend([
+                col_metadata_empty(),
+                sql_error(50000, 16, "cursor cleanup failed"),
+                done_no_more(),
+            ]);
+        }
+        let (client, transport) = tds_client_from_tokens_capturing(tokens);
+        let (replacement, _) = tds_client_from_tokens_capturing(vec![done_no_more()]);
+        let factory = Factory {
+            clients: Mutex::new(
+                [client, replacement]
+                    .into_iter()
+                    .map(|client| {
+                        OpenedConnection::new(
+                            client,
+                            AuthMetadata {
+                                binding: spec().expected_auth().clone(),
+                                expiry: TokenExpiry::NonToken,
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            calls: AtomicUsize::new(0),
+        };
+        let mut lease = runtime.block_on(acquire(&manager, &factory));
+        if !cancelled {
+            runtime
+                .block_on(
+                    lease
+                        .client_mut()
+                        .execute("SELECT 1".into(), ExecuteOptions::default()),
+                )
+                .unwrap();
+        }
+        let logical = Arc::new(LogicalConnection::from_handle(
+            ConnHandle::Pooled(Box::new(lease)),
+            CLOSE_TIMEOUT,
+        ));
+        let state = logical.state.clone();
+        let held = if cancelled {
+            let (operation, _) = state.claim_connection_operation().unwrap();
+            let held = runtime.block_on(logical.lock_operation(operation)).unwrap();
+            state.release_operation(operation);
+            Some(held)
+        } else {
+            let claim = state.claim_execute(1).unwrap();
+            state.finish_execute(claim.operation_id, true);
+            None
+        };
+        let (started, wait) = oneshot::channel();
+        let dispatch = cancelled.then(|| {
+            tracing::Dispatch::new(
+                tracing_subscriber::Registry::default().with(Started(Mutex::new(Some(started)))),
+            )
+        });
+        let retained = Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals.set_item("cancelled", cancelled).unwrap();
+            globals
+                .set_item(
+                    "DatabaseError",
+                    py.get_type::<crate::async_errors::DatabaseError>(),
+                )
+                .unwrap();
+            let wait = Mutex::new(Some(wait));
+            let wait_for_start = PyCFunction::new_closure(py, None, None, move |args, _| {
+                let wait = wait.lock().unwrap().take().unwrap();
+                pyo3_async_runtimes::tokio::future_into_py(args.py(), async move {
+                    wait.await.unwrap();
+                    Ok(())
+                })
+                .map(Bound::unbind)
+            })
+            .unwrap();
+            globals.set_item("wait_for_start", wait_for_start).unwrap();
+            globals
+                .set_item(
+                    "connection",
+                    Py::new(
+                        py,
+                        PyAsyncConnection::from_logical(logical.clone(), dispatch, true),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            py.run(
+                cr"
+import asyncio
+cursor = connection.cursor()
+del connection
+async def run():
+    if cancelled:
+        pending = cursor.close()
+        await asyncio.wait_for(wait_for_start(), timeout=5)
+        pending.cancel()
+        try:
+            await pending
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError('Cursor close was not cancelled')
+        await asyncio.wait_for(cursor.close(), timeout=5)
+    else:
+        try:
+            await cursor.close()
+        except DatabaseError as error:
+            assert 'cursor cleanup failed' in str(error), str(error)
+        else:
+            raise AssertionError('Cursor cleanup unexpectedly succeeded')
+asyncio.run(run())
+",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            globals.unbind()
+        });
+        drop(held);
+        drop(logical);
+        runtime.block_on(async {
+            let mut tasks = state.take_close_tasks();
+            tokio::time::timeout(CLOSE_TIMEOUT, async {
+                while let Some(result) = tasks.join_next().await {
+                    if let Err(error) = result {
+                        assert!(cancelled && error.is_cancelled(), "{error}");
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        });
+        assert!(state.is_broken());
+        assert_eq!(Arc::strong_count(&transport), 1, "cancelled={cancelled}");
+        let next = runtime.block_on(acquire(&manager, &factory));
+        assert_eq!(factory.calls.load(Ordering::SeqCst), 2);
+        drop(next);
+        runtime.block_on(manager.shutdown()).unwrap();
+        Python::attach(|py| assert!(retained.bind(py).contains("cursor").unwrap()));
+    }
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn completed_python_query_futures_do_not_retain_the_last_parent() {
+    use mssql_tds::test_client_support::{col_metadata_empty, done_select_no_more};
+
+    let runtime = pyo3_async_runtimes::tokio::get_runtime();
+    for case in [
+        "execute",
+        "executemany",
+        "fetchall",
+        "cancelled_execute",
+        "cancelled_fetchall",
+    ] {
+        let cancelled = case.starts_with("cancelled_");
+        let method = case.strip_prefix("cancelled_").unwrap_or(case);
+        let manager = runtime.block_on(async { manager() });
+        let tokens = if cancelled && method == "execute" {
+            vec![done_no_more(), done_no_more()]
+        } else {
+            vec![done_no_more(), col_metadata_empty(), done_select_no_more()]
+        };
+        let (client, transport) = tds_client_from_tokens_capturing(tokens);
+        let (replacement, _) = tds_client_from_tokens_capturing(vec![done_no_more()]);
+        let factory = Factory {
+            clients: Mutex::new(
+                [client, replacement]
+                    .into_iter()
+                    .map(|client| {
+                        OpenedConnection::new(
+                            client,
+                            AuthMetadata {
+                                binding: spec().expected_auth().clone(),
+                                expiry: TokenExpiry::NonToken,
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            calls: AtomicUsize::new(0),
+        };
+        let lease = runtime.block_on(acquire(&manager, &factory));
+        let logical = Arc::new(LogicalConnection::from_handle(
+            ConnHandle::Pooled(Box::new(lease)),
+            CLOSE_TIMEOUT,
+        ));
+        let state = logical.state.clone();
+        let retained = Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals.set_item("method", method).unwrap();
+            globals.set_item("cancelled", cancelled).unwrap();
+            globals
+                .set_item("OperationalError", py.get_type::<OperationalError>())
+                .unwrap();
+            if cancelled {
+                let fetching = method == "fetchall";
+                let arm_pause = PyCFunction::new_closure(py, None, None, move |args, _| {
+                    if fetching {
+                        crate::async_fetch::_arm_fetch_publication_pause(args.py())
+                    } else {
+                        crate::async_execute::_arm_execute_publication_pause(args.py())
+                    }
+                    .map(Bound::unbind)
+                })
+                .unwrap();
+                let release_pause = PyCFunction::new_closure(py, None, None, move |_, _| {
+                    if fetching {
+                        crate::async_fetch::release_fetch_publication_pause();
+                    } else {
+                        crate::async_execute::release_execute_publication_pause();
+                    }
+                    Ok::<(), PyErr>(())
+                })
+                .unwrap();
+                globals.set_item("arm_pause", arm_pause).unwrap();
+                globals.set_item("release_pause", release_pause).unwrap();
+            }
+            globals
+                .set_item(
+                    "connection",
+                    Py::new(py, PyAsyncConnection::from_logical(logical, None, true)).unwrap(),
+                )
+                .unwrap();
+            py.run(
+                cr"
+import asyncio
+cursor = connection.cursor()
+del connection
+async def run():
+    global pending
+    paused = arm_pause() if cancelled else None
+    if method == 'executemany':
+        pending = cursor.executemany('SELECT ?', [(1,)], use_prepare=False)
+    elif method == 'execute':
+        pending = cursor.execute('SELECT 1', use_prepare=False)
+    else:
+        await cursor.execute('SELECT 1', use_prepare=False)
+        pending = cursor.fetchall()
+    try:
+        if cancelled:
+            await asyncio.wait_for(paused, timeout=5)
+            await asyncio.wait_for(pending._cancel_and_settle(), timeout=6)
+            try:
+                await pending
+            except OperationalError as error:
+                assert 'cancel' in str(error).lower(), str(error)
+            else:
+                raise AssertionError('Cancelled query published its result')
+        else:
+            await asyncio.wait_for(asyncio.shield(pending), timeout=5)
+        await cursor.close()
+    finally:
+        if cancelled:
+            release_pause()
+asyncio.run(run())
+",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            globals.unbind()
+        });
+        runtime.block_on(async {
+            let mut tasks = state.take_close_tasks();
+            tokio::time::timeout(CLOSE_TIMEOUT, async {
+                while let Some(result) = tasks.join_next().await {
+                    result.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        });
+        assert_eq!(Arc::strong_count(&transport), 1, "case={case}");
+        let next = runtime.block_on(acquire(&manager, &factory));
+        assert_eq!(factory.calls.load(Ordering::SeqCst), 2);
+        drop(next);
+        runtime.block_on(manager.shutdown()).unwrap();
+        Python::attach(|py| {
+            let pending = retained.bind(py).get_item("pending").unwrap().unwrap();
+            assert!(pending.call_method0("done").unwrap().is_truthy().unwrap());
+            assert!(pending.hasattr("_cancel_and_settle").unwrap());
+            assert!(retained.bind(py).contains("cursor").unwrap());
+        });
+    }
+}
+
+#[test]
 fn failed_result_publication_settles_the_public_future() {
     Python::attach(|py| {
         let delivery = ConnectDelivery::new(None, None);

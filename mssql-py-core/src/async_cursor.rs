@@ -992,10 +992,7 @@ impl PyAsyncCursor {
                 tracing::error!("PyAsyncCursor::close: failed: {error}");
             })?;
             record_result_set_status("closed");
-            Python::attach(|py| {
-                slf.borrow_mut(py).tds_client = None;
-                Ok(py.None())
-            })
+            Python::attach(|py| Ok(py.None()))
         };
         let future = in_cursor_operation_span(future, cursor_id, operation_id, "close", "closing");
         let future = async move {
@@ -1008,7 +1005,10 @@ impl PyAsyncCursor {
             py,
             session_state.clone().run_tracked(future),
         ) {
-            Ok(awaitable) => Ok(awaitable),
+            Ok(awaitable) => {
+                slf.borrow_mut(py).tds_client = None;
+                Ok(awaitable)
+            }
             Err(error) => {
                 session_state.release_operation(operation_id);
                 cleanup_started.store(false, Ordering::Release);
