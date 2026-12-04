@@ -3,8 +3,6 @@
 
 //! End-to-end MARS tests for `mssql-rs` against `mssql-mock-tds`.
 
-use std::time::Duration;
-
 use futures_util::StreamExt;
 use mssql_mock_tds::{
     ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SmpMockConfig, SqlDataType,
@@ -81,7 +79,6 @@ async fn mars_concurrent_interleaved_streams_and_shared_transaction() {
     }
     let (tx, rx) = oneshot::channel();
     let handle = tokio::spawn(async move { server.run_with_shutdown(rx).await });
-    tokio::time::sleep(Duration::from_millis(25)).await;
 
     let cfg = mars_config(addr);
     assert!(cfg.is_mars_enabled());
@@ -151,7 +148,6 @@ async fn mars_deadpool_reset_and_ping_recycling() {
     }
     let (tx, rx) = oneshot::channel();
     let handle = tokio::spawn(async move { server.run_with_shutdown(rx).await });
-    tokio::time::sleep(Duration::from_millis(25)).await;
 
     // 1. Reset recycling pool
     let pool = TdsManager::create_pool(mars_config(addr), 1).expect("build reset pool");
@@ -197,8 +193,8 @@ async fn mars_deadpool_reset_and_ping_recycling() {
     }
     drop(ping_pool);
 
-    tokio::time::sleep(Duration::from_millis(30)).await;
     {
+        // The carrier's packet is recorded before its response is sent.
         let guard = store.lock().await;
         let &first_id = guard.all().keys().next().expect("reset pool connection");
         let smp = guard.smp_details(first_id).expect("smp details");

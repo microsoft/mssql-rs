@@ -76,9 +76,25 @@ async fn start_mars_server(
     let registry = server.query_registry();
     let store = server.connection_store();
     let (tx, rx) = oneshot::channel();
+    // The listener is bound in `new`; connections queue until `run` accepts.
     let handle = tokio::spawn(async move { server.run_with_shutdown(rx).await });
-    tokio::time::sleep(Duration::from_millis(25)).await;
     (addr, registry, store, tx, handle)
+}
+
+/// Polls the mock's telemetry until `ready` holds; fails after 5 s.
+async fn wait_for_smp_details(
+    store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+    ready: impl Fn(&mssql_mock_tds::SmpConnectionDetails) -> bool,
+) -> mssql_mock_tds::SmpConnectionDetails {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let smp = first_smp_details(store).await;
+        if ready(&smp) {
+            return smp;
+        }
+        assert!(std::time::Instant::now() < deadline, "timed out: {smp:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 async fn connect_client(
@@ -237,8 +253,8 @@ async fn mock_mars_server_declines_mars_returns_error() {
         .await
         .expect_err("server declining MARS must fail cleanly");
     assert!(
-        matches!(err, Error::ProtocolError(_)),
-        "expected ProtocolError, got {err:?}"
+        matches!(&err, Error::ProtocolError(msg) if msg.contains("does not support MARS")),
+        "expected the PRELOGIN refusal, got {err:?}"
     );
 
     let _ = shutdown_tx.send(());
@@ -257,8 +273,8 @@ async fn mock_mars_pre_2005_server_version_rejected() {
         .await
         .expect_err("SQL Server 2000 (major 8) must reject MARS");
     assert!(
-        matches!(err, Error::ProtocolError(_)),
-        "expected ProtocolError for pre-2005 server, got {err:?}"
+        matches!(&err, Error::ProtocolError(msg) if msg.contains("major version 8")),
+        "expected the PRELOGIN version refusal, got {err:?}"
     );
 
     let _ = shutdown_tx.send(());
@@ -277,8 +293,8 @@ async fn mock_mars_pre_tds72_version_rejected() {
         .await
         .expect_err("TDS 7.1 must reject MARS");
     assert!(
-        matches!(err, Error::ProtocolError(_)),
-        "expected ProtocolError for pre-TDS 7.2, got {err:?}"
+        matches!(&err, Error::ProtocolError(msg) if msg.contains("0x71000001")),
+        "expected the LOGINACK TDS version refusal, got {err:?}"
     );
 
     let _ = shutdown_tx.send(());
@@ -353,9 +369,8 @@ async fn mock_mars_session_cache_15_concurrent_bounds_at_10_and_fins_5() {
     assert_eq!(client.active_mars_request_count(), 0);
     assert_eq!(client.mars_cached_session_count(), 10);
 
-    // Wait briefly for the 5 overflow FIN frames to reach the server BEFORE close_connection().
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let smp = first_smp_details(&store).await;
+    // The five overflow sessions are closed with FIN before close_connection().
+    let smp = wait_for_smp_details(&store, |smp| smp.smp_fin_count >= 5).await;
     assert_eq!(smp.smp_syn_count, 15);
     assert_eq!(smp.smp_fin_count, 5);
 
@@ -530,9 +545,15 @@ async fn mock_mars_dirty_drop_autocommit_recovers_via_attention() {
         assert_eq!(expect_int(&leaky.next_row().await.unwrap().unwrap()), 1);
     }
 
-    // Wait briefly for the bounded background ATTENTION cleanup task to settle.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(client.active_mars_request_count(), 0);
+    // The background ATTENTION cleanup task holds an active-request token.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while client.active_mars_request_count() != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cleanup did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(!client.is_connection_dead());
 
     let (mut fresh, res) = client
@@ -640,7 +661,8 @@ async fn mock_mars_server_fin_after_response_opens_fresh_sid() {
     assert_eq!(expect_int(&r1.next_row().await.unwrap().unwrap()), 1);
     r1.close_query().await.unwrap();
 
-    // Give driver time to process the server FIN on SID 0.
+    // No client API reports a processed server FIN, and the client cannot
+    // avoid reusing a session whose FIN is still in flight; let it arrive.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let (mut r2, _) = client
@@ -655,10 +677,9 @@ async fn mock_mars_server_fin_after_response_opens_fresh_sid() {
     let _ = server_handle.await;
 
     let smp = first_smp_details(&store).await;
-    assert!(
-        smp.smp_syn_count >= 2,
-        "expected fresh SYN after server FIN on SID 0, got {}",
-        smp.smp_syn_count
+    assert_eq!(
+        smp.smp_syn_count, 2,
+        "expected one fresh SYN after server FIN on SID 0"
     );
 }
 
