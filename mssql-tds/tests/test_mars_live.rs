@@ -332,6 +332,47 @@ mod mars_live_tests {
         Ok(())
     }
 
+    /// Two `USE` batches running at once leave the client unable to tell which
+    /// one SQL Server applied last, so the next request asks the server.
+    #[tokio::test]
+    async fn live_mars_overlapping_database_changes_resync_from_the_server()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = connect_mars(EncryptionSetting::On).await?;
+        let mut r1 = client.create_request()?;
+        let mut r2 = client.create_request()?;
+        // Each stalls mid-result on SMP flow control, so both are still running
+        // on the server when the other's database change is read.
+        for (request, database) in [(&mut r1, "tempdb"), (&mut r2, "msdb")] {
+            let result = request
+                .execute(
+                    format!(
+                        "USE {database}; SELECT TOP (5000) DB_NAME() AS db, REPLICATE(N'P', 400) AS pad \
+                         FROM sys.all_objects a CROSS JOIN sys.all_objects b"
+                    ),
+                    (),
+                )
+                .await?;
+            if !matches!(result, StatementResult::Rows) {
+                assert!(request.advance_to_rows().await?);
+            }
+        }
+        r1.close_query().await?;
+        r2.close_query().await?;
+        assert_eq!(client.current_database(), "master");
+
+        let (mut next, _) = client
+            .execute_request("SELECT DB_NAME()".to_string(), ())
+            .await?;
+        let server_database = expect_str(&next.next_row().await?.unwrap(), 0);
+        next.close_query().await?;
+        assert_eq!(server_database, "msdb");
+        assert_eq!(client.current_database(), server_database);
+
+        drop((r1, r2, next));
+        client.close_connection().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn live_mars_per_sid_cancel_preserves_sibling() -> Result<(), Box<dyn std::error::Error>>
     {

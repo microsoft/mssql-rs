@@ -1786,11 +1786,31 @@ impl MarsConnection {
 
     /// Re-establishes authoritative connection-default database/language when
     /// overlapping environment-mutating batches made client-observed order uncertain.
-    pub(crate) async fn resync_uncertain_env_if_needed(self: &Arc<Self>) -> TdsResult<()> {
+    ///
+    /// Callers run it once admitted, within what is left of the command budget
+    /// that started at `started`; a timeout or cancellation leaves the state
+    /// uncertain for the next command to settle.
+    pub(crate) async fn resync_uncertain_env_if_needed(
+        self: &Arc<Self>,
+        timeout_sec: Option<u32>,
+        started: std::time::Instant,
+        cancel: Option<&CancelHandle>,
+    ) -> TdsResult<()> {
         if !self.is_env_state_uncertain() {
             return Ok(());
         }
-        let _guard = self.resync_mutex.lock().await;
+        let remaining = |started: std::time::Instant| {
+            TdsClient::deduct_timeout(timeout_sec, started.elapsed())
+                .into_timeout()
+                .map(|resolved| resolved.seconds())
+        };
+        let _guard = bounded_wait(
+            self.resync_mutex.lock(),
+            command_deadline(remaining(started)?),
+            cancel,
+            "waiting for the MARS environment resync",
+        )
+        .await?;
         if !self.is_env_state_uncertain() {
             return Ok(());
         }
@@ -1801,12 +1821,26 @@ impl MarsConnection {
                     .to_string(),
             ));
         }
+        // A batch that changes the environment while the probe runs makes its
+        // answer stale, so the answer is published only if none started or ended.
+        let epoch = {
+            let env = self
+                .shared_env
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (env.active_env_mutators == 0).then_some(env.database_change_count)
+        };
+        let timeout = remaining(started)?;
         let mut client = self.build_session_client()?;
         let res = async {
             client
                 .execute_internal_resync(
                     "SELECT DB_NAME(), @@LANGUAGE".to_string(),
-                    ExecuteOptions::default(),
+                    ExecuteOptions {
+                        timeout,
+                        cancel,
+                        ..Default::default()
+                    },
                 )
                 .await?;
             let row = client.next_row().await?;
@@ -1829,14 +1863,16 @@ impl MarsConnection {
                         .shared_env
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    if let Some(db) = db {
-                        env.database = db;
+                    if epoch == Some(env.database_change_count) && env.active_env_mutators == 0 {
+                        if let Some(db) = db {
+                            env.database = db;
+                        }
+                        if let Some(lang) = lang {
+                            env.language = lang;
+                        }
+                        env.database_change_count = env.database_change_count.wrapping_add(1);
+                        env.env_state_uncertain = false;
                     }
-                    if let Some(lang) = lang {
-                        env.language = lang;
-                    }
-                    env.database_change_count = env.database_change_count.wrapping_add(1);
-                    env.env_state_uncertain = false;
                 }
                 if let Some(net) = client.take_network_transport_for_mars_cache() {
                     self.checkin_session(net);
@@ -1844,15 +1880,22 @@ impl MarsConnection {
                 Ok(())
             }
             Ok(None) => {
-                // Mock server returning empty DONE without rows: clear uncertain flag cleanly.
-                self.shared_env
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .env_state_uncertain = false;
-                if let Some(net) = client.take_network_transport_for_mars_cache() {
+                self.mark_unrecoverable();
+                Err(Error::ProtocolError(
+                    "The MARS environment resync query returned no row".to_string(),
+                ))
+            }
+            // The core settled its own timeout or cancellation with ATTENTION; a
+            // session it could not settle is retired by the core and closed here.
+            Err(err @ (Error::TimeoutError(_) | Error::OperationCancelledError(_))) => {
+                if !client.mars_operation_interrupted()
+                    && !client.has_open_batch()
+                    && client.is_smp_transport_clean()
+                    && let Some(net) = client.take_network_transport_for_mars_cache()
+                {
                     self.checkin_session(net);
                 }
-                Ok(())
+                Err(err)
             }
             Err(err) => {
                 self.mark_unrecoverable();
@@ -2122,7 +2165,11 @@ impl MarsHandle {
             )
             .await?;
         if self.mars.is_env_state_uncertain() {
-            Box::pin(self.mars.resync_uncertain_env_if_needed()).await?;
+            Box::pin(
+                self.mars
+                    .resync_uncertain_env_if_needed(timeout_sec, started, cancel_handle),
+            )
+            .await?;
         }
         let mut client = self.mars.build_session_client()?;
         if let Some(guard) = admitted.reset_guard.as_ref() {
@@ -2362,9 +2409,6 @@ impl TdsRequest {
         self.release_session_if_clean();
         let started = std::time::Instant::now();
 
-        // Resync uncertain environment state before starting a dependent command.
-        self.mars.resync_uncertain_env_if_needed().await?;
-
         let admitted = self
             .mars
             .admit_request(
@@ -2375,6 +2419,10 @@ impl TdsRequest {
             )
             .await?;
         self.checkout_generation = admitted.generation;
+        // Under this request's admission, so no reset can be armed beneath the probe.
+        self.mars
+            .resync_uncertain_env_if_needed(timeout_sec, started, cancel_handle)
+            .await?;
 
         let mut client = self.mars.build_session_client()?;
         if let Some(ref guard) = admitted.reset_guard {

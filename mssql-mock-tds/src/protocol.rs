@@ -556,13 +556,39 @@ pub fn build_reset_connection_envchange_token() -> BytesMut {
 /// Prepends an `ENVCHANGE` type 18 (`ResetConnection`) token to the first TDS
 /// `TabularResult` packet in `packets` (re-framing packet lengths if needed).
 pub fn prepend_reset_connection_ack(packets: BytesMut) -> BytesMut {
+    prepend_tokens(packets, &build_reset_connection_envchange_token())
+}
+
+/// Database `ENVCHANGE` (`MS-TDS 2.2.7.9`, type 1) to `database`, with an
+/// empty old value.
+pub fn build_database_envchange_token(database: &str) -> BytesMut {
+    let name: Vec<u16> = database.encode_utf16().collect();
+    let mut token = BytesMut::with_capacity(5 + 2 * name.len());
+    token.put_u8(TokenType::EnvChange as u8);
+    token.put_u16_le((1 + 1 + 2 * name.len() + 1) as u16);
+    token.put_u8(1);
+    token.put_u8(name.len() as u8);
+    for unit in name {
+        token.put_u16_le(unit);
+    }
+    token.put_u8(0);
+    token
+}
+
+/// Prefixes a framed response with [`build_database_envchange_token`], as the
+/// answer to a batch running `USE database` starts.
+pub fn prepend_database_change(packets: BytesMut, database: &str) -> BytesMut {
+    prepend_tokens(packets, &build_database_envchange_token(database))
+}
+
+/// Re-frames a response with `tokens` before its first token.
+fn prepend_tokens(packets: BytesMut, tokens: &[u8]) -> BytesMut {
     if packets.len() < PACKET_HEADER_SIZE {
         return packets;
     }
-    let env = build_reset_connection_envchange_token();
-    // Extract full TDS payload across all packets, prepend env token, and re-packetize.
-    let mut payload = BytesMut::with_capacity(env.len() + packets.len());
-    payload.extend_from_slice(&env);
+    // Extract full TDS payload across all packets, prepend the tokens, and re-packetize.
+    let mut payload = BytesMut::with_capacity(tokens.len() + packets.len());
+    payload.extend_from_slice(tokens);
     let mut pos = 0usize;
     while pos + PACKET_HEADER_SIZE <= packets.len() {
         let len = u16::from_be_bytes([packets[pos + 2], packets[pos + 3]]) as usize;
@@ -755,30 +781,7 @@ pub fn build_login_ack_with_version(tds_version: u32, server_major_version: u8) 
     token_data[env_length_pos] = (env_token_length & 0xFF) as u8;
     token_data[env_length_pos + 1] = ((env_token_length >> 8) & 0xFF) as u8;
 
-    // Add EnvChange token for database name (0xE3)
-    token_data.put_u8(TokenType::EnvChange as u8);
-
-    // EnvChange token length (little-endian)
-    let db_env_length_pos = token_data.len();
-    token_data.put_u16_le(0); // Placeholder
-
-    // Type: DATABASE (1)
-    token_data.put_u8(1);
-
-    // New database name: "master"
-    let db_name = "master";
-    token_data.put_u8(db_name.len() as u8);
-    for ch in db_name.encode_utf16() {
-        token_data.put_u16_le(ch);
-    }
-
-    // Old value length: 0 (no old value)
-    token_data.put_u8(0);
-
-    // Update EnvChange length (little-endian)
-    let db_env_token_length = (token_data.len() - db_env_length_pos - 2) as u16;
-    token_data[db_env_length_pos] = (db_env_token_length & 0xFF) as u8;
-    token_data[db_env_length_pos + 1] = ((db_env_token_length >> 8) & 0xFF) as u8;
+    token_data.extend_from_slice(&build_database_envchange_token("master"));
 
     // Add EnvChange token for packet size (0xE3)
     token_data.put_u8(TokenType::EnvChange as u8);

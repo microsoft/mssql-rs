@@ -427,6 +427,8 @@ pub struct QueryRegistry {
     following_result_sets: HashMap<String, Vec<ResultSetResponse>>,
     /// Queries after whose response the server closes the connection.
     closing_queries: HashSet<String>,
+    /// Database each listed SQL batch changes to (see [`Self::set_database_change`]).
+    database_changes: HashMap<String, String>,
     /// Whether Login7's session-recovery request (feature `0x01`) is acknowledged.
     session_recovery: bool,
     data_classification_ack: DataClassificationAck,
@@ -454,6 +456,7 @@ impl QueryRegistry {
             data_classification: HashMap::new(),
             following_result_sets: HashMap::new(),
             closing_queries: HashSet::new(),
+            database_changes: HashMap::new(),
             session_recovery: false,
             data_classification_ack: DataClassificationAck::default(),
             json_ack: None,
@@ -481,6 +484,7 @@ impl QueryRegistry {
         self.data_classification.remove(&query);
         self.following_result_sets.remove(&query);
         self.closing_queries.remove(&query);
+        self.database_changes.remove(&query);
     }
 
     /// Closes the connection after answering `query`, which must be registered.
@@ -494,6 +498,20 @@ impl QueryRegistry {
     /// Whether the connection closes after answering `query`.
     pub fn closes_connection_after(&self, query: &str) -> bool {
         self.closing_queries.contains(&query.to_uppercase())
+    }
+
+    /// Makes the answer to the SQL batch `query` start with a Database `ENVCHANGE`
+    /// (`MS-TDS 2.2.7.9`) to `database`, as a batch running `USE database` does.
+    pub fn set_database_change(&mut self, query: impl Into<String>, database: impl Into<String>) {
+        self.database_changes
+            .insert(query.into().to_uppercase(), database.into());
+    }
+
+    /// The database the answer to `query` changes to, if any.
+    pub fn database_change(&self, query: &str) -> Option<&str> {
+        self.database_changes
+            .get(&query.to_uppercase())
+            .map(String::as_str)
     }
 
     /// Acknowledge Login7's session-recovery request so clients can reconnect.

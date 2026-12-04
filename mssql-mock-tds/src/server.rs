@@ -14,7 +14,7 @@ use crate::protocol::{
     build_routing_login_response, build_transaction_manager_response,
     build_transaction_manager_response_for, parse_fedauth_token, parse_login7, parse_login7_auth,
     parse_prelogin_mars_requested, parse_sql_batch, parse_transaction_descriptor_header,
-    parse_transaction_manager_flags, parse_transaction_manager_request,
+    parse_transaction_manager_flags, parse_transaction_manager_request, prepend_database_change,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY,
@@ -722,12 +722,12 @@ impl ConnectionProcessor {
                                     &following_result_sets,
                                     &trailing_info,
                                 );
-                                self.close_after_response = self
-                                    .query_registry
-                                    .lock()
-                                    .await
-                                    .closes_connection_after(&sql);
-                                Some(packet)
+                                let registry = self.query_registry.lock().await;
+                                self.close_after_response = registry.closes_connection_after(&sql);
+                                Some(match registry.database_change(&sql) {
+                                    Some(database) => prepend_database_change(packet, database),
+                                    None => packet,
+                                })
                             } else {
                                 info!("No registered response, returning empty result");
                                 // Return DONE token
@@ -740,7 +740,11 @@ impl ConnectionProcessor {
                                 resp_header.write(&mut packet);
                                 packet.extend_from_slice(&response);
 
-                                Some(packet)
+                                let registry = self.query_registry.lock().await;
+                                Some(match registry.database_change(&sql) {
+                                    Some(database) => prepend_database_change(packet, database),
+                                    None => packet,
+                                })
                             }
                         }
                         Err(e) => {

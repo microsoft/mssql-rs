@@ -12,7 +12,7 @@ use mssql_mock_tds::{
 use mssql_tds::connection::client_context::ClientContext;
 use mssql_tds::connection::tds_client::{ExecuteOptions, ResultSet, StatementResult, TdsClient};
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
-use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+use mssql_tds::core::{CancelHandle, EncryptionOptions, EncryptionSetting};
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::error::Error;
 use mssql_tds::message::transaction_management::TransactionIsolationLevel;
@@ -1288,6 +1288,225 @@ async fn mock_mars_admission_wait_is_charged_to_the_command_timeout() {
 
     carrier.close_query().await.unwrap();
     drop((carrier, late));
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+const ENV_PROBE: &str = "SELECT DB_NAME(), @@LANGUAGE";
+
+fn env_probe_response(database: &str, language: &str) -> QueryResponse {
+    QueryResponse::new(
+        vec![
+            ColumnDefinition::new("", SqlDataType::NVarChar),
+            ColumnDefinition::new("", SqlDataType::NVarChar),
+        ],
+        vec![Row::new(vec![
+            ColumnValue::NVarChar(database.to_string()),
+            ColumnValue::NVarChar(language.to_string()),
+        ])],
+    )
+}
+
+fn sql_batches(smp: &mssql_mock_tds::SmpConnectionDetails) -> usize {
+    smp.tds_packets
+        .iter()
+        .filter(|packet| packet.packet_type == 0x01)
+        .count()
+}
+
+/// Two batches whose database changes overlap leave the database unknown: the
+/// order their answers are read in does not show which one the server applied last.
+async fn overlap_database_changes(
+    client: &mut TdsClient,
+    registry: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::QueryRegistry>>,
+) {
+    {
+        let mut reg = registry.lock().await;
+        for database in ["A_DB", "B_DB"] {
+            let sql = format!("USE {database}; SELECT 1");
+            reg.register(&sql, int_rows_response("v", &[1]));
+            reg.set_database_change(sql, database);
+        }
+    }
+    let mut first = client.create_request().unwrap();
+    let mut second = client.create_request().unwrap();
+    for (request, database) in [(&mut first, "A_DB"), (&mut second, "B_DB")] {
+        let result = request
+            .execute(format!("USE {database}; SELECT 1"), ())
+            .await
+            .unwrap();
+        assert_eq!(result, StatementResult::Rows);
+    }
+    first.close_query().await.unwrap();
+    second.close_query().await.unwrap();
+    assert_eq!(client.current_database(), "master");
+}
+
+#[tokio::test]
+async fn mock_mars_uncertain_environment_is_resynced_before_the_next_request() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    overlap_database_changes(&mut client, &registry).await;
+    registry
+        .lock()
+        .await
+        .register(ENV_PROBE, env_probe_response("B_DB", "Deutsch"));
+
+    let mut next = client.create_request().unwrap();
+    next.execute("SELECT 2".to_string(), ()).await.unwrap();
+    next.close_query().await.unwrap();
+    assert_eq!(client.current_database(), "B_DB");
+    assert_eq!(client.current_language(), "Deutsch");
+
+    drop(next);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// The resync is part of the command that needs it: its query, and its wait
+/// behind another command's resync, end with the command's timeout or
+/// cancellation, and the connection stays usable.
+#[tokio::test]
+async fn mock_mars_environment_resync_is_bounded_by_the_command() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    overlap_database_changes(&mut client, &registry).await;
+    registry.lock().await.register(
+        ENV_PROBE,
+        env_probe_response("B_DB", "us_english").with_delay(Duration::from_secs(3)),
+    );
+
+    let started = std::time::Instant::now();
+    let result = client
+        .execute("SELECT 2".to_string(), timeout_after(1))
+        .await;
+    let elapsed = started.elapsed();
+    assert!(matches!(result, Err(Error::TimeoutError(_))), "{result:?}");
+    assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+
+    let handle = client.mars_handle().unwrap();
+    let mut probing = client.create_request().unwrap();
+    let mut timed = client.create_request().unwrap();
+    let mut cancelled = client.create_request().unwrap();
+    let cancel = CancelHandle::new();
+    let probes = sql_batches(&first_smp_details(&store).await);
+    let (result, ()) = tokio::join!(
+        probing.execute(
+            "SELECT 2".to_string(),
+            ExecuteOptions {
+                cancel: Some(&cancel),
+                ..Default::default()
+            },
+        ),
+        async {
+            wait_for_smp_details(&store, |smp| sql_batches(smp) > probes).await;
+            cancel.cancel();
+        },
+    );
+    assert!(
+        matches!(result, Err(Error::OperationCancelledError(_))),
+        "{result:?}"
+    );
+    assert_eq!(client.current_database(), "master");
+
+    let cancel = CancelHandle::new();
+    let probes = sql_batches(&first_smp_details(&store).await);
+    let (probed, (timed_out, was_cancelled, leased, elapsed)) =
+        tokio::join!(probing.execute("SELECT 2".to_string(), ()), async {
+            wait_for_smp_details(&store, |smp| sql_batches(smp) > probes).await;
+            let started = std::time::Instant::now();
+            let (timed_out, was_cancelled, leased, ()) = tokio::join!(
+                timed.execute("SELECT 3".to_string(), timeout_after(1)),
+                cancelled.execute(
+                    "SELECT 4".to_string(),
+                    ExecuteOptions {
+                        cancel: Some(&cancel),
+                        ..Default::default()
+                    },
+                ),
+                handle.acquire_session(false, Some(1), None),
+                async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    cancel.cancel();
+                },
+            );
+            (timed_out, was_cancelled, leased.err(), started.elapsed())
+        });
+    probed.unwrap();
+    assert!(
+        matches!(timed_out, Err(Error::TimeoutError(_))),
+        "{timed_out:?}"
+    );
+    assert!(
+        matches!(was_cancelled, Err(Error::OperationCancelledError(_))),
+        "{was_cancelled:?}"
+    );
+    assert!(matches!(leased, Some(Error::TimeoutError(_))), "{leased:?}");
+    assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+    assert_eq!(client.current_database(), "B_DB");
+
+    probing.close_query().await.unwrap();
+    drop((probing, timed, cancelled));
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A database change made while a resync's query runs makes its answer stale,
+/// so the answer is not published and the next command resyncs again.
+#[tokio::test]
+async fn mock_mars_environment_resync_discards_an_answer_made_stale_meanwhile() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    // Admitted once, a lease runs its commands without waiting for a resync.
+    let mut lease = client
+        .mars_handle()
+        .unwrap()
+        .acquire_session(false, None, None)
+        .await
+        .unwrap();
+    overlap_database_changes(&mut client, &registry).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            ENV_PROBE,
+            env_probe_response("B_DB", "us_english").with_delay(Duration::from_secs(1)),
+        );
+        reg.set_database_change("USE C_DB", "C_DB");
+    }
+
+    let mut probing = client.create_request().unwrap();
+    let probes = sql_batches(&first_smp_details(&store).await);
+    let (probed, ()) = tokio::join!(probing.execute("SELECT 2".to_string(), ()), async {
+        wait_for_smp_details(&store, |smp| sql_batches(smp) > probes).await;
+        lease.execute("USE C_DB".to_string(), ()).await.unwrap();
+        lease.close_query().await.unwrap();
+    });
+    probed.unwrap();
+    probing.close_query().await.unwrap();
+    assert_eq!(client.current_database(), "C_DB");
+
+    // Only a second resync can report D_DB.
+    registry
+        .lock()
+        .await
+        .register(ENV_PROBE, env_probe_response("D_DB", "us_english"));
+    probing.execute("SELECT 3".to_string(), ()).await.unwrap();
+    probing.close_query().await.unwrap();
+    assert_eq!(client.current_database(), "D_DB");
+
+    drop((probing, lease));
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;

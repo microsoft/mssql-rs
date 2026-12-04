@@ -2637,7 +2637,8 @@ impl TdsClient {
             .await?;
 
         if mars.is_env_state_uncertain() {
-            Box::pin(mars.resync_uncertain_env_if_needed()).await?;
+            Box::pin(mars.resync_uncertain_env_if_needed(timeout_sec, started, cancel_handle))
+                .await?;
         }
         let elapsed = started.elapsed();
 

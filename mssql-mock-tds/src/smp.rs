@@ -20,7 +20,7 @@ use crate::protocol::{
     build_commit_without_transaction_tokens, build_done_token, build_done_token_with_status,
     build_error_response, build_query_results, build_terminal_error_tokens,
     build_transaction_manager_response_for, parse_sql_batch, parse_transaction_descriptor_header,
-    parse_transaction_manager_flags, parse_transaction_manager_request,
+    parse_transaction_manager_flags, parse_transaction_manager_request, prepend_database_change,
     prepend_reset_connection_ack,
 };
 use crate::query_response::{
@@ -821,6 +821,7 @@ async fn process_session_tds_packets(
                 match parse_sql_batch(packet_body) {
                     Ok(sql) => {
                         let reg = query_registry.lock().await;
+                        let database_change = reg.database_change(&sql).map(str::to_string);
                         let lookup = reg.get(&sql).cloned().map(|r| {
                             (
                                 r,
@@ -855,6 +856,9 @@ async fn process_session_tds_packets(
                             pkt.extend_from_slice(&done);
                             (None, pkt, false)
                         };
+                        if let Some(database) = database_change {
+                            resp = prepend_database_change(resp, &database);
+                        }
                         if wants_reset_ack {
                             resp = prepend_reset_connection_ack(resp);
                         }
