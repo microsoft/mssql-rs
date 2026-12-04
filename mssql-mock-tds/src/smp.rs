@@ -358,6 +358,9 @@ where
     let mut read_buf = BytesMut::with_capacity(8192);
     let mut stall_release: Option<tokio::time::Instant> = None;
     let mut stall_released = false;
+    // One past the highest SID opened so far: SQL Server accepts a SYN for this SID
+    // or for a closed lower one, and closes the connection on any SID above it.
+    let mut next_new_sid: u32 = 0;
 
     loop {
         // Flush any outbound SMP frames whose send window is currently open.
@@ -415,6 +418,20 @@ where
                                     "Duplicate SMP SYN for active SID {}",
                                     header.sid
                                 )));
+                            }
+                            // spec-ambiguities.md, MC-SMP 3.3.2.2.
+                            let sid = u32::from(header.sid);
+                            if sid > next_new_sid {
+                                return Err(record_violation(
+                                    details,
+                                    format!(
+                                        "SMP SYN for SID {sid} skips ahead of the next new SID \
+                                         {next_new_sid}"
+                                    ),
+                                ));
+                            }
+                            if sid == next_new_sid {
+                                next_new_sid += 1;
                             }
                             details.smp_syn_count += 1;
                             details.opened_sids.push(header.sid);
@@ -1323,6 +1340,19 @@ mod tests {
         }
         let violation = single_violation(client_io, server_task).await;
         assert!(violation.contains("SEQNUM 5, WNDW 4"), "{violation}");
+    }
+
+    #[tokio::test]
+    async fn syn_skipping_ahead_of_the_next_new_sid_is_rejected() {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        for sid in [0, 1, 3] {
+            write_frame(&mut client_io, SmpHeader::syn(sid, 4), &[]).await;
+        }
+        let violation = single_violation(client_io, server_task).await;
+        assert!(
+            violation.contains("SID 3 skips ahead of the next new SID 2"),
+            "{violation}"
+        );
     }
 
     #[tokio::test]

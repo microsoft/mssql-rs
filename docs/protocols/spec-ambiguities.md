@@ -31,8 +31,9 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
 | `MS-TDS` | `2.2.6.4` | LOGIN7 `PacketSize` with MARS over TLS | An encrypted SQL Server grants 16,384 to larger requests and then resets a MARS connection on its first 16,400-byte SMP frame, so MARS over TLS requests at most 16,368 |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | `NEWVALUE` is 0 bytes and `OLDVALUE` is the 8-byte LE ended transaction descriptor (matching the section table, not the contradictory prose note) |
+| `MC-SMP` | `2.1` | SMP frames over a TLS-encrypted connection | SQL Server parses each TLS record as whole SMP frames totalling at most one packet plus its SMP header and resets the connection otherwise, so over TLS each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; MARS starts at ~512 KiB of credit, grows to ~8 MiB and ACKs every half window while a reader keeps up, and keeps 4 packets / ACK every 2 for other peers |
-| `MC-SMP` | `2.1` | SMP frames over a TLS-encrypted connection | SQL Server resets the connection when one TLS record carries more than one SMP frame, so frames are coalesced into one write only on plaintext streams |
+| `MC-SMP` | `3.3.2.2` | SID of a new session | SQL Server closes the connection on a `SYN` whose SID skips past one above the highest SID opened (closed lower SIDs may be reused), so SIDs are allocated in sequence and each `SYN` is queued under the allocation lock |
 
 ## MS-TDS 2.2.3.1.2 — `RESETCONNECTION` with cached idle MARS `[MC-SMP]` sessions
 
@@ -123,8 +124,8 @@ asked. Without MARS every granted size works. With MARS, a granted 16,384 makes 
 packet a 16,400-byte SMP frame, and the server resets the connection (`WSAECONNRESET`) on the first
 one, while 16,192 works. Microsoft.Data.SqlClient refuses the same MARS connections before sending,
 with SNI error 32 ("Packet size too large for SSL Encrypt/Decrypt operations"), for every request
-above 16,384. The server-side reason is not established: the `MC-SMP 2.1` entry records that a frame
-continuing into the next TLS record can be accepted.
+above 16,384. A 16,400-byte frame cannot fit in one TLS record, and SQL Server rejects a frame split
+across records (`MC-SMP 2.1`).
 
 **Resolution (what we do).** When MARS is enabled and traffic stays encrypted after login
 (`Mandatory` or `Strict`), LOGIN7 requests at most 16,368 bytes, the record size less the SMP
@@ -162,6 +163,40 @@ type 17 identically to `CommitTransaction`/`RollbackTransaction`/`DefectTransact
 `test_parse_transaction_ended_fixed_bytes`, `test_parse_transaction_ended_rejects_nonempty_new_value`;
 `mssql-tds/src/connection/execution_context.rs` + `test_transaction_ended_env_change_clears_descriptor`;
 `mssql-tds/src/connection/mars.rs` + `transaction_state_cas_and_ambiguous_batch_begin`.
+
+## MC-SMP 2.1 — SMP frames over a TLS-encrypted connection
+
+**What the spec says / leaves open.** `[MC-SMP] 2.1` layers SMP "above existing reliable transport
+mechanisms" and defines it as transport-independent, so a peer should parse frames out of a byte
+stream. With `[MS-TDS]` encryption the stream under SMP is TLS, and neither spec says how SMP frames
+may fall across TLS records.
+
+**What really happens.** SQL Server parses each TLS record on its own. A record must hold whole SMP
+frames, at most the negotiated packet size plus the 16-byte SMP header in total. Otherwise SQL Server
+resets the connection (`WSAECONNRESET`):
+- A frame split across records fails, even when it is written alone.
+- A record holding more than one packet of whole frames fails. At packet size 8,000, records of whole
+  frames up to 8,016 bytes work and 8,032 bytes fail; at 4,096, 4,112 work and 4,128 fail.
+
+Small records holding several frames work, for example seven `SYN`s and a `DATA` frame (238 bytes),
+or a `SYN` and seven `DATA` frames (898 bytes). Over plaintext TCP any number of frames per write
+works. A frame longer than 16,384 bytes cannot fit in one record; see `MS-TDS 2.2.6.4`. Resets once
+blamed on any record holding more than one frame were out-of-order `SYN`s (`MC-SMP 3.3.2.2`).
+
+**Resolution (what we do).** `SmpDriver` coalesces queued frames into one write only when
+`Stream::is_tls()` is false. Over TLS every frame, including graceful-shutdown `FIN`s, is written
+alone, and MARS over TLS requests a packet size whose frames fit one record (`MS-TDS 2.2.6.4`), so
+each record carries exactly one whole frame.
+
+**Authoritative source.** Empirical, `mcr.microsoft.com/mssql/server:2025-latest` with the Windows
+Schannel engine: 15 concurrent MARS requests, each sending 40 KB batches, with frames coalesced up to
+a byte limit or records capped below a frame, at packet sizes 4,096 and 8,000; tcpdump captures of
+the client's record sizes.
+
+**Pinned by.** `mssql-tds/src/connection/transport/smp/driver.rs` +
+`tls_streams_never_share_a_write_between_frames`, `tls_shutdown_writes_each_fin_alone`,
+`queued_frames_share_one_write_and_one_flush`; `mssql-tds/src/message/login.rs` +
+`mars_over_tls_caps_the_requested_packet_size`.
 
 ## MC-SMP 3.1.3.1 / 3.1.5.2.3 — Receive window wider than the initial four packets
 
@@ -218,31 +253,39 @@ live `mssql-tds/tests/test_mars_live.rs` on each version, including
 `live_mars_large_reads_grow_per_request_and_keep_growth_per_lease` and
 `live_mars_interleaved_large_reads_share_window_growth`.
 
-## MC-SMP 2.1 — SMP frames over a TLS-encrypted connection
+## MC-SMP 3.3.2.2 — SID of a new session
 
-**What the spec says / leaves open.** `[MC-SMP] 2.1` layers SMP "above existing reliable transport
-mechanisms" and defines it as transport-independent, so a peer should parse frames out of a byte
-stream. With `[MS-TDS]` encryption the stream under SMP is TLS, and neither spec says how SMP frames
-may fall across TLS records.
+**What the spec says / leaves open.** `[MC-SMP] 3.3.2.2` tells the client to "choose a unique
+session identifier (SID)" for each new session, and `2.2.1` only requires the SID to be unique
+among the sessions of the connection. `3.1.4.4` lets a SID be reused once both sides have sent
+`FIN`. Nothing constrains which unused SID a client picks, or the order of `SYN`s.
 
-**What really happens.** SQL Server resets the connection (`WSAECONNRESET`) when one TLS record
-carries more than one SMP frame — for example a new session's `SYN` together with its first `DATA`,
-or `DATA` frames of several sessions written together, even when every frame is whole and the
-record is under 16 KiB. One frame per record works, and a frame may continue into the next record
-(a 16,385-byte frame sent as records of 16,384 and 1 bytes works). Over plaintext TCP any number of
-frames per write works. Separately, a MARS connection that is granted a packet size of 16,384 is
-reset on its first full-size frame; see `MS-TDS 2.2.6.4`.
+**What really happens.** SQL Server accepts a `SYN` only for the SID one above the highest SID opened
+so far on the connection (SID 0 first) or for a closed SID below it. It closes the connection on a
+`SYN` that skips ahead, without logging anything (a TCP reset when client data is still unread). A
+first `SYN` for SID 1, 5, 100 or 65,530, a `SYN` for SID 2 after only SID 0, and `SYN`s for SIDs 13,
+14 and 15 sent before 12 all close the connection. Reusing closed lower SIDs works, and so does
+wrapping from SID 65,535 back to 0.
+`Microsoft.Data.SqlClient` increments `_nextSessionId` and sends the `SYN` under one lock, so its
+`SYN`s never skip ahead.
 
-**Resolution (what we do).** `SmpDriver` coalesces queued frames into one write only when
-`Stream::is_tls()` is false. Over TLS every frame, including graceful-shutdown `FIN`s, is written
-alone, so each record carries a single frame.
+**Resolution (what we do).** `SessionTable::allocate_sid` hands out SIDs in sequence from 0 and, after
+they wrap, the next free SID. `SmpMultiplexer::open_session` allocates the SID and queues its `SYN`
+under the same lock, so `SYN`s reach the wire in SID order. Queuing the `SYN` after releasing that
+lock let concurrent opens overtake each other (for example `SYN` 1 ahead of `SYN` 0), and SQL Server
+closed up to one connection in three that opened four sessions at once, with or without TLS.
 
-**Authoritative source.** Empirical, `mcr.microsoft.com/mssql/server:2025-latest` with the Windows
-Schannel engine: forced coalescing versus one frame per write, packet sizes 4,000 to 32,767.
+**Authoritative source.** Empirical, `mcr.microsoft.com/mssql/server:2025-latest`, plaintext and
+TLS: tcpdump captures of the resets; SID allocation forced to start at 5, 65,530 or 100 counting
+down, to step by 2, and to reuse the lowest free SID; 99,000 sessions on one connection across the
+wrap. Reference driver: `dotnet/SqlClient`
+`src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/ManagedSni/SniMarsConnection.netcore.cs`
+(`CreateMarsSession`) and `SniMarsHandle.netcore.cs` (its constructor sends `SMUX_SYN`).
 
 **Pinned by.** `mssql-tds/src/connection/transport/smp/driver.rs` +
-`tls_streams_never_share_a_write_between_frames`, `tls_shutdown_writes_each_fin_alone`,
-`queued_frames_share_one_write_and_one_flush`.
+`contended_opens_send_their_syns_in_sid_order`; `mssql-mock-tds/src/smp.rs` +
+`syn_skipping_ahead_of_the_next_new_sid_is_rejected`. The mock enforces the rule for every MARS
+test.
 
 ## Entry template
 

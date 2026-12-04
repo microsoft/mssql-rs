@@ -152,7 +152,8 @@ pub(crate) struct SmpDriver {
     batch_done: Vec<oneshot::Sender<TdsResult<()>>>,
     /// Reused for multi-frame batches and header-only frames.
     coalesce_buf: Vec<u8>,
-    /// Off for TLS streams, where SQL Server reads at most one frame per record.
+    /// Off for TLS streams: SQL Server parses each TLS record as whole SMP frames
+    /// of at most one packet in total (spec-ambiguities.md, MC-SMP 2.1).
     coalesce_writes: bool,
     /// Best-effort FIN frames queued during graceful shutdown before `poll_shutdown`.
     shutdown_fins: VecDeque<[u8; SMP_HEADER_SIZE]>,
@@ -375,8 +376,8 @@ impl SmpDriver {
 
     /// Starts writing `first` together with the frames already queued behind it,
     /// within `MAX_COALESCED_BYTES` and the per-poll command budget, so they share
-    /// one write sequence and one flush. Over TLS every frame is written alone:
-    /// SQL Server reads at most one SMP frame per TLS record. Returns `true` if
+    /// one write sequence and one flush. Over TLS every frame is written alone, so
+    /// each TLS record holds exactly one whole frame. Returns `true` if
     /// the driver must exit.
     fn start_batch(&mut self, first: OutFrame, dequeued: &mut usize) -> bool {
         let mut deadline = first.deadline;
@@ -1729,8 +1730,42 @@ mod tests {
         assert_eq!(write_four_queued_frames(false).await, (1, 1));
     }
 
-    /// SQL Server reads at most one SMP frame per TLS record, so over TLS every
-    /// queued frame keeps a write of its own.
+    /// SQL Server closes the connection on a SYN that skips ahead of a lower new
+    /// SID (spec-ambiguities.md, MC-SMP 3.3.2.2), so contended opens must reach
+    /// the wire in SID order.
+    #[tokio::test]
+    async fn contended_opens_send_their_syns_in_sid_order() {
+        const THREADS: usize = 8;
+        const OPENS: usize = 250;
+        let (client_io, mut server_io) = tokio::io::duplex(THREADS * OPENS * SMP_HEADER_SIZE);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let start = std::sync::Barrier::new(THREADS);
+        let sessions: Vec<_> = std::thread::scope(|scope| {
+            let openers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        (0..OPENS)
+                            .map(|_| mux.open_session().unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            openers
+                .into_iter()
+                .flat_map(|opener| opener.join().unwrap())
+                .collect()
+        });
+
+        for sid in 0..sessions.len() {
+            let (syn, _) = read_smp_frame(&mut server_io).await;
+            assert_eq!((syn.flags, usize::from(syn.sid)), (SmpFlags::Syn, sid));
+        }
+    }
+
+    /// SQL Server rejects a TLS record holding part of a frame or more than one
+    /// packet's worth of SMP frames, so over TLS every queued frame keeps a write
+    /// of its own.
     #[tokio::test]
     async fn tls_streams_never_share_a_write_between_frames() {
         assert_eq!(write_four_queued_frames(true).await, (4, 4));

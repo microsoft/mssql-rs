@@ -277,7 +277,8 @@ async fn raw_peer_handles_empty_and_fragmented_smp_data() {
         ..Default::default()
     };
     let (mut client, task) = start_engine(config, registry());
-    let mut bytes = frame(1, 5, 0, 10, &[]);
+    // SQL Server accepts SID 5 once SIDs 0-4 are open (spec-ambiguities.md, MC-SMP 3.3.2.2).
+    let mut bytes: Vec<u8> = (0..=5).flat_map(|sid| frame(1, sid, 0, 10, &[])).collect();
     bytes.extend(frame(8, 5, 1, 10, &[]));
     bytes.extend(frame(8, 5, 2, 10, &BATCH_A[..20]));
     bytes.extend(frame(8, 5, 3, 10, &BATCH_A[20..]));
@@ -375,16 +376,20 @@ async fn raw_peer_protocol_errors_close_the_transport() {
     let cases = [
         (frame(8, 99, 1, 4, &[]), "SMP DATA for unknown SID 99"),
         (
-            [frame(1, 1, 0, 4, &[]), frame(8, 1, 2, 4, &[])].concat(),
-            "SMP DATA SEQNUM error on SID 1: expected 1, got 2",
+            frame(1, 1, 0, 4, &[]),
+            "SMP SYN for SID 1 skips ahead of the next new SID 0",
         ),
         (
-            [frame(1, 1, 0, 4, &[]), frame(2, 1, 0, 3, &[])].concat(),
-            "SMP ACK WNDW regressed on SID 1",
+            [frame(1, 0, 0, 4, &[]), frame(8, 0, 2, 4, &[])].concat(),
+            "SMP DATA SEQNUM error on SID 0: expected 1, got 2",
         ),
         (
-            [frame(1, 1, 0, 4, &[]), frame(1, 1, 0, 4, &[])].concat(),
-            "Duplicate SMP SYN for active SID 1",
+            [frame(1, 0, 0, 4, &[]), frame(2, 0, 0, 3, &[])].concat(),
+            "SMP ACK WNDW regressed on SID 0",
+        ),
+        (
+            [frame(1, 0, 0, 4, &[]), frame(1, 0, 0, 4, &[])].concat(),
+            "Duplicate SMP SYN for active SID 0",
         ),
     ];
     for (bytes, expected) in cases {

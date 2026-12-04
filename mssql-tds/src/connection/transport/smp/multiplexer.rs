@@ -116,6 +116,8 @@ impl SessionTable {
     fn allocate_sid(&mut self) -> Option<u16> {
         // Scan all 65,536 SIDs starting from hint; never reuse a SID still present
         // in `entries` (including FinSent sessions awaiting peer FIN, MC-SMP 3.1.4.4).
+        // Until the SIDs wrap, the hint is one past the highest SID opened, the only
+        // new SID SQL Server accepts (spec-ambiguities.md, MC-SMP 3.3.2.2).
         let start = self.next_sid_hint;
         for offset in 0..=u16::MAX {
             let candidate = start.wrapping_add(offset);
@@ -306,27 +308,26 @@ impl SmpMultiplexer {
             return Err(self.dead_error());
         }
 
-        let entry = {
-            let mut table = self
-                .shared
-                .sessions
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if self.is_dead() {
-                return Err(self.dead_error());
-            }
-            let sid = table.allocate_sid().ok_or_else(|| {
-                Error::UsageError("Exhausted all 65,536 SMP session IDs".to_string())
-            })?;
-            let entry = Arc::new(SmpSessionEntry::new(
-                sid,
-                self.recv_window,
-                Arc::clone(&self.growth_pool),
-            ));
-            table.entries.insert(sid, Arc::clone(&entry));
-            entry
-        };
-
+        let mut table = self
+            .shared
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.is_dead() {
+            return Err(self.dead_error());
+        }
+        let sid = table
+            .allocate_sid()
+            .ok_or_else(|| Error::UsageError("Exhausted all 65,536 SMP session IDs".to_string()))?;
+        let entry = Arc::new(SmpSessionEntry::new(
+            sid,
+            self.recv_window,
+            Arc::clone(&self.growth_pool),
+        ));
+        table.entries.insert(sid, Arc::clone(&entry));
+        // Queued under the allocation lock so SYNs reach the wire in SID order: a
+        // SYN that overtakes a lower new SID skips ahead, and SQL Server closes the
+        // connection (spec-ambiguities.md, MC-SMP 3.3.2.2).
         if self
             .cmd_tx
             .send(SmpDriverCmd::Syn {
@@ -334,9 +335,10 @@ impl SmpMultiplexer {
             })
             .is_err()
         {
-            self.shared.remove_sid(entry.sid);
+            table.entries.remove(&sid);
             return Err(self.dead_error());
         }
+        drop(table);
 
         Ok(SmpSession {
             mux: Arc::clone(self),

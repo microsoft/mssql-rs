@@ -1118,9 +1118,10 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     }
 
     /// Whether this stream is TLS-encrypted, which makes every write its own
-    /// record (or records) on the wire. SQL Server parses at most one `[MC-SMP]`
-    /// frame per TLS record, so the SMP driver never merges frames into one
-    /// write on such a stream; see `docs/protocols/spec-ambiguities.md`.
+    /// record (or records) on the wire. SQL Server parses each TLS record as
+    /// whole `[MC-SMP]` frames of at most one packet in total, so the SMP driver
+    /// never merges frames into one write on such a stream; see
+    /// `docs/protocols/spec-ambiguities.md` (MC-SMP 2.1).
     fn is_tls(&self) -> bool {
         false
     }
