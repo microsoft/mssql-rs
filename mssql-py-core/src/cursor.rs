@@ -1159,14 +1159,12 @@ impl PyCoreCursor {
                     .call_method1("astimezone", (timezone,))?
                     .into_any()
             }
-            ColumnValues::Json(json) => {
-                // Return JSON as a plain string (not wrapped with debug format)
-                json.as_string()
-                    .into_pyobject(py)
-                    .unwrap()
-                    .to_owned()
-                    .into_any()
-            }
+            ColumnValues::Json(json) => crate::row_writer::decode_utf8(&json.bytes)
+                .map_err(|error| {
+                    crate::async_errors::map_tds_error("Failed to decode JSON", error, Vec::new())
+                })?
+                .into_pyobject(py)?
+                .into_any(),
             ColumnValues::Xml(xml) => {
                 // Return XML as a plain string (convert from UTF-16LE bytes to UTF-8 string)
                 xml.as_string()
@@ -1812,6 +1810,18 @@ mod tests {
             assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
             assert!(error.to_string().contains("producer failed"));
             assert!(rows.next().is_none());
+        });
+    }
+
+    #[test]
+    fn column_json_conversion_rejects_malformed_utf8() {
+        use mssql_tds::datatypes::sql_json::SqlJson;
+
+        let value = ColumnValues::Json(SqlJson::new(b"{\"value\":\"\x80\"}".to_vec()));
+        Python::attach(|py| {
+            let error = PyCoreCursor::column_value_to_python(py, &value).unwrap_err();
+            assert!(error.is_instance_of::<crate::async_errors::DataError>(py));
+            assert!(error.to_string().contains("Invalid UTF-8"));
         });
     }
 

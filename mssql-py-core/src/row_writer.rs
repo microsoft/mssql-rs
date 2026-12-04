@@ -52,6 +52,16 @@ impl PyRowWriter {
                     })?
                     .into_pyobject(py)?
                     .into_any()),
+                ColumnValues::Json(value) => Ok(decode_utf8(&value.bytes)
+                    .map_err(|error| {
+                        crate::async_errors::map_tds_error(
+                            &format!("Failed to decode JSON column {ordinal} (zero-based)"),
+                            error,
+                            Vec::new(),
+                        )
+                    })?
+                    .into_pyobject(py)?
+                    .into_any()),
                 _ => PyCoreCursor::column_value_to_python(py, col_val),
             })
             .collect::<PyResult<Vec<_>>>()?;
@@ -65,15 +75,18 @@ pub(crate) fn decode_string(value: &SqlString) -> TdsResult<Cow<'_, str>> {
         encoding => encoding,
     };
     match encoding {
-        EncodingType::Utf8 => std::str::from_utf8(&value.bytes)
-            .map(Cow::Borrowed)
-            .map_err(|error| Error::TypeConversionError(format!("Invalid UTF-8: {error}"))),
+        EncodingType::Utf8 => decode_utf8(&value.bytes).map(Cow::Borrowed),
         // Inbound decoding resolves encodings today; reject unresolved values defensively.
         EncodingType::DelayedSet => Err(Error::TypeConversionError(
             "Cannot decode a string before its encoding is resolved".to_string(),
         )),
         _ => Ok(Cow::Owned(value.to_utf8_string())),
     }
+}
+
+pub(crate) fn decode_utf8(bytes: &[u8]) -> TdsResult<&str> {
+    std::str::from_utf8(bytes)
+        .map_err(|error| Error::TypeConversionError(format!("Invalid UTF-8: {error}")))
 }
 
 impl RowWriter for PyRowWriter {

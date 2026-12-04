@@ -1242,10 +1242,12 @@ mod tests {
     use std::sync::Arc;
 
     use mssql_tds::datatypes::row_writer::RowWriter;
+    use mssql_tds::datatypes::sql_json::SqlJson;
     use mssql_tds::datatypes::sql_string::EncodingType;
     use mssql_tds::error::Error;
     use mssql_tds::token::tokens::SqlCollation;
     use pyo3::Python;
+    use pyo3::types::PyAnyMethods;
 
     use super::{
         FetchGuard, FetchOutput, LIST_MATERIALIZE_CHUNK_SIZE, MaterializationGuard,
@@ -1304,6 +1306,66 @@ mod tests {
                     assert!(error.to_string().contains("Invalid UTF-8"));
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_json_utf8_is_rejected_by_sync_and_async_materialization() {
+        for output in [FetchOutput::One, FetchOutput::Many, FetchOutput::All] {
+            for bytes in [
+                &b"{\"value\":\"\x80\"}"[..],
+                &b"{\"value\":\"\xc0\xaf\"}"[..],
+                &b"{\"value\":\"\xe2\x82\"}"[..],
+                &b"{\"value\":\"\xf0\x28\x8c\xbc\"}"[..],
+            ] {
+                let mut writer = PyRowWriter::new(2);
+                writer.write_i32(0, 42);
+                writer.write_json(1, SqlJson::new(bytes.to_vec()));
+
+                Python::attach(|py| {
+                    let error = writer.to_py_tuple(py).unwrap_err();
+                    assert!(error.is_instance_of::<crate::async_errors::DataError>(py));
+                    assert!(error.to_string().contains("JSON column 1 (zero-based)"));
+                    assert!(error.to_string().contains("Invalid UTF-8"));
+                });
+
+                let error = materialize_rows(output, vec![writer]).await.unwrap_err();
+                Python::attach(|py| {
+                    assert!(error.is_instance_of::<crate::async_errors::DataError>(py));
+                });
+                assert!(error.to_string().contains("JSON column 1 (zero-based)"));
+                assert!(error.to_string().contains("Invalid UTF-8"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn json_materialization_preserves_unicode_and_null() {
+        type Row = (String, Option<String>);
+
+        for output in [FetchOutput::One, FetchOutput::Many, FetchOutput::All] {
+            let text = "{\"value\":\"\u{6f22}\u{1f600}\"}";
+            let mut writer = PyRowWriter::new(2);
+            writer.write_json(0, SqlJson::new(text.as_bytes().to_vec()));
+            writer.write_null(1);
+
+            Python::attach(|py| {
+                assert_eq!(
+                    writer.to_py_tuple(py).unwrap().extract::<Row>().unwrap(),
+                    (text.to_owned(), None)
+                );
+            });
+
+            let result = materialize_rows(output, vec![writer]).await.unwrap();
+            Python::attach(|py| {
+                let expected = (text.to_owned(), None);
+                match output {
+                    FetchOutput::One => assert_eq!(result.extract::<Row>(py).unwrap(), expected),
+                    FetchOutput::Many | FetchOutput::All => {
+                        assert_eq!(result.extract::<Vec<Row>>(py).unwrap(), vec![expected]);
+                    }
+                }
+            });
         }
     }
 
