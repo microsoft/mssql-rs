@@ -550,6 +550,19 @@ msodbcsql build is measured.
     not a measured retail claim. A comparison that records `SQL_DRIVER_VER`
     and the tested msodbcsql build would close that evidence gap. Decision
     recorded in #547. Human parity sign-off has not been recorded.
+
+    The same budget also covers the `_170`-to-`_100` missing-procedure fallback
+    in `SQLColumns` and `SQLGetTypeInfo`. If server error 2812 arrives after
+    earlier work exhausted the original budget, this fallback reports `HYT00`
+    without sending `_100`; it does not retain the 2812 as an object-resolution
+    error. `missing_procedure_fallback_does_not_restart_an_exhausted_budget`
+    exercises both exported APIs after a delayed SET and delayed 2812, and
+    asserts that no legacy RPC is sent. The JSON-enabled native reference
+    (`feature/JsonFeature`, `f112bcf703ff64cd2e46c9bee606e50289980ea5`) re-enters
+    `DoDD` (`sqlcdd.cpp:1998`) or `SQLGetTypeInfoW` (`:2409`), then
+    `SQLExecDirectW` (`:1973`, `:2389`), with a fresh timeout. That timeout
+    difference remains source-verified, not a live native timing measurement.
+    This extends the existing budget policy rather than changing it.
 21. **An oversized `sql_variant` payload with a non-zero overflow is refused by
     the driver, not the server.** `sql_variant` cannot hold a `max` type
     (server error 529), so a payload past the 8000-byte ceiling has to be

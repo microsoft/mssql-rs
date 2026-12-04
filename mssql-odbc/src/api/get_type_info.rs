@@ -19,8 +19,7 @@ use mssql_tds::datatypes::sqltypes::SqlType;
 use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
 
 use super::exec_common::{
-    claim_connection, deduct_query_timeout, fail_with_tds, finish_execute, flush_pending_unprepare,
-    query_timeout_expired_error,
+    claim_connection, fail_with_tds, finish_execute, flush_pending_unprepare,
 };
 use super::sqlstate::*;
 use super::txn::apply_statement_options;
@@ -286,7 +285,6 @@ enum TypeClass {
 /// 3. `IsValidSqlType` runs last, but only its HY004 verdict aborts: line 2042
 ///    discards a HYC00 from it, so the interval types reach the RPC and come
 ///    back as an empty result set rather than an error.
-///
 fn classify_sql_type(data_type: SqlSmallInt) -> TypeClass {
     match data_type {
         SQL_ALL_TYPES

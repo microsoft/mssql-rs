@@ -73,8 +73,11 @@ the installed retail ODBC18 driver is not a substitute for that build.
 `SQLColumns` and `SQLGetTypeInfo` select `sp_columns_170` and
 `sp_datatype_info_170` only when the current session negotiated VECTOR support.
 JSON acknowledgement alone does not select these procedures. Otherwise they
-use the existing `_100` procedures. The ODBC connection currently inherits the
-TDS client's VECTOR request; this does not add a `VectorTypeSupport` keyword.
+use the existing `_100` procedures. The ODBC connection inherits the TDS client's
+VECTOR-on default; unlike msodbcsql's VECTOR-off default, a default Rust
+connection can therefore expose native JSON/VECTOR catalog rows. This preserves
+the existing Rust request and does not implement the `VectorTypeSupport`
+keyword; see [parity deviation 48](parity-deviations.md#deliberate-deviations).
 
 A missing modern procedure (server error 2812) retries its `_100` counterpart.
 The negative cache is independent for columns and type information, keyed by
@@ -82,10 +85,15 @@ the exact effective database name and physical session. Switching databases
 selects that database's entry; reconnect and recovery discard old-session
 entries. Empty catalog arguments use the current database, and escaped catalog
 names use the same unescaping as procedure qualification. Recovery login
-warnings remain attached to the caller-visible catalog operation.
+warnings survive connection-change reselection and missing-procedure fallback;
+the existing qualified-to-unqualified retry discards the failed attempt's
+warnings.
 Permission errors, transport failures, timeouts, and empty results
-are not cached as missing procedures. Internal retries share the query timeout
-budget.
+are not cached as missing procedures. Both the missing-procedure fallback and
+the qualified-to-unqualified retry share the original query timeout budget.
+Exhaustion before the `_100` fallback reports `HYT00` without sending it;
+exhaustion before the unqualified retry retains the qualified server error.
+See [parity deviation 20](parity-deviations.md#deliberate-deviations).
 
 Catalog rows are returned unchanged: an older procedure may omit native JSON
 even on a JSON-capable connection. `SQLGetTypeInfo(SQL_SS_JSON)` is a valid
@@ -95,7 +103,7 @@ catalog dispatch remain outside the implemented catalog surface.
 This follows the procedure selection and 2812 fallback in msodbcsql's
 `sqlcdd.cpp` (`DoDD`, `SQLGetTypeInfoW`, `CatalogProcedureIsMissing`) on
 `feature/JsonFeature`, read at commit
-`bcc837d6dfed6a190e6d4d7042d701e033e2440e`. Source evidence is not a measured
+`f112bcf703ff64cd2e46c9bee606e50289980ea5`. Source evidence is not a measured
 retail-driver parity claim. Native JSON comparison requires a JSON-enabled
 reference build; retail Driver 18 is not a substitute.
 

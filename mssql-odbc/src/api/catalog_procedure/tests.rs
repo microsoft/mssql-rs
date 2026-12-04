@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mssql_mock_tds::protocol::{
     build_done_token, build_feature_ext_ack, build_login_ack, build_prelogin_response,
@@ -18,12 +19,14 @@ use crate::api::odbc_types::*;
 use crate::api::{SQLColumnsW, SQLFetch, SQLFreeStmt, SQLGetData, SQLGetTypeInfoW};
 use crate::test_support::TestHandles;
 
+type QueuedResponse = (Duration, Option<Vec<u8>>);
+
 struct Server {
     runtime: tokio::runtime::Runtime,
     task: tokio::task::JoinHandle<()>,
     address: std::net::SocketAddr,
     requests: Arc<Mutex<Vec<String>>>,
-    responses: Arc<Mutex<VecDeque<Option<Vec<u8>>>>>,
+    responses: Arc<Mutex<VecDeque<QueuedResponse>>>,
 }
 
 fn packet(body: &[u8]) -> Vec<u8> {
@@ -50,7 +53,7 @@ impl Server {
     ) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let responses = Arc::new(Mutex::new(VecDeque::<Option<Vec<u8>>>::new()));
+        let responses = Arc::new(Mutex::new(VecDeque::new()));
         let (address, task) = runtime.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -83,8 +86,8 @@ impl Server {
                             if header[1] & 1 == 0 {
                                 continue;
                             }
-                            let response = match header[0] {
-                                0x12 => Some(build_prelogin_response().to_vec()),
+                            let (delay, response) = match header[0] {
+                                0x12 => (Duration::ZERO, Some(build_prelogin_response().to_vec())),
                                 0x10 => {
                                     let mut login = build_login_ack().to_vec();
                                     let mut features = vec![(0x01, Vec::new())];
@@ -107,7 +110,7 @@ impl Server {
                                         );
                                     }
                                     login.extend_from_slice(&build_done_token(0));
-                                    Some(packet(&login))
+                                    (Duration::ZERO, Some(packet(&login)))
                                 }
                                 0x03 => {
                                     let all_headers = usize::try_from(u32::from_le_bytes(
@@ -135,9 +138,12 @@ impl Server {
                                 }
                                 0x06 => {
                                     requests.lock().unwrap().push("ATTENTION".into());
-                                    Some(
-                                        mssql_mock_tds::protocol::build_attention_ack_packet()
-                                            .to_vec(),
+                                    (
+                                        Duration::ZERO,
+                                        Some(
+                                            mssql_mock_tds::protocol::build_attention_ack_packet()
+                                                .to_vec(),
+                                        ),
                                     )
                                 }
                                 0x01 => {
@@ -148,9 +154,12 @@ impl Server {
                                         .pop_front()
                                         .expect("unexpected SQL batch")
                                 }
-                                _ => Some(packet(&build_done_token(0))),
+                                _ => (Duration::ZERO, Some(packet(&build_done_token(0)))),
                             };
                             body.clear();
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
                             if let Some(response) = response {
                                 socket.write_all(&response).await.unwrap();
                             }
@@ -196,10 +205,14 @@ impl Server {
     }
 
     fn queue(&self, response: QueryResponse) {
+        self.queue_delayed(response, Duration::ZERO);
+    }
+
+    fn queue_delayed(&self, response: QueryResponse, delay: Duration) {
         self.responses
             .lock()
             .unwrap()
-            .push_back(Some(build_query_result(&response).to_vec()));
+            .push_back((delay, Some(build_query_result(&response).to_vec())));
     }
 
     fn queue_database_change(&self, database: &str, response: QueryResponse) {
@@ -214,7 +227,7 @@ impl Server {
         self.responses
             .lock()
             .unwrap()
-            .push_back(Some(packet(&body)));
+            .push_back((Duration::ZERO, Some(packet(&body))));
     }
 
     fn calls(&self) -> Vec<String> {
@@ -640,7 +653,11 @@ fn delayed_catalog_timeout_drains_attention_before_sql_on_the_same_connection() 
             SQL_SUCCESS
         );
         // Withhold the catalog response until the client sends ATTENTION.
-        server.responses.lock().unwrap().push_back(None);
+        server
+            .responses
+            .lock()
+            .unwrap()
+            .push_back((Duration::ZERO, None));
         let started = Instant::now();
         assert_eq!(
             if type_info {
@@ -657,6 +674,7 @@ fn delayed_catalog_timeout_drains_attention_before_sql_on_the_same_connection() 
             let state = stmt.inner.lock().unwrap();
             assert_eq!(state.diag_records[0].sql_state, *b"HYT00");
         }
+
         server.queue(QueryResponse::new(
             vec![ColumnDefinition::new("answer", SqlDataType::Int)],
             vec![Row::new(vec![ColumnValue::Int(42)])],
@@ -698,5 +716,56 @@ fn delayed_catalog_timeout_drains_attention_before_sql_on_the_same_connection() 
                 "SQL batch",
             ]
         );
+    }
+}
+
+#[test]
+fn missing_procedure_fallback_does_not_restart_an_exhausted_budget() {
+    for type_info in [false, true] {
+        let server = Server::start(true, true);
+        let h = TestHandles::with_env_dbc_stmt();
+        server.connect(&h);
+        for (attribute, value) in [
+            (SQL_ATTR_QUERY_TIMEOUT, 1),
+            (SQL_ATTR_MAX_LENGTH, MIN_TEXT_SIZE),
+        ] {
+            assert_eq!(
+                unsafe { crate::api::SQLSetStmtAttrW(h.stmt, attribute, value as SqlPointer, 0) },
+                SQL_SUCCESS
+            );
+        }
+        // Each request fits its one-second allowance; together they exhaust
+        // the original budget before the missing-procedure retry.
+        let delay = Duration::from_millis(600);
+        server.queue_delayed(QueryResponse::new(Vec::new(), Vec::new()), delay);
+        server.queue_delayed(failure(2812), delay);
+        server.queue(empty(if type_info { 19 } else { 18 }));
+        let started = Instant::now();
+        assert_eq!(
+            if type_info {
+                unsafe { SQLGetTypeInfoW(h.stmt, SQL_SS_JSON) }
+            } else {
+                columns(&h, None)
+            },
+            SQL_ERROR
+        );
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        let stmt = unsafe { crate::handles::handle_from_raw::<crate::handles::StmtHandle>(h.stmt) };
+        assert_eq!(
+            stmt.inner.lock().unwrap().diag_records[0].sql_state,
+            *b"HYT00"
+        );
+        assert_eq!(
+            server.calls(),
+            [
+                "SQL batch",
+                if type_info {
+                    "[sys].sp_datatype_info_170"
+                } else {
+                    "[sys].sp_columns_170"
+                },
+            ]
+        );
+        assert_eq!(server.responses.lock().unwrap().len(), 1);
     }
 }

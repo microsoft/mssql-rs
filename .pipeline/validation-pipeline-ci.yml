@@ -139,7 +139,7 @@ stages:
           $env:ODBC_TEST_TRUST_CERT = 'Yes'
           $buildJobs = [Math]::Min(4, [Environment]::ProcessorCount)
           ./mssql-odbc/tests/e2e/run_e2e.ps1 -CompareWithMsodbcsql `
-            -MsodbcsqlDll $reference -FilterTests '^json_result_test(_mt)?$' `
+            -MsodbcsqlDll $reference -FilterTests '^json_(result|catalog)_test(_mt)?$' `
             -BuildJobs $buildJobs
           ./.pipeline/scripts/assert-json-test-results.ps1 -Path @(
             'mssql-odbc/tests/e2e/build/junit-mssql-odbc.xml',

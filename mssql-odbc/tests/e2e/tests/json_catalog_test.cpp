@@ -5,6 +5,7 @@
 #include "odbc_concurrent_test.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 #include <random>
 #include <string>
@@ -19,6 +20,11 @@ constexpr SQLSMALLINT kSqlSsJson = -157;
 // The fixture must negotiate VECTOR on its own connection, not a lent DBC.
 constexpr unsigned kCatalogModes = odbc_concurrency::kSingle |
     odbc_concurrency::kCrossThread | odbc_concurrency::kSharedEnv;
+
+bool ComparingNative() {
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    return target && std::string(target) == "msodbcsql";
+}
 
 std::basic_string<SQLWCHAR> Wide(const std::string& text) {
     return std::basic_string<SQLWCHAR>(text.begin(), text.end());
@@ -89,13 +95,15 @@ protected:
     std::string table_;
     bool created_ = false;
 
+    virtual bool RequestVector() const { return true; }
+
     void SetUp() override {
         ODBCTest::SetUp();
         if (!ODBCTestConfig::Instance().HasConnection())
             GTEST_SKIP() << "No SQL Server connection configured";
         ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc_), SQL_HANDLE_ENV, env_);
         const SqlTString connection = ODBCTestUtils::BuildConnectionString() +
-            ODBCTestUtils::ToSqlTStr(";VectorTypeSupport=v1;");
+            ODBCTestUtils::ToSqlTStr(RequestVector() ? ";VectorTypeSupport=v1;" : "");
         ASSERT_SQL_OK(SQLDriverConnect(dbc_, nullptr, const_cast<SQLTCHAR*>(connection.c_str()),
             SQL_NTS, nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT), SQL_HANDLE_DBC, dbc_);
         ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, dbc_, &stmt_), SQL_HANDLE_DBC, dbc_);
@@ -104,6 +112,7 @@ protected:
                       SQL_HANDLE_DBC, dbc_);
         std::cout << "JSON catalog reference: SQL_DRIVER_VER="
                   << reinterpret_cast<const char*>(version) << std::endl;
+        RecordProperty("SQL_DRIVER_VER", reinterpret_cast<const char*>(version));
         ASSERT_SQL_OK(SQLExecDirectA(stmt_, reinterpret_cast<SQLCHAR*>(
             const_cast<char*>("SELECT CASE WHEN TYPE_ID(N'json') IS NULL THEN 0 ELSE 1 END")),
             SQL_NTS), SQL_HANDLE_STMT, stmt_);
@@ -114,6 +123,15 @@ protected:
         ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
         if (!supported)
             GTEST_SKIP() << "Server has no native JSON type";
+        if (ComparingNative()) {
+            ASSERT_NO_FATAL_FAILURE(ExecDirect("SELECT CAST(NULL AS json) AS j"));
+            SQLSMALLINT type = 0;
+            ASSERT_SQL_OK(SQLDescribeColA(stmt_, 1, nullptr, 0, nullptr, &type,
+                nullptr, nullptr, nullptr), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+            if (type != kSqlSsJson)
+                GTEST_SKIP() << "Catalog comparison needs a JSON-enabled reference build (AB#50722)";
+        }
         std::random_device random;
         table_ = "odbc_json_catalog_" + std::to_string(random()) + "_" + std::to_string(random());
         ASSERT_NO_FATAL_FAILURE(ExecDirect("CREATE TABLE dbo.[" + table_ +
@@ -139,6 +157,11 @@ protected:
             const_cast<char*>(sql.c_str())), SQL_NTS), SQL_HANDLE_STMT, stmt_);
         ASSERT_NO_FATAL_FAILURE(ReadRows(stmt_, rows));
     }
+};
+
+class JsonCatalogDefaultLiveTest : public JsonCatalogLiveTest {
+protected:
+    bool RequestVector() const override { return false; }
 };
 
 // Benefits-from-mock-tds: pins _170 dispatch and missing-procedure cache on the wire;
