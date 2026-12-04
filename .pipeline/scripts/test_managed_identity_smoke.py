@@ -67,6 +67,10 @@ class FakeCredential:
 
 
 class ManagedIdentityReadinessTests(unittest.TestCase):
+    def setUp(self):
+        pycore_conftest._MANAGED_IDENTITY_RESULTS.clear()
+        pycore_conftest._managed_identity_credential.cache_clear()
+
     def test_retries_until_token_is_available(self):
         delays = []
         credential = FakeCredential(
@@ -170,16 +174,10 @@ class ManagedIdentityReadinessTests(unittest.TestCase):
         self.assertEqual(created, [{"client_id": "client-id"}])
 
     def test_managed_identity_context_uses_cached_credential(self):
-        credential = FakeCredential(["token"])
         with (
             mock.patch.object(
                 pycore_conftest,
-                "_managed_identity_credential",
-                return_value=credential,
-            ) as credential,
-            mock.patch.object(
-                pycore_conftest,
-                "_managed_identity_token",
+                "_managed_identity_token_for_client",
                 return_value="token",
             ) as token,
             mock.patch.dict(
@@ -190,9 +188,40 @@ class ManagedIdentityReadinessTests(unittest.TestCase):
         ):
             context = pycore_conftest._build_context_managed_identity()
 
-        credential.assert_called_once_with("client-id")
-        token.assert_called_once_with(credential.return_value)
+        token.assert_called_once_with("client-id")
         self.assertEqual(context["access_token"], "token")
+
+    def test_terminal_failure_is_shared_across_consumers(self):
+        credentials = {
+            "client-a": FakeCredential([RetryableIdentityError()] * 3),
+            "client-b": FakeCredential([RetryableIdentityError()] * 3),
+        }
+        with mock.patch.object(
+            pycore_conftest,
+            "_managed_identity_credential",
+            side_effect=credentials.__getitem__,
+        ):
+            for client_id in ["client-a"] * 9:
+                with self.assertRaises(RetryableIdentityError):
+                    pycore_conftest._managed_identity_token_for_client(
+                        client_id,
+                        attempts=3,
+                        retry_delay_seconds=0,
+                        retryable_exceptions=(RetryableIdentityError,),
+                        sleep=lambda _: None,
+                    )
+
+            with self.assertRaises(RetryableIdentityError):
+                pycore_conftest._managed_identity_token_for_client(
+                    "client-b",
+                    attempts=3,
+                    retry_delay_seconds=0,
+                    retryable_exceptions=(RetryableIdentityError,),
+                    sleep=lambda _: None,
+                )
+
+        self.assertEqual(list(credentials["client-a"].outcomes), [])
+        self.assertEqual(list(credentials["client-b"].outcomes), [])
 
     def test_rejects_invalid_retry_configuration(self):
         with self.assertRaisesRegex(ValueError, "attempts"):

@@ -12,6 +12,7 @@ Auth mode (SMOKE_AUTH_MODE env var):
 import os
 from functools import lru_cache
 import sys
+from threading import Lock
 import time
 
 import pytest
@@ -107,6 +108,17 @@ def _managed_identity_credential(client_id):
     return ManagedIdentityCredential(client_id=client_id)
 
 
+_MANAGED_IDENTITY_RESULTS = {}
+_MANAGED_IDENTITY_RESULTS_LOCK = Lock()
+
+
+def _managed_identity_retryable_exceptions():
+    from azure.core.exceptions import ServiceRequestError, ServiceResponseError
+    from azure.identity import CredentialUnavailableError
+
+    return CredentialUnavailableError, ServiceRequestError, ServiceResponseError
+
+
 def _managed_identity_token(
     credential,
     *,
@@ -120,14 +132,7 @@ def _managed_identity_token(
     if retry_delay_seconds < 0:
         raise ValueError("retry_delay_seconds must not be negative")
     if retryable_exceptions is None:
-        from azure.core.exceptions import ServiceRequestError, ServiceResponseError
-        from azure.identity import CredentialUnavailableError
-
-        retryable_exceptions = (
-            CredentialUnavailableError,
-            ServiceRequestError,
-            ServiceResponseError,
-        )
+        retryable_exceptions = _managed_identity_retryable_exceptions()
 
     for attempt in range(1, attempts + 1):
         try:
@@ -148,12 +153,47 @@ def _managed_identity_token(
     raise AssertionError("unreachable")
 
 
+def _managed_identity_token_for_client(
+    client_id,
+    *,
+    attempts=3,
+    retry_delay_seconds=5,
+    retryable_exceptions=None,
+    sleep=time.sleep,
+):
+    if retryable_exceptions is None:
+        retryable_exceptions = _managed_identity_retryable_exceptions()
+
+    with _MANAGED_IDENTITY_RESULTS_LOCK:
+        result = _MANAGED_IDENTITY_RESULTS.get(client_id)
+        if result is not None:
+            token, error = result
+            if error is not None:
+                raise error
+            return token
+
+        credential = _managed_identity_credential(client_id)
+        try:
+            token = _managed_identity_token(
+                credential,
+                attempts=attempts,
+                retry_delay_seconds=retry_delay_seconds,
+                retryable_exceptions=retryable_exceptions,
+                sleep=sleep,
+            )
+        except retryable_exceptions as error:
+            _MANAGED_IDENTITY_RESULTS[client_id] = (None, error)
+            raise
+
+        _MANAGED_IDENTITY_RESULTS[client_id] = (token, None)
+        return token
+
+
 def _build_context_managed_identity():
     client_id = os.environ.get(
         "MI_CLIENT_ID", "d5c2ef7c-cb1b-4be6-b2bd-19ca351aed80"
     )
-    credential = _managed_identity_credential(client_id)
-    token = _managed_identity_token(credential)
+    token = _managed_identity_token_for_client(client_id)
     return {
         "server": os.environ.get(
             "SQL_SERVER", "mssqlrustlibtest.database.windows.net"
