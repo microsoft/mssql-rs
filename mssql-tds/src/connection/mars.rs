@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use tokio::sync::{Notify, RwLock, RwLockWriteGuard};
+use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
@@ -287,6 +287,44 @@ impl ResetCarrierGuard {
     /// carrying message whole (`EOM | IGNORE`, MS-TDS 2.2.3.1.2), reset bit included.
     pub(crate) fn release_withdrawn(self) {
         self.dispatched.store(false, Ordering::Release);
+    }
+}
+
+/// The instant a command's `timeout_sec` budget runs out; `None` or `0` is unbounded.
+pub(crate) fn command_deadline(timeout_sec: Option<u32>) -> Option<tokio::time::Instant> {
+    timeout_sec
+        .filter(|seconds| *seconds > 0)
+        .map(|seconds| tokio::time::Instant::now() + Duration::from_secs(u64::from(seconds)))
+}
+
+/// Awaits `wait` unless `deadline` passes or `cancel` fires first.
+async fn bounded_wait<T>(
+    wait: impl Future<Output = T>,
+    deadline: Option<tokio::time::Instant>,
+    cancel: Option<&CancelHandle>,
+    what: &str,
+) -> TdsResult<T> {
+    let cancelled = async {
+        match cancel {
+            Some(handle) => handle.cancel_token.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    let expired = async {
+        match deadline {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancelled => Err(Error::OperationCancelledError(format!(
+            "Request cancelled while {what}"
+        ))),
+        () = expired => Err(Error::TimeoutError(TimeoutErrorType::String(format!(
+            "Timed out {what}"
+        )))),
+        value = wait => Ok(value),
     }
 }
 
@@ -1018,6 +1056,7 @@ impl MarsConnection {
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<AdmittedMarsOp> {
         let mut bound_gen = caller_generation;
+        let deadline = command_deadline(timeout_sec);
 
         loop {
             if cancel_handle.is_some_and(|h| h.cancel_token.is_cancelled()) {
@@ -1122,21 +1161,15 @@ impl MarsConnection {
 
             match step {
                 Step::Admitted(op) => return Ok(op),
-                Step::WaitReset | Step::WaitRecovery => match cancel_handle {
-                    Some(handle) => {
-                        tokio::select! {
-                            biased;
-                            _ = handle.cancel_token.cancelled() => {
-                                return Err(Error::OperationCancelledError(
-                                    "Request cancelled while awaiting MARS connection gate"
-                                        .to_string(),
-                                ));
-                            }
-                            () = notified.as_mut() => {}
-                        }
-                    }
-                    None => notified.as_mut().await,
-                },
+                Step::WaitReset | Step::WaitRecovery => {
+                    bounded_wait(
+                        notified.as_mut(),
+                        deadline,
+                        cancel_handle,
+                        "awaiting MARS connection gate",
+                    )
+                    .await?;
+                }
                 Step::NeedsRecovery(broken_gen) => {
                     let new_gen = Box::pin(self.recover_from_broken_idle(
                         broken_gen,
@@ -1616,8 +1649,20 @@ impl MarsConnection {
         res
     }
 
-    pub(crate) async fn acquire_txn_write_guard(&self) -> RwLockWriteGuard<'_, ()> {
-        self.txn_barrier.write().await
+    /// Takes `txn_barrier` for a transaction manager request once every stamped
+    /// request has sent its end-of-message, within `deadline` and `cancel`.
+    pub(crate) async fn lock_txn_barrier(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        cancel: Option<&CancelHandle>,
+    ) -> TdsResult<OwnedRwLockWriteGuard<()>> {
+        bounded_wait(
+            Arc::clone(&self.txn_barrier).write_owned(),
+            deadline,
+            cancel,
+            "waiting for other MARS requests to finish sending",
+        )
+        .await
     }
 
     pub(crate) fn begin_batch_env_mutation(&self) {
@@ -1903,14 +1948,18 @@ impl MarsConnection {
         let allow_recovery = matches!(transaction_params, TransactionManagementType::Begin(_));
         let timeout = options.timeout;
         let cancel = options.cancel.map(|c| c.child_handle());
+        let deadline = command_deadline(timeout);
         let internal_txn = self.check_internal_transaction(owner);
         async move {
             internal_txn?;
-            // Serialize TM transition against concurrent request snapshot-to-EOM dispatches.
-            let _txn_write = self.acquire_txn_write_guard().await;
+            // Admitted before locking: a reset carrier this request waits for
+            // needs the read lock to send, so holding the write lock across
+            // admission deadlocks.
             let admitted = self
                 .admit_request(None, allow_recovery, timeout, cancel.as_ref())
                 .await?;
+            // Serialize TM transition against concurrent request snapshot-to-EOM dispatches.
+            let _txn_write = self.lock_txn_barrier(deadline, cancel.as_ref()).await?;
             let mut client = self.build_session_client()?;
             if let Some(ref guard) = admitted.reset_guard {
                 client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());

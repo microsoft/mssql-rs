@@ -964,6 +964,143 @@ async fn mock_mars_reset_connection_skip_tran_preserves_transaction() {
     let _ = server_handle.await;
 }
 
+/// A transaction request admitted behind a reset carrier must not hold the
+/// transaction barrier while it waits: the carrier needs the barrier to send.
+#[tokio::test]
+async fn mock_mars_transaction_request_admits_before_locking_out_a_reset_carrier() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 1", int_rows_response("v", &[1]));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client.try_prepare_reset_connection(false).unwrap();
+    let handle = client.mars_handle().unwrap();
+    let mut carrier = handle.acquire_session(false, None, None).await.unwrap();
+    {
+        let begin =
+            client.begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ());
+        tokio::pin!(begin);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut begin)
+                .await
+                .is_err(),
+            "BEGIN waits for the reset"
+        );
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            carrier.execute("SELECT 1".into(), ()),
+        )
+        .await;
+        assert!(matches!(sent, Ok(Ok(StatementResult::Rows))), "{sent:?}");
+        carrier.close_query().await.unwrap();
+        carrier.sync_post_token_state();
+        tokio::time::timeout(Duration::from_secs(5), begin)
+            .await
+            .expect("BEGIN completes once the reset is acknowledged")
+            .unwrap();
+    }
+
+    let smp = first_smp_details(&store).await;
+    assert_eq!(reset_bits(&smp), vec![0x08]);
+    let types: Vec<u8> = stamped_descriptors(&smp).iter().map(|(t, _)| *t).collect();
+    assert_eq!(types, [0x01, 0x0E], "the carrier's batch, then BEGIN");
+
+    drop(carrier);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// The primary acknowledges a reset it carried as soon as the token arrives, so
+/// a request on the same task runs while the primary's batch is still open.
+#[tokio::test]
+async fn mock_mars_primary_acknowledges_its_reset_before_draining() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT ROWS", int_rows_response("v", &[1, 2, 3]));
+        reg.register("SELECT 2", int_rows_response("v", &[2]));
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client.try_prepare_reset_connection(false).unwrap();
+    client.execute("SELECT ROWS".to_string(), ()).await.unwrap();
+    assert_eq!(expect_int(&client.next_row().await.unwrap().unwrap()), 1);
+
+    let mut request = client.create_request().unwrap();
+    let ran = tokio::time::timeout(
+        Duration::from_secs(5),
+        request.execute("SELECT 2".into(), ()),
+    )
+    .await;
+    assert!(matches!(ran, Ok(Ok(StatementResult::Rows))), "{ran:?}");
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 2);
+    request.close_query().await.unwrap();
+    client.close_query().await.unwrap();
+    assert!(!client.reset_pending());
+
+    drop(request);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// Admission behind a reset carrier is part of the command, so the command's
+/// timeout bounds it.
+#[tokio::test]
+async fn mock_mars_admission_behind_a_reset_honours_the_command_timeout() {
+    let carrier_delay = Duration::from_secs(3);
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            "SELECT CARRY",
+            int_rows_response("v", &[100]).with_delay(carrier_delay),
+        );
+        reg.register("SELECT WAIT", int_rows_response("v", &[200]));
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client.try_prepare_reset_connection(false).unwrap();
+    let mut carrier = client.create_request().unwrap();
+    let mut waiter = client.create_request().unwrap();
+
+    let started = std::time::Instant::now();
+    let (carried, waited) = tokio::join!(carrier.execute("SELECT CARRY".to_string(), ()), async {
+        let result = waiter
+            .execute(
+                "SELECT WAIT".to_string(),
+                ExecuteOptions {
+                    timeout: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await;
+        (result, started.elapsed())
+    },);
+    carried.unwrap();
+    let (result, elapsed) = waited;
+    assert!(matches!(result, Err(Error::TimeoutError(_))), "{result:?}");
+    assert!(
+        elapsed >= Duration::from_secs(1) && elapsed < carrier_delay,
+        "{elapsed:?}"
+    );
+
+    carrier.close_query().await.unwrap();
+    drop((carrier, waiter));
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 #[tokio::test]
 async fn mock_mars_reset_connection_gates_sibling_until_ack() {
     let carrier_delay = Duration::from_millis(300);

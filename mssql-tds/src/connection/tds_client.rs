@@ -1944,6 +1944,15 @@ impl TdsClient {
         if let Some(mars) = &self.mars {
             mars.on_reset_connection_ack();
             mars.sync_env_into_settings(&mut self.negotiated_settings);
+            // Siblings wait for the reset only until the server acknowledges it,
+            // not until the primary's batch is drained.
+            if let Some(mut guard) = self
+                .mars_state
+                .as_mut()
+                .and_then(|state| state.primary_reset_guard.take())
+            {
+                guard.mark_acknowledged();
+            }
         } else {
             self.recovery_context.session_state_table.reset();
             self.clear_session_bound_caches();
@@ -11281,7 +11290,14 @@ impl TdsClient {
             }
             // Child MARS session (e.g. `MarsSessionLease` in `mssql-odbc`):
             // serialize against concurrent statement sends via `txn_barrier` write lock.
-            let _txn_write_guard = mars.acquire_txn_write_guard().await;
+            let deadline = match (
+                operation_deadline.map(tokio::time::Instant::from_std),
+                crate::connection::mars::command_deadline(timeout),
+            ) {
+                (Some(operation), Some(command)) => Some(operation.min(command)),
+                (operation, command) => operation.or(command),
+            };
+            let _txn_write_guard = mars.lock_txn_barrier(deadline, cancel).await?;
             self.execution_context
                 .set_transaction_descriptor(mars.current_transaction_descriptor());
             if let Some(state) = self.mars_state.as_mut() {
