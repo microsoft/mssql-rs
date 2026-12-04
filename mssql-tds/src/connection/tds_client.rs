@@ -3647,7 +3647,7 @@ impl TdsClient {
     /// Supplies a collected value at a deferred point in an open streamed RPC.
     ///
     /// The deferred parameter's declaration was written before streaming began;
-    /// this call writes its converted value and resumes the RPC.
+    /// the supplied value must match its name and output direction.
     pub async fn end_streamed_param_with_deferred_value(
         &mut self,
         value: RpcParameter,
@@ -3671,6 +3671,7 @@ impl TdsClient {
     }
 
     /// Closes a deferred value in a prepared streamed RPC and resumes the send.
+    /// The value must match the deferred parameter's name and output direction.
     pub async fn end_execute_prepared_param_with_deferred_value(
         &mut self,
         statement: &mut PreparedStatement,
@@ -3753,6 +3754,7 @@ impl TdsClient {
                 if !marker.is_deferred_data_at_exec()
                     || value.is_data_at_exec()
                     || marker.name != value.name
+                    || marker.is_output() != value.is_output()
                 {
                     return Err(UsageError(
                         "Converted value does not match the deferred streamed parameter."
@@ -26368,7 +26370,7 @@ mod tests {
         let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
         let deferred = RpcParameter::new(
             Some("@b".to_string()),
-            StatusFlags::NONE,
+            StatusFlags::BY_REF_VALUE,
             SqlType::Int(None),
         )
         .into_deferred_data_at_exec()
@@ -26377,7 +26379,7 @@ mod tests {
         deferred
             .write_declaration_entry("@b", &mut declaration)
             .unwrap();
-        assert_eq!(declaration, "@b int");
+        assert_eq!(declaration, "@b int OUTPUT");
         let status = client
             .begin_sp_executesql(
                 "SELECT @a, @b".to_string(),
@@ -26409,7 +26411,7 @@ mod tests {
             client
                 .end_streamed_param_with_deferred_value(RpcParameter::new(
                     Some("@b".to_string()),
-                    StatusFlags::NONE,
+                    StatusFlags::BY_REF_VALUE,
                     SqlType::Int(Some(123)),
                 ))
                 .await
@@ -26419,48 +26421,53 @@ mod tests {
 
         let payload = reassemble_sent(&sent.lock().unwrap());
         let plp = find_last(&payload, &PLP_UNKNOWN_LEN_BYTES).unwrap();
-        assert!(find_last(&payload[..plp], &utf16le("@a varbinary(max),@b int")).is_some());
+        assert!(find_last(&payload[..plp], &utf16le("@a varbinary(max),@b int OUTPUT")).is_some());
         assert_eq!(
             &payload[plp + PLP_UNKNOWN_LEN_BYTES.len()..],
             &[
                 2, 0, 0, 0, 0xAA, 0xBB, 0, 0, 0, 0, // chunk and PLP terminator
-                0, 0, 0x26, 4, 4, 123, 0, 0, 0, // positional INTN parameter
+                0, 1, 0x26, 4, 4, 123, 0, 0, 0, // positional INTN output parameter
             ],
         );
     }
 
     #[tokio::test]
     async fn mismatched_deferred_value_discards_the_incomplete_rpc() {
-        let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
-        let int = |name: &str| {
-            RpcParameter::new(Some(name.into()), StatusFlags::NONE, SqlType::Int(None))
-        };
-        client
-            .begin_sp_executesql(
-                "SELECT @a, @b".into(),
-                vec![
-                    streamed_varbinary("@a"),
-                    int("@b").into_deferred_data_at_exec().unwrap(),
-                ],
-                (),
+        for (name, status) in [("@a", StatusFlags::BY_REF_VALUE), ("@b", StatusFlags::NONE)] {
+            let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+            let marker = RpcParameter::new(
+                Some("@b".into()),
+                StatusFlags::BY_REF_VALUE,
+                SqlType::Int(None),
             )
-            .await
+            .into_deferred_data_at_exec()
             .unwrap();
-        assert!(matches!(
-            client.end_streamed_param().await.unwrap(),
-            StreamedParamStatus::NeedData { param_name } if param_name == "@b"
-        ));
-        assert!(matches!(
             client
-                .end_streamed_param_with_deferred_value(int("@a"))
-                .await,
-            Err(UsageError(_))
-        ));
-        assert!(
-            sent.lock().unwrap().is_empty(),
-            "the incomplete RPC never left the client"
-        );
-        client.execute("SELECT 1".into(), ()).await.unwrap();
+                .begin_sp_executesql(
+                    "SELECT @a, @b".into(),
+                    vec![streamed_varbinary("@a"), marker],
+                    (),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                client.end_streamed_param().await.unwrap(),
+                StreamedParamStatus::NeedData { param_name } if param_name == "@b"
+            ));
+            let value = RpcParameter::new(Some(name.into()), status, SqlType::Int(Some(123)));
+            assert!(
+                matches!(
+                    client.end_streamed_param_with_deferred_value(value).await,
+                    Err(UsageError(_))
+                ),
+                "unexpectedly accepted {name} with status {status:?}"
+            );
+            assert!(
+                sent.lock().unwrap().is_empty(),
+                "the incomplete RPC never left the client"
+            );
+            client.execute("SELECT 1".into(), ()).await.unwrap();
+        }
     }
 
     #[tokio::test]
