@@ -1131,20 +1131,29 @@ fn stage_execution(stmt: &StmtHandle) -> Result<(ExecutionStaging, CancelHandle)
     };
 
     let staged = stage_execution_claimed(stmt);
-    if staged.is_err() {
-        // Released on every staging failure, in one place rather than at each
-        // of the early returns below: a statement left claimed would refuse
-        // its own parameter setters and every later execute.
-        if let Ok(mut stmt_state) = stmt.inner.lock() {
-            stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
+    match staged {
+        Ok((staging, sent_dimensions)) => {
+            super::exec_common::record_sent_vector_dimensions(stmt, &sent_dimensions);
+            Ok((staging, cancel_handle))
+        }
+        Err(rc) => {
+            // Released on every staging failure, in one place rather than at
+            // each of the early returns below: a statement left claimed would
+            // refuse its own parameter setters and every later execute.
+            if let Ok(mut stmt_state) = stmt.inner.lock() {
+                stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
+            }
+            Err(rc)
         }
     }
-    staged.map(|staging| (staging, cancel_handle))
 }
 
 /// The staging body, run with `EXEC_STARTED` already claimed by
-/// [`stage_execution`], which also releases it if this returns `Err`.
-fn stage_execution_claimed(stmt: &StmtHandle) -> Result<ExecutionStaging, SqlReturn> {
+/// [`stage_execution`], which also releases it if this returns `Err` and
+/// otherwise records the returned vector dimensions.
+fn stage_execution_claimed(
+    stmt: &StmtHandle,
+) -> Result<(ExecutionStaging, super::exec_common::SentVectorDimensions), SqlReturn> {
     // Snapshotted before the STMT lock below is taken — this crate never
     // holds a STMT lock while acquiring a DESC lock (see bind_col.rs's
     // rationale). Not applied to `stmt_state.bound_params` until every
@@ -1184,7 +1193,8 @@ fn stage_execution_claimed(stmt: &StmtHandle) -> Result<ExecutionStaging, SqlRet
     tests::after_parameter_snapshot();
 
     // SAFETY: execution requires the bound buffers to be readable.
-    unsafe { super::exec_common::record_execution_vector_dimensions(stmt, &bound_params, &header) };
+    let sent_dimensions =
+        unsafe { super::exec_common::sent_vector_dimensions(&bound_params, &header) };
 
     let Ok(mut stmt_state) = stmt.inner.lock() else {
         error!("SQLExecute: stmt mutex poisoned");
@@ -1372,21 +1382,24 @@ fn stage_execution_claimed(stmt: &StmtHandle) -> Result<ExecutionStaging, SqlRet
         stmt_state.row_count = SQL_NO_ROWCOUNT_TOTAL;
         stmt_state.pending_row_counts.clear();
         stmt_state.set_state(STMT_STATE_EXEC_STARTED);
-        return Ok(ExecutionStaging::Batch(BatchExecution {
-            bound_params: std::mem::take(&mut stmt_state.bound_params),
-            active_rows,
-            marker_count,
-            bind_offset,
-            param_bind_type,
-            outputs: ParamArrayOutputs {
-                paramset_size,
-                param_status_ptr,
-                params_processed_ptr,
-            },
-            prepared,
-            orphaned,
-            query_timeout,
-        }));
+        return Ok((
+            ExecutionStaging::Batch(BatchExecution {
+                bound_params: std::mem::take(&mut stmt_state.bound_params),
+                active_rows,
+                marker_count,
+                bind_offset,
+                param_bind_type,
+                outputs: ParamArrayOutputs {
+                    paramset_size,
+                    param_status_ptr,
+                    params_processed_ptr,
+                },
+                prepared,
+                orphaned,
+                query_timeout,
+            }),
+            sent_dimensions,
+        ));
     }
 
     // Scan for data-at-execution parameters.  If any are present, use the
@@ -1415,16 +1428,16 @@ fn stage_execution_claimed(stmt: &StmtHandle) -> Result<ExecutionStaging, SqlRet
     stmt_state.pending_row_counts.clear();
     stmt_state.set_state(STMT_STATE_EXEC_STARTED);
 
-    if dae_params.is_empty() {
-        Ok(ExecutionStaging::Ready(Execution {
+    let staging = if dae_params.is_empty() {
+        ExecutionStaging::Ready(Execution {
             named_params: params,
             fractional_truncated,
             prepared,
             orphaned,
             query_timeout,
-        }))
+        })
     } else {
-        Ok(ExecutionStaging::NeedData(DaeExecution {
+        ExecutionStaging::NeedData(DaeExecution {
             params,
             dae_params,
             tvp_row_counts,
@@ -1432,8 +1445,9 @@ fn stage_execution_claimed(stmt: &StmtHandle) -> Result<ExecutionStaging, SqlRet
             prepared,
             orphaned,
             query_timeout,
-        }))
-    }
+        })
+    };
+    Ok((staging, sent_dimensions))
 }
 
 #[cfg(test)]

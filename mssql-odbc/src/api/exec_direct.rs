@@ -173,8 +173,18 @@ fn sql_exec_direct_w_operation(
     };
 
     // Check STMT state, gather parameter values, and reset prior context.
-    let staged =
-        (|| -> Result<(ParamsWithDae, String, usize, Option<CallSite>, u32), SqlReturn> {
+    #[allow(clippy::type_complexity)]
+    let staged = (|| -> Result<
+        (
+            ParamsWithDae,
+            String,
+            usize,
+            Option<CallSite>,
+            u32,
+            super::exec_common::SentVectorDimensions,
+        ),
+        SqlReturn,
+    > {
             // Snapshotted before the STMT lock below is taken — this crate
             // never holds a STMT lock while acquiring a DESC lock (see
             // bind_col.rs's rationale). Inside the closure so its failure
@@ -204,8 +214,8 @@ fn sql_exec_direct_w_operation(
                 return Err(SQL_ERROR);
             };
             // SAFETY: execution requires the bound buffers to be readable.
-            unsafe {
-                super::exec_common::record_execution_vector_dimensions(stmt, &bound_params, &header)
+            let sent_dimensions = unsafe {
+                super::exec_common::sent_vector_dimensions(&bound_params, &header)
             };
 
             let Ok(mut stmt_state) = stmt.inner.lock() else {
@@ -367,20 +377,23 @@ fn sql_exec_direct_w_operation(
                 marker_count,
                 call,
                 stmt_state.query_timeout,
+                sent_dimensions,
             ))
         })();
-    let (named_params, rewritten_sql, marker_count, call, query_timeout) = match staged {
-        Ok(staged) => staged,
-        Err(rc) => {
-            // Released at one point rather than at each of the staging block's
-            // early returns: a statement left claimed would refuse its own
-            // parameter setters and every later execute.
-            if let Ok(mut stmt_state) = stmt.inner.lock() {
-                stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
+    let (named_params, rewritten_sql, marker_count, call, query_timeout, sent_dimensions) =
+        match staged {
+            Ok(staged) => staged,
+            Err(rc) => {
+                // Released at one point rather than at each of the staging block's
+                // early returns: a statement left claimed would refuse its own
+                // parameter setters and every later execute.
+                if let Ok(mut stmt_state) = stmt.inner.lock() {
+                    stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
+                }
+                return rc;
             }
-            return rc;
-        }
-    };
+        };
+    super::exec_common::record_sent_vector_dimensions(stmt, &sent_dimensions);
 
     let ParamsWithDae {
         params,
@@ -948,6 +961,73 @@ mod tests {
                 .has_state(crate::handles::stmt::STMT_STATE_EXEC_STARTED),
             "a failed staging must release the claim"
         );
+    }
+
+    #[test]
+    fn a_rejected_parameter_array_leaves_the_ipd_vector_dimension_unchanged() {
+        use crate::api::odbc_types::{
+            SQL_ATTR_PARAMSET_SIZE, SQL_C_SS_VECTOR, SQL_CA_SS_VECTOR_DIMENSION, SQL_PARAM_INPUT,
+            SQL_SS_VECTOR, SQL_SUCCESS, SqlLen, SqlPointer, SqlSmallInt, SqlSsVectorLayout,
+            SqlULen,
+        };
+        use crate::conversion::vector::buffer_size;
+        let h = TestHandles::with_env_dbc_stmt();
+        unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }.publish_vector_version(2);
+        let mut values = [1.0f32; 8];
+        let mut headers = [SqlSsVectorLayout {
+            dimensions: 4,
+            base_type: 0,
+            data: values.as_mut_ptr(),
+        }; 2];
+        let mut indicators = [buffer_size(4) as SqlLen; 2];
+        let rc = unsafe {
+            crate::api::SQLBindParameter(
+                h.stmt,
+                1,
+                SQL_PARAM_INPUT,
+                SQL_C_SS_VECTOR,
+                SQL_SS_VECTOR,
+                buffer_size(4) as SqlULen,
+                0,
+                headers.as_mut_ptr().cast(),
+                buffer_size(4) as SqlLen,
+                indicators.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        let rc = unsafe {
+            crate::api::set_stmt_attr::sql_set_stmt_attr_w(
+                h.stmt,
+                SQL_ATTR_PARAMSET_SIZE,
+                2 as SqlPointer,
+                0,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        let rc = unsafe {
+            crate::api::SQLSetDescFieldW(
+                h.ipd(),
+                1,
+                SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                9usize as SqlPointer,
+                0,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+
+        let sql: Vec<u16> = "SELECT ?"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let ret = unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into()) };
+        assert_eq!(ret, SQL_ERROR);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_eq!(
+            stmt.inner.lock().unwrap().diag_records[0].sql_state,
+            SQLSTATE_HYC00
+        );
+        let ipd = unsafe { handle_from_raw::<crate::handles::desc::DescHandle>(h.ipd()) };
+        assert_eq!(ipd.inner.lock().unwrap().records[0].vector_dimension, 9);
     }
 
     #[test]

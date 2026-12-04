@@ -1089,40 +1089,48 @@ pub(super) fn snapshot_bound_params(stmt: &StmtHandle) -> Result<BoundParamSet, 
     })
 }
 
-/// Records each vector parameter's dimension on the IPD for an execution that
-/// is about to send `set`. Call only from the execute entry points: other
-/// snapshot readers (for example `SQLMoreResults`) send nothing.
-///
-/// # Safety
-/// Input vector bindings' indicator and value buffers must be readable.
-pub(super) unsafe fn record_execution_vector_dimensions(
-    stmt: &StmtHandle,
-    params: &[Option<ParamSnapshot>],
-    header: &ParamArrayHeader,
-) {
+/// Vector dimensions an execution declares, keyed by IPD record index.
+pub(super) type SentVectorDimensions = Vec<(usize, u16)>;
+
+/// Writes `dimensions` to the IPD. Call only once an execution has passed
+/// every pre-send check: msodbcsql records them while building the request,
+/// so a rejected execute, or another snapshot reader such as
+/// `SQLMoreResults`, leaves the IPD unchanged.
+pub(super) fn record_sent_vector_dimensions(stmt: &StmtHandle, dimensions: &[(usize, u16)]) {
+    if dimensions.is_empty() {
+        return;
+    }
     let ipd = unsafe { handle_from_raw::<DescHandle>(stmt.ipd) };
     let Ok(mut ipd_state) = ipd.inner.lock() else {
         error!("recording vector dimensions: ipd mutex poisoned");
         return;
     };
-    unsafe { record_sent_vector_dimensions(&mut ipd_state, params, header) };
+    for &(index, dimension) in dimensions {
+        if let Some(record) = ipd_state.records.get_mut(index) {
+            record.vector_dimension = dimension;
+        }
+    }
 }
 
-/// msodbcsql records each vector parameter's sent dimension on the IPD while
-/// building the request (`sqlccmd.cpp:7673`): the bound struct's dimension for
-/// input values, and the declared `ColumnSize` shape for output-only and
-/// data-at-execution parameters.
+/// The dimensions msodbcsql declares for each vector parameter
+/// (`sqlccmd.cpp:7673`): the declared `ColumnSize` shape for output-only and
+/// data-at-execution parameters, otherwise the first parameter set's bound
+/// struct. Like msodbcsql, that struct is read even when the set is ignored
+/// or its indicator is `SQL_NULL_DATA`; only a NULL value pointer, which
+/// msodbcsql sends as an untyped NULL, declares nothing. Unlike msodbcsql,
+/// the read honours `SQL_ATTR_PARAM_BIND_OFFSET_PTR`, which msodbcsql skips
+/// and then declares a shape the server rejects for the data it sends.
 ///
 /// # Safety
-/// Input vector bindings' indicator and value buffers must be readable.
-unsafe fn record_sent_vector_dimensions(
-    ipd: &mut crate::handles::desc::DescState,
+/// Input vector bindings' value buffers must be readable.
+pub(super) unsafe fn sent_vector_dimensions(
     params: &[Option<ParamSnapshot>],
     header: &ParamArrayHeader,
-) {
+) -> SentVectorDimensions {
     use crate::api::odbc_types::{SQL_C_BINARY, SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout};
     use crate::conversion::param_convert::{data_at_exec_indicator, is_output_only};
-    for (record, snapshot) in ipd.records.iter_mut().zip(params) {
+    let mut sent = Vec::new();
+    for (index, snapshot) in params.iter().enumerate() {
         let Some(snapshot) = snapshot else { continue };
         let param = &snapshot.param;
         if param.sql_type != SQL_SS_VECTOR {
@@ -1148,11 +1156,7 @@ unsafe fn record_sent_vector_dimensions(
             };
             if unsafe { data_at_exec_indicator(&row) }.is_some() {
                 declared()
-            } else if row.parameter_value_ptr.is_null()
-                || (!row.strlen_or_ind_ptr.is_null()
-                    && unsafe { row.strlen_or_ind_ptr.read_unaligned() }
-                        == crate::api::odbc_types::SQL_NULL_DATA)
-            {
+            } else if row.parameter_value_ptr.is_null() {
                 None
             } else {
                 let header = row.parameter_value_ptr.cast::<SqlSsVectorLayout>();
@@ -1160,9 +1164,10 @@ unsafe fn record_sent_vector_dimensions(
             }
         };
         if let Some(dimension) = dimension {
-            record.vector_dimension = dimension;
+            sent.push((index, dimension));
         }
     }
+    sent
 }
 
 /// The effective APD's records and the APD/IPD header fields, read under the
@@ -3655,8 +3660,17 @@ mod tests {
                 7,
                 "snapshots are read-only"
             );
-            unsafe { record_execution_vector_dimensions(stmt, &set.params, &set.header) };
+            let sent = unsafe { sent_vector_dimensions(&set.params, &set.header) };
+            record_sent_vector_dimensions(stmt, &sent);
             assert_eq!(read(&h, SQL_CA_SS_VECTOR_DIMENSION), expected_after_execute);
+
+            // msodbcsql reads the bound struct even for a NULL value.
+            unsafe { (&raw mut indicator).write(crate::api::odbc_types::SQL_NULL_DATA) };
+            let set = snapshot_bound_params(stmt).unwrap();
+            assert_eq!(
+                unsafe { sent_vector_dimensions(&set.params, &set.header) },
+                [(0, expected_after_execute as u16)]
+            );
         }
     }
 

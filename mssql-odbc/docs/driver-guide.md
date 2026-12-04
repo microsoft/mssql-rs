@@ -99,7 +99,9 @@ descriptors it is a `SQLSMALLINT` that reads 0 on a new binding; setting it
 stores the value without changing the parameter declaration, and setting it on
 an application record unbinds that record, as in msodbcsql. Rebinding resets
 the application value to 0 but keeps the IPD value. After execution the IPD
-reports the dimensions sent. Pass `SQL_IS_SMALLINT` as the `BufferLength` when
+reports the dimensions declared, which for a parameter array come from the first
+set's struct, as in msodbcsql; an execution rejected before sending leaves it
+unchanged. Pass `SQL_IS_SMALLINT` as the `BufferLength` when
 setting it: an ANSI application on unixODBC otherwise has the Driver Manager
 treat the value as a string.
 
