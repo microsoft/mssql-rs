@@ -108,8 +108,8 @@ def _managed_identity_credential(client_id):
     return ManagedIdentityCredential(client_id=client_id)
 
 
-_MANAGED_IDENTITY_RESULTS = {}
-_MANAGED_IDENTITY_RESULTS_LOCK = Lock()
+_MANAGED_IDENTITY_FAILURES = {}
+_MANAGED_IDENTITY_FAILURES_LOCK = Lock()
 
 
 def _managed_identity_retryable_exceptions():
@@ -164,17 +164,14 @@ def _managed_identity_token_for_client(
     if retryable_exceptions is None:
         retryable_exceptions = _managed_identity_retryable_exceptions()
 
-    with _MANAGED_IDENTITY_RESULTS_LOCK:
-        result = _MANAGED_IDENTITY_RESULTS.get(client_id)
-        if result is not None:
-            token, error = result
-            if error is not None:
-                raise error
-            return token
+    with _MANAGED_IDENTITY_FAILURES_LOCK:
+        error = _MANAGED_IDENTITY_FAILURES.get(client_id)
+        if error is not None:
+            raise error
 
         credential = _managed_identity_credential(client_id)
         try:
-            token = _managed_identity_token(
+            return _managed_identity_token(
                 credential,
                 attempts=attempts,
                 retry_delay_seconds=retry_delay_seconds,
@@ -182,11 +179,8 @@ def _managed_identity_token_for_client(
                 sleep=sleep,
             )
         except retryable_exceptions as error:
-            _MANAGED_IDENTITY_RESULTS[client_id] = (None, error)
+            _MANAGED_IDENTITY_FAILURES[client_id] = error
             raise
-
-        _MANAGED_IDENTITY_RESULTS[client_id] = (token, None)
-        return token
 
 
 def _build_context_managed_identity():

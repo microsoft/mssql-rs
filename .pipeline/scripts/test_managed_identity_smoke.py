@@ -68,7 +68,7 @@ class FakeCredential:
 
 class ManagedIdentityReadinessTests(unittest.TestCase):
     def setUp(self):
-        pycore_conftest._MANAGED_IDENTITY_RESULTS.clear()
+        pycore_conftest._MANAGED_IDENTITY_FAILURES.clear()
         pycore_conftest._managed_identity_credential.cache_clear()
 
     def test_retries_until_token_is_available(self):
@@ -222,6 +222,25 @@ class ManagedIdentityReadinessTests(unittest.TestCase):
 
         self.assertEqual(list(credentials["client-a"].outcomes), [])
         self.assertEqual(list(credentials["client-b"].outcomes), [])
+
+    def test_successful_token_is_refreshed_for_each_consumer(self):
+        credential = FakeCredential(["first", "second"])
+        with mock.patch.object(
+            pycore_conftest,
+            "_managed_identity_credential",
+            return_value=credential,
+        ):
+            first = pycore_conftest._managed_identity_token_for_client(
+                "client-id",
+                retryable_exceptions=(RetryableIdentityError,),
+            )
+            second = pycore_conftest._managed_identity_token_for_client(
+                "client-id",
+                retryable_exceptions=(RetryableIdentityError,),
+            )
+
+        self.assertEqual((first, second), ("first", "second"))
+        self.assertEqual(pycore_conftest._MANAGED_IDENTITY_FAILURES, {})
 
     def test_rejects_invalid_retry_configuration(self):
         with self.assertRaisesRegex(ValueError, "attempts"):
