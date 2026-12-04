@@ -4658,6 +4658,21 @@
           "expr": "code"
         }
       ]
+    },
+    {
+      "id": "diagnose.finding.kerberos_integrity_check_failed",
+      "message": "A Kerberos integrity check failed ({code}): a ticket or reply could not be decrypted with the key expected, such as a referral ticket with the secret two trusting domains share, or a KDC's reply with the client's own key; this signal alone does not establish which.",
+      "translation": "A Kerberos integrity check failed ({code}): a ticket or reply could not be decrypted with the key expected, such as a referral ticket with the secret two trusting domains share, or a KDC's reply with the client's own key; this signal alone does not establish which.",
+      "placeholders": [
+        {
+          "id": "code",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "code"
+        }
+      ]
     }
   ]
 }

@@ -351,7 +351,10 @@ find for the realm (`KRB5_REALM_UNKNOWN`, which does not establish that the
 configuration names no realm; both area `undetermined` between Kerberos and
 the network), or a configuration that names no default realm
 (`KRB5_CONFIG_NODEFREALM`) are `diagnosed`; a key mismatch, whose causes
-the client cannot tell apart, a service key that was not available
+the client cannot tell apart, an integrity check that failed
+(`KRB5KRB_AP_ERR_BAD_INTEGRITY`, which a KDC reports for a referral ticket it
+cannot decrypt with the secret two trusting domains share, so it is not read
+as SQL Server's key), a service key that was not available
 (`KRB5KRB_AP_ERR_NOKEY`, which does not establish a key mismatch), the client's
 own Kerberos library lacking
 support for an encryption type (`KRB5_PROG_ETYPE_NOSUPP`: not the KDC's
