@@ -151,8 +151,11 @@ async fn example() -> mssql_rs::Result<()> {
 
 Pass your own factory to acquire a token only after the server challenges the
 client. In `create_token`, check the SPN against your expected audience and
-validate the STS URL if you use it. Return an error to reject the challenge,
-or return the JWT as UTF-16LE bytes without a BOM.
+validate the STS URL if you use it. Reject an unexpected challenge with
+`TdsError::UsageError` to stop login without sending a token. A transient error
+such as `TdsError::ConnectionError` may invoke the factory again on a login retry,
+subject to `connect_retry_count` and the login deadline. On success, return the
+JWT as UTF-16LE bytes without a BOM.
 
 ```rust,no_run
 async fn example(factory: impl mssql_rs::EntraIdTokenFactory + 'static) -> mssql_rs::Result<()> {

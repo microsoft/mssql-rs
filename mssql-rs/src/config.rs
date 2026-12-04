@@ -208,9 +208,12 @@ impl AuthMethod {
     /// The factory receives the server-provided SPN and STS URL, with auth
     /// method [`TdsAuthenticationMethod::ActiveDirectoryTokenCredential`].
     /// Validate the SPN and any STS URL you intend to use against trusted
-    /// configuration **before** acquiring a token. Returning an error aborts
-    /// login without sending a token. Return the access token as UTF-16LE bytes
-    /// without a BOM.
+    /// configuration **before** acquiring a token. Reject an unexpected challenge
+    /// with a non-transient error such as [`crate::TdsError::UsageError`] to end
+    /// login without sending a token. A transient error such as
+    /// [`crate::TdsError::ConnectionError`] can trigger a login retry and another
+    /// factory call, subject to the retry policy and login deadline. On success,
+    /// return the access token as UTF-16LE bytes without a BOM.
     ///
     /// Clones share the factory, which can be called again on a new login,
     /// including after routing or session recovery. No credential SDK is required
