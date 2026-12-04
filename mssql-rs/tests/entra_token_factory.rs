@@ -3,8 +3,8 @@
 
 use mssql_mock_tds::MockTdsServer;
 use mssql_rs::{
-    AuthMethod, Client, Config, EncryptionLevel, EntraIdTokenFactory, Error,
-    TdsAuthenticationMethod, TdsError, TdsResult,
+    AuthMethod, Client, Config, EncryptionLevel, EntraAuthenticationMethod, EntraIdTokenFactory,
+    EntraTokenChallenge, EntraTokenError, Error,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,35 +17,47 @@ const REJECTED_SPN: &str = "unexpected FedAuth SPN";
 
 struct TestFactory {
     expected_spn: &'static str,
+    expected_auth_method: EntraAuthenticationMethod,
     call_count: Arc<AtomicUsize>,
+    failure: Option<Failure>,
+}
+
+#[derive(Clone, Copy)]
+enum Failure {
+    Transient,
 }
 
 #[async_trait::async_trait]
 impl EntraIdTokenFactory for TestFactory {
     async fn create_token(
         &self,
-        spn: String,
-        sts_url: String,
-        auth_method: TdsAuthenticationMethod,
-    ) -> TdsResult<Vec<u8>> {
+        challenge: EntraTokenChallenge,
+    ) -> Result<String, EntraTokenError> {
         self.call_count.fetch_add(1, Ordering::Relaxed);
-        assert_eq!(spn, CHALLENGED_SPN);
-        assert_eq!(sts_url, "https://login.microsoftonline.com/test-tenant/");
+        assert_eq!(challenge.spn, CHALLENGED_SPN);
         assert_eq!(
-            auth_method,
-            TdsAuthenticationMethod::ActiveDirectoryTokenCredential
+            challenge.sts_url,
+            "https://login.microsoftonline.com/test-tenant/"
         );
-        if spn != self.expected_spn {
-            return Err(TdsError::UsageError(REJECTED_SPN.to_string()));
+        assert_eq!(challenge.auth_method, self.expected_auth_method);
+        if challenge.spn != self.expected_spn {
+            return Err(EntraTokenError::Rejected(REJECTED_SPN.to_string()));
         }
-        Ok(FAKE_TOKEN
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect())
+        match self.failure {
+            Some(Failure::Transient) => Err(EntraTokenError::Transient(
+                "temporary identity outage".into(),
+            )),
+            None => Ok(FAKE_TOKEN.to_string()),
+        }
     }
 }
 
-async fn connect_with_factory(expected_spn: &'static str) {
+async fn connect_with_factory(
+    expected_spn: &'static str,
+    auth_method: EntraAuthenticationMethod,
+    failure: Option<Failure>,
+    retry_count: u32,
+) -> (usize, Option<Error>) {
     let server = MockTdsServer::new("127.0.0.1:0")
         .await
         .expect("bind mock server");
@@ -59,31 +71,51 @@ async fn connect_with_factory(expected_spn: &'static str) {
     cfg.host(addr.ip().to_string())
         .port(addr.port())
         .encryption(EncryptionLevel::Off)
-        .connect_retry_count(0)
+        .connect_retry_count(retry_count)
+        .connect_retry_interval(0)
         .login_timeout(Some(5))
-        .authentication(AuthMethod::entra_token_factory(TestFactory {
-            expected_spn,
-            call_count: Arc::clone(&call_count),
-        }));
+        .authentication(AuthMethod::entra_token_factory_for(
+            auth_method,
+            TestFactory {
+                expected_spn,
+                expected_auth_method: auth_method,
+                call_count: Arc::clone(&call_count),
+                failure,
+            },
+        ));
     let cfg = cfg.clone();
     assert!(cfg.to_client_context().access_token.is_none());
     assert_eq!(call_count.load(Ordering::Relaxed), 0);
 
-    let should_accept = expected_spn == CHALLENGED_SPN;
+    let should_accept = expected_spn == CHALLENGED_SPN && failure.is_none();
     let result = Client::connect(&cfg).await.map(drop);
-    if should_accept {
+    let error = if should_accept {
         result.expect("accepted challenge completes login");
+        None
     } else {
         let err = result.expect_err("rejected challenge must not complete login");
         assert!(
-            matches!(err, Error::Tds(TdsError::UsageError(ref message)) if message == REJECTED_SPN),
+            matches!(
+                &err,
+                Error::Tds(mssql_tds::error::Error::UsageError(message))
+                    if message == REJECTED_SPN
+            ) || matches!(
+                &err,
+                Error::Tds(mssql_tds::error::Error::ConnectionError(message))
+                    if message == "temporary identity outage"
+            ),
             "unexpected login error: {err}"
         );
-    }
-    assert_eq!(call_count.load(Ordering::Relaxed), 1);
+        Some(err)
+    };
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !connections.lock().await.is_transport_closed(0) {
+        while connections.lock().await.count() < retry_count as usize + 1
+            || !connections
+                .lock()
+                .await
+                .is_transport_closed(u64::from(retry_count))
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -91,17 +123,19 @@ async fn connect_with_factory(expected_spn: &'static str) {
     .expect("mock server observed transport closure");
     {
         let store = connections.lock().await;
-        assert_eq!(store.count(), 1);
-        let connection = store.get(0).expect("mock server captured Login7");
-        assert!(connection.fedauth_workflow.is_some());
-        assert_eq!(connection.authenticated, should_accept);
-        if should_accept {
-            assert_eq!(
-                connection.received_token_as_string().as_deref(),
-                Some(FAKE_TOKEN)
-            );
-        } else {
-            assert!(connection.received_token.is_none());
+        assert_eq!(store.count(), retry_count as usize + 1);
+        for index in 0..=u64::from(retry_count) {
+            let connection = store.get(index).expect("mock server captured Login7");
+            assert!(connection.fedauth_workflow.is_some());
+            assert_eq!(connection.authenticated, should_accept);
+            if should_accept {
+                assert_eq!(
+                    connection.received_token_as_string().as_deref(),
+                    Some(FAKE_TOKEN)
+                );
+            } else {
+                assert!(connection.received_token.is_none());
+            }
         }
     }
     shutdown_tx.send(()).expect("stop mock server");
@@ -109,14 +143,63 @@ async fn connect_with_factory(expected_spn: &'static str) {
         .await
         .expect("join mock server")
         .expect("mock server ran");
+
+    (call_count.load(Ordering::Relaxed), error)
 }
 
 #[tokio::test]
 async fn factory_can_supply_token_for_expected_spn() {
-    connect_with_factory(CHALLENGED_SPN).await;
+    let (calls, error) = connect_with_factory(
+        CHALLENGED_SPN,
+        EntraAuthenticationMethod::TokenCredential,
+        None,
+        0,
+    )
+    .await;
+    assert_eq!(calls, 1);
+    assert!(error.is_none());
 }
 
 #[tokio::test]
 async fn factory_can_reject_spn_without_sending_token() {
-    connect_with_factory("https://different-audience.invalid/").await;
+    let (calls, error) = connect_with_factory(
+        "https://different-audience.invalid/",
+        EntraAuthenticationMethod::TokenCredential,
+        None,
+        0,
+    )
+    .await;
+    assert_eq!(calls, 1);
+    assert!(error.is_some());
+}
+
+#[tokio::test]
+async fn transient_token_error_retries_the_login() {
+    let (calls, error) = connect_with_factory(
+        CHALLENGED_SPN,
+        EntraAuthenticationMethod::TokenCredential,
+        Some(Failure::Transient),
+        1,
+    )
+    .await;
+    assert_eq!(calls, 2);
+    assert!(
+        error
+            .expect("transient failure should fail after retries")
+            .to_string()
+            .contains("temporary identity outage")
+    );
+}
+
+#[tokio::test]
+async fn factory_receives_the_configured_auth_method() {
+    let (calls, error) = connect_with_factory(
+        CHALLENGED_SPN,
+        EntraAuthenticationMethod::ManagedIdentity,
+        None,
+        0,
+    )
+    .await;
+    assert_eq!(calls, 1);
+    assert!(error.is_none());
 }

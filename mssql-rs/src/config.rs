@@ -22,27 +22,112 @@
 //!    .trust_cert();
 //! ```
 
-use crate::{EntraIdTokenFactory, TdsAuthenticationMethod, TdsResult};
 use mssql_tds::connection::client_context::{
     ClientContext, DEFAULT_CONNECT_TIMEOUT_SECS, DriverVersion,
+    EntraIdTokenFactory as TdsTokenFactory, TdsAuthenticationMethod,
 };
 use mssql_tds::core::EncryptionSetting;
+use mssql_tds::error::Error as TdsError;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// The Entra credential flow requested by the server challenge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntraAuthenticationMethod {
+    /// The caller owns the credential implementation and token acquisition flow.
+    TokenCredential,
+    /// Managed identity.
+    ManagedIdentity,
+    /// Workload identity.
+    WorkloadIdentity,
+    /// Service principal credentials.
+    ServicePrincipal,
+    /// Interactive browser-based authentication.
+    Interactive,
+    /// Device code authentication.
+    DeviceCode,
+}
+
+impl From<EntraAuthenticationMethod> for TdsAuthenticationMethod {
+    fn from(method: EntraAuthenticationMethod) -> Self {
+        match method {
+            EntraAuthenticationMethod::TokenCredential => Self::ActiveDirectoryTokenCredential,
+            EntraAuthenticationMethod::ManagedIdentity => Self::ActiveDirectoryManagedIdentity,
+            EntraAuthenticationMethod::WorkloadIdentity => Self::ActiveDirectoryWorkloadIdentity,
+            EntraAuthenticationMethod::ServicePrincipal => Self::ActiveDirectoryServicePrincipal,
+            EntraAuthenticationMethod::Interactive => Self::ActiveDirectoryInteractive,
+            EntraAuthenticationMethod::DeviceCode => Self::ActiveDirectoryDeviceCodeFlow,
+        }
+    }
+}
+
+/// The server-provided inputs needed to acquire an Entra access token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntraTokenChallenge {
+    /// The service principal name that identifies the token audience.
+    pub spn: String,
+    /// The security token service URL supplied by the server.
+    pub sts_url: String,
+    /// The credential flow requested by the connection configuration.
+    pub auth_method: EntraAuthenticationMethod,
+}
+
+/// How token acquisition failed.
+#[derive(Debug, thiserror::Error)]
+pub enum EntraTokenError {
+    /// The challenge or token configuration is invalid; login must not retry.
+    #[error("{0}")]
+    Rejected(String),
+    /// Token acquisition may succeed on a new connection attempt.
+    #[error("{0}")]
+    Transient(String),
+    /// The caller cancelled token acquisition; login must not retry.
+    #[error("Entra token acquisition cancelled")]
+    Cancelled,
+}
+
+/// Acquires an Entra access token after the server sends a FedAuth challenge.
+#[async_trait::async_trait]
+pub trait EntraIdTokenFactory: Send + Sync {
+    /// Returns a JWT for the challenged audience.
+    ///
+    /// Return [`EntraTokenError::Rejected`] for an unexpected SPN/STS URL or
+    /// invalid configuration, [`EntraTokenError::Transient`] for a retryable
+    /// acquisition failure, and [`EntraTokenError::Cancelled`] when acquisition
+    /// was cancelled by the provider.
+    async fn create_token(&self, challenge: EntraTokenChallenge)
+    -> Result<String, EntraTokenError>;
+}
+
 #[derive(Clone)]
-struct SharedEntraFactory(Arc<dyn EntraIdTokenFactory>);
+struct SharedEntraFactory {
+    factory: Arc<dyn EntraIdTokenFactory>,
+    auth_method: EntraAuthenticationMethod,
+}
 
 #[async_trait::async_trait]
-impl EntraIdTokenFactory for SharedEntraFactory {
+impl TdsTokenFactory for SharedEntraFactory {
     async fn create_token(
         &self,
         spn: String,
         sts_url: String,
-        auth_method: TdsAuthenticationMethod,
-    ) -> TdsResult<Vec<u8>> {
-        self.0.create_token(spn, sts_url, auth_method).await
+        _auth_method: TdsAuthenticationMethod,
+    ) -> mssql_tds::core::TdsResult<Vec<u8>> {
+        let token = self
+            .factory
+            .create_token(EntraTokenChallenge {
+                spn,
+                sts_url,
+                auth_method: self.auth_method,
+            })
+            .await
+            .map_err(|error| match error {
+                EntraTokenError::Rejected(message) => TdsError::UsageError(message),
+                EntraTokenError::Transient(message) => TdsError::ConnectionError(message),
+                EntraTokenError::Cancelled => TdsError::TokenAcquisitionCancelled,
+            })?;
+        Ok(token.encode_utf16().flat_map(u16::to_le_bytes).collect())
     }
 }
 
@@ -160,6 +245,8 @@ pub enum AuthMethod {
     EntraTokenFactory {
         /// Factory shared by clones of the configuration.
         factory: Arc<dyn EntraIdTokenFactory>,
+        /// Credential flow supplied to the factory and advertised during login.
+        auth_method: EntraAuthenticationMethod,
     },
 }
 
@@ -176,7 +263,10 @@ impl fmt::Debug for AuthMethod {
                 .debug_struct("AadToken")
                 .field("token", &"<REDACTED>")
                 .finish(),
-            Self::EntraTokenFactory { .. } => formatter.write_str("EntraTokenFactory"),
+            Self::EntraTokenFactory { auth_method, .. } => formatter
+                .debug_struct("EntraTokenFactory")
+                .field("auth_method", auth_method)
+                .finish(),
         }
     }
 }
@@ -205,22 +295,29 @@ impl AuthMethod {
 
     /// Acquire an Entra ID token only when the server sends a FedAuthInfo challenge.
     ///
-    /// The factory receives the server-provided SPN and STS URL, with auth
-    /// method [`TdsAuthenticationMethod::ActiveDirectoryTokenCredential`].
-    /// Validate the SPN and any STS URL you intend to use against trusted
-    /// configuration **before** acquiring a token. Reject an unexpected challenge
-    /// with a non-transient error such as [`crate::TdsError::UsageError`] to end
-    /// login without sending a token. A transient error such as
-    /// [`crate::TdsError::ConnectionError`] can trigger a login retry and another
-    /// factory call, subject to the retry policy and login deadline. On success,
-    /// return the access token as UTF-16LE bytes without a BOM.
+    /// The factory receives the server-provided SPN and STS URL. Validate them
+    /// against trusted configuration **before** acquiring a token. A
+    /// [`EntraTokenError::Rejected`] error aborts login without sending a token.
+    /// [`EntraTokenError::Transient`] failures are retried according to
+    /// [`Config::connect_retry_count`], while [`EntraTokenError::Cancelled`]
+    /// stops login without retrying. Return the JWT as a string; the driver
+    /// performs the required UTF-16LE encoding.
     ///
     /// Clones share the factory, which can be called again on a new login,
     /// including after routing or session recovery. No credential SDK is required
     /// by the driver. Keep TLS certificate validation enabled in production.
     pub fn entra_token_factory(factory: impl EntraIdTokenFactory + 'static) -> Self {
+        Self::entra_token_factory_for(EntraAuthenticationMethod::TokenCredential, factory)
+    }
+
+    /// Use a specific Entra credential flow with a challenge-time token factory.
+    pub fn entra_token_factory_for(
+        auth_method: EntraAuthenticationMethod,
+        factory: impl EntraIdTokenFactory + 'static,
+    ) -> Self {
         Self::EntraTokenFactory {
             factory: Arc::new(factory),
+            auth_method,
         }
     }
 }
@@ -614,11 +711,19 @@ impl Config {
                 ctx.tds_authentication_method = TdsAuthenticationMethod::AccessToken;
                 ctx.access_token = Some(token.clone());
             }
-            AuthMethod::EntraTokenFactory { factory } => {
-                let method = TdsAuthenticationMethod::ActiveDirectoryTokenCredential;
+            AuthMethod::EntraTokenFactory {
+                factory,
+                auth_method,
+            } => {
+                let method: TdsAuthenticationMethod = (*auth_method).into();
                 ctx.tds_authentication_method = method.clone();
-                ctx.auth_method_map
-                    .insert(method, Box::new(SharedEntraFactory(Arc::clone(factory))));
+                ctx.auth_method_map.insert(
+                    method,
+                    Box::new(SharedEntraFactory {
+                        factory: Arc::clone(factory),
+                        auth_method: *auth_method,
+                    }),
+                );
             }
         }
 
