@@ -35,6 +35,6 @@ pub use query_response::{
     TM_ROLLBACK_DELAY_KEY, TerminalError,
 };
 pub use server::{ConnectionInfo, ConnectionStore, LoginDetails, MockTdsServer, RedirectionConfig};
-pub use smp::{SmpConnectionDetails, SmpMockConfig};
+pub use smp::{SmpConnectionDetails, SmpMockConfig, SmpTdsPacketRecord};
 pub use tds_tls_wrapper::TdsTlsWrapper;
 pub use tls_helper::{create_test_identity, load_identity_from_file};

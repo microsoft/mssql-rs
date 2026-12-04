@@ -24,7 +24,11 @@ not as a database or authentication service.
 - **Fault injection:** response delays, informational messages, errors, and
   raw data-classification tokens through the library API.
 - **MARS:** concurrent SMP sessions, flow control, cancellation, and
-  configurable frame splitting or stalls.
+  configurable frame splitting or stalls. Each connection records its SMP
+  `SYN` windows, client `ACK`s, and per-session TDS packet log (type, status
+  bits, ALL_HEADERS transaction descriptor). A client that sends past the
+  advertised window, interrupts a request with ATTENTION, or sends an unknown
+  or malformed packet is disconnected, and the violation is recorded.
 - **Redirection:** plain and enhanced login routing through the library API.
 - **Test lifecycle:** concurrent connections, connection inspection, and
   shutdown signalling.
@@ -256,7 +260,7 @@ recovery.
 | RPC | Matches registered text as uppercase UTF-16LE bytes within the raw request; send uppercase SQL on this path. No general parameter decoder, stored-procedure execution, or cursor engine. |
 | Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Isolation and data changes are not enforced. |
 | Types and metadata | Only the types above are exposed, and every column is reported as nullable; metadata is simplified, not a full SQL Server schema model. |
-| Packet sizes | Query results are split across the advertised 4096-byte TDS packets, including under MARS. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
+| Packet sizes | Query results are split across the advertised 4096-byte TDS packets, including under MARS. SQL batch requests spanning several packets are reassembled before matching; under MARS, RPC and bulk-load requests are reassembled too. Bulk-load rows are not stored; the mock answers with DONE. |
 | Authentication | Login flows and token inspection are test aids, not credential verification. |
 | TLS redirection | CLI redirection is ignored in TLS modes; public constructors do not combine TLS with redirection. |
 

@@ -47,6 +47,7 @@ pub enum PacketType {
     PreLogin = 0x12,
     TabularResult = 0x04,
     Attention = 0x06,
+    BulkLoad = 0x07,
     Login7 = 0x10,
     RpcRequest = 0x03,
     TransactionManager = 0x0E,
@@ -62,6 +63,7 @@ impl TryFrom<u8> for PacketType {
             0x12 => Ok(PacketType::PreLogin),
             0x04 => Ok(PacketType::TabularResult),
             0x06 => Ok(PacketType::Attention),
+            0x07 => Ok(PacketType::BulkLoad),
             0x10 => Ok(PacketType::Login7),
             0x03 => Ok(PacketType::RpcRequest),
             0x0E => Ok(PacketType::TransactionManager),
@@ -81,6 +83,11 @@ impl PacketStatus {
 
     pub fn end_of_message() -> Self {
         Self(0x01)
+    }
+
+    /// The raw status byte (`MS-TDS 2.2.3.1.2`).
+    pub fn bits(&self) -> u8 {
+        self.0
     }
 
     pub fn is_end_of_message(&self) -> bool {
