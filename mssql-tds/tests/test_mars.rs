@@ -2171,6 +2171,87 @@ async fn mock_mars_transaction_request_dropped_after_send_retires_the_connection
     let _ = server_handle.await;
 }
 
+/// A transaction manager request holds the transaction barrier for its whole
+/// exchange. A request waiting for it to stamp its own transaction descriptor
+/// stays within its timeout and cancellation, even behind a transaction
+/// request that has neither.
+#[tokio::test]
+async fn mock_mars_request_behind_a_transaction_request_keeps_its_own_bounds() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            mssql_mock_tds::TM_BEGIN_DELAY_KEY,
+            QueryResponse::select_one().with_delay(Duration::from_secs(10)),
+        );
+        reg.register("SELECT B", int_rows_response("v", &[10]));
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut timed = client.create_request().unwrap();
+    let mut cancelled = client.create_request().unwrap();
+    let cancel = CancelHandle::new();
+
+    let begin = client.begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ());
+    let siblings = async {
+        wait_for_smp_details(&store, |smp| {
+            smp.tds_packets.iter().any(|p| p.packet_type == 0x0E)
+        })
+        .await;
+        let started = std::time::Instant::now();
+        let timed_out = timed
+            .execute(
+                "SELECT B".to_string(),
+                ExecuteOptions {
+                    timeout: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let timed_after = started.elapsed();
+        let started = std::time::Instant::now();
+        let cancel_soon = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel.cancel();
+        };
+        let (cancelled_result, ()) = tokio::join!(
+            cancelled.execute(
+                "SELECT B".to_string(),
+                ExecuteOptions {
+                    cancel: Some(&cancel),
+                    ..Default::default()
+                },
+            ),
+            cancel_soon
+        );
+        (timed_out, timed_after, cancelled_result, started.elapsed())
+    };
+    tokio::select! {
+        result = begin => panic!("BEGIN finished despite its delayed response: {result:?}"),
+        (timed_out, timed_after, cancelled_result, cancelled_after) = siblings => {
+            assert!(matches!(timed_out, Err(Error::TimeoutError(_))), "{timed_out:?}");
+            assert!(timed_after < Duration::from_secs(3), "{timed_after:?}");
+            assert!(
+                matches!(cancelled_result, Err(Error::OperationCancelledError(_))),
+                "{cancelled_result:?}"
+            );
+            assert!(cancelled_after < Duration::from_secs(2), "{cancelled_after:?}");
+        }
+    }
+    let smp = first_smp_details(&store).await;
+    assert!(
+        !smp.tds_packets.iter().any(|p| p.packet_type == 0x01),
+        "neither waiting request sent its batch: {smp:?}"
+    );
+
+    drop((timed, cancelled));
+    let _ = client.close_connection().await;
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 /// A COMMIT dropped while it still waits for the transaction barrier has sent
 /// nothing, so the connection stays usable.
 #[tokio::test]

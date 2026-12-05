@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
@@ -2146,6 +2146,23 @@ impl MarsConnection {
             deadline,
             cancel,
             "waiting for other MARS requests to finish sending",
+        )
+        .await
+    }
+
+    /// Waits behind a transaction manager request holding the barrier, which can
+    /// take as long as that request's send and response, within the waiting
+    /// request's own bounds.
+    pub(crate) async fn read_txn_barrier(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        cancel: Option<&CancelHandle>,
+    ) -> TdsResult<OwnedRwLockReadGuard<()>> {
+        bounded_wait(
+            Arc::clone(&self.txn_barrier).read_owned(),
+            deadline,
+            cancel,
+            "waiting for a MARS transaction request to finish",
         )
         .await
     }

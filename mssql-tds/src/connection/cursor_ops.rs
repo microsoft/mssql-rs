@@ -281,7 +281,7 @@ impl CursorClient for TdsClient {
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
@@ -316,7 +316,9 @@ impl CursorClient for TdsClient {
             ),
         ];
 
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorOpen),
             Some(params),
@@ -360,7 +362,7 @@ impl CursorClient for TdsClient {
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.ensure_parameter_features_supported(params.iter())?;
@@ -413,7 +415,9 @@ impl CursorClient for TdsClient {
             ),
         ];
 
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorOpen),
             Some(positional_params),
@@ -450,7 +454,7 @@ impl CursorClient for TdsClient {
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
@@ -471,7 +475,9 @@ impl CursorClient for TdsClient {
             RpcParameter::new(None, StatusFlags::NONE, SqlType::Int(Some(num_rows))),
         ];
 
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorFetch),
             Some(params),
@@ -551,7 +557,7 @@ impl CursorClient for TdsClient {
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
@@ -567,7 +573,9 @@ impl CursorClient for TdsClient {
             SqlType::Int(Some(cursor_id)),
         )];
 
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorClose),
             Some(params),
@@ -620,7 +628,7 @@ impl CursorClient for TdsClient {
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.ensure_parameter_features_supported(values.iter())?;
@@ -656,7 +664,9 @@ impl CursorClient for TdsClient {
             Some(values)
         };
 
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::Cursor),
             Some(positional_params),
@@ -720,7 +730,7 @@ impl CursorClient for TdsClient {
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
@@ -737,7 +747,9 @@ impl CursorClient for TdsClient {
             value_param,
         ];
 
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorOption),
             Some(params),
@@ -786,7 +798,7 @@ impl CursorClient for TdsClient {
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.ensure_parameter_features_supported(params.iter())?;
@@ -841,7 +853,9 @@ impl CursorClient for TdsClient {
             ),
         ];
 
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorPrepExec),
             Some(positional_params),
@@ -902,7 +916,7 @@ impl CursorClient for TdsClient {
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.ensure_parameter_features_supported(params.iter())?;
@@ -936,7 +950,9 @@ impl CursorClient for TdsClient {
             ),
         ];
 
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorExecute),
             Some(positional_params),
@@ -975,7 +991,7 @@ impl CursorClient for TdsClient {
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
@@ -1026,7 +1042,9 @@ impl CursorClient for TdsClient {
             ),
         ];
 
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorPrepare),
             Some(positional_params),
@@ -1073,7 +1091,7 @@ impl CursorClient for TdsClient {
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
@@ -1089,7 +1107,9 @@ impl CursorClient for TdsClient {
             SqlType::Int(Some(prepared_handle)),
         )];
 
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorUnprepare),
             Some(params),

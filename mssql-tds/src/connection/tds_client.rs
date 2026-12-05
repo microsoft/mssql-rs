@@ -1608,14 +1608,29 @@ impl TdsClient {
     /// bulk copy holds the internal transaction claim. Take it after any nested
     /// request (an Always Encrypted describe or an orphan unprepare) is sent: a
     /// second read lock on the same task waits behind a queued writer.
+    ///
+    /// The wait for a transaction manager request holding the barrier is bounded
+    /// by `send_timeout` and `cancel`, and charged to `send_timeout`, the budget
+    /// the request's packet writer starts with afterwards.
     pub(crate) async fn stamp_mars_transaction(
         &mut self,
+        send_timeout: &mut Option<u32>,
+        cancel: Option<&CancelHandle>,
     ) -> TdsResult<Option<OwnedRwLockReadGuard<()>>> {
         let Some(mars) = self.mars.as_ref() else {
             return Ok(None);
         };
         mars.check_internal_transaction(self.internal_txn_owner())?;
-        let guard = Arc::clone(&mars.txn_barrier).read_owned().await;
+        let started = tokio::time::Instant::now();
+        let deadline = send_timeout
+            .and_then(NonZeroU32::new)
+            .map(|seconds| started + Duration::from_secs(u64::from(seconds.get())));
+        let guard = mars.read_txn_barrier(deadline, cancel).await?;
+        if deadline.is_some() {
+            *send_timeout = Self::deduct_timeout(*send_timeout, started.elapsed())
+                .into_timeout()?
+                .seconds();
+        }
         self.execution_context
             .set_transaction_descriptor(mars.current_transaction_descriptor());
         Ok(Some(guard))
@@ -3093,7 +3108,7 @@ impl TdsClient {
         self.batch_error_mode = on_error;
         let budget = Self::deduct_timeout(timeout, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout = resolved.seconds();
+        let mut timeout = resolved.seconds();
         let request_timeout = resolved.duration();
 
         // Store timeout and cancel handle for this operation
@@ -3102,7 +3117,7 @@ impl TdsClient {
 
         self.transport.reset_reader();
         let send_started = self.request_timeout_start();
-        let _mars_txn_guard = self.stamp_mars_transaction().await?;
+        let _mars_txn_guard = self.stamp_mars_transaction(&mut timeout, cancel).await?;
         let batch = SqlBatch::new(sql_command, &self.execution_context);
         let mut packet_writer =
             batch.create_packet_writer(self.transport.as_writer(), timeout, cancel);
@@ -3166,7 +3181,7 @@ impl TdsClient {
         // server acknowledged the feature, ask the server which parameters need
         // encryption and encrypt them in place before sending the real RPC.
         self.ensure_force_column_encryption_supported(named_params.iter())?;
-        let (timeout_sec, request_timeout, database_collation) =
+        let (mut timeout_sec, request_timeout, database_collation) =
             self.prepare_rpc_command(timeout_sec, cancel_handle).await?;
         self.ensure_parameter_features_supported(named_params.iter())?;
 
@@ -3185,7 +3200,9 @@ impl TdsClient {
             self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
         }
 
-        let _mars_txn_guard = self.stamp_mars_transaction().await?;
+        let _mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc =
             self.build_sp_executesql_rpc(statement, declaration, named_params, &database_collation);
         self.output_names_by_ordinal = rpc.output_names_by_ordinal(std::iter::empty());
@@ -3219,7 +3236,7 @@ impl TdsClient {
         };
 
         let ExecuteOptions {
-            timeout: timeout_sec,
+            timeout: mut timeout_sec,
             cancel: cancel_handle,
             column_encryption,
             on_error,
@@ -3235,7 +3252,9 @@ impl TdsClient {
         let database_collation = self.negotiated_settings.database_collation;
         let vector_version = self.negotiated_settings.vector_version();
         let send_started = self.request_timeout_start();
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rows = rows.into_iter();
         let mut packet_writer = PacketType::RpcRequest.create_packet_writer(
             self.transport.as_writer(),
@@ -3785,10 +3804,12 @@ impl TdsClient {
         let statement = RequestText::new(sql)?;
         let declaration = RequestText::new(params_list_as_string)?;
 
-        let (timeout_sec, _request_timeout, database_collation) =
+        let (mut timeout_sec, _request_timeout, database_collation) =
             self.prepare_rpc_command(timeout_sec, cancel_handle).await?;
         self.ensure_parameter_features_supported(params.in_order())?;
-        let txn_guard = self.stamp_mars_transaction().await?;
+        let txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = self.build_sp_executesql_rpc(
             statement,
             declaration,
@@ -4957,7 +4978,7 @@ impl TdsClient {
             .await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         // Keep the shorter recovery-adjusted budget, if any.
@@ -5067,7 +5088,9 @@ impl TdsClient {
             build_insert_bulk_command(&table_name, &mapped_column_metadata, &options)?;
         // Held until the data message is sent: the rows load in the transaction
         // the preamble ran in.
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         self.send_batch_and_consume_response(
             insert_bulk_command,
             timeout_sec,
@@ -5371,7 +5394,7 @@ impl TdsClient {
         }
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         // Store timeout and cancel handle for this operation
@@ -5440,7 +5463,9 @@ impl TdsClient {
         }
         let database_collation = self.negotiated_settings.database_collation;
 
-        let _mars_txn_guard = self.stamp_mars_transaction().await?;
+        let _mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::Named(stored_procedure_name),
             positional_parameters,
@@ -5519,7 +5544,7 @@ impl TdsClient {
         };
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         // Store timeout and cancel handle for this operation
@@ -5591,7 +5616,9 @@ impl TdsClient {
         // sp_prepexec / sp_executesql). Forwarding `named_params` here causes the
         // server to surface "Procedure expects parameter '@options' of type 'int'."
         // for any non-int user parameter type.
-        let _mars_txn_guard = self.stamp_mars_transaction().await?;
+        let _mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::Prepare),
             positional_parameters,
@@ -5699,7 +5726,7 @@ impl TdsClient {
         // Store timeout and cancel handle for this operation
         let budget = Self::deduct_timeout(timeout_sec, Duration::ZERO);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
         self.remaining_request_timeout = request_timeout;
         self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
@@ -5719,7 +5746,9 @@ impl TdsClient {
         let positional_parameters = Some(positional_parameters_vec);
 
         // Build the RPC request.
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::Unprepare),
             positional_parameters,
@@ -6091,7 +6120,9 @@ impl TdsClient {
             self.cancel_handle = opts.cancel.map(CancelHandle::child_handle);
         }
 
-        let txn_guard = self.stamp_mars_transaction().await?;
+        let txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, opts.cancel)
+            .await?;
         let live_handle = statement.id.and_then(|id| self.prepared_handle_get(id));
         let (rpc, issued_id, declaration) = match live_handle {
             Some(handle) => {
@@ -6386,7 +6417,7 @@ impl TdsClient {
         // Store timeout and cancel handle for this operation
         let budget = Self::deduct_timeout(timeout_sec, Duration::ZERO);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
         self.remaining_request_timeout = request_timeout;
         self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
@@ -6454,7 +6485,9 @@ impl TdsClient {
         let positional_parameters = Some(positional_parameters_list);
 
         // Build the RPC request.
-        let _mars_txn_guard = self.stamp_mars_transaction().await?;
+        let _mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::PrepExec),
             positional_parameters,
@@ -6593,7 +6626,7 @@ impl TdsClient {
         // Store timeout and cancel handle for this operation
         let budget = Self::deduct_timeout(timeout_sec, Duration::ZERO);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
         self.remaining_request_timeout = request_timeout;
         self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
@@ -6663,7 +6696,9 @@ impl TdsClient {
         let all_positional_parameters = Some(all_positional_parameters);
 
         // Build the RPC request.
-        let _mars_txn_guard = self.stamp_mars_transaction().await?;
+        let _mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::Execute),
             all_positional_parameters,
@@ -8497,7 +8532,7 @@ impl TdsClient {
         &mut self,
         tsql: &str,
         params_decl: &str,
-        timeout_sec: Option<u32>,
+        mut timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult>
     {
@@ -8526,7 +8561,9 @@ impl TdsClient {
             SqlType::NVarcharMax(Some(SqlString::from_utf8_string(params_decl.to_string()))),
         );
 
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::Named("sp_describe_parameter_encryption".to_string()),
             None,
@@ -11674,7 +11711,7 @@ impl TdsClient {
             ));
         }
         self.begin_command();
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        let mars_txn_guard = self.stamp_mars_transaction(&mut None, None).await?;
         let transaction = TransactionManagementRequest::new(
             TransactionManagementType::GetDtcAddress,
             &self.execution_context,
@@ -29208,6 +29245,7 @@ mod tests {
     }
 
     mod mars_always_encrypted;
+    mod mars_transaction_stamp;
     mod request_text;
     mod streamed_tvp;
 }
