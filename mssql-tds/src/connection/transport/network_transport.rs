@@ -1670,7 +1670,7 @@ impl Drop for NetworkTransport {
     /// still running there with the server session in the kill state; the
     /// connection is retired instead (see `retire_if_request_may_be_active`).
     fn drop(&mut self) {
-        self.retire_if_request_may_be_active();
+        self.retire_if_request_may_be_active("was closed without being settled");
     }
 }
 
@@ -1715,7 +1715,7 @@ impl NetworkWriter for NetworkTransport {
                 if let Err(e) = stream.write_all(data).await {
                     // A write failure means the socket is broken; record it so the cached
                     // liveness check reports the connection as dead.
-                    self.known_dead = true;
+                    self.set_known_dead();
                     return Err(e.into());
                 }
                 Ok(())
@@ -1780,7 +1780,7 @@ impl NetworkWriter for NetworkTransport {
                     .await;
                 if let Err(err) = res {
                     if session.is_dead() {
-                        self.known_dead = true;
+                        self.set_known_dead();
                     }
                     return Err(err);
                 }
@@ -2034,37 +2034,48 @@ impl NetworkTransport {
             || self.attention_outstanding()
     }
 
-    /// Ends the connection instead of closing a live `[MC-SMP]` session whose
-    /// request may still be running, and reports whether it did. This is the
-    /// backstop for every path that drops or closes such a session without
-    /// settling it; the connection would fail on its next request otherwise.
+    /// Ends the connection instead of leaving a live `[MC-SMP]` session whose
+    /// request may still be running to a `FIN` or to a later release, logging
+    /// `cause`. This is the backstop for every path that drops, closes or fails
+    /// such a session without settling it; the connection would fail on its next
+    /// request otherwise.
     ///
     /// A connection that already failed is marked retired too: its failure hook
     /// may not have decided yet whether it recovers, and the request releases its
     /// admission once the session is gone (see
     /// `MarsConnection::on_physical_transport_failure`).
-    fn retire_if_request_may_be_active(&self) -> bool {
+    fn retire_if_request_may_be_active(&self, cause: &str) {
         let Some(session) = self.smp_session() else {
-            return false;
+            return;
         };
         if session.state() != SmpSessionState::Established || !self.smp_request_may_be_active() {
-            return false;
+            return;
         }
         if session.is_dead() {
             debug!(
                 sid = session.sid(),
                 "Marking a failed MARS connection retired: a session whose request may still \
-                 run was closed without being settled"
+                 run {cause}"
             );
         } else {
             warn!(
                 sid = session.sid(),
-                "Retiring the MARS connection: a session whose request may still run was closed \
-                 without being settled"
+                "Retiring the MARS connection: a session whose request may still run {cause}"
             );
         }
         session.retire_connection();
-        true
+    }
+
+    /// Marks this transport dead. A `[MC-SMP]` session whose request may still
+    /// run can then never be settled, and releasing it would retire the
+    /// connection (`SmpSettlement::Unsettleable`), so it is retired now: the
+    /// request's caller may hold that release off while the other sessions wait
+    /// on a connection that may be stalled. SqlClient likewise breaks the
+    /// connection when an attention goes unacknowledged.
+    fn set_known_dead(&mut self) {
+        if !std::mem::replace(&mut self.known_dead, true) {
+            self.retire_if_request_may_be_active("failed before it was settled");
+        }
     }
 
     /// How this `[MC-SMP]` session is settled before it is cached again; see
@@ -2287,7 +2298,7 @@ impl NetworkTransport {
     }
 
     pub(crate) async fn close_transport(&mut self) -> TdsResult<()> {
-        self.retire_if_request_may_be_active();
+        self.retire_if_request_may_be_active("was closed without being settled");
         match self.stream.as_mut() {
             Some(TransportIo::Direct(stream)) => {
                 stream.shutdown().await?;
@@ -2303,18 +2314,18 @@ impl NetworkTransport {
         // connection; the live `is_connection_dead()` poll also reports dead
         // once the stream is gone.
         self.stream = None;
-        self.known_dead = true;
+        self.set_known_dead();
         Ok(())
     }
 
     pub(crate) fn abort_transport(&mut self) {
-        self.retire_if_request_may_be_active();
+        self.retire_if_request_may_be_active("was closed without being settled");
         if let Some(TransportIo::Direct(stream)) = &mut self.stream {
             stream.abort();
         }
         self.stream = None;
         self.extractable_stream_handle = None;
-        self.known_dead = true;
+        self.set_known_dead();
     }
 
     /// Settles this `[MC-SMP]` session by its [`SmpSettlement`] using transport
@@ -2342,7 +2353,7 @@ impl NetworkTransport {
             }
         };
         if result.is_err() {
-            self.known_dead = true;
+            self.set_known_dead();
         }
         result
     }
@@ -2381,7 +2392,7 @@ impl NetworkTransport {
             .drain_unparsed(deadline, UnparsedEnd::FramingTail)
             .await;
         if framed.is_err() {
-            self.known_dead = true;
+            self.set_known_dead();
         }
         framed
     }
@@ -3017,7 +3028,7 @@ impl NetworkTransport {
                     match Pin::new(stream).poll_read(context, &mut read_buffer) {
                         Poll::Pending => Poll::Pending,
                         Poll::Ready(Err(error)) => {
-                            self.known_dead = true;
+                            self.set_known_dead();
                             return Err(error.into());
                         }
                         Poll::Ready(Ok(())) => Poll::Ready(read_buffer.filled().len()),
@@ -3027,7 +3038,7 @@ impl NetworkTransport {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Err(error)) => {
                         if smp.session.is_dead() {
-                            self.known_dead = true;
+                            self.set_known_dead();
                         }
                         return Err(error);
                     }
@@ -3048,7 +3059,7 @@ impl NetworkTransport {
     /// The error for a stream that ended `bytes_available` bytes into a TDS
     /// packet, which leaves the transport dead.
     fn closed_mid_packet(&mut self, bytes_available: usize) -> crate::error::Error {
-        self.known_dead = true;
+        self.set_known_dead();
         let section = if bytes_available < PacketWriter::PACKET_HEADER_SIZE {
             "header"
         } else {
@@ -3089,7 +3100,7 @@ impl NetworkTransport {
                 TransportIo::Direct(stream) => match stream.read(dst).await {
                     Ok(bytes_read) => bytes_read,
                     Err(error) => {
-                        self.known_dead = true;
+                        self.set_known_dead();
                         return Err(error.into());
                     }
                 },
@@ -3097,7 +3108,7 @@ impl NetworkTransport {
                     Ok(bytes_read) => bytes_read,
                     Err(error) => {
                         if smp.session.is_dead() {
-                            self.known_dead = true;
+                            self.set_known_dead();
                         }
                         return Err(error);
                     }
@@ -3138,7 +3149,7 @@ impl NetworkTransport {
         match timeout_at(deadline, self.cancel_read_stream()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                self.known_dead = true;
+                self.set_known_dead();
                 return Err(e);
             }
             Err(_elapsed) => {
@@ -3148,7 +3159,7 @@ impl NetworkTransport {
                     timeout = ?attention_timeout,
                     "Timed out sending the attention packet; marking the connection dead"
                 );
-                self.known_dead = true;
+                self.set_known_dead();
                 return Ok(false);
             }
         }
@@ -3163,11 +3174,11 @@ impl NetworkTransport {
                     timeout = ?attention_timeout,
                     "Attention went unacknowledged within the bound; marking the connection dead"
                 );
-                self.known_dead = true;
+                self.set_known_dead();
                 Ok(false)
             }
             Err(e) => {
-                self.known_dead = true;
+                self.set_known_dead();
                 Err(e)
             }
         }
@@ -4275,7 +4286,7 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.set_known_dead();
             return Err(*error);
         };
 
@@ -4285,13 +4296,13 @@ impl NetworkTransport {
                 .await
             {
                 Ok(true) => {}
-                Ok(false) => self.known_dead = true,
+                Ok(false) => self.set_known_dead(),
                 Err(attention_error) => {
                     debug!(
                         ?attention_error,
                         "Failed to settle an interrupted token read"
                     );
-                    self.known_dead = true;
+                    self.set_known_dead();
                 }
             },
             Err(attention_error) => {
@@ -4299,7 +4310,7 @@ impl NetworkTransport {
                     ?attention_error,
                     "Failed to finish an interrupted token read"
                 );
-                self.known_dead = true;
+                self.set_known_dead();
             }
         }
         Err(*error)
@@ -4351,7 +4362,7 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.set_known_dead();
             return Err(*error);
         };
 
@@ -4361,13 +4372,13 @@ impl NetworkTransport {
         match completed {
             Ok(_) => match self.wait_for_attention_ack(context, None, deadline).await {
                 Ok(true) => {}
-                Ok(false) => self.known_dead = true,
+                Ok(false) => self.set_known_dead(),
                 Err(attention_error) => {
                     debug!(
                         ?attention_error,
                         "Failed to settle an interrupted classification read"
                     );
-                    self.known_dead = true;
+                    self.set_known_dead();
                 }
             },
             Err(attention_error) => {
@@ -4375,7 +4386,7 @@ impl NetworkTransport {
                     ?attention_error,
                     "Failed to finish an interrupted classification read"
                 );
-                self.known_dead = true;
+                self.set_known_dead();
             }
         }
         Err(*error)
@@ -4425,7 +4436,7 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.set_known_dead();
             return Err(*error);
         };
 
@@ -4435,15 +4446,15 @@ impl NetworkTransport {
                 .await
             {
                 Ok(true) => {}
-                Ok(false) => self.known_dead = true,
+                Ok(false) => self.set_known_dead(),
                 Err(attention_error) => {
                     debug!(?attention_error, "Failed to settle an interrupted row read");
-                    self.known_dead = true;
+                    self.set_known_dead();
                 }
             },
             Err(attention_error) => {
                 debug!(?attention_error, "Failed to finish an interrupted row read");
-                self.known_dead = true;
+                self.set_known_dead();
             }
         }
         Err(*error)
@@ -4483,7 +4494,7 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.set_known_dead();
             return Err(*error);
         };
 
@@ -4493,13 +4504,13 @@ impl NetworkTransport {
                 .await
             {
                 Ok(true) => {}
-                Ok(false) => self.known_dead = true,
+                Ok(false) => self.set_known_dead(),
                 Err(attention_error) => {
                     debug!(
                         ?attention_error,
                         "Failed to settle an interrupted row header"
                     );
-                    self.known_dead = true;
+                    self.set_known_dead();
                 }
             },
             Err(attention_error) => {
@@ -4507,7 +4518,7 @@ impl NetworkTransport {
                     ?attention_error,
                     "Failed to finish an interrupted row header"
                 );
-                self.known_dead = true;
+                self.set_known_dead();
             }
         }
         Err(*error)
@@ -4545,7 +4556,7 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.set_known_dead();
             return Err(*error);
         };
 
@@ -4555,13 +4566,13 @@ impl NetworkTransport {
                 .await
             {
                 Ok(true) => {}
-                Ok(false) => self.known_dead = true,
+                Ok(false) => self.set_known_dead(),
                 Err(attention_error) => {
                     debug!(
                         ?attention_error,
                         "Failed to settle an interrupted row continuation"
                     );
-                    self.known_dead = true;
+                    self.set_known_dead();
                 }
             },
             Err(attention_error) => {
@@ -4569,7 +4580,7 @@ impl NetworkTransport {
                     ?attention_error,
                     "Failed to finish an interrupted row continuation"
                 );
-                self.known_dead = true;
+                self.set_known_dead();
             }
         }
         Err(*error)
@@ -4603,7 +4614,7 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.set_known_dead();
             return Err(*error);
         };
 
@@ -4613,15 +4624,15 @@ impl NetworkTransport {
                 .await
             {
                 Ok(true) => {}
-                Ok(false) => self.known_dead = true,
+                Ok(false) => self.set_known_dead(),
                 Err(attention_error) => {
                     debug!(?attention_error, "Failed to settle an interrupted PLP read");
-                    self.known_dead = true;
+                    self.set_known_dead();
                 }
             },
             Err(attention_error) => {
                 debug!(?attention_error, "Failed to finish an interrupted PLP read");
-                self.known_dead = true;
+                self.set_known_dead();
             }
         }
         Err(*error)
@@ -4819,7 +4830,7 @@ impl crate::connection::transport::tds_transport::TdsTransport for NetworkTransp
     }
 
     fn mark_known_dead(&mut self) {
-        self.known_dead = true;
+        self.set_known_dead();
     }
 }
 

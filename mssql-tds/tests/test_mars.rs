@@ -1762,6 +1762,79 @@ async fn mock_mars_cancelled_request_waits_for_its_acknowledgement_alone() {
     }
 }
 
+/// A cancellation the server does not acknowledge within its bound retires the
+/// connection while the request that sent it is still held: its session can no
+/// longer be settled, and the other sessions must not wait, on a connection
+/// that may be stalled, until that request lets the session go.
+#[tokio::test]
+async fn mock_mars_unacknowledged_cancellation_retires_the_connection_while_its_request_is_held() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            "SELECT SLOW",
+            int_rows_response("v", &[1]).with_delay(Duration::from_secs(10)),
+        );
+        reg.register(
+            ATTENTION_DELAY_KEY,
+            QueryResponse::select_one().with_delay(Duration::from_secs(5)),
+        );
+        reg.register("SELECT B", int_rows_response("v", &[10]));
+    }
+    let client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut cancelled = client.create_request().unwrap();
+    let mut cancel = CancelHandle::new();
+    cancel.set_cancel_timeout_secs(1);
+    let (result, ()) = tokio::join!(
+        cancelled.execute(
+            "SELECT SLOW".to_string(),
+            ExecuteOptions {
+                cancel: Some(&cancel),
+                ..Default::default()
+            },
+        ),
+        async {
+            wait_for_smp_details(&store, |smp| {
+                smp.tds_packets.iter().any(|p| p.packet_type == 0x01)
+            })
+            .await;
+            cancel.cancel();
+        }
+    );
+    assert!(
+        matches!(result, Err(Error::OperationCancelledError(_))),
+        "{result:?}"
+    );
+
+    wait_until(|| client.is_connection_dead(), "the connection is retired").await;
+    wait_until(
+        || cancelled.is_connection_dead(),
+        "the held request sees the connection retired",
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let sibling = async {
+        let mut sibling = client.create_request()?;
+        sibling.execute("SELECT B".to_string(), ()).await
+    }
+    .await;
+    assert!(
+        matches!(sibling, Err(Error::ConnectionClosed(_))),
+        "{sibling:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let smp = first_smp_details(&store).await;
+    assert!(smp.fin_sids.is_empty(), "retired, not closed: {smp:?}");
+
+    drop(cancelled);
+    drop(client);
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 #[tokio::test]
 async fn mock_mars_dirty_drop_in_active_transaction_fails_closed() {
     let (addr, registry, _store, shutdown_tx, server_handle) =
