@@ -4147,6 +4147,70 @@ async fn mock_mars_commit_waits_for_a_bulk_copy_to_send_its_rows() {
     let _ = server_handle.await;
 }
 
+/// A bulk copy whose timeout started early stamps its batch within that
+/// operation's deadline: its wait behind another session's transaction request
+/// ends there, not after a fresh per-batch budget.
+#[tokio::test]
+async fn mock_mars_bulk_copy_waits_for_a_transaction_request_only_until_its_deadline() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry.lock().await.register(
+        mssql_mock_tds::TM_BEGIN_DELAY_KEY,
+        QueryResponse::select_one().with_delay(Duration::from_secs(2)),
+    );
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut bulk = client.create_request().unwrap();
+
+    let begin = client.begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ());
+    let copy = async {
+        // The BEGIN holds the transaction lock until its delayed response.
+        wait_for_smp_details(&store, |smp| {
+            smp.tds_packets.iter().any(|p| p.packet_type == 0x0E)
+        })
+        .await;
+        let mut copy = bulk
+            .bulk_copy("dbo.t")
+            .await?
+            .timeout(Duration::from_secs(2))
+            .with_destination_metadata_for_test(bulk_int_destination());
+        // 1.2 s of the 2 s timeout are spent, so its deadline is 0.8 s away.
+        copy.start_timeout_at(std::time::Instant::now() - Duration::from_millis(1200));
+        let started = std::time::Instant::now();
+        let copied = copy
+            .write_to_server_zerocopy([BulkIntRow {
+                value: 1,
+                gate: None,
+            }])
+            .await;
+        Ok::<_, Error>((copied, started.elapsed()))
+    };
+    let (begun, copied) = tokio::join!(begin, copy);
+    begun.unwrap();
+    let (copied, elapsed) = copied.unwrap();
+    assert!(
+        matches!(
+            &copied,
+            Err(Error::TimeoutError(mssql_tds::error::TimeoutErrorType::String(message)))
+                if message.contains("waiting for a MARS transaction request")
+        ),
+        "{copied:?}"
+    );
+    assert!(
+        (Duration::from_millis(700)..Duration::from_millis(1400)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+    let smp = first_smp_details(&store).await;
+    let sent: Vec<u8> = smp.tds_packets.iter().map(|p| p.packet_type).collect();
+    assert_eq!(sent, [0x0E], "only the BEGIN; no INSERT BULK or rows");
+
+    drop(bulk);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 fn int_param(
     name: &str,
     value: i32,
