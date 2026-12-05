@@ -499,13 +499,15 @@ runner installs a vendor driver. An absent, differently versioned, disabled, or
 failed reference leg is identified in `results/reference-status.txt`; incomplete
 reference data does not enter the comparison.
 
-Linux uses a run-private unixODBC catalog. Windows uses existing Driver Manager
-aliases `MSSQL Rust ODBC Perf Candidate` and `MSSQL Rust ODBC Perf Baseline`.
-The runner checks each alias against the corresponding repository-built DLL
-before setup and never changes the registry. A missing or stale alias means
-**not measured**, not a passing Windows run. The ordinary candidate/baseline
-legs still alternate order per scenario, with the optional reference between
-them. Advance the historical baseline via `perf-lab/baseline-commit.txt`.
+Linux uses a run-private unixODBC catalog. Windows temporarily registers the
+candidate and baseline DLLs under `MSSQL Rust ODBC Perf Candidate` and
+`MSSQL Rust ODBC Perf Baseline`, then restores the prior registry values during
+cleanup, including on failure. Registration requires permission to write the
+machine ODBC registry. The runner verifies each alias resolves to the
+corresponding repository-built DLL before setup and does not change the
+Microsoft driver registration. The ordinary candidate/baseline legs still
+alternate order per scenario, with the optional reference between them. Advance
+the historical baseline via `perf-lab/baseline-commit.txt`.
 
 ### Same-candidate MARS and the PR smoke invocation
 
@@ -642,7 +644,7 @@ log.
 |---|---|---|
 | `ODBC_BENCH_REPETITIONS` | `5` | Samples per driver/workload |
 | `ODBC_BENCH_REFERENCE` | `auto` | Use an already installed, exactly pinned Microsoft reference; `off` disables the optional leg |
-| `ODBC_BENCH_CANDIDATE_DRIVER`, `ODBC_BENCH_BASELINE_DRIVER` | named aliases above | Override the two pre-provisioned Windows lab aliases; the DLL checks still apply |
+| `ODBC_BENCH_CANDIDATE_DRIVER`, `ODBC_BENCH_BASELINE_DRIVER` | named aliases above | Override the two temporary Windows lab aliases; the DLL checks still apply |
 | `ODBC_BENCH_REGRESSION_RATIO` | `1.05` | Historical candidate-vs-baseline threshold |
 | `ODBC_BENCH_IMPROVEMENT_VERIFY_RATIO` | regression ratio | Threshold for verifying apparent wins |
 | `ODBC_BENCH_IMPROVEMENT_VERIFY_MAX` | `3` | Cap on re-measured improvements |

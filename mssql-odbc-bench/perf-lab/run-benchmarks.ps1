@@ -163,9 +163,96 @@ function ConvertTo-AffinityMask {
     return $mask
 }
 
-function Assert-LabDriver {
-    # The Windows DM resolves DRIVER by name, not by DLL path. Never repoint
-    # an alias: a stale alias would compare the wrong builds on both modes.
+function Get-RegistryValueState {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Name)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return [pscustomobject]@{ Exists = $false; Value = $null }
+    }
+    $item = Get-ItemProperty -LiteralPath $Path
+    $property = $item.PSObject.Properties[$Name]
+    if ($null -eq $property) {
+        return [pscustomobject]@{ Exists = $false; Value = $null }
+    }
+    return [pscustomobject]@{ Exists = $true; Value = $property.Value }
+}
+
+function Save-DriverRegistration {
+    param([Parameter(Mandatory)][string]$Name)
+
+    $keyPath = "$script:OdbcInstRoot\$Name"
+    return [pscustomobject]@{
+        Name = $Name
+        KeyPath = $keyPath
+        KeyExisted = Test-Path -LiteralPath $keyPath
+        DriversListKeyExisted = Test-Path -LiteralPath $script:DriversRegKey
+        Driver = Get-RegistryValueState -Path $keyPath -Name 'Driver'
+        Setup = Get-RegistryValueState -Path $keyPath -Name 'Setup'
+        ListEntry = Get-RegistryValueState -Path $script:DriversRegKey -Name $Name
+    }
+}
+
+function Set-DriverRegistration {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$DriverPath
+    )
+
+    $keyPath = "$script:OdbcInstRoot\$Name"
+    if (-not (Test-Path -LiteralPath $keyPath)) {
+        New-Item -Path $keyPath | Out-Null
+    }
+    Set-ItemProperty -LiteralPath $keyPath -Name 'Driver' -Value $DriverPath
+    Set-ItemProperty -LiteralPath $keyPath -Name 'Setup' -Value $DriverPath
+    if (-not (Test-Path -LiteralPath $script:DriversRegKey)) {
+        New-Item -Path $script:DriversRegKey | Out-Null
+    }
+    Set-ItemProperty -LiteralPath $script:DriversRegKey -Name $Name -Value 'Installed'
+    Write-Host ">>> Registered '$Name': $DriverPath"
+}
+
+function Restore-RegistryValue {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)]$State
+    )
+
+    if ($State.Exists) {
+        Set-ItemProperty -LiteralPath $Path -Name $Name -Value $State.Value
+    } elseif ((Get-RegistryValueState -Path $Path -Name $Name).Exists) {
+        Remove-ItemProperty -LiteralPath $Path -Name $Name
+    }
+}
+
+function Remove-EmptyRegistryKey {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (Test-Path -LiteralPath $Path) {
+        $key = Get-Item -LiteralPath $Path
+        if ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0) {
+            Remove-Item -LiteralPath $Path -Force
+        }
+    }
+}
+
+function Restore-DriverRegistration {
+    param([Parameter(Mandatory)]$State)
+
+    Restore-RegistryValue -Path $State.KeyPath -Name 'Driver' -State $State.Driver
+    Restore-RegistryValue -Path $State.KeyPath -Name 'Setup' -State $State.Setup
+    if (-not $State.KeyExisted) {
+        Remove-EmptyRegistryKey -Path $State.KeyPath
+    }
+    Restore-RegistryValue -Path $script:DriversRegKey -Name $State.Name -State $State.ListEntry
+    if (-not $State.DriversListKeyExisted) {
+        Remove-EmptyRegistryKey -Path $script:DriversRegKey
+    }
+    Write-Host ">>> Restored registration for '$($State.Name)'"
+}
+
+function Assert-DriverRegistration {
+    # Validate that the Driver Manager alias resolves to this build, not a stale DLL.
     param(
         [Parameter(Mandatory)][string]$Name,
         [Parameter(Mandatory)][string]$DriverPath
@@ -174,7 +261,7 @@ function Assert-LabDriver {
         -ErrorAction SilentlyContinue
     if (-not $actual -or -not (Test-Path -LiteralPath $actual -PathType Leaf) -or
         (Get-FileHash -LiteralPath $actual).Hash -ne (Get-FileHash -LiteralPath $DriverPath).Hash) {
-        throw "The pre-provisioned lab alias '$Name' does not resolve to the in-tree build $DriverPath. No driver was registered and no measurement is valid."
+        throw "The lab alias '$Name' does not resolve to the in-tree build $DriverPath."
     }
 }
 
@@ -453,6 +540,12 @@ $CandidateDriverName = if ($env:ODBC_BENCH_CANDIDATE_DRIVER) { $env:ODBC_BENCH_C
 $script:BaselineDriverName = if ($env:ODBC_BENCH_BASELINE_DRIVER) { $env:ODBC_BENCH_BASELINE_DRIVER } else { 'MSSQL Rust ODBC Perf Baseline' }
 if ($CandidateDriverName -eq $script:BaselineDriverName) { throw 'Candidate and baseline driver aliases must differ' }
 $script:MicrosoftDriverName = 'ODBC Driver 18 for SQL Server'
+foreach ($driverName in @($CandidateDriverName, $script:BaselineDriverName)) {
+    if ([string]::IsNullOrWhiteSpace($driverName) -or $driverName -match '[\\/]' -or
+        $driverName -in @($script:MicrosoftDriverName, 'ODBC Drivers', '.', '..')) {
+        throw "Invalid benchmark driver alias '$driverName'"
+    }
+}
 $script:NumpyVersion = '2.2.6'
 $script:ScipyVersion = '1.15.3'
 
@@ -461,6 +554,7 @@ $script:ScipyVersion = '1.15.3'
 # new scenario needs no other change here.
 $Scenarios = @('narrow', 'wide', 'rowset', 'varwidth', 'getdata', 'write', 'pywrite', 'latency', 'params', 'lobwrite', 'cursorfetch', 'orm', 'connect')
 $script:OdbcInstRoot = 'HKLM:\Software\ODBC\ODBCINST.INI'
+$script:DriversRegKey = "$script:OdbcInstRoot\ODBC Drivers"
 $script:Repetitions = Get-PositiveIntEnv -Name 'ODBC_BENCH_REPETITIONS' -Default 5
 # Confirmation defaults match the fixed-baseline mssql-tds runner: four targeted
 # re-runs, reproduction required in a majority (3 of 4).
@@ -609,6 +703,10 @@ if ($SqlcmdExe -and (Test-Path -LiteralPath $SqlConfigSql)) {
 
 $BaselineTempDir = Join-Path ([System.IO.Path]::GetTempPath()) "odbc-perf-$([System.Guid]::NewGuid().ToString('N'))"
 $BaselineTree = Join-Path $BaselineTempDir 'worktree'
+$CandidateState = $null
+$BaselineState = $null
+$CandidateRegistrationAttempted = $false
+$BaselineRegistrationAttempted = $false
 $TableCleanupArmed = $false
 $script:BenchExe = ''
 $AdminExe = ''
@@ -677,8 +775,14 @@ try {
         }
     }
 
-    Assert-LabDriver -Name $CandidateDriverName -DriverPath $CandidateDriver
-    Assert-LabDriver -Name $script:BaselineDriverName -DriverPath $BaselineDriver
+    $CandidateState = Save-DriverRegistration -Name $CandidateDriverName
+    $CandidateRegistrationAttempted = $true
+    Set-DriverRegistration -Name $CandidateDriverName -DriverPath $CandidateDriver
+    Assert-DriverRegistration -Name $CandidateDriverName -DriverPath $CandidateDriver
+    $BaselineState = Save-DriverRegistration -Name $script:BaselineDriverName
+    $BaselineRegistrationAttempted = $true
+    Set-DriverRegistration -Name $script:BaselineDriverName -DriverPath $BaselineDriver
+    Assert-DriverRegistration -Name $script:BaselineDriverName -DriverPath $BaselineDriver
 
     $CandidateCommit = (Invoke-Native { git rev-parse HEAD } | Out-String).Trim()
     $RustcVersion = (Invoke-Native { rustc -Vv } | Out-String).TrimEnd()
@@ -978,6 +1082,12 @@ try {
         } finally {
             $ErrorActionPreference = $previousPreference
         }
+    }
+    if ($BaselineRegistrationAttempted) {
+        try { Restore-DriverRegistration -State $BaselineState } catch { Write-Warning $_ }
+    }
+    if ($CandidateRegistrationAttempted) {
+        try { Restore-DriverRegistration -State $CandidateState } catch { Write-Warning $_ }
     }
     if ($PreviousPowerScheme) {
         Invoke-CleanupNative -Description 'Power scheme restore' -Command {
