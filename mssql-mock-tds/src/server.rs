@@ -3,6 +3,7 @@
 
 //! Mock TDS Server implementation
 
+use crate::prepared::PreparedPlans;
 use crate::protocol::{
     FEATURE_EXT_DATA_CLASSIFICATION, FEATURE_EXT_ENHANCED_ROUTING, FEATURE_EXT_JSON,
     FEATURE_EXT_SESSION_RECOVERY, PACKET_HEADER_SIZE, PacketHeader, PacketStatus, PacketType,
@@ -18,7 +19,7 @@ use crate::protocol::{
     parse_transaction_manager_request, prepend_env_changes,
 };
 use crate::query_response::{
-    ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY,
+    ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry,
     TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY, TM_COMMIT_ERROR_KEY,
     TM_ROLLBACK_DELAY_KEY,
 };
@@ -150,6 +151,8 @@ pub struct ConnectionProcessor {
     transaction_descriptor_headers: Vec<(u64, u32)>,
     /// See [`ConnectionInfo::transaction_manager_requests`].
     transaction_manager_requests: Vec<(u16, Option<u8>)>,
+    /// Statements `sp_prepexec` prepared on this connection.
+    prepared: PreparedPlans,
     login_details: LoginDetails,
     /// SMP / MARS configuration for this connection.
     smp_config: SmpMockConfig,
@@ -218,6 +221,7 @@ impl ConnectionProcessor {
             connection_store,
             transaction_descriptor_headers: Vec::new(),
             transaction_manager_requests: Vec::new(),
+            prepared: PreparedPlans::default(),
             login_details: LoginDetails::default(),
             smp_config,
             smp_details: SmpConnectionDetails {
@@ -781,76 +785,23 @@ impl ConnectionProcessor {
                     self.record_transaction_descriptor_header(packet_body);
                     self.record_to_store().await;
 
-                    // No general RPC parameter parser: a registered response is
-                    // matched by finding its (upper-cased) SQL text as a UTF-16LE
-                    // substring of the request body, which is sufficient for
-                    // `sp_prepexec` / `sp_execute`'s `@stmt` parameter — see
-                    // `QueryRegistry::get_by_contained_utf16_text`.
-                    let registered = {
-                        let registry = self.query_registry.lock().await;
-                        registry
-                            .find_by_contained_utf16_text(packet_body)
-                            .and_then(|query| {
-                                registry.get(query).map(|response| {
-                                    (
-                                        response.clone(),
-                                        registry.data_classification(query).to_vec(),
-                                        registry.following_result_sets(query).to_vec(),
-                                        registry.trailing_info(query).to_vec(),
-                                    )
-                                })
-                            })
-                    };
-                    if let Some((
-                        response_data,
-                        data_classification,
-                        following_result_sets,
-                        trailing_info,
-                    )) = registered
+                    let answer = self
+                        .prepared
+                        .answer(packet_body, &*self.query_registry.lock().await);
+                    // A catalog, `sp_datatype_info` or
+                    // `sp_describe_undeclared_parameters` call, whose lower-case
+                    // proc name no registration matches, is still held back by
+                    // `RPC_DELAY_KEY`, so a test can prove SQL_ATTR_QUERY_TIMEOUT
+                    // bounds the RPC itself.
+                    match self
+                        .wait_out_delay_or_attention(socket, answer.delay)
+                        .await?
                     {
-                        info!("Found registered response for RPC request");
-                        match self
-                            .wait_out_delay_or_attention(socket, response_data.delay)
-                            .await?
-                        {
-                            DelayOutcome::Attention(ack) => return Ok(Some(ack)),
-                            DelayOutcome::Closed => return Ok(None),
-                            DelayOutcome::Elapsed => {}
-                        }
-                        Some(build_query_results(
-                            &response_data,
-                            &data_classification,
-                            &following_result_sets,
-                            &trailing_info,
-                        ))
-                    } else {
-                        info!("No registered response for RPC request, returning empty result");
-                        // A test can still delay this answer via the reserved
-                        // `RPC_DELAY_KEY`, which is how a catalog /
-                        // `sp_datatype_info` / `sp_describe_undeclared_parameters`
-                        // call — whose lower-case proc name the substring match
-                        // cannot address — is held back long enough to prove
-                        // SQL_ATTR_QUERY_TIMEOUT bounds the RPC itself.
-                        let delay = self
-                            .query_registry
-                            .lock()
-                            .await
-                            .get(RPC_DELAY_KEY)
-                            .and_then(|r| r.delay);
-                        match self.wait_out_delay_or_attention(socket, delay).await? {
-                            DelayOutcome::Attention(ack) => return Ok(Some(ack)),
-                            DelayOutcome::Closed => return Ok(None),
-                            DelayOutcome::Elapsed => {}
-                        }
-                        let response = build_done_token(0);
-                        let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
-                        let mut packet = BytesMut::with_capacity(total_length as usize);
-                        let resp_header =
-                            PacketHeader::new(PacketType::TabularResult, total_length, 1);
-                        resp_header.write(&mut packet);
-                        packet.extend_from_slice(&response);
-                        Some(packet)
+                        DelayOutcome::Attention(ack) => return Ok(Some(ack)),
+                        DelayOutcome::Closed => return Ok(None),
+                        DelayOutcome::Elapsed => {}
                     }
+                    Some(answer.response)
                 }
             }
 

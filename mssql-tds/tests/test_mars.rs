@@ -4074,3 +4074,134 @@ async fn mock_mars_commit_waits_for_a_parked_streamed_request() {
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
 }
+
+fn int_param(
+    name: &str,
+    value: i32,
+) -> Vec<mssql_tds::message::parameters::rpc_parameters::RpcParameter> {
+    use mssql_tds::datatypes::sqltypes::SqlType;
+    use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
+    vec![RpcParameter::new(
+        Some(name.to_string()),
+        StatusFlags::NONE,
+        SqlType::Int(Some(value)),
+    )]
+}
+
+/// Prepared handles belong to the connection (MS-TDS 2.2.6.6), so a statement
+/// prepared on one MARS session runs and is freed on another through its
+/// handle, without being prepared again.
+#[tokio::test]
+async fn mock_mars_sessions_share_prepared_statement_handles() {
+    use mssql_mock_tds::{RpcProcCall, SP_EXECUTE, SP_PREPEXEC, SP_UNPREPARE};
+    use mssql_tds::connection::tds_client::PreparedStatement;
+
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut registry = registry.lock().await;
+        registry.register("SELECT @A + 1", int_rows_response("a", &[11]));
+        registry.register("SELECT @B * 2", int_rows_response("b", &[42]));
+        registry.register("SELECT 1", int_rows_response("v", &[1]));
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut r1 = client.create_request().unwrap();
+    let mut r2 = client.create_request().unwrap();
+    let mut r3 = client.create_request().unwrap();
+    let mut a = PreparedStatement::new("SELECT @A + 1");
+    let mut b = PreparedStatement::new("SELECT @B * 2");
+    let (mut orphan_a, mut orphan_b) = (None, None);
+
+    // Prepared while both are open, so on two sessions.
+    r1.execute_prepared(&mut a, int_param("@A", 10), &mut orphan_a, ())
+        .await
+        .unwrap();
+    r2.execute_prepared(&mut b, int_param("@B", 21), &mut orphan_b, ())
+        .await
+        .unwrap();
+    assert_eq!(expect_int(&r1.next_row().await.unwrap().unwrap()), 11);
+    assert_eq!(expect_int(&r2.next_row().await.unwrap().unwrap()), 42);
+    r1.close_query().await.unwrap();
+    r2.close_query().await.unwrap();
+    // Those two sessions are busy again, so r3 runs on a third.
+    r1.execute("SELECT 1".to_string(), ()).await.unwrap();
+    r2.execute("SELECT 1".to_string(), ()).await.unwrap();
+
+    r3.execute_prepared(&mut a, int_param("@A", 1), &mut orphan_a, ())
+        .await
+        .unwrap();
+    assert_eq!(expect_int(&r3.next_row().await.unwrap().unwrap()), 11);
+    r3.close_query().await.unwrap();
+    r3.execute_prepared(&mut b, int_param("@B", 3), &mut orphan_b, ())
+        .await
+        .unwrap();
+    assert_eq!(expect_int(&r3.next_row().await.unwrap().unwrap()), 42);
+    r3.close_query().await.unwrap();
+    r3.unprepare(a.take_id().unwrap(), ()).await.unwrap();
+
+    let smp = wait_for_smp_details(&store, |smp| smp.rpc_calls.len() >= 5).await;
+    let call = |proc_id, first_int| RpcProcCall { proc_id, first_int };
+    let (sids, calls): (Vec<u16>, Vec<RpcProcCall>) = smp.rpc_calls.iter().copied().unzip();
+    assert_eq!(
+        calls,
+        [
+            call(SP_PREPEXEC, None),
+            call(SP_PREPEXEC, None),
+            call(SP_EXECUTE, Some(1)),
+            call(SP_EXECUTE, Some(2)),
+            call(SP_UNPREPARE, Some(1)),
+        ]
+    );
+    assert_ne!(sids[0], sids[1], "prepared on two sessions");
+    assert!(
+        sids[2..].iter().all(|sid| !sids[..2].contains(sid)),
+        "run and freed on a session that prepared neither: {sids:?}"
+    );
+
+    r1.close_query().await.unwrap();
+    r2.close_query().await.unwrap();
+    drop((r1, r2, r3));
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// Without MARS the mock runs a prepared statement by its handle too: the
+/// second execution reuses the handle the first one's `@handle` returned.
+#[tokio::test]
+async fn mock_prepared_statement_runs_by_its_handle_without_mars() {
+    use mssql_tds::connection::tds_client::PreparedStatement;
+
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT @A + 1", int_rows_response("a", &[11]));
+    let mut context = mars_context(addr);
+    context.mars_enabled = false;
+    let mut client = connect_client(context, addr).await.expect("connect");
+    let mut statement = PreparedStatement::new("SELECT @A + 1");
+    let mut orphan = None;
+
+    for value in [10, 1] {
+        client
+            .execute_prepared(&mut statement, int_param("@A", value), &mut orphan, ())
+            .await
+            .unwrap();
+        assert_eq!(expect_int(&client.next_row().await.unwrap().unwrap()), 11);
+        client.close_query().await.unwrap();
+        let id = statement.id().unwrap();
+        assert_eq!(client.prepared_handle_for_test(id), Some(1), "run {value}");
+    }
+    client
+        .unprepare(statement.take_id().unwrap(), ())
+        .await
+        .unwrap();
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}

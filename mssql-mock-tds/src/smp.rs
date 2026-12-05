@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
+use crate::prepared::{PreparedPlans, RpcProcCall};
 use crate::protocol::{
     PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError, TM_BEGIN_NEW_XACT, TM_BEGIN_XACT,
     TM_COMMIT_XACT, TM_ROLLBACK_XACT, build_attention_ack_packet,
@@ -24,7 +25,7 @@ use crate::protocol::{
     parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
 };
 use crate::query_response::{
-    ATTENTION_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY,
+    ATTENTION_DELAY_KEY, QueryRegistry, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY,
     TM_COMMIT_ERROR_KEY, TM_ROLLBACK_DELAY_KEY, TerminalError,
 };
 
@@ -239,6 +240,10 @@ pub struct SmpConnectionDetails {
     pub client_acks: Vec<(u16, u32, u32)>,
     /// Client protocol violations; the mock closes the connection on the first one.
     pub protocol_violations: Vec<String>,
+    /// `(SID, call)` of each RPC request calling a procedure by `ProcID`, in
+    /// arrival order (MS-TDS 2.2.6.6), such as `sp_prepexec`, `sp_execute` or
+    /// `sp_unprepare` and the handle it names.
+    pub rpc_calls: Vec<(u16, RpcProcCall)>,
 }
 
 /// One TDS packet the mock received inside an SMP `DATA` frame.
@@ -400,6 +405,7 @@ where
     // One past the highest SID opened so far: SQL Server accepts a SYN for this SID
     // or for a closed lower one, and closes the connection on any SID above it.
     let mut next_new_sid: u32 = 0;
+    let mut prepared = PreparedPlans::default();
 
     loop {
         // Flush any outbound SMP frames whose send window is currently open.
@@ -619,6 +625,7 @@ where
                                 details,
                                 tx_headers,
                                 tm_requests,
+                                &mut prepared,
                                 requests_pending_elsewhere,
                             )
                             .await?;
@@ -735,6 +742,7 @@ async fn process_session_tds_packets(
     details: &mut SmpConnectionDetails,
     tx_headers: &mut Vec<(u64, u32)>,
     tm_requests: &mut Vec<(u16, Option<u8>)>,
+    prepared: &mut PreparedPlans,
     requests_pending_elsewhere: bool,
 ) -> Result<(), ProtocolError> {
     while session.tds_buffer.len() >= PACKET_HEADER_SIZE {
@@ -944,42 +952,11 @@ async fn process_session_tds_packets(
                 if let Some(h) = parse_transaction_descriptor_header(packet_body) {
                     tx_headers.push(h);
                 }
-                let reg = query_registry.lock().await;
-                let lookup = reg.find_by_contained_utf16_text(packet_body).and_then(|q| {
-                    reg.get(q).map(|r| {
-                        (
-                            r.clone(),
-                            reg.data_classification(q).to_vec(),
-                            reg.following_result_sets(q).to_vec(),
-                            reg.trailing_info(q).to_vec(),
-                        )
-                    })
-                });
-                let rpc_delay = reg.get(RPC_DELAY_KEY).and_then(|r| r.delay);
-                drop(reg);
-
-                let (delay, mut resp) = if let Some((
-                    response_data,
-                    data_classification,
-                    following_result_sets,
-                    trailing_info,
-                )) = lookup
-                {
-                    let pkt = build_query_results(
-                        &response_data,
-                        &data_classification,
-                        &following_result_sets,
-                        &trailing_info,
-                    );
-                    (response_data.delay, pkt)
-                } else {
-                    let done = build_done_token(0);
-                    let total = (PACKET_HEADER_SIZE + done.len()) as u16;
-                    let mut pkt = BytesMut::with_capacity(total as usize);
-                    PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
-                    pkt.extend_from_slice(&done);
-                    (rpc_delay, pkt)
-                };
+                let answer = prepared.answer(packet_body, &*query_registry.lock().await);
+                if let Some(call) = answer.call {
+                    details.rpc_calls.push((sid, call));
+                }
+                let mut resp = answer.response;
                 if wants_reset_ack {
                     resp = prepend_reset_connection_ack(resp);
                 }
@@ -988,7 +965,7 @@ async fn process_session_tds_packets(
                     resp_tx,
                     config,
                     sid,
-                    delay,
+                    answer.delay,
                     resp,
                     AfterResponse::Nothing,
                 );
