@@ -2391,6 +2391,43 @@ pub struct TdsRequest {
     active_token: Option<ActiveRequestToken>,
     reset_guard: Option<ResetCarrierGuard>,
     empty_metadata: Vec<ColumnMetadata>,
+    /// The last response's results once its session went back to the cache;
+    /// boxed only when there is something to keep.
+    outputs: Option<Box<RequestOutputs>>,
+}
+
+/// What a finished response leaves for its request to read: it describes the
+/// request, not the session the request borrowed for it.
+#[derive(Debug)]
+struct RequestOutputs {
+    return_values: Vec<ReturnValue>,
+    return_status: Option<i32>,
+    info_messages: Vec<SqlInfoMessage>,
+    last_rows_affected: i64,
+    dml_result_counts: Vec<i64>,
+    code_page_conversion_loss: bool,
+}
+
+impl RequestOutputs {
+    /// Moves a finished response's results out of its session client; `None`
+    /// when it left nothing to report.
+    fn take_from(client: &mut TdsClient) -> Option<Box<Self>> {
+        let outputs = Self {
+            return_values: client.take_return_values(),
+            return_status: client.get_return_status(),
+            info_messages: client.take_info_messages(),
+            last_rows_affected: client.last_rows_affected(),
+            dml_result_counts: client.take_dml_result_counts(),
+            code_page_conversion_loss: client.take_code_page_conversion_loss(),
+        };
+        let empty = outputs.return_values.is_empty()
+            && outputs.return_status.is_none()
+            && outputs.info_messages.is_empty()
+            && outputs.last_rows_affected == -1
+            && outputs.dml_result_counts.is_empty()
+            && !outputs.code_page_conversion_loss;
+        (!empty).then(|| Box::new(outputs))
+    }
 }
 
 impl TdsRequest {
@@ -2402,6 +2439,7 @@ impl TdsRequest {
             active_token: None,
             reset_guard: None,
             empty_metadata: Vec::new(),
+            outputs: None,
         }
     }
 
@@ -2440,6 +2478,7 @@ impl TdsRequest {
         self.settle_reset_guard();
         if let Some(mut client) = self.inner.take() {
             client.commit_mars_batch_env_if_dirty();
+            self.outputs = RequestOutputs::take_from(&mut client);
             if let Some(net) = client.take_network_transport_for_mars_cache() {
                 self.mars.checkin_session(net);
             }
@@ -2507,6 +2546,8 @@ impl TdsRequest {
             ));
         }
         self.release_session_if_clean();
+        // A new command's results replace the last one's, as on `TdsClient`.
+        self.outputs = None;
         let started = std::time::Instant::now();
 
         let admitted = self
@@ -2561,11 +2602,7 @@ impl TdsRequest {
         let res = client.execute(sql_command, opts).await;
         client.end_mars_operation();
         self.sync_post_token_state();
-        if matches!(res, Ok(StatementResult::End))
-            || (res.is_err() && self.inner.as_ref().is_some_and(|c| !c.has_open_batch()))
-        {
-            self.release_session_if_clean();
-        }
+        self.release_session_if_clean();
         res
     }
 
@@ -2588,11 +2625,7 @@ impl TdsRequest {
             .await;
         client.end_mars_operation();
         self.sync_post_token_state();
-        if matches!(res, Ok(StatementResult::End))
-            || (res.is_err() && self.inner.as_ref().is_some_and(|c| !c.has_open_batch()))
-        {
-            self.release_session_if_clean();
-        }
+        self.release_session_if_clean();
         res
     }
 
@@ -2616,11 +2649,7 @@ impl TdsRequest {
             .await;
         client.end_mars_operation();
         self.sync_post_token_state();
-        if matches!(res, Ok(StatementResult::End))
-            || (res.is_err() && self.inner.as_ref().is_some_and(|c| !c.has_open_batch()))
-        {
-            self.release_session_if_clean();
-        }
+        self.release_session_if_clean();
         res
     }
 
@@ -2647,11 +2676,7 @@ impl TdsRequest {
             .await;
         client.end_mars_operation();
         self.sync_post_token_state();
-        if matches!(res, Ok(StatementResult::End))
-            || (res.is_err() && self.inner.as_ref().is_some_and(|c| !c.has_open_batch()))
-        {
-            self.release_session_if_clean();
-        }
+        self.release_session_if_clean();
         res
     }
 
@@ -2695,9 +2720,7 @@ impl TdsRequest {
             .await;
         client.end_mars_operation();
         self.sync_post_token_state();
-        if matches!(res, Ok(StreamedParamStatus::Complete(StatementResult::End))) {
-            self.release_session_if_clean();
-        }
+        self.release_session_if_clean();
         res
     }
 
@@ -2729,9 +2752,7 @@ impl TdsRequest {
         let res = client.end_streamed_param().await;
         client.end_mars_operation();
         self.sync_post_token_state();
-        if matches!(res, Ok(StreamedParamStatus::Complete(StatementResult::End))) {
-            self.release_session_if_clean();
-        }
+        self.release_session_if_clean();
         res
     }
 
@@ -2793,12 +2814,24 @@ impl TdsRequest {
 
     /// Returns the stored-procedure `RETURNSTATUS` captured on this request.
     pub fn get_return_status(&self) -> Option<i32> {
-        self.inner.as_ref().and_then(|c| c.get_return_status())
+        match &self.inner {
+            Some(client) => client.get_return_status(),
+            None => self
+                .outputs
+                .as_ref()
+                .and_then(|outputs| outputs.return_status),
+        }
     }
 
     /// Returns informational messages captured on this request.
     pub fn info_messages(&self) -> &[crate::error::SqlInfoMessage] {
-        self.inner.as_ref().map_or(&[], |c| c.info_messages())
+        match &self.inner {
+            Some(client) => client.info_messages(),
+            None => self
+                .outputs
+                .as_ref()
+                .map_or(&[], |outputs| &outputs.info_messages),
+        }
     }
 
     /// Abandons the current query on this request via per-SID `ATTENTION`.
@@ -2860,9 +2893,7 @@ impl TdsRequest {
         let res = client.advance().await;
         client.end_mars_operation();
         self.sync_post_token_state();
-        if matches!(res, Ok(StatementResult::End)) {
-            self.release_session_if_clean();
-        }
+        self.release_session_if_clean();
         res
     }
 
@@ -3003,28 +3034,44 @@ impl TdsRequest {
 
     /// Rows affected by the most recent statement on this request.
     pub fn last_rows_affected(&self) -> i64 {
-        self.inner.as_ref().map_or(-1, |c| c.last_rows_affected())
+        match &self.inner {
+            Some(client) => client.last_rows_affected(),
+            None => self
+                .outputs
+                .as_ref()
+                .map_or(-1, |outputs| outputs.last_rows_affected),
+        }
     }
 
     /// Drains per-statement affected-row counts captured on this request.
     pub fn take_dml_result_counts(&mut self) -> Vec<i64> {
-        self.inner
-            .as_mut()
-            .map_or_else(Vec::new, |c| c.take_dml_result_counts())
+        match &mut self.inner {
+            Some(client) => client.take_dml_result_counts(),
+            None => self.outputs.as_mut().map_or_else(Vec::new, |outputs| {
+                std::mem::take(&mut outputs.dml_result_counts)
+            }),
+        }
     }
 
     /// Drains informational messages (`PRINT` / low-severity `RAISERROR`) captured on this request.
     pub fn take_info_messages(&mut self) -> Vec<SqlInfoMessage> {
-        self.inner
-            .as_mut()
-            .map_or_else(Vec::new, |c| c.take_info_messages())
+        match &mut self.inner {
+            Some(client) => client.take_info_messages(),
+            None => self.outputs.as_mut().map_or_else(Vec::new, |outputs| {
+                std::mem::take(&mut outputs.info_messages)
+            }),
+        }
     }
 
     /// Returns output/return parameter values captured on this request.
     pub fn get_return_values(&self) -> Vec<ReturnValue> {
-        self.inner
-            .as_ref()
-            .map_or_else(Vec::new, |c| c.get_return_values())
+        match &self.inner {
+            Some(client) => client.get_return_values(),
+            None => self
+                .outputs
+                .as_ref()
+                .map_or_else(Vec::new, |outputs| outputs.return_values.clone()),
+        }
     }
 
     /// Returns the database active for this request (batch-local while open, or connection default).
@@ -3107,9 +3154,13 @@ impl TdsRequest {
 
     /// Drains the code-page conversion-loss flag for this request.
     pub fn take_code_page_conversion_loss(&mut self) -> bool {
-        self.inner
-            .as_mut()
-            .is_some_and(|c| c.take_code_page_conversion_loss())
+        match &mut self.inner {
+            Some(client) => client.take_code_page_conversion_loss(),
+            None => self
+                .outputs
+                .as_mut()
+                .is_some_and(|outputs| std::mem::take(&mut outputs.code_page_conversion_loss)),
+        }
     }
 }
 

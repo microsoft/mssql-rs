@@ -1579,6 +1579,88 @@ mod tests {
         let _ = server_task.await;
     }
 
+    /// A MARS cursor whose batch fails still reports the messages the batch
+    /// produced, although the failure ended its response and returned its
+    /// request's session: they are what the raised error carries.
+    #[tokio::test]
+    async fn mars_cursor_keeps_the_messages_of_a_failed_batch() {
+        use mssql_mock_tds::{
+            ColumnDefinition, ColumnValue, InfoMessage, LeadingError, MockTdsServer, QueryResponse,
+            Row, SmpMockConfig, SqlDataType,
+        };
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+
+        let server = MockTdsServer::new("127.0.0.1:0")
+            .await
+            .expect("bind mock server")
+            .with_smp_config(SmpMockConfig::default());
+        let addr = server.local_addr();
+        server.query_registry().lock().await.register(
+            "SELECT FAILS",
+            QueryResponse::new(
+                vec![ColumnDefinition::new("a", SqlDataType::Int)],
+                vec![Row::new(vec![ColumnValue::Int(1)])],
+            )
+            .with_leading_error(LeadingError::new(50000, 16, "failed first"))
+            .with_info_tokens(vec![InfoMessage::new(50001, 10, "then printed")]),
+        );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+
+        let mut ctx = ClientContext::default();
+        ctx.user_name = "sa".to_string();
+        ctx.password = "MockPass123!".to_string();
+        ctx.database = "master".to_string();
+        ctx.encryption_options = EncryptionOptions {
+            mode: EncryptionSetting::PreferOff,
+            trust_server_certificate: true,
+            host_name_in_cert: None,
+            server_certificate: None,
+        };
+        ctx.mars_enabled = true;
+        let datasource = format!("tcp:{},{}", addr.ip(), addr.port());
+        let client = TdsConnectionProvider {}
+            .create_client(ctx, &datasource, None)
+            .await
+            .expect("MARS connect");
+        let connection = Arc::new(LogicalConnection::new(client));
+
+        let claim = connection.state.claim_execute(1).expect("claim cursor 1");
+        let mut cursor = connection
+            .lock_cursor_operation(claim.operation_id)
+            .await
+            .expect("lock cursor 1");
+        let failed = cursor
+            .execute("SELECT FAILS".into(), ExecuteOptions::default())
+            .await;
+        assert!(
+            matches!(failed, Err(mssql_tds::error::Error::SqlServerError { .. })),
+            "{failed:?}"
+        );
+        assert!(!cursor.has_open_batch());
+        let messages: Vec<_> = cursor
+            .take_info_messages()
+            .into_iter()
+            .map(|info| info.message)
+            .collect();
+        assert_eq!(messages, ["then printed"]);
+
+        drop(cursor);
+        connection.state.release_operation(claim.operation_id);
+        connection.remove_mars_request(1);
+        LogicalConnection::wait_closed(connection.start_close(
+            CloseMode::Rollback,
+            CLOSE_TIMEOUT,
+            None,
+        ))
+        .await
+        .expect("clean MARS close");
+        let _ = shutdown_tx.send(());
+        let _ = server_task.await;
+    }
+
     #[tokio::test]
     async fn mars_close_with_commit_drains_cursor_results_first() {
         let (connection, store, shutdown) = super::mars_connection_with_pending_cursor().await;

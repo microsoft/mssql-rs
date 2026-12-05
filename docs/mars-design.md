@@ -140,6 +140,7 @@ All multi-byte integers are **little-endian** (`MC-SMP 2`):
   - `begin_transaction_shared` / `commit_transaction_shared` / `rollback_transaction_shared` / `save_transaction_shared`
   - `mars_cached_session_count(&self) -> usize` / `active_mars_request_count(&self) -> usize`
 - `TdsRequest` (`Send`) exposes `ResultSet`, batch/RPC/prepared/DAE execution, `BulkCopy::new_on_request(&mut request, ...)`, cancellation, and explicit `close(self)`. Every entry point checks `checkout_generation` against the published generation, and `admit_request` re-checks it inside the lifecycle lock.
+- A `TdsRequest` returns its session when a command's response ends (the end of the batch, a final no-row result, or an error that closes it) and keeps that response's output parameters, return status, INFO messages, update counts and code-page-loss flag until its next command starts, as a plain `TdsClient` does; they belong to the request, not to the session it borrowed.
 
 ### Dirty-Drop Settlement (Fail-Closed)
 - **Clean / idle / unsent drop:** Returns SMP session to `MarsSessionCache` (up to 10; excess sends `FIN`). A session holding a grown receive window is closed (`FIN`) instead, returning its growth to the pool, so every checkout starts at the base window; a `MarsSessionLease` or `TdsRequest::acquire_session_mut` that runs several commands on one session keeps its grown window until it releases the session.

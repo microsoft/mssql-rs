@@ -8,6 +8,30 @@ import { createContext } from '../../db.mjs';
 import { create_connection, Request } from '../../../dist/index.js';
 import { TYPES } from '../../../dist/datatypes/types.js';
 
+test('Get output parameters from a stored procedure over MARS', async (t) => {
+  const connection = await create_connection({
+    ...(await createContext()),
+    marsEnabled: true,
+  });
+  try {
+    t.true(connection.isMarsEnabled());
+    await new Request(connection).query(
+      'CREATE PROCEDURE #test_proc_mars @paramIn int, @paramOut int output \
+        AS BEGIN select 1 set @paramOut = @paramIn END',
+    );
+
+    const request = new Request(connection);
+    const value = Math.floor(Math.random() * 100);
+    request.input('@paramIn', TYPES.Int, value);
+    request.output('paramOut', TYPES.Int);
+    const result = await request.execute('#test_proc_mars');
+
+    t.is(result.output.paramOut, value);
+  } finally {
+    await connection.close();
+  }
+});
+
 test('Get output parameters int from stored procedure', async (t) => {
   try {
     const connection = await create_connection(await createContext());

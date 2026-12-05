@@ -419,6 +419,54 @@ mod mars_live_tests {
         Ok(())
     }
 
+    /// A request's output parameters, return status and messages outlive the
+    /// session it borrowed: they are still readable once its response has ended
+    /// and the session has gone back to the cache.
+    #[tokio::test]
+    async fn live_mars_request_keeps_its_outputs_after_its_response_ends()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = connect_mars(EncryptionSetting::On).await?;
+        client
+            .execute(
+                "CREATE PROCEDURE #mars_outputs @x INT OUTPUT AS \
+                 BEGIN PRINT 'from the procedure'; SET @x = 42; RETURN 7; END"
+                    .to_string(),
+                (),
+            )
+            .await?;
+        client.close_query().await?;
+
+        let mut request = client.create_request()?;
+        let output = RpcParameter::new(
+            Some("@x".to_string()),
+            StatusFlags::BY_REF_VALUE,
+            SqlType::Int(None),
+        );
+        let result = request
+            .execute_stored_procedure("#mars_outputs".to_string(), None, Some(vec![output]), ())
+            .await?;
+        if result != StatementResult::End {
+            assert_eq!(request.advance().await?, StatementResult::End);
+        }
+        assert_eq!(client.active_mars_request_count(), 0);
+
+        assert_eq!(request.get_return_status(), Some(7));
+        let values = request.get_return_values();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].param_name, "@x");
+        assert_eq!(values[0].value, ColumnValues::Int(42));
+        let messages: Vec<_> = request
+            .info_messages()
+            .iter()
+            .map(|info| info.message.clone())
+            .collect();
+        assert_eq!(messages, ["from the procedure"]);
+
+        drop(request);
+        client.close_connection().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn live_mars_per_sid_cancel_preserves_sibling() -> Result<(), Box<dyn std::error::Error>>
     {

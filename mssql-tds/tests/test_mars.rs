@@ -364,6 +364,92 @@ async fn mock_mars_primary_releases_its_session_where_the_response_ends() {
     let _ = server_handle.await;
 }
 
+/// A request's results belong to the request, not to the session it borrowed:
+/// once its response ends and the session goes back to the cache, it still
+/// reports that response's messages and counts, until its next command.
+#[tokio::test]
+async fn mock_mars_request_keeps_its_outputs_after_releasing_its_session() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register_with_trailing_info(
+            "SELECT 7",
+            int_rows_response("v", &[7]),
+            vec![mssql_mock_tds::InfoMessage::new(
+                50000,
+                10,
+                "after the rows",
+            )],
+        );
+        reg.set_update_count("UPDATE T SET A = 1", 3);
+    }
+    let client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut request = client.create_request().unwrap();
+
+    assert_eq!(
+        request.execute("SELECT 7".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 7);
+    assert!(request.next_row().await.unwrap().is_none());
+    assert_eq!(request.advance().await.unwrap(), StatementResult::End);
+    assert_eq!(client.active_mars_request_count(), 0);
+    let messages: Vec<_> = request
+        .info_messages()
+        .iter()
+        .map(|info| info.message.clone())
+        .collect();
+    assert_eq!(messages, ["after the rows"]);
+    assert_eq!(request.take_info_messages().len(), 1);
+    assert!(request.info_messages().is_empty());
+
+    assert_eq!(
+        request
+            .execute("UPDATE T SET A = 1".to_string(), ())
+            .await
+            .unwrap(),
+        StatementResult::NoRows {
+            rows_affected: Some(3)
+        }
+    );
+    assert_eq!(client.active_mars_request_count(), 0);
+    assert_eq!(request.last_rows_affected(), 3);
+    assert_eq!(request.take_dml_result_counts(), [3]);
+
+    // A command that fails before it gets a session reports none of the last one's results.
+    let cancel = CancelHandle::new();
+    cancel.cancel();
+    let cancelled = request
+        .execute(
+            "SELECT 1".to_string(),
+            ExecuteOptions {
+                cancel: Some(&cancel),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(cancelled, Err(Error::OperationCancelledError(_))),
+        "{cancelled:?}"
+    );
+    assert_eq!(request.last_rows_affected(), -1);
+
+    assert_eq!(
+        request.execute("SELECT 1".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    request.close_query().await.unwrap();
+    assert_eq!(request.last_rows_affected(), -1);
+    assert!(request.info_messages().is_empty());
+
+    drop(request);
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 #[tokio::test]
 async fn mock_mars_server_declines_mars_returns_error() {
     let cfg = SmpMockConfig {
