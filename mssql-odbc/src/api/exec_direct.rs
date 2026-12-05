@@ -1844,10 +1844,10 @@ mod tests {
 
     /// End-to-end MARS ODBC test against `mssql-mock-tds`:
     /// connects with `MARS_Connection=Yes`, asserts `SQL_COPT_SS_MARS_ENABLED == 1`
-    /// and `SQL_ACTIVE_STATEMENTS == 0`, executes two statements concurrently on
-    /// the same DBC, interleaves `SQLFetch`/`SQLGetData` across both without
-    /// `HY000` busy errors, closes both, arms `SQL_ATTR_RESET_CONNECTION`, and
-    /// executes a post-reset query.
+    /// and `SQL_ACTIVE_STATEMENTS == 1` (as msodbcsql reports under MARS),
+    /// executes two statements concurrently on the same DBC, interleaves
+    /// `SQLFetch`/`SQLGetData` across both without `HY000` busy errors, closes
+    /// both, arms `SQL_ATTR_RESET_CONNECTION`, and executes a post-reset query.
     #[test]
     fn mars_two_statements_execute_fetch_and_reset_concurrently() {
         use crate::api::close_cursor::sql_close_cursor;
@@ -1897,7 +1897,7 @@ mod tests {
         let mut h = TestHandles::with_env_dbc();
         connect_mars(&h, &mock);
 
-        // Verify SQL_COPT_SS_MARS_ENABLED == 1 and SQL_ACTIVE_STATEMENTS == 0.
+        // Verify SQL_COPT_SS_MARS_ENABLED == 1 and SQL_ACTIVE_STATEMENTS == 1.
         let mut mars_out: u32 = 0;
         assert_eq!(
             unsafe {
