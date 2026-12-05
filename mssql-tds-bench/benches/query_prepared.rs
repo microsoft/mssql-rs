@@ -220,7 +220,7 @@ fn prepared_params(c: &mut Criterion) {
                 "{}: {row:?}",
                 workload.name
             );
-            assert_eq!(drain(&mut client).await, 1);
+            assert_eq!(drain(&mut client).await, 0);
         });
 
         // Building the parameter list is the caller's cost, not the driver's.
