@@ -7,6 +7,7 @@ use mssql_tds::connection::bulk_copy::{
 use mssql_tds::connection::tds_client::{
     ExecuteOptions, ResultSet, StatementResult, TdsClient, TdsRequest,
 };
+use mssql_tds::core::TdsResult;
 use mssql_tds::datatypes::bulk_copy_metadata::{SqlDbType, VectorBulkInput};
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::datatypes::decoder::DECIMAL_STR_LEN;
@@ -25,6 +26,7 @@ use crate::arrow_bulkcopy::{
 };
 use crate::bulkcopy::{PythonBulkRow, PythonRowAdapter, vector_bulk_input_for};
 use crate::python_logger_adapter::scoped_tracing_bridge;
+use crate::row_writer::PyRowWriter;
 use crate::utils::convert_tds_error;
 use arrow::array::{RecordBatch, StructArray};
 use arrow::datatypes::{Schema, SchemaRef};
@@ -36,6 +38,130 @@ const VECTOR_BULK_INPUT_LOOKAHEAD_ROWS: usize = 1000;
 fn mars_bulk_copy_start_error(error: mssql_tds::error::Error) -> PyErr {
     error!("bulkcopy: Failed to open MARS bulk copy session: {}", error);
     pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to start MARS bulk copy: {error}"))
+}
+
+/// The calls the cursor makes on the connection's own client or on its MARS
+/// request's session, so both run one body per method.
+trait CursorTarget {
+    fn has_open_batch(&self) -> bool;
+    fn close_query(&mut self) -> impl Future<Output = TdsResult<()>>;
+    fn execute(
+        &mut self,
+        query: String,
+        options: ExecuteOptions<'static>,
+    ) -> impl Future<Output = TdsResult<StatementResult>>;
+    fn advance_to_rows(&mut self) -> impl Future<Output = TdsResult<bool>>;
+    fn on_rows(&self) -> bool;
+    fn column_count(&self) -> usize;
+    fn next_row_into(&mut self, writer: &mut PyRowWriter) -> impl Future<Output = TdsResult<bool>>;
+}
+
+// Both receivers have these methods inherently, with the same signatures. The
+// inherent methods take precedence over this trait's in the paths below, and
+// `next_row_into` stays statically dispatched to the writer.
+macro_rules! impl_cursor_target {
+    ($receiver:ty) => {
+        impl CursorTarget for $receiver {
+            fn has_open_batch(&self) -> bool {
+                <$receiver>::has_open_batch(self)
+            }
+
+            fn close_query(&mut self) -> impl Future<Output = TdsResult<()>> {
+                <$receiver>::close_query(self)
+            }
+
+            fn execute(
+                &mut self,
+                query: String,
+                options: ExecuteOptions<'static>,
+            ) -> impl Future<Output = TdsResult<StatementResult>> {
+                <$receiver>::execute(self, query, options)
+            }
+
+            fn advance_to_rows(&mut self) -> impl Future<Output = TdsResult<bool>> {
+                <$receiver>::advance_to_rows(self)
+            }
+
+            fn on_rows(&self) -> bool {
+                <$receiver>::on_rows(self)
+            }
+
+            fn column_count(&self) -> usize {
+                ResultSet::get_metadata(self).len()
+            }
+
+            fn next_row_into(
+                &mut self,
+                writer: &mut PyRowWriter,
+            ) -> impl Future<Output = TdsResult<bool>> {
+                <$receiver>::next_row_into(self, writer)
+            }
+        }
+    };
+}
+
+impl_cursor_target!(TdsClient);
+impl_cursor_target!(TdsRequest);
+
+async fn execute_on(target: &mut impl CursorTarget, query: String) -> PyResult<()> {
+    if target.has_open_batch() {
+        info!("execute: Closing previous result set before new query");
+        target.close_query().await.map_err(|e| {
+            error!("execute: Failed to close previous result set: {}", e);
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "Failed to close previous result set: {e}"
+            ))
+        })?;
+    }
+
+    let options = ExecuteOptions {
+        timeout: Some(30),
+        ..Default::default()
+    };
+    let first = target.execute(query, options).await.map_err(|e| {
+        error!("execute: Failed to execute query: {}", e);
+        pyo3::exceptions::PyRuntimeError::new_err(format!("Query execution failed: {e}"))
+    })?;
+
+    // The unified execute stops on the first statement boundary,
+    // which may be a no-row statement (e.g. a leading DDL/DML in a
+    // multi-statement batch). This cursor exposes the first
+    // row-returning result set, so collapse forward to it — matching
+    // the pre-statement-wise behavior fetchone/fetchall expect.
+    if !matches!(first, StatementResult::Rows) {
+        target.advance_to_rows().await.map_err(|e| {
+            error!("execute: Failed to advance to first result set: {}", e);
+            pyo3::exceptions::PyRuntimeError::new_err(format!("Query execution failed: {e}"))
+        })?;
+    }
+
+    info!("execute: Query executed successfully");
+    Ok(())
+}
+
+async fn fetch_one_on(target: &mut impl CursorTarget) -> PyResult<Option<PyRowWriter>> {
+    if target.on_rows() {
+        info!("fetchone: Got resultset, fetching next row");
+        let col_count = target.column_count();
+        let mut writer = PyRowWriter::new(col_count);
+        let has_row = target.next_row_into(&mut writer).await.map_err(|e| {
+            error!("fetchone: Failed to fetch row: {}", e);
+            pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to fetch row: {e}"))
+        })?;
+        if has_row {
+            info!("fetchone: Got row with {} columns", col_count);
+            return Ok(Some(writer));
+        }
+        info!("No more rows, closing result set");
+        target.close_query().await.map_err(|e| {
+            error!("fetchone: Failed to close result set: {}", e);
+            pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to close result set: {e}"))
+        })?;
+        info!("Result set closed successfully");
+    }
+
+    info!("fetchone: No more rows");
+    Ok(None)
 }
 
 /// Python Cursor class for Core TDS backend
@@ -66,92 +192,10 @@ impl PyCoreCursor {
         // Execute query asynchronously with GIL released.
         py.detach(|| {
             runtime_handle.block_on(async {
-                if let Some(req_arc) = mars_request {
-                    let mut req = req_arc.lock().await;
-                    if req.has_open_batch() {
-                        req.close_query().await.map_err(|e| {
-                            error!("execute: Failed to close previous MARS result set: {}", e);
-                            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                "Failed to close previous result set: {e}"
-                            ))
-                        })?;
-                    }
-                    let first = req
-                        .execute(
-                            query,
-                            ExecuteOptions {
-                                timeout: Some(30),
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                        .map_err(|e| {
-                            error!("execute: Failed to execute MARS query: {}", e);
-                            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                "Query execution failed: {e}"
-                            ))
-                        })?;
-                    if !matches!(first, StatementResult::Rows) {
-                        req.advance_to_rows().await.map_err(|e| {
-                            error!("execute: Failed to advance MARS result set: {}", e);
-                            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                "Query execution failed: {e}"
-                            ))
-                        })?;
-                    }
-                    return Ok::<_, PyErr>(());
+                match mars_request {
+                    Some(request) => execute_on(&mut *request.lock().await, query).await,
+                    None => execute_on(&mut *tds_client.lock().await, query).await,
                 }
-
-                let mut client = tds_client.lock().await;
-                info!("execute: Locked TDS client");
-
-                // Close any open batch before executing a new query
-                if client.has_open_batch() {
-                    info!(" execute: Closing previous result set before new query");
-                    client.close_query().await.map_err(|e| {
-                        error!("execute: Failed to close previous result set: {}", e);
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Failed to close previous result set: {}",
-                            e
-                        ))
-                    })?;
-                }
-
-                // Execute with 30 second timeout
-                let first = client
-                    .execute(
-                        query,
-                        ExecuteOptions {
-                            timeout: Some(30),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .map_err(|e| {
-                        error!("execute: Failed to execute query: {}", e);
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Query execution failed: {}",
-                            e
-                        ))
-                    })?;
-
-                // The unified execute stops on the first statement boundary,
-                // which may be a no-row statement (e.g. a leading DDL/DML in a
-                // multi-statement batch). This cursor exposes the first
-                // row-returning result set, so collapse forward to it — matching
-                // the pre-statement-wise behavior fetchone/fetchall expect.
-                if !matches!(first, StatementResult::Rows) {
-                    client.advance_to_rows().await.map_err(|e| {
-                        error!("execute: Failed to advance to first result set: {}", e);
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Query execution failed: {}",
-                            e
-                        ))
-                    })?;
-                }
-
-                info!("execute: Query executed successfully");
-                Ok::<_, PyErr>(())
             })
         })?;
 
@@ -173,62 +217,10 @@ impl PyCoreCursor {
         // Fetch one row via next_row_into → PyRowWriter (bypasses RowToken)
         let result = py.detach(|| {
             runtime_handle.block_on(async {
-                if let Some(req_arc) = mars_request {
-                    let mut req = req_arc.lock().await;
-                    if req.on_rows() {
-                        let col_count = req.get_metadata().len();
-                        let mut writer = crate::row_writer::PyRowWriter::new(col_count);
-                        let has_row = req.next_row_into(&mut writer).await.map_err(|e| {
-                            error!("fetchone: Failed to fetch MARS row: {}", e);
-                            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                "Failed to fetch row: {e}"
-                            ))
-                        })?;
-                        if has_row {
-                            return Ok(Some(writer));
-                        }
-                        req.close_query().await.map_err(|e| {
-                            error!("fetchone: Failed to close MARS result set: {}", e);
-                            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                "Failed to close result set: {e}"
-                            ))
-                        })?;
-                    }
-                    return Ok::<_, PyErr>(None);
+                match mars_request {
+                    Some(request) => fetch_one_on(&mut *request.lock().await).await,
+                    None => fetch_one_on(&mut *tds_client.lock().await).await,
                 }
-
-                let mut client = tds_client.lock().await;
-                info!("fetchone: Locked TDS client");
-
-                if client.on_rows() {
-                    info!("fetchone: Got resultset, fetching next row");
-                    let col_count = client.get_metadata().len();
-                    let mut writer = crate::row_writer::PyRowWriter::new(col_count);
-                    let has_row = client.next_row_into(&mut writer).await.map_err(|e| {
-                        error!("fetchone: Failed to fetch row: {}", e);
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Failed to fetch row: {}",
-                            e
-                        ))
-                    })?;
-                    if has_row {
-                        info!("fetchone: Got row with {} columns", col_count);
-                        return Ok(Some(writer));
-                    } else {
-                        info!("No more rows, closing result set");
-                        client.close_query().await.map_err(|e| {
-                            error!("fetchone: Failed to close result set: {}", e);
-                            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                "Failed to close result set: {}",
-                                e
-                            ))
-                        })?;
-                        info!("Result set closed successfully");
-                    }
-                }
-
-                info!("fetchone: No more rows");
-                Ok::<_, PyErr>(None)
             })
         })?;
 
