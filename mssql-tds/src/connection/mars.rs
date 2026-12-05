@@ -4640,4 +4640,40 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(aborted.load(Ordering::SeqCst), "physical stream aborted");
     }
+
+    /// A connection dropped rather than closed, while a peer that stopped reading
+    /// holds its write, still lets go of the stream once its last handle is gone.
+    #[tokio::test(start_paused = true)]
+    async fn dropping_a_transport_wedged_mid_frame_aborts_it() {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let mux = SmpMultiplexer::start(
+            Box::new(WedgedStream {
+                accepted: 0,
+                limit: 8,
+                aborted: Arc::clone(&aborted),
+            }),
+            INITIAL_SMP_WINDOW,
+        );
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        // Its 16-byte SYN stalls after 8 bytes.
+        let session = mux.open_session().unwrap();
+        tokio::task::yield_now().await;
+        assert!(!aborted.load(Ordering::SeqCst));
+
+        drop(session);
+        drop(mars);
+        drop(mux);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !aborted.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the physical stream is aborted");
+    }
 }

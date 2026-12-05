@@ -2287,14 +2287,15 @@ impl NetworkTransport {
     }
 
     pub(crate) async fn close_transport(&mut self) -> TdsResult<()> {
-        let retired = self.retire_if_request_may_be_active();
+        self.retire_if_request_may_be_active();
         match self.stream.as_mut() {
             Some(TransportIo::Direct(stream)) => {
                 stream.shutdown().await?;
             }
-            Some(TransportIo::Smp(smp)) if !retired => {
-                smp.session.close().await?;
-            }
+            // Dropping the session below queues its FIN (MC-SMP 3.1.4.4) behind its
+            // committed DATA, unless the connection was just retired, without
+            // waiting for the wire: a peer that stopped reading another session's
+            // frame must not hold the close open.
             Some(TransportIo::Smp(_)) | None => {}
         }
         // Drop the stream and record the closed state. `connection_known_dead()`
@@ -6412,6 +6413,51 @@ pub(crate) mod tests {
         peer.write_all(payload).await.unwrap();
     }
 
+    /// Closing a session queues its FIN behind the frames already committed and
+    /// returns at once, so a peer that stopped reading another session's frame
+    /// cannot hold the close open (MC-SMP 3.1.4.4).
+    #[tokio::test(start_paused = true)]
+    async fn closing_a_smp_session_does_not_wait_for_its_fin_to_reach_the_wire() {
+        use crate::connection::transport::smp::{
+            INITIAL_SMP_WINDOW, SMP_HEADER_SIZE, SmpFlags, SmpHeader, SmpMultiplexer,
+        };
+        let (client_side, mut server_side) = duplex(4 * SMP_HEADER_SIZE);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let sibling = mux.open_session().unwrap();
+        let closing = mux.open_session().unwrap();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server_side.read_exact(&mut syns).await.unwrap();
+        // Larger than the pipe, which the peer no longer drains.
+        let payload = vec![0xAB; 16 * SMP_HEADER_SIZE];
+        sibling
+            .send_data_with_hook(&payload, None, None, false, || {})
+            .await
+            .unwrap();
+        let template = SmpTransportTemplate {
+            encryption: None,
+            packet_size: 4096,
+            encryption_setting: EncryptionSetting::PreferOff,
+            use_tds74_tls_wrapping: false,
+            column_encryption_supported: false,
+            data_classification_version: None,
+        };
+        let mut transport = NetworkTransport::from_smp_session(closing, &template);
+
+        timeout(Duration::from_secs(1), transport.close_transport())
+            .await
+            .expect("closing must not wait for the wire")
+            .unwrap();
+
+        let mut frame = vec![0u8; SMP_HEADER_SIZE + payload.len()];
+        server_side.read_exact(&mut frame).await.unwrap();
+        let mut fin = [0u8; SMP_HEADER_SIZE];
+        server_side.read_exact(&mut fin).await.unwrap();
+        let fin = SmpHeader::decode(&fin).unwrap();
+        assert_eq!((fin.flags, fin.sid), (SmpFlags::Fin, 1));
+        drop(sibling);
+        drop(mux);
+    }
+
     /// A packet arriving after an SMP-backed wait began ends the wait: the poll
     /// registers the caller's waker with the session rather than being polled
     /// again only when the deadline fires.
@@ -7010,6 +7056,9 @@ pub(crate) mod tests {
             let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
                 panic!("an SMP transport");
             };
+            // Owned as the connection owns it: dropping the last owner aborts the
+            // transport without writing what is still queued.
+            let _mux = session.multiplexer();
             drop(transport);
             assert_eq!(session.is_dead(), request_running);
             // The session's FIN goes out once its last handle is gone.

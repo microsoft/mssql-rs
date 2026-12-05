@@ -293,6 +293,15 @@ impl std::fmt::Debug for SmpMultiplexer {
     }
 }
 
+/// The last handle gone ends the driver. Dropping `cmd_tx` alone does not: the
+/// driver sees a closed channel only between writes, so a write its peer stopped
+/// reading would keep the task and the stream forever.
+impl Drop for SmpMultiplexer {
+    fn drop(&mut self) {
+        self.shared.request_abort();
+    }
+}
+
 impl SmpMultiplexer {
     /// Starts the background full-duplex [`SmpDriver`] owning `stream`. Sessions
     /// advertise `recv_window.base` packets of receive credit and grow towards
@@ -455,6 +464,12 @@ pub(crate) struct SmpSession {
 impl SmpSession {
     pub(crate) fn sid(&self) -> u16 {
         self.entry.sid
+    }
+
+    /// The multiplexer this session runs on, kept as a connection would keep it.
+    #[cfg(test)]
+    pub(crate) fn multiplexer(&self) -> Arc<SmpMultiplexer> {
+        Arc::clone(&self.mux)
     }
 
     pub(crate) fn is_dead(&self) -> bool {
@@ -789,6 +804,7 @@ impl SmpSession {
 
     /// Sends `FIN` on this session and awaits wire flush (does not block for peer `FIN`,
     /// which is handled asynchronously by `SmpDriver` to recycle the SID).
+    #[cfg(test)]
     pub(crate) async fn close(&self) -> TdsResult<()> {
         if let Some(done_rx) = self.enqueue_fin() {
             match done_rx.await {
