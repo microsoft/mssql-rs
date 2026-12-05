@@ -6,6 +6,7 @@ import prettierPlugin from 'eslint-plugin-prettier';
 export default [
   {
     ignores: [
+      'dist/**',
       'lib/generated/**',
       'lib/codepages.js',
       'lib/index.js',

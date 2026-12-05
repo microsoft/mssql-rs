@@ -26,7 +26,7 @@
     "@types/node": "^24.12.0",
     "@typescript-eslint/eslint-plugin": "^8.74.0",
     "@typescript-eslint/parser": "^8.74.0",
-    "ava": "^6.4.1",
+    "ava": "^7.0.0",
     "benchmark": "^2.1.4",
     "eslint": "^9.39.4",
     "eslint-config-prettier": "^10.1.8",
@@ -57,11 +57,13 @@
   },
   "packageManager": "yarn@4.9.2",
   "resolutions": {
+    "cross-spawn": "https://github.com/moxystudio/node-cross-spawn/archive/515dc55a97592a3d96745b8ed47d084baff00f1f.tar.gz",
     "js-yaml": "4.3.2",
     "lodash": "4.18.1",
     "tar": "7.5.24"
   },
   "overrides": {
+    "cross-spawn": "https://github.com/moxystudio/node-cross-spawn/archive/515dc55a97592a3d96745b8ed47d084baff00f1f.tar.gz",
     "js-yaml": "4.3.2",
     "lodash": "4.18.1",
     "tar": "7.5.24"

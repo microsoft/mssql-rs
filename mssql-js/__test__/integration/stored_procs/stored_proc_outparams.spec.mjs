@@ -43,7 +43,7 @@ test('Get output parameters int from stored procedure', async (t) => {
       'Expected output dictionary to have at least one key',
     );
     t.assert(
-      result.output.hasOwnProperty('paramOut'),
+      Object.prototype.hasOwnProperty.call(result.output, 'paramOut'),
       'Expected output to have key paramOut',
     );
     t.assert(
@@ -93,7 +93,7 @@ test('Get output parameters varchar from stored procedure', async (t) => {
       'Expected output dictionary to have at least one key',
     );
     t.assert(
-      result.output.hasOwnProperty('paramOut'),
+      Object.prototype.hasOwnProperty.call(result.output, 'paramOut'),
       'Expected output to have key paramOut',
     );
     t.assert(
