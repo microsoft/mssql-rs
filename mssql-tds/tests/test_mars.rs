@@ -1042,6 +1042,81 @@ async fn mock_mars_interrupted_execute_closes_its_session() {
     let _ = server_handle.await;
 }
 
+/// A primary-client command dropped before its response arrives leaves the
+/// response owed on its session, which its statement state cannot show. The
+/// session is closed instead of cached, so the next request never reads that
+/// response, and the environment it may have changed is asked for; inside a
+/// transaction the connection is retired.
+#[tokio::test]
+async fn mock_mars_primary_command_dropped_before_its_response_closes_its_session() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            "SELECT SLOW",
+            int_rows_response("v", &[1]).with_delay(Duration::from_millis(500)),
+        );
+        reg.register("SELECT 9", int_rows_response("v", &[9]));
+        reg.register(ENV_PROBE, env_probe_response("tempdb", "us_english"));
+    }
+    for in_transaction in [false, true] {
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        if in_transaction {
+            client
+                .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+                .await
+                .unwrap();
+        }
+        let interrupted = tokio::time::timeout(
+            Duration::from_millis(100),
+            client.execute("SELECT SLOW".to_string(), ()),
+        )
+        .await;
+        assert!(interrupted.is_err(), "the response is delayed");
+        client.close_query().await.unwrap();
+        assert_eq!(client.active_mars_request_count(), 0);
+        assert_eq!(client.mars_cached_session_count(), 0);
+        assert_eq!(client.is_connection_dead(), in_transaction);
+        if !in_transaction {
+            wait_for_smp_details(&store, |smp| smp.smp_fin_count >= 1).await;
+            let (mut next, res) = client
+                .execute_request("SELECT 9".to_string(), ())
+                .await
+                .unwrap();
+            assert_eq!(res, StatementResult::Rows);
+            assert_eq!(expect_int(&next.next_row().await.unwrap().unwrap()), 9);
+            next.close_query().await.unwrap();
+            assert_eq!(client.current_database(), "tempdb");
+
+            // A lease's command dropped the same way: its session settles in the
+            // background and is closed rather than cached.
+            let handle = client.mars_handle().unwrap();
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            let interrupted = tokio::time::timeout(
+                Duration::from_millis(100),
+                lease.execute("SELECT SLOW".to_string(), ()),
+            )
+            .await;
+            assert!(interrupted.is_err(), "the response is delayed");
+            lease.release();
+            client.wait_for_mars_idle(Some(5), None).await.unwrap();
+            assert_eq!(client.mars_cached_session_count(), 0);
+            let (mut next, _) = client
+                .execute_request("SELECT 9".to_string(), ())
+                .await
+                .unwrap();
+            assert_eq!(expect_int(&next.next_row().await.unwrap().unwrap()), 9);
+            next.close_query().await.unwrap();
+        }
+        let _ = client.close_connection().await;
+    }
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 #[tokio::test]
 async fn mock_mars_shared_transaction_begin_commit_rollback() {
     let (addr, registry, _store, shutdown_tx, server_handle) =

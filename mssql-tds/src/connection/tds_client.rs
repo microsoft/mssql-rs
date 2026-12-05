@@ -1671,6 +1671,11 @@ impl TdsClient {
         matches!(&self.transport, AnyTransport::Network(net) if net.smp_mid_message())
     }
 
+    /// A request ended on this `[MC-SMP]` session and its response has not.
+    fn smp_response_owed(&self) -> bool {
+        matches!(&self.transport, AnyTransport::Network(net) if net.smp_response_owed())
+    }
+
     /// A request session that never touched the shared transaction can fail on
     /// its own: closing it (`FIN`) discards its work without affecting siblings.
     fn mars_failure_is_session_local(&self) -> bool {
@@ -1778,6 +1783,21 @@ impl TdsClient {
         }
         if self.has_open_batch() || self.has_active_streamed_write() {
             return;
+        }
+        if self.smp_response_owed() {
+            // The command's future was dropped before its response ended. As for
+            // an interrupted `TdsRequest`, its session is closed with the rest
+            // unread, which may have changed the environment or, inside a
+            // transaction, the transaction.
+            self.abort_mars_batch_env_if_dirty();
+            mars.mark_env_uncertain();
+            if self.mars_request_in_transaction() {
+                warn!(
+                    "MARS primary command interrupted inside a transaction; retiring physical connection"
+                );
+                mars.mark_unrecoverable();
+            }
+            drop(self.take_network_transport_for_mars_cache());
         }
         self.commit_mars_batch_env_if_dirty();
         mars.sync_env_into_settings(&mut self.negotiated_settings);

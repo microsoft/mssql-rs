@@ -1740,10 +1740,10 @@ impl MarsConnection {
             {
                 mars.checkin_session(net);
             } else {
+                // Closed with its response not read to the end, which may have
+                // changed the environment.
                 debug!("Closing a MARS session whose dropped request did not settle");
-                if !settled {
-                    mars.mark_env_uncertain();
-                }
+                mars.mark_env_uncertain();
             }
             guard.settled = true;
         };
@@ -1910,7 +1910,7 @@ impl MarsConnection {
 
     /// A request whose response was abandoned unread may have changed the
     /// environment without the client seeing it.
-    fn mark_env_uncertain(&self) {
+    pub(crate) fn mark_env_uncertain(&self) {
         {
             let _lc = self.lifecycle.lock();
             let mut env = self
