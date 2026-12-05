@@ -88,3 +88,8 @@ required-features = ["mars-workloads"]
 name = "mars_overlap"
 harness = false
 required-features = ["mars-workloads"]
+
+[[bench]]
+name = "mars_workloads"
+harness = false
+required-features = ["mars-workloads"]

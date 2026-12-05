@@ -23,7 +23,7 @@ pub(super) fn run(results: &Path) -> Result<()> {
         let mut registry = registry.lock().await;
         // Literal independent fixture: a cross-wired SID, a short payload or
         // either truncated result must fail the production benchmark's checks.
-        for &tag in b"LR" {
+        for &tag in b"LRP" {
             let sql = format!(
                 "SELECT value, CAST(REPLICATE('{}', 200) AS VARBINARY(200)) FROM GENERATE_SERIES(1, 16) ORDER BY value",
                 char::from(tag)
@@ -49,6 +49,7 @@ pub(super) fn run(results: &Path) -> Result<()> {
     let store = runtime.block_on(store.lock());
     let mut plain = 0;
     let mut overlapping = 0;
+    let mut parallel = 0;
     for id in store.all().keys() {
         let smp = store.smp_details(*id).ok_or("missing mock telemetry")?;
         if !smp.mars_negotiated {
@@ -60,21 +61,36 @@ pub(super) fn run(results: &Path) -> Result<()> {
         {
             overlapping += 1;
         }
+        let distinct: std::collections::BTreeSet<_> = smp.opened_sids.iter().collect();
+        if smp.mars_negotiated && distinct.len() >= 4 {
+            parallel += 1;
+        }
     }
-    if plain == 0 || overlapping == 0 {
-        return Err("mock did not observe both ordinary and two-SID physical connections".into());
+    if plain == 0 || overlapping == 0 || parallel == 0 {
+        return Err(
+            "mock did not observe ordinary, two-SID and four-SID physical connections".into(),
+        );
     }
     let path = results.join("mars-results.json");
     let mut report = read_json(&path)?;
+    let counted = report["overlap"]
+        .as_object()
+        .is_some_and(|overlap| overlap.values().all(|w| w["allocations"].is_object()));
+    if !counted {
+        return Err("overlap workloads were reported without allocation counts".into());
+    }
     report["mock_telemetry"] = json!({
         "off_physical_connections": plain,
         "distinct_two_sid_physical_connections": overlapping,
+        "four_sid_physical_connections": parallel,
         "smp_chunk_bytes": 192,
         "rows_per_request": 16,
         "payload_bytes_per_row": 200
     });
     report["status"] = json!("complete");
     fs::write(path, serde_json::to_vec_pretty(&report)?)?;
-    println!("Mock independently observed {plain} OFF and {overlapping} two-SID TCP connections.");
+    println!(
+        "Mock independently observed {plain} OFF, {overlapping} two-SID and {parallel} four-SID TCP connections."
+    );
     Ok(())
 }

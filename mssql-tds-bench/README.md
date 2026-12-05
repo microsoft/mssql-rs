@@ -38,7 +38,14 @@ that file, so every move is reviewed and recorded in git history.
 | `bulk` | `BulkCopy` insert across batch sizes 500/5,000 |
 | `tds_specific` | packet-size sensitivity (4096/8192/32768); zero-copy `next_row` row-iteration throughput |
 | `tds_perf` | the existing `mssql-tds --bench perf` sources and IDs: login, mixed row iteration, multi-result fetch and encrypted large fetch |
-| `mars_overlap` | two active requests on one physical connection, interleaved over 128 × 2 KiB tagged rows on each request; cold and cached logical sessions |
+| `mars_overlap` | two active requests on one physical connection, interleaved over 128 × 2 KiB tagged rows on each request, with cold and cached logical sessions; `parallel_4x`, four requests reading 5,000 × 200-byte rows each from their own tasks |
+| `mars_workloads` | one request at a time, on the client with MARS off and through a MARS request with it on: `tiny_cmd` (`SELECT 1`), `big_result` (20,000 × 200-byte rows, about 4 MiB) and `big_send` (a 1 MiB batch) |
+
+Both MARS benchmarks also count the heap allocations, and the bytes they
+request, of each workload iteration across every thread, the driver's tasks
+included: their binaries install `mssql_tds_bench::alloc::CountingAlloc` as
+the global allocator, and after Criterion measures a workload, a separate pass
+counts a fixed number of iterations outside its timing.
 
 Each benchmark creates its own session temp tables / temp procedures, so **no
 server-side setup script is required** — the objects vanish when the connection
@@ -62,18 +69,21 @@ cargo nextest run -p mssql-tds-bench --bin native-perf
 # An individual normal workload (POSIX shell; in PowerShell set $env:BENCH_MARS).
 BENCH_MARS=on cargo bench -p mssql-tds-bench --bench query_rows -- '^simple_select_one_row$'
 BENCH_MARS=on cargo bench -p mssql-tds-bench --features mars-workloads --bench mars_overlap
+BENCH_MARS=off cargo bench -p mssql-tds-bench --features mars-workloads --bench mars_workloads
 ```
 
 On Windows, omit `--release` from `cargo run` so the nested build does not try
 to replace the running `native-perf.exe`. The measured workloads still use
 Cargo's optimized `bench` profile.
 
-`smoke` selects `connect_only`, `row_iteration/iter_rows`, `simple_select_one_row`
-and both overlap cases, with short, non-gating samples. `full` runs all 32 normal
-workloads (one active request per connection) in both modes and measures overlap
-separately. For `mars_overlap/cold`, login is outside the timer on each iteration;
-`mars_overlap/warm` primes two reusable logical sessions before timing.
-`mock-smoke` runs `connect_only`, `connect_close` and **both actual overlap
+`smoke` selects `connect_only`, `row_iteration/iter_rows`, `simple_select_one_row`,
+`mars_workloads/tiny_cmd` and the three overlap cases, with short, non-gating
+samples. `full` runs every paired workload (one active request at a time), the
+`mars_workloads` included, in both modes and measures overlap separately. For
+`mars_overlap/cold`, login is outside the timer on each iteration;
+`mars_overlap/warm` and `mars_overlap/parallel_4x` prime reusable logical
+sessions before timing.
+`mock-smoke` runs `connect_only`, `connect_close` and **all three overlap
 benchmarks** against the in-tree TCP responder. The mock emits a single TDS
 packet per result; its smaller fixture uses 16 × 200-byte PLP payloads per
 request, split into 192-byte SMP frames. The SQL workload remains 128 × 2 KiB
@@ -84,10 +94,13 @@ Workload IDs and timing boundaries are unchanged across each OFF/ON pair. Within
 a binary the same candidate executable is used; screen order alternates by
 binary, then reverses on successive confirmation pairs. `mars-results.json`
 records OS, revision, driver/server versions, fixture, elapsed means (ns per
-iteration), throughput units/quantity, `on_over_off` and the verdict. The raw
+iteration), throughput units/quantity, `on_over_off` and the verdict, and for
+the two MARS benchmarks the allocations and bytes allocated per iteration in
+each mode. The raw
 Criterion variants are named `mars_off` and `mars_on`, under `mars-criterion`.
-Overlap has no OFF counterpart. Missing samples, mismatched IDs or throughput
-units, a refused negotiation, and missing TCP SQL settings fail the run.
+Overlap has no OFF counterpart. Missing samples or allocation counts,
+mismatched IDs or throughput units, a refused negotiation, and missing TCP SQL
+settings fail the run.
 Only implicit test discovery can skip an unconfigured database.
 
 ## Environment contract

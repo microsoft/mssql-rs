@@ -93,13 +93,34 @@ const FIXED: &[Suite] = &[
 const SMOKE: &[Suite] = &[
     ("tds_perf", &["connect_only", "row_iteration/iter_rows"]),
     ("query_rows", &["simple_select_one_row"]),
+    ("mars_workloads", &["mars_workloads/tiny_cmd"]),
 ];
-const OVERLAP: Suite = ("mars_overlap", &["mars_overlap/cold", "mars_overlap/warm"]);
+const OVERLAP: Suite = (
+    "mars_overlap",
+    &[
+        "mars_overlap/cold",
+        "mars_overlap/warm",
+        "mars_overlap/parallel_4x",
+    ],
+);
+/// One request at a time: on the client with MARS off, through a MARS request
+/// with it on.
+const MARS_WORKLOADS: Suite = (
+    "mars_workloads",
+    &[
+        "mars_workloads/tiny_cmd",
+        "mars_workloads/big_result",
+        "mars_workloads/big_send",
+    ],
+);
+/// Suites whose benchmarks also count their allocations per iteration.
+const COUNTED: [&str; 2] = [MARS_WORKLOADS.0, OVERLAP.0];
 
 #[derive(Debug)]
 struct Sample {
     ns: f64,
     throughput: Value,
+    allocations: Option<Value>,
 }
 
 fn read_json(path: &Path) -> Result<Value> {
@@ -146,6 +167,7 @@ fn read_samples(dir: &Path, label: &str, samples: &mut BTreeMap<String, Sample>)
                 Sample {
                     ns,
                     throughput: metadata["throughput"].clone(),
+                    allocations: None,
                 },
             )
             .is_some()
@@ -170,6 +192,28 @@ fn samples(home: &Path, label: &str, ids: &[&str]) -> Result<BTreeMap<String, Sa
         .into());
     }
     Ok(found)
+}
+
+/// The allocation counts a counting benchmark recorded for each of `ids` under
+/// `label` (see `mssql_tds_bench::alloc::record_allocations`).
+fn allocations(home: &Path, label: &str, ids: &[&str]) -> Result<BTreeMap<String, Value>> {
+    let recorded = read_json(&home.join(format!("allocations-{label}.json")))?;
+    ids.iter()
+        .map(|&id| {
+            let counts = &recorded[id];
+            let valid = ["allocations_per_iteration", "bytes_per_iteration"]
+                .iter()
+                .all(|key| {
+                    counts[key]
+                        .as_f64()
+                        .is_some_and(|v| v.is_finite() && v >= 0.0)
+                });
+            if !valid || !counts["iterations"].as_u64().is_some_and(|n| n > 0) {
+                return Err(format!("{label}/{id}: missing or invalid allocation counts").into());
+            }
+            Ok((id.to_owned(), counts.clone()))
+        })
+        .collect()
 }
 
 // The historical gate parses critcmp's displayed ratios. Check that *it* saw
@@ -275,6 +319,7 @@ fn measure(
     mode: &str,
     ids: &[&str],
     filtered: bool,
+    counted: bool,
     run: Run,
 ) -> Result<BTreeMap<String, Sample>> {
     let label = format!("mars_{mode}");
@@ -310,7 +355,13 @@ fn measure(
     if !cmd.status()?.success() {
         return Err(format!("{label}: benchmark process failed").into());
     }
-    samples(home, &label, ids)
+    let mut found = samples(home, &label, ids)?;
+    if counted {
+        for (id, counts) in allocations(home, &label, ids)? {
+            found.get_mut(&id).expect("sampled").allocations = Some(counts);
+        }
+    }
+    Ok(found)
 }
 
 fn pair(
@@ -319,6 +370,7 @@ fn pair(
     ids: &[&str],
     on_first: bool,
     filtered: bool,
+    counted: bool,
     run: Run,
 ) -> Result<BTreeMap<String, Value>> {
     let (a, b) = if on_first {
@@ -326,8 +378,8 @@ fn pair(
     } else {
         ("off", "on")
     };
-    let first = measure(exe, home, a, ids, filtered, run)?;
-    let second = measure(exe, home, b, ids, filtered, run)?;
+    let first = measure(exe, home, a, ids, filtered, counted, run)?;
+    let second = measure(exe, home, b, ids, filtered, counted, run)?;
     let (off, on) = if on_first {
         (second, first)
     } else {
@@ -338,10 +390,15 @@ fn pair(
         if off[id].throughput != on[id].throughput {
             return Err(format!("{id}: unmatched throughput").into());
         }
-        results.insert(id.into(), json!({
+        let mut result = json!({
             "first_mode": a, "mars_off_ns": off[id].ns, "mars_on_ns": on[id].ns,
             "throughput_per_iteration": off[id].throughput, "on_over_off": on[id].ns / off[id].ns
-        }));
+        });
+        if let (Some(off_counts), Some(on_counts)) = (&off[id].allocations, &on[id].allocations) {
+            result["mars_off_allocations"] = off_counts.clone();
+            result["mars_on_allocations"] = on_counts.clone();
+        }
+        results.insert(id.into(), result);
     }
     Ok(results)
 }
@@ -405,7 +462,7 @@ fn run_modes(scope: &str, results: &Path, mock: Option<SocketAddr>) -> Result<()
             ("connection", &["connect_close"]),
         ],
         ("smoke", false) => SMOKE.to_vec(),
-        ("full", false) => [FIXED, &[PERF]].concat(),
+        ("full", false) => [FIXED, &[PERF, MARS_WORKLOADS]].concat(),
         _ => {
             return Err(
                 "expected smoke or full (mock-smoke requires the mock-smoke feature)".into(),
@@ -487,12 +544,14 @@ fn run_modes(scope: &str, results: &Path, mock: Option<SocketAddr>) -> Result<()
     write(&report)?;
     let mut regressions = Vec::new();
     for (index, (name, ids)) in suites.into_iter().enumerate() {
+        let counted = COUNTED.contains(&name);
         let first = pair(
             &bins[name],
             &home.join("screen").join(name),
             ids,
             index % 2 == 1,
             smoke,
+            counted,
             run_args,
         )?;
         let suspects: Vec<_> = ids
@@ -513,6 +572,7 @@ fn run_modes(scope: &str, results: &Path, mock: Option<SocketAddr>) -> Result<()
                     &suspects,
                     (index + run) % 2 == 1,
                     true,
+                    counted,
                     run_args,
                 )?);
             }
@@ -546,9 +606,13 @@ fn run_modes(scope: &str, results: &Path, mock: Option<SocketAddr>) -> Result<()
         "on",
         OVERLAP.1,
         false,
+        true,
         run_args,
     )? {
-        report["overlap"][id] = json!({"mode": "mars_on", "mean_ns": sample.ns, "throughput_per_iteration": sample.throughput});
+        report["overlap"][id] = json!({
+            "mode": "mars_on", "mean_ns": sample.ns,
+            "throughput_per_iteration": sample.throughput, "allocations": sample.allocations
+        });
     }
     // The smoke fixture must verify independent server telemetry before completion.
     report["status"] = json!(if mock.is_some() {

@@ -29,6 +29,7 @@
 use std::env;
 use std::time::Duration;
 
+pub mod alloc;
 pub mod mode;
 
 use criterion::Criterion;
@@ -233,6 +234,15 @@ pub async fn create_mixed_rows_table(client: &mut TdsClient, table: &str, rows: 
         .await
         .expect("fill rows table failed");
     client.close_query().await.expect("close_query failed");
+}
+
+/// `rows` ordered rows of an INT `value` and a `VARBINARY` of `bytes` copies of
+/// `tag`. Requires `GENERATE_SERIES` (SQL Server 2022, compatibility level 160).
+pub fn tagged_rows_query(tag: char, rows: impl std::fmt::Display, bytes: usize) -> String {
+    format!(
+        "SELECT value, CAST(REPLICATE('{tag}', {bytes}) AS VARBINARY({bytes})) \
+         FROM GENERATE_SERIES(1, {rows}) ORDER BY value"
+    )
 }
 
 /// Build a Criterion instance tuned for network-bound, end-to-end benchmarks.

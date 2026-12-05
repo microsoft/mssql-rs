@@ -1,7 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::{Gate, check_historical};
+use super::{Gate, allocations, check_historical};
+use serde_json::json;
 use std::{fs, path::Path};
 
 fn sample(home: &Path, label: &str, id: &str, ns: f64) {
@@ -96,4 +97,39 @@ fn screening_is_not_a_vote_and_five_percent_is_not_over_five_percent() {
             .contains("expected 4 confirmation pairs, got 3")
     );
     assert_eq!(gate.verdict(true, 1.4, &[]).unwrap(), ("inconclusive", 0));
+}
+
+#[test]
+fn every_counted_workload_needs_valid_allocation_counts() {
+    let cwd = std::env::current_dir().unwrap();
+    let dir = tempfile::tempdir_in(cwd).unwrap();
+    let path = dir.path();
+    let ids = ["mars_workloads/tiny_cmd", "mars_workloads/big_send"];
+    let counts = |allocations: f64| json!({"iterations": 10, "allocations_per_iteration": allocations, "bytes_per_iteration": 2048.5});
+    let record = |entries: serde_json::Value| {
+        fs::write(path.join("allocations-mars_on.json"), entries.to_string()).unwrap()
+    };
+
+    record(json!({ids[0]: counts(12.5)}));
+    let error = allocations(path, "mars_on", &ids).unwrap_err().to_string();
+    assert!(error.contains("mars_on/mars_workloads/big_send"), "{error}");
+    record(json!({ids[0]: counts(12.5), ids[1]: counts(-1.0)}));
+    let error = allocations(path, "mars_on", &ids).unwrap_err().to_string();
+    assert!(error.contains("invalid allocation counts"), "{error}");
+
+    record(json!({ids[0]: counts(12.5), ids[1]: counts(3.0), "mars_overlap/warm": counts(9.0)}));
+    let found = allocations(path, "mars_on", &ids).unwrap();
+    assert_eq!(
+        found
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>(),
+        ids.into_iter().collect()
+    );
+    assert_eq!(found[ids[0]], counts(12.5));
+    assert_eq!(found[ids[1]], counts(3.0));
+    assert!(
+        allocations(path, "mars_off", &ids).is_err(),
+        "the other mode has no record"
+    );
 }
