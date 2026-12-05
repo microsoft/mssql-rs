@@ -226,8 +226,11 @@ impl SmpDriver {
             }
             if self.stall_sleep.as_mut().poll(cx).is_ready() {
                 warn!("SMP physical write stalled past deadline; aborting transport");
-                self.fail_and_abort(FatalSmpError::Timeout(
-                    "SMP physical write stalled past deadline".to_string(),
+                // A connection failure to every other session: only the frame
+                // whose deadline passed reports a timeout, from its own wait.
+                self.fail_and_abort(FatalSmpError::Closed(
+                    "SMP physical write stalled past its deadline; the connection was aborted"
+                        .to_string(),
                 ));
                 return Poll::Ready(());
             }
@@ -328,9 +331,7 @@ impl SmpDriver {
                                 *cursor += n;
                             }
                             Poll::Ready(Err(err)) => {
-                                self.fail_and_abort(FatalSmpError::Closed(format!(
-                                    "SMP write error: {err}"
-                                )));
+                                self.fail_and_abort(FatalSmpError::io("SMP write failed", err));
                                 return LoopStep::Done;
                             }
                             Poll::Pending => return LoopStep::Pending,
@@ -350,9 +351,7 @@ impl SmpDriver {
                         self.write_state = WriteState::Idle;
                     }
                     Poll::Ready(Err(err)) => {
-                        self.fail_and_abort(FatalSmpError::Closed(format!(
-                            "SMP flush error: {err}"
-                        )));
+                        self.fail_and_abort(FatalSmpError::io("SMP flush failed", err));
                         return LoopStep::Done;
                     }
                     Poll::Pending => return LoopStep::Pending,
@@ -579,7 +578,7 @@ impl SmpDriver {
                         Bytes::copy_from_slice(&self.rx[SMP_HEADER_SIZE..][..payload_len]);
                     self.rx.advance(SMP_HEADER_SIZE + payload_len);
                     if let Err(err) = self.dispatch_inbound_frame(header, payload) {
-                        self.fail_and_abort(FatalSmpError::Protocol(err.to_string()));
+                        self.fail_and_abort(FatalSmpError::protocol(err));
                         return LoopStep::Done;
                     }
                     frames_completed += 1;
@@ -590,7 +589,7 @@ impl SmpDriver {
                 }
                 Ok(BufferedFrame::Incomplete { needed }) => needed,
                 Err(err) => {
-                    self.fail_and_abort(FatalSmpError::Protocol(err.to_string()));
+                    self.fail_and_abort(FatalSmpError::protocol(err));
                     return LoopStep::Done;
                 }
             };
@@ -612,7 +611,7 @@ impl SmpDriver {
                 Poll::Ready(Ok(_)) => {}
                 Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {}
                 Poll::Ready(Err(err)) => {
-                    self.fail_and_abort(FatalSmpError::Closed(format!("SMP read error: {err}")));
+                    self.fail_and_abort(FatalSmpError::io("SMP read failed", err));
                     return LoopStep::Done;
                 }
                 Poll::Pending => return LoopStep::Pending,
@@ -1208,7 +1207,13 @@ mod tests {
         let s0 = mux.open_session().unwrap();
         let _ = read_smp_frame(&mut server_io).await;
         write_smp_frame(&mut server_io, SmpHeader::syn(9, 4), &[]).await;
-        assert!(matches!(s0.recv_data().await, Err(Error::ProtocolError(_))));
+        let error = s0.recv_data().await.unwrap_err();
+        assert!(matches!(error, Error::ProtocolError(_)));
+        assert_eq!(
+            error.to_string().matches("Protocol Error").count(),
+            1,
+            "{error}"
+        );
         assert!(mux.is_dead());
 
         // Case 2: Server sends DATA for unknown SID (MC-SMP 3.1.5.1)
@@ -1235,14 +1240,15 @@ mod tests {
         let s1 = mux.open_session().unwrap();
         drop(server_io);
 
-        assert!(matches!(
-            s0.recv_data().await,
-            Err(Error::ConnectionClosed(_))
-        ));
-        assert!(matches!(
-            s1.recv_data().await,
-            Err(Error::ConnectionClosed(_))
-        ));
+        // The queued SYNs meet the closed peer as a write error or an end of
+        // stream, whichever the driver reaches first.
+        for session in [&s0, &s1] {
+            let error = session.recv_data().await;
+            assert!(
+                matches!(error, Err(Error::ConnectionClosed(_) | Error::Io(_))),
+                "{error:?}"
+            );
+        }
         assert!(mux.is_dead());
         assert_eq!(hook_fired.load(Ordering::SeqCst), 1);
     }
@@ -1440,6 +1446,92 @@ mod tests {
         .await
         .expect("wedged physical stream must be aborted on deadline");
         assert!(mux.is_dead());
+    }
+
+    /// The frame whose deadline aborted a stalled connection reports its own
+    /// timeout; every other session reports the connection failing, as ODBC's
+    /// 08S01 rather than HYT00.
+    #[tokio::test]
+    async fn a_stall_abort_fails_other_sessions_as_a_lost_connection() {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let mux = SmpMultiplexer::start(
+            Box::new(WedgeAfter {
+                accepted: 0,
+                limit: 2 * SMP_HEADER_SIZE,
+                aborted: Arc::clone(&aborted),
+            }),
+            INITIAL_SMP_WINDOW,
+        );
+        let late = mux.open_session().unwrap();
+        let sibling = mux.open_session().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let res = late.send_data(b"wedged", Some(deadline), None).await;
+        assert!(matches!(res, Err(Error::TimeoutError(_))), "{res:?}");
+        let sibling_error = sibling.recv_data().await;
+        assert!(
+            matches!(sibling_error, Err(Error::ConnectionClosed(_))),
+            "{sibling_error:?}"
+        );
+        assert!(aborted.load(Ordering::SeqCst));
+    }
+
+    /// Fails every write with `kind`.
+    struct FailingWrites {
+        kind: io::ErrorKind,
+    }
+
+    impl AsyncRead for FailingWrites {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for FailingWrites {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::new(self.kind, "peer reset")))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for FailingWrites {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+    }
+
+    /// A stream failure reaches every session as an I/O error of its kind, with
+    /// the original error as its source, as on a plain connection.
+    #[tokio::test]
+    async fn a_stream_failure_keeps_its_kind_and_source_for_every_session() {
+        let mux = SmpMultiplexer::start(
+            Box::new(FailingWrites {
+                kind: io::ErrorKind::ConnectionReset,
+            }),
+            INITIAL_SMP_WINDOW,
+        );
+        let s0 = mux.open_session().unwrap();
+        let s1 = mux.open_session().unwrap();
+        for session in [&s0, &s1] {
+            let Err(Error::Io(error)) = session.recv_data().await else {
+                panic!("an I/O error");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+            assert_eq!(error.to_string(), "SMP write failed: peer reset");
+            let source = std::error::Error::source(&error).expect("the original error");
+            assert_eq!(source.to_string(), "peer reset");
+        }
     }
 
     /// Accepts `limit` bytes, then holds every further write pending forever

@@ -26,7 +26,8 @@ use crate::error::{Error, TimeoutErrorType};
 pub(crate) enum FatalSmpError {
     Protocol(String),
     Closed(String),
-    Timeout(String),
+    /// The physical stream failed a read, write or flush.
+    Io(SharedIoError),
     /// A session whose request may still run on the server could not be settled,
     /// so the connection was ended rather than the session closed: a `FIN` then
     /// puts the server session in the kill state (spec-ambiguities.md, MC-SMP
@@ -35,12 +36,50 @@ pub(crate) enum FatalSmpError {
 }
 
 impl FatalSmpError {
+    /// A protocol violation, keeping the message of the error that reports it:
+    /// its `Display` would name the category a second time.
+    pub(crate) fn protocol(error: Error) -> Self {
+        match error {
+            Error::ProtocolError(message) => Self::Protocol(message),
+            other => Self::Protocol(other.to_string()),
+        }
+    }
+
+    pub(crate) fn io(context: &'static str, error: std::io::Error) -> Self {
+        Self::Io(SharedIoError {
+            context,
+            error: Arc::new(error),
+        })
+    }
+
+    /// The error every session the failure ends reports. A stream failure keeps
+    /// its `io::ErrorKind`, with the original error as its source, as on a plain
+    /// connection.
     pub(crate) fn to_tds_error(&self) -> Error {
         match self {
             Self::Protocol(msg) => Error::ProtocolError(msg.clone()),
             Self::Closed(msg) | Self::Retired(msg) => Error::ConnectionClosed(msg.clone()),
-            Self::Timeout(msg) => Error::TimeoutError(TimeoutErrorType::String(msg.clone())),
+            Self::Io(shared) => Error::Io(std::io::Error::new(shared.error.kind(), shared.clone())),
         }
+    }
+}
+
+/// A physical stream I/O failure, shared by the errors of every session it ends.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedIoError {
+    context: &'static str,
+    error: Arc<std::io::Error>,
+}
+
+impl std::fmt::Display for SharedIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.context, self.error)
+    }
+}
+
+impl std::error::Error for SharedIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.error)
     }
 }
 
@@ -628,11 +667,17 @@ impl SmpSession {
         let await_done = async {
             match deadline {
                 Some(dl) => match tokio::time::timeout_at(dl, done_rx).await {
-                    Ok(Ok(res)) => res,
-                    Ok(Err(_)) => Err(self.mux.dead_error()),
-                    Err(_) => Err(Error::TimeoutError(TimeoutErrorType::String(
-                        "Timed out waiting for SMP frame write completion".to_string(),
-                    ))),
+                    Ok(Ok(Ok(()))) => Ok(()),
+                    // The frame missed its own deadline, which is what failed it,
+                    // whether this wait or the stall abort the deadline caused
+                    // ended first.
+                    _ if Instant::now() >= dl => {
+                        Err(Error::TimeoutError(TimeoutErrorType::String(
+                            "Timed out waiting for SMP frame write completion".to_string(),
+                        )))
+                    }
+                    Ok(Ok(Err(error))) => Err(error),
+                    Ok(Err(_)) | Err(_) => Err(self.mux.dead_error()),
                 },
                 None => match done_rx.await {
                     Ok(res) => res,
