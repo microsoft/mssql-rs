@@ -104,6 +104,15 @@ export class SqlJsConnection implements QueryExecutor {
   }
 
   /**
+   * Runs a query on a MARS request of its own and closes the request, as
+   * `createRequest()` followed by `queryRaw()` and `close()` on it would, in
+   * one native call.
+   */
+  async queryRawOnNewRequest(query: string): Promise<Buffer[]> {
+    return this.internal_connection.queryRawOnNewRequest(query);
+  }
+
+  /**
    * Begins a transaction with an optional isolation level and name.
    */
   async beginTransaction(

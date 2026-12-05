@@ -137,11 +137,11 @@ export class Request {
 
   async query(command: string): Promise<IResult> {
     if (this.connection.isMarsEnabled()) {
+      if (this.params.length === 0) {
+        return resultOfRaw(await this.connection.queryRawOnNewRequest(command));
+      }
       const req: SqlJsRequest = await this.connection.createRequest();
       try {
-        if (this.params.length === 0) {
-          return await this.queryFast(command, req);
-        }
         await req.execute(command, this.params);
         const result: IResult = await this.createResultFast(req);
         await req.closeQuery();
@@ -151,21 +151,12 @@ export class Request {
       }
     }
     if (this.params.length === 0) {
-      return this.queryFast(command, this.connection);
+      return resultOfRaw(await this.connection.queryRaw(command));
     }
     await this.connection.execute(command, this.params);
     let result: IResult = await this.createResultFast(this.connection);
     await this.connection.closeQuery();
     return result;
-  }
-
-  private async queryFast(
-    command: string,
-    target: QueryExecutor,
-  ): Promise<IResult> {
-    const buffers = await target.queryRaw(command);
-    const rawResults = buffers.map((buf) => decodeRawResult(buf));
-    return reshapeRawToIResult(rawResults);
   }
 
   async execute(storedProcName: string): Promise<IResult> {
@@ -244,6 +235,10 @@ export class Request {
 }
 
 /** Convert decoded result sets into an `IResult`. */
+function resultOfRaw(buffers: Buffer[]): IResult {
+  return reshapeRawToIResult(buffers.map((buf) => decodeRawResult(buf)));
+}
+
 function reshapeRawToIResult(rawResults: RawResult[]): IResult {
   const recordSets: RecordSet[] = [];
   let totalRowCount = 0;

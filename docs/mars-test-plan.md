@@ -18,7 +18,7 @@ Protocol references: [`docs/protocols/README.md`](./protocols/README.md), [`docs
 | `mssql-odbc` unit and C++ e2e | Attribute/keyword validation and multiple statements on the in-tree driver. Vendor parity is optional and separate. | `cargo nextest run -p mssqlodbc`; use the regular C++ e2e runner for the host with the in-tree driver. Only use `--compare-with-msodbcsql` on an already provisioned parity host. |
 | `mssql-rs` unit, pool & integration | `Config::mars`, `&'a Client` concurrent queries/bulk, deadpool `Reset`/`Ping` revocation & pool separation | `cargo nextest run -p mssql-rs` |
 | `mssql-py-core` Rust & Python suites | `PoolKey` partitioning, `AsyncPoolManager` MARS checkout/release, sync/async multi-cursor interleaving, close barriers, GIL release | `.\scripts\bfmt.ps1`, `.\scripts\bclippy.ps1`, `cargo nextest` in `mssql-py-core/`, `./dev/test-python.sh` |
-| `mssql-js` Rust & AVA suites | `JsClientContext.mars_enabled`, concurrent `Promise.all` `SqlJsRequest`, same-request serialization, close revocation | `cd mssql-js && yarn build && yarn buildapi && yarn test && yarn lint && yarn format:check` |
+| `mssql-js` Rust & AVA suites | `JsClientContext.mars_enabled`, concurrent `Promise.all` `SqlJsRequest`, same-request serialization, close revocation; a `Request.query` without parameters runs on a request of its own in one native call, leaving the connection's own open result unread, and rejects with the server's error | `cd mssql-js && yarn build && yarn buildapi && yarn test && yarn lint && yarn format:check` |
 | Full workspace gate | Formatting, clippy (`-D warnings`), workspace coverage tests | `.\scripts\bfmt.ps1`, `.\scripts\bclippy.ps1`, `cargo btest` |
 
 ---

@@ -449,6 +449,24 @@ impl Debug for Connection {
     }
 }
 
+impl Connection {
+    /// A MARS request on a session of its own, revoked by [`Connection::close`].
+    async fn new_mars_request(&self) -> napi::Result<MarsRequest> {
+        let request = {
+            let client = self.tds_client.lock().await;
+            client.create_request().map_err(|e| {
+                napi::Error::from_reason(format!("Failed to create MARS request: {e}"))
+            })?
+        };
+        let inner = Arc::new(Mutex::new(Some(request)));
+        if let Ok(mut list) = self.mars_requests.lock() {
+            list.retain(|w| w.strong_count() > 0);
+            list.push(Arc::downgrade(&inner));
+        }
+        Ok(MarsRequest { inner })
+    }
+}
+
 #[napi]
 impl Connection {
     #[napi]
@@ -463,18 +481,19 @@ impl Connection {
 
     #[napi]
     pub async fn create_request(&self) -> napi::Result<MarsRequest> {
-        let request = {
-            let client = self.tds_client.lock().await;
-            client.create_request().map_err(|e| {
-                napi::Error::from_reason(format!("Failed to create MARS request: {e}"))
-            })?
-        };
-        let inner = Arc::new(Mutex::new(Some(request)));
-        if let Ok(mut list) = self.mars_requests.lock() {
-            list.retain(|w| w.strong_count() > 0);
-            list.push(Arc::downgrade(&inner));
-        }
-        Ok(MarsRequest { inner })
+        self.new_mars_request().await
+    }
+
+    /// Runs `query` on a MARS request of its own and closes it, as
+    /// `createRequest()`, then `queryRaw()` and `close()` on the request do,
+    /// in one native call instead of three: each async call costs a round trip
+    /// between the JS thread and the Tokio runtime.
+    #[napi]
+    pub async fn query_raw_on_new_request(&self, query: String) -> napi::Result<Vec<Buffer>> {
+        let request = self.new_mars_request().await?;
+        let buffers = request.query_raw(query).await;
+        request.close().await?;
+        buffers
     }
 
     #[napi]

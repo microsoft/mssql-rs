@@ -63,6 +63,48 @@ test('MARS preserves unread rows on a sibling request', async (t) => {
   }
 });
 
+test('a MARS query runs on a request of its own, leaving the connection result unread', async (t) => {
+  const conn = await create_connection({
+    ...(await createContext()),
+    marsEnabled: true,
+  });
+  try {
+    await conn.execute('SELECT n FROM (VALUES (31),(32)) AS c(n) ORDER BY n');
+    t.deepEqual(decodeRawResult((await conn.fetchChunk(1)).data).rows, [[31]]);
+    const { IRecordSet } = await new Request(conn).query('SELECT 41 AS n');
+    t.deepEqual(
+      IRecordSet.map((row) => row.n),
+      [41],
+    );
+    t.deepEqual(decodeRawResult((await conn.fetchChunk(1024)).data).rows, [
+      [32],
+    ]);
+    t.is(await conn.nextResultSet(), false);
+  } finally {
+    await conn.close();
+  }
+});
+
+test('a failing MARS query rejects with the server error', async (t) => {
+  const conn = await create_connection({
+    ...(await createContext()),
+    marsEnabled: true,
+  });
+  try {
+    const error = await t.throwsAsync(
+      new Request(conn).query('SELECT 1/0 AS n'),
+    );
+    t.regex(error.message, /Divide by zero/);
+    const { IRecordSet } = await new Request(conn).query('SELECT 42 AS n');
+    t.deepEqual(
+      IRecordSet.map((row) => row.n),
+      [42],
+    );
+  } finally {
+    await conn.close();
+  }
+});
+
 test('testing use keyword', async (t) => {
   try {
     const connection = await create_connection(await createContext());
