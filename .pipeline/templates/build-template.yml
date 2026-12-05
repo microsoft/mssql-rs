@@ -339,7 +339,8 @@ steps:
       export FNM_PATH="$HOME/.local/share/fnm"
       export PATH="$FNM_PATH:$PATH"
       eval "`fnm env`"
-      fnm use 20
+      fnm install 20.20.2 || exit $?
+      fnm use 20.20.2 || exit $?
       cd mssql-js 
       pwd
       yarn install
@@ -363,7 +364,7 @@ steps:
       export FNM_PATH="$HOME/.local/share/fnm"
       export PATH="$FNM_PATH:$PATH"
       eval "`fnm env`"
-      fnm use 20
+      fnm use 20.20.2 || exit $?
       cd mssql-js 
       echo "Run Tests"
       yarn testci > junit.xml 
