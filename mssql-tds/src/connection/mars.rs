@@ -1771,7 +1771,7 @@ impl MarsConnection {
             && !open_batch
             && matches!(
                 client.smp_settlement(),
-                SmpSettlement::Clean | SmpSettlement::Tail
+                SmpSettlement::Clean | SmpSettlement::Tail | SmpSettlement::Ended
             )
         {
             client.commit_mars_batch_env_if_dirty();
@@ -1842,7 +1842,7 @@ impl MarsConnection {
                 net.discard_unread();
                 self.checkin_session(net);
             }
-            SmpSettlement::Close => drop(net),
+            SmpSettlement::Close | SmpSettlement::Ended => drop(net),
             SmpSettlement::Unsettleable => {
                 warn!(
                     "A MARS session whose request may still run cannot be settled; retiring physical connection"
@@ -1945,6 +1945,7 @@ impl MarsConnection {
             drop(carrier);
             match net.smp_settlement() {
                 SmpSettlement::Clean if finished => mars.checkin_session(net),
+                SmpSettlement::Ended if finished => drop(net),
                 // Only the packets framing the response's final DONE are left.
                 SmpSettlement::Tail if finished => {
                     let deadline = tokio::time::Instant::now() + DIRTY_DROP_SETTLEMENT_TIMEOUT;
@@ -1967,7 +1968,8 @@ impl MarsConnection {
                 SmpSettlement::Clean
                 | SmpSettlement::Tail
                 | SmpSettlement::Discard
-                | SmpSettlement::Close => {
+                | SmpSettlement::Close
+                | SmpSettlement::Ended => {
                     // Closed with its response not read to the end, which may have
                     // changed the environment; the server is done with it.
                     debug!("Closing a MARS session whose dropped request did not settle");
@@ -2970,7 +2972,7 @@ impl TdsRequest {
                 && !c.has_active_streamed_write()
                 && matches!(
                     c.smp_settlement(),
-                    SmpSettlement::Clean | SmpSettlement::Tail
+                    SmpSettlement::Clean | SmpSettlement::Tail | SmpSettlement::Ended
                 )
         });
         if !finished {
@@ -3627,6 +3629,14 @@ impl TdsRequest {
     /// Returns `true` if this request currently has unconsumed result sets.
     pub fn has_open_batch(&self) -> bool {
         self.inner.as_ref().is_some_and(|c| c.has_open_batch())
+    }
+
+    /// Whether the server closed the `[MC-SMP]` session this request holds.
+    #[cfg(feature = "test-util")]
+    pub fn session_closed_by_server(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|c| c.mars_session_closed_by_server())
     }
 
     /// Returns `true` if the shared MARS connection currently has an active transaction.

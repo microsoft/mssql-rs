@@ -2091,6 +2091,34 @@ mod tests {
         assert!(s1.is_dead());
     }
 
+    /// A session the server closed has ended only once every packet sent before
+    /// its FIN was taken: a payload still queued is not certified read.
+    #[tokio::test]
+    async fn a_session_ends_by_its_peer_only_once_its_queue_is_read() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let s0 = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN 0
+        write_smp_frame(
+            &mut server_io,
+            SmpHeader::data(0, 4, 1, 4).unwrap(),
+            b"tail",
+        )
+        .await;
+        write_smp_frame(&mut server_io, SmpHeader::fin(0, 1, 4), &[]).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while s0.state() != crate::connection::transport::smp::SmpSessionState::FinReceived {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(!s0.ended_by_peer());
+        assert_eq!(s0.try_recv_data().unwrap().unwrap().as_ref(), b"tail");
+        assert!(s0.ended_by_peer());
+    }
+
     #[tokio::test]
     async fn abort_and_enqueue_failure_rolls_back_without_deadlock() {
         let (client_io, _server_io) = tokio::io::duplex(16 * 1024);

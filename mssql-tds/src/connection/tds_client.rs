@@ -1441,6 +1441,15 @@ impl TdsClient {
             .map_or(0, |mars| mars.active_request_count())
     }
 
+    /// Whether the server closed the `[MC-SMP]` session this client's command
+    /// runs on; `false` without one.
+    #[cfg(feature = "test-util")]
+    pub fn mars_session_closed_by_server(&self) -> bool {
+        self.transport
+            .as_network()
+            .is_some_and(NetworkTransport::smp_closed_by_server)
+    }
+
     /// Begins a shared connection-scoped transaction on a MARS connection via `&self`.
     pub async fn begin_transaction_shared<'a>(
         &self,
@@ -1812,7 +1821,11 @@ impl TdsClient {
             return;
         }
         let settlement = self.smp_settlement();
-        let finished = !open && matches!(settlement, SmpSettlement::Clean | SmpSettlement::Tail);
+        let finished = !open
+            && matches!(
+                settlement,
+                SmpSettlement::Clean | SmpSettlement::Tail | SmpSettlement::Ended
+            );
         if !finished {
             self.abort_mars_batch_env_if_dirty();
             if !dropping {

@@ -11,7 +11,7 @@ use mssql_mock_tds::{
 };
 use mssql_tds::connection::client_context::ClientContext;
 use mssql_tds::connection::tds_client::{
-    BatchErrorMode, ExecuteOptions, ResultSet, StatementResult, TdsClient,
+    BatchErrorMode, ExecuteOptions, ResultSet, StatementResult, TdsClient, TdsRequest,
 };
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use mssql_tds::core::{CancelHandle, EncryptionOptions, EncryptionSetting};
@@ -1492,6 +1492,118 @@ async fn mock_mars_server_fin_after_response_opens_fresh_sid() {
         smp.smp_syn_count, 2,
         "expected one fresh SYN after server FIN on SID 0"
     );
+}
+
+/// Polls `ready` until it holds; fails after 5 s.
+async fn wait_until(ready: impl Fn() -> bool, what: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A shared transaction with a holder request, against a mock that closes the
+/// session that answers `SELECT 2` with a server FIN, ending each response
+/// with an empty EOM packet if `empty_eom`.
+async fn transaction_beside_a_session_the_server_closes(
+    empty_eom: bool,
+) -> (
+    TdsClient,
+    TdsRequest,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let cfg = SmpMockConfig {
+        empty_eom_after_response: empty_eom,
+        ..Default::default()
+    };
+    let (addr, registry, _store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 1", int_rows_response("v", &[1]));
+        reg.register("SELECT 2", int_rows_response("v", &[2]));
+        reg.fin_session_after("SELECT 2");
+    }
+    let client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    let mut holder = client.create_request().unwrap();
+    holder.execute("SELECT 1".to_string(), ()).await.unwrap();
+    (client, holder, shutdown_tx, server_handle)
+}
+
+/// After the response ended, the server's FIN leaves nothing unread: the
+/// session is closed once the packets framing the response are read, its
+/// admission released, and the transaction, environment and session recovery
+/// carry on.
+async fn assert_closed_session_settled_cleanly(
+    mut client: TdsClient,
+    mut holder: TdsRequest,
+    shutdown_tx: oneshot::Sender<()>,
+    server_handle: tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    wait_until(
+        || client.active_mars_request_count() == 1,
+        "only the holder admitted",
+    )
+    .await;
+    holder.close_query().await.unwrap();
+    drop(holder);
+    assert_eq!(
+        client.mars_env_uncertain_and_recovery_disabled(),
+        Some((false, false))
+    );
+    client.commit_transaction_shared(None, ()).await.unwrap();
+    assert!(!client.is_connection_dead());
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_server_fin_after_a_request_read_its_response_closes_cleanly() {
+    for (empty_eom, dropped) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (client, holder, shutdown_tx, server_handle) =
+            transaction_beside_a_session_the_server_closes(empty_eom).await;
+        let mut request = client.create_request().unwrap();
+        request.execute("SELECT 2".to_string(), ()).await.unwrap();
+        assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 2);
+        // The FIN follows the response's last packet; the DONE is read after it.
+        wait_until(|| request.session_closed_by_server(), "the server's FIN").await;
+        let request = if dropped {
+            // Read to its end, then dropped without ending the response.
+            assert!(request.next_row().await.unwrap().is_none());
+            drop(request);
+            None
+        } else {
+            request.close_query().await.unwrap();
+            Some(request)
+        };
+        assert_closed_session_settled_cleanly(client, holder, shutdown_tx, server_handle).await;
+        drop(request);
+    }
+}
+
+#[tokio::test]
+async fn mock_mars_server_fin_after_a_primary_command_read_its_response_closes_cleanly() {
+    for empty_eom in [false, true] {
+        let (mut client, holder, shutdown_tx, server_handle) =
+            transaction_beside_a_session_the_server_closes(empty_eom).await;
+        client.execute("SELECT 2".to_string(), ()).await.unwrap();
+        assert_eq!(expect_int(&client.next_row().await.unwrap().unwrap()), 2);
+        wait_until(
+            || client.mars_session_closed_by_server(),
+            "the server's FIN",
+        )
+        .await;
+        client.close_query().await.unwrap();
+        assert_closed_session_settled_cleanly(client, holder, shutdown_tx, server_handle).await;
+    }
 }
 
 #[tokio::test]

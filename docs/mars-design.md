@@ -155,7 +155,8 @@ All multi-byte integers are **little-endian** (`MC-SMP 2`):
   - It clears the mark when the response's final packet is read. So a command whose future was dropped before its first token, which statement state cannot show, never leaves its response for the session's next user.
   - Before a new message starts on a session, the packets still framing the previous response, whose final `DONE` was read, are read first. Otherwise their end-of-message would be taken for the new response's.
 - **Settlement kinds (`SmpSettlement`):** a session a request used is settled by the first kind that applies:
-  - `Close`: the session or the connection already failed.
+  - `Close`: the session or the connection already failed, or the server closed the session before its response was read whole.
+  - `Ended`: the server closed the session (`FIN`, `MC-SMP 3.1.5.1.3`) after its response was read whole and nothing is left queued. Nothing of it can still run and nothing was skipped, so the session is closed, rather than cached, wherever a clean one would be released: inside a transaction too, and without the invalidation below. A framing tail still owed after the final `DONE` settles as `Tail` first.
   - `Tail`: the response's final `DONE` was read and only packets framing it remain. They are read and must carry nothing more.
   - `Discard`: the response's final packet arrived but was not all parsed. The rest is discarded locally.
   - `Withdrawal`: part of a message was sent. A header-only `EOM | IGNORE` packet of the message's type, with its next PacketID, ends it (MS-TDS 2.2.1.7, 2.2.3.1.3). Only a `DONE` with `DONE_ERROR` and without `MORE`, `ATTN` or `SRVERROR`, after nothing but `INFO` tokens, settles it: SQL Server reports a withdrawn bulk load's statement as terminated before the `DONE` (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.1.7`). A reset the message carried is handed back once that answer is read.

@@ -493,6 +493,17 @@ impl SmpSession {
             .state
     }
 
+    /// The peer closed this session (`MC-SMP 3.1.5.1.3`), and every `DATA`
+    /// packet it sent before its `FIN` was taken off the receive queue.
+    pub(crate) fn ended_by_peer(&self) -> bool {
+        let core = self
+            .entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        core.state == SmpSessionState::FinReceived && core.recv_queue.is_empty()
+    }
+
     /// True while this session holds receive-window growth borrowed from its
     /// connection's pool.
     pub(crate) fn holds_grown_window(&self) -> bool {

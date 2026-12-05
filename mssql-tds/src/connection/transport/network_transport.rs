@@ -1504,6 +1504,10 @@ pub(crate) enum SmpSettlement {
     Discard,
     /// Not reusable, but no request of it can still be running: closing is safe.
     Close,
+    /// The server closed the session (`MC-SMP 3.1.5.1.3`) after its response
+    /// was read whole: nothing is outstanding or skipped, and the session is
+    /// closed rather than cached.
+    Ended,
     /// The response's final DONE was read; only packets framing it remain.
     Tail,
     /// A message is partly sent, or was withdrawn and its DONE_ERROR is owed.
@@ -2019,9 +2023,25 @@ impl NetworkTransport {
         let Some(session) = self.smp_session() else {
             return SmpSettlement::Close;
         };
-        if session.is_dead() || session.state() != SmpSessionState::Established {
+        if session.is_dead() {
             return SmpSettlement::Close;
         }
+        match session.state() {
+            SmpSessionState::Established => self.open_session_settlement(session),
+            // Closed by the server (MC-SMP 3.1.5.1.3), so nothing of it can still
+            // run. A response read whole skips nothing; the packets framing its
+            // final DONE were queued before the FIN, and the tail read checks them.
+            SmpSessionState::FinReceived => match self.open_session_settlement(session) {
+                SmpSettlement::Clean if session.ended_by_peer() => SmpSettlement::Ended,
+                SmpSettlement::Tail => SmpSettlement::Tail,
+                _ => SmpSettlement::Close,
+            },
+            SmpSessionState::FinSent | SmpSessionState::Closed => SmpSettlement::Close,
+        }
+    }
+
+    /// [`Self::smp_settlement`] of a session both sides keep open.
+    fn open_session_settlement(&self, session: &SmpSession) -> SmpSettlement {
         let unread = self.tds_read_buffer.get_remaining_byte_count() > 0
             || self.attention_settlement.is_some();
         let unframed = self.tds_read_buffer.pending_bytes > 0
@@ -2077,6 +2097,13 @@ impl NetworkTransport {
             self.stream.as_ref(),
             Some(TransportIo::Smp(smp)) if smp.session.holds_grown_window()
         )
+    }
+
+    /// The server closed this transport's `[MC-SMP]` session.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn smp_closed_by_server(&self) -> bool {
+        self.smp_session()
+            .is_some_and(|session| session.state() == SmpSessionState::FinReceived)
     }
 
     /// Clones the out-of-band attention sender handle (Direct stream or SMP session).
@@ -2257,7 +2284,7 @@ impl NetworkTransport {
             }
             SmpSettlement::Withdrawal => self.withdraw_unparsed(deadline).await,
             SmpSettlement::Attention => self.cancel_unparsed(deadline).await,
-            SmpSettlement::Close | SmpSettlement::Unsettleable => {
+            SmpSettlement::Close | SmpSettlement::Ended | SmpSettlement::Unsettleable => {
                 Err(crate::error::Error::ConnectionClosed(
                     "The MARS session cannot be settled".to_string(),
                 ))
