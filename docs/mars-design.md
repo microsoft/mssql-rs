@@ -126,6 +126,7 @@ All multi-byte integers are **little-endian** (`MC-SMP 2`):
 - **`TdsSessionCore`:** Per-session `AnyTransport` (`Network(NetworkTransport)` for non-MARS, `Smp(Box<SmpSessionTransport>)` boxed for MARS to preserve `size_of::<AnyTransport>()` and `large_futures` compliance), row/PLP/DAE/attention/prepared-capture state, and batch-local environment state (`batch_database`, `batch_language`, `batch_char_set`, `batch_collation`, `batch_env_dirty`).
 - **`SharedConnectionState`:** Inline in `TdsClient` for non-MARS; inside `Arc<MarsConnection>` for MARS. Holds `NegotiatedSettings` (including `login_char_set` and `env_state_uncertain`), `TransactionState`, `RecoveryContext`, `next_statement_id: AtomicU64`, `prepared_generation: AtomicU64`, `prepared_handles`, `prepared_param_encryption`, `query_metadata_cache`, `MarsSessionCache` (LIFO, max 10 clean `SmpSessionTransport`s), and `ConnectionLifecycleState`.
 - **Session clients:** every checkout builds a fresh internal `TdsClient`, so no per-command state carries over. Its `NegotiatedSettings` come from a dropped session client of the same login when one is available (matched by `client_connection_id`, which each PRELOGIN regenerates) with the five environment fields re-synced, instead of a deep clone of the negotiated template per command.
+- **Primary client:** the user-facing `TdsClient` checks a session out per command and returns it, with its `ActiveRequestToken`, at one completion point (`release_mars_primary_session_if_clean`). It runs where a response ends without the transport being read again (the last row set's DONE, a final no-row result, the end of the batch, `complete_failed_statement`, `close_query`), and where idleness is checked (`try_prepare_reset_connection`, `wait_for_mars_idle`, `try_revoke_if_idle`), which also covers responses ended by an error or an interruption. A caller that reads a response to its end without `close_query` therefore leaves nothing active.
 
 ### Public `TdsClient` & `TdsRequest` Surface
 - Existing `&mut self` methods on `TdsClient` remain backward-compatible and execute transparently over a cached SMP session when `mars_enabled = true`.
@@ -134,7 +135,7 @@ All multi-byte integers are **little-endian** (`MC-SMP 2`):
   - `create_request(&self) -> TdsResult<TdsRequest>`
   - `execute_request<'a>(&self, sql: String, options: impl Into<ExecuteOptions<'a>>) -> TdsResult<(TdsRequest, StatementResult)>`
   - `try_prepare_reset_connection(&mut self, preserve_transaction: bool) -> TdsResult<()>`
-  - `wait_for_mars_idle(&self, timeout_sec: Option<u32>, cancel: Option<&CancelHandle>) -> TdsResult<()>`
+  - `wait_for_mars_idle(&mut self, timeout_sec: Option<u32>, cancel: Option<&CancelHandle>) -> TdsResult<()>`
   - `try_revoke_if_idle(&mut self) -> TdsResult<()>`
   - `begin_transaction_shared` / `commit_transaction_shared` / `rollback_transaction_shared` / `save_transaction_shared`
   - `mars_cached_session_count(&self) -> usize` / `active_mars_request_count(&self) -> usize`

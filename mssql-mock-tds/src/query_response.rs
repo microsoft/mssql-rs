@@ -429,6 +429,8 @@ pub struct QueryRegistry {
     closing_queries: HashSet<String>,
     /// Database each listed SQL batch changes to (see [`Self::set_database_change`]).
     database_changes: HashMap<String, String>,
+    /// Rows each listed SQL batch reports as updated (see [`Self::set_update_count`]).
+    update_counts: HashMap<String, u64>,
     /// Whether Login7's session-recovery request (feature `0x01`) is acknowledged.
     session_recovery: bool,
     data_classification_ack: DataClassificationAck,
@@ -457,6 +459,7 @@ impl QueryRegistry {
             following_result_sets: HashMap::new(),
             closing_queries: HashSet::new(),
             database_changes: HashMap::new(),
+            update_counts: HashMap::new(),
             session_recovery: false,
             data_classification_ack: DataClassificationAck::default(),
             json_ack: None,
@@ -485,6 +488,7 @@ impl QueryRegistry {
         self.following_result_sets.remove(&query);
         self.closing_queries.remove(&query);
         self.database_changes.remove(&query);
+        self.update_counts.remove(&query);
     }
 
     /// Closes the connection after answering `query`, which must be registered.
@@ -512,6 +516,18 @@ impl QueryRegistry {
         self.database_changes
             .get(&query.to_uppercase())
             .map(String::as_str)
+    }
+
+    /// Answers the SQL batch `query` like a DML statement: no result set, only
+    /// a final DONE reporting `rows` rows updated (see
+    /// [`build_update_count_response`](crate::protocol::build_update_count_response)).
+    pub fn set_update_count(&mut self, query: impl Into<String>, rows: u64) {
+        self.update_counts.insert(query.into().to_uppercase(), rows);
+    }
+
+    /// The rows the answer to `query` reports as updated, if set.
+    pub fn update_count(&self, query: &str) -> Option<u64> {
+        self.update_counts.get(&query.to_uppercase()).copied()
     }
 
     /// Acknowledge Login7's session-recovery request so clients can reconnect.

@@ -1333,6 +1333,7 @@ impl TdsClient {
         let mars = self.mars.clone().ok_or_else(|| {
             UsageError("try_prepare_reset_connection requires a MARS-enabled connection".into())
         })?;
+        self.release_mars_primary_session_if_clean();
         mars.try_prepare_reset(preserve_transaction)?;
         if !preserve_transaction {
             self.execution_context.set_transaction_descriptor(0);
@@ -1355,13 +1356,14 @@ impl TdsClient {
     /// the wait; [`ConnectionClosed`](crate::error::Error::ConnectionClosed) once
     /// the connection is closed or broken beyond recovery.
     pub async fn wait_for_mars_idle(
-        &self,
+        &mut self,
         timeout_sec: Option<u32>,
         cancel: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        let Some(mars) = &self.mars else {
+        let Some(mars) = self.mars.clone() else {
             return Ok(());
         };
+        self.release_mars_primary_session_if_clean();
         if self
             .mars_state
             .as_ref()
@@ -1385,8 +1387,9 @@ impl TdsClient {
     ///
     /// Pool recyclers call this on both `Reset` and `Ping` paths so no stale
     /// request handle from a prior borrower can survive pool return.
-    pub fn try_revoke_if_idle(&self) -> TdsResult<()> {
-        if let Some(mars) = &self.mars {
+    pub fn try_revoke_if_idle(&mut self) -> TdsResult<()> {
+        if let Some(mars) = self.mars.clone() {
+            self.release_mars_primary_session_if_clean();
             mars.try_revoke_if_idle()?;
         }
         Ok(())
@@ -1748,6 +1751,14 @@ impl TdsClient {
 
     /// Returns the primary MARS `TdsClient`'s checked-out SMP session to the
     /// 10-session cache once its batch/command finishes cleanly.
+    ///
+    /// This is where the primary's response ends. It runs where a response ends
+    /// without the transport being touched again (the last row set's DONE, a
+    /// final no-row result, the end of the batch, `close_query`), and where the
+    /// connection's idleness is checked (`try_prepare_reset_connection`,
+    /// `wait_for_mars_idle`, `try_revoke_if_idle`), which also covers responses
+    /// that ended through an error or an interruption. A no-op without MARS, on
+    /// session clients, and while the batch is open.
     fn release_mars_primary_session_if_clean(&mut self) {
         let Some(mars) = self.mars.clone() else {
             return;
@@ -7564,6 +7575,7 @@ impl TdsClient {
                 // A no-row statement has zero columns; `has_open_batch` was set
                 // by `advance_to_result_boundary` based on the DONE MORE flag.
                 self.current_metadata = None;
+                self.release_mars_primary_session_if_clean();
                 StatementResult::NoRows { rows_affected }
             }
             ResultBoundaryKind::End => {
@@ -8018,6 +8030,7 @@ impl TdsClient {
         } else if self.failed_row_set_ended_in_procedure() {
             true
         } else {
+            self.release_mars_primary_session_if_clean();
             return Ok(self.has_open_batch());
         };
         match self
@@ -8025,7 +8038,10 @@ impl TdsClient {
             .await
         {
             Err(error) => Err(self.end_walk_on_read_error(error)),
-            ok => ok,
+            Ok(open) => {
+                self.release_mars_primary_session_if_clean();
+                Ok(open)
+            }
         }
     }
 
@@ -10446,6 +10462,7 @@ impl TdsClient {
                 self.take_row_set_errors(),
             ));
         }
+        self.release_mars_primary_session_if_clean();
         Ok(Some(false))
     }
 

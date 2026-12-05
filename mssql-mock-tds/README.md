@@ -251,6 +251,10 @@ how Login7's Data Classification request is acknowledged; with
 `set_session_recovery` and `close_connection_after`, tests can drive session
 recovery. `set_database_change` starts a SQL batch's answer with a Database
 `ENVCHANGE`, as `USE` does, whether or not the batch is registered.
+`set_update_count` answers a SQL batch like a DML statement: no result set,
+only a final DONE reporting the rows updated. `ConnectionStore::login_details`
+reports whether a Login7 was a session-recovery reconnect and, if so, which
+database its recovery data asked to return to.
 
 ## Current limitations
 

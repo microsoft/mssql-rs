@@ -12,9 +12,10 @@ use crate::protocol::{
     build_fedauth_challenge_response, build_login_ack, build_login_ack_with_version,
     build_prelogin_response, build_prelogin_response_full, build_query_results,
     build_routing_login_response, build_transaction_manager_response,
-    build_transaction_manager_response_for, parse_fedauth_token, parse_login7, parse_login7_auth,
-    parse_prelogin_mars_requested, parse_sql_batch, parse_transaction_descriptor_header,
-    parse_transaction_manager_flags, parse_transaction_manager_request, prepend_database_change,
+    build_transaction_manager_response_for, build_update_count_response, parse_fedauth_token,
+    parse_login7, parse_login7_auth, parse_prelogin_mars_requested, parse_sql_batch,
+    parse_transaction_descriptor_header, parse_transaction_manager_flags,
+    parse_transaction_manager_request, prepend_database_change,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY,
@@ -689,18 +690,26 @@ impl ConnectionProcessor {
 
                             // Look up query in registry. Cloned so the lock is
                             // released before any artificial delay below.
-                            let registered = {
+                            let (update_count, registered) = {
                                 let registry = self.query_registry.lock().await;
-                                registry.get(&sql).cloned().map(|r| {
+                                let registered = registry.get(&sql).cloned().map(|r| {
                                     (
                                         r,
                                         registry.data_classification(&sql).to_vec(),
                                         registry.following_result_sets(&sql).to_vec(),
                                         registry.trailing_info(&sql).to_vec(),
                                     )
-                                })
+                                });
+                                (registry.update_count(&sql), registered)
                             };
-                            if let Some((
+                            if let Some(rows) = update_count {
+                                let packet = build_update_count_response(rows);
+                                let registry = self.query_registry.lock().await;
+                                Some(match registry.database_change(&sql) {
+                                    Some(database) => prepend_database_change(packet, database),
+                                    None => packet,
+                                })
+                            } else if let Some((
                                 response_data,
                                 data_classification,
                                 following_result_sets,

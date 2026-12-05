@@ -19,9 +19,9 @@ use crate::protocol::{
     TM_COMMIT_XACT, TM_ROLLBACK_XACT, build_attention_ack_packet,
     build_commit_without_transaction_tokens, build_done_token, build_done_token_with_status,
     build_error_response, build_query_results, build_terminal_error_tokens,
-    build_transaction_manager_response_for, parse_sql_batch, parse_transaction_descriptor_header,
-    parse_transaction_manager_flags, parse_transaction_manager_request, prepend_database_change,
-    prepend_reset_connection_ack,
+    build_transaction_manager_response_for, build_update_count_response, parse_sql_batch,
+    parse_transaction_descriptor_header, parse_transaction_manager_flags,
+    parse_transaction_manager_request, prepend_database_change, prepend_reset_connection_ack,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY,
@@ -822,6 +822,7 @@ async fn process_session_tds_packets(
                     Ok(sql) => {
                         let reg = query_registry.lock().await;
                         let database_change = reg.database_change(&sql).map(str::to_string);
+                        let update_count = reg.update_count(&sql);
                         let lookup = reg.get(&sql).cloned().map(|r| {
                             (
                                 r,
@@ -833,7 +834,9 @@ async fn process_session_tds_packets(
                         });
                         drop(reg);
 
-                        let (delay, mut resp, close_after) = if let Some((
+                        let (delay, mut resp, close_after) = if let Some(rows) = update_count {
+                            (None, build_update_count_response(rows), false)
+                        } else if let Some((
                             response_data,
                             data_classification,
                             following_result_sets,

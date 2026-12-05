@@ -854,6 +854,12 @@ pub fn build_login_ack_with_version(tds_version: u32, server_major_version: u8) 
 /// always passes `DONE_FINAL`) and [`build_attention_ack_packet`] (which needs
 /// `DONE_ATTN` instead).
 pub(crate) fn build_done_token_with_status(status: u16, row_count: u64) -> BytesMut {
+    // CurCmd: SELECT (0xC1)
+    build_done_token_for_command(status, 0x00C1, row_count)
+}
+
+/// A DONE token (MS-TDS 2.2.7.6) for the statement whose token is `cur_cmd`.
+fn build_done_token_for_command(status: u16, cur_cmd: u16, row_count: u64) -> BytesMut {
     let mut token_data = BytesMut::new();
 
     // DONE token (0xFD)
@@ -862,13 +868,23 @@ pub(crate) fn build_done_token_with_status(status: u16, row_count: u64) -> Bytes
     // Status - little-endian
     token_data.put_u16_le(status);
 
-    // CurCmd: SELECT (0xC1) - little-endian
-    token_data.put_u16_le(0x00C1);
+    // CurCmd - little-endian
+    token_data.put_u16_le(cur_cmd);
 
     // RowCount (8 bytes)
     token_data.put_u64_le(row_count);
 
     token_data
+}
+
+/// The whole answer to a DML batch: no result set, only a final DONE with
+/// `DONE_COUNT` (0x0010, MS-TDS 2.2.7.6) reporting `rows` rows updated, under
+/// SQL Server's UPDATE statement token (`CurCmd` 0xC5).
+pub fn build_update_count_response(rows: u64) -> BytesMut {
+    frame_message(
+        PacketType::TabularResult,
+        build_done_token_for_command(0x0010, 0x00C5, rows),
+    )
 }
 
 /// Build a DONE token
@@ -1995,6 +2011,18 @@ mod tests {
                 .user_agent
                 .expect("user agent should be parsed from the feature extension"),
             "TestAgent"
+        );
+    }
+
+    /// A DML answer is a lone final DONE: `DONE_COUNT`, the UPDATE statement
+    /// token and the row count (MS-TDS 2.2.7.6).
+    #[test]
+    fn test_update_count_response_is_a_final_done_with_its_count() {
+        let packet = build_update_count_response(3);
+        assert_eq!(packet[1] & 0x01, 0x01, "EOM");
+        assert_eq!(
+            &packet[PACKET_HEADER_SIZE..],
+            [0xFD, 0x10, 0x00, 0xC5, 0x00, 3, 0, 0, 0, 0, 0, 0, 0]
         );
     }
 

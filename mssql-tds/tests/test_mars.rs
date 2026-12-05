@@ -10,7 +10,9 @@ use mssql_mock_tds::{
     SmpMockConfig, SqlDataType,
 };
 use mssql_tds::connection::client_context::ClientContext;
-use mssql_tds::connection::tds_client::{ExecuteOptions, ResultSet, StatementResult, TdsClient};
+use mssql_tds::connection::tds_client::{
+    BatchErrorMode, ExecuteOptions, ResultSet, StatementResult, TdsClient,
+};
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use mssql_tds::core::{CancelHandle, EncryptionOptions, EncryptionSetting};
 use mssql_tds::datatypes::column_values::ColumnValues;
@@ -236,6 +238,126 @@ async fn mock_mars_primary_client_backward_compat_and_cache() {
     let smp = first_smp_details(&store).await;
     assert_eq!(smp.smp_syn_count, 1);
     assert_eq!(smp.smp_fin_count, 0);
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// The primary client gives its session back wherever its response ends — its
+/// last row read, a final update count, a later result read to its end — with
+/// no `close_query`, so nothing stays active to block a reset. A response that
+/// a cancelled read ended is given back once the connection's idleness is
+/// checked: by the idle wait, a recycle, or a reset.
+#[tokio::test]
+async fn mock_mars_primary_releases_its_session_where_the_response_ends() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let values: Vec<i32> = (0..100_000).collect();
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 42", int_rows_response("v", &[42]));
+        reg.set_update_count("UPDATE T SET A = 1", 2);
+        reg.register_result_sets(
+            "SELECT 1; SELECT 2",
+            vec![
+                mssql_mock_tds::ResultSetResponse::new(int_rows_response("a", &[1]), Vec::new()),
+                mssql_mock_tds::ResultSetResponse::new(int_rows_response("b", &[2]), Vec::new()),
+            ],
+        );
+        reg.register("SELECT BIG", int_rows_response("v", &values));
+        reg.register(
+            "SELECT FAIL",
+            QueryResponse::error_only(mssql_mock_tds::TerminalError::new(
+                208,
+                16,
+                "Invalid object name 'T'.",
+            )),
+        );
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let assert_released = |client: &TdsClient, how: &str| {
+        assert_eq!(client.active_mars_request_count(), 0, "{how}");
+        assert_eq!(client.mars_cached_session_count(), 1, "{how}");
+    };
+
+    assert_eq!(
+        client.execute("SELECT 42".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&client.next_row().await.unwrap().unwrap()), 42);
+    assert!(client.next_row().await.unwrap().is_none());
+    assert_released(&client, "last row read");
+
+    assert_eq!(
+        client
+            .execute("UPDATE T SET A = 1".to_string(), ())
+            .await
+            .unwrap(),
+        StatementResult::NoRows {
+            rows_affected: Some(2)
+        }
+    );
+    assert_released(&client, "final update count");
+
+    assert_eq!(
+        client
+            .execute("SELECT 1; SELECT 2".to_string(), ())
+            .await
+            .unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&client.next_row().await.unwrap().unwrap()), 1);
+    assert_eq!(client.advance().await.unwrap(), StatementResult::Rows);
+    assert_eq!(expect_int(&client.next_row().await.unwrap().unwrap()), 2);
+    assert!(client.next_row().await.unwrap().is_none());
+    assert_released(&client, "last result read");
+
+    let failed = client
+        .execute(
+            "SELECT FAIL".to_string(),
+            ExecuteOptions::new().on_error(BatchErrorMode::Continue),
+        )
+        .await;
+    assert!(
+        matches!(failed, Err(Error::SqlServerError { .. })),
+        "{failed:?}"
+    );
+    assert!(!client.complete_failed_statement().await.unwrap());
+    assert_released(&client, "failed last statement completed");
+
+    for check in ["idle wait", "recycle", "reset"] {
+        let cancel = CancelHandle::new();
+        let options = ExecuteOptions {
+            cancel: Some(&cancel),
+            ..Default::default()
+        };
+        client
+            .execute("SELECT BIG".to_string(), options)
+            .await
+            .unwrap();
+        client.next_row().await.unwrap().unwrap();
+        cancel.cancel();
+        let cancelled = loop {
+            match client.next_row().await {
+                Ok(Some(_)) => {}
+                other => break other,
+            }
+        };
+        assert!(
+            matches!(cancelled, Err(Error::OperationCancelledError(_))),
+            "{check}: {cancelled:?}"
+        );
+        assert!(!client.has_open_batch(), "{check}");
+        match check {
+            "idle wait" => client.wait_for_mars_idle(Some(5), None).await.unwrap(),
+            "recycle" => client.try_revoke_if_idle().unwrap(),
+            _ => client.try_prepare_reset_connection(false).unwrap(),
+        }
+        assert_released(&client, check);
+    }
 
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
