@@ -958,11 +958,7 @@ impl Request<'_> {
                 match result {
                     StatementResult::Rows => {
                         let mut count = 0;
-                        while Box::pin(inner.next_row())
-                            .await
-                            .map_err(Error::Tds)?
-                            .is_some()
-                        {
+                        while inner.next_row().await.map_err(Error::Tds)?.is_some() {
                             count += 1;
                         }
                         counts.push(count);
@@ -1018,7 +1014,7 @@ impl Request<'_> {
                     crate::row::DriverRowWriter::with_result_index(schema, result_index);
                 while {
                     let mut operation = state.operation()?;
-                    let result = Box::pin(operation.inner.next_row_into(&mut writer))
+                    let result = operation.inner.next_row_into(&mut writer)
                         .await
                         .map_err(Error::Tds);
                     operation.complete(result)?
@@ -1089,10 +1085,7 @@ impl Request<'_> {
             let mut writer = crate::row::DriverRowWriter::with_result_index(schema, result_index);
             let mut rows: Vec<crate::row::Row> = Vec::new();
 
-            while Box::pin(inner.next_row_into(&mut writer))
-                .await
-                .map_err(Error::Tds)?
-            {
+            while inner.next_row_into(&mut writer).await.map_err(Error::Tds)? {
                 rows.push(writer.take_row());
             }
 
