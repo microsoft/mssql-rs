@@ -25,7 +25,7 @@ use super::sqlstate::{
     ERR_INVALID_ATTRIBUTE_VALUE, ERR_INVALID_STRING_OR_BUFFER_LENGTH, SQLSTATE_HY024, post_diag,
     post_tds_error_as, post_tds_info_messages,
 };
-use super::txn::{claim_dbc_client, close_all_cursors, exec_batch, release_dbc_client_and_publish};
+use super::txn::{claim_dbc_client, exec_batch, release_dbc_client_and_publish};
 use super::util::{read_utf16_attr, write_wide_attr};
 use crate::error::free_errors;
 use crate::handles::DbcHandle;
@@ -162,7 +162,9 @@ fn decide(dbc: &DbcHandle, name: &str) -> Result<CatalogAction, SqlReturn> {
 
     // A `USE` cannot be sent while a cursor is streaming on a non-MARS
     // connection, and msodbcsql refuses outright (`CheckBusy` -> `IDS_24_000`,
-    // `sqlcmisc.cpp:1839`). Under MARS, `USE` executes on its own SMP session.
+    // `sqlcmisc.cpp:1839`). Under MARS, `USE` executes on its own SMP session,
+    // and msodbcsql 18.07.0001 runs it beside another statement's pending rows
+    // (measured on SQL Server 2025).
     if !state.wire.is_mars() && state.wire.statement_owner().is_some() {
         error!("{SET_OP}: a cursor is open on this connection");
         post_diag(&mut state, super::sqlstate::ERR_INVALID_CURSOR_STATE);
@@ -189,11 +191,13 @@ fn decide(dbc: &DbcHandle, name: &str) -> Result<CatalogAction, SqlReturn> {
 }
 
 /// Third phase: run the `USE` with the DBC mutex released.
+///
+/// No cursor is closed first, matching msodbcsql 18.07.0001 (measured on SQL
+/// Server 2025; e2e `attributes_test.cpp` variations 20b and 20c): under MARS a
+/// statement with rows still pending keeps fetching them after the switch, and
+/// a statement whose rows were all fetched keeps its cursor, so its next fetch
+/// reports `SQL_NO_DATA` rather than `24000`.
 fn switch_catalog(dbc: &DbcHandle, name: String, sql: String) -> SqlReturn {
-    if close_all_cursors(dbc) == SQL_ERROR {
-        error!("{SET_OP}: could not close open cursors");
-        return SQL_ERROR;
-    }
     let mut client = match claim_dbc_client(dbc, SET_OP) {
         Ok(client) => client,
         Err(ret) => return ret,
@@ -571,6 +575,139 @@ mod tests {
         let rc = unsafe { crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS as SqlInteger) };
         assert_eq!(rc, SQL_SUCCESS);
         assert_eq!(get_catalog(h.dbc, 64).1, "tempdb");
+    }
+
+    /// Connects to a mock serving `SELECT A` as three rows (11, 12, 13), with
+    /// `USE [tempdb]` switching to `tempdb`, and runs `SELECT A` on a statement.
+    fn statement_with_rows(
+        options: &str,
+    ) -> (TestHandles, crate::test_support::MockServer, SqlHandle) {
+        use crate::test_support::{MockServer, connect_to_mock_with};
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+        let server = MockServer::start();
+        server.set_database_change("USE [tempdb]", "tempdb");
+        server.register_query(
+            "SELECT A",
+            QueryResponse::new(
+                vec![ColumnDefinition::new("a", SqlDataType::Int)],
+                [11, 12, 13]
+                    .into_iter()
+                    .map(|v| Row::new(vec![ColumnValue::Int(v)]))
+                    .collect(),
+            ),
+        );
+        let mut h = TestHandles::with_env_dbc();
+        assert_eq!(connect_to_mock_with(&h, &server, options), SQL_SUCCESS);
+        let stmt = h.alloc_extra_stmt();
+        let sql = wide("SELECT A");
+        let rc = unsafe { crate::api::SQLExecDirectW(stmt, sql.as_ptr(), SQL_NTS as SqlInteger) };
+        assert_eq!(rc, SQL_SUCCESS);
+        (h, server, stmt)
+    }
+
+    /// The next row's `int`, or `None` once the fetch reports `SQL_NO_DATA`.
+    fn fetch_int(stmt: SqlHandle) -> Option<i32> {
+        use crate::api::odbc_types::{SQL_C_SLONG, SQL_NO_DATA, SqlLen};
+
+        let rc = unsafe { crate::api::fetch::sql_fetch(stmt) };
+        if rc == SQL_NO_DATA {
+            return None;
+        }
+        let statement = unsafe { handle_from_raw::<crate::handles::StmtHandle>(stmt) };
+        assert_eq!(
+            rc,
+            SQL_SUCCESS,
+            "fetch failed: {:?}",
+            statement
+                .inner
+                .lock()
+                .unwrap()
+                .diag_records
+                .first()
+                .map(|r| String::from_utf8_lossy(&r.sql_state).into_owned())
+        );
+        let mut value: i32 = 0;
+        let mut indicator: SqlLen = 0;
+        let rc = unsafe {
+            crate::api::get_data::sql_get_data(
+                stmt,
+                1,
+                SQL_C_SLONG,
+                (&raw mut value).cast(),
+                size_of::<i32>() as SqlLen,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        Some(value)
+    }
+
+    /// Under MARS the switch leaves another statement's pending rows to fetch,
+    /// as msodbcsql 18.07.0001 does (see `switch_catalog`).
+    #[test]
+    fn a_mars_switch_leaves_another_statements_pending_rows_to_fetch() {
+        let (h, _server, stmt) = statement_with_rows(";MARS_Connection=Yes");
+        assert_eq!(fetch_int(stmt), Some(11));
+
+        assert_eq!(set_catalog(h.dbc, "tempdb"), SQL_SUCCESS);
+        assert_eq!(get_catalog(h.dbc, 64).1, "tempdb");
+
+        assert_eq!(fetch_int(stmt), Some(12));
+        assert_eq!(fetch_int(stmt), Some(13));
+        assert_eq!(fetch_int(stmt), None);
+    }
+
+    /// Without MARS the switch waits for no cursor whose rows were all fetched,
+    /// and leaves it open: its next fetch is `SQL_NO_DATA`, as with msodbcsql
+    /// 18.07.0001 (see `switch_catalog`).
+    #[test]
+    fn a_switch_leaves_an_exhausted_cursor_open() {
+        let (h, _server, stmt) = statement_with_rows("");
+        let rows: Vec<i32> = std::iter::from_fn(|| fetch_int(stmt)).collect();
+        assert_eq!(rows, [11, 12, 13]);
+
+        assert_eq!(set_catalog(h.dbc, "tempdb"), SQL_SUCCESS);
+        assert_eq!(get_catalog(h.dbc, 64).1, "tempdb");
+
+        assert_eq!(fetch_int(stmt), None);
+    }
+
+    /// A batch still running under MARS when the catalog changed copies its own
+    /// database back when it ends, without telling the client. The next
+    /// statement admitted alone asks the server, and the attribute reports its
+    /// answer where msodbcsql keeps the stale one (parity-deviations.md, 48).
+    #[test]
+    fn a_mars_switch_beside_a_running_batch_gives_way_to_the_server_once_it_ends() {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+        let (mut h, server, stmt) = statement_with_rows(";MARS_Connection=Yes");
+        server.register_query(
+            "SELECT DB_NAME(), @@LANGUAGE",
+            QueryResponse::new(
+                vec![
+                    ColumnDefinition::new("", SqlDataType::NVarChar),
+                    ColumnDefinition::new("", SqlDataType::NVarChar),
+                ],
+                vec![Row::new(vec![
+                    ColumnValue::NVarChar("master".to_string()),
+                    ColumnValue::NVarChar("us_english".to_string()),
+                ])],
+            ),
+        );
+        assert_eq!(fetch_int(stmt), Some(11));
+        assert_eq!(set_catalog(h.dbc, "tempdb"), SQL_SUCCESS);
+        assert_eq!(get_catalog(h.dbc, 64).1, "tempdb");
+        assert_eq!(
+            unsafe { crate::api::close_cursor::sql_close_cursor(stmt) },
+            SQL_SUCCESS
+        );
+
+        let next = h.alloc_extra_stmt();
+        let sql = wide("SELECT A");
+        let rc = unsafe { crate::api::SQLExecDirectW(next, sql.as_ptr(), SQL_NTS as SqlInteger) };
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(get_catalog(h.dbc, 64).1, "master");
     }
 
     #[test]
