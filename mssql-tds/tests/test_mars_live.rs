@@ -35,6 +35,13 @@ mod mars_live_tests {
     async fn connect_mars(
         encryption_mode: EncryptionSetting,
     ) -> mssql_tds::core::TdsResult<TdsClient> {
+        connect_mars_with(encryption_mode, |_| {}).await
+    }
+
+    async fn connect_mars_with(
+        encryption_mode: EncryptionSetting,
+        configure: impl FnOnce(&mut ClientContext),
+    ) -> mssql_tds::core::TdsResult<TdsClient> {
         let provider = TdsConnectionProvider {};
         if let Ok(ds) = std::env::var("MARS_LIVE_DATASOURCE") {
             let mut ctx = ClientContext::default();
@@ -47,11 +54,13 @@ mod mars_live_tests {
                 server_certificate: None,
             };
             ctx.mars_enabled = true;
+            configure(&mut ctx);
             return provider.create_client(ctx, &ds, None).await;
         }
         let mut ctx = create_context();
         ctx.mars_enabled = true;
         ctx.encryption_options.mode = encryption_mode;
+        configure(&mut ctx);
         provider
             .create_client(ctx, &build_tcp_datasource(), None)
             .await
@@ -370,6 +379,43 @@ mod mars_live_tests {
 
         drop((r1, r2, next));
         client.close_connection().await?;
+        Ok(())
+    }
+
+    /// SQL Server restores the session a recovery login describes. After a reset
+    /// of a connection that broke while idle, that is only the initial session
+    /// state, so the recovered session is back in the login database; without
+    /// the reset it is back in the dead session's database.
+    #[tokio::test]
+    async fn live_mars_reset_of_a_broken_idle_connection_is_satisfied_by_recovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for reset in [false, true] {
+            let mut client = connect_mars_with(EncryptionSetting::On, |ctx| {
+                ctx.connect_retry_count = 1;
+                ctx.connect_retry_interval = 0;
+            })
+            .await?;
+            assert!(client.is_session_recovery_enabled());
+            client.execute("USE tempdb".to_string(), ()).await?;
+            client.close_query().await?;
+            client.abort_mars_transport();
+            assert!(client.mars_awaits_recovery());
+            if reset {
+                client.try_prepare_reset_connection(false)?;
+            }
+
+            let (mut probe, _) = client
+                .execute_request("SELECT DB_NAME()".to_string(), ())
+                .await?;
+            let database = expect_str(&probe.next_row().await?.unwrap(), 0);
+            probe.close_query().await?;
+            assert_eq!(database, if reset { "master" } else { "tempdb" });
+            assert_eq!(client.connection_recovery_count(), 1);
+            assert!(!client.reset_pending());
+
+            drop(probe);
+            client.close_connection().await?;
+        }
         Ok(())
     }
 

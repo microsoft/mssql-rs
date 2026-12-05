@@ -2031,7 +2031,7 @@ mod tests {
             };
             ctx.mars_enabled = true;
             let datasource = format!("tcp:{},{}", addr.ip(), addr.port());
-            let client = TdsConnectionProvider {}
+            let mut client = TdsConnectionProvider {}
                 .create_client(ctx, &datasource, None)
                 .await
                 .unwrap();

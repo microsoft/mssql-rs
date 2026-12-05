@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use mssql_mock_tds::{
-    ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SmpMockConfig, SqlDataType,
+    ATTENTION_DELAY_KEY, ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row,
+    SmpMockConfig, SqlDataType,
 };
 use mssql_rs::{
     AuthMethod, Client, Config, EncryptionLevel, RecyclingMethod, TdsManager,
@@ -203,6 +204,114 @@ async fn mars_deadpool_reset_and_ping_recycling() {
         assert!(smp.mars_negotiated);
         assert_eq!(smp.reset_connection_count, 1);
     }
+
+    tx.send(()).expect("shutdown mock server");
+    handle
+        .await
+        .expect("join mock server")
+        .expect("mock server exited cleanly");
+}
+
+/// A borrower that drops a request mid-result leaves its session settling in
+/// the background (ATTENTION, then a delayed DONE_ATTN). Both recycling methods
+/// wait for that and keep the connection rather than discarding it.
+#[tokio::test]
+async fn mars_pool_keeps_a_connection_whose_dropped_request_is_settling() {
+    for (method, label) in [
+        (RecyclingMethod::Reset, "reset"),
+        (RecyclingMethod::Ping, "ping"),
+    ] {
+        let server = MockTdsServer::new("127.0.0.1:0")
+            .await
+            .expect("bind mock server")
+            .with_smp_config(SmpMockConfig::default());
+        let addr = server.local_addr();
+        let store = server.connection_store();
+        {
+            let registry = server.query_registry();
+            let mut reg = registry.lock().await;
+            let values: Vec<i32> = (0..100_000).collect();
+            reg.register("SELECT BIG", int_rows("v", &values));
+            reg.register("SELECT 1", int_rows("v", &[1]));
+            reg.register(
+                "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                QueryResponse::new(vec![], vec![]),
+            );
+            reg.register(
+                ATTENTION_DELAY_KEY,
+                QueryResponse::select_one().with_delay(Duration::from_millis(500)),
+            );
+        }
+        let (tx, rx) = oneshot::channel();
+        let handle = tokio::spawn(async move { server.run_with_shutdown(rx).await });
+
+        let manager = TdsManager::new(mars_config(addr)).with_recycling_method(method);
+        let pool = mssql_rs::Pool::builder(manager)
+            .max_size(1)
+            .build()
+            .expect("build pool");
+        {
+            let conn = Box::pin(pool.get()).await.expect("checkout 1");
+            let mut req = conn.request().expect("request 1");
+            let mut rows = req.simple_query_streamed("SELECT BIG");
+            rows.next().await.expect("row").expect("fetch");
+        }
+        {
+            let conn = Box::pin(pool.get()).await.expect("checkout 2");
+            let mut req = conn.request().expect("request 2");
+            let rows = req
+                .simple_query("SELECT 1")
+                .await
+                .expect("query 2")
+                .into_first_result();
+            assert_eq!(rows.len(), 1, "{label}");
+        }
+        drop(pool);
+        assert_eq!(store.lock().await.count(), 1, "{label}: connection kept");
+
+        tx.send(()).expect("shutdown mock server");
+        handle
+            .await
+            .expect("join mock server")
+            .expect("mock server exited cleanly");
+    }
+}
+
+/// Only this client can finish a stream it dropped between rows, so ping
+/// reports it at once instead of waiting for the connection to become idle.
+#[tokio::test]
+async fn mars_ping_reports_an_unfinished_stream_without_waiting() {
+    let server = MockTdsServer::new("127.0.0.1:0")
+        .await
+        .expect("bind mock server")
+        .with_smp_config(SmpMockConfig::default());
+    let addr = server.local_addr();
+    server
+        .query_registry()
+        .lock()
+        .await
+        .register("SELECT A", int_rows("a", &[1, 2, 3]));
+    let (tx, rx) = oneshot::channel();
+    let handle = tokio::spawn(async move { server.run_with_shutdown(rx).await });
+
+    let mut client = Client::connect(&mars_config(addr))
+        .await
+        .expect("MARS connect");
+    {
+        let mut rows = client.simple_query_streamed("SELECT A");
+        rows.next().await.expect("row").expect("fetch");
+    }
+    let pinged = tokio::time::timeout(Duration::from_secs(5), client.ping())
+        .await
+        .expect("ping returns without waiting");
+    assert!(
+        matches!(
+            &pinged,
+            Err(mssql_rs::Error::Tds(mssql_tds::error::Error::UsageError(_)))
+        ),
+        "{pinged:?}"
+    );
+    drop(client);
 
     tx.send(()).expect("shutdown mock server");
     handle

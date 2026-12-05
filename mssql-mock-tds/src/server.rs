@@ -536,7 +536,7 @@ impl ConnectionProcessor {
 
                 // Parse Login7 packet body (skip header) for authentication info
                 let packet_body = &packet_data[PACKET_HEADER_SIZE..];
-                let (auth_info, carries_session_state) = parse_login7(packet_body);
+                let (auth_info, recovery) = parse_login7(packet_body);
                 self.user_agent = auth_info.user_agent.clone();
 
                 // Log the server name sent by client (important for verifying redirection behavior)
@@ -556,7 +556,8 @@ impl ConnectionProcessor {
                 self.fedauth_workflow = auth_info.fedauth_workflow;
                 self.login_details = LoginDetails {
                     data_classification_requested: auth_info.data_classification_version,
-                    recovery_login: carries_session_state,
+                    recovery_login: recovery.carries_session_state,
+                    recovery_database: recovery.database,
                 };
 
                 // Check if redirection is configured
@@ -1000,6 +1001,9 @@ pub struct LoginDetails {
     pub data_classification_requested: Option<u8>,
     /// Whether Login7 carried session-recovery state, i.e. was a reconnect.
     pub recovery_login: bool,
+    /// Database a reconnect asked to return to, when it differs from the
+    /// initial one (`SessionRecoveryDataToBe`, MS-TDS 2.2.6.4 SESSIONRECOVERY).
+    pub recovery_database: Option<String>,
 }
 
 /// Snapshot of received authentication and request state.

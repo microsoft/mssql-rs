@@ -209,6 +209,9 @@ impl Client {
     /// session settings; the driver verifies the server's acknowledgement.
     /// Isolation is set explicitly because SQL Server reset does not restore it.
     ///
+    /// On a MARS connection the reset first waits for the sessions of dropped
+    /// [`Request`]s to settle; each settles within the driver's own bound.
+    ///
     /// Prepared statements created before this call become invalid and must be
     /// prepared again. The carrying batch produces no rows and replaces a
     /// separate ping, so normal recycling needs only one round trip.
@@ -228,6 +231,7 @@ impl Client {
         };
         reset.inner.close_query().await?;
         if reset.inner.is_mars_enabled() {
+            reset.inner.wait_for_mars_idle(None, None).await?;
             reset.inner.try_prepare_reset_connection(false)?;
         } else {
             reset.inner.prepare_reset_connection(false);
@@ -247,19 +251,21 @@ impl Client {
     /// SQL or consuming outstanding results. Success means the driver has not
     /// observed a failure, not that the server is currently responsive: a
     /// connection that silently failed while idle may fail on its next operation.
-    /// The async signature is retained for compatibility.
     ///
-    /// For MARS connections, this also verifies no active requests or cleanup
-    /// tasks remain and revokes any idle stale handles before pool reuse.
+    /// For MARS connections, this also waits for the sessions of dropped
+    /// [`Request`]s to settle, verifies no active requests or cleanup tasks
+    /// remain, and revokes any idle stale handles before pool reuse.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Tds`] containing
     /// [`ConnectionClosed`](mssql_tds::error::Error::ConnectionClosed) if the
     /// driver has marked the connection dead, or [`UsageError`](mssql_tds::error::Error::UsageError)
-    /// if a MARS connection still has active requests.
+    /// if a MARS connection still has active requests, including an unfinished
+    /// stream on this client.
     pub async fn ping(&mut self) -> Result<()> {
         self.ensure_usable()?;
+        self.inner.wait_for_mars_idle(None, None).await?;
         self.inner.try_revoke_if_idle().map_err(Error::Tds)
     }
 

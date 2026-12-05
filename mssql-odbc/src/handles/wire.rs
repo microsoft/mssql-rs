@@ -280,8 +280,9 @@ impl ConnectionWire {
 
     /// Claims the primary `TdsClient` exclusively for `SQL_ATTR_RESET_CONNECTION`.
     /// Under MARS, verifies no statement or connection sessions remain checked out
-    /// or reserved before handing out the primary `TdsClient` so
-    /// `prepare_reset_connection` observes `active_requests == 0`.
+    /// or reserved before handing out the primary `TdsClient`, so the only MARS
+    /// work left is a dropped session settling in the background, which the
+    /// reset waits for.
     pub(crate) fn claim_for_reset(&mut self) -> Result<WireLease, ClaimError> {
         if self.is_mars() {
             if let Some(&stmt) = self.mars_stmts.keys().next() {

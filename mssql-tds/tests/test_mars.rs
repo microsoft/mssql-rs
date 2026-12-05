@@ -643,6 +643,108 @@ async fn mock_mars_dirty_drop_settles_while_a_sibling_begins_a_transaction() {
     let _ = server_handle.await;
 }
 
+/// Starts a MARS mock whose `SELECT BIG` outruns the receive window, then drops a
+/// request after its first row, so its session settles in the background
+/// (ATTENTION, then a DONE_ATTN delayed by `attention_delay`).
+async fn mars_client_with_a_settling_request(
+    attention_delay: Duration,
+) -> (
+    TdsClient,
+    std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let values: Vec<i32> = (0..100_000).collect();
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT BIG", int_rows_response("v", &values));
+        reg.register("SELECT OK", int_rows_response("v", &[99]));
+        reg.register(
+            ATTENTION_DELAY_KEY,
+            QueryResponse::select_one().with_delay(attention_delay),
+        );
+    }
+    let client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    {
+        let mut leaky = client.create_request().unwrap();
+        assert_eq!(
+            leaky.execute("SELECT BIG".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        assert_eq!(expect_int(&leaky.next_row().await.unwrap().unwrap()), 0);
+    }
+    wait_for_smp_details(&store, |smp| {
+        smp.tds_packets.iter().any(|p| p.packet_type == 0x06)
+    })
+    .await;
+    assert_eq!(client.active_mars_request_count(), 1);
+    (client, store, shutdown_tx, server_handle)
+}
+
+/// A pool recycling a connection waits for a dropped request's session to
+/// settle instead of discarding the connection, and the wait ends with its
+/// caller's timeout.
+#[tokio::test]
+async fn mock_mars_reset_waits_for_a_dropped_requests_cleanup() {
+    let (mut client, store, shutdown_tx, server_handle) =
+        mars_client_with_a_settling_request(Duration::from_millis(1500)).await;
+    assert!(matches!(
+        client.try_prepare_reset_connection(false),
+        Err(Error::UsageError(_))
+    ));
+
+    let waited = client.wait_for_mars_idle(Some(1), None).await;
+    assert!(matches!(waited, Err(Error::TimeoutError(_))), "{waited:?}");
+    let cancel = CancelHandle::new();
+    cancel.cancel();
+    let waited = client.wait_for_mars_idle(None, Some(&cancel)).await;
+    assert!(
+        matches!(waited, Err(Error::OperationCancelledError(_))),
+        "{waited:?}"
+    );
+    assert_eq!(client.active_mars_request_count(), 1);
+
+    client.wait_for_mars_idle(None, None).await.unwrap();
+    assert_eq!(client.active_mars_request_count(), 0);
+    client.try_prepare_reset_connection(false).unwrap();
+    let (mut fresh, res) = client
+        .execute_request("SELECT OK".to_string(), ())
+        .await
+        .unwrap();
+    assert_eq!(res, StatementResult::Rows);
+    assert_eq!(expect_int(&fresh.next_row().await.unwrap().unwrap()), 99);
+    fresh.close_query().await.unwrap();
+    drop(fresh);
+    assert!(!client.is_connection_dead());
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    assert_eq!(reset_bits(&first_smp_details(&store).await), vec![0x08]);
+}
+
+/// Closing the connection lets a dropped request's session settle first, so
+/// the shutdown still ends the session with a FIN instead of cancelling the
+/// settlement and aborting the transport.
+#[tokio::test]
+async fn mock_mars_close_lets_a_settling_request_finish() {
+    let (mut client, store, shutdown_tx, server_handle) =
+        mars_client_with_a_settling_request(Duration::from_millis(300)).await;
+
+    client.close_connection().await.unwrap();
+    let smp = wait_for_smp_details(&store, |smp| smp.smp_fin_count >= 1).await;
+    assert_eq!(smp.opened_sids.len(), 1, "{smp:?}");
+    assert_eq!(smp.smp_fin_count, 1);
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 #[tokio::test]
 async fn mock_mars_interrupted_execute_closes_its_session() {
     let (addr, registry, store, shutdown_tx, server_handle) =
@@ -1680,6 +1782,130 @@ async fn mock_mars_recovery_follows_the_plain_reconnect_policy() {
         let _ = shutdown_tx.send(());
         let _ = server_handle.await;
     }
+}
+
+/// Resetting a connection that broke while idle, or one that breaks with a
+/// reset armed, keeps it: the recovery login is the reset. It asks to restore
+/// the initial session state rather than the dead session's (MS-TDS 2.2.6.4: a
+/// reset returns the session-state baseline to `InitSessionRecoveryData`), and
+/// no request carries the reset bit after it. The reset still revokes the
+/// handles of the borrower it recycles.
+#[tokio::test]
+async fn mock_mars_reset_of_a_broken_idle_connection_is_satisfied_by_recovery() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Reset {
+        None,
+        AfterBreak,
+        BeforeBreak,
+    }
+    for reset in [Reset::None, Reset::AfterBreak, Reset::BeforeBreak] {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        {
+            let mut reg = registry.lock().await;
+            reg.set_session_recovery(true);
+            reg.register("USE tempdb", int_rows_response("v", &[1]));
+            reg.set_database_change("USE tempdb", "tempdb");
+        }
+        let mut ctx = mars_context(addr);
+        ctx.connect_retry_count = 1;
+        ctx.connect_retry_interval = 0;
+        let mut client = connect_client(ctx, addr).await.expect("MARS connect");
+        client.execute("USE tempdb".to_string(), ()).await.unwrap();
+        client.close_query().await.unwrap();
+        assert_eq!(client.current_database(), "tempdb", "{reset:?}");
+        let mut stale = client.create_request().unwrap();
+
+        if reset == Reset::BeforeBreak {
+            client.try_prepare_reset_connection(false).unwrap();
+            assert_eq!(client.database(), "master");
+        }
+        client.abort_mars_transport();
+        assert!(client.mars_awaits_recovery(), "{reset:?}");
+        if reset == Reset::AfterBreak {
+            client.try_prepare_reset_connection(false).unwrap();
+            assert!(client.mars_awaits_recovery(), "{reset:?}");
+            assert_eq!(client.database(), "master");
+        }
+        if reset != Reset::None {
+            let revoked = stale.execute("SELECT 1".to_string(), ()).await;
+            assert!(matches!(revoked, Err(Error::UsageError(_))), "{revoked:?}");
+            assert!(client.mars_awaits_recovery(), "{reset:?}");
+        }
+
+        client.execute("SELECT 1".to_string(), ()).await.unwrap();
+        client.close_query().await.unwrap();
+        assert!(!client.mars_awaits_recovery(), "{reset:?}");
+        assert!(!client.reset_pending(), "{reset:?}");
+        assert_eq!(client.connection_recovery_count(), 1, "{reset:?}");
+
+        let (recovery_database, recovered_resets) = {
+            let store = store.lock().await;
+            let mut recovered = store.all().keys().filter(|&&id| {
+                store
+                    .login_details(id)
+                    .is_some_and(|login| login.recovery_login)
+            });
+            let &id = recovered.next().expect("recovery login");
+            assert!(recovered.next().is_none(), "{reset:?}");
+            (
+                store.login_details(id).unwrap().recovery_database.clone(),
+                store.smp_details(id).unwrap().reset_connection_count,
+            )
+        };
+        let expected = (reset == Reset::None).then(|| "tempdb".to_string());
+        assert_eq!(recovery_database, expected, "{reset:?}");
+        assert_eq!(recovered_resets, 0, "{reset:?}");
+
+        drop(stale);
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+    }
+}
+
+/// A primary that takes the armed reset for a request failing before anything
+/// is sent hands the reset back to the connection, so a recovery that later
+/// satisfies the reset leaves none reported pending.
+#[tokio::test]
+async fn mock_mars_primary_hands_back_a_reset_it_never_sent() {
+    use mssql_tds::datatypes::sqltypes::SqlType;
+    use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
+
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry.lock().await.set_session_recovery(true);
+    let mut ctx = mars_context(addr);
+    ctx.connect_retry_count = 1;
+    ctx.connect_retry_interval = 0;
+    let mut client = connect_client(ctx, addr).await.expect("MARS connect");
+    client.try_prepare_reset_connection(false).unwrap();
+
+    // Past the one-byte name bound, so validation rejects it before any byte is written.
+    let overlong_name = RpcParameter::new(
+        Some(format!("@{}", "p".repeat(300))),
+        StatusFlags::NONE,
+        SqlType::Int(Some(1)),
+    );
+    let failed = client
+        .execute_sp_executesql("SELECT 1".to_string(), vec![overlong_name], ())
+        .await;
+    assert!(matches!(failed, Err(Error::UsageError(_))), "{failed:?}");
+    assert_eq!(client.active_mars_request_count(), 1, "admitted as carrier");
+    client.close_query().await.unwrap();
+    assert_eq!(client.active_mars_request_count(), 0);
+    assert!(client.reset_pending());
+
+    client.abort_mars_transport();
+    assert!(client.mars_awaits_recovery());
+    client.execute("SELECT 1".to_string(), ()).await.unwrap();
+    client.close_query().await.unwrap();
+    assert_eq!(client.connection_recovery_count(), 1);
+    assert!(!client.reset_pending());
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
 }
 
 #[tokio::test]

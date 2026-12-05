@@ -253,12 +253,43 @@ pub fn parse_login7_auth(packet_data: &[u8]) -> Login7AuthInfo {
     parse_login7(packet_data).0
 }
 
-/// [`parse_login7_auth`], plus whether the session-recovery feature carried
-/// session state, which only a reconnect does. Kept out of [`Login7AuthInfo`]
-/// so that published struct keeps its shape.
-pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
+/// What a Login7 SESSIONRECOVERY feature asked the server to restore. Kept out
+/// of [`Login7AuthInfo`] so that published struct keeps its shape.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct SessionRecoveryRequest {
+    /// The feature carried session state, which only a reconnect does.
+    pub(crate) carries_session_state: bool,
+    /// `RecoveryDatabase` of `SessionRecoveryDataToBe`, absent when it keeps
+    /// the initial database.
+    pub(crate) database: Option<String>,
+}
+
+/// The `RecoveryDatabase` of `SessionRecoveryDataToBe`, which follows
+/// `InitSessionRecoveryData` (MS-TDS 2.2.6.4 SESSIONRECOVERY). Each block starts
+/// with a DWORD `Length` that excludes itself, and a database equal to the
+/// initial one is sent with length 0.
+fn replayed_recovery_database(feature_data: &[u8]) -> Option<String> {
+    let initial_len = u32::from_le_bytes(*feature_data.first_chunk::<4>()?) as usize;
+    let replayed = feature_data.get(initial_len.checked_add(8)?..)?;
+    let chars = usize::from(*replayed.first()?);
+    if chars == 0 {
+        return None;
+    }
+    let units: Vec<u16> = replayed
+        .get(1..1 + chars * 2)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+/// [`parse_login7_auth`], plus what the session-recovery feature asked to
+/// restore.
+pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, SessionRecoveryRequest) {
     let mut auth_info = Login7AuthInfo::default();
-    let mut carries_session_state = false;
+    let mut recovery = SessionRecoveryRequest::default();
 
     // Login7 packet structure (offsets from start of Login7 body after TDS header):
     // - 4 bytes: Length (offset 0)
@@ -283,7 +314,7 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
 
     if data.len() < 56 {
         debug!("Login7 packet too short for server name parsing");
-        return (auth_info, false);
+        return (auth_info, recovery);
     }
 
     // Parse ServerName from offset table
@@ -321,7 +352,7 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
 
     if !has_feature_ext {
         debug!("Login7 does not have feature extension");
-        return (auth_info, false);
+        return (auth_info, recovery);
     }
 
     // The FeatureExt entry in the Login7 offset table is at bytes 56-59
@@ -330,7 +361,7 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
     // That DWORD is the actual offset to the feature extension list.
     if data.len() < 60 {
         debug!("Login7 packet too short for FeatureExt offset table entry");
-        return (auth_info, false);
+        return (auth_info, recovery);
     }
 
     let feat_ext_ptr_offset = u16::from_le_bytes([data[56], data[57]]) as usize;
@@ -342,7 +373,7 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
             feat_ext_ptr_offset,
             data.len()
         );
-        return (auth_info, false);
+        return (auth_info, recovery);
     }
 
     let feature_ext_offset = u32::from_le_bytes([
@@ -363,7 +394,7 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
             feature_ext_offset,
             data.len()
         );
-        return (auth_info, false);
+        return (auth_info, recovery);
     }
 
     // Parse feature extension entries starting at feature_ext_offset
@@ -417,7 +448,10 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
         } else if feature_id == FEATURE_EXT_DATA_CLASSIFICATION && feat_len >= 1 {
             auth_info.data_classification_version = data.get(i + 5).copied();
         } else if feature_id == FEATURE_EXT_SESSION_RECOVERY {
-            carries_session_state = feat_len > 0;
+            recovery.carries_session_state = feat_len > 0;
+            recovery.database = data
+                .get(i + 5..i + 5 + feat_len)
+                .and_then(replayed_recovery_database);
         } else if feature_id == FEATURE_EXT_USER_AGENT && i + 5 + feat_len <= data.len() {
             let feat_data = &data[i + 5..i + 5 + feat_len];
             if feat_data.len().is_multiple_of(2) {
@@ -443,7 +477,7 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
         i += 5 + feat_len;
     }
 
-    (auth_info, carries_session_state)
+    (auth_info, recovery)
 }
 
 /// Parses the `MARS` (`0x04`) option from a client PRELOGIN packet body (`MS-TDS 2.2.6.5`).
@@ -1983,6 +2017,50 @@ mod tests {
             build_feature_ext_ack_data_classification(2).as_ref(),
             [0xAE, 0x09, 2, 0, 0, 0, 2, 1, 0xFF]
         );
+    }
+
+    /// Each `SessionRecoveryData` block is `Length` (excluding itself),
+    /// `RecoveryDatabase`, `RecoveryCollation`, `RecoveryLanguage`, then state;
+    /// a database kept from the initial block has length 0 (MS-TDS 2.2.6.4).
+    #[test]
+    fn test_parse_login7_session_recovery_database() {
+        fn login(feature_data: &[u8]) -> BytesMut {
+            let mut payload = BytesMut::zeroed(64);
+            payload[27] = 0x10; // OptionFlags3 (FeatureExt bit)
+            payload[56] = 60; // FeatureExt table entry -> offset 60
+            payload[60..64].copy_from_slice(&64u32.to_le_bytes());
+            payload.put_u8(FEATURE_EXT_SESSION_RECOVERY);
+            payload.put_u32_le(feature_data.len() as u32);
+            payload.put_slice(feature_data);
+            payload.put_u8(FEATURE_EXT_TERMINATOR);
+            payload
+        }
+        fn block(database: &str) -> Vec<u8> {
+            let units: Vec<u8> = database.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut content = vec![(units.len() / 2) as u8];
+            content.extend(units);
+            content.extend([0, 0]); // empty collation and language, no state
+            let mut block = (content.len() as u32).to_le_bytes().to_vec();
+            block.extend(content);
+            block
+        }
+        let moved = [block("master"), block("tempdb")].concat();
+        let kept = [block("master"), block("")].concat();
+
+        let cases = [
+            (moved.as_slice(), true, Some("tempdb")),
+            (kept.as_slice(), true, None),
+            (&[][..], false, None),
+        ];
+        for (feature_data, carries_session_state, database) in cases {
+            assert_eq!(
+                parse_login7(&login(feature_data)).1,
+                SessionRecoveryRequest {
+                    carries_session_state,
+                    database: database.map(str::to_string),
+                }
+            );
+        }
     }
 
     /// Each set gets its own classification bytes, and every DONE but the

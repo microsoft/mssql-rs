@@ -1318,12 +1318,66 @@ impl TdsClient {
     /// Arms `RESETCONNECTION` (or `RESETCONNECTIONSKIPTRAN`) on a MARS connection
     /// after atomically verifying no active requests or dirty-drop cleanup tasks
     /// remain, and revoking all idle [`TdsRequest`] handles.
-    pub fn try_prepare_reset_connection(&self, preserve_transaction: bool) -> TdsResult<()> {
-        let mars = self.mars.as_ref().ok_or_else(|| {
+    ///
+    /// On a connection that broke while idle it succeeds without arming anything:
+    /// the next request's recovery login restores only the initial session state,
+    /// which is what the reset would have left.
+    ///
+    /// # Errors
+    /// [`UsageError`](crate::error::Error::UsageError) without MARS, while a
+    /// request, a dropped request's cleanup, another reset, or a recovery is in
+    /// progress (see [`wait_for_mars_idle`](Self::wait_for_mars_idle));
+    /// [`ConnectionClosed`](crate::error::Error::ConnectionClosed) once the
+    /// connection is closed or broken beyond recovery.
+    pub fn try_prepare_reset_connection(&mut self, preserve_transaction: bool) -> TdsResult<()> {
+        let mars = self.mars.clone().ok_or_else(|| {
             UsageError("try_prepare_reset_connection requires a MARS-enabled connection".into())
         })?;
         mars.try_prepare_reset(preserve_transaction)?;
+        if !preserve_transaction {
+            self.execution_context.set_transaction_descriptor(0);
+        }
+        mars.sync_env_into_settings(&mut self.negotiated_settings);
         Ok(())
+    }
+
+    /// Waits until no other MARS request or dropped request's cleanup is active,
+    /// so a pool can reset or recycle the connection instead of discarding it
+    /// while a dropped request's session settles in the background. Returns at
+    /// once without MARS or on a connection that broke while idle.
+    ///
+    /// # Errors
+    /// [`UsageError`](crate::error::Error::UsageError) at once if this client's
+    /// own command is unfinished, since only this client can finish it;
+    /// [`TimeoutError`](crate::error::Error::TimeoutError) or
+    /// [`OperationCancelledError`](crate::error::Error::OperationCancelledError)
+    /// when `timeout_sec` (`None` or `0` waits indefinitely) or `cancel` ends
+    /// the wait; [`ConnectionClosed`](crate::error::Error::ConnectionClosed) once
+    /// the connection is closed or broken beyond recovery.
+    pub async fn wait_for_mars_idle(
+        &self,
+        timeout_sec: Option<u32>,
+        cancel: Option<&CancelHandle>,
+    ) -> TdsResult<()> {
+        let Some(mars) = &self.mars else {
+            return Ok(());
+        };
+        if self
+            .mars_state
+            .as_ref()
+            .is_some_and(|state| state.is_child_session || state.primary_token.is_some())
+        {
+            return Err(UsageError(
+                "Cannot wait for the MARS connection to become idle while this client's own \
+                 command is unfinished; drain or close it first"
+                    .into(),
+            ));
+        }
+        mars.wait_until_idle(
+            crate::connection::mars::command_deadline(timeout_sec),
+            cancel,
+        )
+        .await
     }
 
     /// Atomically verifies no active requests or dirty-drop cleanup tasks remain
@@ -1719,6 +1773,9 @@ impl TdsClient {
                     guard.mark_acknowledged();
                 }
                 drop(guard);
+                // The shared reset phase owns the reset from here: re-armed for
+                // whichever request is next, acknowledged, or the connection retired.
+                self.reset_state = ResetAckState::Idle;
             }
             state.reset_acked = false;
         }
@@ -2787,16 +2844,11 @@ impl TdsClient {
     /// consumer issuing any particular request after arming.
     pub fn prepare_reset_connection(&mut self, preserve_transaction: bool) {
         if let Some(mars) = self.mars.clone() {
-            if let Err(err) = mars.try_prepare_reset(preserve_transaction) {
+            if let Err(err) = self.try_prepare_reset_connection(preserve_transaction) {
                 warn!(%err, "prepare_reset_connection called on non-quiescent MARS connection; retiring connection");
                 mars.mark_unrecoverable();
                 self.transport.mark_known_dead();
-                return;
             }
-            if !preserve_transaction {
-                self.execution_context.set_transaction_descriptor(0);
-            }
-            mars.sync_env_into_settings(&mut self.negotiated_settings);
             return;
         }
         let mode = match preserve_transaction {

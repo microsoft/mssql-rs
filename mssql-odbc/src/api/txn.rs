@@ -589,6 +589,12 @@ pub(super) fn set_autocommit(dbc: &DbcHandle, value: u64) -> SqlReturn {
 /// (MS-TDS 2.2.3.1.2), and the server resets the session before executing the
 /// request that carries it.
 ///
+/// Under MARS the engine arms the reset only on an idle connection. A statement
+/// session dropped mid-response may still be settling in the background, so the
+/// reset waits for it within `SQL_ATTR_CONNECTION_TIMEOUT`. A reset that cannot
+/// be armed marks the connection dead and fails, so the pool discards it rather
+/// than handing out a session that was never reset.
+///
 /// The two properties that would otherwise be lost to deferral are kept without
 /// the round trip:
 /// - **No stale client-side state.** `prepare_reset_connection` drops the
@@ -694,7 +700,7 @@ pub(super) fn reset_connection(dbc: &DbcHandle, value: u64) -> SqlReturn {
     // reset to discard it. This also makes a rollback failure observable here,
     // so the pool discards the connection rather than reusing an uncertain
     // session. The ODBC flag can be stale, hence the descriptor guard.
-    let result = if started && client.has_active_transaction() {
+    let rollback = if started && client.has_active_transaction() {
         debug!("{OP}: rolling back live local transaction before reset");
         match ConnectionTimeout::new(dbc) {
             Ok(timeout) => dbc
@@ -705,26 +711,44 @@ pub(super) fn reset_connection(dbc: &DbcHandle, value: u64) -> SqlReturn {
     } else {
         Ok(())
     };
+    let transaction_ended = rollback.is_ok();
 
     // Arm the reset. This costs no I/O: the bit rides the next request, and the
     // session-bound caches are dropped here so nothing stale can be used before
-    // then.
-    if result.is_ok() {
-        client.prepare_reset_connection(false);
-    }
+    // then. Under MARS the engine refuses to arm while anything else is active,
+    // and the claim above has already excluded every statement and connection
+    // lease, so all that can remain is a dropped statement's session settling
+    // in the background (ATTENTION, then DONE_ATTN). That settles on its own,
+    // so wait for it within the connection timeout rather than discarding the
+    // connection.
+    let result = rollback.and_then(|()| {
+        if client.is_mars_enabled() {
+            dbc.runtime
+                .block_on(client.wait_for_mars_idle(Some(dbc.connection_timeout()), None))?;
+            client.try_prepare_reset_connection(false)
+        } else {
+            client.prepare_reset_connection(false);
+            Ok(())
+        }
+    });
 
-    // A failed rollback leaves the session in an unknown state; poison the
-    // client so a subsequent SQL_ATTR_CONNECTION_DEAD read reports it dead and
-    // the pool discards it, then restore it so SQLDisconnect can still tear it
-    // down.
+    // A failed rollback or reset leaves the session in an unknown state; poison
+    // the client so a subsequent SQL_ATTR_CONNECTION_DEAD read reports it dead
+    // and the pool discards it, then restore it so SQLDisconnect can still tear
+    // it down.
     if result.is_err() {
         client.mark_connection_dead();
     }
     release_dbc_client_and_publish(dbc, client, OP, |state| {
         if let Err(e) = result {
-            // The rollback failed, so the reset was never armed and the server may
-            // still hold the transaction. Leave `local_tran_started` alone: claiming
-            // no transaction is open would be a lie the next operation acts on.
+            // After a failed rollback the server may still hold the transaction,
+            // so `local_tran_started` stays: claiming no transaction is open
+            // would be a lie the next operation acts on. Once the rollback stage
+            // passed, the transaction is known to have ended, and leaving the
+            // flag would make SQLDisconnect refuse to tear down a dead connection.
+            if transaction_ended {
+                state.local_tran_started = false;
+            }
             error!(%e, "{OP}: connection reset failed");
             post_tds_error(state, &e, SQLSTATE_08S01);
             return SQL_ERROR;
@@ -1330,8 +1354,8 @@ mod tests {
     use super::*;
     use crate::api::odbc_types::{
         SQL_ATTR_AUTOCOMMIT, SQL_ATTR_CONNECTION_DEAD, SQL_ATTR_CONNECTION_TIMEOUT,
-        SQL_ATTR_RESET_CONNECTION, SQL_ATTR_TXN_ISOLATION, SQL_CD_TRUE, SQL_COMMIT, SQL_HANDLE_DBC,
-        SQL_ROLLBACK, SqlInteger, SqlPointer,
+        SQL_ATTR_RESET_CONNECTION, SQL_ATTR_TXN_ISOLATION, SQL_CD_FALSE, SQL_CD_TRUE, SQL_COMMIT,
+        SQL_HANDLE_DBC, SQL_ROLLBACK, SqlInteger, SqlPointer,
     };
     use crate::test_support::{MockServer, TestHandles, connect_mock_server};
     use mssql_mock_tds::{ATTENTION_DELAY_KEY, QueryResponse, TM_ROLLBACK_DELAY_KEY};
@@ -1369,10 +1393,14 @@ mod tests {
     }
 
     fn connect_to_mock(h: &TestHandles, server: &MockServer) -> SqlReturn {
+        connect_to_mock_with(h, server, "")
+    }
+
+    fn connect_to_mock_with(h: &TestHandles, server: &MockServer, options: &str) -> SqlReturn {
         let address = server.local_addr();
         let connection_string = crate::test_support::cs(&format!(
             "Server=tcp:{},{};UID=sa;<PW>=unused-by-the-mock-server;\
-             Encrypt=No;TrustServerCertificate=Yes;ConnectRetryCount=0",
+             Encrypt=No;TrustServerCertificate=Yes;ConnectRetryCount=0{options}",
             address.ip(),
             address.port()
         ));
@@ -2868,6 +2896,121 @@ mod tests {
             dbc.inner.lock().unwrap().database_user_name.is_none(),
             "the next borrower must not inherit this session's principal"
         );
+    }
+
+    /// Connects `h` with MARS to a mock whose `SELECT BIG` outruns the receive
+    /// window, then drops a session after its first row, as releasing a
+    /// statement's lease mid-response does: the session settles in the
+    /// background (ATTENTION, then a DONE_ATTN delayed by `attention_delay`).
+    fn mars_dbc_with_a_settling_session(attention_delay: Duration) -> (TestHandles, MockServer) {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, Row, SqlDataType};
+        use mssql_tds::connection::tds_client::ResultSet;
+
+        let server = MockServer::start();
+        server.register_query(
+            "SELECT BIG",
+            QueryResponse::new(
+                vec![ColumnDefinition::new("v", SqlDataType::Int)],
+                (0..100_000)
+                    .map(|v| Row::new(vec![ColumnValue::Int(v)]))
+                    .collect(),
+            ),
+        );
+        server.register_query(
+            ATTENTION_DELAY_KEY,
+            QueryResponse::select_one().with_delay(attention_delay),
+        );
+        let h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mars = dbc.inner.lock().unwrap().wire.mars_handle().expect("MARS");
+        dbc.runtime.block_on(async {
+            let mut session = mars.acquire_session(true, None, None).await.unwrap();
+            session.execute("SELECT BIG".to_string(), ()).await.unwrap();
+            session.next_row().await.unwrap().expect("first row");
+        });
+        let state = dbc.inner.lock().unwrap();
+        assert_eq!(state.wire.client().unwrap().active_mars_request_count(), 1);
+        drop(state);
+        (h, server)
+    }
+
+    /// A MARS session dropped mid-response may still be settling when the pool
+    /// resets the connection: the reset waits for it rather than retiring a
+    /// healthy connection, and the next request carries the reset.
+    #[test]
+    fn reset_connection_waits_for_a_settling_mars_session() {
+        let (h, server) = mars_dbc_with_a_settling_session(Duration::from_millis(500));
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+
+        assert_eq!(reset_connection(dbc, 1), SQL_SUCCESS);
+        {
+            let state = dbc.inner.lock().unwrap();
+            assert!(state.diag_records().is_empty());
+            let client = state.wire.client().unwrap();
+            assert!(!client.is_connection_dead());
+            assert!(client.reset_pending());
+        }
+        assert_eq!(get_attr(&h, SQL_ATTR_CONNECTION_DEAD), SQL_CD_FALSE);
+        let sql: Vec<u16> = "SELECT 1".encode_utf16().collect();
+        assert_eq!(SQL_SUCCESS, unsafe {
+            crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len().try_into().unwrap())
+        });
+        server.wait_for_mars_resets(1);
+    }
+
+    /// A MARS connection that broke beyond recovery cannot be reset: the reset
+    /// reports the broken link instead of claiming success.
+    #[test]
+    fn reset_connection_reports_a_broken_mars_connection() {
+        let server = MockServer::start();
+        let h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        dbc.inner
+            .lock()
+            .unwrap()
+            .wire
+            .client()
+            .unwrap()
+            .abort_mars_transport();
+
+        assert_eq!(reset_connection(dbc, 1), SQL_ERROR);
+        let state = dbc.inner.lock().unwrap();
+        assert_eq!(state.diag_records()[0].sql_state, *b"08S01");
+        assert!(state.wire.client().is_some(), "restored for teardown");
+        drop(state);
+        assert_eq!(get_attr(&h, SQL_ATTR_CONNECTION_DEAD), SQL_CD_TRUE);
+        assert_eq!(unsafe { crate::api::SQLDisconnect(h.dbc) }, SQL_SUCCESS);
+    }
+
+    /// A MARS reset that runs out of connection timeout waiting for a settling
+    /// session fails and discards the connection. Its transaction stage passed,
+    /// so no transaction is left recorded to block SQLDisconnect.
+    #[test]
+    fn failed_mars_reset_leaves_the_connection_disconnectable() {
+        let (h, _server) = mars_dbc_with_a_settling_session(Duration::from_secs(3));
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert_eq!(set_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT, 1), SQL_SUCCESS);
+        // Stale: the server has no transaction, so the rollback stage passes.
+        dbc.inner.lock().unwrap().local_tran_started = true;
+
+        let started = Instant::now();
+        assert_eq!(reset_connection(dbc, 1), SQL_ERROR);
+        assert!(started.elapsed() < Duration::from_millis(2500));
+        {
+            let state = dbc.inner.lock().unwrap();
+            assert_eq!(state.diag_records()[0].sql_state, *b"HYT00");
+            assert!(!state.local_tran_started);
+        }
+        assert_eq!(get_attr(&h, SQL_ATTR_CONNECTION_DEAD), SQL_CD_TRUE);
+        assert_eq!(unsafe { crate::api::SQLDisconnect(h.dbc) }, SQL_SUCCESS);
     }
 
     #[test]

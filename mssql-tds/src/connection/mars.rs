@@ -120,7 +120,8 @@ pub(crate) enum ConnectionLifecycleState {
         generation: u64,
     },
     /// Entered ONLY when a physical failure occurs while `active_requests == 0`,
-    /// `!has_active_transaction()`, `reset == Idle`, and session recovery is eligible.
+    /// `!has_active_transaction()`, no reset is in flight, and session recovery is
+    /// eligible. A reset of this state is satisfied by the recovery login.
     BrokenIdle { generation: u64 },
     /// Single caller rebuilding physical transport under `reconnect_mutex`.
     Recovering { generation: u64 },
@@ -721,6 +722,10 @@ impl MarsConnection {
     /// observes EOF/error: enters `BrokenIdle` ONLY if completely idle with no open
     /// transaction, no in-flight reset, and recovery negotiated/eligible; otherwise
     /// permanently enters `BrokenUnrecoverable`.
+    ///
+    /// An armed reset does not prevent recovery: no request carried it yet, its
+    /// client-side invalidation already happened, and the recovery login is
+    /// itself the reset (see [`Self::try_prepare_reset`]).
     pub(crate) fn on_physical_transport_failure(&self) {
         let has_active_txn = self
             .txn_state
@@ -746,7 +751,7 @@ impl MarsConnection {
             match *lc {
                 ConnectionLifecycleState::Live {
                     active_requests: 0,
-                    reset: ResetPhase::Idle,
+                    reset: ResetPhase::Idle | ResetPhase::Armed(_),
                     generation,
                 } if !has_active_txn && recovery_eligible => {
                     *lc = ConnectionLifecycleState::BrokenIdle { generation };
@@ -935,6 +940,16 @@ impl MarsConnection {
     /// Atomically verifies quiescence (`active_requests == 0`), revokes idle
     /// handles by bumping `generation`, clears session-bound caches and defaults,
     /// and arms `ResetPhase::Armed(mode)`.
+    ///
+    /// On a connection that broke while idle nothing is armed: the next request
+    /// recovers it, and a recovery login after these invalidations asks to restore
+    /// only the initial session state, which is what a reset leaves (MS-TDS 2.2.6.4
+    /// SESSIONRECOVERY: an acknowledged reset returns the session-state baseline to
+    /// `InitSessionRecoveryData`). The plain connection treats a reset pending
+    /// across a reconnect the same way.
+    ///
+    /// The lifecycle lock is held until the invalidations finish, so no admission
+    /// or recovery snapshot can see the new generation with the old session state.
     pub(crate) fn try_prepare_reset(&self, preserve_transaction: bool) -> TdsResult<u64> {
         let mode = if preserve_transaction {
             ResetConnectionMode::ResetSkipTran
@@ -942,38 +957,44 @@ impl MarsConnection {
             ResetConnectionMode::Reset
         };
 
-        let new_gen = {
-            let mut lc = self.lifecycle.lock();
-            match &mut *lc {
-                ConnectionLifecycleState::Live {
-                    active_requests,
-                    reset,
-                    generation,
-                } => {
-                    if *active_requests > 0 {
-                        return Err(Error::UsageError(format!(
-                            "Cannot prepare RESETCONNECTION on MARS connection while {} request(s) or cleanup task(s) are active",
-                            *active_requests
-                        )));
-                    }
-                    if matches!(reset, ResetPhase::InFlight(_)) {
-                        return Err(Error::UsageError(
-                            "Cannot prepare RESETCONNECTION while another reset is in flight"
-                                .to_string(),
-                        ));
-                    }
-                    *generation = generation.wrapping_add(1).max(1);
-                    *reset = ResetPhase::Armed(mode);
-                    *generation
+        let mut lc = self.lifecycle.lock();
+        let new_gen = match &mut *lc {
+            ConnectionLifecycleState::Live {
+                active_requests,
+                reset,
+                generation,
+            } => {
+                if *active_requests > 0 {
+                    return Err(Error::UsageError(format!(
+                        "Cannot prepare RESETCONNECTION on MARS connection while {} request(s) or cleanup task(s) are active",
+                        *active_requests
+                    )));
                 }
-                ConnectionLifecycleState::BrokenIdle { .. }
-                | ConnectionLifecycleState::Recovering { .. }
-                | ConnectionLifecycleState::BrokenUnrecoverable => {
-                    return Err(Error::ConnectionClosed(
-                        "Cannot prepare RESETCONNECTION on a closed or broken MARS connection"
+                if matches!(reset, ResetPhase::InFlight(_)) {
+                    return Err(Error::UsageError(
+                        "Cannot prepare RESETCONNECTION while another reset is in flight"
                             .to_string(),
                     ));
                 }
+                *generation = generation.wrapping_add(1).max(1);
+                *reset = ResetPhase::Armed(mode);
+                *generation
+            }
+            ConnectionLifecycleState::BrokenIdle { generation } => {
+                *generation = generation.wrapping_add(1).max(1);
+                *generation
+            }
+            ConnectionLifecycleState::Recovering { .. } => {
+                return Err(Error::UsageError(
+                    "Cannot prepare RESETCONNECTION while MARS connection recovery is in progress"
+                        .to_string(),
+                ));
+            }
+            ConnectionLifecycleState::BrokenUnrecoverable => {
+                return Err(Error::ConnectionClosed(
+                    "Cannot prepare RESETCONNECTION on a closed or broken MARS connection"
+                        .to_string(),
+                ));
             }
         };
 
@@ -998,8 +1019,56 @@ impl MarsConnection {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .restore_login_defaults();
+        drop(lc);
         self.reset_notify.notify_waiters();
         Ok(new_gen)
+    }
+
+    /// Waits until no request or dirty-drop cleanup is active and no reset is in
+    /// flight, or until the connection broke while idle.
+    ///
+    /// Both notifications are needed: the last request token wakes `idle_notify`,
+    /// but an in-flight reset settles, and a recovery ends, only on `reset_notify`.
+    pub(crate) async fn wait_until_idle(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        cancel: Option<&CancelHandle>,
+    ) -> TdsResult<()> {
+        loop {
+            let idle = self.idle_notify.notified();
+            let settled = self.reset_notify.notified();
+            tokio::pin!(idle, settled);
+            idle.as_mut().enable();
+            settled.as_mut().enable();
+            let state = *self.lifecycle.lock();
+            match state {
+                ConnectionLifecycleState::Live {
+                    active_requests: 0,
+                    reset: ResetPhase::Idle | ResetPhase::Armed(_),
+                    ..
+                }
+                | ConnectionLifecycleState::BrokenIdle { .. } => return Ok(()),
+                ConnectionLifecycleState::BrokenUnrecoverable => {
+                    return Err(Error::ConnectionClosed(
+                        "MARS connection is closed or broken".to_string(),
+                    ));
+                }
+                ConnectionLifecycleState::Live { .. }
+                | ConnectionLifecycleState::Recovering { .. } => {}
+            }
+            bounded_wait(
+                async {
+                    tokio::select! {
+                        () = idle => {}
+                        () = settled => {}
+                    }
+                },
+                deadline,
+                cancel,
+                "waiting for MARS requests to finish",
+            )
+            .await?;
+        }
     }
 
     /// Checks out a clean cached [`NetworkTransport`] from the 10-session pool,
@@ -1224,7 +1293,7 @@ impl MarsConnection {
                     .await?;
                 }
                 Step::NeedsRecovery(broken_gen) => {
-                    let new_gen = Box::pin(self.recover_from_broken_idle(
+                    let recovered = Box::pin(self.recover_from_broken_idle(
                         broken_gen,
                         deadline,
                         cancel_handle,
@@ -1232,7 +1301,9 @@ impl MarsConnection {
                     .await?;
                     // Atomically rebind ONLY the recovery initiator to the new generation
                     // while all other pre-reconnect handles stay at `broken_gen` and fail stale.
-                    if bound_gen.is_some() {
+                    if let Some(new_gen) = recovered
+                        && bound_gen.is_some()
+                    {
                         bound_gen = Some(new_gen);
                     }
                 }
@@ -1248,12 +1319,17 @@ impl MarsConnection {
     /// As on a plain connection, a recovery that fails, is cancelled, or is
     /// dropped leaves the connection for a later request to recover again; only
     /// a session that cannot be recovered retires it.
+    ///
+    /// Returns the new generation to the caller that recovered, or `None` when the
+    /// connection changed while it waited (another caller recovered it, or a reset
+    /// or recycle revoked `expected_gen`): the caller re-evaluates admission, so a
+    /// revoked handle fails stale instead of being rebound.
     async fn recover_from_broken_idle(
         self: &Arc<Self>,
         expected_gen: u64,
         deadline: Option<tokio::time::Instant>,
         cancel_handle: Option<&CancelHandle>,
-    ) -> TdsResult<u64> {
+    ) -> TdsResult<Option<u64>> {
         let _guard = bounded_wait(
             self.reconnect_mutex.lock(),
             deadline,
@@ -1271,9 +1347,8 @@ impl MarsConnection {
                 {
                     *lc = ConnectionLifecycleState::Recovering { generation };
                 }
-                ConnectionLifecycleState::Live { generation, .. } => {
-                    return Ok(generation);
-                }
+                ConnectionLifecycleState::Live { .. }
+                | ConnectionLifecycleState::BrokenIdle { .. } => return Ok(None),
                 _ => {
                     return Err(Error::ConnectionClosed(
                         "MARS connection is no longer recoverable".to_string(),
@@ -1416,7 +1491,7 @@ impl MarsConnection {
         recovering.settled = true;
         self.reset_notify.notify_waiters();
         info!(new_gen, "MARS idle session recovery succeeded");
-        Ok(new_gen)
+        Ok(Some(new_gen))
     }
 
     /// Logs in again under [`reconnect_with_policy`] and starts the new
@@ -1590,8 +1665,8 @@ impl MarsConnection {
         }
     }
 
-    /// Gracefully closes the physical MARS connection, cancelling/joining any
-    /// in-flight cleanup tasks, draining cached sessions, and shutting down `SmpDriver`.
+    /// Gracefully closes the physical MARS connection: lets in-flight dirty-drop
+    /// cleanup tasks settle, drains cached sessions, and shuts down `SmpDriver`.
     pub(crate) async fn close_graceful(&self) -> TdsResult<()> {
         {
             let mut rec = self
@@ -1607,7 +1682,9 @@ impl MarsConnection {
         self.reset_notify.notify_waiters();
         self.idle_notify.notify_waiters();
 
-        // Drain any background dirty-drop cleanup tasks bounded by DIRTY_DROP_SETTLEMENT_TIMEOUT.
+        // A cleanup is bounded by DIRTY_DROP_SETTLEMENT_TIMEOUT itself; joining it
+        // first lets its session end with a FIN. Aborting it instead would retire
+        // the connection and abort the transport before the shutdown below runs.
         let mut tasks = {
             let mut set = self
                 .cleanup_tasks
@@ -1616,11 +1693,14 @@ impl MarsConnection {
             std::mem::take(&mut *set)
         };
         if !tasks.is_empty() {
-            tasks.abort_all();
-            let _ = tokio::time::timeout(DIRTY_DROP_SETTLEMENT_TIMEOUT, async {
+            let settled = tokio::time::timeout(DIRTY_DROP_SETTLEMENT_TIMEOUT, async {
                 while tasks.join_next().await.is_some() {}
             })
             .await;
+            if settled.is_err() {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+            }
         }
 
         self.session_cache
@@ -3300,6 +3380,149 @@ mod tests {
 
         mars.mark_unrecoverable();
         assert_eq!(published(&mars), (0, true));
+    }
+
+    /// A live MARS connection eligible for idle recovery, and the peer end of its
+    /// transport, which must stay open for the connection to stay live.
+    fn recoverable_mars() -> (Arc<MarsConnection>, tokio::io::DuplexStream) {
+        let (client_stream, server_stream) = duplex(1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mut rec = RecoveryContext::new();
+        rec.session_recovery_negotiated = true;
+        rec.client_context = Some(Box::new(ClientContext {
+            connect_retry_count: 1,
+            ..Default::default()
+        }));
+        let mars = MarsConnection::new(
+            mux,
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            rec,
+        );
+        (mars, server_stream)
+    }
+
+    /// An admission that waited behind another caller's recovery re-evaluates the
+    /// connection it finds rather than being rebound to it, so a handle revoked
+    /// meanwhile (here by a reset of the broken connection, then possibly by
+    /// another caller's recovery) fails as revoked.
+    #[tokio::test]
+    async fn admission_waiting_for_recovery_is_not_rebound_by_another_caller() {
+        for recovered_elsewhere in [false, true] {
+            let (mars, _server) = recoverable_mars();
+            mars.on_physical_transport_failure();
+            let stale = mars.current_generation();
+            let recovering = mars.reconnect_mutex.lock().await;
+            let waiting = tokio::spawn({
+                let mars = Arc::clone(&mars);
+                async move {
+                    mars.admit_request(Some(stale), true, None, None)
+                        .await
+                        .map(|op| op.generation)
+                }
+            });
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!waiting.is_finished(), "parked behind the recovery");
+
+            mars.try_prepare_reset(false).unwrap();
+            if recovered_elsewhere {
+                *mars.lifecycle.lock() = ConnectionLifecycleState::Live {
+                    active_requests: 0,
+                    reset: ResetPhase::Idle,
+                    generation: stale + 2,
+                };
+            }
+            drop(recovering);
+            let admitted = waiting.await.unwrap();
+            assert!(
+                matches!(&admitted, Err(Error::UsageError(message)) if message.contains("revoked")),
+                "recovered elsewhere: {recovered_elsewhere}: {admitted:?}"
+            );
+        }
+    }
+
+    /// The idle wait wakes for every way a connection becomes idle, not only for
+    /// the last request token: a reset in flight settling after it, a recovery
+    /// ending, and the connection closing.
+    #[tokio::test]
+    async fn idle_wait_wakes_on_reset_settlement_recovery_end_and_close() {
+        async fn assert_parked(waiter: &tokio::task::JoinHandle<TdsResult<()>>) {
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !waiter.is_finished(),
+                "returned before the connection was idle"
+            );
+        }
+        fn wait(mars: &Arc<MarsConnection>) -> tokio::task::JoinHandle<TdsResult<()>> {
+            let mars = Arc::clone(mars);
+            tokio::spawn(async move { mars.wait_until_idle(None, None).await })
+        }
+        let finished = |waiter| tokio::time::timeout(Duration::from_secs(5), waiter);
+
+        let (mars, _server) = recoverable_mars();
+        mars.try_prepare_reset(false).unwrap();
+        let AdmittedMarsOp {
+            token, reset_guard, ..
+        } = mars.admit_request(None, true, None, None).await.unwrap();
+        let mut carrier = reset_guard.expect("carries the armed reset");
+        drop(token);
+        let waiter = wait(&mars);
+        assert_parked(&waiter).await;
+        carrier.mark_acknowledged();
+        finished(waiter).await.unwrap().unwrap().unwrap();
+
+        mars.on_physical_transport_failure();
+        let generation = mars.current_generation();
+        *mars.lifecycle.lock() = ConnectionLifecycleState::Recovering { generation };
+        let recovering = RecoveringGuard {
+            mars: &mars,
+            generation,
+            settled: false,
+        };
+        let waiter = wait(&mars);
+        assert_parked(&waiter).await;
+        drop(recovering);
+        finished(waiter).await.unwrap().unwrap().unwrap();
+
+        let (mars, _server) = recoverable_mars();
+        let active = mars.admit_request(None, true, None, None).await.unwrap();
+        let waiter = wait(&mars);
+        assert_parked(&waiter).await;
+        mars.mark_unrecoverable();
+        let closed = finished(waiter).await.unwrap().unwrap();
+        assert!(
+            matches!(closed, Err(Error::ConnectionClosed(_))),
+            "{closed:?}"
+        );
+        drop(active);
+    }
+
+    /// A reset publishes its generation only after invalidating the session state,
+    /// so no admission or recovery snapshot pairs the new generation with the
+    /// state the reset discards.
+    #[tokio::test]
+    async fn reset_publishes_its_generation_after_its_invalidations() {
+        for broken in [false, true] {
+            let (mars, _server) = recoverable_mars();
+            if broken {
+                mars.on_physical_transport_failure();
+            }
+            let before = mars.current_generation();
+            let env = mars.shared_env.lock().unwrap();
+            let resetting = std::thread::spawn({
+                let mars = Arc::clone(&mars);
+                move || mars.try_prepare_reset(false)
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(mars.current_generation(), before, "broken: {broken}");
+            drop(env);
+            assert_eq!(resetting.join().unwrap().unwrap(), before + 1);
+            assert_eq!(mars.current_generation(), before + 1);
+        }
     }
 
     /// A dropped session client's settings serve the next client of the same
