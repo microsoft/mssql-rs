@@ -188,6 +188,10 @@ pub struct SmpMockConfig {
     pub stall_ack_release_after: Option<std::time::Duration>,
     /// Optional SID on which server sends `FIN` immediately after sending its response.
     pub server_fin_after_response_on_sid: Option<u16>,
+    /// Ends every response with a payload-free end-of-message packet, the final
+    /// DONE arriving in a packet without EOM, as a server whose last token fills
+    /// a packet can send it.
+    pub empty_eom_after_response: bool,
 }
 
 impl Default for SmpMockConfig {
@@ -202,6 +206,7 @@ impl Default for SmpMockConfig {
             stall_ack_on_sid: None,
             stall_ack_release_after: None,
             server_fin_after_response_on_sid: None,
+            empty_eom_after_response: false,
         }
     }
 }
@@ -215,6 +220,13 @@ pub struct SmpConnectionDetails {
     pub smp_syn_count: u64,
     /// Total SMP `FIN` packets received from the client on this connection.
     pub smp_fin_count: u64,
+    /// SIDs the client sent `FIN` on, in arrival order.
+    pub fin_sids: Vec<u16>,
+    /// SIDs the client sent `FIN` on while a request there was still active: a
+    /// partial message, a response being produced, or output not yet sent. SQL
+    /// Server puts the session in the kill state then, and the connection's next
+    /// request fails with Msg 596 (spec-ambiguities.md, MC-SMP 3.1.4.4).
+    pub fins_on_active_requests: Vec<u16>,
     /// SIDs opened on this connection, in arrival order.
     pub opened_sids: Vec<u16>,
     /// Count of requests carrying `RESETCONNECTION` or `RESETCONNECTIONSKIPTRAN`.
@@ -317,8 +329,25 @@ impl ServerSmpSession {
             if pkt_len < PACKET_HEADER_SIZE || pos + pkt_len > response.len() {
                 break;
             }
-            self.pending_sends
-                .push_back(Bytes::copy_from_slice(&response[pos..pos + pkt_len]));
+            let mut packet = BytesMut::from(&response[pos..pos + pkt_len]);
+            let ends_message = packet[1] & 0x01 != 0;
+            if ends_message && config.empty_eom_after_response {
+                packet[1] &= !0x01;
+                let next_id = packet[6].wrapping_add(1);
+                self.pending_sends.push_back(packet.freeze());
+                self.pending_sends.push_back(Bytes::copy_from_slice(&[
+                    PacketType::TabularResult as u8,
+                    0x01,
+                    0x00,
+                    PACKET_HEADER_SIZE as u8,
+                    0x00,
+                    0x00,
+                    next_id,
+                    0x00,
+                ]));
+            } else {
+                self.pending_sends.push_back(packet.freeze());
+            }
             pos += pkt_len;
         }
         if pos < response.len() {
@@ -474,10 +503,17 @@ where
                                     header.sid
                                 )));
                             };
+                            let active = session.in_flight_task.is_some()
+                                || !session.pending_batch.is_empty()
+                                || !session.pending_sends.is_empty();
                             if let Some(abort) = session.in_flight_task.take() {
                                 abort.abort();
                             }
                             details.smp_fin_count += 1;
+                            details.fin_sids.push(header.sid);
+                            if active {
+                                details.fins_on_active_requests.push(header.sid);
+                            }
                             // MC-SMP 3.1.5.1.3: FIN in FIN SENT closes the session; FIN in
                             // ESTABLISHED moves to FIN RECEIVED, and closing from there
                             // sends our FIN (3.1.4.4).
@@ -1491,6 +1527,47 @@ mod tests {
         );
         assert_eq!(details.reset_connection_count, 1);
         assert!(details.protocol_violations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fin_while_a_request_is_active_is_recorded() {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        let batch = build_sql_batch_packet("SELECT 1");
+        // SID 0: its request completes before the FIN.
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, batch.len(), 1, 4),
+            &batch,
+        )
+        .await;
+        assert_eq!(
+            read_frame_within(&mut client_io).await.0.flags,
+            SmpFlags::Data
+        );
+        write_frame(&mut client_io, SmpHeader::fin(0, 1, 5), &[]).await;
+        assert_eq!(
+            read_frame_within(&mut client_io).await.0.flags,
+            SmpFlags::Fin
+        );
+        // SID 1: the server holds part of a message.
+        write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
+        let partial = tds_packet(0x01, 0x00, &[0; 8]);
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(1, partial.len(), 1, 4),
+            &partial,
+        )
+        .await;
+        write_frame(&mut client_io, SmpHeader::fin(1, 1, 4), &[]).await;
+        let (reply, _) = read_frame_within(&mut client_io).await;
+        assert_eq!((reply.flags, reply.sid), (SmpFlags::Fin, 1));
+
+        drop(client_io);
+        let (result, details) = server_task.await.unwrap();
+        result.unwrap();
+        assert_eq!(details.fin_sids, vec![0, 1]);
+        assert_eq!(details.fins_on_active_requests, vec![1]);
     }
 
     #[tokio::test]
