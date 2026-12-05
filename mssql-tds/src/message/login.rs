@@ -610,7 +610,11 @@ impl LoginResponseModel {
                     Ok(())
                 }
                 EnvChangeTokenSubType::CharacterSet => {
-                    self.change_properties.char_set = Some(string_change.new_value().clone());
+                    // An empty value is no character set, as after login
+                    // (`ExecutionContext::capture_change_property`).
+                    let char_set = string_change.new_value();
+                    self.change_properties.char_set =
+                        (!char_set.is_empty()).then(|| char_set.clone());
                     Ok(())
                 }
                 EnvChangeTokenSubType::DatabaseMirroringPartner => {
@@ -2871,6 +2875,14 @@ mod tests {
         );
         model.capture_change_property(token).unwrap();
         assert_eq!(model.change_properties.char_set.as_deref(), Some("iso_1"));
+
+        // An empty value is no character set, as it is after login.
+        let token = env_token(
+            EnvChangeTokenSubType::CharacterSet,
+            ("iso_1".to_string(), "".to_string()).into(),
+        );
+        model.capture_change_property(token).unwrap();
+        assert_eq!(model.change_properties.char_set, None);
     }
 
     #[test]

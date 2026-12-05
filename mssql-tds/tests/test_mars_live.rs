@@ -635,50 +635,64 @@ mod mars_live_tests {
         Ok(())
     }
 
+    /// Every client of a MARS connection shares its prepared handles, keyed by
+    /// statement ids the connection never issues twice, not even after a reset
+    /// forgets the handles: each statement, reused, runs its own SQL.
     #[tokio::test]
     async fn live_mars_concurrent_prepared_statements() -> Result<(), Box<dyn std::error::Error>> {
         let mut client = connect_mars(EncryptionSetting::On).await?;
         let mut r1 = client.create_request()?;
         let mut r2 = client.create_request()?;
+        let int = |name: &str, value: i32| {
+            vec![RpcParameter::new(
+                Some(name.to_string()),
+                StatusFlags::NONE,
+                SqlType::Int(Some(value)),
+            )]
+        };
 
         let mut stmt1 = PreparedStatement::new("SELECT @a + 1");
         let mut stmt2 = PreparedStatement::new("SELECT @b * 2");
         let mut orphan1 = None;
         let mut orphan2 = None;
 
-        r1.execute_prepared(
-            &mut stmt1,
-            vec![RpcParameter::new(
-                Some("@a".to_string()),
-                StatusFlags::NONE,
-                SqlType::Int(Some(10)),
-            )],
-            &mut orphan1,
-            (),
-        )
-        .await?;
-        r2.execute_prepared(
-            &mut stmt2,
-            vec![RpcParameter::new(
-                Some("@b".to_string()),
-                StatusFlags::NONE,
-                SqlType::Int(Some(21)),
-            )],
-            &mut orphan2,
-            (),
-        )
-        .await?;
-
-        assert_eq!(expect_int(&r1.next_row().await?.unwrap()), 11);
-        assert_eq!(expect_int(&r2.next_row().await?.unwrap()), 42);
-        r1.close_query().await?;
-        r2.close_query().await?;
-
-        if let Some(id) = stmt1.take_id() {
-            r1.unprepare(id, ()).await?;
+        // Prepared, then reused through their handles.
+        for (a, b) in [(10, 21), (5, 4)] {
+            r1.execute_prepared(&mut stmt1, int("@a", a), &mut orphan1, ())
+                .await?;
+            r2.execute_prepared(&mut stmt2, int("@b", b), &mut orphan2, ())
+                .await?;
+            assert_eq!(expect_int(&r1.next_row().await?.unwrap()), a + 1);
+            assert_eq!(expect_int(&r2.next_row().await?.unwrap()), b * 2);
+            r1.close_query().await?;
+            r2.close_query().await?;
         }
-        if let Some(id) = stmt2.take_id() {
-            r2.unprepare(id, ()).await?;
+
+        client.try_prepare_reset_connection(false)?;
+        let mut r3 = client.create_request()?;
+        // Carries the reset, so the statement prepared next comes after it.
+        r3.execute("SELECT 1".to_string(), ()).await?;
+        r3.close_query().await?;
+        assert!(!client.reset_pending());
+        let mut stmt3 = PreparedStatement::new("SELECT @c - 1");
+        let mut orphan3 = None;
+        r3.execute_prepared(&mut stmt3, int("@c", 7), &mut orphan3, ())
+            .await?;
+        assert_eq!(expect_int(&r3.next_row().await?.unwrap()), 6);
+        r3.close_query().await?;
+        r3.execute_prepared(&mut stmt1, int("@a", 1), &mut orphan1, ())
+            .await?;
+        assert_eq!(expect_int(&r3.next_row().await?.unwrap()), 2);
+        r3.close_query().await?;
+        r3.execute_prepared(&mut stmt2, int("@b", 3), &mut orphan2, ())
+            .await?;
+        assert_eq!(expect_int(&r3.next_row().await?.unwrap()), 6);
+        r3.close_query().await?;
+
+        for stmt in [&mut stmt1, &mut stmt2, &mut stmt3] {
+            if let Some(id) = stmt.take_id() {
+                r3.unprepare(id, ()).await?;
+            }
         }
 
         client.close_connection().await?;

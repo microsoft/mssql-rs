@@ -644,8 +644,6 @@ impl SharedEnvState {
 /// Connection-scoped prepared statement identity, handle map, and Always Encrypted caches.
 #[derive(Debug)]
 pub(crate) struct SharedPreparedState {
-    pub(crate) next_statement_id: AtomicU64,
-    pub(crate) prepared_generation: u64,
     pub(crate) prepared_handles: HashMap<StatementId, i32>,
     pub(crate) prepared_param_encryption:
         HashMap<StatementId, Arc<DescribeParameterEncryptionResult>>,
@@ -655,8 +653,6 @@ pub(crate) struct SharedPreparedState {
 impl SharedPreparedState {
     fn new() -> Self {
         Self {
-            next_statement_id: AtomicU64::new(0),
-            prepared_generation: 0,
             prepared_handles: HashMap::new(),
             prepared_param_encryption: HashMap::new(),
             query_metadata_cache: QueryMetadataCache::new(),
@@ -664,7 +660,6 @@ impl SharedPreparedState {
     }
 
     pub(crate) fn clear_for_reset_or_reconnect(&mut self) {
-        self.prepared_generation = self.prepared_generation.wrapping_add(1);
         self.prepared_handles.clear();
         self.prepared_param_encryption.clear();
         self.query_metadata_cache = QueryMetadataCache::new();
@@ -778,6 +773,9 @@ pub(crate) struct MarsConnection {
     internal_txn: Mutex<Weak<()>>,
     pub(crate) shared_env: Mutex<SharedEnvState>,
     pub(crate) shared_prepared: Mutex<SharedPreparedState>,
+    /// Statement ids stay unique across resets and reconnects, so a handle
+    /// prepared before one is never mistaken for one prepared after it.
+    next_statement_id: AtomicU64,
     pub(crate) shared_recovery: Mutex<Box<RecoveryContext>>,
     /// The login's settings, fixed once it completed: the recovery login, Always
     /// Encrypted and secondary connections read them, from every client.
@@ -836,6 +834,7 @@ impl MarsConnection {
             internal_txn: Mutex::new(Weak::new()),
             shared_env: Mutex::new(shared_env),
             shared_prepared: Mutex::new(SharedPreparedState::new()),
+            next_statement_id: AtomicU64::new(0),
             shared_recovery: Mutex::new(Box::new(recovery_context)),
             login_context,
             describe_round_trips: AtomicU64::new(0),
@@ -1345,6 +1344,19 @@ impl MarsConnection {
         Ok(client)
     }
 
+    /// [`Self::build_session_client`] for an admitted request, carrying the
+    /// reset its admission claimed.
+    pub(crate) fn build_admitted_client(
+        self: &Arc<Self>,
+        admitted: &AdmittedMarsOp,
+    ) -> TdsResult<Box<TdsClient>> {
+        let mut client = self.build_session_client(Some(admitted.token.interval()))?;
+        if let Some(guard) = admitted.reset_guard.as_ref() {
+            client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
+        }
+        Ok(client)
+    }
+
     /// Keeps a dropped session client's settings for the next session client;
     /// only the environment fields differ between them, and those are re-synced.
     pub(crate) fn recycle_session_settings(&self, settings: NegotiatedSettings) {
@@ -1358,6 +1370,36 @@ impl MarsConnection {
         if spare.len() < DEFAULT_MARS_SESSION_CACHE_CAPACITY {
             spare.push(settings);
         }
+    }
+
+    /// Admits a request onto a `Live` connection at `generation`, making it the
+    /// carrier of an armed reset; `None` while a reset is in flight. Called with
+    /// the lifecycle lock held.
+    fn admit_live(
+        self: &Arc<Self>,
+        active_requests: &mut u32,
+        reset: &mut ResetPhase,
+        generation: u64,
+    ) -> Option<AdmittedMarsOp> {
+        let reset_guard = match *reset {
+            ResetPhase::Idle => None,
+            ResetPhase::Armed(mode) => {
+                *reset = ResetPhase::InFlight(mode);
+                Some(ResetCarrierGuard {
+                    mars: Arc::clone(self),
+                    mode,
+                    dispatched: Arc::new(AtomicBool::new(false)),
+                    acknowledged: false,
+                })
+            }
+            ResetPhase::InFlight(_) => return None,
+        };
+        *active_requests = active_requests.saturating_add(1);
+        Some(AdmittedMarsOp {
+            token: ActiveRequestToken::admitted(self, *active_requests),
+            reset_guard,
+            generation,
+        })
     }
 
     /// Admits a MARS operation:
@@ -1414,32 +1456,9 @@ impl MarsConnection {
                                     .to_string(),
                             ));
                         }
-                        match *reset {
-                            ResetPhase::Idle => {
-                                *active_requests = active_requests.saturating_add(1);
-                                let gen_now = *generation;
-                                Step::Admitted(AdmittedMarsOp {
-                                    token: ActiveRequestToken::admitted(self, *active_requests),
-                                    reset_guard: None,
-                                    generation: gen_now,
-                                })
-                            }
-                            ResetPhase::Armed(mode) => {
-                                *reset = ResetPhase::InFlight(mode);
-                                *active_requests = active_requests.saturating_add(1);
-                                let gen_now = *generation;
-                                Step::Admitted(AdmittedMarsOp {
-                                    token: ActiveRequestToken::admitted(self, *active_requests),
-                                    reset_guard: Some(ResetCarrierGuard {
-                                        mars: Arc::clone(self),
-                                        mode,
-                                        dispatched: Arc::new(AtomicBool::new(false)),
-                                        acknowledged: false,
-                                    }),
-                                    generation: gen_now,
-                                })
-                            }
-                            ResetPhase::InFlight(_) => Step::WaitReset,
+                        match self.admit_live(active_requests, reset, *generation) {
+                            Some(op) => Step::Admitted(op),
+                            None => Step::WaitReset,
                         }
                     }
                     ConnectionLifecycleState::BrokenIdle { generation } => {
@@ -2450,13 +2469,7 @@ impl MarsConnection {
     }
 
     pub(crate) fn alloc_statement_id(&self) -> StatementId {
-        let id = self
-            .shared_prepared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .next_statement_id
-            .fetch_add(1, Ordering::Relaxed);
-        StatementId::from_raw(id)
+        StatementId::from_raw(self.next_statement_id.fetch_add(1, Ordering::Relaxed))
     }
 
     pub(crate) fn get_prepared_handle(&self, id: StatementId) -> Option<i32> {
@@ -2565,10 +2578,7 @@ impl MarsConnection {
             if unless_active && self.current_transaction_descriptor() != 0 {
                 return Ok(false);
             }
-            let mut client = self.build_session_client(Some(admitted.token.interval()))?;
-            if let Some(ref guard) = admitted.reset_guard {
-                client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
-            }
+            let mut client = self.build_admitted_client(&admitted)?;
             let opts = ExecuteOptions {
                 timeout,
                 cancel: cancel.as_ref(),
@@ -2698,30 +2708,9 @@ impl MarsHandle {
                     if *active_requests == 0 && self.mars.env_awaits_resync() {
                         return Ok(None);
                     }
-                    match *reset {
-                        ResetPhase::Idle => {
-                            *active_requests = active_requests.saturating_add(1);
-                            AdmittedMarsOp {
-                                token: ActiveRequestToken::admitted(&self.mars, *active_requests),
-                                reset_guard: None,
-                                generation: *generation,
-                            }
-                        }
-                        ResetPhase::Armed(mode) => {
-                            *reset = ResetPhase::InFlight(mode);
-                            *active_requests = active_requests.saturating_add(1);
-                            AdmittedMarsOp {
-                                token: ActiveRequestToken::admitted(&self.mars, *active_requests),
-                                reset_guard: Some(ResetCarrierGuard {
-                                    mars: Arc::clone(&self.mars),
-                                    mode,
-                                    dispatched: Arc::new(AtomicBool::new(false)),
-                                    acknowledged: false,
-                                }),
-                                generation: *generation,
-                            }
-                        }
-                        ResetPhase::InFlight(_) => return Ok(None),
+                    match self.mars.admit_live(active_requests, reset, *generation) {
+                        Some(op) => op,
+                        None => return Ok(None),
                     }
                 }
                 ConnectionLifecycleState::BrokenIdle { .. }
@@ -2733,19 +2722,7 @@ impl MarsHandle {
                 }
             }
         };
-        let mut client = self
-            .mars
-            .build_session_client(Some(admitted.token.interval()))?;
-        if let Some(guard) = admitted.reset_guard.as_ref() {
-            client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
-        }
-        Ok(Some(MarsSessionLease {
-            mars: Arc::clone(&self.mars),
-            client: Some(client),
-            active_token: Some(admitted.token),
-            reset_guard: admitted.reset_guard,
-            checkout_generation: admitted.generation,
-        }))
+        self.lease(admitted).map(Some)
     }
 
     /// Full async session checkout (handles `ResetPhase::InFlight` wait,
@@ -2776,12 +2753,11 @@ impl MarsHandle {
             ))
             .await?;
         }
-        let mut client = self
-            .mars
-            .build_session_client(Some(admitted.token.interval()))?;
-        if let Some(guard) = admitted.reset_guard.as_ref() {
-            client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
-        }
+        self.lease(admitted)
+    }
+
+    fn lease(&self, admitted: AdmittedMarsOp) -> TdsResult<MarsSessionLease> {
+        let client = self.mars.build_admitted_client(&admitted)?;
         Ok(MarsSessionLease {
             mars: Arc::clone(&self.mars),
             client: Some(client),
@@ -3094,12 +3070,7 @@ impl TdsRequest {
             )
             .await?;
 
-        let mut client = self
-            .mars
-            .build_session_client(Some(admitted.token.interval()))?;
-        if let Some(ref guard) = admitted.reset_guard {
-            client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
-        }
+        let mut client = self.mars.build_admitted_client(&admitted)?;
         client.charge_mars_admission(started.elapsed());
         self.active_token = Some(admitted.token);
         self.reset_guard = admitted.reset_guard;
@@ -3835,6 +3806,7 @@ mod tests {
         let mut ns = create_test_negotiated_settings_internal();
         ns.database = "master".to_string();
         ns.language = "us_english".to_string();
+        ns.char_set = Some("iso_1".to_string());
         let mut env = SharedEnvState::from_negotiated(&ns);
         let only = |field: fn(&mut EnvFields)| {
             let mut fields = EnvFields::default();
@@ -3867,6 +3839,7 @@ mod tests {
         assert_eq!(env.active_env_mutators, 0);
 
         // Reset restores login defaults and clears uncertainty.
+        env.char_set = Some("cp850".to_string());
         let prev_count = env.database_change_count;
         env.restore_login_defaults();
         assert!(!env.env_state_uncertain);
@@ -3874,6 +3847,7 @@ mod tests {
             (env.database.as_str(), env.language.as_str()),
             ("master", "us_english")
         );
+        assert_eq!(env.char_set.as_deref(), Some("iso_1"));
         assert_eq!(env.database_change_count, prev_count.wrapping_add(1));
 
         // Aborted batch mutation marks env_state_uncertain.
@@ -3936,6 +3910,38 @@ mod tests {
 
         mars.txn_state.lock().unwrap().descriptor = 7;
         assert!(handle.try_acquire_session_now().unwrap().is_some());
+    }
+
+    /// The synchronous checkout admits like the asynchronous one: its lease
+    /// carries an armed reset, which a lease dropped before sending arms again,
+    /// and while the reset is in flight it defers instead of admitting beneath it.
+    #[tokio::test]
+    async fn a_synchronous_lease_carries_an_armed_reset_and_defers_while_it_is_in_flight() {
+        let (client_stream, _server_stream) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(mux, test_template(), &ns, RecoveryContext::new());
+        let handle = MarsHandle {
+            mars: Arc::clone(&mars),
+        };
+        mars.try_prepare_reset(true).unwrap();
+
+        for _ in 0..2 {
+            let carrier = handle.try_acquire_session_now().unwrap().expect("admitted");
+            assert_eq!(
+                carrier.reset_guard.as_ref().map(ResetCarrierGuard::mode),
+                Some(ResetConnectionMode::ResetSkipTran)
+            );
+            assert!(handle.try_acquire_session_now().unwrap().is_none());
+            assert!(matches!(
+                *mars.lifecycle.lock(),
+                ConnectionLifecycleState::Live {
+                    active_requests: 1,
+                    reset: ResetPhase::InFlight(ResetConnectionMode::ResetSkipTran),
+                    ..
+                }
+            ));
+        }
     }
 
     /// A describe is shared only while the connection is known to be in the

@@ -1122,63 +1122,12 @@ impl TdsClient {
             &negotiated_settings,
             &login_session_state_tokens,
         );
-
-        Self {
+        Self::from_parts(
             transport,
             negotiated_settings,
             execution_context,
-            recovery_context: Box::new(recovery_context),
-            mars: None,
-            mars_state: None,
-            reset_state: ResetAckState::Idle,
-            current_metadata: None,
-            current_data_classification: None,
-            current_decryptor: None,
-            buffered_row_support: None,
-            count_map: HashMap::new(),
-            requests_admitted: 0,
-            last_rows_affected: -1,
-            dml_result_counts: Vec::new(),
-            prepared_batch: None,
-            batch_error_mode: BatchErrorMode::Abort,
-            statement_error_completion_pending: false,
-            failed_statement_done_pending: false,
-            row_set_errors: Vec::new(),
-            row_set_error_tokens: 0,
-            row_set_error_bytes: 0,
-            last_result_row_count: None,
-            return_values: Vec::new(),
-            info_messages: Vec::new(),
-            next_diagnostic_ordinal: 0,
-            code_page_conversion_loss: false,
-            prepared_param_encryption: HashMap::new(),
-            query_metadata_cache: crate::security::query_metadata_cache::QueryMetadataCache::new(),
-            describe_round_trips: 0,
-            output_param_ceks: HashMap::new(),
-            output_names_by_ordinal: Vec::new(),
-            last_return_status: ReturnStatus::NotReceived,
-            current_result_set_has_been_read_till_end: false,
-            current_result_ended_with_done_in_proc: false,
-            current_command_ce_setting:
-                crate::connection::client_context::ExecutionColumnEncryptionSetting::default(),
-            pending_capture: None,
-            pending_prepared_param_encryption: None,
-            next_statement_id: 0,
-            prepared_handles: HashMap::new(),
-            remaining_request_timeout: None,
-            cancel_handle: None,
-            interrupted_read_settled: false,
-            discarding_response: false,
-            empty_metadata: Vec::new(),
-            active_row_read_state: ActiveRowReadState::Idle,
-            row_already_positioned: false,
-            parked_token: None,
-            #[cfg(test)]
-            reconnect_elapsed_for_test: None,
-            streamed_write_state: StreamedWriteState::Idle,
-            #[cfg(feature = "test-util")]
-            reset_ack_filter: None,
-        }
+            recovery_context,
+        )
     }
 
     /// Constructs an internal per-SMP-session [`TdsClient`] owned by a
@@ -1189,13 +1138,31 @@ impl TdsClient {
         execution_context: ExecutionContext,
         mars: Arc<MarsConnection>,
     ) -> Self {
+        let mut client = Self::from_parts(
+            transport,
+            negotiated_settings,
+            execution_context,
+            RecoveryContext::new(),
+        );
+        client.mars = Some(mars);
+        client.mars_state = Some(Box::new(MarsClientState::new_child()));
+        client
+    }
+
+    /// A plain client with no command started.
+    fn from_parts(
+        transport: AnyTransport,
+        negotiated_settings: NegotiatedSettings,
+        execution_context: ExecutionContext,
+        recovery_context: RecoveryContext,
+    ) -> Self {
         Self {
             transport,
             negotiated_settings,
             execution_context,
-            recovery_context: Box::new(RecoveryContext::new()),
-            mars: Some(mars),
-            mars_state: Some(Box::new(MarsClientState::new_child())),
+            recovery_context: Box::new(recovery_context),
+            mars: None,
+            mars_state: None,
             reset_state: ResetAckState::Idle,
             current_metadata: None,
             current_data_classification: None,
@@ -11193,6 +11160,22 @@ impl TdsClient {
 
         if let Err(error) = drain_result {
             self.abort_mars_batch_env_if_dirty();
+            // A drain that stops partway retires the connection (see the doc
+            // comment). A server-reported error is different: the batch ran and
+            // failed, and the reader is still on a token boundary, so retiring
+            // would poison a healthy pooled connection every time a batch ends in
+            // RAISERROR.
+            //
+            // `SqlServerError` alone does not prove the stream is intact: the
+            // ERROR-token handlers build one even when their own drain fails.
+            // Those arms call `retire_after_failed_drain` themselves, so by the
+            // time such an error reaches here the transport is already marked
+            // dead and this exemption cannot revive it.
+            //
+            // The state above is still cleared first: leaving the batch open
+            // would mask this error behind `ALREADY_EXECUTING_ERROR` on every
+            // later call, which made the original failure look like a permanent
+            // wedge.
             if !matches!(error, crate::error::Error::SqlServerError { .. }) {
                 self.retire_after_failed_drain(&error);
             }

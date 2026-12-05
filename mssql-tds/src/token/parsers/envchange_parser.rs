@@ -1,8 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::io::Error;
-
 use async_trait::async_trait;
 use byteorder::{ByteOrder, LittleEndian};
 use tracing::event;
@@ -136,10 +134,10 @@ where
                 let new_value_string = reader.read_varchar_u8_length().await?;
                 let old_value_string = reader.read_varchar_u8_length().await?;
                 let new_value = new_value_string.parse::<u32>().map_err(|_| {
-                    Error::new(std::io::ErrorKind::InvalidData, "Invalid new packet size")
+                    crate::error::Error::ProtocolError("Invalid new packet size".to_string())
                 })?;
                 let old_value = old_value_string.parse::<u32>().map_err(|_| {
-                    Error::new(std::io::ErrorKind::InvalidData, "Invalid old packet size")
+                    crate::error::Error::ProtocolError("Invalid old packet size".to_string())
                 })?;
                 EnvChangeContainer::from((old_value, new_value))
             }
@@ -174,17 +172,15 @@ where
                 let new_value = reader.read_u8_varbyte().await?;
                 let new_descriptor = match new_value.len() {
                     8 => Ok(LittleEndian::read_u64(&new_value)),
-                    _ => Err(Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid new transaction descriptor",
+                    _ => Err(crate::error::Error::ProtocolError(
+                        "Invalid new transaction descriptor".to_string(),
                     )),
                 }?;
                 let old_value = reader.read_u8_varbyte().await?;
                 let old_descriptor = match old_value.len() {
                     0 => Ok(0u64),
-                    _ => Err(Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid old transaction descriptor",
+                    _ => Err(crate::error::Error::ProtocolError(
+                        "Invalid old transaction descriptor".to_string(),
                     )),
                 }?;
                 EnvChangeContainer::from((old_descriptor, new_descriptor))
@@ -193,17 +189,15 @@ where
                 let new_value = reader.read_u8_varbyte().await?;
                 let new_descriptor: u64 = match new_value.len() {
                     0 => Ok(0u64),
-                    _ => Err(Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid new transaction descriptor",
+                    _ => Err(crate::error::Error::ProtocolError(
+                        "Invalid new transaction descriptor".to_string(),
                     )),
                 }?;
                 let old_value = reader.read_u8_varbyte().await?;
                 let old_descriptor = match old_value.len() {
                     8 => Ok(LittleEndian::read_u64(&old_value)),
-                    _ => Err(Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid old transaction descriptor",
+                    _ => Err(crate::error::Error::ProtocolError(
+                        "Invalid old transaction descriptor".to_string(),
                     )),
                 }?;
                 EnvChangeContainer::from((old_descriptor, new_descriptor))
@@ -212,17 +206,15 @@ where
                 let new_value = reader.read_u8_varbyte().await?;
                 let new_descriptor: u64 = match new_value.len() {
                     0 => Ok(0u64),
-                    _ => Err(Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid new transaction descriptor",
+                    _ => Err(crate::error::Error::ProtocolError(
+                        "Invalid new transaction descriptor".to_string(),
                     )),
                 }?;
                 let old_value = reader.read_u8_varbyte().await?;
                 let old_descriptor = match old_value.len() {
                     8 => Ok(LittleEndian::read_u64(&old_value)),
-                    _ => Err(Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid old transaction descriptor",
+                    _ => Err(crate::error::Error::ProtocolError(
+                        "Invalid old transaction descriptor".to_string(),
                     )),
                 }?;
                 EnvChangeContainer::from((old_descriptor, new_descriptor))
@@ -231,9 +223,8 @@ where
                 let new_value = reader.read_u8_varbyte().await?;
                 let new_descriptor = match new_value.len() {
                     8 => Ok(LittleEndian::read_u64(&new_value)),
-                    _ => Err(Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid new transaction descriptor",
+                    _ => Err(crate::error::Error::ProtocolError(
+                        "Invalid new transaction descriptor".to_string(),
                     )),
                 }?;
                 let old_value = reader.read_u8_varbyte().await?;
@@ -270,17 +261,15 @@ where
                 let new_value = reader.read_u8_varbyte().await?;
                 let new_descriptor: u64 = match new_value.len() {
                     0 => Ok(0u64),
-                    _ => Err(Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid new transaction descriptor in TransactionEnded",
+                    _ => Err(crate::error::Error::ProtocolError(
+                        "Invalid new transaction descriptor in TransactionEnded".to_string(),
                     )),
                 }?;
                 let old_value = reader.read_u8_varbyte().await?;
                 let old_descriptor = match old_value.len() {
                     8 => Ok(LittleEndian::read_u64(&old_value)),
-                    _ => Err(Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid old transaction descriptor in TransactionEnded",
+                    _ => Err(crate::error::Error::ProtocolError(
+                        "Invalid old transaction descriptor in TransactionEnded".to_string(),
                     )),
                 }?;
                 EnvChangeContainer::from((old_descriptor, new_descriptor))
@@ -549,7 +538,10 @@ mod tests {
         let context = ParserContext::default();
         let result = parser.parse(&mut reader, &context).await;
 
-        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(crate::error::Error::ProtocolError(_))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -564,7 +556,10 @@ mod tests {
         let context = ParserContext::default();
         let result = parser.parse(&mut reader, &context).await;
 
-        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(crate::error::Error::ProtocolError(_))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -676,7 +671,10 @@ mod tests {
         let context = ParserContext::default();
         let result = parser.parse(&mut reader, &context).await;
 
-        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(crate::error::Error::ProtocolError(_))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -695,7 +693,10 @@ mod tests {
         let context = ParserContext::default();
         let result = parser.parse(&mut reader, &context).await;
 
-        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(crate::error::Error::ProtocolError(_))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -836,7 +837,10 @@ mod tests {
         let context = ParserContext::default();
         let result = parser.parse(&mut reader, &context).await;
 
-        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(crate::error::Error::ProtocolError(_))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -1267,7 +1271,48 @@ mod tests {
         let mut reader = MockReader::new(data);
         let parser = EnvChangeTokenParser::default();
         let context = ParserContext::default();
-        assert!(parser.parse(&mut reader, &context).await.is_err());
+        let result = parser.parse(&mut reader, &context).await;
+        assert!(
+            matches!(result, Err(crate::error::Error::ProtocolError(_))),
+            "{result:?}"
+        );
+    }
+
+    /// A transaction descriptor is 8 bytes on the side of the token that carries
+    /// one and empty on the other (MS-TDS 2.2.7.9); any other length is a
+    /// malformed token, a protocol error rather than an I/O failure.
+    #[tokio::test]
+    async fn test_parse_transaction_envchanges_reject_malformed_descriptors() {
+        let descriptor = [0x01u8; 8];
+        let cases: [(EnvChangeTokenSubType, &[u8], &[u8]); 7] = [
+            (EnvChangeTokenSubType::EnlistDtcTransaction, &[0x01; 4], &[]),
+            (
+                EnvChangeTokenSubType::CommitTransaction,
+                &[0x01],
+                &descriptor,
+            ),
+            (EnvChangeTokenSubType::CommitTransaction, &[], &[0x01; 4]),
+            (
+                EnvChangeTokenSubType::RollbackTransaction,
+                &[0x01],
+                &descriptor,
+            ),
+            (EnvChangeTokenSubType::RollbackTransaction, &[], &[0x01; 9]),
+            (EnvChangeTokenSubType::DefectTransaction, &[0x01; 7], &[]),
+            (EnvChangeTokenSubType::TransactionEnded, &[], &[0x01; 4]),
+        ];
+        for (sub_type, new_value, old_value) in cases {
+            let mut body = encode_u8_varbyte(new_value);
+            body.extend_from_slice(&encode_u8_varbyte(old_value));
+            let mut reader = MockReader::new(build_envchange_token(sub_type.as_u8(), body));
+            let result = EnvChangeTokenParser::default()
+                .parse(&mut reader, &ParserContext::default())
+                .await;
+            assert!(
+                matches!(result, Err(crate::error::Error::ProtocolError(_))),
+                "{sub_type:?} {new_value:?} {old_value:?}: {result:?}"
+            );
+        }
     }
 
     #[tokio::test]

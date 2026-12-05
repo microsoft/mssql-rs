@@ -1096,6 +1096,21 @@ mod tests {
         );
     }
 
+    /// A connection reset restores the login's character set, or none if the
+    /// login reported none.
+    #[test]
+    fn restoring_login_defaults_restores_the_character_set() {
+        for login in [Some("iso_1".to_string()), None] {
+            let mut ns = create_test_negotiated_settings_internal();
+            ns.login_char_set = login.clone();
+            ns.char_set = Some("cp850".to_string());
+
+            ns.restore_login_defaults();
+
+            assert_eq!(ns.char_set, login);
+        }
+    }
+
     #[test]
     fn server_name_comes_from_the_first_login_message_that_carries_one() {
         let messages = vec![info_message(Some("SQLPROD01")), info_message(Some("OTHER"))];
