@@ -491,15 +491,19 @@ pub(super) fn begin_transaction_if_manual(
         Ok(())
     } else {
         debug!("{op}: manual-commit mode with no active transaction — beginning one");
-        dbc.runtime.block_on(
-            client.begin_transaction_with_options(
-                TransactionIsolationLevel::NoChange,
-                None,
-                ExecuteOptions::new()
-                    .timeout_secs(timeout_secs)
-                    .cancel(cancel),
-            ),
-        )
+        // Re-checked under the transaction lock: under MARS another statement
+        // may begin it first.
+        dbc.runtime
+            .block_on(
+                client.begin_transaction_if_none(
+                    TransactionIsolationLevel::NoChange,
+                    None,
+                    ExecuteOptions::new()
+                        .timeout_secs(timeout_secs)
+                        .cancel(cancel),
+                ),
+            )
+            .map(|_| ())
     };
 
     // ATTENTION may arrive after BEGIN succeeded. Preserve the transaction
@@ -2988,6 +2992,67 @@ mod tests {
         }
         assert_eq!(get_attr(&h, SQL_ATTR_CONNECTION_DEAD), SQL_CD_TRUE);
         assert_eq!(unsafe { crate::api::SQLDisconnect(h.dbc) }, SQL_SUCCESS);
+    }
+
+    /// In manual-commit mode each statement begins the transaction when the
+    /// server has none; two MARS statements doing so at once begin one between
+    /// them.
+    #[test]
+    fn mars_statements_begin_one_manual_commit_transaction_between_them() {
+        use crate::api::odbc_types::{SQL_AUTOCOMMIT_OFF, SqlHandle};
+        use mssql_mock_tds::protocol::TM_BEGIN_XACT;
+        use mssql_tds::message::transaction_management::TransactionManagementType;
+
+        let server = MockServer::start();
+        server.set_tm_begin_delay(Duration::from_millis(300));
+        let mut h = TestHandles::with_env_dbc();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        // The transaction ends without the statements seeing it.
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mars = dbc.inner.lock().unwrap().wire.mars_handle().expect("MARS");
+        dbc.runtime
+            .block_on(mars.execute_shared_transaction_request(
+                TransactionManagementType::Commit {
+                    name: None,
+                    create_txn_params: None,
+                },
+                ExecuteOptions::default(),
+            ))
+            .unwrap();
+
+        let statements = [h.alloc_extra_stmt() as usize, h.alloc_extra_stmt() as usize];
+        let sql: Vec<u16> = "SELECT 1".encode_utf16().collect();
+        std::thread::scope(|scope| {
+            let runs = statements.map(|stmt| {
+                let sql = &sql;
+                scope.spawn(move || unsafe {
+                    crate::api::SQLExecDirectW(
+                        stmt as SqlHandle,
+                        sql.as_ptr(),
+                        sql.len().try_into().unwrap(),
+                    )
+                })
+            });
+            for run in runs {
+                assert_eq!(run.join().unwrap(), SQL_SUCCESS);
+            }
+        });
+        let begins = server
+            .transaction_manager_requests()
+            .iter()
+            .filter(|(kind, _)| *kind == TM_BEGIN_XACT)
+            .count();
+        assert_eq!(
+            begins, 2,
+            "one for manual-commit mode, one for both statements"
+        );
     }
 
     #[test]

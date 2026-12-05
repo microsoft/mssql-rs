@@ -11258,6 +11258,37 @@ impl TdsClient {
         .await
     }
 
+    /// Begins a transaction unless one is already active, and reports whether
+    /// it began one. On a MARS connection the check is made once this request
+    /// holds the lock that serializes transaction requests, so requests on
+    /// several sessions doing this at once begin one transaction between them,
+    /// where checking [`has_active_transaction`](Self::has_active_transaction)
+    /// first and then calling [`begin_transaction`](Self::begin_transaction)
+    /// could begin one each.
+    #[instrument(skip(self, options), level = "info")]
+    pub async fn begin_transaction_if_none<'a>(
+        &mut self,
+        isolation_level: TransactionIsolationLevel,
+        name: Option<String>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<bool> {
+        if self.command_is_busy() {
+            return Err(UsageError(
+                "Cannot begin transaction while another batch is executing.".to_string(),
+            ));
+        }
+        self.send_transaction_request(
+            TransactionManagementType::Begin(CreateTxnParams {
+                level: isolation_level,
+                name,
+            }),
+            options.into(),
+            None,
+            true,
+        )
+        .await
+    }
+
     /// Create a savepoint within the current transaction.
     ///
     /// The savepoint `name` can later be passed to
@@ -11363,6 +11394,21 @@ impl TdsClient {
         options: ExecuteOptions<'_>,
         operation_deadline: Option<Instant>,
     ) -> TdsResult<()> {
+        self.send_transaction_request(transaction_params, options, operation_deadline, false)
+            .await
+            .map(|_| ())
+    }
+
+    /// Sends a transaction manager request. With `unless_active`, nothing is
+    /// sent and `false` returned if a transaction is active, judged where the
+    /// request is serialized against other transaction requests.
+    async fn send_transaction_request(
+        &mut self,
+        transaction_params: TransactionManagementType,
+        options: ExecuteOptions<'_>,
+        operation_deadline: Option<Instant>,
+        unless_active: bool,
+    ) -> TdsResult<bool> {
         if self.command_is_busy() {
             return Err(UsageError(
                 "Cannot execute a transaction request while another batch is executing."
@@ -11382,7 +11428,7 @@ impl TdsClient {
         Self::note_on_error_ignored(on_error);
 
         // On a primary MARS client, serialize transaction requests through
-        // `MarsConnection::execute_shared_transaction_request` so `txn_barrier`
+        // `MarsConnection::send_shared_transaction_request` so `txn_barrier`
         // (write lock) and the 10-session SMP cache coordinate with concurrent
         // `TdsRequest` handles.
         if let Some(mars) = self.mars.clone() {
@@ -11396,10 +11442,11 @@ impl TdsClient {
                     cancel,
                     ..Default::default()
                 };
-                let res = Box::pin(mars.execute_shared_transaction_request(
+                let res = Box::pin(mars.send_shared_transaction_request(
                     transaction_params,
                     mars_opts,
                     self.internal_txn_owner(),
+                    unless_active,
                 ))
                 .await;
                 self.execution_context
@@ -11419,6 +11466,9 @@ impl TdsClient {
             let _txn_write_guard = mars.lock_txn_barrier(deadline, cancel).await?;
             self.execution_context
                 .set_transaction_descriptor(mars.current_transaction_descriptor());
+            if unless_active && self.execution_context.has_active_transaction() {
+                return Ok(false);
+            }
             if let Some(state) = self.mars_state.as_mut() {
                 state.in_tm_request = true;
             }
@@ -11433,9 +11483,12 @@ impl TdsClient {
             if let Some(state) = self.mars_state.as_mut() {
                 state.in_tm_request = false;
             }
-            return res;
+            return res.map(|()| true);
         }
 
+        if unless_active && self.execution_context.has_active_transaction() {
+            return Ok(false);
+        }
         self.execute_transaction_request_raw(
             transaction_params,
             timeout,
@@ -11443,6 +11496,7 @@ impl TdsClient {
             operation_deadline,
         )
         .await
+        .map(|()| true)
     }
 
     async fn execute_transaction_request_raw(

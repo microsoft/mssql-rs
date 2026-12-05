@@ -138,6 +138,7 @@ All multi-byte integers are **little-endian** (`MC-SMP 2`):
   - `wait_for_mars_idle(&mut self, timeout_sec: Option<u32>, cancel: Option<&CancelHandle>) -> TdsResult<()>`
   - `try_revoke_if_idle(&mut self) -> TdsResult<()>`
   - `begin_transaction_shared` / `commit_transaction_shared` / `rollback_transaction_shared` / `save_transaction_shared`
+  - `begin_transaction_if_none(&mut self, ...) -> TdsResult<bool>`: begins a transaction unless one is active, checked once the request holds `txn_barrier`'s write lock, so sessions doing it at once begin one between them (ODBC's manual-commit begin before each statement)
   - `mars_cached_session_count(&self) -> usize` / `active_mars_request_count(&self) -> usize`
 - `TdsRequest` (`Send`) exposes `ResultSet`, batch/RPC/prepared/DAE execution, `BulkCopy::new_on_request(&mut request, ...)`, cancellation, and explicit `close(self)`. Every entry point checks `checkout_generation` against the published generation, and `admit_request` re-checks it inside the lifecycle lock.
 - A `TdsRequest` returns its session when a command's response ends (the end of the batch, a final no-row result, or an error that closes it) and keeps that response's output parameters, return status, INFO messages, update counts and code-page-loss flag until its next command starts, as a plain `TdsClient` does; they belong to the request, not to the session it borrowed.

@@ -2219,6 +2219,21 @@ impl MarsConnection {
         options: ExecuteOptions<'_>,
         owner: &Weak<()>,
     ) -> impl Future<Output = TdsResult<()>> + Send + '_ {
+        let sent = self.send_shared_transaction_request(transaction_params, options, owner, false);
+        async move { sent.await.map(|_| ()) }
+    }
+
+    /// Sends a transaction manager request on a session of its own, serialized
+    /// under `txn_barrier`'s write lock. With `unless_active`, nothing is sent
+    /// and `false` returned if a transaction is active once the lock is held, so
+    /// concurrent callers begin at most one transaction between them.
+    pub(crate) fn send_shared_transaction_request(
+        self: &Arc<Self>,
+        transaction_params: TransactionManagementType,
+        options: ExecuteOptions<'_>,
+        owner: &Weak<()>,
+        unless_active: bool,
+    ) -> impl Future<Output = TdsResult<bool>> + Send + '_ {
         let allow_recovery = matches!(transaction_params, TransactionManagementType::Begin(_));
         let timeout = options.timeout;
         let cancel = options.cancel.map(|c| c.child_handle());
@@ -2234,6 +2249,9 @@ impl MarsConnection {
                 .await?;
             // Serialize TM transition against concurrent request snapshot-to-EOM dispatches.
             let _txn_write = self.lock_txn_barrier(deadline, cancel.as_ref()).await?;
+            if unless_active && self.current_transaction_descriptor() != 0 {
+                return Ok(false);
+            }
             let mut client = self.build_session_client(Some(admitted.token.interval()))?;
             if let Some(ref guard) = admitted.reset_guard {
                 client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
@@ -2262,7 +2280,7 @@ impl MarsConnection {
             }
             drop(reset_guard);
             drop(admitted.token);
-            res
+            res.map(|()| true)
         }
     }
 }

@@ -2046,6 +2046,82 @@ async fn mock_mars_uncertain_environment_waits_for_the_transaction_to_end() {
     let _ = server_handle.await;
 }
 
+/// Transaction manager `BEGIN` requests (`MS-TDS 2.2.6.9`) the server received.
+async fn tm_begins(
+    store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+) -> usize {
+    store
+        .lock()
+        .await
+        .all()
+        .values()
+        .flat_map(|info| info.transaction_manager_requests.iter())
+        .filter(|(kind, _)| *kind == mssql_mock_tds::protocol::TM_BEGIN_XACT)
+        .count()
+}
+
+/// Sessions beginning a transaction unless one is active, at the same time,
+/// begin one between them: each checks once it holds the transaction lock, so
+/// the one that waited for the lock finds the other's transaction.
+#[tokio::test]
+async fn mock_mars_concurrent_begins_if_none_begin_one_transaction() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry.lock().await.register(
+        mssql_mock_tds::TM_BEGIN_DELAY_KEY,
+        QueryResponse::select_one().with_delay(Duration::from_millis(300)),
+    );
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let handle = client.mars_handle().unwrap();
+    let mut first = handle.acquire_session(false, None, None).await.unwrap();
+    let mut second = handle.acquire_session(false, None, None).await.unwrap();
+
+    let (a, b) = tokio::join!(
+        first.begin_transaction_if_none(TransactionIsolationLevel::NoChange, None, ()),
+        second.begin_transaction_if_none(TransactionIsolationLevel::NoChange, None, ()),
+    );
+    assert_eq!(
+        [a.unwrap(), b.unwrap()]
+            .iter()
+            .filter(|&&began| began)
+            .count(),
+        1
+    );
+    assert_eq!(tm_begins(&store).await, 1);
+    assert!(first.has_active_transaction() && second.has_active_transaction());
+    first.commit_transaction(None, None).await.unwrap();
+
+    // The primary client's requests take the same lock.
+    let (a, b) = tokio::join!(
+        client.begin_transaction_if_none(TransactionIsolationLevel::NoChange, None, ()),
+        second.begin_transaction_if_none(TransactionIsolationLevel::NoChange, None, ()),
+    );
+    assert_eq!(
+        [a.unwrap(), b.unwrap()]
+            .iter()
+            .filter(|&&began| began)
+            .count(),
+        1
+    );
+    assert_eq!(tm_begins(&store).await, 2);
+    assert!(
+        !client
+            .begin_transaction_if_none(TransactionIsolationLevel::NoChange, None, ())
+            .await
+            .unwrap()
+    );
+    assert_eq!(tm_begins(&store).await, 2);
+    client.commit_transaction(None, None).await.unwrap();
+
+    first.release();
+    second.release();
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 /// What one login does with a [`ScriptedCredential`].
 #[derive(Clone, Copy)]
 enum LoginStep {
