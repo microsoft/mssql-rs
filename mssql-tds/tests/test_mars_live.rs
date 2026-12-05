@@ -828,4 +828,194 @@ mod mars_live_tests {
         client.close_connection().await?;
         Ok(())
     }
+
+    async fn first_row(
+        client: &mut TdsClient,
+        sql: &str,
+    ) -> mssql_tds::core::TdsResult<Vec<ColumnValues>> {
+        client.execute(sql.to_string(), ()).await?;
+        let row = client.next_row().await?.expect("a row");
+        client.close_query().await?;
+        Ok(row)
+    }
+
+    /// An operation dropped while SQL Server still runs its request is cancelled
+    /// with ATTENTION, not closed with FIN, which would put the server session in
+    /// the kill state and fail the connection's next request with Msg 596
+    /// (spec-ambiguities.md, MC-SMP 3.1.4.4). The transaction the batch began is
+    /// rolled back with it while its USE lands (MS-TDS 2.2.1.7 there), and a
+    /// sibling reading meanwhile is unaffected. A primary-client command dropped
+    /// before its response settles the same way.
+    #[tokio::test]
+    async fn live_mars_dropped_running_requests_are_cancelled_without_a_fin()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let wait = std::time::Duration::from_millis(500);
+        for encryption in [EncryptionSetting::PreferOff, EncryptionSetting::On] {
+            let mut client = connect_mars(encryption).await?;
+            let mut sibling = client.create_request()?;
+            sibling
+                .execute(
+                    "SELECT v FROM (VALUES (1),(2)) AS t(v) ORDER BY v".to_string(),
+                    (),
+                )
+                .await?;
+            assert_eq!(expect_int(&sibling.next_row().await?.unwrap()), 1);
+
+            let mut request = client.create_request()?;
+            let interrupted = tokio::time::timeout(
+                wait,
+                request.execute(
+                    "USE tempdb; BEGIN TRAN; WAITFOR DELAY '00:00:03'; SELECT 1".to_string(),
+                    (),
+                ),
+            )
+            .await;
+            assert!(interrupted.is_err(), "{encryption:?}: the batch still runs");
+            drop(request);
+            assert_eq!(expect_int(&sibling.next_row().await?.unwrap()), 2);
+            assert!(sibling.next_row().await?.is_none());
+            sibling.close_query().await?;
+            drop(sibling);
+
+            client.wait_for_mars_idle(Some(10), None).await?;
+            let settled = client.mars_unparsed_settlements().expect("MARS");
+            assert_eq!(
+                (settled.attentions, settled.withdrawals),
+                (1, 0),
+                "{encryption:?}"
+            );
+            let row = first_row(&mut client, "SELECT @@TRANCOUNT, DB_NAME()").await?;
+            assert_eq!(expect_int(&row), 0, "{encryption:?}");
+            assert_eq!(expect_str(&row, 1), "tempdb", "{encryption:?}");
+
+            let interrupted = tokio::time::timeout(
+                wait,
+                client.execute("WAITFOR DELAY '00:00:03'; SELECT 1".to_string(), ()),
+            )
+            .await;
+            assert!(interrupted.is_err(), "{encryption:?}: the batch still runs");
+            client.close_query().await?;
+            client.wait_for_mars_idle(Some(10), None).await?;
+            assert_eq!(
+                client.mars_unparsed_settlements().expect("MARS").attentions,
+                2,
+                "{encryption:?}"
+            );
+            assert_eq!(expect_int(&first_row(&mut client, "SELECT 7").await?), 7);
+            assert!(!client.is_connection_dead());
+            client.close_connection().await?;
+        }
+        Ok(())
+    }
+
+    /// A request dropped while its message is still being sent is withdrawn with a
+    /// header-only EOM | IGNORE packet, which SQL Server answers with a single
+    /// DONE_ERROR (MS-TDS 2.2.1.7), and its session is reused; closing it with FIN
+    /// would kill the server session (spec-ambiguities.md, MC-SMP 3.1.4.4). A drop
+    /// that misses the send settles otherwise, so attempts repeat until one
+    /// withdraws.
+    #[tokio::test]
+    async fn live_mars_request_dropped_mid_send_is_withdrawn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let batch = format!("SELECT 1 /*{}*/", "x".repeat(16 << 20));
+        for encryption in [EncryptionSetting::PreferOff, EncryptionSetting::On] {
+            let mut client = connect_mars(encryption).await?;
+            let mut withdrawals = 0;
+            for attempt in 0..5 {
+                let mut request = client.create_request()?;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(2),
+                    request.execute(batch.clone(), ()),
+                )
+                .await;
+                drop(request);
+                client.wait_for_mars_idle(Some(10), None).await?;
+                assert!(
+                    !client.is_connection_dead(),
+                    "{encryption:?} attempt {attempt}"
+                );
+                assert_eq!(expect_int(&first_row(&mut client, "SELECT 7").await?), 7);
+                withdrawals = client
+                    .mars_unparsed_settlements()
+                    .expect("MARS")
+                    .withdrawals;
+                if withdrawals > 0 {
+                    break;
+                }
+            }
+            assert!(withdrawals > 0, "{encryption:?}: no drop came mid-send");
+            client.close_connection().await?;
+        }
+        Ok(())
+    }
+
+    /// A bulk copy dropped while SQL Server waits for the data its INSERT BULK
+    /// preamble announced (MS-TDS 2.2.6.1) is cancelled with ATTENTION; one
+    /// dropped partway through its BulkLoad message is withdrawn with EOM | IGNORE.
+    /// Either way no row lands and the connection carries on.
+    #[tokio::test]
+    async fn live_mars_bulk_copy_dropped_before_or_during_its_data_is_settled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct StallingRow {
+            id: i32,
+            stall: bool,
+        }
+        #[async_trait::async_trait]
+        impl BulkLoadRow for StallingRow {
+            async fn write_to_packet(
+                &self,
+                writer: &mut mssql_tds::message::bulk_load::StreamingBulkLoadWriter<'_>,
+                column_index: &mut usize,
+            ) -> mssql_tds::core::TdsResult<()> {
+                if self.stall {
+                    std::future::pending::<()>().await;
+                }
+                writer
+                    .write_column_value(*column_index, &ColumnValues::Int(self.id))
+                    .await?;
+                *column_index += 1;
+                Ok(())
+            }
+        }
+
+        for encryption in [EncryptionSetting::PreferOff, EncryptionSetting::On] {
+            let mut client = connect_mars(encryption).await?;
+            client
+                .execute("CREATE TABLE #stalled (id INT NOT NULL)".to_string(), ())
+                .await?;
+            client.close_query().await?;
+            // Rows sent before the stall, and the (attentions, withdrawals) so far.
+            for (sent, settled) in [(0, (1, 0)), (20_000, (1, 1))] {
+                let mut request = client.create_request()?;
+                {
+                    let mut bcp = request.bulk_copy("#stalled").await?;
+                    let rows = (0..sent).map(|id| StallingRow { id, stall: false }).chain(
+                        std::iter::once(StallingRow {
+                            id: -1,
+                            stall: true,
+                        }),
+                    );
+                    let stalled = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        bcp.write_to_server_zerocopy(rows),
+                    )
+                    .await;
+                    assert!(stalled.is_err(), "{encryption:?} {sent}: the copy stalls");
+                }
+                drop(request);
+                client.wait_for_mars_idle(Some(10), None).await?;
+                let counts = client.mars_unparsed_settlements().expect("MARS");
+                assert_eq!(
+                    (counts.attentions, counts.withdrawals),
+                    settled,
+                    "{encryption:?} {sent}"
+                );
+                let row = first_row(&mut client, "SELECT COUNT(*) FROM #stalled").await?;
+                assert_eq!(expect_int(&row), 0, "{encryption:?} {sent}");
+            }
+            assert!(!client.is_connection_dead());
+            client.close_connection().await?;
+        }
+        Ok(())
+    }
 }

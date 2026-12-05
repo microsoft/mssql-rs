@@ -28,17 +28,32 @@ pub(crate) enum FatalSmpError {
     Protocol(String),
     Closed(String),
     Timeout(String),
+    /// A session whose request may still run on the server could not be settled,
+    /// so the connection was ended rather than the session closed: a `FIN` then
+    /// puts the server session in the kill state (spec-ambiguities.md, MC-SMP
+    /// 3.1.4.4).
+    Retired(String),
 }
 
 impl FatalSmpError {
     pub(crate) fn to_tds_error(&self) -> Error {
         match self {
             Self::Protocol(msg) => Error::ProtocolError(msg.clone()),
-            Self::Closed(msg) => Error::ConnectionClosed(msg.clone()),
+            Self::Closed(msg) | Self::Retired(msg) => Error::ConnectionClosed(msg.clone()),
             Self::Timeout(msg) => Error::TimeoutError(TimeoutErrorType::String(msg.clone())),
         }
     }
 }
+
+/// Called once, when the physical transport fails, with a probe answering whether
+/// a session retired the connection (see [`FatalSmpError::Retired`]). The probe
+/// stays current after the failure is published: a session can retire the
+/// connection after that, before its request releases its admission, so the hook
+/// asks it under the lock that releases admissions.
+type PhysicalFailureHook = Box<dyn Fn(&dyn Fn() -> bool) + Send + Sync>;
+
+const RETIRED_MESSAGE: &str =
+    "MARS connection retired: a session whose request may still run could not be settled";
 
 /// Shared state for a single SMP session (`SID`).
 pub(crate) struct SmpSessionEntry {
@@ -135,10 +150,14 @@ pub(crate) struct SmpShared {
     pub(crate) dead: AtomicBool,
     pub(crate) fatal_error: Mutex<Option<FatalSmpError>>,
     pub(crate) sessions: Mutex<SessionTable>,
-    on_physical_failure: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-    /// Set by [`SmpMultiplexer::abort`]. Unlike a queued command, the driver sees
-    /// it on its next poll even while a frame write is pending on the stream.
+    on_physical_failure: Mutex<Option<PhysicalFailureHook>>,
+    /// Set by [`SmpMultiplexer::abort`] and [`SmpSession::retire_connection`].
+    /// Unlike a queued command, the driver sees it on its next poll even while a
+    /// frame write is pending on the stream.
     abort_requested: AtomicBool,
+    /// A session retired the connection ([`SmpSession::retire_connection`]),
+    /// possibly after a failure was published.
+    retire_requested: AtomicBool,
     /// Waker of the driver task, woken by an abort request.
     driver_waker: AtomicWaker,
 }
@@ -151,6 +170,7 @@ impl SmpShared {
             sessions: Mutex::new(SessionTable::default()),
             on_physical_failure: Mutex::new(None),
             abort_requested: AtomicBool::new(false),
+            retire_requested: AtomicBool::new(false),
             driver_waker: AtomicWaker::new(),
         }
     }
@@ -161,14 +181,31 @@ impl SmpShared {
         self.driver_waker.wake();
     }
 
+    /// Asks the driver to end the connection as [`FatalSmpError::Retired`], and
+    /// marks it retired even when it already failed, so its failure hook never
+    /// recovers it. It takes no lock, so it is safe from any `Drop`; the hook runs
+    /// on the driver task.
+    fn request_retire(&self) {
+        self.retire_requested.store(true, Ordering::Release);
+        self.request_abort();
+    }
+
     /// Registers the driver's waker, then reports whether an abort was requested.
     pub(crate) fn poll_abort_requested(&self, cx: &Context<'_>) -> bool {
         self.driver_waker.register(cx.waker());
         self.abort_requested.load(Ordering::Acquire)
     }
 
+    /// A session retired the connection (see [`Self::request_retire`]).
+    pub(crate) fn retire_requested(&self) -> bool {
+        self.retire_requested.load(Ordering::Acquire)
+    }
+
+    /// Dead once the driver failed, and already once an abort is requested, so
+    /// nothing is sent, and no session is opened or closed with a `FIN`, while the
+    /// driver catches up.
     pub(crate) fn is_dead(&self) -> bool {
-        self.dead.load(Ordering::Acquire)
+        self.dead.load(Ordering::Acquire) || self.abort_requested.load(Ordering::Acquire)
     }
 
     pub(crate) fn dead_error(&self) -> Error {
@@ -184,15 +221,21 @@ impl SmpShared {
 
     /// Marks the physical SMP transport dead, invokes any registered failure
     /// hook once, and wakes every session reader and writer.
+    ///
+    /// A failure published after a retirement was requested is reported as
+    /// [`FatalSmpError::Retired`], whichever path publishes it (an abort, an end
+    /// of stream, a write error). The hook does not take that from the error: its
+    /// probe still answers a retirement requested after the failure is published.
     pub(crate) fn mark_dead(&self, error: FatalSmpError) {
-        let mut err_slot = self
-            .fatal_error
+        let error = if self.retire_requested() {
+            FatalSmpError::Retired(RETIRED_MESSAGE.to_string())
+        } else {
+            error
+        };
+        self.fatal_error
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if err_slot.is_none() {
-            *err_slot = Some(error);
-        }
-        drop(err_slot);
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(error);
 
         let was_dead = self.dead.swap(true, Ordering::AcqRel);
         if !was_dead {
@@ -202,7 +245,7 @@ impl SmpShared {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
             if let Some(hook) = hook {
-                hook();
+                hook(&|| self.retire_requested());
             }
         }
 
@@ -278,8 +321,12 @@ impl SmpMultiplexer {
     }
 
     /// Registers a one-shot callback fired atomically on the first physical
-    /// transport failure (before waking sessions).
-    pub(crate) fn set_on_physical_failure(&self, hook: impl Fn() + Send + Sync + 'static) {
+    /// transport failure (before waking sessions), with a probe answering whether
+    /// a session retired the connection (see [`PhysicalFailureHook`]).
+    pub(crate) fn set_on_physical_failure(
+        &self,
+        hook: impl Fn(&dyn Fn() -> bool) + Send + Sync + 'static,
+    ) {
         let mut slot = self
             .shared
             .on_physical_failure
@@ -343,6 +390,7 @@ impl SmpMultiplexer {
         Ok(SmpSession {
             mux: Arc::clone(self),
             entry,
+            attention_outstanding: AtomicBool::new(false),
         })
     }
 
@@ -399,6 +447,10 @@ impl SmpMultiplexer {
 pub(crate) struct SmpSession {
     mux: Arc<SmpMultiplexer>,
     entry: Arc<SmpSessionEntry>,
+    /// An ATTENTION was committed on this session and its acknowledgement has not
+    /// been read. Atomic because the interrupted-read path sends ATTENTION through
+    /// a clone of the session while the reader still borrows the transport.
+    attention_outstanding: AtomicBool,
 }
 
 impl SmpSession {
@@ -408,6 +460,29 @@ impl SmpSession {
 
     pub(crate) fn is_dead(&self) -> bool {
         self.mux.is_dead()
+    }
+
+    pub(crate) fn attention_outstanding(&self) -> bool {
+        self.attention_outstanding.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_attention_outstanding(&self, outstanding: bool) {
+        self.attention_outstanding
+            .store(outstanding, Ordering::Release);
+    }
+
+    /// Ends the whole connection instead of closing this session, for a session
+    /// whose request may still run on the server (see [`FatalSmpError::Retired`]),
+    /// and marks it retired even when it already failed. Takes no lock: callable
+    /// from any `Drop`.
+    pub(crate) fn retire_connection(&self) {
+        self.mux.shared.request_retire();
+    }
+
+    /// A session retired this session's connection.
+    #[cfg(test)]
+    pub(crate) fn connection_retired(&self) -> bool {
+        self.mux.shared.retire_requested()
     }
 
     pub(crate) fn state(&self) -> SmpSessionState {
@@ -430,6 +505,7 @@ impl SmpSession {
 
     /// Enqueues one SMP `DATA` packet after reserving send-window credit and
     /// awaits physical wire flush (`MC-SMP 3.1.4.3`, `3.1.5.2.1`).
+    #[cfg(test)]
     pub(crate) async fn send_data(
         &self,
         payload: &[u8],
@@ -440,9 +516,11 @@ impl SmpSession {
             .await
     }
 
-    /// Same as [`Self::send_data`], invoking `on_enqueued` immediately after the
-    /// packet is committed to `SmpDriver` (conservative dispatch boundary for
-    /// `RESETCONNECTION` verification). Without `await_write` it returns once the
+    /// Enqueues one SMP `DATA` packet after reserving send-window credit, and
+    /// invokes `on_enqueued` immediately after the packet is committed to
+    /// `SmpDriver` (conservative dispatch boundary for `RESETCONNECTION`
+    /// verification). With `await_write` it then awaits the physical wire flush
+    /// (`MC-SMP 3.1.4.3`, `3.1.5.2.1`); without, it returns once the
     /// frame is committed; a failed write then fails the whole transport, which
     /// every later send and read reports.
     pub(crate) async fn send_data_with_hook(

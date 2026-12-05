@@ -48,6 +48,14 @@ impl AnyTransport {
         Self::Network(transport)
     }
 
+    pub(crate) fn as_network(&self) -> Option<&NetworkTransport> {
+        match self {
+            Self::Network(transport) => Some(transport),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => None,
+        }
+    }
+
     pub(crate) fn as_network_mut(&mut self) -> Option<&mut NetworkTransport> {
         match self {
             Self::Network(transport) => Some(transport),

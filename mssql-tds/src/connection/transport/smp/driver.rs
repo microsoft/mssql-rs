@@ -190,7 +190,8 @@ impl SmpDriver {
 
     fn poll_loop(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         // Checked before any I/O: an abort must preempt a write the stream holds
-        // pending, which a queued command would never reach.
+        // pending, which a queued command would never reach. A retirement turns
+        // the error into `Retired` where it is published.
         if self.shared.poll_abort_requested(cx) {
             self.fail_and_abort(FatalSmpError::Closed(
                 "SMP transport connection aborted".to_string(),
@@ -1226,7 +1227,7 @@ mod tests {
         let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let hook_fired = Arc::new(AtomicUsize::new(0));
         let hook_clone = Arc::clone(&hook_fired);
-        mux.set_on_physical_failure(move || {
+        mux.set_on_physical_failure(move |_| {
             hook_clone.fetch_add(1, Ordering::SeqCst);
         });
 
@@ -1244,6 +1245,50 @@ mod tests {
         ));
         assert!(mux.is_dead());
         assert_eq!(hook_fired.load(Ordering::SeqCst), 1);
+    }
+
+    /// A session that retires the connection, because its request may still run,
+    /// keeps it from recovering however the failure is published (here by the
+    /// peer's end of stream): the failure hook's probe answers that it was
+    /// retired, also when the retirement lands after the failure was published,
+    /// while the hook decides. A retirement requested first is also the failure
+    /// reported.
+    #[tokio::test]
+    async fn a_requested_retirement_is_the_failure_reported() {
+        for retired_first in [true, false] {
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+            let s0 = Arc::new(mux.open_session().unwrap());
+            let reported = Arc::new(std::sync::Mutex::new(None));
+            let (slot, session) = (Arc::clone(&reported), Arc::clone(&s0));
+            mux.set_on_physical_failure(move |retired| {
+                session.retire_connection();
+                *slot.lock().unwrap() = Some(retired());
+            });
+
+            if retired_first {
+                s0.retire_connection();
+                assert!(mux.is_dead(), "dead as soon as the retirement is requested");
+            }
+            drop(server_io);
+            mux.shared.mark_dead(FatalSmpError::Closed(
+                "the peer ended the stream".to_string(),
+            ));
+            assert_eq!(
+                *reported.lock().unwrap(),
+                Some(true),
+                "retired first: {retired_first}"
+            );
+            let error = s0.recv_data().await;
+            assert!(
+                matches!(
+                    &error,
+                    Err(Error::ConnectionClosed(message))
+                        if message.contains("retired") == retired_first
+                ),
+                "retired first: {retired_first}: {error:?}"
+            );
+        }
     }
 
     /// Custom Stream simulating Windows `SchannelTlsStream`: returns partial writes

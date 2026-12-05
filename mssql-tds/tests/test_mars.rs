@@ -955,40 +955,43 @@ async fn mock_mars_close_lets_a_settling_request_finish() {
     let _ = server_handle.await;
 }
 
-/// A dropped request whose session never settles is closed with the rest of
-/// its response unread. That response may have changed the environment, so
-/// the next request admitted alone asks the server.
+/// A dropped request whose session does not settle in time is not closed: its
+/// request may still be running, and a FIN would leave the server session in
+/// the kill state for the next request to find (spec-ambiguities.md, MC-SMP
+/// 3.1.4.4). The connection is retired instead.
 #[tokio::test]
-async fn mock_mars_unsettled_cleanup_leaves_the_environment_to_the_server() {
-    let (mut client, _store, shutdown_tx, server_handle) =
+async fn mock_mars_cleanup_that_does_not_settle_retires_the_connection() {
+    let (client, store, shutdown_tx, server_handle) =
         mars_client_with_a_settling_request(Duration::from_secs(10)).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    while client.active_mars_request_count() != 0 {
+    while !client.is_connection_dead() {
         assert!(
             std::time::Instant::now() < deadline,
             "cleanup never gave up"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(!client.is_connection_dead());
-    assert_eq!(client.current_database(), "master");
+    assert!(matches!(
+        client.execute_request("SELECT OK".to_string(), ()).await,
+        Err(Error::ConnectionClosed(_))
+    ));
+    let smp = first_smp_details(&store).await;
+    assert!(smp.fin_sids.is_empty(), "{smp:?}");
 
-    let (mut fresh, res) = client
-        .execute_request("SELECT OK".to_string(), ())
-        .await
-        .unwrap();
-    assert_eq!(res, StatementResult::Rows);
-    fresh.close_query().await.unwrap();
-    assert_eq!(client.current_database(), "tempdb");
-
-    drop(fresh);
-    client.close_connection().await.unwrap();
+    drop(client);
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
 }
 
+/// An operation whose future was dropped while its request ran took its parser
+/// state with it. Closing its session would leave the server session in the kill
+/// state for the connection's next request (spec-ambiguities.md, MC-SMP 3.1.4.4),
+/// so the session is cancelled with ATTENTION, read to the acknowledgement
+/// without parsing, and reused. The response it skipped may have changed the
+/// environment and session state: both are invalidated before the settlement
+/// ends, and the next request admitted alone asks the server for the environment.
 #[tokio::test]
-async fn mock_mars_interrupted_execute_closes_its_session() {
+async fn mock_mars_interrupted_execute_settles_its_session_with_attention() {
     let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     {
@@ -999,6 +1002,10 @@ async fn mock_mars_interrupted_execute_closes_its_session() {
         );
         reg.register("SELECT 9", int_rows_response("v", &[9]));
         reg.register(ENV_PROBE, env_probe_response("tempdb", "us_english"));
+        reg.register(
+            ATTENTION_DELAY_KEY,
+            QueryResponse::select_one().with_delay(Duration::from_millis(300)),
+        );
     }
     let mut client = connect_client(mars_context(addr), addr)
         .await
@@ -1011,12 +1018,18 @@ async fn mock_mars_interrupted_execute_closes_its_session() {
     )
     .await;
     assert!(interrupted.is_err(), "the response is delayed");
-    // Its response is still owed on that session, so the session is closed
-    // rather than read from or cached.
     assert!(matches!(
         request.next_row().await,
         Err(Error::UsageError(_))
     ));
+    assert_eq!(client.active_mars_request_count(), 1, "still settling");
+    assert_eq!(
+        client.mars_env_uncertain_and_recovery_disabled(),
+        Some((true, true))
+    );
+    client.wait_for_mars_idle(Some(5), None).await.unwrap();
+    assert_eq!(client.mars_cached_session_count(), 1);
+
     assert_eq!(
         request.execute("SELECT 9".to_string(), ()).await.unwrap(),
         StatementResult::Rows
@@ -1024,17 +1037,21 @@ async fn mock_mars_interrupted_execute_closes_its_session() {
     assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 9);
     request.close_query().await.unwrap();
     assert!(!client.is_connection_dead());
-    // The unread response may have changed the environment, so the next
-    // request asked the server for it.
     assert_eq!(client.current_database(), "tempdb");
+    let settled = client.mars_unparsed_settlements().unwrap();
+    assert_eq!((settled.attentions, settled.withdrawals), (1, 0));
 
-    let smp = wait_for_smp_details(&store, |smp| smp.smp_fin_count >= 1).await;
+    let smp = first_smp_details(&store).await;
     assert!(smp.protocol_violations.is_empty(), "{smp:?}");
-    assert!(
-        smp.tds_packets.iter().all(|p| p.packet_type != 0x06),
-        "{smp:?}"
-    );
-    assert_eq!(smp.opened_sids, vec![0, 1]);
+    assert!(smp.fin_sids.is_empty(), "{smp:?}");
+    assert_eq!(smp.opened_sids, vec![0]);
+    let attentions: Vec<u16> = smp
+        .tds_packets
+        .iter()
+        .filter(|p| p.packet_type == 0x06)
+        .map(|p| p.sid)
+        .collect();
+    assert_eq!(attentions, vec![0]);
 
     drop(request);
     client.close_connection().await.unwrap();
@@ -1044,11 +1061,12 @@ async fn mock_mars_interrupted_execute_closes_its_session() {
 
 /// A primary-client command dropped before its response arrives leaves the
 /// response owed on its session, which its statement state cannot show. The
-/// session is closed instead of cached, so the next request never reads that
-/// response, and the environment it may have changed is asked for; inside a
-/// transaction the connection is retired.
+/// session is settled with ATTENTION like an interrupted request's and cached
+/// again, and the environment it may have changed is asked for; inside a
+/// transaction the connection is retired. A lease's command dropped the same
+/// way settles the same way. No session whose request may still run is closed.
 #[tokio::test]
-async fn mock_mars_primary_command_dropped_before_its_response_closes_its_session() {
+async fn mock_mars_primary_command_dropped_before_its_response_settles_its_session() {
     let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     {
@@ -1077,11 +1095,10 @@ async fn mock_mars_primary_command_dropped_before_its_response_closes_its_sessio
         .await;
         assert!(interrupted.is_err(), "the response is delayed");
         client.close_query().await.unwrap();
-        assert_eq!(client.active_mars_request_count(), 0);
-        assert_eq!(client.mars_cached_session_count(), 0);
         assert_eq!(client.is_connection_dead(), in_transaction);
         if !in_transaction {
-            wait_for_smp_details(&store, |smp| smp.smp_fin_count >= 1).await;
+            client.wait_for_mars_idle(Some(5), None).await.unwrap();
+            assert_eq!(client.mars_cached_session_count(), 1);
             let (mut next, res) = client
                 .execute_request("SELECT 9".to_string(), ())
                 .await
@@ -1091,8 +1108,6 @@ async fn mock_mars_primary_command_dropped_before_its_response_closes_its_sessio
             next.close_query().await.unwrap();
             assert_eq!(client.current_database(), "tempdb");
 
-            // A lease's command dropped the same way: its session settles in the
-            // background and is closed rather than cached.
             let handle = client.mars_handle().unwrap();
             let mut lease = handle.acquire_session(false, None, None).await.unwrap();
             let interrupted = tokio::time::timeout(
@@ -1103,7 +1118,7 @@ async fn mock_mars_primary_command_dropped_before_its_response_closes_its_sessio
             assert!(interrupted.is_err(), "the response is delayed");
             lease.release();
             client.wait_for_mars_idle(Some(5), None).await.unwrap();
-            assert_eq!(client.mars_cached_session_count(), 0);
+            assert_eq!(client.mars_unparsed_settlements().unwrap().attentions, 2);
             let (mut next, _) = client
                 .execute_request("SELECT 9".to_string(), ())
                 .await
@@ -1113,6 +1128,191 @@ async fn mock_mars_primary_command_dropped_before_its_response_closes_its_sessio
         }
         let _ = client.close_connection().await;
     }
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    let store = store.lock().await;
+    for &conn_id in store.all().keys() {
+        let smp = store.smp_details(conn_id).unwrap();
+        assert!(smp.fins_on_active_requests.is_empty(), "{smp:?}");
+        assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    }
+}
+
+/// An operation dropped while it waits for the acknowledgement of its own
+/// ATTENTION may have read part of it, so no drain can tell where that
+/// acknowledgement ends: the connection is retired, not the session closed.
+#[tokio::test]
+async fn mock_mars_request_dropped_awaiting_its_attention_retires_the_connection() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            "SELECT SLOW",
+            int_rows_response("v", &[1]).with_delay(Duration::from_secs(2)),
+        );
+        reg.register(
+            ATTENTION_DELAY_KEY,
+            QueryResponse::select_one().with_delay(Duration::from_secs(2)),
+        );
+    }
+    let client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut request = client.create_request().unwrap();
+    let cancel = CancelHandle::new();
+    let interrupted = tokio::time::timeout(Duration::from_millis(400), async {
+        let cancel_soon = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel.cancel();
+        };
+        let execute = request.execute(
+            "SELECT SLOW".to_string(),
+            ExecuteOptions {
+                cancel: Some(&cancel),
+                ..Default::default()
+            },
+        );
+        tokio::join!(execute, cancel_soon).0
+    })
+    .await;
+    assert!(interrupted.is_err(), "the acknowledgement is delayed");
+    let smp = wait_for_smp_details(&store, |smp| {
+        smp.tds_packets.iter().any(|p| p.packet_type == 0x06)
+    })
+    .await;
+    assert!(smp.fin_sids.is_empty(), "{smp:?}");
+    drop(request);
+    assert!(client.is_connection_dead());
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    let smp = first_smp_details(&store).await;
+    assert!(smp.fin_sids.is_empty(), "{smp:?}");
+}
+
+/// A lease whose own cancellation is dropped while it waits for the
+/// acknowledgement keeps its response open, but its ATTENTION is outstanding:
+/// the acknowledgement of a second one could not be told from the first's, so
+/// the connection is retired, not the session cancelled again or closed.
+#[tokio::test]
+async fn mock_mars_lease_dropped_awaiting_its_cancel_retires_the_connection() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let values: Vec<i32> = (0..100_000).collect();
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT BIG", int_rows_response("v", &values));
+        reg.register(
+            ATTENTION_DELAY_KEY,
+            QueryResponse::select_one().with_delay(Duration::from_millis(800)),
+        );
+    }
+    let client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let handle = client.mars_handle().unwrap();
+    let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+    assert_eq!(
+        lease.execute("SELECT BIG".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    let cancelled = tokio::time::timeout(Duration::from_millis(200), lease.cancel_query(0)).await;
+    assert!(cancelled.is_err(), "the acknowledgement is delayed");
+    assert!(lease.has_open_batch());
+    lease.release();
+    assert!(client.is_connection_dead());
+
+    // Past the delayed acknowledgement, where a second ATTENTION would be
+    // answered too.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    let smp = first_smp_details(&store).await;
+    let attentions = smp
+        .tds_packets
+        .iter()
+        .filter(|p| p.packet_type == 0x06)
+        .count();
+    assert_eq!(attentions, 1, "{smp:?}");
+    assert!(smp.fin_sids.is_empty(), "{smp:?}");
+}
+
+/// A response whose final DONE arrives in a packet without EOM, followed by a
+/// packet carrying only EOM, has ended when that DONE is read: its outputs are
+/// kept and its session is cached once the last packet is read, with no
+/// ATTENTION and nothing invalidated.
+#[tokio::test]
+async fn mock_mars_response_ending_in_an_empty_packet_keeps_its_outputs() {
+    let (addr, registry, store, shutdown_tx, server_handle) = start_mars_server(SmpMockConfig {
+        empty_eom_after_response: true,
+        ..Default::default()
+    })
+    .await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register_with_trailing_info(
+            "SELECT 7",
+            int_rows_response("v", &[7]),
+            vec![mssql_mock_tds::InfoMessage::new(
+                50000,
+                10,
+                "after the rows",
+            )],
+        );
+        reg.set_update_count("UPDATE T SET A = 1", 3);
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    let mut request = client.create_request().unwrap();
+    assert_eq!(
+        request.execute("SELECT 7".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 7);
+    assert!(request.next_row().await.unwrap().is_none());
+    assert_eq!(request.advance().await.unwrap(), StatementResult::End);
+    let messages: Vec<_> = request
+        .info_messages()
+        .iter()
+        .map(|info| info.message.clone())
+        .collect();
+    assert_eq!(messages, ["after the rows"]);
+    client.wait_for_mars_idle(Some(5), None).await.unwrap();
+    assert_eq!(client.mars_cached_session_count(), 1);
+
+    assert_eq!(
+        client
+            .execute("UPDATE T SET A = 1".to_string(), ())
+            .await
+            .unwrap(),
+        StatementResult::NoRows {
+            rows_affected: Some(3)
+        }
+    );
+    assert_eq!(client.last_rows_affected(), 3);
+    client.wait_for_mars_idle(Some(5), None).await.unwrap();
+    assert_eq!(client.mars_cached_session_count(), 1);
+    let settled = client.mars_unparsed_settlements().unwrap();
+    assert_eq!((settled.tails, settled.attentions), (2, 0));
+    assert_eq!(
+        client.mars_env_uncertain_and_recovery_disabled(),
+        Some((false, false))
+    );
+
+    let smp = first_smp_details(&store).await;
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    assert!(smp.fin_sids.is_empty(), "{smp:?}");
+    assert_eq!(smp.opened_sids, vec![0]);
+    assert!(
+        smp.tds_packets.iter().all(|p| p.packet_type != 0x06),
+        "{smp:?}"
+    );
+
+    drop(request);
+    client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
 }
@@ -2767,15 +2967,20 @@ async fn mock_mars_withdrawn_reset_carrier_rearms_the_reset() {
     let _ = server_handle.await;
 }
 
+/// A request dropped partway through sending its message: the server holds part
+/// of it, so the session is not closed (that leaves the server session in the
+/// kill state) and no ATTENTION may follow (MS-TDS 2.2.1.7). A packet with
+/// IGNORE and EOM and no payload withdraws the message once send credit
+/// returns. The reset bit it carried is handed back only after the server's
+/// DONE_ERROR shows the message was discarded, so the next request carries the
+/// reset on the same session.
 #[tokio::test]
-async fn mock_mars_request_dropped_mid_send_closes_its_session() {
-    // No ACKs on the first session: the carrier's first four packets go out
-    // and its future is dropped waiting for credit for the fifth.
-    let cfg = SmpMockConfig {
-        stall_ack_on_sid: Some(0),
-        ..Default::default()
-    };
-    let (addr, registry, store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+async fn mock_mars_request_dropped_mid_send_is_withdrawn() {
+    // ACKs on the first session resume 2 s after its first frame: the
+    // carrier's first four packets go out and its future is dropped waiting
+    // for credit for the fifth.
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(stalled_first_session(Duration::from_secs(2))).await;
     registry
         .lock()
         .await
@@ -2793,11 +2998,10 @@ async fn mock_mars_request_dropped_mid_send_closes_its_session() {
     .await;
     assert!(interrupted.is_err(), "the fifth packet has no credit");
     drop(carrier);
-    // MS-TDS 2.2.1.7 forbids ATTENTION before the message is complete; the
-    // session's FIN discards it, reset bit included.
-    assert!(client.reset_pending());
     assert!(!client.is_connection_dead());
 
+    // Admitted only once the reset is handed back, after the DONE_ERROR: by
+    // then the withdrawn session is cached again and carries the reset.
     let (mut fresh, res) = client
         .execute_request("SELECT 9".to_string(), ())
         .await
@@ -2806,17 +3010,20 @@ async fn mock_mars_request_dropped_mid_send_closes_its_session() {
     assert_eq!(expect_int(&fresh.next_row().await.unwrap().unwrap()), 9);
     fresh.close_query().await.unwrap();
     assert!(!client.reset_pending());
+    assert_eq!(client.mars_unparsed_settlements().unwrap().withdrawals, 1);
 
-    let smp = wait_for_smp_details(&store, |smp| smp.smp_fin_count >= 1).await;
+    let smp = first_smp_details(&store).await;
     assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    assert!(smp.fin_sids.is_empty(), "{smp:?}");
     assert!(
         smp.tds_packets.iter().all(|p| p.packet_type != 0x06),
         "{smp:?}"
     );
-    assert_eq!(smp.opened_sids, vec![0, 1]);
-    let statuses = |sid| -> Vec<u8> { batch_packets(&smp, sid).iter().map(|p| p.0).collect() };
-    assert_eq!(statuses(0), vec![0x08, 0x00, 0x00, 0x00]);
-    assert_eq!(statuses(1), vec![0x09]);
+    assert_eq!(smp.opened_sids, vec![0]);
+    let packets = batch_packets(&smp, 0);
+    let statuses: Vec<u8> = packets.iter().map(|p| p.0).collect();
+    assert_eq!(statuses, vec![0x08, 0x00, 0x00, 0x00, 0x03, 0x09]);
+    assert_eq!(packets[4].1, 8, "the withdrawal carries no payload");
 
     drop(fresh);
     client.close_connection().await.unwrap();

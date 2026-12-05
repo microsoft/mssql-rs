@@ -10,7 +10,7 @@ use crate::connection::mars::{
 };
 use crate::connection::session_recovery::{RecoveryContext, SessionRecoveryData};
 use crate::connection::transport::any_transport::AnyTransport;
-use crate::connection::transport::network_transport::NetworkTransport;
+use crate::connection::transport::network_transport::{NetworkTransport, SmpSettlement};
 use crate::connection::transport::smp::SmpMultiplexer;
 use crate::connection_provider::tds_connection_provider::ConnectionParts;
 use crate::datatypes::bulk_copy_metadata::BulkCopyColumnMetadata;
@@ -1093,27 +1093,14 @@ impl Drop for TdsClient {
             mars.recycle_session_settings(self.negotiated_settings.take());
             return;
         }
-        // Settle any primary-client active request token before dropping.
-        if let Some(mut guard) = state.primary_reset_guard.take() {
-            if state.reset_acked {
-                guard.mark_acknowledged();
-            }
-            drop(guard);
-        }
-        if let Some(_token) = state.primary_token.take() {
-            if std::mem::take(&mut state.batch_env).any() {
-                mars.abort_batch_env_mutation();
-            }
-            let clean = !self.has_open_batch()
-                && !self.has_active_streamed_write()
-                && self.is_smp_transport_clean();
-            if clean {
-                if let Some(net) = self.take_network_transport_for_mars_cache() {
-                    mars.checkin_session(net);
-                }
-            } else {
-                mars.mark_unrecoverable();
-            }
+        // A command still running when its client goes away is settled like a
+        // dropped request's.
+        self.release_mars_primary_session(true);
+        if let Some(state) = self.mars_state.as_mut()
+            && let Some(mut guard) = state.primary_reset_guard.take()
+            && state.reset_acked
+        {
+            guard.mark_acknowledged();
         }
     }
 }
@@ -1441,6 +1428,27 @@ impl TdsClient {
         self.mars.as_ref().map(|mars| mars.window_growths())
     }
 
+    /// Sessions this MARS connection settled without parser state, by kind;
+    /// `None` without MARS.
+    #[cfg(feature = "test-util")]
+    pub fn mars_unparsed_settlements(
+        &self,
+    ) -> Option<crate::connection::mars::MarsSettlementCounts> {
+        self.mars.as_ref().map(|mars| mars.unparsed_settlements())
+    }
+
+    /// Whether the MARS connection's environment awaits a resync, and whether
+    /// its session recovery was disabled; `None` without MARS.
+    #[cfg(feature = "test-util")]
+    pub fn mars_env_uncertain_and_recovery_disabled(&self) -> Option<(bool, bool)> {
+        self.mars.as_ref().map(|mars| {
+            (
+                mars.is_env_state_uncertain(),
+                mars.session_recovery_disabled(),
+            )
+        })
+    }
+
     /// Aborts the MARS connection's physical transport as a network failure
     /// would; does nothing without MARS.
     #[cfg(feature = "test-util")]
@@ -1691,18 +1699,17 @@ impl TdsClient {
             .is_some_and(|state| state.operation_in_flight)
     }
 
-    /// The server holds part of a message on this `[MC-SMP]` session.
-    pub(crate) fn smp_mid_message(&self) -> bool {
-        matches!(&self.transport, AnyTransport::Network(net) if net.smp_mid_message())
-    }
-
-    /// A request ended on this `[MC-SMP]` session and its response has not.
-    fn smp_response_owed(&self) -> bool {
-        matches!(&self.transport, AnyTransport::Network(net) if net.smp_response_owed())
+    /// How this client's `[MC-SMP]` session is settled before it is cached
+    /// again; a session client without one only closes.
+    pub(crate) fn smp_settlement(&self) -> SmpSettlement {
+        self.transport
+            .as_network()
+            .map_or(SmpSettlement::Close, NetworkTransport::smp_settlement)
     }
 
     /// A request session that never touched the shared transaction can fail on
-    /// its own: closing it (`FIN`) discards its work without affecting siblings.
+    /// its own: the session is settled when its request lets it go, which ends
+    /// the connection only if the failed request may still be running there.
     fn mars_failure_is_session_local(&self) -> bool {
         self.mars_state
             .as_ref()
@@ -1716,13 +1723,6 @@ impl TdsClient {
             AnyTransport::network(NetworkTransport::from_smp_template_parked(&template));
         let taken = std::mem::replace(&mut self.transport, placeholder);
         taken.into_network()
-    }
-
-    pub(crate) fn is_smp_transport_clean(&self) -> bool {
-        matches!(
-            &self.transport,
-            AnyTransport::Network(net) if net.is_smp_clean()
-        )
     }
 
     pub(crate) fn has_active_streamed_write(&self) -> bool {
@@ -1821,55 +1821,69 @@ impl TdsClient {
     /// no-op without MARS, on session clients, while the batch is open, and
     /// while the command holds its session for its own request.
     fn release_mars_primary_session_if_clean(&mut self) {
+        self.release_mars_primary_session(false);
+    }
+
+    /// [`Self::release_mars_primary_session_if_clean`]; `dropping` is the client
+    /// being dropped, which releases a session whose batch is still open too.
+    ///
+    /// A command whose future was dropped before its response ended, or while its
+    /// request was being sent, took its parser and send state with it. Its
+    /// session is settled from transport facts alone (see
+    /// `MarsConnection::settle_session`), its result state is cleared, and
+    /// inside a transaction the connection is retired: the unread response may
+    /// have changed the transaction.
+    fn release_mars_primary_session(&mut self, dropping: bool) {
         let Some(mars) = self.mars.clone() else {
             return;
         };
-        if !self.mars_primary_admitted() || self.mars_primary_session_held() {
+        if !self.mars_primary_admitted() || (!dropping && self.mars_primary_session_held()) {
             return;
         }
-        if self.has_open_batch() || self.has_active_streamed_write() {
+        let open = self.has_open_batch() || self.has_active_streamed_write();
+        if open && !dropping {
             return;
         }
-        if self.smp_response_owed() {
-            // The command's future was dropped before its response ended. As for
-            // an interrupted `TdsRequest`, its session is closed with the rest
-            // unread, which may have changed the environment or, inside a
-            // transaction, the transaction.
+        let settlement = self.smp_settlement();
+        let finished = !open && matches!(settlement, SmpSettlement::Clean | SmpSettlement::Tail);
+        if !finished {
             self.abort_mars_batch_env_if_dirty();
-            mars.mark_env_uncertain();
+            if !dropping {
+                self.normalize_after_attention();
+            }
             if self.mars_request_in_transaction() {
                 warn!(
                     "MARS primary command interrupted inside a transaction; retiring physical connection"
                 );
                 mars.mark_unrecoverable();
             }
-            drop(self.take_network_transport_for_mars_cache());
         }
         self.commit_mars_batch_env_if_dirty();
         mars.sync_env_into_settings(&mut self.negotiated_settings);
         self.execution_context
             .set_transaction_descriptor(mars.current_transaction_descriptor());
 
+        let mut withdrawn = None;
         if let Some(state) = self.mars_state.as_mut() {
             if let Some(mut guard) = state.primary_reset_guard.take() {
                 if state.reset_acked {
                     guard.mark_acknowledged();
+                } else if settlement == SmpSettlement::Withdrawal {
+                    // Handed back only once the server answers the withdrawal.
+                    withdrawn = Some(guard);
                 }
-                drop(guard);
                 // The shared reset phase owns the reset from here: re-armed for
                 // whichever request is next, acknowledged, or the connection retired.
                 self.reset_state = ResetAckState::Idle;
             }
             state.reset_acked = false;
         }
-
-        if self.is_smp_transport_clean()
-            && let Some(net) = self.take_network_transport_for_mars_cache()
-        {
-            mars.checkin_session(net);
-        }
-        if let Some(state) = self.mars_state.as_mut() {
-            state.primary_token = None;
+        let token = self
+            .mars_state
+            .as_mut()
+            .and_then(|state| state.primary_token.take());
+        if let Some(net) = self.take_network_transport_for_mars_cache() {
+            mars.settle_session(net, token, withdrawn);
         }
     }
 
@@ -4416,7 +4430,7 @@ impl TdsClient {
             }
         }
 
-        self.rearm_withdrawn_reset(carried_reset);
+        let hand_back_reset = self.rearm_withdrawn_reset(carried_reset);
 
         // The server acknowledges an ignored message with a DONE. Leaving it
         // unread would desynchronize the next command.
@@ -4443,7 +4457,12 @@ impl TdsClient {
         self.cancel_handle = saved_cancel;
         self.remaining_request_timeout = saved_timeout;
         match drained {
-            Ok(_) => Withdrawal::Done,
+            Ok(_) => {
+                if hand_back_reset {
+                    self.hand_back_withdrawn_mars_reset();
+                }
+                Withdrawal::Done
+            }
             Err(error) => Withdrawal::Failed(error),
         }
     }
@@ -4459,24 +4478,35 @@ impl TdsClient {
     /// as the bit goes out (`SendPacket`, `tds/TdsSend.cpp`) and re-arms only on
     /// pooled reuse (`odbc/sqlcmisc.cpp`). It has the same hole and never
     /// notices, having no reset-acknowledgement check to break.
-    fn rearm_withdrawn_reset(&mut self, carried_reset: ResetConnectionMode) {
+    ///
+    /// A MARS reset is re-armed on the connection, where any session's next
+    /// request can take it, so only once the server has answered the withdrawal:
+    /// returns `true` when [`Self::hand_back_withdrawn_mars_reset`] must follow
+    /// that answer.
+    fn rearm_withdrawn_reset(&mut self, carried_reset: ResetConnectionMode) -> bool {
         if carried_reset == ResetConnectionMode::None {
-            return;
+            return false;
         }
-        if let Some(state) = self.mars_state.as_mut() {
-            // A MARS reset is armed on the connection and its carrier guard
-            // re-arms it there. Arming this session instead would hand the bit
-            // to whichever request checks the session out next.
+        if self.mars_state.is_some() {
             self.transport.as_writer().take_reset_dispatched();
             self.reset_state = ResetAckState::Idle;
+            return true;
+        }
+        // Also clears the dispatch record packet 1 left behind.
+        self.transport.as_writer().set_reset_mode(carried_reset);
+        false
+    }
+
+    /// Re-arms a MARS reset whose carrying message the server answered as
+    /// withdrawn, through its carrier guard. Arming this session instead would
+    /// hand the bit to whichever request checks the session out next.
+    fn hand_back_withdrawn_mars_reset(&mut self) {
+        if let Some(state) = self.mars_state.as_mut() {
             match state.primary_reset_guard.take() {
                 Some(guard) => guard.release_withdrawn(),
                 None => state.reset_withdrawn = true,
             }
-            return;
         }
-        // Also clears the dispatch record packet 1 left behind.
-        self.transport.as_writer().set_reset_mode(carried_reset);
     }
 
     /// Completes a send, retracting the half-sent message when serialization
@@ -4984,8 +5014,6 @@ impl TdsClient {
                 .collect()
         };
 
-        // STEP 2: Send INSERT BULK command and consume response
-        // Use the filtered metadata so the command only references mapped columns
         if self.negotiated_settings.vector_version() < 2
             && mapped_column_metadata.iter().any(|column| {
                 column.sql_type == crate::datatypes::bulk_copy_metadata::SqlDbType::Vector
@@ -4997,21 +5025,6 @@ impl TdsClient {
                 self.negotiated_settings.vector_version()
             )));
         }
-        let insert_bulk_command =
-            build_insert_bulk_command(&table_name, &mapped_column_metadata, &options)?;
-        // Held until the data message is sent: the rows load in the transaction
-        // the preamble ran in.
-        let mars_txn_guard = self.stamp_mars_transaction().await?;
-        self.send_batch_and_consume_response(
-            insert_bulk_command,
-            timeout_sec,
-            operation_deadline,
-            cancel_handle,
-        )
-        .await?;
-
-        // STEP 3: Create streaming writer and begin
-        let default_collation = self.get_collation();
 
         // Always Encrypted: when column encryption is negotiated and enabled,
         // resolve the plaintext CEK for each encrypted destination column so the
@@ -5020,6 +5033,9 @@ impl TdsClient {
         // With `allow_encrypted_value_modifications`, the caller supplies
         // ciphertext directly, so we skip CEK resolution entirely and let the
         // writer pass those values through verbatim.
+        //
+        // Resolved before the INSERT BULK preamble: once it is answered the server
+        // waits for bulk data, which a key store failure would never send.
         let has_encrypted_columns = mapped_column_metadata.iter().any(|c| c.is_encrypted);
         let encrypt_bulk_copy = self.should_encrypt_bulk_copy() && has_encrypted_columns;
         let passthrough_ciphertext =
@@ -5064,6 +5080,30 @@ impl TdsClient {
             } else {
                 Vec::new()
             };
+
+        // STEP 2: Send INSERT BULK command and consume response
+        // Use the filtered metadata so the command only references mapped columns
+        let insert_bulk_command =
+            build_insert_bulk_command(&table_name, &mapped_column_metadata, &options)?;
+        // Held until the data message is sent: the rows load in the transaction
+        // the preamble ran in.
+        let mars_txn_guard = self.stamp_mars_transaction().await?;
+        self.send_batch_and_consume_response(
+            insert_bulk_command,
+            timeout_sec,
+            operation_deadline,
+            cancel_handle,
+        )
+        .await?;
+        // SQL Server now waits for the bulk data this preamble announced, so the
+        // session is not settled until a BulkLoad packet follows or an ATTENTION
+        // ends the wait.
+        if let Some(net) = self.transport.as_network_mut() {
+            net.note_awaiting_bulk_load();
+        }
+
+        // STEP 3: Create streaming writer and begin
+        let default_collation = self.get_collation();
 
         let mut packet_writer = PacketWriter::new(
             PacketType::BulkLoad,
@@ -6878,9 +6918,11 @@ impl TdsClient {
     ///
     /// See [`Self::drain_failure_lost_the_transport`] for the split.
     ///
-    /// Under MARS only this request's `[MC-SMP]` session is retired when it never
-    /// touched the shared transaction: its `FIN` ends the work the drain gave up
-    /// on, and sibling sessions keep the physical connection.
+    /// Under MARS a request that never touched the shared transaction fails on
+    /// its own session: once its request lets the session go, the session is
+    /// closed if the server has finished the request, and the connection is
+    /// retired otherwise, since a `FIN` would leave the server session in the kill
+    /// state (spec-ambiguities.md, MC-SMP 3.1.4.4).
     ///
     /// What this does not do: it does not close the socket. A caller reusing
     /// this `TdsClient` directly is still stopped by the known-dead gate in

@@ -29,7 +29,9 @@ use crate::connection::tds_client::{
     ResultSet, StatementId, StatementResult, StreamedParamStatus, TdsClient, reconnect_with_policy,
 };
 use crate::connection::transport::any_transport::AnyTransport;
-use crate::connection::transport::network_transport::{NetworkTransport, SmpTransportTemplate};
+use crate::connection::transport::network_transport::{
+    NetworkTransport, SmpSettlement, SmpTransportTemplate,
+};
 use crate::connection::transport::smp::{
     INITIAL_SMP_WINDOW, MAX_GROWN_SMP_RECV_WINDOW, MAX_SMP_RECV_WINDOW, SmpMultiplexer,
     SmpRecvWindow,
@@ -681,6 +683,20 @@ pub(crate) enum CachedDescribe {
     Bypass,
 }
 
+/// How many sessions a MARS connection settled without parser state, by how
+/// (see `MarsConnection::settle_session`).
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MarsSettlementCounts {
+    /// Responses whose final DONE was read, finished by reading their last packet.
+    pub tails: u64,
+    /// Messages withdrawn with `EOM | IGNORE`, answered with DONE_ERROR.
+    pub withdrawals: u64,
+    /// Requests cancelled with ATTENTION, read to the acknowledgement.
+    pub attentions: u64,
+}
+
 /// Bounded LIFO cache of up to [`DEFAULT_MARS_SESSION_CACHE_CAPACITY`] clean SMP sessions.
 struct MarsSessionCache {
     sessions: Vec<NetworkTransport>,
@@ -695,37 +711,38 @@ impl MarsSessionCache {
         }
     }
 
+    /// The most recently cached session, which the caller checks outside the lock:
+    /// a transport is never dropped while the cache is locked, since dropping one
+    /// can end the connection (see `NetworkTransport`'s `Drop`).
     fn pop(&mut self) -> Option<NetworkTransport> {
-        while let Some(transport) = self.sessions.pop() {
-            if transport.is_smp_clean() {
-                return Some(transport);
-            }
-            // Stale/dead cached session dropped cleanly (enqueues FIN if mux alive).
-        }
-        None
+        self.sessions.pop()
     }
 
-    fn push(&mut self, mut transport: NetworkTransport) {
+    /// Caches a clean transport, or hands it back for the caller to drop once the
+    /// lock is released.
+    fn push(&mut self, mut transport: NetworkTransport) -> Option<NetworkTransport> {
         // A grown receive window is credit the server may fill while the session
         // sits idle, so the session is closed (`FIN`) and the next request starts
         // from the base window.
         if transport.smp_holds_grown_window() {
             debug!("Closing a MARS session with a grown receive window instead of caching it");
-            return;
+            return Some(transport);
         }
         if self.sessions.len() < self.capacity && transport.is_smp_clean() {
             crate::io::packet_reader::TdsPacketReader::reset_reader(&mut transport);
             transport.set_on_reset_enqueued(None);
             transport.clear_reset_arm();
             self.sessions.push(transport);
+            None
         } else {
-            // Overflow beyond capacity or dirty transport: drop SmpSession -> enqueues FIN.
-            drop(transport);
+            // Overflow beyond capacity or dirty transport: dropped by the caller.
+            Some(transport)
         }
     }
 
-    fn clear(&mut self) {
-        self.sessions.clear();
+    /// Empties the cache, handing the sessions back to be dropped unlocked.
+    fn clear(&mut self) -> Vec<NetworkTransport> {
+        std::mem::take(&mut self.sessions)
     }
 
     fn len(&self) -> usize {
@@ -774,6 +791,8 @@ pub(crate) struct MarsConnection {
     /// instead of deep-cloning `negotiated_template` for every command.
     spare_settings: Mutex<Vec<NegotiatedSettings>>,
     cleanup_tasks: Mutex<JoinSet<()>>,
+    #[cfg(any(test, feature = "test-util"))]
+    unparsed_settlements: Mutex<MarsSettlementCounts>,
 }
 
 impl std::fmt::Debug for MarsConnection {
@@ -823,6 +842,8 @@ impl MarsConnection {
             negotiated_template: Mutex::new(negotiated_clone),
             spare_settings: Mutex::new(Vec::new()),
             cleanup_tasks: Mutex::new(JoinSet::new()),
+            #[cfg(any(test, feature = "test-util"))]
+            unparsed_settlements: Mutex::new(MarsSettlementCounts::default()),
         });
 
         Self::install_failure_hook(&conn, &multiplexer);
@@ -831,9 +852,9 @@ impl MarsConnection {
 
     fn install_failure_hook(conn: &Arc<Self>, mux: &Arc<SmpMultiplexer>) {
         let weak = Arc::downgrade(conn);
-        mux.set_on_physical_failure(move || {
+        mux.set_on_physical_failure(move |retired| {
             if let Some(mars) = weak.upgrade() {
-                mars.on_physical_transport_failure();
+                mars.on_physical_transport_failure(retired);
             }
         });
     }
@@ -850,7 +871,13 @@ impl MarsConnection {
     /// An armed reset does not prevent recovery: no request carried it yet, its
     /// client-side invalidation already happened, and the recovery login is
     /// itself the reset (see [`Self::try_prepare_reset`]).
-    pub(crate) fn on_physical_transport_failure(&self) {
+    ///
+    /// A connection a session `retired`, because its request may still run and
+    /// could not be settled, is never recovered. `retired` is asked with the
+    /// lifecycle lock held: such a session's request releases its admission, under
+    /// that lock, only after the session retired the connection, so a failure
+    /// published before the retirement still sees the admission or the retirement.
+    pub(crate) fn on_physical_transport_failure(&self, retired: &dyn Fn() -> bool) {
         let has_active_txn = self
             .txn_state
             .lock()
@@ -876,7 +903,7 @@ impl MarsConnection {
                     active_requests: 0,
                     reset: ResetPhase::Idle | ResetPhase::Armed(_),
                     generation,
-                } if !has_active_txn && recovery_eligible => {
+                } if !has_active_txn && recovery_eligible && !retired() => {
                     *lc = ConnectionLifecycleState::BrokenIdle { generation };
                 }
                 ConnectionLifecycleState::Live { .. }
@@ -887,10 +914,12 @@ impl MarsConnection {
                 | ConnectionLifecycleState::BrokenUnrecoverable => {}
             }
         }
-        self.session_cache
+        let cached = self
+            .session_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        drop(cached);
         self.reset_notify.notify_waiters();
         self.idle_notify.notify_waiters();
     }
@@ -902,7 +931,8 @@ impl MarsConnection {
             let mut lc = self.lifecycle.lock();
             *lc = ConnectionLifecycleState::BrokenUnrecoverable;
         }
-        self.session_cache
+        let cached = self
+            .session_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
@@ -913,6 +943,7 @@ impl MarsConnection {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         mux.abort();
+        drop(cached);
         self.reset_notify.notify_waiters();
         self.idle_notify.notify_waiters();
     }
@@ -962,6 +993,38 @@ impl MarsConnection {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .window_growths()
+    }
+
+    /// Sessions settled without parser state so far, by kind.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn unparsed_settlements(&self) -> MarsSettlementCounts {
+        *self
+            .unparsed_settlements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn session_recovery_disabled(&self) -> bool {
+        self.shared_recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .session_state_table
+            .master_recovery_disabled
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn count_unparsed_settlement(&self, settlement: SmpSettlement) {
+        let mut counts = self
+            .unparsed_settlements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match settlement {
+            SmpSettlement::Tail => counts.tails += 1,
+            SmpSettlement::Withdrawal => counts.withdrawals += 1,
+            SmpSettlement::Attention => counts.attentions += 1,
+            _ => {}
+        }
     }
 
     pub(crate) fn active_request_count(&self) -> usize {
@@ -1197,13 +1260,18 @@ impl MarsConnection {
     /// Checks out a clean cached [`NetworkTransport`] from the 10-session pool,
     /// or opens a new `[MC-SMP]` session (`SYN`) if the cache is empty.
     pub(crate) fn checkout_session(&self) -> TdsResult<NetworkTransport> {
-        if let Some(transport) = self
-            .session_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop()
-        {
-            return Ok(transport);
+        loop {
+            let cached = self
+                .session_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop();
+            match cached {
+                Some(transport) if transport.is_smp_clean() => return Ok(transport),
+                // A stale cached session (its session or connection failed meanwhile).
+                Some(stale) => drop(stale),
+                None => break,
+            }
         }
         let mux = Arc::clone(
             &self
@@ -1220,17 +1288,20 @@ impl MarsConnection {
         Ok(NetworkTransport::from_smp_session(session, &template))
     }
 
-    /// Returns a clean [`NetworkTransport`] to the 10-session cache (or drops it
-    /// to emit `FIN` if full or dirty).
+    /// Returns a clean [`NetworkTransport`] to the 10-session cache, or drops it
+    /// when the cache is full or it is dirty: a `FIN` closes it, unless its
+    /// request may still run, which retires the connection instead.
     pub(crate) fn checkin_session(&self, transport: NetworkTransport) {
         if matches!(
             *self.lifecycle.lock(),
             ConnectionLifecycleState::Live { .. }
         ) {
-            self.session_cache
+            let rejected = self
+                .session_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(transport);
+            drop(rejected);
         }
     }
 
@@ -1549,10 +1620,12 @@ impl MarsConnection {
         }
 
         // Clear stale sessions and prepared handles, install fresh multiplexer.
-        self.session_cache
+        let stale = self
+            .session_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        drop(stale);
         self.spare_settings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1655,11 +1728,10 @@ impl MarsConnection {
     /// request that ran inside or changed the shared transaction retires the
     /// connection: its transaction state after the cut is unknown.
     ///
-    /// An interrupted operation left no parser state to drain with, and while
-    /// the server holds part of a message an ATTENTION would break MS-TDS
-    /// 2.2.1.7, so both sessions are closed (`FIN`), ending the response or the
-    /// partial message with them. Otherwise a bounded task withdraws a streamed
-    /// write or abandons the response, as the plain path does.
+    /// While its parser state is intact, a bounded task withdraws a streamed write
+    /// or abandons the response, as the plain path does. An interrupted operation
+    /// took that state with it, so its session is settled from transport facts
+    /// alone (see [`Self::settle_session`]).
     pub(crate) fn settle_dropped_session(
         self: &Arc<Self>,
         mut client: Box<TdsClient>,
@@ -1669,11 +1741,18 @@ impl MarsConnection {
         settle_carrier_guard(&mut client, &mut guard);
         let interrupted = client.mars_operation_interrupted();
         let streamed = client.has_active_streamed_write();
-        if !interrupted && !streamed && !client.has_open_batch() && client.is_smp_transport_clean()
+        let open_batch = client.has_open_batch();
+        if !interrupted
+            && !streamed
+            && !open_batch
+            && matches!(
+                client.smp_settlement(),
+                SmpSettlement::Clean | SmpSettlement::Tail
+            )
         {
             client.commit_mars_batch_env_if_dirty();
             if let Some(net) = client.take_network_transport_for_mars_cache() {
-                self.checkin_session(net);
+                self.settle_session(net, token, guard);
             }
             return;
         }
@@ -1685,70 +1764,143 @@ impl MarsConnection {
             self.mark_unrecoverable();
             return;
         }
-        let mid_message = client.smp_mid_message();
-        if interrupted || (mid_message && !streamed) {
-            if mid_message && let Some(guard) = guard.take() {
-                // The server discards the partial message, reset bit included.
-                guard.release_withdrawn();
-            }
-            if !mid_message {
-                // The rest of its response, and any environment change in it, goes unread.
-                self.mark_env_uncertain();
-            }
-            debug!(
-                mid_message,
-                "Closing the session of an interrupted MARS request"
+        // An ATTENTION already outstanding (a lease's cancellation dropped while
+        // it waited for the acknowledgement, say) must not be followed by
+        // another: their acknowledgements cannot be told apart.
+        if client.smp_settlement() == SmpSettlement::Unsettleable {
+            warn!(
+                "A dropped MARS request may still run and its session cannot be settled; retiring physical connection"
             );
-            drop(client);
+            self.mark_unrecoverable();
             return;
         }
-        match token {
-            Some(token) => self.handoff_dirty_drop(client, token, guard),
-            None => self.mark_unrecoverable(),
+        if !interrupted && (streamed || open_batch) {
+            if let Some(token) = token.or_else(|| self.cleanup_admission()) {
+                self.handoff_dirty_drop(client, token, guard);
+            }
+            return;
+        }
+        if let Some(net) = client.take_network_transport_for_mars_cache() {
+            self.settle_session(net, token, guard);
+        }
+    }
+
+    /// Settles `net`, the session of a request that ended or was dropped, from
+    /// transport facts alone (see [`SmpSettlement`]), and caches it again when it
+    /// can be. Nothing here closes a session whose request may still run: SQL
+    /// Server would put the session in the kill state (spec-ambiguities.md, MC-SMP
+    /// 3.1.4.4), so such a session is cancelled, or the connection retired.
+    ///
+    /// `guard` is the reset carrier of a message that may be withdrawn; it is
+    /// handed back only once the withdrawal is answered. Response data skipped
+    /// unread may have changed the environment or session state, so both are
+    /// invalidated before anything else runs on the connection.
+    pub(crate) fn settle_session(
+        self: &Arc<Self>,
+        mut net: NetworkTransport,
+        token: Option<ActiveRequestToken>,
+        guard: Option<ResetCarrierGuard>,
+    ) {
+        let settlement = net.smp_settlement();
+        let guard = if settlement == SmpSettlement::Withdrawal {
+            guard
+        } else {
+            // Fails closed if the reset went out unacknowledged, as before.
+            drop(guard);
+            None
+        };
+        if settlement.skips_response() || net.has_unapplied_attention_settlement() {
+            self.invalidate_skipped_response();
+        }
+        match settlement {
+            SmpSettlement::Clean => self.checkin_session(net),
+            SmpSettlement::Discard => {
+                net.discard_unread();
+                self.checkin_session(net);
+            }
+            SmpSettlement::Close => drop(net),
+            SmpSettlement::Unsettleable => {
+                warn!(
+                    "A MARS session whose request may still run cannot be settled; retiring physical connection"
+                );
+                self.mark_unrecoverable();
+            }
+            SmpSettlement::Tail | SmpSettlement::Withdrawal | SmpSettlement::Attention => {
+                // Without a request's token the connection is no longer live, and
+                // nothing on its old multiplexer is reused.
+                let Some(token) = token.or_else(|| self.cleanup_admission()) else {
+                    return;
+                };
+                #[cfg(any(test, feature = "test-util"))]
+                self.count_unparsed_settlement(settlement);
+                let mars = Arc::clone(self);
+                self.spawn_settlement(token, async move {
+                    let mut net = net;
+                    let deadline = tokio::time::Instant::now() + DIRTY_DROP_SETTLEMENT_TIMEOUT;
+                    match net.settle_smp_session(deadline).await {
+                        Ok(()) => {
+                            mars.checkin_session(net);
+                            if let Some(guard) = guard {
+                                // The server discarded the message, reset bit
+                                // included; the request it wakes finds the
+                                // session cached.
+                                guard.release_withdrawn();
+                            }
+                        }
+                        Err(error) => {
+                            warn!(
+                                %error,
+                                ?settlement,
+                                "Could not settle a MARS session; retiring physical connection"
+                            );
+                            mars.mark_unrecoverable();
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// Response data was skipped unread: it may have changed the environment,
+    /// which the next request admitted alone asks the server for, and may have
+    /// carried session state, so session recovery can no longer replay it
+    /// faithfully. Like a server's own disable, that lasts for the connection.
+    fn invalidate_skipped_response(&self) {
+        self.mark_env_uncertain();
+        self.shared_recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .session_state_table
+            .master_recovery_disabled = true;
+    }
+
+    /// Counts a settlement that has no request of its own (an internal probe's)
+    /// as active, so resets and idle waits wait for it; `None` once the
+    /// connection is no longer live.
+    fn cleanup_admission(self: &Arc<Self>) -> Option<ActiveRequestToken> {
+        let mut lc = self.lifecycle.lock();
+        match &mut *lc {
+            ConnectionLifecycleState::Live {
+                active_requests, ..
+            } => {
+                *active_requests += 1;
+                Some(ActiveRequestToken::admitted(self, *active_requests))
+            }
+            _ => None,
         }
     }
 
     /// Hands a dropped request's session and [`ActiveRequestToken`] to a
-    /// bounded connection-owned task that settles its response.
-    ///
-    /// If spawning fails or the task is cancelled before finishing, synchronously
-    /// marks `BrokenUnrecoverable` and aborts the physical transport.
+    /// bounded connection-owned task that settles its response with its parser
+    /// state, as the plain path would.
     fn handoff_dirty_drop(
         self: &Arc<Self>,
         mut client: Box<TdsClient>,
         token: ActiveRequestToken,
         carrier: Option<ResetCarrierGuard>,
     ) {
-        struct CleanupGuard {
-            mars: Arc<MarsConnection>,
-            _token: ActiveRequestToken,
-            settled: bool,
-        }
-        impl Drop for CleanupGuard {
-            fn drop(&mut self) {
-                if !self.settled {
-                    warn!("MARS dirty-drop cleanup cancelled before settling; retiring connection");
-                    self.mars.mark_unrecoverable();
-                }
-            }
-        }
-
         let mars = Arc::clone(self);
-        let runtime_handle = self
-            .multiplexer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .runtime_handle()
-            .clone();
-
-        let guard = CleanupGuard {
-            mars: Arc::clone(self),
-            _token: token,
-            settled: false,
-        };
-
-        let cleanup_fut = async move {
-            let mut guard = guard;
+        self.spawn_settlement(token, async move {
             let mut carrier = carrier;
             let settled = if client.has_active_streamed_write() {
                 client.cancel_streamed_write().await;
@@ -1761,21 +1913,85 @@ impl MarsConnection {
                     .is_ok()
             };
             settle_carrier_guard(&mut client, &mut carrier);
-            if settled
-                && !client.has_open_batch()
-                && !client.has_active_streamed_write()
-                && client.is_smp_transport_clean()
-                && let Some(net) = client.take_network_transport_for_mars_cache()
-            {
-                mars.checkin_session(net);
-            } else {
-                // Closed with its response not read to the end, which may have
-                // changed the environment.
-                debug!("Closing a MARS session whose dropped request did not settle");
-                mars.mark_env_uncertain();
+            let finished =
+                settled && !client.has_open_batch() && !client.has_active_streamed_write();
+            let Some(mut net) = client.take_network_transport_for_mars_cache() else {
+                return;
+            };
+            drop(carrier);
+            match net.smp_settlement() {
+                SmpSettlement::Clean if finished => mars.checkin_session(net),
+                // Only the packets framing the response's final DONE are left.
+                SmpSettlement::Tail if finished => {
+                    let deadline = tokio::time::Instant::now() + DIRTY_DROP_SETTLEMENT_TIMEOUT;
+                    match net.settle_smp_session(deadline).await {
+                        Ok(()) => mars.checkin_session(net),
+                        Err(error) => {
+                            warn!(%error, "Could not read a MARS response's last packet");
+                            mars.mark_unrecoverable();
+                        }
+                    }
+                }
+                SmpSettlement::Attention
+                | SmpSettlement::Withdrawal
+                | SmpSettlement::Unsettleable => {
+                    warn!(
+                        "MARS dirty-drop cleanup did not settle a request that may still run; retiring physical connection"
+                    );
+                    mars.mark_unrecoverable();
+                }
+                SmpSettlement::Clean
+                | SmpSettlement::Tail
+                | SmpSettlement::Discard
+                | SmpSettlement::Close => {
+                    // Closed with its response not read to the end, which may have
+                    // changed the environment; the server is done with it.
+                    debug!("Closing a MARS session whose dropped request did not settle");
+                    mars.invalidate_skipped_response();
+                }
             }
+        });
+    }
+
+    /// Runs `settle` on the connection's runtime as a cleanup task counted by
+    /// `token`, so idle waits, resets and graceful close account for it. A task
+    /// that cannot be spawned, or is cancelled before it finishes, retires the
+    /// connection.
+    fn spawn_settlement(
+        self: &Arc<Self>,
+        token: ActiveRequestToken,
+        settle: impl Future<Output = ()> + Send + 'static,
+    ) {
+        struct CleanupGuard {
+            mars: Arc<MarsConnection>,
+            _token: ActiveRequestToken,
+            settled: bool,
+        }
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                if !self.settled {
+                    warn!("MARS session cleanup cancelled before settling; retiring connection");
+                    self.mars.mark_unrecoverable();
+                }
+            }
+        }
+
+        let guard = CleanupGuard {
+            mars: Arc::clone(self),
+            _token: token,
+            settled: false,
+        };
+        let task = async move {
+            let mut guard = guard;
+            settle.await;
             guard.settled = true;
         };
+        let runtime_handle = self
+            .multiplexer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .runtime_handle()
+            .clone();
 
         // Use JoinSet bound to the captured Tokio runtime handle. If the runtime is
         // shutting down, JoinSet::spawn_on panics — catch via catch_unwind and fail closed!
@@ -1784,16 +2000,21 @@ impl MarsConnection {
                 .cleanup_tasks
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            spawn_reaping_finished(&mut set, cleanup_fut, &runtime_handle);
+            spawn_reaping_finished(&mut set, task, &runtime_handle);
         }));
         if spawned.is_err() {
-            warn!("Failed to spawn MARS dirty-drop cleanup task; retiring physical connection");
+            warn!("Failed to spawn MARS session cleanup task; retiring physical connection");
             self.mark_unrecoverable();
         }
     }
 
     /// Gracefully closes the physical MARS connection: lets in-flight dirty-drop
     /// cleanup tasks settle, drains cached sessions, and shuts down `SmpDriver`.
+    ///
+    /// The one place a session whose request may still run is closed with a
+    /// `FIN`: the shutdown `FIN`s every session. The connection is already
+    /// closed for good by then, so no later request on it can find the server
+    /// session in the kill state (spec-ambiguities.md, MC-SMP 3.1.4.4).
     pub(crate) async fn close_graceful(&self) -> TdsResult<()> {
         {
             let mut rec = self
@@ -1830,10 +2051,12 @@ impl MarsConnection {
             }
         }
 
-        self.session_cache
+        let cached = self
+            .session_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        drop(cached);
         let mux = Arc::clone(
             &self
                 .multiplexer
@@ -2150,7 +2373,13 @@ impl MarsConnection {
             (env.active_env_mutators == 0).then_some(env.database_change_count)
         };
         let timeout = remaining(started)?;
-        let mut client = self.build_session_client(None)?;
+        // Settled like a request's session however the probe ends, dropped
+        // future included.
+        let mut client = ConnectionSessionClient {
+            mars: Arc::clone(self),
+            client: Some(self.build_session_client(None)?),
+        };
+        client.begin_mars_operation();
         let res = async {
             client
                 .execute_internal_resync(
@@ -2167,6 +2396,7 @@ impl MarsConnection {
             Ok::<_, Error>(row)
         }
         .await;
+        client.end_mars_operation();
         match res {
             Ok(Some(row)) => {
                 let db = match row.first() {
@@ -2193,9 +2423,6 @@ impl MarsConnection {
                         env.env_state_uncertain = false;
                     }
                 }
-                if let Some(net) = client.take_network_transport_for_mars_cache() {
-                    self.checkin_session(net);
-                }
                 Ok(())
             }
             Ok(None) => {
@@ -2205,17 +2432,9 @@ impl MarsConnection {
                 ))
             }
             // The core settled its own timeout or cancellation with ATTENTION; a
-            // session it could not settle is retired by the core and closed here.
-            Err(err @ (Error::TimeoutError(_) | Error::OperationCancelledError(_))) => {
-                if !client.mars_operation_interrupted()
-                    && !client.has_open_batch()
-                    && client.is_smp_transport_clean()
-                    && let Some(net) = client.take_network_transport_for_mars_cache()
-                {
-                    self.checkin_session(net);
-                }
-                Err(err)
-            }
+            // session it could not settle is settled, or the connection retired,
+            // by the guard.
+            Err(err @ (Error::TimeoutError(_) | Error::OperationCancelledError(_))) => Err(err),
             Err(err) => {
                 self.mark_unrecoverable();
                 Err(err)
@@ -2372,6 +2591,11 @@ impl MarsConnection {
             {
                 self.checkin_session(net);
             }
+            // A session the error left with a request that may still run retires
+            // the connection when it is dropped, which must happen while the
+            // admission still counts it: released first, a failure published
+            // meanwhile could find the connection idle and recover it.
+            drop(client);
             drop(reset_guard);
             drop(admitted.token);
             res.map(|()| true)
@@ -2394,6 +2618,43 @@ impl Drop for TmRequestInFlight<'_> {
                 "MARS transaction request dropped before its response was read; retiring physical connection"
             );
             self.mars.mark_unrecoverable();
+        }
+    }
+}
+
+/// A session client the connection runs a request of its own on (the
+/// environment resync's probe). However that request ends, its session is
+/// settled like a dropped request's; if its future is dropped first, this
+/// runs while the admission it borrowed is still held (the awaited future is
+/// dropped before the awaiting one's locals), so the settlement's own admission
+/// keeps the connection counted as busy throughout.
+struct ConnectionSessionClient {
+    mars: Arc<MarsConnection>,
+    client: Option<Box<TdsClient>>,
+}
+
+impl std::ops::Deref for ConnectionSessionClient {
+    type Target = TdsClient;
+
+    fn deref(&self) -> &TdsClient {
+        self.client
+            .as_deref()
+            .expect("the client is only taken in Drop")
+    }
+}
+
+impl std::ops::DerefMut for ConnectionSessionClient {
+    fn deref_mut(&mut self) -> &mut TdsClient {
+        self.client
+            .as_deref_mut()
+            .expect("the client is only taken in Drop")
+    }
+}
+
+impl Drop for ConnectionSessionClient {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            self.mars.settle_dropped_session(client, None, None);
         }
     }
 }
@@ -2625,9 +2886,11 @@ impl Drop for MarsSessionLease {
 /// A request handle on one `[MC-SMP]` session of a MARS connection.
 ///
 /// A handle dropped before its response is settled hands its session to a
-/// bounded background settlement, which caches it again or closes it. Only a
-/// request that ran inside or changed the shared transaction retires the
-/// connection.
+/// bounded background settlement, which caches it again, or closes it once the
+/// server has finished the request. A request that ran inside or changed the
+/// shared transaction retires the connection, and so does a session that cannot
+/// be settled: closing one whose request may still run would leave the server
+/// session in the kill state (spec-ambiguities.md, MC-SMP 3.1.4.4).
 #[derive(Debug)]
 pub struct TdsRequest {
     mars: Arc<MarsConnection>,
@@ -2709,15 +2972,20 @@ impl TdsRequest {
         Ok(())
     }
 
-    /// Releases a clean, finished SMP session back to the 10-session cache.
+    /// Releases this request's session once its command's response ended: back to
+    /// the 10-session cache, through the packets still framing that response's
+    /// final DONE if any.
     fn release_session_if_clean(&mut self) {
-        let is_clean = self.inner.as_ref().is_some_and(|c| {
+        let finished = self.inner.as_ref().is_some_and(|c| {
             !c.mars_operation_interrupted()
                 && !c.has_open_batch()
                 && !c.has_active_streamed_write()
-                && c.is_smp_transport_clean()
+                && matches!(
+                    c.smp_settlement(),
+                    SmpSettlement::Clean | SmpSettlement::Tail
+                )
         });
-        if !is_clean {
+        if !finished {
             return;
         }
         self.settle_reset_guard();
@@ -2725,7 +2993,8 @@ impl TdsRequest {
             client.commit_mars_batch_env_if_dirty();
             self.outputs = RequestOutputs::take_from(&mut client);
             if let Some(net) = client.take_network_transport_for_mars_cache() {
-                self.mars.checkin_session(net);
+                self.mars
+                    .settle_session(net, self.active_token.take(), self.reset_guard.take());
             }
         }
         self.reset_guard = None;
@@ -2791,6 +3060,16 @@ impl TdsRequest {
             ));
         }
         self.release_session_if_clean();
+        if let Some(client) = self.inner.take() {
+            // The last command left its session unfinished (its response was cut
+            // short by an error, say): settled like a dropped request's, since
+            // replacing it would close a session whose request may still run.
+            self.mars.settle_dropped_session(
+                client,
+                self.active_token.take(),
+                self.reset_guard.take(),
+            );
+        }
         // A new command's results replace the last one's, as on `TdsClient`.
         self.outputs = None;
         let started = std::time::Instant::now();
@@ -3743,7 +4022,7 @@ mod tests {
         let op = mars.admit_request(None, true, None, None).await.unwrap();
 
         // Physical failure while active_requests == 1 MUST go straight to BrokenUnrecoverable.
-        mars.on_physical_transport_failure();
+        mars.on_physical_transport_failure(&|| false);
         assert!(matches!(
             *mars.lifecycle.lock(),
             ConnectionLifecycleState::BrokenUnrecoverable
@@ -3795,7 +4074,7 @@ mod tests {
         assert_eq!(op.generation, 2);
         drop(op);
 
-        mars.on_physical_transport_failure();
+        mars.on_physical_transport_failure(&|| false);
         assert!(matches!(
             *mars.lifecycle.lock(),
             ConnectionLifecycleState::BrokenIdle { generation: 2 }
@@ -3836,7 +4115,7 @@ mod tests {
     async fn admission_waiting_for_recovery_is_not_rebound_by_another_caller() {
         for recovered_elsewhere in [false, true] {
             let (mars, _server) = recoverable_mars();
-            mars.on_physical_transport_failure();
+            mars.on_physical_transport_failure(&|| false);
             let stale = mars.current_generation();
             let recovering = mars.reconnect_mutex.lock().await;
             let waiting = tokio::spawn({
@@ -3901,7 +4180,7 @@ mod tests {
         carrier.mark_acknowledged();
         finished(waiter).await.unwrap().unwrap().unwrap();
 
-        mars.on_physical_transport_failure();
+        mars.on_physical_transport_failure(&|| false);
         let generation = mars.current_generation();
         *mars.lifecycle.lock() = ConnectionLifecycleState::Recovering { generation };
         let recovering = RecoveringGuard {
@@ -3935,7 +4214,7 @@ mod tests {
         for broken in [false, true] {
             let (mars, _server) = recoverable_mars();
             if broken {
-                mars.on_physical_transport_failure();
+                mars.on_physical_transport_failure(&|| false);
             }
             let before = mars.current_generation();
             let env = mars.shared_env.lock().unwrap();
@@ -4080,19 +4359,26 @@ mod tests {
         assert!(!reused.take_reset_dispatched());
     }
 
+    /// A session holding part of a message is not cached: its request may still
+    /// run, so dropping it retires the connection, which no recovery may follow,
+    /// even idle and recovery-eligible, and no `FIN` reaches the server. The drop
+    /// takes no lock the retirement needs.
     #[tokio::test]
     async fn sessions_holding_part_of_a_message_are_not_cached() {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
         use crate::io::reader_writer::NetworkWriter;
+        use tokio::io::AsyncReadExt;
 
-        let (client_stream, _server) = duplex(64 * 1024);
+        let (client_stream, mut server) = duplex(64 * 1024);
         let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
         let ns = create_test_negotiated_settings_internal();
-        let mars = MarsConnection::new(
-            Arc::clone(&mux),
-            test_template(),
-            &ns,
-            RecoveryContext::new(),
-        );
+        let mut rec = RecoveryContext::new();
+        rec.session_recovery_negotiated = true;
+        rec.client_context = Some(Box::new(ClientContext {
+            connect_retry_count: 1,
+            ..Default::default()
+        }));
+        let mars = MarsConnection::new(Arc::clone(&mux), test_template(), &ns, rec);
         let mut transport =
             NetworkTransport::from_smp_session(mux.open_session().unwrap(), &test_template());
         // An SQL batch packet without EOM (MS-TDS 2.2.3.1.2): the server now
@@ -4104,6 +4390,32 @@ mod tests {
         assert!(!transport.is_smp_clean());
         mars.checkin_session(transport);
         assert_eq!(mars.cached_session_count(), 0);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                *mars.lifecycle.lock(),
+                ConnectionLifecycleState::BrokenUnrecoverable
+            ) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the retirement reaches the connection");
+        let mut flags = Vec::new();
+        loop {
+            let mut raw = [0u8; SMP_HEADER_SIZE];
+            let read = tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
+                .await
+                .expect("the retired connection ends its stream");
+            if read.is_err() {
+                break;
+            }
+            let header = SmpHeader::decode(&raw).unwrap();
+            let mut payload = vec![0u8; header.length as usize - SMP_HEADER_SIZE];
+            server.read_exact(&mut payload).await.unwrap();
+            flags.push(header.flags);
+        }
+        assert!(!flags.contains(&SmpFlags::Fin), "{flags:?}");
     }
 
     #[tokio::test]
@@ -4120,13 +4432,46 @@ mod tests {
         rec.client_context = Some(Box::new(ctx));
 
         let mars = MarsConnection::new(mux, test_template(), &ns, rec);
-        mars.on_physical_transport_failure();
+        mars.on_physical_transport_failure(&|| false);
         assert!(matches!(
             *mars.lifecycle.lock(),
             ConnectionLifecycleState::BrokenIdle { generation: 1 }
         ));
         // BrokenIdle is not yet reported permanently dead so idle recovery can run.
         assert!(!mars.is_dead());
+    }
+
+    /// A connection a session retired is never recovered, and the failure asks
+    /// whether it was with the lifecycle lock held, where requests release their
+    /// admissions: a retiring session's request releases its admission only
+    /// after the session retired the connection, so a failure published before
+    /// the retirement still sees one or the other.
+    #[tokio::test]
+    async fn a_failure_asks_whether_the_connection_was_retired_under_the_lifecycle_lock() {
+        let (client_stream, _server_stream) = duplex(1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mut rec = RecoveryContext::new();
+        rec.session_recovery_negotiated = true;
+        rec.client_context = Some(Box::new(ClientContext {
+            connect_retry_count: 1,
+            ..Default::default()
+        }));
+        let mars = MarsConnection::new(
+            mux,
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            rec,
+        );
+        let asked_under_the_lock = std::cell::Cell::new(None);
+        mars.on_physical_transport_failure(&|| {
+            asked_under_the_lock.set(Some(mars.lifecycle.state.try_lock().is_err()));
+            true
+        });
+        assert_eq!(asked_under_the_lock.get(), Some(true));
+        assert!(matches!(
+            *mars.lifecycle.lock(),
+            ConnectionLifecycleState::BrokenUnrecoverable
+        ));
     }
 
     #[tokio::test]
