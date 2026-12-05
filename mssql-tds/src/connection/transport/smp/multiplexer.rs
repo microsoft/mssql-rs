@@ -4,7 +4,6 @@
 //! `[MC-SMP]` connection multiplexer and per-session async handle.
 
 use std::collections::HashMap;
-use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
@@ -762,8 +761,9 @@ impl SmpSession {
 
     /// Reads the next non-empty `DATA` payload for this session; see
     /// [`Self::poll_recv_data`].
+    #[cfg(test)]
     pub(crate) async fn recv_data(&self) -> TdsResult<Option<Bytes>> {
-        poll_fn(|cx| self.poll_recv_data(cx)).await
+        std::future::poll_fn(|cx| self.poll_recv_data(cx)).await
     }
 
     /// Linearizes `FIN` behind all committed `DATA` on this SID without blocking

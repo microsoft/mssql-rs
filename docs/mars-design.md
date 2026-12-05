@@ -68,7 +68,7 @@ flowchart TB
    - For `LoginOnly`, `disable_ssl()` strips TLS after login before SMP starts.
    - If `ENVCHANGE` Routing (20) or Enhanced Routing (21) arrives, drain the login response, close the socket, reconnect to the routed server, and repeat steps 1–4 before activating SMP.
    - Verify negotiated `LOGINACK` TDS version `>= TdsVersion::V7_2` (reject older negotiated TDS versions with `Error::ProtocolError`).
-5. Immediately after final login succeeds, `NetworkTransport` transfers `Box<dyn Stream>` to `SmpMultiplexer::start(stream)`, starting the single full-duplex `SmpDriver` task. Sessions are opened lazily on demand (`SYN`, starting with `SID = 0`).
+5. Immediately after final login succeeds, `NetworkTransport` transfers `Box<dyn Stream>` to `SmpMultiplexer::start(stream)`, starting the single full-duplex `SmpDriver` task. The multiplexer reads frames from the stream's next byte, so activation fails rather than lose any bytes the transport already read past the login response. Sessions are opened lazily on demand (`SYN`, starting with `SID = 0`).
 
 ---
 

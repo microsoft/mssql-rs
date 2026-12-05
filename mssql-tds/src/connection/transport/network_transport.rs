@@ -1310,6 +1310,46 @@ struct SmpTransportIo {
     on_reset_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+impl SmpTransportIo {
+    /// Copies received payload bytes into `dst`, which is not empty, keeping
+    /// the part of a `DATA` payload that does not fit for the next read;
+    /// `Ready(Ok(0))` once the peer's `FIN` ended the session.
+    fn poll_read(&mut self, cx: &mut Context<'_>, dst: &mut [u8]) -> Poll<TdsResult<usize>> {
+        if self.pending_offset == self.pending.len() {
+            match self.session.poll_recv_data(cx) {
+                Poll::Ready(Ok(Some(payload))) => {
+                    self.pending = payload;
+                    self.pending_offset = 0;
+                }
+                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(0)),
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let take = (self.pending.len() - self.pending_offset).min(dst.len());
+        dst[..take].copy_from_slice(&self.pending[self.pending_offset..self.pending_offset + take]);
+        self.pending_offset += take;
+        if self.pending_offset == self.pending.len() {
+            self.pending = bytes::Bytes::new();
+            self.pending_offset = 0;
+        }
+        Poll::Ready(Ok(take))
+    }
+}
+
+/// The working buffer after its first `filled` bytes. It holds two packets, so
+/// a packet read after the bytes before it were consumed always finds room
+/// (see `NetworkTransport::complete_tds_packet_if_available`); a read into no
+/// room would otherwise look like end of stream, or spin.
+fn read_room(working_buffer: &mut [u8], filled: usize) -> TdsResult<&mut [u8]> {
+    match working_buffer.get_mut(filled..) {
+        Some(room) if !room.is_empty() => Ok(room),
+        _ => Err(crate::error::Error::ImplementationError(format!(
+            "No room left in the TDS read buffer after {filled} bytes"
+        ))),
+    }
+}
+
 /// Backing I/O for [`NetworkTransport`]: either a direct physical stream or a
 /// multiplexed `[MC-SMP]` session.
 enum TransportIo {
@@ -1847,7 +1887,17 @@ impl NetworkTransport {
 
     /// Extracts the raw post-login [`Stream`] so [`SmpMultiplexer`](crate::connection::transport::smp::SmpMultiplexer)
     /// can take exclusive ownership of it when activating MARS.
+    ///
+    /// The multiplexer reads frames from the stream's next byte, so bytes the
+    /// transport already read past the login response would be lost to it.
     pub(crate) fn take_raw_stream(&mut self) -> TdsResult<Box<dyn Stream>> {
+        if self.tds_read_buffer.pending_bytes > 0
+            || self.tds_read_buffer.get_remaining_byte_count() > 0
+        {
+            return Err(crate::error::Error::ProtocolError(
+                "The server sent data after the login response; MARS cannot start".to_string(),
+            ));
+        }
         match self.stream.take() {
             Some(TransportIo::Direct(shared)) => shared.into_inner(),
             Some(TransportIo::Smp(_)) => Err(crate::error::Error::ImplementationError(
@@ -2956,92 +3006,56 @@ impl NetworkTransport {
                     "Cannot read TDS packet: connection has been closed".to_string(),
                 )
             })?;
-            let dst = &mut self.tds_read_buffer.working_buffer[base_offset + bytes_available..];
-            match io {
+            let dst = read_room(
+                &mut self.tds_read_buffer.working_buffer,
+                base_offset + bytes_available,
+            )?;
+            let read = match io {
                 TransportIo::Direct(stream) => {
                     let mut read_buffer = ReadBuf::new(dst);
                     match Pin::new(stream).poll_read(context, &mut read_buffer) {
-                        Poll::Pending => {
-                            self.park_partial_packet(base_offset, bytes_available);
-                            return Ok(None);
-                        }
+                        Poll::Pending => Poll::Pending,
                         Poll::Ready(Err(error)) => {
                             self.known_dead = true;
                             return Err(error.into());
                         }
-                        Poll::Ready(Ok(())) => {
-                            let bytes_read = read_buffer.filled().len();
-                            if bytes_read == 0 {
-                                self.known_dead = true;
-                                let section = if bytes_available < PacketWriter::PACKET_HEADER_SIZE
-                                {
-                                    "header"
-                                } else {
-                                    "payload"
-                                };
-                                return Err(crate::error::Error::ConnectionClosed(format!(
-                                    "Connection closed by server while reading TDS packet {section}"
-                                )));
-                            }
-                            bytes_available += bytes_read;
-                        }
+                        Poll::Ready(Ok(())) => Poll::Ready(read_buffer.filled().len()),
                     }
                 }
-                TransportIo::Smp(smp) => {
-                    let SmpTransportIo {
-                        session,
-                        pending,
-                        pending_offset,
-                        ..
-                    } = smp.as_mut();
-                    if *pending_offset < pending.len() {
-                        let take = (pending.len() - *pending_offset).min(dst.len());
-                        dst[..take]
-                            .copy_from_slice(&pending[*pending_offset..*pending_offset + take]);
-                        *pending_offset += take;
-                        if *pending_offset >= pending.len() {
-                            *pending = bytes::Bytes::new();
-                            *pending_offset = 0;
-                        }
-                        bytes_available += take;
-                        continue;
-                    }
-                    match session.poll_recv_data(context) {
-                        Poll::Ready(Ok(Some(chunk))) => {
-                            let take = chunk.len().min(dst.len());
-                            dst[..take].copy_from_slice(&chunk[..take]);
-                            if take < chunk.len() {
-                                *pending = chunk;
-                                *pending_offset = take;
-                            }
-                            bytes_available += take;
-                        }
-                        Poll::Ready(Ok(None)) => {
-                            // Peer FIN before the TDS packet completed, as in the async path.
+                TransportIo::Smp(smp) => match smp.poll_read(context, dst) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Err(error)) => {
+                        if smp.session.is_dead() {
                             self.known_dead = true;
-                            let section = if bytes_available < PacketWriter::PACKET_HEADER_SIZE {
-                                "header"
-                            } else {
-                                "payload"
-                            };
-                            return Err(crate::error::Error::ConnectionClosed(format!(
-                                "Connection closed by server while reading TDS packet {section}"
-                            )));
                         }
-                        Poll::Ready(Err(error)) => {
-                            if session.is_dead() {
-                                self.known_dead = true;
-                            }
-                            return Err(error);
-                        }
-                        Poll::Pending => {
-                            self.park_partial_packet(base_offset, bytes_available);
-                            return Ok(None);
-                        }
+                        return Err(error);
                     }
+                    Poll::Ready(Ok(bytes_read)) => Poll::Ready(bytes_read),
+                },
+            };
+            match read {
+                Poll::Pending => {
+                    self.park_partial_packet(base_offset, bytes_available);
+                    return Ok(None);
                 }
+                Poll::Ready(0) => return Err(self.closed_mid_packet(bytes_available)),
+                Poll::Ready(bytes_read) => bytes_available += bytes_read,
             }
         }
+    }
+
+    /// The error for a stream that ended `bytes_available` bytes into a TDS
+    /// packet, which leaves the transport dead.
+    fn closed_mid_packet(&mut self, bytes_available: usize) -> crate::error::Error {
+        self.known_dead = true;
+        let section = if bytes_available < PacketWriter::PACKET_HEADER_SIZE {
+            "header"
+        } else {
+            "payload"
+        };
+        crate::error::Error::ConnectionClosed(format!(
+            "Connection closed by server while reading TDS packet {section}"
+        ))
     }
 
     async fn get_new_tds_packet(&mut self) -> TdsResult<usize> {
@@ -3066,7 +3080,10 @@ impl NetworkTransport {
             // relies on. Framing the packet replaces the park.
             self.tds_read_buffer.pending_bytes = bytes_available;
             self.tds_read_buffer.pending_bytes_offset = base_offset;
-            let dst = &mut self.tds_read_buffer.working_buffer[base_offset + bytes_available..];
+            let dst = read_room(
+                &mut self.tds_read_buffer.working_buffer,
+                base_offset + bytes_available,
+            )?;
             let bytes_read = match io {
                 TransportIo::Direct(stream) => match stream.read(dst).await {
                     Ok(bytes_read) => bytes_read,
@@ -3075,58 +3092,18 @@ impl NetworkTransport {
                         return Err(error.into());
                     }
                 },
-                TransportIo::Smp(smp) => {
-                    let SmpTransportIo {
-                        session,
-                        pending,
-                        pending_offset,
-                        ..
-                    } = smp.as_mut();
-                    if *pending_offset < pending.len() {
-                        let take = (pending.len() - *pending_offset).min(dst.len());
-                        dst[..take]
-                            .copy_from_slice(&pending[*pending_offset..*pending_offset + take]);
-                        *pending_offset += take;
-                        if *pending_offset >= pending.len() {
-                            *pending = bytes::Bytes::new();
-                            *pending_offset = 0;
+                TransportIo::Smp(smp) => match poll_fn(|cx| smp.poll_read(cx, &mut *dst)).await {
+                    Ok(bytes_read) => bytes_read,
+                    Err(error) => {
+                        if smp.session.is_dead() {
+                            self.known_dead = true;
                         }
-                        take
-                    } else {
-                        match session.recv_data().await {
-                            Ok(Some(chunk)) => {
-                                let take = chunk.len().min(dst.len());
-                                dst[..take].copy_from_slice(&chunk[..take]);
-                                if take < chunk.len() {
-                                    *pending = chunk;
-                                    *pending_offset = take;
-                                }
-                                take
-                            }
-                            Ok(None) => {
-                                // Clean server FIN before TDS packet completed.
-                                0
-                            }
-                            Err(error) => {
-                                if session.is_dead() {
-                                    self.known_dead = true;
-                                }
-                                return Err(error);
-                            }
-                        }
+                        return Err(error);
                     }
-                }
+                },
             };
             if bytes_read == 0 {
-                self.known_dead = true;
-                let section = if bytes_available < PacketWriter::PACKET_HEADER_SIZE {
-                    "header"
-                } else {
-                    "payload"
-                };
-                return Err(crate::error::Error::ConnectionClosed(format!(
-                    "Connection closed by server while reading TDS packet {section}"
-                )));
+                return Err(self.closed_mid_packet(bytes_available));
             }
             bytes_available += bytes_read;
         }
@@ -6503,6 +6480,107 @@ pub(crate) mod tests {
         );
         assert!(is_known_dead(&transport));
         let _server = peer.await.unwrap();
+    }
+
+    /// One `[MC-SMP]` DATA frame may carry more TDS packets than the read buffer
+    /// holds; what does not fit is kept for the following reads, on the async
+    /// path and the poll path alike.
+    #[tokio::test]
+    async fn a_smp_frame_larger_than_the_read_buffer_is_read_packet_by_packet() {
+        use crate::connection::transport::smp::SmpHeader;
+        for poll in [false, true] {
+            let (mut transport, mut server) = create_smp_network_transport(512).await;
+            let packets: Vec<Vec<u8>> = (1..=3u8)
+                .map(|id| {
+                    let mut packet = tabular_packet(&[id; 504], id == 3);
+                    packet[6] = id;
+                    packet
+                })
+                .collect();
+            let frame = packets.concat();
+            assert!(frame.len() > transport.tds_read_buffer.working_buffer.len());
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, frame.len(), 1, 4).unwrap(),
+                &frame,
+            )
+            .await;
+
+            for packet in &packets {
+                let size = timeout(Duration::from_secs(5), async {
+                    if !poll {
+                        return transport.get_new_tds_packet().await.unwrap();
+                    }
+                    loop {
+                        if let Some(size) = transport.try_get_new_tds_packet().unwrap() {
+                            return size;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("every packet of the frame is read");
+                assert_eq!(
+                    &transport.tds_read_buffer.working_buffer[..size],
+                    &packet[..]
+                );
+                transport.tds_read_buffer.reset_to_length(0);
+            }
+        }
+    }
+
+    /// A read with no room left in the buffer is an error of its own, not the
+    /// end of the stream.
+    #[tokio::test]
+    async fn a_smp_read_into_a_full_buffer_does_not_look_like_a_closed_stream() {
+        use crate::connection::transport::smp::SmpHeader;
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let packet = tabular_packet(&[1; 8], true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, packet.len(), 1, 4).unwrap(),
+            &packet,
+        )
+        .await;
+        let full = transport.tds_read_buffer.working_buffer.len();
+        transport.tds_read_buffer.buffer_length = full;
+
+        let result = timeout(Duration::from_secs(5), transport.get_new_tds_packet())
+            .await
+            .expect("a full buffer fails at once");
+        assert!(
+            matches!(result, Err(crate::error::Error::ImplementationError(_))),
+            "{result:?}"
+        );
+        assert!(!is_known_dead(&transport));
+    }
+
+    /// Bytes read past the login response would be lost to the multiplexer that
+    /// takes the stream over, so MARS refuses to start over them.
+    #[tokio::test]
+    async fn mars_cannot_start_over_bytes_read_past_the_login_response() {
+        let context = ClientContext {
+            packet_size: 512,
+            ..Default::default()
+        };
+        for read_ahead in [false, true] {
+            let (mut transport, mut server) = create_readable_network_transport(&context);
+            let mut bytes = tabular_packet(&[0; 8], true);
+            if read_ahead {
+                bytes.extend_from_slice(&tabular_packet(&[0; 8], true)[..4]);
+            }
+            server.write_all(&bytes).await.unwrap();
+            transport.get_new_tds_packet().await.unwrap();
+            transport.tds_read_buffer.reset_to_length(0);
+
+            let taken = transport.take_raw_stream();
+            assert_eq!(
+                matches!(taken, Err(crate::error::Error::ProtocolError(_))),
+                read_ahead,
+                "read ahead: {read_ahead}"
+            );
+            assert_eq!(taken.is_ok(), !read_ahead);
+        }
     }
 
     /// A request owes its session a response from the packet that ends it until
