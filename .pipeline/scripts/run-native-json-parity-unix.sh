@@ -50,9 +50,10 @@ fi
 reference_ini="$NATIVE_JSON_REFERENCE_DIR/odbcinst.ini"
 printf '[ODBC Driver 18 for SQL Server]\nDriver=%s\n' "${drivers[0]}" > "$reference_ini"
 bash mssql-odbc/tests/e2e/run_e2e.sh --compare-with-msodbcsql \
-    --msodbcsql-ini="$reference_ini" --filter='^json_result_test(_mt)?$'
+    --msodbcsql-ini="$reference_ini" --filter='^json_(result|catalog)_test(_mt)?$'
 
 python3 - mssql-odbc/tests/e2e/build <<'PY'
+import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -60,9 +61,15 @@ from pathlib import Path
 for leg in ("mssql-odbc", "msodbcsql"):
     root = ET.parse(Path(sys.argv[1]) / f"junit-{leg}.xml").getroot()
     tests = root.findall(".//testcase")
-    if {test.get("name") for test in tests} != {"json_result_test", "json_result_test_mt"} or len(tests) != 2:
-        raise SystemExit(f"{leg} must execute both JSON CTest entries.")
+    expected = {"json_result_test", "json_result_test_mt", "json_catalog_test", "json_catalog_test_mt"}
+    if {test.get("name") for test in tests} != expected or len(tests) != len(expected):
+        raise SystemExit(f"{leg} must execute all four JSON result/catalog CTest entries.")
     if any(test.find(tag) is not None for test in tests for tag in ("skipped", "failure", "error")):
         raise SystemExit(f"{leg} must execute JSON tests without skips or failures.")
-    print(f"{leg}: both JSON CTest entries passed without skips.")
+    for test in tests:
+        if test.get("name").startswith("json_catalog_test"):
+            output = test.findtext("system-out", "")
+            if re.search(r"\[\s*SKIPPED\s*\]", output) or not re.search(r"\[\s*PASSED\s*\]\s+[1-9]\d* tests?\.", output):
+                raise SystemExit(f"{leg}/{test.get('name')} must execute GoogleTests without skips.")
+    print(f"{leg}: all JSON CTest entries passed; catalog GoogleTests had no skips.")
 PY

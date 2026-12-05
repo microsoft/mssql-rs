@@ -271,21 +271,19 @@ TEST_F(GetTypeInfoLiveTest, IntervalTypeReturnsEmptyResultSet) {
     EXPECT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
 }
 
-// msodbcsql accepts a vector type id, but only because it also switches to
-// sp_datatype_info_170 when the connection negotiated vector support. This
-// driver always calls _100, which has no vector row, so it answers HYC00 ("not
-// implemented") rather than reporting success with no vector metadata. Update
-// this expectation when the _170 selection lands.
-//
-// The skip is the gap-driven form permitted by §2.1 of the ODBC engineering
-// instructions: asserting msodbcsql's answer here would need a vector-capable
-// server this suite cannot assume. The gap is tracked by AB#48326 (P9g: Vector
-// parameter binding and the SQL_SS_VECTOR client struct).
-TEST_F(GetTypeInfoLiveTest, VectorTypeIsNotImplementedYet) {
-    SKIP_IF_COMPARING_MSODBCSQL();
+// Legacy catalogs can return no VECTOR row; accepting the filter does not
+// require a VECTOR-capable server or parameter-binding support.
+TEST_F(GetTypeInfoLiveTest, VectorTypeIsAValidCatalogFilter) {
     SQLRETURN rc = SQLGetTypeInfo(stmt_, SQL_SS_VECTOR);
-    EXPECT_EQ(SQL_ERROR, rc);
-    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HYC00");
+    ASSERT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
+    while (SQL_SUCCEEDED(rc = SQLFetch(stmt_))) {
+        SQLSMALLINT type = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 2, SQL_C_SSHORT, &type, sizeof(type), nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(SQL_SS_VECTOR, type);
+    }
+    EXPECT_EQ(SQL_NO_DATA, rc);
+    EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
 // The type-info cursor is fully drainable: every row fetches cleanly until
