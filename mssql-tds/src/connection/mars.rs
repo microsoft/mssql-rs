@@ -183,6 +183,12 @@ impl Lifecycle {
             interval.others_running || self.admissions.load(Ordering::Relaxed) != interval.admission
         })
     }
+
+    /// [`Self::overlapped`], taking the lock.
+    fn overlapped_now(&self, interval: Option<RequestInterval>) -> bool {
+        let _lc = self.lock();
+        self.overlapped(interval)
+    }
 }
 
 /// When a request ran, from its admission to the end of its response
@@ -626,6 +632,11 @@ impl SharedEnvState {
         self.active_env_mutators = 0;
         self.env_state_uncertain = false;
     }
+
+    /// Whether the connection's environment is known, and in `database`.
+    fn is_known_in_database(&self, database: &str) -> bool {
+        !self.env_state_uncertain && self.database == database
+    }
 }
 
 /// Connection-scoped prepared statement identity, handle map, and Always Encrypted caches.
@@ -656,6 +667,18 @@ impl SharedPreparedState {
         self.prepared_param_encryption.clear();
         self.query_metadata_cache = QueryMetadataCache::new();
     }
+}
+
+/// What the connection's describe cache holds for one client's statement
+/// ([`MarsConnection::cached_describe`]).
+pub(crate) enum CachedDescribe {
+    Hit(Arc<DescribeParameterEncryptionResult>),
+    /// Not cached. A describe made now may be cached while the environment is
+    /// still at this epoch ([`MarsConnection::cache_describe`]).
+    Miss(u64),
+    /// The connection is not known to be in the client's database, so the
+    /// cache can neither serve nor keep its describe.
+    Bypass,
 }
 
 /// Bounded LIFO cache of up to [`DEFAULT_MARS_SESSION_CACHE_CAPACITY`] clean SMP sessions.
@@ -739,6 +762,12 @@ pub(crate) struct MarsConnection {
     pub(crate) shared_env: Mutex<SharedEnvState>,
     pub(crate) shared_prepared: Mutex<SharedPreparedState>,
     pub(crate) shared_recovery: Mutex<Box<RecoveryContext>>,
+    /// The login's settings, fixed once it completed: the recovery login, Always
+    /// Encrypted and secondary connections read them, from every client.
+    login_context: Option<Arc<ClientContext>>,
+    /// `sp_describe_parameter_encryption` round trips any client of the
+    /// connection sent (see [`TdsClient::describe_round_trips`]).
+    describe_round_trips: AtomicU64,
     /// Immutable template of negotiated session settings (packet size, features, versions).
     negotiated_template: Mutex<NegotiatedSettings>,
     /// Settings of dropped session clients, reused by later ones of the same login
@@ -762,10 +791,14 @@ impl MarsConnection {
         multiplexer: Arc<SmpMultiplexer>,
         template: SmpTransportTemplate,
         negotiated_settings: &NegotiatedSettings,
-        recovery_context: RecoveryContext,
+        mut recovery_context: RecoveryContext,
     ) -> Arc<Self> {
         let shared_env = SharedEnvState::from_negotiated(negotiated_settings);
         let negotiated_clone = Self::clone_negotiated_settings(negotiated_settings);
+        let login_context = recovery_context
+            .client_context
+            .take()
+            .map(|ctx| Arc::new(*ctx));
         let conn = Arc::new(Self {
             multiplexer: Mutex::new(Arc::clone(&multiplexer)),
             template: Mutex::new(template),
@@ -785,6 +818,8 @@ impl MarsConnection {
             shared_env: Mutex::new(shared_env),
             shared_prepared: Mutex::new(SharedPreparedState::new()),
             shared_recovery: Mutex::new(Box::new(recovery_context)),
+            login_context,
+            describe_round_trips: AtomicU64::new(0),
             negotiated_template: Mutex::new(negotiated_clone),
             spare_settings: Mutex::new(Vec::new()),
             cleanup_tasks: Mutex::new(JoinSet::new()),
@@ -822,18 +857,17 @@ impl MarsConnection {
             .unwrap_or_else(PoisonError::into_inner)
             .descriptor
             != 0;
-        let recovery_eligible = {
-            let rec = self
-                .shared_recovery
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            rec.session_recovery_negotiated
-                && rec.session_state_table.is_session_recoverable()
-                && rec
-                    .client_context
-                    .as_deref()
-                    .is_some_and(|c| c.connect_retry_count > 0)
-        };
+        let recovery_eligible = self
+            .login_context
+            .as_deref()
+            .is_some_and(|c| c.connect_retry_count > 0)
+            && {
+                let rec = self
+                    .shared_recovery
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                rec.session_recovery_negotiated && rec.session_state_table.is_session_recoverable()
+            };
 
         {
             let mut lc = self.lifecycle.lock();
@@ -1453,31 +1487,26 @@ impl MarsConnection {
             settled: false,
         };
 
-        let (client_context, snapshot) = {
+        let Some(client_context) = self.login_context.clone() else {
+            self.mark_unrecoverable();
+            return Err(Error::SessionNotRecoverable(
+                "No client context available for MARS recovery".to_string(),
+            ));
+        };
+        let snapshot = {
             let rec = self
                 .shared_recovery
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let ctx = match rec.client_context.as_deref() {
-                Some(ctx) => ctx.clone(),
-                None => {
-                    drop(rec);
-                    self.mark_unrecoverable();
-                    return Err(Error::SessionNotRecoverable(
-                        "No client context available for MARS recovery".to_string(),
-                    ));
-                }
-            };
             let env = self
                 .shared_env
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let snapshot = rec.session_state_table.snapshot(
+            rec.session_state_table.snapshot(
                 Some(&env.database),
                 Some(&env.language),
                 Some(env.database_collation),
-            );
-            (ctx, snapshot)
+            )
         };
         let timeout = deadline.map_or(
             Duration::from_secs(u64::from(client_context.connect_timeout)),
@@ -2003,6 +2032,71 @@ impl MarsConnection {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .env_state_uncertain
+    }
+
+    pub(crate) fn login_context(&self) -> Option<&ClientContext> {
+        self.login_context.as_deref()
+    }
+
+    /// Looks `key`, a statement in `database`, up in the connection's
+    /// `sp_describe_parameter_encryption` cache.
+    pub(crate) fn cached_describe(&self, database: &str, key: &str) -> CachedDescribe {
+        let mut prepared = self
+            .shared_prepared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let epoch = self.with_env(|env| {
+            env.is_known_in_database(database)
+                .then_some(env.database_change_count)
+        });
+        let Some(epoch) = epoch else {
+            return CachedDescribe::Bypass;
+        };
+        prepared
+            .query_metadata_cache
+            .get(key)
+            .map_or(CachedDescribe::Miss(epoch), CachedDescribe::Hit)
+    }
+
+    /// Caches a describe made after a [`CachedDescribe::Miss`] at `epoch` by the
+    /// request `request` describes, if it provably ran in the database of its
+    /// key: the request overlapped no other one, so the connection's environment
+    /// when it started on the server was the one the client last published, and
+    /// that has not changed since the lookup.
+    ///
+    /// The epoch alone is not enough: another request may already have ended on
+    /// the server, changing the environment the describe ran in, while its
+    /// response is still unread (`docs/protocols/spec-ambiguities.md`,
+    /// `MS-TDS 2.2.7.9` under MARS). Every environment event the client sees
+    /// advances the epoch, and one that overlapped the describe's request also
+    /// clears this cache. Checking under the cache lock (taken before
+    /// `shared_env`) orders the check either before such an event, whose clear
+    /// then removes the entry, or after it.
+    pub(crate) fn cache_describe(
+        &self,
+        request: Option<RequestInterval>,
+        epoch: u64,
+        key: String,
+        describe: Arc<DescribeParameterEncryptionResult>,
+    ) {
+        if self.lifecycle.overlapped_now(request) {
+            return;
+        }
+        let mut prepared = self
+            .shared_prepared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.with_env(|env| env.database_change_count == epoch) {
+            prepared.query_metadata_cache.insert(key, describe);
+        }
+    }
+
+    pub(crate) fn count_describe_round_trip(&self) {
+        self.describe_round_trips.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn describe_round_trips(&self) -> u64 {
+        self.describe_round_trips.load(Ordering::Relaxed)
     }
 
     /// The environment is uncertain and outside a transaction, so the next
@@ -3565,6 +3659,73 @@ mod tests {
         assert!(handle.try_acquire_session_now().unwrap().is_some());
     }
 
+    /// A describe is shared only while the connection is known to be in the
+    /// database it was made for: not with a client that sees another database,
+    /// not while the environment is uncertain, not once the environment changed
+    /// while it was made, even back to the same database, and not when its
+    /// request overlapped another, which may have changed the database on the
+    /// server without the client knowing yet.
+    #[tokio::test]
+    async fn describes_are_shared_only_while_the_connection_stays_in_their_database() {
+        let (client_stream, _server_stream) = duplex(1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(mux, test_template(), &ns, RecoveryContext::new());
+        let here = ns.database.clone();
+        let key = |sql: &str| QueryMetadataCache::key(&here, sql);
+        let miss = |sql: &str| match mars.cached_describe(&here, &key(sql)) {
+            CachedDescribe::Miss(epoch) => epoch,
+            _ => panic!("{sql} is not a cacheable miss"),
+        };
+        let is_miss = |sql: &str| {
+            matches!(
+                mars.cached_describe(&here, &key(sql)),
+                CachedDescribe::Miss(_)
+            )
+        };
+        let describe = Arc::new(DescribeParameterEncryptionResult::default());
+        let alone = mars.admit_request(None, true, None, None).await.unwrap();
+        let request = Some(alone.token.interval());
+
+        mars.cache_describe(request, miss("a"), key("a"), Arc::clone(&describe));
+        assert!(matches!(
+            mars.cached_describe(&here, &key("a")),
+            CachedDescribe::Hit(hit) if Arc::ptr_eq(&hit, &describe)
+        ));
+        assert!(matches!(
+            mars.cached_describe("elsewhere", &key("a")),
+            CachedDescribe::Bypass
+        ));
+        mars.shared_env.lock().unwrap().env_state_uncertain = true;
+        assert!(matches!(
+            mars.cached_describe(&here, &key("a")),
+            CachedDescribe::Bypass
+        ));
+        mars.shared_env.lock().unwrap().env_state_uncertain = false;
+
+        let epoch = miss("b");
+        mars.mark_env_uncertain();
+        // A resync finds the connection back in the same database.
+        {
+            let mut env = mars.shared_env.lock().unwrap();
+            env.env_state_uncertain = false;
+            env.database_change_count = env.database_change_count.wrapping_add(1);
+        }
+        mars.cache_describe(request, epoch, key("b"), Arc::clone(&describe));
+        assert!(is_miss("b"), "cached a describe made across a change");
+        assert!(
+            is_miss("a"),
+            "kept a describe across an uncertain environment"
+        );
+
+        let beside = mars.admit_request(None, true, None, None).await.unwrap();
+        mars.cache_describe(request, miss("c"), key("c"), Arc::clone(&describe));
+        assert!(
+            is_miss("c"),
+            "cached a describe whose request overlapped another"
+        );
+        drop((alone, beside));
+    }
     #[tokio::test]
     async fn lifecycle_active_failure_never_enters_broken_idle() {
         let (client_stream, _server_stream) = duplex(1024);

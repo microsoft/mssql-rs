@@ -31,7 +31,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
 | `MS-TDS` | `2.2.6.4` | LOGIN7 `PacketSize` with MARS over TLS | An encrypted SQL Server grants 16,384 to larger requests and then resets a MARS connection on its first 16,400-byte SMP frame, so MARS over TLS requests at most 16,368 |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | `NEWVALUE` is 0 bytes and `OLDVALUE` is the 8-byte LE ended transaction descriptor (matching the section table, not the contradictory prose note) |
-| `MS-TDS` | `2.2.7.9` | Environment `ENVCHANGE`s under MARS | Every MARS request copies its whole environment back to the connection when it ends, changed or not, with no `ENVCHANGE` for that overwrite; a batch publishes only the fields it changed, a change whose request overlapped another's leaves the environment uncertain, and only a request admitted alone asks the server |
+| `MS-TDS` | `2.2.7.9` | Environment `ENVCHANGE`s under MARS | Every MARS request copies its whole environment back to the connection when it ends, changed or not, with no `ENVCHANGE` for that overwrite; a batch publishes only the fields it changed, a change whose request overlapped another's leaves the environment uncertain, and only a request admitted alone asks the server; the shared describe cache keeps only answers from a request that overlapped no other |
 | `MC-SMP` | `2.1` | SMP frames over a TLS-encrypted connection | SQL Server parses each TLS record as whole SMP frames totalling at most one packet plus its SMP header and resets the connection otherwise, so over TLS each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; MARS starts at ~512 KiB of credit, grows to ~8 MiB and ACKs every half window while a reader keeps up, and keeps 4 packets / ACK every 2 for other peers |
 | `MC-SMP` | `3.3.2.2` | SID of a new session | SQL Server closes the connection on a `SYN` whose SID skips past one above the highest SID opened (closed lower SIDs may be reused), so SIDs are allocated in sequence and each `SYN` is queued under the allocation lock |
@@ -189,15 +189,21 @@ admission to the end of its response, is stamped; a change whose interval overla
 request's, and any response abandoned unread, leave the environment uncertain while the change read
 last stays published. Only a command admitted while no other request runs asks the server
 (`SELECT DB_NAME(), @@LANGUAGE`) before it is sent; inside a transaction the environment stays
-uncertain until a command after it.
+uncertain until a command after it. A per-database answer shared across sessions, the Always
+Encrypted describe cache, is kept only from a request that overlapped no other: a sibling that
+already ended on the server may have switched the database while its response is still unread, which
+nothing the client has read shows.
 
 **Authoritative source.** Live SQL Server 2025 (`test_mars_live::live_mars_environment_follows_the_request_that_ends_last`);
 SQL Server team, *Introducing Multiple Active Result Sets (MARS) (2)*,
 <https://techcommunity.microsoft.com/blog/sqlserver/introducing-multiple-active-result-sets-mars-2/383111>.
 
 **Pinned by.** `mssql-tds/src/connection/mars.rs` (`SharedEnvState`, `RequestInterval`,
-`resync_uncertain_env_if_needed`) + `shared_env_state_publishes_only_the_fields_a_batch_changed`,
-`environment_changes_race_requests_whose_intervals_overlap`; `mssql-tds/tests/test_mars.rs` +
+`resync_uncertain_env_if_needed`, `cache_describe`) + `shared_env_state_publishes_only_the_fields_a_batch_changed`,
+`environment_changes_race_requests_whose_intervals_overlap`,
+`describes_are_shared_only_while_the_connection_stays_in_their_database`;
+`mssql-tds/src/connection/tds_client/tests/mars_always_encrypted.rs` +
+`a_describe_made_beside_another_request_is_not_shared`; `mssql-tds/tests/test_mars.rs` +
 `mock_mars_change_beside_a_running_request_is_resynced_once_alone`,
 `mock_mars_batch_publishes_only_the_settings_it_changed`, `mock_mars_isolated_changes_are_final`;
 `mssql-tds/tests/test_mars_live.rs` + `live_mars_environment_follows_the_request_that_ends_last`.

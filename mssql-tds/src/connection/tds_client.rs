@@ -5,7 +5,8 @@ use crate::connection::bulk_copy::{BulkCopyOptions, BulkLoadRow, ResolvedColumnM
 use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
 use crate::connection::client_context::{ClientContext, ExecutionColumnEncryptionSetting};
 use crate::connection::mars::{
-    ActiveRequestToken, EnvFields, MarsConnection, RequestInterval, ResetCarrierGuard,
+    ActiveRequestToken, CachedDescribe, EnvFields, MarsConnection, RequestInterval,
+    ResetCarrierGuard,
 };
 use crate::connection::session_recovery::{RecoveryContext, SessionRecoveryData};
 use crate::connection::transport::any_transport::AnyTransport;
@@ -668,6 +669,10 @@ struct MarsClientState {
     /// connection's other requests.
     request_interval: Option<RequestInterval>,
     in_tm_request: bool,
+    /// Set while the primary's command holds its session across the end of a
+    /// response it read before sending its own request (see
+    /// [`PrimarySessionHold`]); `None` on session clients.
+    session_hold: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Set while this client's bulk copy holds the connection's internal
     /// transaction claim (`MarsConnection::claim_internal_transaction`).
     internal_txn_owner: std::sync::Weak<()>,
@@ -689,6 +694,7 @@ impl MarsClientState {
             batch_env: EnvFields::default(),
             request_interval: None,
             in_tm_request: false,
+            session_hold: Some(Arc::new(std::sync::atomic::AtomicBool::new(false))),
             internal_txn_owner: std::sync::Weak::new(),
             admission_elapsed: Duration::ZERO,
         }
@@ -706,9 +712,28 @@ impl MarsClientState {
             batch_env: EnvFields::default(),
             request_interval: None,
             in_tm_request: false,
+            session_hold: None,
             internal_txn_owner: std::sync::Weak::new(),
             admission_elapsed: Duration::ZERO,
         }
+    }
+}
+
+/// Keeps a MARS primary's session and admission across the end of a response
+/// its command reads before sending its own request. The command's future owns
+/// it, so a command dropped meanwhile ends the hold with it.
+struct PrimarySessionHold(Arc<std::sync::atomic::AtomicBool>);
+
+impl PrimarySessionHold {
+    fn new(flag: &Arc<std::sync::atomic::AtomicBool>) -> Self {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        Self(Arc::clone(flag))
+    }
+}
+
+impl Drop for PrimarySessionHold {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1760,25 +1785,46 @@ impl TdsClient {
         res
     }
 
+    /// Whether this is a MARS primary holding its command's admission.
+    fn mars_primary_admitted(&self) -> bool {
+        self.mars_state
+            .as_ref()
+            .is_some_and(|s| !s.is_child_session && s.primary_token.is_some())
+    }
+
+    /// Holds the primary's session and admission until the returned guard drops
+    /// (see [`PrimarySessionHold`]); `None` on session clients and without MARS.
+    fn hold_mars_primary_session(&self) -> Option<PrimarySessionHold> {
+        self.mars_state
+            .as_ref()
+            .and_then(|state| state.session_hold.as_ref())
+            .map(PrimarySessionHold::new)
+    }
+
+    fn mars_primary_session_held(&self) -> bool {
+        self.mars_state
+            .as_ref()
+            .and_then(|state| state.session_hold.as_ref())
+            .is_some_and(|hold| hold.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// Returns the primary MARS `TdsClient`'s checked-out SMP session to the
     /// 10-session cache once its batch/command finishes cleanly.
     ///
     /// This is where the primary's response ends. It runs where a response ends
     /// without the transport being touched again (the last row set's DONE, a
-    /// final no-row result, the end of the batch, `close_query`), and where the
-    /// connection's idleness is checked (`try_prepare_reset_connection`,
-    /// `wait_for_mars_idle`, `try_revoke_if_idle`), which also covers responses
-    /// that ended through an error or an interruption. A no-op without MARS, on
-    /// session clients, and while the batch is open.
+    /// final no-row result, the end of the batch, `close_query`), and between
+    /// commands (`try_prepare_reset_connection`, `wait_for_mars_idle`,
+    /// `try_revoke_if_idle`, `close_connection`, and before the primary's next
+    /// admission), which covers responses that ended through an error or an
+    /// interruption and a command that failed before sending its request. A
+    /// no-op without MARS, on session clients, while the batch is open, and
+    /// while the command holds its session for its own request.
     fn release_mars_primary_session_if_clean(&mut self) {
         let Some(mars) = self.mars.clone() else {
             return;
         };
-        let is_primary = self
-            .mars_state
-            .as_ref()
-            .is_some_and(|s| !s.is_child_session && s.primary_token.is_some());
-        if !is_primary {
+        if !self.mars_primary_admitted() || self.mars_primary_session_held() {
             return;
         }
         if self.has_open_batch() || self.has_active_streamed_write() {
@@ -2365,19 +2411,8 @@ impl TdsClient {
     ///
     /// `None` when the client was built without its login context.
     pub fn secondary_client_context(&self) -> Option<ClientContext> {
-        let mut context = if let Some(mars) = &self.mars {
-            let rec = mars
-                .shared_recovery
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut ctx = rec.client_context.as_deref()?.clone();
-            ctx.database = mars.with_env(|env| env.database.clone());
-            ctx
-        } else {
-            let mut ctx = self.recovery_context.client_context.as_deref()?.clone();
-            ctx.database.clone_from(&self.negotiated_settings.database);
-            ctx
-        };
+        let mut context = self.login_context()?.clone();
+        context.database = self.current_database().into_owned();
         context.connect_retry_count = 0;
         context.connection_trace = None;
         Some(context)
@@ -2387,20 +2422,7 @@ impl TdsClient {
     pub fn multi_subnet_failover_policy(
         &self,
     ) -> Option<super::multi_subnet_failover::MultiSubnetFailoverPolicy> {
-        if let Some(mars) = &self.mars {
-            let rec = mars
-                .shared_recovery
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            rec.client_context
-                .as_deref()?
-                .multi_subnet_failover_policy()
-        } else {
-            self.recovery_context
-                .client_context
-                .as_deref()?
-                .multi_subnet_failover_policy()
-        }
+        self.login_context()?.multi_subnet_failover_policy()
     }
 
     /// Returns the negotiated TDS packet size, in bytes.
@@ -2740,6 +2762,7 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<Duration> {
+        self.release_mars_primary_session_if_clean();
         let started = Instant::now();
         let admitted = mars
             .admit_request(None, allow_recovery, timeout_sec, cancel_handle)
@@ -5007,16 +5030,11 @@ impl TdsClient {
                 use crate::security::keystore::decrypt_cek;
 
                 let (providers, cek_cache, trusted_key_paths) = {
-                    let client_context =
-                        self.recovery_context
-                            .client_context
-                            .as_ref()
-                            .ok_or_else(|| {
-                                crate::error::Error::ColumnEncryptionError(
-                                    "Cannot encrypt bulk copy values without a client context"
-                                        .to_string(),
-                                )
-                            })?;
+                    let client_context = self.login_context().ok_or_else(|| {
+                        crate::error::Error::ColumnEncryptionError(
+                            "Cannot encrypt bulk copy values without a client context".to_string(),
+                        )
+                    })?;
                     (
                         client_context.column_encryption_key_store_providers.clone(),
                         client_context.cek_cache.clone(),
@@ -8319,11 +8337,17 @@ impl TdsClient {
 
         self.negotiated_settings.is_column_encryption_supported()
             && self
-                .recovery_context
-                .client_context
-                .as_ref()
-                .map(|c| c.column_encryption_setting == ColumnEncryptionSetting::Enabled)
-                .unwrap_or(false)
+                .login_context()
+                .is_some_and(|c| c.column_encryption_setting == ColumnEncryptionSetting::Enabled)
+    }
+
+    /// The login's settings: on a MARS connection the connection's, whichever
+    /// of its clients asks.
+    fn login_context(&self) -> Option<&ClientContext> {
+        match &self.mars {
+            Some(mars) => mars.login_context(),
+            None => self.recovery_context.client_context.as_deref(),
+        }
     }
 
     /// Returns `true` when bulk copy row values should be encrypted: the server
@@ -8428,12 +8452,9 @@ impl TdsClient {
 
         match self.current_command_ce_setting {
             ExecutionColumnEncryptionSetting::UseConnectionSetting => {
-                let connection_enabled = self
-                    .recovery_context
-                    .client_context
-                    .as_ref()
-                    .map(|c| c.column_encryption_setting == ColumnEncryptionSetting::Enabled)
-                    .unwrap_or(false);
+                let connection_enabled = self.login_context().is_some_and(|c| {
+                    c.column_encryption_setting == ColumnEncryptionSetting::Enabled
+                });
                 if connection_enabled {
                     ExecutionColumnEncryptionSetting::Enabled
                 } else {
@@ -8464,7 +8485,10 @@ impl TdsClient {
 
         // Count every actual describe round-trip so callers/tests can confirm the
         // query-metadata cache is eliding repeats.
-        self.describe_round_trips = self.describe_round_trips.saturating_add(1);
+        match &self.mars {
+            Some(mars) => mars.count_describe_round_trip(),
+            None => self.describe_round_trips = self.describe_round_trips.saturating_add(1),
+        }
 
         self.transport.reset_reader();
         let database_collation = self.negotiated_settings.database_collation;
@@ -8621,26 +8645,52 @@ impl TdsClient {
         use crate::security::query_metadata_cache::QueryMetadataCache;
 
         let key = QueryMetadataCache::key(&self.negotiated_settings.database, sql);
-        if let Some(describe) = self.query_metadata_cache.get(&key) {
+        // On MARS, the environment epoch a fresh describe may be cached under.
+        let mut shared_epoch = None;
+        if let Some(mars) = &self.mars {
+            match mars.cached_describe(&self.negotiated_settings.database, &key) {
+                CachedDescribe::Hit(describe) => return Ok(describe),
+                CachedDescribe::Miss(epoch) => shared_epoch = Some(epoch),
+                CachedDescribe::Bypass => {}
+            }
+        } else if let Some(describe) = self.query_metadata_cache.get(&key) {
             return Ok(describe);
         }
 
-        let describe = std::sync::Arc::new(
-            self.describe_parameter_encryption(sql, params_decl, timeout_sec, cancel_handle)
-                .await?,
-        );
+        // The describe's response ends before the statement is sent: on a MARS
+        // primary that end must not give up the session and admission the
+        // statement is sent with.
+        let hold = self.hold_mars_primary_session();
+        let described = self
+            .describe_parameter_encryption(sql, params_decl, timeout_sec, cancel_handle)
+            .await;
+        drop(hold);
+        let describe = std::sync::Arc::new(described?);
         if !skip_cache {
-            self.query_metadata_cache
-                .insert(key, std::sync::Arc::clone(&describe));
+            match (&self.mars, shared_epoch) {
+                (Some(mars), Some(epoch)) => {
+                    let request = self.mars_state.as_ref().and_then(|s| s.request_interval);
+                    mars.cache_describe(request, epoch, key, Arc::clone(&describe));
+                }
+                (Some(_), None) => {}
+                (None, _) => self
+                    .query_metadata_cache
+                    .insert(key, std::sync::Arc::clone(&describe)),
+            }
         }
         Ok(describe)
     }
 
     /// Number of `sp_describe_parameter_encryption` round-trips this connection
-    /// has sent to the server (query-metadata cache misses). Useful for
-    /// observability and for verifying the metadata cache is effective.
+    /// has sent to the server (query-metadata cache misses), by any of its
+    /// clients on a MARS connection. Useful for observability and for verifying
+    /// the metadata cache is effective.
     pub fn describe_round_trips(&self) -> u64 {
-        self.describe_round_trips
+        self.mars
+            .as_ref()
+            .map_or(self.describe_round_trips, |mars| {
+                mars.describe_round_trips()
+            })
     }
 
     /// Clones the `Arc` handles to the column-master-key provider registry and
@@ -8654,15 +8704,11 @@ impl TdsClient {
         std::sync::Arc<crate::security::keystore::CekCache>,
         Vec<String>,
     )> {
-        let client_context = self
-            .recovery_context
-            .client_context
-            .as_ref()
-            .ok_or_else(|| {
-                crate::error::Error::ColumnEncryptionError(
-                    "Cannot encrypt parameters without a client context".to_string(),
-                )
-            })?;
+        let client_context = self.login_context().ok_or_else(|| {
+            crate::error::Error::ColumnEncryptionError(
+                "Cannot encrypt parameters without a client context".to_string(),
+            )
+        })?;
         Ok((
             client_context.column_encryption_key_store_providers.clone(),
             client_context.cek_cache.clone(),
@@ -8977,15 +9023,11 @@ impl TdsClient {
             return Ok(decryptor.clone());
         }
 
-        let client_context = self
-            .recovery_context
-            .client_context
-            .as_ref()
-            .ok_or_else(|| {
-                crate::error::Error::ColumnEncryptionError(
-                    "Cannot decrypt encrypted columns without a client context".to_string(),
-                )
-            })?;
+        let client_context = self.login_context().ok_or_else(|| {
+            crate::error::Error::ColumnEncryptionError(
+                "Cannot decrypt encrypted columns without a client context".to_string(),
+            )
+        })?;
 
         let resolved = ResolvedCekDecryptor::resolve(
             &client_context.column_encryption_key_store_providers,
@@ -29127,6 +29169,7 @@ mod tests {
         }
     }
 
+    mod mars_always_encrypted;
     mod request_text;
     mod streamed_tvp;
 }
