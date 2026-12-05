@@ -1490,9 +1490,9 @@ pub(crate) struct NetworkTransport {
     /// The last committed `[MC-SMP]` packet did not end its message, so the
     /// server holds part of one (MS-TDS 2.2.1.7).
     smp_mid_message: bool,
-    /// A request ended on this `[MC-SMP]` session (EOM without IGNORE) and its
-    /// response's final packet has not been read: the server still owes it,
-    /// whatever the client's statement state says.
+    /// A message ended on this `[MC-SMP]` session (EOM, withdrawn with IGNORE or
+    /// not) and its response's final packet has not been read: the server still
+    /// owes it, whatever the client's statement state says.
     smp_response_owed: bool,
     /// Cached liveness status. Set to `true` once the connection is explicitly
     /// closed or an I/O operation observes it broken. Surfaced by
@@ -1579,9 +1579,6 @@ impl NetworkWriter for NetworkTransport {
                 // for the wire; a failed earlier write kills the transport, which this
                 // EOM send or the next read reports.
                 let is_eom = data.len() >= 2 && data[1] & PacketStatusFlags::Eom as u8 != 0;
-                // The server ignores a message ended with IGNORE and answers nothing
-                // (MS-TDS 2.2.3.1.2).
-                let is_ignored = data.len() >= 2 && data[1] & PacketStatusFlags::Ignore as u8 != 0;
                 let hook = if carries_reset {
                     on_reset_enqueued.clone()
                 } else {
@@ -1595,7 +1592,9 @@ impl NetworkWriter for NetworkTransport {
                     .send_data_with_hook(data, None, None, is_eom, || {
                         *committed = true;
                         *mid_message = !is_eom;
-                        if is_eom && !is_ignored {
+                        // A message withdrawn with EOM | IGNORE is answered too, with a
+                        // single DONE_ERROR (MS-TDS 2.2.1.7).
+                        if is_eom {
                             *response_owed = true;
                         }
                         if carries_reset {
@@ -5941,8 +5940,8 @@ pub(crate) mod tests {
 
     /// A request owes its session a response from the packet that ends it until
     /// the response's final packet is read, whatever the statement state, and
-    /// the session is never clean meanwhile. A message ended with IGNORE is
-    /// answered with nothing (MS-TDS 2.2.3.1.2).
+    /// the session is never clean meanwhile. A message withdrawn with
+    /// EOM | IGNORE is owed its DONE_ERROR the same way (MS-TDS 2.2.1.7).
     #[tokio::test]
     async fn a_smp_request_is_owed_its_response_until_the_final_packet() {
         use crate::connection::transport::smp::SmpHeader;
@@ -5981,7 +5980,22 @@ pub(crate) mod tests {
         let mut ignored = request(true);
         ignored[1] |= PacketStatusFlags::Ignore as u8;
         transport.send(&ignored).await.unwrap();
+        assert!(transport.smp_response_owed());
+        assert!(!transport.is_smp_clean());
+
+        let done_error = tabular_packet(&[0xFD, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, done_error.len(), 3, 4).unwrap(),
+            &done_error,
+        )
+        .await;
+        transport.tds_read_buffer.reset_to_length(0);
+        while !transport.try_read_tds_packet().unwrap() {
+            tokio::task::yield_now().await;
+        }
         assert!(!transport.smp_response_owed());
+        transport.tds_read_buffer.consume_bytes(13).unwrap();
         assert!(transport.is_smp_clean());
     }
 
