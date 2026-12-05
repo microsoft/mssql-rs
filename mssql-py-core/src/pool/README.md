@@ -137,7 +137,10 @@ For a source consumer, build its native bindings first and make that checkout
 importable in this Python environment. The runner preserves its import paths in
 the embedded interpreter, fetches locked Cargo dependencies before the frozen
 test run, runs the normally ignored parser test explicitly, and
-produces nextest CI-profile JUnit results.
+produces nextest `pool-key`-profile JUnit results. Pass `--llvm-cov` to run
+under `cargo llvm-cov` and reuse an instrumented build. Pass `--parser-only`
+after the other contracts have already run to avoid running them twice. CI runs
+it inside the existing Build Windows, Build Linux and Test MacOS jobs.
 On Linux it prepends the active interpreter's `LIBDIR` to `LD_LIBRARY_PATH`
 so standalone test executables can load Python. On macOS it defaults an unset
 or empty `MACOSX_DEPLOYMENT_TARGET` to 10.15, matching the native TLS minimum;

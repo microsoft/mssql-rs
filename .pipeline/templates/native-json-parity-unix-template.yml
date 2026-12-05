@@ -11,14 +11,55 @@ steps:
   parameters:
     osType: ${{ parameters.osType }}
 
+# Linux runs on the self-hosted Azure Linux pool. The comparison itself runs in
+# the Ubuntu build container, which provides Rust, apt and dpkg-deb.
 - ${{ if eq(parameters.osType, 'Linux') }}:
-  - bash: |
+  - template: generate-sql-password-template.yml
+    parameters:
+      osType: Linux
+  - task: DockerInstaller@0
+    inputs:
+      dockerVersion: '29.0.0'
+    displayName: Install Docker
+  - template: install-host-dependency.yaml
+    parameters:
+      installAzCli: false
+      installDocker: true
+  # As in build-template-container.yml: the build images do not fit the OS
+  # disk alongside each other, so keep Docker and containerd on the work disk.
+  - script: |
       set -euo pipefail
-      sudo apt-get update -qq
-      sudo apt-get install -y --no-install-recommends \
-        build-essential cmake pkg-config libssl-dev libkrb5-dev unixodbc-dev
-      bash .pipeline/scripts/install-rustup.sh
-    displayName: Install Linux ODBC build dependencies
+      WORK_DISK="$(Agent.WorkFolder)"
+      sudo systemctl stop docker docker.socket containerd || true
+      sudo mkdir -p "$WORK_DISK/.docker-data" /etc/docker "$WORK_DISK/.containerd-data" /etc/containerd
+      echo "{\"data-root\": \"$WORK_DISK/.docker-data\"}" | sudo tee /etc/docker/daemon.json
+      sudo containerd config default \
+        | sed -E "s|root = ['\"]?/var/lib/containerd['\"]?|root = '$WORK_DISK/.containerd-data'|" \
+        | sudo tee /etc/containerd/config.toml > /dev/null
+      sudo systemctl start containerd
+      sudo systemctl start docker
+      df -h "$WORK_DISK"
+    displayName: Relocate Docker storage to work folder disk
+  - script: docker pull ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04
+    displayName: Pull build image
+  - script: |
+      set -euo pipefail
+      bash scripts/generate_cert.sh
+      sudo chown 10001:0 mssql.*
+      docker network create testnet
+      docker run -e "ACCEPT_EULA=Y" \
+        -e "MSSQL_SA_PASSWORD=$SQL_PASSWORD" \
+        --hostname sql1 \
+        --network testnet \
+        --name sqlserver \
+        -v $PWD/conf/mssql.conf:/var/opt/mssql/mssql.conf \
+        -v $PWD/mssql.pem:/etc/ssl/certs/mssql.pem \
+        -v $PWD/mssql.key:/etc/ssl/private/mssql.key \
+        -u 0:0 \
+        -d mcr.microsoft.com/mssql/server:2025-latest
+    displayName: Setup SQL Server in Docker
+    env:
+      SQL_PASSWORD: $(SQL_PASSWORD)
   - bash: |
       echo "##vso[task.setvariable variable=nativeJsonArtifact]drop_ubuntu_amd64_UB_DEB_amd64"
       echo "##vso[task.setvariable variable=nativeJsonPackagePattern]publish/Signed/DEB_UB_2004-2504/msodbcsql18*.deb"
@@ -41,9 +82,10 @@ steps:
       echo "##vso[task.setvariable variable=nativeJsonPackagePattern]publish/Mac/msodbcsql18-*.tar.gz"
     displayName: Install macOS dependencies and select matching reference package
 
-- template: sql-setup-template.yml
-  parameters:
-    buildTarget: ${{ parameters.osType }}
+- ${{ if eq(parameters.osType, 'MacOS') }}:
+  - template: sql-setup-template.yml
+    parameters:
+      buildTarget: MacOS
 
 # Same feature/JsonFeature revision as the Windows comparison.
 - task: DownloadPipelineArtifact@2
@@ -63,16 +105,49 @@ steps:
     displayName: Wait for Colima and SQL Server
     timeoutInMinutes: 60
 
-- bash: bash .pipeline/scripts/run-native-json-parity-unix.sh
-  displayName: Compare native JSON results (${{ parameters.osType }}, no skips)
-  env:
-    NATIVE_JSON_REFERENCE_DIR: $(Agent.TempDirectory)/native-json-reference
-    ODBC_TEST_SERVER: '127.0.0.1,1433'
-    ODBC_TEST_UID: sa
-    ODBC_TEST_PWD: $(SQL_PASSWORD)
-    ODBC_TEST_TRUST_CERT: 'Yes'
-    ODBC_E2E_CONCURRENT: 'ON'
-    RUST_BACKTRACE: full
+- ${{ if eq(parameters.osType, 'Linux') }}:
+  - bash: |
+      set -euo pipefail
+      bash .pipeline/scripts/docker-cargo-run.sh --rm \
+        --network testnet \
+        -v "$PWD:/workspace" \
+        -v "$(Agent.TempDirectory)/native-json-reference:/native-json-reference" \
+        -v "$HOME/.cargo/registry:/root/.cargo/registry" \
+        -v "$HOME/.cargo/git:/root/.cargo/git" \
+        -e NATIVE_JSON_REFERENCE_DIR=/native-json-reference \
+        -e BUILD_SOURCEVERSION \
+        -e ODBC_TEST_SERVER='sql1,1433' \
+        -e ODBC_TEST_UID=sa \
+        -e ODBC_TEST_PWD \
+        -e ODBC_TEST_TRUST_CERT=Yes \
+        -e ODBC_E2E_CONCURRENT=ON \
+        -e RUST_BACKTRACE=full \
+        -w /workspace \
+        ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04 \
+        bash -c 'set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y --no-install-recommends cmake unixodbc-dev file
+          source ~/.cargo/env
+          bash .pipeline/scripts/run-native-json-parity-unix.sh'
+    displayName: Compare native JSON results (Linux, no skips)
+    env:
+      ODBC_TEST_PWD: $(SQL_PASSWORD)
+      ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
+        CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
+        CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
+
+- ${{ if eq(parameters.osType, 'MacOS') }}:
+  - bash: bash .pipeline/scripts/run-native-json-parity-unix.sh
+    displayName: Compare native JSON results (MacOS, no skips)
+    env:
+      NATIVE_JSON_REFERENCE_DIR: $(Agent.TempDirectory)/native-json-reference
+      ODBC_TEST_SERVER: '127.0.0.1,1433'
+      ODBC_TEST_UID: sa
+      ODBC_TEST_PWD: $(SQL_PASSWORD)
+      ODBC_TEST_TRUST_CERT: 'Yes'
+      ODBC_E2E_CONCURRENT: 'ON'
+      RUST_BACKTRACE: full
 
 - task: PublishTestResults@2
   displayName: Publish native JSON parity results (${{ parameters.osType }})

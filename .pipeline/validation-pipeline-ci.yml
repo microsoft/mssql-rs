@@ -165,8 +165,9 @@ stages:
     - job: Native_Json_Parity_Linux
       timeoutInMinutes: 120
       pool:
-        name: Azure Pipelines
-        vmImage: ubuntu-24.04
+        name: RUST-X64-WUS3
+        demands:
+        - imageOverride -equals ${{ parameters.linuxImage }}
       steps:
       - template: templates/native-json-parity-unix-template.yml
         parameters:

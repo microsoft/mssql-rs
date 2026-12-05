@@ -154,12 +154,17 @@ steps:
   - ${{ if eq(parameters.osType, 'MacOS') }}:
     - script: ./.pipeline/scripts/install-coverage-tools-macos.sh
       displayName: Install llvm-cov and nextest
-      condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+      # Non-PR runs also need nextest for the SQL-auth pool-key contracts.
+      condition: succeeded()
 
   - ${{ if ne(parameters.osType, 'MacOS') }}:
     - script: cargo install cargo-llvm-cov --version 0.6.16 --locked && cargo install cargo-nextest --version 0.9.99 --locked
       displayName: Install llvm-cov and nextest 
       condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+
+    - script: cargo install cargo-nextest --version 0.9.99 --locked
+      displayName: Install nextest (SQL-auth pool-key contracts)
+      condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
 
   # Generate test certificates for mock TDS server TLS tests
   - ${{ if eq(parameters.osType, 'Windows') }}:
@@ -201,11 +206,35 @@ steps:
       testResultsFiles: $(Build.SourcesDirectory)/target/nextest/ci/junit.xml
       testRunTitle: $(System.PhaseName)
 
+  # The SQL-auth pool-key contracts compare Rust keys with the latest released
+  # mssql-python parser. The pool tests below build with the same interpreter
+  # (PYO3_PYTHON), so the contracts reuse that build instead of recompiling.
+  - ${{ if eq(parameters.osType, 'Windows') }}:
+    - pwsh: |
+        $ErrorActionPreference = 'Stop'
+        $venv = Join-Path $env:AGENT_TEMPDIRECTORY 'pool-key-venv'
+        python -m venv $venv
+        if ($LASTEXITCODE -ne 0) { throw "Python virtualenv creation failed (exit $LASTEXITCODE)" }
+        $python = Join-Path $venv 'Scripts\python.exe'
+        & $python -m pip install --quiet --upgrade -r mssql-py-core/tests/requirements-pool-key.txt
+        if ($LASTEXITCODE -ne 0) { throw "mssql-python install failed (exit $LASTEXITCODE)" }
+        Write-Host "##vso[task.setvariable variable=POOL_KEY_PYTHON]$python"
+      displayName: Install latest supported Python consumer (pool-key contracts)
+  - ${{ else }}:
+    - script: |
+        set -euo pipefail
+        venv="$(Agent.TempDirectory)/pool-key-venv"
+        python3 -m venv "$venv"
+        "$venv/bin/python" -m pip install --quiet --upgrade -r mssql-py-core/tests/requirements-pool-key.txt
+        echo "##vso[task.setvariable variable=POOL_KEY_PYTHON]$venv/bin/python"
+      displayName: Install latest supported Python consumer (pool-key contracts)
+
   - script: cargo fetch && cargo nextest run --frozen --lib -E "test(pool::)" --profile ci --no-fail-fast && cargo nextest run --frozen --test pool_sql -E "test(live_) | test(mock_recovery_keeps)" --run-ignored all --profile pool-sql --no-fail-fast
     workingDirectory: "$(Build.SourcesDirectory)/mssql-py-core"
     displayName: Run pool contracts, stack regression and live SQL tests (mssql-py-core)
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
+      PYO3_PYTHON: $(POOL_KEY_PYTHON)
       SQL_PASSWORD: $(SQL_PASSWORD)
       DB_HOST: localhost
       DB_PORT: '1433'
@@ -222,6 +251,21 @@ steps:
         $(Build.SourcesDirectory)/mssql-py-core/target/nextest/pool-sql/junit.xml
       testRunTitle: $(System.PhaseName)-PyCore-Pool
       failTaskOnFailedTests: true
+
+  # Runs on PR and CI builds; it needs no SQL Server.
+  - script: $(POOL_KEY_PYTHON) .pipeline/scripts/run-sql-pool-keys.py
+    displayName: Run SQL-auth pool-key contracts (mssql-py-core)
+    condition: succeeded()
+
+  - task: PublishTestResults@2
+    displayName: Publish SQL-auth pool-key contract results (mssql-py-core)
+    condition: succeededOrFailed()
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/target/nextest/pool-key/junit.xml
+      testRunTitle: $(System.PhaseName)-PyCore-PoolKey
+      failTaskOnFailedTests: true
+      failTaskOnMissingResultsFile: true
 
   - ${{ if eq(parameters.osType, 'Linux') }}:
     - bash: |

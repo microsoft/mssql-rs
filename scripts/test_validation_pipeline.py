@@ -268,6 +268,7 @@ def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
         "DB_PORT": "1433",
         "DB_USERNAME": "sa",
         "TRUST_SERVER_CERTIFICATE": "true",
+        "PYO3_PYTHON": "$(POOL_KEY_PYTHON)",
     }
     publish = next(
         step for step in steps
@@ -2366,6 +2367,17 @@ def test_macos_builds_set_a_supported_deployment_target():
     build = next(step for step in python if "maturin build" in step.get("script", ""))
     assert build["script"].index("export MACOSX_DEPLOYMENT_TARGET") < build["script"].index("maturin build")
     assert "${MACOSX_DEPLOYMENT_TARGET:-10.15}" in build["script"]
+
+
+def test_linux_native_json_parity_generates_password_before_starting_sql():
+    steps = load_template("native-json-parity-unix-template.yml")["steps"]
+    group = next(step for step in steps if "${{ if eq(parameters.osType, 'Linux') }}" in step)
+    linux = group["${{ if eq(parameters.osType, 'Linux') }}"]
+    generate = next(step for step in linux if step.get("template") == "generate-sql-password-template.yml")
+    setup = next(step for step in linux if step.get("displayName") == "Setup SQL Server in Docker")
+    assert generate["parameters"]["osType"] == "Linux"
+    assert linux.index(generate) < linux.index(setup)
+    assert setup["env"]["SQL_PASSWORD"] == "$(SQL_PASSWORD)"
 
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
