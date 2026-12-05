@@ -1537,6 +1537,118 @@ async fn mock_mars_per_sid_cancel_preserves_sibling_requests() {
     let _ = server_handle.await;
 }
 
+/// A MARS request cancelled by its command timeout or by its CancelHandle
+/// waits for its ATTENTION's acknowledgement (MS-TDS 2.2.1.7) on its own
+/// session only: a sibling runs a whole request while that acknowledgement is
+/// delayed, and the cancelled request's session is reused once it arrives.
+#[tokio::test]
+async fn mock_mars_cancelled_request_waits_for_its_acknowledgement_alone() {
+    const ACK_DELAY: Duration = Duration::from_millis(1500);
+    for by_timeout in [true, false] {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        {
+            let mut reg = registry.lock().await;
+            reg.register(
+                "SELECT SLOW",
+                int_rows_response("v", &[1]).with_delay(Duration::from_secs(10)),
+            );
+            reg.register(
+                ATTENTION_DELAY_KEY,
+                QueryResponse::select_one().with_delay(ACK_DELAY),
+            );
+            reg.register("SELECT B", int_rows_response("v", &[10, 20, 30]));
+        }
+        let client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        let mut cancelled = client.create_request().unwrap();
+        let mut sibling = client.create_request().unwrap();
+        let cancel = CancelHandle::new();
+        let options = if by_timeout {
+            ExecuteOptions {
+                timeout: Some(1),
+                ..Default::default()
+            }
+        } else {
+            ExecuteOptions {
+                cancel: Some(&cancel),
+                ..Default::default()
+            }
+        };
+
+        let started = std::time::Instant::now();
+        let (result, sibling_done) = tokio::join!(
+            cancelled.execute("SELECT SLOW".to_string(), options),
+            async {
+                if !by_timeout {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    cancel.cancel();
+                }
+                wait_for_smp_details(&store, |smp| {
+                    smp.tds_packets.iter().any(|p| p.packet_type == 0x06)
+                })
+                .await;
+                assert_eq!(
+                    sibling.execute("SELECT B".to_string(), ()).await.unwrap(),
+                    StatementResult::Rows
+                );
+                for expected in [10, 20, 30] {
+                    assert_eq!(
+                        expect_int(&sibling.next_row().await.unwrap().unwrap()),
+                        expected
+                    );
+                }
+                assert!(sibling.next_row().await.unwrap().is_none());
+                sibling.close_query().await.unwrap();
+                started.elapsed()
+            }
+        );
+        let cancelled_after = started.elapsed();
+        if by_timeout {
+            assert!(matches!(result, Err(Error::TimeoutError(_))), "{result:?}");
+        } else {
+            assert!(
+                matches!(result, Err(Error::OperationCancelledError(_))),
+                "{result:?}"
+            );
+        }
+        assert!(
+            sibling_done + ACK_DELAY / 2 < cancelled_after,
+            "timeout {by_timeout}: the sibling finished at {sibling_done:?}, the cancellation \
+             returned at {cancelled_after:?}"
+        );
+
+        assert_eq!(
+            cancelled.execute("SELECT B".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        assert_eq!(
+            expect_int(&cancelled.next_row().await.unwrap().unwrap()),
+            10
+        );
+        cancelled.close_query().await.unwrap();
+        assert!(!client.is_connection_dead());
+
+        let smp = first_smp_details(&store).await;
+        let attentions: Vec<u16> = smp
+            .tds_packets
+            .iter()
+            .filter(|p| p.packet_type == 0x06)
+            .map(|p| p.sid)
+            .collect();
+        assert_eq!(attentions, vec![0], "timeout {by_timeout}");
+        assert_eq!(smp.opened_sids, vec![0, 1], "timeout {by_timeout}");
+        assert!(smp.fin_sids.is_empty(), "{smp:?}");
+        assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+
+        drop((cancelled, sibling));
+        drop(client);
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+    }
+}
+
 #[tokio::test]
 async fn mock_mars_dirty_drop_in_active_transaction_fails_closed() {
     let (addr, registry, _store, shutdown_tx, server_handle) =
