@@ -249,7 +249,9 @@ login, unmatched RPCs, and transaction-begin replies respectively.
 set's metadata. `set_data_classification_ack` (`DataClassificationAck`) controls
 how Login7's Data Classification request is acknowledged; with
 `set_session_recovery` and `close_connection_after`, tests can drive session
-recovery. `set_database_change` and `set_language_change` start a SQL batch's
+recovery. Under MARS, `fin_session_after` closes the session that answered a
+SQL batch with a server `FIN` once its response is sent.
+`set_database_change` and `set_language_change` start a SQL batch's
 answer with a Database or Language `ENVCHANGE`, as `USE` and `SET LANGUAGE` do,
 whether or not the batch is registered.
 `set_update_count` answers a SQL batch like a DML statement: no result set,

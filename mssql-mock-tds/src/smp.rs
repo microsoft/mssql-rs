@@ -360,7 +360,16 @@ impl ServerSmpSession {
 struct CompletedResponse {
     sid: u16,
     response: BytesMut,
-    close_connection: bool,
+    after: AfterResponse,
+}
+
+/// What the server does once a response is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterResponse {
+    Nothing,
+    /// Closes the response's session with `FIN` (`MC-SMP 3.1.5.1.3`).
+    FinSession,
+    CloseConnection,
 }
 
 /// Runs the post-login server-side `[MC-SMP]` multiplexing loop over `socket`.
@@ -623,12 +632,14 @@ where
                 if let Some(session) = sessions.get_mut(&completed.sid) {
                     session.in_flight_task = None;
                     session.enqueue_tds_response(completed.response, &config);
-                    if config.server_fin_after_response_on_sid == Some(completed.sid) {
+                    if config.server_fin_after_response_on_sid == Some(completed.sid)
+                        || completed.after == AfterResponse::FinSession
+                    {
                         session.pending_server_fin = true;
                     }
                 }
                 flush_all_outbound(&mut writer, &mut sessions, stalled_sid(&config, stall_released)).await?;
-                if completed.close_connection {
+                if completed.after == AfterResponse::CloseConnection {
                     break;
                 }
             }
@@ -848,7 +859,15 @@ async fn process_session_tds_packets(
                     .get(ATTENTION_DELAY_KEY)
                     .and_then(|r| r.delay);
                 let ack = build_attention_ack_packet();
-                dispatch_response(session, resp_tx, config, sid, delay, ack, false);
+                dispatch_response(
+                    session,
+                    resp_tx,
+                    config,
+                    sid,
+                    delay,
+                    ack,
+                    AfterResponse::Nothing,
+                );
             }
             PacketType::SqlBatch => {
                 if let Some(h) = parse_transaction_descriptor_header(packet_body) {
@@ -860,6 +879,7 @@ async fn process_session_tds_packets(
                         let database_change = reg.database_change(&sql).map(str::to_string);
                         let language_change = reg.language_change(&sql).map(str::to_string);
                         let update_count = reg.update_count(&sql);
+                        let fin_after = reg.fins_session_after(&sql);
                         let lookup = reg.get(&sql).cloned().map(|r| {
                             (
                                 r,
@@ -904,7 +924,14 @@ async fn process_session_tds_packets(
                         if wants_reset_ack {
                             resp = prepend_reset_connection_ack(resp);
                         }
-                        dispatch_response(session, resp_tx, config, sid, delay, resp, close_after);
+                        let after = if close_after {
+                            AfterResponse::CloseConnection
+                        } else if fin_after {
+                            AfterResponse::FinSession
+                        } else {
+                            AfterResponse::Nothing
+                        };
+                        dispatch_response(session, resp_tx, config, sid, delay, resp, after);
                     }
                     Err(err) => {
                         warn!("Mock SMP failed to parse SQL batch on SID {sid}: {err}");
@@ -956,7 +983,15 @@ async fn process_session_tds_packets(
                 if wants_reset_ack {
                     resp = prepend_reset_connection_ack(resp);
                 }
-                dispatch_response(session, resp_tx, config, sid, delay, resp, false);
+                dispatch_response(
+                    session,
+                    resp_tx,
+                    config,
+                    sid,
+                    delay,
+                    resp,
+                    AfterResponse::Nothing,
+                );
             }
             PacketType::TransactionManager => {
                 let request_type = parse_transaction_manager_request(packet_body).unwrap_or(0);
@@ -980,7 +1015,15 @@ async fn process_session_tds_packets(
                     } else {
                         pkt
                     };
-                    dispatch_response(session, resp_tx, config, sid, None, resp, false);
+                    dispatch_response(
+                        session,
+                        resp_tx,
+                        config,
+                        sid,
+                        None,
+                        resp,
+                        AfterResponse::Nothing,
+                    );
                     continue;
                 }
                 let delay_key = match request_type {
@@ -1017,7 +1060,15 @@ async fn process_session_tds_packets(
                 } else {
                     pkt
                 };
-                dispatch_response(session, resp_tx, config, sid, delay, resp, false);
+                dispatch_response(
+                    session,
+                    resp_tx,
+                    config,
+                    sid,
+                    delay,
+                    resp,
+                    AfterResponse::Nothing,
+                );
             }
             PacketType::BulkLoad => {
                 // Rows are not stored; a final DONE completes the bulk load.
@@ -1031,7 +1082,15 @@ async fn process_session_tds_packets(
                 } else {
                     pkt
                 };
-                dispatch_response(session, resp_tx, config, sid, None, resp, false);
+                dispatch_response(
+                    session,
+                    resp_tx,
+                    config,
+                    sid,
+                    None,
+                    resp,
+                    AfterResponse::Nothing,
+                );
             }
             other => {
                 return Err(record_violation(
@@ -1051,7 +1110,7 @@ fn dispatch_response(
     sid: u16,
     delay: Option<Duration>,
     response: BytesMut,
-    close_connection: bool,
+    after: AfterResponse,
 ) {
     if let Some(delay) = delay {
         let tx = resp_tx.clone();
@@ -1060,19 +1119,21 @@ fn dispatch_response(
             let _ = tx.send(CompletedResponse {
                 sid,
                 response,
-                close_connection,
+                after,
             });
         });
         session.in_flight_task = Some(handle.abort_handle());
-    } else if close_connection {
+    } else if after == AfterResponse::CloseConnection {
         let _ = resp_tx.send(CompletedResponse {
             sid,
             response,
-            close_connection: true,
+            after,
         });
     } else {
         session.enqueue_tds_response(response, config);
-        if config.server_fin_after_response_on_sid == Some(sid) {
+        if config.server_fin_after_response_on_sid == Some(sid)
+            || after == AfterResponse::FinSession
+        {
             session.pending_server_fin = true;
         }
     }

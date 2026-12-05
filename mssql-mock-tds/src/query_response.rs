@@ -427,6 +427,8 @@ pub struct QueryRegistry {
     following_result_sets: HashMap<String, Vec<ResultSetResponse>>,
     /// Queries after whose response the server closes the connection.
     closing_queries: HashSet<String>,
+    /// Queries after whose response the server closes their `[MC-SMP]` session.
+    fin_queries: HashSet<String>,
     /// Database each listed SQL batch changes to (see [`Self::set_database_change`]).
     database_changes: HashMap<String, String>,
     /// Language each listed SQL batch changes to (see [`Self::set_language_change`]).
@@ -460,6 +462,7 @@ impl QueryRegistry {
             data_classification: HashMap::new(),
             following_result_sets: HashMap::new(),
             closing_queries: HashSet::new(),
+            fin_queries: HashSet::new(),
             database_changes: HashMap::new(),
             language_changes: HashMap::new(),
             update_counts: HashMap::new(),
@@ -490,6 +493,7 @@ impl QueryRegistry {
         self.data_classification.remove(&query);
         self.following_result_sets.remove(&query);
         self.closing_queries.remove(&query);
+        self.fin_queries.remove(&query);
         self.database_changes.remove(&query);
         self.language_changes.remove(&query);
         self.update_counts.remove(&query);
@@ -506,6 +510,17 @@ impl QueryRegistry {
     /// Whether the connection closes after answering `query`.
     pub fn closes_connection_after(&self, query: &str) -> bool {
         self.closing_queries.contains(&query.to_uppercase())
+    }
+
+    /// Under MARS, closes the session that ran `query` with a server `FIN`
+    /// (`MC-SMP 3.1.5.1.3`) once its response is sent. Applies to SQL batches.
+    pub fn fin_session_after(&mut self, query: impl Into<String>) {
+        self.fin_queries.insert(query.into().to_uppercase());
+    }
+
+    /// Whether the session that ran `query` is closed after its response.
+    pub fn fins_session_after(&self, query: &str) -> bool {
+        self.fin_queries.contains(&query.to_uppercase())
     }
 
     /// Makes the answer to the SQL batch `query` start with a Database `ENVCHANGE`
