@@ -364,7 +364,9 @@ and an ACK every 2, and never grows.
 `wide_receive_window_streams_without_acks_and_acks_every_quarter`,
 `fast_reader_advertises_a_grown_window`, `slow_reader_keeps_its_base_window`;
 `mssql-tds/src/connection/mars.rs` + `recv_window_targets_bytes_only_on_verified_servers`,
-`grown_sessions_are_closed_instead_of_cached`;
+`grown_sessions_are_closed_instead_of_cached`; `mssql-tds/tests/test_mars.rs` +
+`mock_mars_sessions_advertise_the_window_their_server_version_earns` (major versions 10–19, on the
+first connection and the one session recovery opens);
 live `mssql-tds/tests/test_mars_live.rs` on each version, including
 `live_mars_large_reads_grow_per_request_and_keep_growth_per_lease` and
 `live_mars_interleaved_large_reads_share_window_growth`.

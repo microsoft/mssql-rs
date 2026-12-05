@@ -510,6 +510,68 @@ async fn mock_mars_pre_tds72_version_rejected() {
     let _ = server_handle.await;
 }
 
+/// Each MARS session's SYN advertises the receive window its server's LOGINACK
+/// version earns (spec-ambiguities.md, MC-SMP 3.1.3.1 / 3.1.5.2.3): the spec's
+/// four packets below SQL Server 2017 (major 14), and from it on 512 KiB of
+/// credit, which at the mock's 4096-byte packets is clamped to 64 packets. The
+/// connection session recovery opens advertises the same.
+#[tokio::test]
+async fn mock_mars_sessions_advertise_the_window_their_server_version_earns() {
+    for major in 10..=19u8 {
+        let expected = if major >= 14 { 64 } else { 4 };
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig {
+                prelogin_major_version: major,
+                ..Default::default()
+            })
+            .await;
+        {
+            let mut reg = registry.lock().await;
+            reg.register("SELECT 1", int_rows_response("v", &[1]));
+            reg.set_session_recovery(true);
+        }
+        let mut ctx = mars_context(addr);
+        ctx.connect_retry_count = 1;
+        ctx.connect_retry_interval = 0;
+        let mut client = connect_client(ctx, addr).await.expect("MARS connect");
+        for round in 0..2 {
+            if round == 1 {
+                client.abort_mars_transport();
+                assert!(client.mars_awaits_recovery(), "major {major}");
+            }
+            let (mut request, _) = client
+                .execute_request("SELECT 1".to_string(), ())
+                .await
+                .unwrap_or_else(|error| panic!("major {major} round {round}: {error:?}"));
+            assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 1);
+            request.close_query().await.unwrap();
+        }
+        assert_eq!(client.connection_recovery_count(), 1, "major {major}");
+        let _ = client.close_connection().await;
+
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+        let store = store.lock().await;
+        let mut windows: Vec<(bool, Vec<u32>)> = store
+            .all()
+            .keys()
+            .map(|&id| {
+                let recovered = store
+                    .login_details(id)
+                    .is_some_and(|login| login.recovery_login);
+                let syns = store.smp_details(id).unwrap().syn_windows.iter();
+                (recovered, syns.map(|&(_, window)| window).collect())
+            })
+            .collect();
+        windows.sort();
+        assert_eq!(
+            windows,
+            [(false, vec![expected]), (true, vec![expected])],
+            "major {major}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn mock_mars_session_cache_25_sequential_reuses_single_syn() {
     let (addr, registry, store, shutdown_tx, server_handle) =
