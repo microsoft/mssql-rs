@@ -1787,8 +1787,8 @@
     },
     {
       "id": "diagnose.limitation.kerberos_cache_not_checked",
-      "message": "The Kerberos ticket cache could not be looked for within the time limit.",
-      "translation": "The Kerberos ticket cache could not be looked for within the time limit.",
+      "message": "The Kerberos credentials could not be read within the time limit.",
+      "translation": "The Kerberos credentials could not be read within the time limit.",
       "placeholders": []
     },
     {
@@ -1814,8 +1814,8 @@
     },
     {
       "id": "diagnose.limitation.kerberos_spn_not_proof",
-      "message": "Kerberos encryption types and delegation are not inspected; the SPN is the one the client requests, not proof that it is registered.",
-      "translation": "Kerberos encryption types and delegation are not inspected; the SPN is the one the client requests, not proof that it is registered.",
+      "message": "Kerberos delegation is not inspected, and the SPN is the one the client requests, not proof that it is registered.",
+      "translation": "Kerberos delegation is not inspected, and the SPN is the one the client requests, not proof that it is registered.",
       "placeholders": []
     },
     {

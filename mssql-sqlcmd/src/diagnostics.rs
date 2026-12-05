@@ -17740,28 +17740,20 @@ pub(crate) mod tests {
         }
     }
 
-    /// A login refused with no ticket cache claims no missing ticket beyond
-    /// the cache looked for: without `KRB5CCNAME`, only the default file
-    /// cache, as the limitation says.
+    /// A missing cache is described according to whether KRB5CCNAME named it.
     #[test]
     fn a_missing_ticket_cache_is_claimed_only_where_it_was_looked_for() {
-        let (state, location) = ticket_cache_state(None, 1000, |_| false);
-        assert_eq!((state, location.as_str()), ("notFound", "default"));
-        let default = no_ticket_cache_finding(Some(&location)).render("en-US");
-        assert!(
-            default.starts_with("The default file Kerberos ticket cache"),
-            "{default}"
-        );
-        assert!(
-            default.contains("unless krb5.conf selects another cache"),
-            "{default}"
-        );
-        let (state, location) = ticket_cache_state(Some("FILE:/tmp/cc"), 1000, |_| false);
-        assert_eq!((state, location.as_str()), ("notFound", "KRB5CCNAME"));
+        let default = cache_credentials(kerberos::State::NoCache, false);
         assert_eq!(
-            no_ticket_cache_finding(Some(&location)).render("en-US"),
-            "The Kerberos ticket cache KRB5CCNAME names was not found, so the integrated login \
-             had no ticket to present."
+            default.missing_ticket_finding().unwrap().1.render("en-US"),
+            "This user has no Kerberos credentials cache, so the integrated login had no \
+             Kerberos credentials to present."
+        );
+        let named = cache_credentials(kerberos::State::NoCache, true);
+        assert_eq!(
+            named.missing_ticket_finding().unwrap().1.render("en-US"),
+            "The Kerberos credentials cache KRB5CCNAME names does not exist, so the integrated \
+             login had no Kerberos credentials to present."
         );
     }
 
@@ -18436,7 +18428,7 @@ pub(crate) mod tests {
             report.findings
         );
 
-        let json = report::json(&report, "dev").unwrap();
+        let json = report::json(&report).unwrap();
         let text = report::text(&report);
         for shown in [&json, &text] {
             assert!(!shown.contains("alice"), "{shown}");
@@ -18451,7 +18443,7 @@ pub(crate) mod tests {
 
         let mut revealed = report.clone();
         revealed.request.local_detail = true;
-        let json = report::json(&revealed, "dev").unwrap();
+        let json = report::json(&revealed).unwrap();
         assert!(
             json.contains("\"kerberosCache\": \"/tmp/krb5cc_1000\""),
             "{json}"
@@ -18525,6 +18517,7 @@ pub(crate) mod tests {
             hook,
             &target,
             Some(("db01.contoso.com".to_string(), 1433)),
+            &[],
         ));
         let report = diagnosis.finish(0, 0);
         assert_eq!(

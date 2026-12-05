@@ -4007,7 +4007,7 @@ Limitations:
             assert!(shown.contains(part), "{shown}");
         }
         assert!(!shown.contains("alice"), "{shown}");
-        let json: serde_json::Value = serde_json::from_str(&json(&report, "v").unwrap()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
         let attempt = json["checks"]
             .as_array()
             .unwrap()
