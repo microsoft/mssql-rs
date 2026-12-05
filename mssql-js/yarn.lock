@@ -1699,12 +1699,14 @@ __metadata:
     "@typescript-eslint/parser": "npm:^8.74.0"
     ava: "npm:^7.0.0"
     benchmark: "npm:^2.1.4"
+    cross-spawn: "https://github.com/moxystudio/node-cross-spawn/archive/515dc55a97592a3d96745b8ed47d084baff00f1f.tar.gz"
     eslint: "npm:^9.39.4"
     eslint-config-prettier: "npm:^10.1.8"
     eslint-plugin-prettier: "npm:^5.5.5"
     iconv-lite: "npm:^0.6.3"
     prettier: "npm:^3.8.1"
     tap-xunit: "npm:^2.4.1"
+    tar: "npm:7.5.24"
     typescript: "npm:^5.9.3"
   languageName: unknown
   linkType: soft
