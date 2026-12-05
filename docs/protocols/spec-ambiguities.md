@@ -31,6 +31,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
 | `MS-TDS` | `2.2.6.4` | LOGIN7 `PacketSize` with MARS over TLS | An encrypted SQL Server grants 16,384 to larger requests and then resets a MARS connection on its first 16,400-byte SMP frame, so MARS over TLS requests at most 16,368 |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | `NEWVALUE` is 0 bytes and `OLDVALUE` is the 8-byte LE ended transaction descriptor (matching the section table, not the contradictory prose note) |
+| `MS-TDS` | `2.2.7.9` | Environment `ENVCHANGE`s under MARS | Every MARS request copies its whole environment back to the connection when it ends, changed or not, with no `ENVCHANGE` for that overwrite; a batch publishes only the fields it changed, a change whose request overlapped another's leaves the environment uncertain, and only a request admitted alone asks the server |
 | `MC-SMP` | `2.1` | SMP frames over a TLS-encrypted connection | SQL Server parses each TLS record as whole SMP frames totalling at most one packet plus its SMP header and resets the connection otherwise, so over TLS each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; MARS starts at ~512 KiB of credit, grows to ~8 MiB and ACKs every half window while a reader keeps up, and keeps 4 packets / ACK every 2 for other peers |
 | `MC-SMP` | `3.3.2.2` | SID of a new session | SQL Server closes the connection on a `SYN` whose SID skips past one above the highest SID opened (closed lower SIDs may be reused), so SIDs are allocated in sequence and each `SYN` is queued under the allocation lock |
@@ -163,6 +164,43 @@ type 17 identically to `CommitTransaction`/`RollbackTransaction`/`DefectTransact
 `test_parse_transaction_ended_fixed_bytes`, `test_parse_transaction_ended_rejects_nonempty_new_value`;
 `mssql-tds/src/connection/execution_context.rs` + `test_transaction_ended_env_change_clears_descriptor`;
 `mssql-tds/src/connection/mars.rs` + `transaction_state_cas_and_ambiguous_batch_begin`.
+
+## MS-TDS 2.2.7.9 — Environment `ENVCHANGE`s under MARS
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.7.9` describes `ENVCHANGE` as the server's
+notification that the environment changed (Database 1, Language 2, CharacterSet 3, SqlCollation 7),
+so a client applies each one as it reads it. The spec is silent on MARS, where several requests share
+one connection environment and the client reads their responses in an order it chooses.
+
+**What really happens.** Each MARS request runs on a copy of the connection's environment taken when
+it starts and, when it ends, copies **all** of it back, whether it changed anything or not ("clone"
+and "merge" in the SQL Server team's description, *Introducing Multiple Active Result Sets (MARS)
+(2)*, 2006). No `ENVCHANGE` reports that copy-back, so the request that ends last decides. On SQL
+Server 2025, with one request stalled on SMP flow control while a second runs to its end and the
+first is then read: a plain `SELECT` ending last undoes the second's `USE tempdb` (`master`); a
+`SET LANGUAGE Deutsch` batch ending last keeps `Deutsch` but undoes the `USE` (`master`, `Deutsch`); a
+`USE tempdb` batch ending last undoes the second's `SET LANGUAGE` (`tempdb`, `us_english`). When the
+`USE` batch ended before the `SET LANGUAGE` batch started but was read after it, the server holds
+both changes (`tempdb`, `Deutsch`). The same in three runs.
+
+**Resolution (what we do).** A batch's environment `ENVCHANGE`s stay with its session until its
+final `DONE`, which publishes only the fields the batch changed. Each request's interval, from
+admission to the end of its response, is stamped; a change whose interval overlapped another
+request's, and any response abandoned unread, leave the environment uncertain while the change read
+last stays published. Only a command admitted while no other request runs asks the server
+(`SELECT DB_NAME(), @@LANGUAGE`) before it is sent; inside a transaction the environment stays
+uncertain until a command after it.
+
+**Authoritative source.** Live SQL Server 2025 (`test_mars_live::live_mars_environment_follows_the_request_that_ends_last`);
+SQL Server team, *Introducing Multiple Active Result Sets (MARS) (2)*,
+<https://techcommunity.microsoft.com/blog/sqlserver/introducing-multiple-active-result-sets-mars-2/383111>.
+
+**Pinned by.** `mssql-tds/src/connection/mars.rs` (`SharedEnvState`, `RequestInterval`,
+`resync_uncertain_env_if_needed`) + `shared_env_state_publishes_only_the_fields_a_batch_changed`,
+`environment_changes_race_requests_whose_intervals_overlap`; `mssql-tds/tests/test_mars.rs` +
+`mock_mars_change_beside_a_running_request_is_resynced_once_alone`,
+`mock_mars_batch_publishes_only_the_settings_it_changed`, `mock_mars_isolated_changes_are_final`;
+`mssql-tds/tests/test_mars_live.rs` + `live_mars_environment_follows_the_request_that_ends_last`.
 
 ## MC-SMP 2.1 — SMP frames over a TLS-encrypted connection
 

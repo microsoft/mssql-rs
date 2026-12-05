@@ -21,7 +21,7 @@ use crate::protocol::{
     build_error_response, build_query_results, build_terminal_error_tokens,
     build_transaction_manager_response_for, build_update_count_response, parse_sql_batch,
     parse_transaction_descriptor_header, parse_transaction_manager_flags,
-    parse_transaction_manager_request, prepend_database_change, prepend_reset_connection_ack,
+    parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY,
@@ -822,6 +822,7 @@ async fn process_session_tds_packets(
                     Ok(sql) => {
                         let reg = query_registry.lock().await;
                         let database_change = reg.database_change(&sql).map(str::to_string);
+                        let language_change = reg.language_change(&sql).map(str::to_string);
                         let update_count = reg.update_count(&sql);
                         let lookup = reg.get(&sql).cloned().map(|r| {
                             (
@@ -859,9 +860,11 @@ async fn process_session_tds_packets(
                             pkt.extend_from_slice(&done);
                             (None, pkt, false)
                         };
-                        if let Some(database) = database_change {
-                            resp = prepend_database_change(resp, &database);
-                        }
+                        resp = prepend_env_changes(
+                            resp,
+                            database_change.as_deref(),
+                            language_change.as_deref(),
+                        );
                         if wants_reset_ack {
                             resp = prepend_reset_connection_ack(resp);
                         }

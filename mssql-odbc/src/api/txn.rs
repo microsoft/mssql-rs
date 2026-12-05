@@ -1357,7 +1357,7 @@ mod tests {
         SQL_ATTR_RESET_CONNECTION, SQL_ATTR_TXN_ISOLATION, SQL_CD_FALSE, SQL_CD_TRUE, SQL_COMMIT,
         SQL_HANDLE_DBC, SQL_ROLLBACK, SqlInteger, SqlPointer,
     };
-    use crate::test_support::{MockServer, TestHandles, connect_mock_server};
+    use crate::test_support::{MockServer, TestHandles, connect_mock_server, connect_to_mock_with};
     use mssql_mock_tds::{ATTENTION_DELAY_KEY, QueryResponse, TM_ROLLBACK_DELAY_KEY};
     use std::time::{Duration, Instant};
 
@@ -1394,29 +1394,6 @@ mod tests {
 
     fn connect_to_mock(h: &TestHandles, server: &MockServer) -> SqlReturn {
         connect_to_mock_with(h, server, "")
-    }
-
-    fn connect_to_mock_with(h: &TestHandles, server: &MockServer, options: &str) -> SqlReturn {
-        let address = server.local_addr();
-        let connection_string = crate::test_support::cs(&format!(
-            "Server=tcp:{},{};UID=sa;<PW>=unused-by-the-mock-server;\
-             Encrypt=No;TrustServerCertificate=Yes;ConnectRetryCount=0{options}",
-            address.ip(),
-            address.port()
-        ));
-        let connection_string: Vec<u16> = connection_string.encode_utf16().collect();
-        unsafe {
-            crate::api::SQLDriverConnectW(
-                h.dbc,
-                std::ptr::null_mut(),
-                connection_string.as_ptr(),
-                connection_string.len().try_into().unwrap(),
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                crate::api::odbc_types::SQL_DRIVER_NOPROMPT,
-            )
-        }
     }
 
     fn timeout_fixture(query: &str) -> (TestHandles, MockServer) {

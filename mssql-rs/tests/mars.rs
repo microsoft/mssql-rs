@@ -335,6 +335,21 @@ async fn mars_request_interrupted_mid_operation_is_not_reused() {
             int_rows("s", &[1]).with_delay(Duration::from_secs(5)),
         );
         reg.register("SELECT A", int_rows("a", &[1, 2, 3]));
+        // The abandoned response may have changed the environment, so the next
+        // request admitted alone asks the server for it.
+        reg.register(
+            "SELECT DB_NAME(), @@LANGUAGE",
+            QueryResponse::new(
+                vec![
+                    ColumnDefinition::new("", SqlDataType::NVarChar),
+                    ColumnDefinition::new("", SqlDataType::NVarChar),
+                ],
+                vec![Row::new(vec![
+                    ColumnValue::NVarChar("master".to_string()),
+                    ColumnValue::NVarChar("us_english".to_string()),
+                ])],
+            ),
+        );
     }
     let (tx, rx) = oneshot::channel();
     let handle = tokio::spawn(async move { server.run_with_shutdown(rx).await });

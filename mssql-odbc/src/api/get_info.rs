@@ -961,9 +961,10 @@ fn sql_get_info_w_safe(
             // While a data-at-execution sequence owns the client, fall back to
             // the value cached when that execution claimed it.
             let collation = match state.wire.client() {
-                Some(client) => {
-                    collation_seq_string(client.collation_code_page(), client.char_set())
-                }
+                Some(client) => collation_seq_string(
+                    client.collation_code_page(),
+                    client.current_char_set().as_deref(),
+                ),
                 None => collation_seq_string(
                     state.last_collation_code_page,
                     state.last_char_set.as_deref(),
@@ -1302,7 +1303,7 @@ fn database_user_name(dbc: &DbcHandle) -> String {
             // the entry is taken as current.
             Some(cached)
                 if state.wire.client().is_none_or(|client| {
-                    client.database() == cached.catalog
+                    client.current_database() == cached.catalog
                         && client.database_change_count() == cached.database_change_count
                 }) =>
             {
@@ -1674,7 +1675,7 @@ fn collation_seq_string(code_page: Option<u16>, char_set: Option<&str>) -> Strin
 pub(super) fn collation_cache_inputs(client: &TdsClient) -> (Option<u16>, Option<String>) {
     let code_page = client.collation_code_page();
     let char_set = if collation_seq_name(code_page).is_none() {
-        client.char_set().map(str::to_string)
+        client.current_char_set().map(std::borrow::Cow::into_owned)
     } else {
         None
     };

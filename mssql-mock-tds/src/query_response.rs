@@ -429,6 +429,8 @@ pub struct QueryRegistry {
     closing_queries: HashSet<String>,
     /// Database each listed SQL batch changes to (see [`Self::set_database_change`]).
     database_changes: HashMap<String, String>,
+    /// Language each listed SQL batch changes to (see [`Self::set_language_change`]).
+    language_changes: HashMap<String, String>,
     /// Rows each listed SQL batch reports as updated (see [`Self::set_update_count`]).
     update_counts: HashMap<String, u64>,
     /// Whether Login7's session-recovery request (feature `0x01`) is acknowledged.
@@ -459,6 +461,7 @@ impl QueryRegistry {
             following_result_sets: HashMap::new(),
             closing_queries: HashSet::new(),
             database_changes: HashMap::new(),
+            language_changes: HashMap::new(),
             update_counts: HashMap::new(),
             session_recovery: false,
             data_classification_ack: DataClassificationAck::default(),
@@ -488,6 +491,7 @@ impl QueryRegistry {
         self.following_result_sets.remove(&query);
         self.closing_queries.remove(&query);
         self.database_changes.remove(&query);
+        self.language_changes.remove(&query);
         self.update_counts.remove(&query);
     }
 
@@ -514,6 +518,21 @@ impl QueryRegistry {
     /// The database the answer to `query` changes to, if any.
     pub fn database_change(&self, query: &str) -> Option<&str> {
         self.database_changes
+            .get(&query.to_uppercase())
+            .map(String::as_str)
+    }
+
+    /// Makes the answer to the SQL batch `query` start with a Language
+    /// `ENVCHANGE` (`MS-TDS 2.2.7.9`) to `language`, as a batch running
+    /// `SET LANGUAGE` does; it follows the Database `ENVCHANGE` when both are set.
+    pub fn set_language_change(&mut self, query: impl Into<String>, language: impl Into<String>) {
+        self.language_changes
+            .insert(query.into().to_uppercase(), language.into());
+    }
+
+    /// The language the answer to `query` changes to, if any.
+    pub fn language_change(&self, query: &str) -> Option<&str> {
+        self.language_changes
             .get(&query.to_uppercase())
             .map(String::as_str)
     }

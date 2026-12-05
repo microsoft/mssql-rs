@@ -148,6 +148,10 @@ pub(crate) struct Lifecycle {
     state: Mutex<ConnectionLifecycleState>,
     /// Republished by every [`LifecycleGuard`] drop while the lock is still held.
     generation: AtomicU64,
+    /// Requests admitted so far. Read and written only while the lock is held,
+    /// so an environment change is judged entirely before or after any
+    /// admission (see [`RequestInterval`]).
+    admissions: AtomicU64,
 }
 
 impl Lifecycle {
@@ -155,6 +159,7 @@ impl Lifecycle {
         Self {
             generation: AtomicU64::new(state.generation()),
             state: Mutex::new(state),
+            admissions: AtomicU64::new(0),
         }
     }
 
@@ -168,6 +173,39 @@ impl Lifecycle {
     /// The generation as of the last released lock; 0 once unrecoverable.
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    /// Whether another request's interval overlaps the one `interval` describes,
+    /// so that an environment change it made may have raced that request. A change
+    /// without an interval is assumed raced. Called with the lock held.
+    fn overlapped(&self, interval: Option<RequestInterval>) -> bool {
+        interval.is_none_or(|interval| {
+            interval.others_running || self.admissions.load(Ordering::Relaxed) != interval.admission
+        })
+    }
+}
+
+/// When a request ran, from its admission to the end of its response
+/// ([`ActiveRequestToken`]), relative to the connection's other requests.
+///
+/// SQL Server copies a request's whole environment back to the connection when
+/// it ends (see [`SharedEnvState`]). A request that overlaps no other one starts
+/// on the server after every earlier request ended and ends before any later one
+/// starts, so its copy is the environment the client last published and its
+/// changes are final. Once requests overlap, the server's order is unknown.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RequestInterval {
+    /// Its number among the connection's admissions.
+    admission: u64,
+    /// Another request was running when it was admitted.
+    others_running: bool,
+}
+
+impl RequestInterval {
+    /// No other request was running when this one was admitted: nothing that
+    /// started before it can still copy an older environment back.
+    pub(crate) fn admitted_alone(self) -> bool {
+        !self.others_running
     }
 }
 
@@ -201,13 +239,33 @@ impl Drop for LifecycleGuard<'_> {
 /// RAII token accounting for one active request or dirty-drop cleanup task.
 ///
 /// Decrements `active_requests` on drop and wakes `idle_notify` when reaching 0.
+/// Its lifetime is the request's [`RequestInterval`].
 pub(crate) struct ActiveRequestToken {
     mars: Arc<MarsConnection>,
+    interval: RequestInterval,
 }
 
 impl std::fmt::Debug for ActiveRequestToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ActiveRequestToken").finish()
+    }
+}
+
+impl ActiveRequestToken {
+    /// The token of a request just counted in `active_requests`; called with the
+    /// lifecycle lock held.
+    fn admitted(mars: &Arc<MarsConnection>, active_requests: u32) -> Self {
+        Self {
+            mars: Arc::clone(mars),
+            interval: RequestInterval {
+                admission: mars.lifecycle.admissions.fetch_add(1, Ordering::Relaxed) + 1,
+                others_running: active_requests > 1,
+            },
+        }
+    }
+
+    pub(crate) fn interval(&self) -> RequestInterval {
+        self.interval
     }
 }
 
@@ -448,12 +506,44 @@ impl TransactionState {
     }
 }
 
+/// The connection-default environment fields a batch's `ENVCHANGE`s set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EnvFields {
+    pub(crate) database: bool,
+    pub(crate) language: bool,
+    pub(crate) char_set: bool,
+    pub(crate) collation: bool,
+}
+
+impl EnvFields {
+    pub(crate) fn any(self) -> bool {
+        self.database || self.language || self.char_set || self.collation
+    }
+
+    pub(crate) fn mark(&mut self, sub_type: EnvChangeTokenSubType) {
+        match sub_type {
+            EnvChangeTokenSubType::Database => self.database = true,
+            EnvChangeTokenSubType::Language => self.language = true,
+            EnvChangeTokenSubType::CharacterSet => self.char_set = true,
+            EnvChangeTokenSubType::SqlCollation => self.collation = true,
+            _ => {}
+        }
+    }
+}
+
 /// Connection-default execution environment shared across MARS sessions.
 ///
-/// Reflects SQL Server's Batch Execution Environment Copying semantics: mid-batch
-/// `ENVCHANGE` mutations stay batch-local until batch completion, and overlapping
-/// environment-mutating batches set `env_state_uncertain` so dependent readers
-/// revalidate authoritatively instead of trusting client token-consumption order.
+/// SQL Server gives each MARS request a copy of the connection's environment
+/// when it starts and copies all of it back when the request ends, changed or
+/// not, with no `ENVCHANGE` for that overwrite (see
+/// `docs/protocols/spec-ambiguities.md`, MS-TDS 2.2.7.9). A batch's changes
+/// therefore stay with its session until its final `DONE`, and then only the
+/// fields it changed are published. Whichever request ends last on the server
+/// decides the outcome, which the client cannot see once requests overlap, so
+/// a change whose request overlapped another ([`RequestInterval`]) sets
+/// `env_state_uncertain`. It stays set until a request admitted alone asks the
+/// server: until then any running request may still copy an older environment
+/// back.
 #[derive(Debug, Clone)]
 pub(crate) struct SharedEnvState {
     pub(crate) database: String,
@@ -465,8 +555,8 @@ pub(crate) struct SharedEnvState {
     pub(crate) login_language: String,
     pub(crate) login_char_set: Option<String>,
     pub(crate) login_database_collation: SqlCollation,
+    /// Batches between their first environment `ENVCHANGE` and their end.
     pub(crate) active_env_mutators: u32,
-    pub(crate) overlapped_env_mutators: bool,
     pub(crate) env_state_uncertain: bool,
 }
 
@@ -483,48 +573,48 @@ impl SharedEnvState {
             login_char_set: ns.char_set.clone(),
             login_database_collation: ns.database_collation,
             active_env_mutators: 0,
-            overlapped_env_mutators: false,
             env_state_uncertain: false,
         }
     }
 
     pub(crate) fn begin_batch_mutation(&mut self) {
         self.active_env_mutators = self.active_env_mutators.saturating_add(1);
-        if self.active_env_mutators > 1 {
-            self.overlapped_env_mutators = true;
-        }
     }
 
+    /// Publishes the `changed` fields of a finished batch's environment `batch`.
+    /// Its other fields are a copy taken when the request was admitted, which
+    /// another request may have changed since. A `raced` change also makes the
+    /// environment uncertain; returns `raced`.
     pub(crate) fn commit_batch_mutation(
         &mut self,
-        database: String,
-        language: String,
-        char_set: Option<String>,
-        collation: SqlCollation,
+        changed: EnvFields,
+        batch: &NegotiatedSettings,
+        raced: bool,
     ) -> bool {
         self.active_env_mutators = self.active_env_mutators.saturating_sub(1);
         self.database_change_count = self.database_change_count.wrapping_add(1);
-        if self.overlapped_env_mutators {
-            self.env_state_uncertain = true;
-            if self.active_env_mutators == 0 {
-                self.overlapped_env_mutators = false;
-            }
-            return true;
+        if changed.database {
+            self.database.clone_from(&batch.database);
         }
-        self.database = database;
-        self.language = language;
-        self.char_set = char_set;
-        self.database_collation = collation;
-        false
+        if changed.language {
+            self.language.clone_from(&batch.language);
+        }
+        if changed.char_set {
+            self.char_set.clone_from(&batch.char_set);
+        }
+        if changed.collation {
+            self.database_collation = batch.database_collation;
+        }
+        if raced {
+            self.env_state_uncertain = true;
+        }
+        raced
     }
 
     pub(crate) fn abort_batch_mutation(&mut self) {
         self.active_env_mutators = self.active_env_mutators.saturating_sub(1);
         self.env_state_uncertain = true;
         self.database_change_count = self.database_change_count.wrapping_add(1);
-        if self.active_env_mutators == 0 {
-            self.overlapped_env_mutators = false;
-        }
     }
 
     pub(crate) fn restore_login_defaults(&mut self) {
@@ -534,7 +624,6 @@ impl SharedEnvState {
         self.database_collation = self.login_database_collation;
         self.database_change_count = self.database_change_count.wrapping_add(1);
         self.active_env_mutators = 0;
-        self.overlapped_env_mutators = false;
         self.env_state_uncertain = false;
     }
 }
@@ -1112,8 +1201,12 @@ impl MarsConnection {
     }
 
     /// Builds a fresh internal [`TdsClient`] backed by a checked-out SMP session
-    /// and sharing `self` (`Arc<MarsConnection>`).
-    pub(crate) fn build_session_client(self: &Arc<Self>) -> TdsResult<Box<TdsClient>> {
+    /// and sharing `self` (`Arc<MarsConnection>`), for the request admitted with
+    /// `request`.
+    pub(crate) fn build_session_client(
+        self: &Arc<Self>,
+        request: Option<RequestInterval>,
+    ) -> TdsResult<Box<TdsClient>> {
         let transport = self.checkout_session()?;
         let spare = self
             .spare_settings
@@ -1137,12 +1230,14 @@ impl MarsConnection {
         let mut exec = ExecutionContext::new();
         exec.set_transaction_descriptor(self.current_transaction_descriptor());
 
-        Ok(Box::new(TdsClient::new_mars_session(
+        let mut client = Box::new(TdsClient::new_mars_session(
             AnyTransport::network(transport),
             ns,
             exec,
             Arc::clone(self),
-        )))
+        ));
+        client.bind_mars_request(request);
+        Ok(client)
     }
 
     /// Keeps a dropped session client's settings for the next session client;
@@ -1219,9 +1314,7 @@ impl MarsConnection {
                                 *active_requests = active_requests.saturating_add(1);
                                 let gen_now = *generation;
                                 Step::Admitted(AdmittedMarsOp {
-                                    token: ActiveRequestToken {
-                                        mars: Arc::clone(self),
-                                    },
+                                    token: ActiveRequestToken::admitted(self, *active_requests),
                                     reset_guard: None,
                                     generation: gen_now,
                                 })
@@ -1231,9 +1324,7 @@ impl MarsConnection {
                                 *active_requests = active_requests.saturating_add(1);
                                 let gen_now = *generation;
                                 Step::Admitted(AdmittedMarsOp {
-                                    token: ActiveRequestToken {
-                                        mars: Arc::clone(self),
-                                    },
+                                    token: ActiveRequestToken::admitted(self, *active_requests),
                                     reset_guard: Some(ResetCarrierGuard {
                                         mars: Arc::clone(self),
                                         mode,
@@ -1571,6 +1662,10 @@ impl MarsConnection {
                 // The server discards the partial message, reset bit included.
                 guard.release_withdrawn();
             }
+            if !mid_message {
+                // The rest of its response, and any environment change in it, goes unread.
+                self.mark_env_uncertain();
+            }
             debug!(
                 mid_message,
                 "Closing the session of an interrupted MARS request"
@@ -1646,6 +1741,9 @@ impl MarsConnection {
                 mars.checkin_session(net);
             } else {
                 debug!("Closing a MARS session whose dropped request did not settle");
+                if !settled {
+                    mars.mark_env_uncertain();
+                }
             }
             guard.settled = true;
         };
@@ -1775,31 +1873,57 @@ impl MarsConnection {
             .begin_batch_mutation();
     }
 
+    /// Publishes the `changed` fields of a finished batch's environment `batch`;
+    /// a change whose request overlapped another one also makes the environment
+    /// uncertain. `request` is the interval of the request that ran the batch.
     pub(crate) fn commit_batch_env(
         &self,
-        database: String,
-        language: String,
-        char_set: Option<String>,
-        collation: SqlCollation,
+        request: Option<RequestInterval>,
+        changed: EnvFields,
+        batch: &NegotiatedSettings,
     ) {
-        let became_uncertain = self
-            .shared_env
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .commit_batch_mutation(database, language, char_set, collation);
-        if became_uncertain {
-            self.shared_prepared
+        // Judged and published under the lifecycle lock, so an admission either
+        // counts as overlapping this request or sees what it publishes.
+        let raced = {
+            let _lc = self.lifecycle.lock();
+            let raced = self.lifecycle.overlapped(request);
+            self.shared_env
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .query_metadata_cache = QueryMetadataCache::new();
+                .commit_batch_mutation(changed, batch, raced)
+        };
+        if raced {
+            self.clear_query_metadata_cache();
         }
     }
 
     pub(crate) fn abort_batch_env_mutation(&self) {
-        self.shared_env
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .abort_batch_mutation();
+        {
+            let _lc = self.lifecycle.lock();
+            self.shared_env
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .abort_batch_mutation();
+        }
+        self.clear_query_metadata_cache();
+    }
+
+    /// A request whose response was abandoned unread may have changed the
+    /// environment without the client seeing it.
+    fn mark_env_uncertain(&self) {
+        {
+            let _lc = self.lifecycle.lock();
+            let mut env = self
+                .shared_env
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            env.env_state_uncertain = true;
+            env.database_change_count = env.database_change_count.wrapping_add(1);
+        }
+        self.clear_query_metadata_cache();
+    }
+
+    fn clear_query_metadata_cache(&self) {
         self.shared_prepared
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1881,19 +2005,30 @@ impl MarsConnection {
             .env_state_uncertain
     }
 
-    /// Re-establishes authoritative connection-default database/language when
-    /// overlapping environment-mutating batches made client-observed order uncertain.
+    /// The environment is uncertain and outside a transaction, so the next
+    /// request admitted alone asks the server for it.
+    fn env_awaits_resync(&self) -> bool {
+        self.is_env_state_uncertain() && self.current_transaction_descriptor() == 0
+    }
+
+    /// Asks the server for the connection-default database and language once a
+    /// change raced another request (see [`SharedEnvState`]).
     ///
-    /// Callers run it once admitted, within what is left of the command budget
-    /// that started at `started`; a timeout or cancellation leaves the state
-    /// uncertain for the next command to settle.
+    /// Only a request admitted alone (`request`) asks: while another request
+    /// runs, it may still end and copy an older environment back over the answer.
+    /// Inside a transaction the state stays uncertain until a later command,
+    /// rather than sending a request outside it. Callers run it once admitted,
+    /// within what is left of the command budget that started at `started`; a
+    /// timeout or cancellation leaves the state uncertain for the next command
+    /// to settle.
     pub(crate) async fn resync_uncertain_env_if_needed(
         self: &Arc<Self>,
+        request: RequestInterval,
         timeout_sec: Option<u32>,
         started: std::time::Instant,
         cancel: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        if !self.is_env_state_uncertain() {
+        if !request.admitted_alone() || !self.env_awaits_resync() {
             return Ok(());
         }
         let remaining = |started: std::time::Instant| {
@@ -1911,13 +2046,6 @@ impl MarsConnection {
         if !self.is_env_state_uncertain() {
             return Ok(());
         }
-        if self.current_transaction_descriptor() != 0 {
-            self.mark_unrecoverable();
-            return Err(Error::ProtocolError(
-                "Connection environment state is ambiguous inside an active MARS transaction"
-                    .to_string(),
-            ));
-        }
         // A batch that changes the environment while the probe runs makes its
         // answer stale, so the answer is published only if none started or ended.
         let epoch = {
@@ -1928,7 +2056,7 @@ impl MarsConnection {
             (env.active_env_mutators == 0).then_some(env.database_change_count)
         };
         let timeout = remaining(started)?;
-        let mut client = self.build_session_client()?;
+        let mut client = self.build_session_client(None)?;
         let res = async {
             client
                 .execute_internal_resync(
@@ -2106,7 +2234,7 @@ impl MarsConnection {
                 .await?;
             // Serialize TM transition against concurrent request snapshot-to-EOM dispatches.
             let _txn_write = self.lock_txn_barrier(deadline, cancel.as_ref()).await?;
-            let mut client = self.build_session_client()?;
+            let mut client = self.build_session_client(Some(admitted.token.interval()))?;
             if let Some(ref guard) = admitted.reset_guard {
                 client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
             }
@@ -2185,9 +2313,6 @@ impl MarsHandle {
     ///   `BrokenIdle` session recovery, or `env_state_uncertain` re-sync).
     /// - `Err(_)` when the connection is dead/broken or cannot open a session.
     pub fn try_acquire_session_now(&self) -> TdsResult<Option<MarsSessionLease>> {
-        if self.mars.is_env_state_uncertain() {
-            return Ok(None);
-        }
         let admitted = {
             let mut lc = self.mars.lifecycle.lock();
             match &mut *lc {
@@ -2195,35 +2320,37 @@ impl MarsHandle {
                     active_requests,
                     reset,
                     generation,
-                } => match *reset {
-                    ResetPhase::Idle => {
-                        *active_requests = active_requests.saturating_add(1);
-                        AdmittedMarsOp {
-                            token: ActiveRequestToken {
-                                mars: Arc::clone(&self.mars),
-                            },
-                            reset_guard: None,
-                            generation: *generation,
-                        }
+                } => {
+                    // Admitted alone, this lease would have to resync first.
+                    if *active_requests == 0 && self.mars.env_awaits_resync() {
+                        return Ok(None);
                     }
-                    ResetPhase::Armed(mode) => {
-                        *reset = ResetPhase::InFlight(mode);
-                        *active_requests = active_requests.saturating_add(1);
-                        AdmittedMarsOp {
-                            token: ActiveRequestToken {
-                                mars: Arc::clone(&self.mars),
-                            },
-                            reset_guard: Some(ResetCarrierGuard {
-                                mars: Arc::clone(&self.mars),
-                                mode,
-                                dispatched: Arc::new(AtomicBool::new(false)),
-                                acknowledged: false,
-                            }),
-                            generation: *generation,
+                    match *reset {
+                        ResetPhase::Idle => {
+                            *active_requests = active_requests.saturating_add(1);
+                            AdmittedMarsOp {
+                                token: ActiveRequestToken::admitted(&self.mars, *active_requests),
+                                reset_guard: None,
+                                generation: *generation,
+                            }
                         }
+                        ResetPhase::Armed(mode) => {
+                            *reset = ResetPhase::InFlight(mode);
+                            *active_requests = active_requests.saturating_add(1);
+                            AdmittedMarsOp {
+                                token: ActiveRequestToken::admitted(&self.mars, *active_requests),
+                                reset_guard: Some(ResetCarrierGuard {
+                                    mars: Arc::clone(&self.mars),
+                                    mode,
+                                    dispatched: Arc::new(AtomicBool::new(false)),
+                                    acknowledged: false,
+                                }),
+                                generation: *generation,
+                            }
+                        }
+                        ResetPhase::InFlight(_) => return Ok(None),
                     }
-                    ResetPhase::InFlight(_) => return Ok(None),
-                },
+                }
                 ConnectionLifecycleState::BrokenIdle { .. }
                 | ConnectionLifecycleState::Recovering { .. } => return Ok(None),
                 ConnectionLifecycleState::BrokenUnrecoverable => {
@@ -2233,7 +2360,9 @@ impl MarsHandle {
                 }
             }
         };
-        let mut client = self.mars.build_session_client()?;
+        let mut client = self
+            .mars
+            .build_session_client(Some(admitted.token.interval()))?;
         if let Some(guard) = admitted.reset_guard.as_ref() {
             client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
         }
@@ -2266,13 +2395,17 @@ impl MarsHandle {
             )
             .await?;
         if self.mars.is_env_state_uncertain() {
-            Box::pin(
-                self.mars
-                    .resync_uncertain_env_if_needed(timeout_sec, started, cancel_handle),
-            )
+            Box::pin(self.mars.resync_uncertain_env_if_needed(
+                admitted.token.interval(),
+                timeout_sec,
+                started,
+                cancel_handle,
+            ))
             .await?;
         }
-        let mut client = self.mars.build_session_client()?;
+        let mut client = self
+            .mars
+            .build_session_client(Some(admitted.token.interval()))?;
         if let Some(guard) = admitted.reset_guard.as_ref() {
             client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
         }
@@ -2562,10 +2695,17 @@ impl TdsRequest {
         self.checkout_generation = admitted.generation;
         // Under this request's admission, so no reset can be armed beneath the probe.
         self.mars
-            .resync_uncertain_env_if_needed(timeout_sec, started, cancel_handle)
+            .resync_uncertain_env_if_needed(
+                admitted.token.interval(),
+                timeout_sec,
+                started,
+                cancel_handle,
+            )
             .await?;
 
-        let mut client = self.mars.build_session_client()?;
+        let mut client = self
+            .mars
+            .build_session_client(Some(admitted.token.interval()))?;
         if let Some(ref guard) = admitted.reset_guard {
             client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
         }
@@ -3300,55 +3440,111 @@ mod tests {
     }
 
     #[test]
-    fn shared_env_state_batch_copying_and_overlap_uncertainty() {
+    fn shared_env_state_publishes_only_the_fields_a_batch_changed() {
         let mut ns = create_test_negotiated_settings_internal();
         ns.database = "master".to_string();
         ns.language = "us_english".to_string();
         let mut env = SharedEnvState::from_negotiated(&ns);
+        let only = |field: fn(&mut EnvFields)| {
+            let mut fields = EnvFields::default();
+            field(&mut fields);
+            fields
+        };
 
-        // Non-overlapping single mutator commits cleanly without uncertainty.
+        // The rest of a batch's copy may be stale: only what it changed is published.
+        let mut batch = create_test_negotiated_settings_internal();
+        batch.database = "tempdb".to_string();
+        batch.language = "stale".to_string();
         env.begin_batch_mutation();
-        let uncertain = env.commit_batch_mutation(
-            "tempdb".to_string(),
-            "us_english".to_string(),
-            None,
-            ns.database_collation,
+        assert!(!env.commit_batch_mutation(only(|f| f.database = true), &batch, false));
+        assert_eq!(
+            (env.database.as_str(), env.language.as_str()),
+            ("tempdb", "us_english")
         );
-        assert!(!uncertain);
         assert!(!env.env_state_uncertain);
-        assert_eq!(env.database, "tempdb");
 
-        // Overlapping mutators set env_state_uncertain = true.
+        // A raced change is published too, and leaves the environment uncertain.
+        batch.database = "stale".to_string();
+        batch.language = "Deutsch".to_string();
         env.begin_batch_mutation();
-        env.begin_batch_mutation();
-        let u1 = env.commit_batch_mutation(
-            "db1".to_string(),
-            "us_english".to_string(),
-            None,
-            ns.database_collation,
+        assert!(env.commit_batch_mutation(only(|f| f.language = true), &batch, true));
+        assert_eq!(
+            (env.database.as_str(), env.language.as_str()),
+            ("tempdb", "Deutsch")
         );
-        assert!(u1);
         assert!(env.env_state_uncertain);
-        let u2 = env.commit_batch_mutation(
-            "db2".to_string(),
-            "us_english".to_string(),
-            None,
-            ns.database_collation,
-        );
-        assert!(u2);
-        assert!(env.env_state_uncertain);
+        assert_eq!(env.active_env_mutators, 0);
 
         // Reset restores login defaults and clears uncertainty.
         let prev_count = env.database_change_count;
         env.restore_login_defaults();
         assert!(!env.env_state_uncertain);
-        assert_eq!(env.database, "master");
+        assert_eq!(
+            (env.database.as_str(), env.language.as_str()),
+            ("master", "us_english")
+        );
         assert_eq!(env.database_change_count, prev_count.wrapping_add(1));
 
         // Aborted batch mutation marks env_state_uncertain.
         env.begin_batch_mutation();
         env.abort_batch_mutation();
         assert!(env.env_state_uncertain);
+    }
+
+    /// A change races exactly the requests whose intervals overlap its own
+    /// request's: one running when it was admitted, or one admitted after it,
+    /// even if that one has ended since.
+    #[tokio::test]
+    async fn environment_changes_race_requests_whose_intervals_overlap() {
+        let (client_stream, _server_stream) = duplex(1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(mux, test_template(), &ns, RecoveryContext::new());
+        let raced = |interval: Option<RequestInterval>| {
+            let _lc = mars.lifecycle.lock();
+            mars.lifecycle.overlapped(interval)
+        };
+
+        let first = mars.admit_request(None, true, None, None).await.unwrap();
+        let first_interval = first.token.interval();
+        assert!(first_interval.admitted_alone());
+        assert!(!raced(Some(first_interval)));
+
+        let second = mars.admit_request(None, true, None, None).await.unwrap();
+        assert!(!second.token.interval().admitted_alone());
+        assert!(raced(Some(second.token.interval())));
+        assert!(raced(Some(first_interval)));
+        drop(second);
+        assert!(raced(Some(first_interval)));
+        drop(first);
+
+        let next = mars.admit_request(None, true, None, None).await.unwrap();
+        assert!(next.token.interval().admitted_alone());
+        assert!(!raced(Some(next.token.interval())));
+        assert!(raced(None));
+    }
+
+    /// Only a lease admitted alone has to resync an uncertain environment, so
+    /// only that one is refused the synchronous path, and not in a transaction.
+    #[tokio::test]
+    async fn only_a_lease_admitted_alone_waits_for_the_environment_resync() {
+        let (client_stream, _server_stream) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(mux, test_template(), &ns, RecoveryContext::new());
+        let handle = MarsHandle {
+            mars: Arc::clone(&mars),
+        };
+        mars.shared_env.lock().unwrap().env_state_uncertain = true;
+
+        assert!(handle.try_acquire_session_now().unwrap().is_none());
+        let running = mars.admit_request(None, true, None, None).await.unwrap();
+        let lease = handle.try_acquire_session_now().unwrap();
+        assert!(lease.is_some());
+        drop((lease, running));
+
+        mars.txn_state.lock().unwrap().descriptor = 7;
+        assert!(handle.try_acquire_session_now().unwrap().is_some());
     }
 
     #[tokio::test]
@@ -3586,18 +3782,22 @@ mod tests {
         let mars = MarsConnection::new(mux, test_template(), &ns, RecoveryContext::new());
         let marker = || Some("set on the first client".to_string());
 
-        let mut first = mars.build_session_client().unwrap();
+        let mut first = mars.build_session_client(None).unwrap();
         first.negotiated_settings.server_reported_name = marker();
         drop(first);
+        let mut batch = create_test_negotiated_settings_internal();
+        batch.database = "db2".to_string();
         mars.begin_batch_env_mutation();
         mars.commit_batch_env(
-            "db2".to_string(),
-            "us_english".to_string(),
             None,
-            ns.database_collation,
+            EnvFields {
+                database: true,
+                ..EnvFields::default()
+            },
+            &batch,
         );
 
-        let second = mars.build_session_client().unwrap();
+        let second = mars.build_session_client(None).unwrap();
         assert_eq!(second.negotiated_settings.server_reported_name, marker());
         assert_eq!(second.negotiated_settings.database, "db2");
         drop(second);
@@ -3607,7 +3807,7 @@ mod tests {
             .lock()
             .unwrap()
             .client_connection_id = new_login;
-        let third = mars.build_session_client().unwrap();
+        let third = mars.build_session_client(None).unwrap();
         assert_eq!(third.negotiated_settings.client_connection_id, new_login);
         assert_eq!(third.negotiated_settings.server_reported_name, None);
         assert_eq!(third.negotiated_settings.database, "db2");

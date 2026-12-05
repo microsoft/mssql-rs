@@ -367,7 +367,8 @@ mod mars_live_tests {
         }
         r1.close_query().await?;
         r2.close_query().await?;
-        assert_eq!(client.current_database(), "master");
+        // The change read last, until a request admitted alone asks.
+        assert_eq!(client.current_database(), "msdb");
 
         let (mut next, _) = client
             .execute_request("SELECT DB_NAME()".to_string(), ())
@@ -378,6 +379,84 @@ mod mars_live_tests {
         assert_eq!(client.current_database(), server_database);
 
         drop((r1, r2, next));
+        client.close_connection().await?;
+        Ok(())
+    }
+
+    /// SQL Server copies a MARS request's whole environment back to the
+    /// connection when the request ends, changed or not, with no ENVCHANGE for
+    /// that overwrite (`docs/protocols/spec-ambiguities.md`, MS-TDS 2.2.7.9). The
+    /// request that ends last decides, and once requests overlap the client
+    /// cannot see which one that is, so the next request admitted alone asks.
+    #[tokio::test]
+    async fn live_mars_environment_follows_the_request_that_ends_last()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Stalls mid-result on SMP flow control until it is read.
+        const STALLED: &str = "SELECT TOP (5000) REPLICATE(N'P', 400) AS pad \
+                               FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+        async fn environment_after(
+            client: &mut TdsClient,
+        ) -> Result<(String, String), Box<dyn std::error::Error>> {
+            let (mut probe, _) = client
+                .execute_request("SELECT DB_NAME(), @@LANGUAGE".to_string(), ())
+                .await?;
+            let row = probe.next_row().await?.unwrap();
+            probe.close_query().await?;
+            let server = (expect_str(&row, 0), expect_str(&row, 1));
+            assert_eq!(client.current_database(), server.0);
+            assert_eq!(client.current_language(), server.1);
+            Ok(server)
+        }
+
+        // (first, stalled while the second runs to its end; server environment after both)
+        let cases = [
+            // A batch that changed nothing undoes the USE.
+            (
+                STALLED.to_string(),
+                "USE tempdb; SELECT 1",
+                ("master", "us_english"),
+            ),
+            (
+                format!("{STALLED}; SET LANGUAGE Deutsch; SELECT 1"),
+                "USE tempdb; SELECT 1",
+                ("master", "Deutsch"),
+            ),
+            (
+                format!("{STALLED}; USE tempdb; SELECT 1"),
+                "SET LANGUAGE Deutsch; SELECT 1",
+                ("tempdb", "us_english"),
+            ),
+        ];
+        for (first_sql, second_sql, expected) in cases {
+            let mut client = connect_mars(EncryptionSetting::On).await?;
+            let mut first = client.create_request()?;
+            let mut second = client.create_request()?;
+            first.execute(first_sql, ()).await?;
+            second.execute(second_sql.to_string(), ()).await?;
+            second.close_query().await?;
+            first.close_query().await?;
+            let server = environment_after(&mut client).await?;
+            assert_eq!((server.0.as_str(), server.1.as_str()), expected);
+            drop((first, second));
+            client.close_connection().await?;
+        }
+
+        // The USE batch ends on the server before the SET LANGUAGE batch starts,
+        // but its change is read after the other's.
+        let mut client = connect_mars(EncryptionSetting::On).await?;
+        let mut use_db = client.create_request()?;
+        let mut set_language = client.create_request()?;
+        use_db
+            .execute("SELECT 1; USE tempdb; SELECT 2".to_string(), ())
+            .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        set_language
+            .execute("SET LANGUAGE Deutsch; SELECT 1".to_string(), ())
+            .await?;
+        set_language.close_query().await?;
+        use_db.close_query().await?;
+        environment_after(&mut client).await?;
+        drop((use_db, set_language));
         client.close_connection().await?;
         Ok(())
     }

@@ -4,7 +4,9 @@
 use crate::connection::bulk_copy::{BulkCopyOptions, BulkLoadRow, ResolvedColumnMapping};
 use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
 use crate::connection::client_context::{ClientContext, ExecutionColumnEncryptionSetting};
-use crate::connection::mars::{ActiveRequestToken, MarsConnection, ResetCarrierGuard};
+use crate::connection::mars::{
+    ActiveRequestToken, EnvFields, MarsConnection, RequestInterval, ResetCarrierGuard,
+};
 use crate::connection::session_recovery::{RecoveryContext, SessionRecoveryData};
 use crate::connection::transport::any_transport::AnyTransport;
 use crate::connection::transport::network_transport::NetworkTransport;
@@ -660,7 +662,11 @@ struct MarsClientState {
     /// Still set once its future is dropped, when the parser and send state the
     /// future held are gone.
     operation_in_flight: bool,
-    batch_env_dirty: bool,
+    /// The connection-default environment fields the current batch changed.
+    batch_env: EnvFields,
+    /// When the request this session client serves was admitted, relative to the
+    /// connection's other requests.
+    request_interval: Option<RequestInterval>,
     in_tm_request: bool,
     /// Set while this client's bulk copy holds the connection's internal
     /// transaction claim (`MarsConnection::claim_internal_transaction`).
@@ -680,7 +686,8 @@ impl MarsClientState {
             reset_withdrawn: false,
             txn_envchange_applied: false,
             operation_in_flight: false,
-            batch_env_dirty: false,
+            batch_env: EnvFields::default(),
+            request_interval: None,
             in_tm_request: false,
             internal_txn_owner: std::sync::Weak::new(),
             admission_elapsed: Duration::ZERO,
@@ -696,7 +703,8 @@ impl MarsClientState {
             reset_withdrawn: false,
             txn_envchange_applied: false,
             operation_in_flight: false,
-            batch_env_dirty: false,
+            batch_env: EnvFields::default(),
+            request_interval: None,
             in_tm_request: false,
             internal_txn_owner: std::sync::Weak::new(),
             admission_elapsed: Duration::ZERO,
@@ -1068,8 +1076,7 @@ impl Drop for TdsClient {
             drop(guard);
         }
         if let Some(_token) = state.primary_token.take() {
-            if state.batch_env_dirty {
-                state.batch_env_dirty = false;
+            if std::mem::take(&mut state.batch_env).any() {
                 mars.abort_batch_env_mutation();
             }
             let clean = !self.has_open_batch()
@@ -1511,7 +1518,9 @@ impl TdsClient {
         .await
     }
 
-    /// Returns the current database name, always reflecting committed MARS changes.
+    /// Returns the connection's current database: on a MARS connection, what the
+    /// requests that have ended left it in, as far as their responses show (see
+    /// `docs/mars-design.md`); otherwise the same as [`database`](Self::database).
     pub fn current_database(&self) -> Cow<'_, str> {
         if let Some(mars) = &self.mars {
             Cow::Owned(mars.with_env(|env| env.database.clone()))
@@ -1520,7 +1529,8 @@ impl TdsClient {
         }
     }
 
-    /// Returns the current session language, always reflecting committed MARS changes.
+    /// Returns the connection's current language; see
+    /// [`current_database`](Self::current_database).
     pub fn current_language(&self) -> Cow<'_, str> {
         if let Some(mars) = &self.mars {
             Cow::Owned(mars.with_env(|env| env.language.clone()))
@@ -1529,7 +1539,8 @@ impl TdsClient {
         }
     }
 
-    /// Returns the current character set, always reflecting committed MARS changes.
+    /// Returns the connection's current character set; see
+    /// [`current_database`](Self::current_database) and [`char_set`](Self::char_set).
     pub fn current_char_set(&self) -> Option<Cow<'_, str>> {
         if let Some(mars) = &self.mars {
             mars.with_env(|env| env.char_set.clone()).map(Cow::Owned)
@@ -1689,32 +1700,27 @@ impl TdsClient {
     }
 
     pub(crate) fn commit_mars_batch_env_if_dirty(&mut self) {
-        let Some(mars) = self.mars.as_ref() else {
+        let (Some(mars), Some(state)) = (self.mars.as_ref(), self.mars_state.as_mut()) else {
             return;
         };
-        let dirty = self
-            .mars_state
-            .as_mut()
-            .is_some_and(|s| std::mem::take(&mut s.batch_env_dirty));
-        if dirty {
-            mars.commit_batch_env(
-                self.negotiated_settings.database.clone(),
-                self.negotiated_settings.language.clone(),
-                self.negotiated_settings.char_set.clone(),
-                self.negotiated_settings.database_collation,
-            );
+        let changed = std::mem::take(&mut state.batch_env);
+        if changed.any() {
+            mars.commit_batch_env(state.request_interval, changed, &self.negotiated_settings);
+        }
+    }
+
+    /// Records the interval of the request this MARS session client serves.
+    pub(crate) fn bind_mars_request(&mut self, request: Option<RequestInterval>) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.request_interval = request;
         }
     }
 
     pub(crate) fn abort_mars_batch_env_if_dirty(&mut self) {
-        let Some(mars) = self.mars.as_ref() else {
+        let (Some(mars), Some(state)) = (self.mars.as_ref(), self.mars_state.as_mut()) else {
             return;
         };
-        let dirty = self
-            .mars_state
-            .as_mut()
-            .is_some_and(|s| std::mem::take(&mut s.batch_env_dirty));
-        if dirty {
+        if std::mem::take(&mut state.batch_env).any() {
             mars.abort_batch_env_mutation();
         }
     }
@@ -1846,11 +1852,11 @@ impl TdsClient {
             | EnvChangeTokenSubType::SqlCollation => {
                 self.execution_context
                     .capture_change_property(env_change, &mut self.negotiated_settings)?;
-                if let Some(state) = self.mars_state.as_mut()
-                    && !state.batch_env_dirty
-                {
-                    state.batch_env_dirty = true;
-                    mars.begin_batch_env_mutation();
+                if let Some(state) = self.mars_state.as_mut() {
+                    if !state.batch_env.any() {
+                        mars.begin_batch_env_mutation();
+                    }
+                    state.batch_env.mark(env_change.sub_type);
                 }
                 Ok(())
             }
@@ -2027,7 +2033,7 @@ impl TdsClient {
         self.reset_state = ResetAckState::Idle;
         if let Some(state) = self.mars_state.as_mut() {
             state.reset_acked = true;
-            state.batch_env_dirty = false;
+            state.batch_env = EnvFields::default();
         }
         if let Some(mars) = &self.mars {
             mars.on_reset_connection_ack();
@@ -2277,10 +2283,13 @@ impl TdsClient {
         }
     }
 
-    /// Returns the name of the database the connection is currently using.
+    /// Returns the name of the database this client's commands run in.
     ///
     /// Reflects any change made after login (e.g. a `USE` statement, surfaced
-    /// via an ENVCHANGE token); otherwise the database negotiated at login.
+    /// via an ENVCHANGE token); otherwise the database negotiated at login. On a
+    /// MARS connection this is this client's own copy, synced when it is
+    /// admitted, when its response ends and on reset; the connection's is
+    /// [`current_database`](Self::current_database).
     ///
     /// Intended for connection-pool consumers that need to match a pooled
     /// connection to a request or decide whether a reset is required.
@@ -2313,10 +2322,13 @@ impl TdsClient {
         }
     }
 
-    /// Returns the language the connection is currently using.
+    /// Returns the language this client's commands run with.
     ///
     /// Reflects any change made after login (e.g. `SET LANGUAGE`, surfaced via
-    /// an ENVCHANGE token); otherwise the language negotiated at login.
+    /// an ENVCHANGE token); otherwise the language negotiated at login. On a
+    /// MARS connection this is this client's own copy, as for
+    /// [`database`](Self::database); the connection's is
+    /// [`current_language`](Self::current_language).
     ///
     /// Intended for connection-pool consumers that need to match a pooled
     /// connection to a request or decide whether a reset is required.
@@ -2406,10 +2418,12 @@ impl TdsClient {
         self.negotiated_settings.client_connection_id
     }
 
-    /// Returns the character-set name the server sent in the login
-    /// `CHARACTER_SET` `ENVCHANGE`, if any. Modern servers report a
-    /// `SQL_COLLATION` change instead and send no character-set name, so this is
-    /// commonly `None`.
+    /// Returns the character-set name from the latest `CHARACTER_SET`
+    /// `ENVCHANGE`, which a reset restores to the login's. Modern servers report
+    /// a `SQL_COLLATION` change instead and send no character-set name, so this
+    /// is commonly `None`. On a MARS connection this is this client's own copy,
+    /// as for [`database`](Self::database); the connection's is
+    /// [`current_char_set`](Self::current_char_set).
     pub fn char_set(&self) -> Option<&str> {
         self.negotiated_settings.char_set.as_deref()
     }
@@ -2712,8 +2726,13 @@ impl TdsClient {
             .await?;
 
         if mars.is_env_state_uncertain() {
-            Box::pin(mars.resync_uncertain_env_if_needed(timeout_sec, started, cancel_handle))
-                .await?;
+            Box::pin(mars.resync_uncertain_env_if_needed(
+                admitted.token.interval(),
+                timeout_sec,
+                started,
+                cancel_handle,
+            ))
+            .await?;
         }
         let elapsed = started.elapsed();
 
@@ -2724,6 +2743,7 @@ impl TdsClient {
             .set_transaction_descriptor(mars.current_transaction_descriptor());
 
         if let Some(state) = self.mars_state.as_mut() {
+            state.request_interval = Some(admitted.token.interval());
             state.primary_token = Some(admitted.token);
             state.reset_acked = false;
             if let Some(guard) = admitted.reset_guard {

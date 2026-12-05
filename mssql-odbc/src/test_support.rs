@@ -469,6 +469,17 @@ impl MockServer {
         });
     }
 
+    /// Makes the answer to the SQL batch `query` change the database to
+    /// `database`, as `USE` does.
+    pub(crate) fn set_database_change(&self, query: &str, database: &str) {
+        self.server_runtime.block_on(async {
+            self.query_registry
+                .lock()
+                .await
+                .set_database_change(query, database);
+        });
+    }
+
     /// Registers a delay for the server's answer to the TDS Transaction
     /// Manager `Begin` request — the implicit transaction begin an
     /// autocommit-off connection issues before its first statement. Lets a
@@ -646,6 +657,35 @@ pub(crate) fn connect_mock_server(
     response: mssql_mock_tds::QueryResponse,
 ) -> MockServer {
     connect_mock_server_with_trailing_info(dbc, query, response, Vec::new())
+}
+
+/// `SQLDriverConnectW` from `h`'s DBC to `server`, with `options` (each
+/// starting with `;`) appended to the connection string.
+pub(crate) fn connect_to_mock_with(
+    h: &TestHandles,
+    server: &MockServer,
+    options: &str,
+) -> crate::api::odbc_types::SqlReturn {
+    let address = server.local_addr();
+    let connection_string = cs(&format!(
+        "Server=tcp:{},{};UID=sa;<PW>=unused-by-the-mock-server;\
+         Encrypt=No;TrustServerCertificate=Yes;ConnectRetryCount=0{options}",
+        address.ip(),
+        address.port()
+    ));
+    let connection_string: Vec<u16> = connection_string.encode_utf16().collect();
+    unsafe {
+        crate::api::SQLDriverConnectW(
+            h.dbc,
+            std::ptr::null_mut(),
+            connection_string.as_ptr(),
+            connection_string.len().try_into().unwrap(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            crate::api::odbc_types::SQL_DRIVER_NOPROMPT,
+        )
+    }
 }
 
 /// [`connect_mock_server`], with info tokens emitted after the response's last

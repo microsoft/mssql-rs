@@ -37,9 +37,8 @@ pub(super) fn resolved_current_catalog(state: &DbcState) -> String {
     state
         .wire
         .client()
-        .map(|client| client.database())
+        .map(|client| client.current_database().into_owned())
         .filter(|database| !database.is_empty())
-        .map(str::to_string)
         .or_else(|| state.current_catalog.clone())
         .unwrap_or_default()
 }
@@ -552,6 +551,26 @@ mod tests {
         let h = TestHandles::with_env_dbc();
         h.mark_dbc_connected();
         assert_eq!(set_catalog(h.dbc, DEFAULT_CATALOG), SQL_SUCCESS);
+    }
+
+    /// Under MARS a statement's `USE` runs on the statement's own session; the
+    /// catalog it switches to is the connection's, which the parked primary
+    /// client never saw.
+    #[test]
+    fn mars_statement_use_changes_the_current_catalog() {
+        use crate::test_support::{MockServer, connect_to_mock_with};
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let server = MockServer::start();
+        server.set_database_change("USE tempdb", "tempdb");
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let sql = wide("USE tempdb");
+        let rc = unsafe { crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS as SqlInteger) };
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(get_catalog(h.dbc, 64).1, "tempdb");
     }
 
     #[test]

@@ -593,14 +593,14 @@ pub fn prepend_reset_connection_ack(packets: BytesMut) -> BytesMut {
     prepend_tokens(packets, &build_reset_connection_envchange_token())
 }
 
-/// Database `ENVCHANGE` (`MS-TDS 2.2.7.9`, type 1) to `database`, with an
-/// empty old value.
-pub fn build_database_envchange_token(database: &str) -> BytesMut {
-    let name: Vec<u16> = database.encode_utf16().collect();
+/// `ENVCHANGE` (`MS-TDS 2.2.7.9`) of the `B_VARCHAR` type `env_type` to
+/// `value`, with an empty old value.
+fn build_varchar_envchange_token(env_type: u8, value: &str) -> BytesMut {
+    let name: Vec<u16> = value.encode_utf16().collect();
     let mut token = BytesMut::with_capacity(5 + 2 * name.len());
     token.put_u8(TokenType::EnvChange as u8);
     token.put_u16_le((1 + 1 + 2 * name.len() + 1) as u16);
-    token.put_u8(1);
+    token.put_u8(env_type);
     token.put_u8(name.len() as u8);
     for unit in name {
         token.put_u16_le(unit);
@@ -609,10 +609,43 @@ pub fn build_database_envchange_token(database: &str) -> BytesMut {
     token
 }
 
+/// Database `ENVCHANGE` (`MS-TDS 2.2.7.9`, type 1) to `database`, with an
+/// empty old value.
+pub fn build_database_envchange_token(database: &str) -> BytesMut {
+    build_varchar_envchange_token(1, database)
+}
+
+/// Language `ENVCHANGE` (`MS-TDS 2.2.7.9`, type 2) to `language`, with an
+/// empty old value.
+pub fn build_language_envchange_token(language: &str) -> BytesMut {
+    build_varchar_envchange_token(2, language)
+}
+
 /// Prefixes a framed response with [`build_database_envchange_token`], as the
 /// answer to a batch running `USE database` starts.
 pub fn prepend_database_change(packets: BytesMut, database: &str) -> BytesMut {
-    prepend_tokens(packets, &build_database_envchange_token(database))
+    prepend_env_changes(packets, Some(database), None)
+}
+
+/// Prefixes a framed response with the Database and then the Language
+/// `ENVCHANGE`, as the answer to a batch running `USE database` and
+/// `SET LANGUAGE language` starts; unchanged when both are `None`.
+pub fn prepend_env_changes(
+    packets: BytesMut,
+    database: Option<&str>,
+    language: Option<&str>,
+) -> BytesMut {
+    let mut tokens = BytesMut::new();
+    if let Some(database) = database {
+        tokens.extend_from_slice(&build_database_envchange_token(database));
+    }
+    if let Some(language) = language {
+        tokens.extend_from_slice(&build_language_envchange_token(language));
+    }
+    if tokens.is_empty() {
+        return packets;
+    }
+    prepend_tokens(packets, &tokens)
 }
 
 /// Re-frames a response with `tokens` before its first token.
@@ -2023,6 +2056,28 @@ mod tests {
         assert_eq!(
             &packet[PACKET_HEADER_SIZE..],
             [0xFD, 0x10, 0x00, 0xC5, 0x00, 3, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn test_env_changes_precede_the_response_database_first() {
+        let packet = prepend_env_changes(build_update_count_response(1), Some("db"), Some("Ab"));
+        assert_eq!(
+            &packet[PACKET_HEADER_SIZE..],
+            [
+                0xE3, 0x07, 0x00, 0x01, 0x02, b'd', 0, b'b', 0, 0x00, // Database
+                0xE3, 0x07, 0x00, 0x02, 0x02, b'A', 0, b'b', 0, 0x00, // Language
+                0xFD, 0x10, 0x00, 0xC5, 0x00, 1, 0, 0, 0, 0, 0, 0, 0,
+            ]
+        );
+        assert_eq!(
+            u16::from_be_bytes([packet[2], packet[3]]) as usize,
+            packet.len()
+        );
+        let unchanged = build_update_count_response(1);
+        assert_eq!(
+            prepend_env_changes(unchanged.clone(), None, None),
+            unchanged
         );
     }
 

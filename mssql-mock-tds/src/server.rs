@@ -15,7 +15,7 @@ use crate::protocol::{
     build_transaction_manager_response_for, build_update_count_response, parse_fedauth_token,
     parse_login7, parse_login7_auth, parse_prelogin_mars_requested, parse_sql_batch,
     parse_transaction_descriptor_header, parse_transaction_manager_flags,
-    parse_transaction_manager_request, prepend_database_change,
+    parse_transaction_manager_request, prepend_env_changes,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY,
@@ -705,10 +705,11 @@ impl ConnectionProcessor {
                             if let Some(rows) = update_count {
                                 let packet = build_update_count_response(rows);
                                 let registry = self.query_registry.lock().await;
-                                Some(match registry.database_change(&sql) {
-                                    Some(database) => prepend_database_change(packet, database),
-                                    None => packet,
-                                })
+                                Some(prepend_env_changes(
+                                    packet,
+                                    registry.database_change(&sql),
+                                    registry.language_change(&sql),
+                                ))
                             } else if let Some((
                                 response_data,
                                 data_classification,
@@ -734,10 +735,11 @@ impl ConnectionProcessor {
                                 );
                                 let registry = self.query_registry.lock().await;
                                 self.close_after_response = registry.closes_connection_after(&sql);
-                                Some(match registry.database_change(&sql) {
-                                    Some(database) => prepend_database_change(packet, database),
-                                    None => packet,
-                                })
+                                Some(prepend_env_changes(
+                                    packet,
+                                    registry.database_change(&sql),
+                                    registry.language_change(&sql),
+                                ))
                             } else {
                                 info!("No registered response, returning empty result");
                                 // Return DONE token
@@ -751,10 +753,11 @@ impl ConnectionProcessor {
                                 packet.extend_from_slice(&response);
 
                                 let registry = self.query_registry.lock().await;
-                                Some(match registry.database_change(&sql) {
-                                    Some(database) => prepend_database_change(packet, database),
-                                    None => packet,
-                                })
+                                Some(prepend_env_changes(
+                                    packet,
+                                    registry.database_change(&sql),
+                                    registry.language_change(&sql),
+                                ))
                             }
                         }
                         Err(e) => {
