@@ -3134,10 +3134,7 @@ impl TdsRequest {
     ) -> TdsResult<StatementResult> {
         let opts = options.into();
         let timeout = opts.timeout;
-        let cancel = opts.cancel.map(|c| c.child_handle());
-        let client = self
-            .prepare_for_command(true, timeout, cancel.as_ref())
-            .await?;
+        let client = self.prepare_for_command(true, timeout, opts.cancel).await?;
         client.begin_mars_operation();
         let res = client.execute(sql_command, opts).await;
         client.end_mars_operation();
@@ -3155,10 +3152,7 @@ impl TdsRequest {
     ) -> TdsResult<StatementResult> {
         let opts = options.into();
         let timeout = opts.timeout;
-        let cancel = opts.cancel.map(|c| c.child_handle());
-        let client = self
-            .prepare_for_command(true, timeout, cancel.as_ref())
-            .await?;
+        let client = self.prepare_for_command(true, timeout, opts.cancel).await?;
         client.begin_mars_operation();
         let res = client
             .execute_sp_executesql(sql_command, parameters, opts)
@@ -3179,10 +3173,7 @@ impl TdsRequest {
     ) -> TdsResult<StatementResult> {
         let opts = options.into();
         let timeout = opts.timeout;
-        let cancel = opts.cancel.map(|c| c.child_handle());
-        let client = self
-            .prepare_for_command(true, timeout, cancel.as_ref())
-            .await?;
+        let client = self.prepare_for_command(true, timeout, opts.cancel).await?;
         client.begin_mars_operation();
         let res = client
             .execute_stored_procedure(proc_name, positional_params, named_params, opts)
@@ -3206,10 +3197,7 @@ impl TdsRequest {
     ) -> TdsResult<StatementResult> {
         let opts = options.into();
         let timeout = opts.timeout;
-        let cancel = opts.cancel.map(|c| c.child_handle());
-        let client = self
-            .prepare_for_command(true, timeout, cancel.as_ref())
-            .await?;
+        let client = self.prepare_for_command(true, timeout, opts.cancel).await?;
         client.begin_mars_operation();
         let res = client
             .execute_prepared(statement, parameters, orphaned, opts)
@@ -3228,10 +3216,7 @@ impl TdsRequest {
     ) -> TdsResult<()> {
         let opts = options.into();
         let timeout = opts.timeout;
-        let cancel = opts.cancel.map(|c| c.child_handle());
-        let client = self
-            .prepare_for_command(true, timeout, cancel.as_ref())
-            .await?;
+        let client = self.prepare_for_command(true, timeout, opts.cancel).await?;
         client.begin_mars_operation();
         let res = client.unprepare(statement_id, opts).await;
         client.end_mars_operation();
@@ -3250,10 +3235,7 @@ impl TdsRequest {
     ) -> TdsResult<StreamedParamStatus> {
         let opts = options.into();
         let timeout = opts.timeout;
-        let cancel = opts.cancel.map(|c| c.child_handle());
-        let client = self
-            .prepare_for_command(true, timeout, cancel.as_ref())
-            .await?;
+        let client = self.prepare_for_command(true, timeout, opts.cancel).await?;
         client.begin_mars_operation();
         let res = client
             .begin_sp_executesql(sql_command, parameters, opts)

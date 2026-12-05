@@ -237,26 +237,63 @@ pub(crate) struct SessionStateRecord {
     pub data: Vec<u8>,
 }
 
-/// One slot per session state id.
+/// One slot per session state id, allocated by the first write: most sessions
+/// never receive a `SESSIONSTATE` token, and a MARS session client sends its
+/// tokens to its connection's table instead (`MarsConnection::process_session_state`).
 ///
-/// Heap-allocated because a by-value array of 256 records is ~8 KB, and
-/// building one (`std::array::from_fn`, `Box::new([..])`, `.clone()`) places it
-/// on the stack first. The table is created inside the connect call, which can
+/// Built directly on the heap because a by-value array of 256 records is ~8 KB,
+/// and building one (`std::array::from_fn`, `Box::new([..])`, `.clone()`) places
+/// it on the stack first. Tables are created inside the connect call, which can
 /// run on a 128 KiB thread (musl's default) and overflowed when it did.
-pub(crate) type StateSlots = Box<[Option<SessionStateRecord>; STATE_SLOT_COUNT]>;
+#[derive(Debug, Default)]
+pub(crate) struct StateSlots(Option<Box<[Option<SessionStateRecord>; STATE_SLOT_COUNT]>>);
 
 pub(crate) const STATE_SLOT_COUNT: usize = 256;
 
-/// All-`None` slots, allocated directly on the heap.
+static NO_STATE: [Option<SessionStateRecord>; STATE_SLOT_COUNT] =
+    [const { None }; STATE_SLOT_COUNT];
+
+impl StateSlots {
+    /// Empties every slot, freeing the allocation.
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl std::ops::Deref for StateSlots {
+    type Target = [Option<SessionStateRecord>; STATE_SLOT_COUNT];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().unwrap_or(&NO_STATE)
+    }
+}
+
+impl std::ops::DerefMut for StateSlots {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+            .get_or_insert_with(|| collect_state_slots(std::iter::repeat_with(|| None)))
+    }
+}
+
+// Not derived: `Box::clone` may build the array on the stack before writing it.
+impl Clone for StateSlots {
+    fn clone(&self) -> Self {
+        Self(
+            self.0
+                .as_ref()
+                .map(|slots| collect_state_slots(slots.iter().cloned())),
+        )
+    }
+}
+
+/// All-`None` slots, with nothing allocated until one is written.
 pub(crate) fn empty_state_slots() -> StateSlots {
-    collect_state_slots(std::iter::repeat_with(|| None))
+    StateSlots::default()
 }
 
-fn clone_state_slots(slots: &StateSlots) -> StateSlots {
-    collect_state_slots(slots.iter().cloned())
-}
-
-fn collect_state_slots(slots: impl Iterator<Item = Option<SessionStateRecord>>) -> StateSlots {
+fn collect_state_slots(
+    slots: impl Iterator<Item = Option<SessionStateRecord>>,
+) -> Box<[Option<SessionStateRecord>; STATE_SLOT_COUNT]> {
     slots
         .take(STATE_SLOT_COUNT)
         .collect::<Box<[_]>>()
@@ -442,7 +479,7 @@ impl SessionStateTable {
     /// reset and repopulated from the payload rather than merged. The login
     /// baseline is untouched; both blocks serialize on the next reconnect.
     pub(crate) fn apply_feature_ack_to_delta(&mut self, data: &[u8]) {
-        self.delta.fill(None);
+        self.delta.clear();
         match Self::parse_feature_ack(data) {
             Ok(entries) => {
                 for (state_id, value) in entries {
@@ -486,7 +523,7 @@ impl SessionStateTable {
     /// (connection reset acknowledgment) — all three reference drivers
     /// (ODBC, JDBC, SqlClient) reset state on this event.
     pub fn reset(&mut self) {
-        self.delta.fill(None);
+        self.delta.clear();
         // master_recovery_disabled is NOT cleared — it persists across resets.
         // initial_state is NOT cleared — it represents the baseline snapshot.
     }
@@ -503,8 +540,8 @@ impl SessionStateTable {
         current_collation: Option<SqlCollation>,
     ) -> Box<SessionRecoveryData> {
         Box::new(SessionRecoveryData {
-            initial_state: clone_state_slots(&self.initial_state),
-            delta: clone_state_slots(&self.delta),
+            initial_state: self.initial_state.clone(),
+            delta: self.delta.clone(),
             initial_database: self.initial_database.clone(),
             initial_language: self.initial_language.clone(),
             initial_collation: self.initial_collation,
@@ -524,7 +561,7 @@ impl SessionStateTable {
 /// Created via [`SessionStateTable::snapshot()`] before initiating reconnection.
 /// Contains cloned copies so the original table can be safely dropped or mutated
 /// during the reconnect attempt.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct SessionRecoveryData {
     pub initial_state: StateSlots,
     pub delta: StateSlots,
@@ -537,22 +574,6 @@ pub(crate) struct SessionRecoveryData {
     pub language: String,
     /// Current collation (may differ from initial).
     pub collation: SqlCollation,
-}
-
-// Not derived: `Box::clone` may build the array on the stack before writing it.
-impl Clone for SessionRecoveryData {
-    fn clone(&self) -> Self {
-        Self {
-            initial_state: clone_state_slots(&self.initial_state),
-            delta: clone_state_slots(&self.delta),
-            initial_database: self.initial_database.clone(),
-            initial_language: self.initial_language.clone(),
-            initial_collation: self.initial_collation,
-            database: self.database.clone(),
-            language: self.language.clone(),
-            collation: self.collation,
-        }
-    }
 }
 
 impl SessionRecoveryData {
@@ -1415,5 +1436,25 @@ mod tests {
         let err = ctx.validate_reconnection(&settings).unwrap_err();
         let msg = format!("{}", err);
         assert!(msg.contains("Encryption level mismatch"));
+    }
+
+    #[test]
+    fn state_slots_are_allocated_by_the_first_write_and_freed_by_reset() {
+        let mut table = SessionStateTable::new();
+        assert!(table.initial_state.0.is_none() && table.delta.0.is_none());
+        assert!(table.is_session_recoverable());
+        assert!(table.delta.iter().all(Option::is_none));
+        let snapshot = table.snapshot(None, None, None);
+        assert!(snapshot.initial_state.0.is_none() && snapshot.delta.0.is_none());
+
+        table.update_state(3, 1, true, vec![7]);
+        assert!(table.delta.0.is_some());
+        assert_eq!(table.delta[3].as_ref().unwrap().data, vec![7]);
+        let snapshot = table.snapshot(None, None, None);
+        assert_eq!(snapshot.delta[3].as_ref().unwrap().data, vec![7]);
+
+        table.reset();
+        assert!(table.delta.0.is_none());
+        assert!(table.delta[3].is_none());
     }
 }
