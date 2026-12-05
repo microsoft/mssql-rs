@@ -557,19 +557,34 @@ impl<'a> PacketWriter<'a> {
         if atomic {
             // Neither expiry nor cancellation waits for the packet: a committed
             // frame goes out regardless, and an uncommitted one must not.
-            let outcome = tokio::select! {
+            let sent = async {
+                match handle {
+                    Some(handle) => handle.cancel_token.run_until_cancelled(send_data_fut).await,
+                    None => Some(send_data_fut.await),
+                }
+            };
+            // `local` marks this writer's own expiry or cancellation. A failure the
+            // send reports, such as the timeout an aborted driver gives every frame it
+            // still holds, means the packet may never be written.
+            let (outcome, local) = tokio::select! {
                 biased;
-                () = elapsed => Err(TimeoutError(TimeoutErrorType::String(
+                () = elapsed => (Err(TimeoutError(TimeoutErrorType::String(
                     "Timeout expired".to_string(),
-                ))),
-                result = CancelHandle::run_until_cancelled(handle, send_data_fut) => result,
+                ))), true),
+                sent = sent => match sent {
+                    Some(result) => (result, false),
+                    None => (
+                        Err(OperationCancelledError("Request was cancelled".to_string())),
+                        true,
+                    ),
+                },
             };
             let committed = self.network_writer.take_last_send_committed() || outcome.is_ok();
             match outcome {
                 Ok(()) => {}
                 // Accounted below, where the expiry check reports it.
-                Err(TimeoutError(_)) if committed => {}
-                Err(OperationCancelledError(_)) if committed => cancelled = true,
+                Err(TimeoutError(_)) if committed && local => {}
+                Err(OperationCancelledError(_)) if committed && local => cancelled = true,
                 Err(error) => {
                     self.send_attempted |= committed;
                     return Err(error);
@@ -1048,6 +1063,9 @@ pub(crate) mod tests {
         BeforeCommit,
         /// Commits, then waits, like an `[MC-SMP]` send flushing a committed frame.
         AfterCommit,
+        /// Commits, then fails with the given error, as an `[MC-SMP]` driver that
+        /// aborted on another frame's deadline does every frame it still holds.
+        CommitThenFail(fn() -> crate::error::Error),
     }
 
     pub(crate) struct MockNetworkWriter {
@@ -1092,6 +1110,9 @@ pub(crate) mod tests {
                 }
                 self.committed = true;
                 self.data.extend_from_slice(_data);
+                if let CommitStall::CommitThenFail(error) = stall {
+                    return Err(error());
+                }
                 std::future::pending::<()>().await;
             }
             if let Some(duration) = self.blocking_send {
@@ -2294,6 +2315,47 @@ pub(crate) mod tests {
                 (true, false) => 16,
             };
             assert_eq!(mock.data.len(), sent);
+        }
+    }
+
+    /// A send that fails after committing its packet, as every frame an aborted
+    /// `[MC-SMP]` driver still holds does, reports that failure. Only this
+    /// writer's own expiry or cancellation leaves a committed packet for the
+    /// multiplexer to write whole.
+    #[tokio::test(start_paused = true)]
+    async fn an_atomic_send_failing_after_its_commit_is_not_taken_for_sent() {
+        fn driver_timeout() -> crate::error::Error {
+            TimeoutError(TimeoutErrorType::String(
+                "SMP physical write stalled past deadline".to_string(),
+            ))
+        }
+        fn foreign_cancellation() -> crate::error::Error {
+            OperationCancelledError("SMP send cancelled while flushing frame".to_string())
+        }
+        for failure in [driver_timeout as fn() -> _, foreign_cancellation] {
+            for (timeout, with_cancel) in [(None, false), (Some(30), false), (None, true)] {
+                let cancel = CancelHandle::new();
+                let mut mock = MockNetworkWriter::atomic(16, CommitStall::CommitThenFail(failure));
+                let mut writer = PacketWriter::new(
+                    PacketType::SqlBatch,
+                    &mut mock,
+                    timeout,
+                    with_cancel.then_some(&cancel),
+                );
+                writer.write_async(&[0xAB; 4]).await.unwrap();
+                let started = Instant::now();
+                let result = writer.finalize().await;
+                let case = format!("{:?}, timeout {timeout:?}, cancel {with_cancel}", failure());
+                assert_eq!(started.elapsed(), Duration::ZERO, "{case}");
+                assert_eq!(
+                    std::mem::discriminant(&result.unwrap_err()),
+                    std::mem::discriminant(&failure()),
+                    "{case}"
+                );
+                let message = writer.suspend();
+                assert!(!message.message_complete(), "{case}");
+                assert!(!message.nothing_sent(), "{case}: the frame was committed");
+            }
         }
     }
 
