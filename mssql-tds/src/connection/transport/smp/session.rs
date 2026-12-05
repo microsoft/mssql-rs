@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::time::Instant;
 use tracing::debug;
 
@@ -40,6 +40,20 @@ pub(crate) const MAX_GROWN_SMP_RECV_WINDOW: u32 = 1024;
 /// a grown window `ACK`s far less often. See `docs/protocols/spec-ambiguities.md`
 /// (`MC-SMP 3.1.3.1`).
 const WINDOW_GROWTH_MIN_BYTES_PER_SEC: u128 = 32 * 1024 * 1024;
+
+/// Allocations that received `DATA` payloads of one session are copied into:
+/// at most this many bytes, or [`RECV_ARENA_FRAMES`] payloads of the first size.
+///
+/// Payloads cut from one share it only with the same session's other payloads,
+/// so a paused session pins only its own bytes, plus at most two arenas around
+/// them. A session keeps its previous arena and copies into it again once its
+/// reader has dropped every payload cut from it, so a reader that keeps up
+/// alternates between two allocations.
+const RECV_ARENA_BYTES: usize = 64 * 1024;
+const RECV_ARENA_FRAMES: usize = 8;
+/// A shorter payload with no room left in the arena is copied alone: starting
+/// an arena costs a second allocation, which a short response never repays.
+const RECV_ARENA_MIN_PAYLOAD: usize = 1024;
 
 /// Receive-window bounds, in packets, of every session on one connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +228,13 @@ pub(crate) struct SmpSessionCore {
     pub(crate) recv_queue: VecDeque<Bytes>,
     /// Cumulative payload bytes currently held in `recv_queue`.
     pub(crate) recv_buffered_bytes: usize,
+    /// The rest of the arena the next payload is copied into ([`RECV_ARENA_BYTES`]).
+    recv_arena: BytesMut,
+    /// The previous arena, reused once no payload cut from it is left.
+    recv_spare_arena: BytesMut,
+    /// Arenas allocated, rather than reused, so far.
+    #[cfg(test)]
+    recv_arenas_allocated: u32,
     /// Retrieved-packet advance that triggers a standalone `ACK` (`MC-SMP 3.1.5.2.3`).
     ack_threshold: u32,
     /// True while an `ACK` command is queued for the driver. It is stamped with the
@@ -264,6 +285,10 @@ impl SmpSessionCore {
             closing: false,
             recv_queue: VecDeque::with_capacity(base as usize),
             recv_buffered_bytes: 0,
+            recv_arena: BytesMut::new(),
+            recv_spare_arena: BytesMut::new(),
+            #[cfg(test)]
+            recv_arenas_allocated: 0,
             ack_threshold: ack_threshold(base, base),
             ack_queued: false,
             recv_budget: recv_budget(base),
@@ -409,11 +434,12 @@ impl SmpSessionCore {
         Some((hdr, recycle_sid))
     }
 
-    /// Processes an inbound `DATA` packet (`MC-SMP 3.1.5.1` & `3.1.5.1.1`).
+    /// Processes an inbound `DATA` packet (`MC-SMP 3.1.5.1` & `3.1.5.1.1`),
+    /// copying `payload` out of the read buffer only once the frame is valid.
     pub(crate) fn on_recv_data(
         &mut self,
         header: &SmpHeader,
-        payload: Bytes,
+        payload: &[u8],
     ) -> TdsResult<RecvOutcome> {
         match self.state {
             // MC-SMP 3.1.5.1.1 Note: DATA received in FIN_SENT is ignored until peer FIN.
@@ -468,6 +494,7 @@ impl SmpSessionCore {
         let wake_senders = header.wndw != self.high_water_for_send;
         self.high_water_for_send = header.wndw;
         self.recv_buffered_bytes = next_buffered;
+        let payload = self.copy_out(payload);
         self.recv_queue.push_back(payload);
 
         Ok(RecvOutcome {
@@ -475,6 +502,44 @@ impl SmpSessionCore {
             wake_readers: true,
             recycle_sid: false,
         })
+    }
+
+    /// Copies a received payload into the session's arena ([`RECV_ARENA_BYTES`]).
+    fn copy_out(&mut self, payload: &[u8]) -> Bytes {
+        if self.recv_arena.capacity() < payload.len() {
+            if payload.len() < RECV_ARENA_MIN_PAYLOAD {
+                return Bytes::copy_from_slice(payload);
+            }
+            let size = (payload.len() * RECV_ARENA_FRAMES)
+                .min(RECV_ARENA_BYTES)
+                .max(payload.len());
+            if self.recv_spare_arena.try_reclaim(size) {
+                std::mem::swap(&mut self.recv_arena, &mut self.recv_spare_arena);
+            } else if !self.recv_arena.try_reclaim(size) {
+                let full = std::mem::replace(&mut self.recv_arena, BytesMut::with_capacity(size));
+                self.recv_spare_arena = full;
+                #[cfg(test)]
+                {
+                    self.recv_arenas_allocated += 1;
+                }
+            }
+        }
+        self.recv_arena.extend_from_slice(payload);
+        self.recv_arena.split().freeze()
+    }
+
+    /// Frees the arenas once nothing is queued, so an idle cached session holds
+    /// no receive memory.
+    pub(crate) fn release_recv_arena(&mut self) {
+        if self.recv_queue.is_empty() {
+            self.recv_arena = BytesMut::new();
+            self.recv_spare_arena = BytesMut::new();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recv_arena_capacity(&self) -> usize {
+        self.recv_arena.capacity() + self.recv_spare_arena.capacity()
     }
 
     /// Processes an inbound `ACK` packet (`MC-SMP 3.1.5.1.2`).
@@ -662,6 +727,8 @@ impl Drop for SmpSessionCore {
     fn drop(&mut self) {
         // Free the queued payloads before their credit is lent to another session.
         self.recv_queue.clear();
+        self.recv_arena = BytesMut::new();
+        self.recv_spare_arena = BytesMut::new();
         self.growth_pool.release(std::mem::take(&mut self.granted));
     }
 }
@@ -708,14 +775,13 @@ mod tests {
 
         for incoming_seq in [u32::MAX, 0, 1, 2] {
             let hdr = SmpHeader::data(1, 3, incoming_seq, 6).unwrap();
-            s.on_recv_data(&hdr, Bytes::from_static(b"abc"))
-                .expect("valid wrapped DATA");
+            s.on_recv_data(&hdr, b"abc").expect("valid wrapped DATA");
         }
         assert_eq!(s.seq_num_for_recv, 2);
 
         let overflow = SmpHeader::data(1, 3, 3, 6).unwrap();
         assert!(matches!(
-            s.on_recv_data(&overflow, Bytes::from_static(b"abc")),
+            s.on_recv_data(&overflow, b"abc"),
             Err(Error::ProtocolError(_))
         ));
 
@@ -731,7 +797,7 @@ mod tests {
         let mut s = SmpSessionCore::fixed(2, INITIAL_SMP_WINDOW);
         let bad = SmpHeader::data(2, 1, 2, 4).unwrap();
         assert!(matches!(
-            s.on_recv_data(&bad, Bytes::from_static(b"x")),
+            s.on_recv_data(&bad, b"x"),
             Err(Error::ProtocolError(_))
         ));
     }
@@ -757,7 +823,7 @@ mod tests {
 
         let bad_data = SmpHeader::data(2, 1, 1, 3).unwrap();
         assert!(matches!(
-            s.on_recv_data(&bad_data, Bytes::from_static(b"x")),
+            s.on_recv_data(&bad_data, b"x"),
             Err(Error::ProtocolError(_))
         ));
     }
@@ -773,7 +839,7 @@ mod tests {
 
         let late_data = SmpHeader::data(3, 4, 1, 4).unwrap();
         let out = s
-            .on_recv_data(&late_data, Bytes::from_static(b"late"))
+            .on_recv_data(&late_data, b"late")
             .expect("DATA ignored in FinSent");
         assert!(!out.wake_readers);
         assert!(s.recv_queue.is_empty());
@@ -792,10 +858,7 @@ mod tests {
         assert_eq!(s.state, SmpSessionState::FinReceived);
 
         assert!(matches!(
-            s.on_recv_data(
-                &SmpHeader::data(4, 1, 1, 4).unwrap(),
-                Bytes::from_static(b"a")
-            ),
+            s.on_recv_data(&SmpHeader::data(4, 1, 1, 4).unwrap(), b"a"),
             Err(Error::ProtocolError(_))
         ));
         assert!(matches!(
@@ -831,7 +894,7 @@ mod tests {
         for _ in 0..count {
             let seq = s.seq_num_for_recv.wrapping_add(1);
             let hdr = SmpHeader::data(sid, 1, seq, s.high_water_for_send).unwrap();
-            s.on_recv_data(&hdr, Bytes::from_static(b"x"))
+            s.on_recv_data(&hdr, b"x")
                 .expect("DATA within the advertised window");
         }
         let mut acked = Vec::new();
@@ -854,11 +917,11 @@ mod tests {
         // Credit beyond the advertised high-water mark is still refused.
         for seq in 65..=128 {
             let hdr = SmpHeader::data(9, 1, seq, 4).unwrap();
-            s.on_recv_data(&hdr, Bytes::from_static(b"x")).unwrap();
+            s.on_recv_data(&hdr, b"x").unwrap();
         }
         let over = SmpHeader::data(9, 1, 129, 4).unwrap();
         assert!(matches!(
-            s.on_recv_data(&over, Bytes::from_static(b"x")),
+            s.on_recv_data(&over, b"x"),
             Err(Error::ProtocolError(_))
         ));
     }
@@ -868,7 +931,7 @@ mod tests {
         let mut s = SmpSessionCore::fixed(2, 64);
         for seq in 1..=56u32 {
             let hdr = SmpHeader::data(2, 1, seq, 4).unwrap();
-            s.on_recv_data(&hdr, Bytes::from_static(b"x")).unwrap();
+            s.on_recv_data(&hdr, b"x").unwrap();
         }
         // The driver has not dequeued the ACK yet: later retrievals do not queue more.
         let signals: Vec<bool> = (0..40)
@@ -915,7 +978,7 @@ mod tests {
                     for _ in 0..credit {
                         sent += 1;
                         let hdr = SmpHeader::data(1, 1, sent, 4).unwrap();
-                        s.on_recv_data(&hdr, Bytes::from_static(b"x")).unwrap();
+                        s.on_recv_data(&hdr, b"x").unwrap();
                     }
                     while let Some((_, should_ack)) = s.consume_recv_packet(|| at) {
                         if should_ack {
@@ -945,7 +1008,7 @@ mod tests {
         for _ in 0..count {
             let seq = s.seq_num_for_recv.wrapping_add(1);
             let hdr = SmpHeader::data(s.sid, len, seq, s.high_water_for_send).unwrap();
-            s.on_recv_data(&hdr, Bytes::from_static(&PACKET[..len]))
+            s.on_recv_data(&hdr, &PACKET[..len])
                 .expect("DATA within the advertised window");
         }
     }
@@ -1273,5 +1336,95 @@ mod tests {
         // The peer spends the grown credit across the wrap.
         deliver(&mut s, 256, 8000);
         assert_eq!(s.seq_num_for_recv, start.wrapping_add(320));
+    }
+
+    fn data(s: &mut SmpSessionCore, payload: &[u8]) {
+        let seq = s.seq_num_for_recv.wrapping_add(1);
+        let header = SmpHeader::data(s.sid, payload.len(), seq, INITIAL_SMP_WINDOW).unwrap();
+        s.on_recv_data(&header, payload).unwrap();
+    }
+
+    fn consume(s: &mut SmpSessionCore) -> Bytes {
+        s.consume_recv_packet(Instant::now).unwrap().0
+    }
+
+    #[test]
+    fn payloads_share_their_sessions_arena_but_never_the_read_buffer() {
+        let mut s = SmpSessionCore::fixed(0, 8);
+        let mut rx = vec![b'a'; 2000];
+        data(&mut s, &rx);
+        // The driver reads the next frames into the same buffer.
+        rx.fill(b'z');
+        // A response's short last packet joins the arena.
+        data(&mut s, &[b'b'; 50]);
+        let (first, second) = (consume(&mut s), consume(&mut s));
+        assert!(first.iter().all(|&b| b == b'a') && first.len() == 2000);
+        assert!(second.iter().all(|&b| b == b'b') && second.len() == 50);
+        assert_eq!(second.as_ptr(), first.as_ptr().wrapping_add(2000));
+    }
+
+    #[test]
+    fn a_reader_one_frame_behind_alternates_between_two_arenas() {
+        let mut s = SmpSessionCore::fixed(0, 64);
+        // Too long for two to share an arena.
+        let frame = vec![b'x'; RECV_ARENA_BYTES / 2 + 1];
+        data(&mut s, &frame);
+        for _ in 0..20 {
+            data(&mut s, &frame);
+            assert_eq!(consume(&mut s).as_ref(), &frame[..]);
+        }
+        assert_eq!(s.recv_arenas_allocated, 2);
+    }
+
+    #[test]
+    fn a_reader_caught_up_reuses_one_arena() {
+        let mut s = SmpSessionCore::fixed(0, 64);
+        let frame = vec![b'x'; RECV_ARENA_BYTES / 2 + 1];
+        for _ in 0..20 {
+            data(&mut s, &frame);
+            assert_eq!(consume(&mut s).as_ref(), &frame[..]);
+        }
+        assert_eq!(s.recv_arenas_allocated, 1);
+    }
+
+    #[test]
+    fn payloads_still_held_keep_their_arenas() {
+        let mut s = SmpSessionCore::fixed(0, 8);
+        let held: Vec<Bytes> = b"abc"
+            .iter()
+            .map(|&fill| {
+                data(&mut s, &vec![fill; RECV_ARENA_BYTES / 2 + 1]);
+                consume(&mut s)
+            })
+            .collect();
+        assert_eq!(s.recv_arenas_allocated, 3);
+        for (payload, &fill) in held.iter().zip(b"abc") {
+            assert!(payload.iter().all(|&b| b == fill));
+        }
+    }
+
+    #[test]
+    fn arenas_are_sized_for_eight_payloads_and_short_ones_start_none() {
+        let mut s = SmpSessionCore::fixed(0, 8);
+        data(&mut s, &[7; 50]);
+        assert_eq!(consume(&mut s).as_ref(), &[7; 50]);
+        assert_eq!((s.recv_arenas_allocated, s.recv_arena_capacity()), (0, 0));
+        data(&mut s, &[8; 2000]);
+        assert_eq!(s.recv_arena_capacity(), 2000 * (RECV_ARENA_FRAMES - 1));
+    }
+
+    #[test]
+    fn releasing_the_arenas_waits_until_nothing_is_queued() {
+        let mut s = SmpSessionCore::fixed(0, 8);
+        // The second payload needs a second arena; the first becomes the spare.
+        let frame = vec![b'q'; RECV_ARENA_BYTES / 2 + 1];
+        data(&mut s, &frame);
+        data(&mut s, &frame);
+        s.release_recv_arena();
+        assert!(s.recv_arena.capacity() > 0 && s.recv_spare_arena.capacity() > 0);
+        consume(&mut s);
+        consume(&mut s);
+        s.release_recv_arena();
+        assert_eq!(s.recv_arena_capacity(), 0);
     }
 }

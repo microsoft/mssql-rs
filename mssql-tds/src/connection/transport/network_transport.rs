@@ -2160,6 +2160,19 @@ impl NetworkTransport {
         )
     }
 
+    /// Frees this transport's `[MC-SMP]` receive arena before the session idles
+    /// in the MARS session cache.
+    pub(crate) fn release_smp_recv_arena(&self) {
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
+            smp.session.release_recv_arena();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn smp_recv_arena_capacity(&self) -> Option<usize> {
+        self.smp_session().map(SmpSession::recv_arena_capacity)
+    }
+
     /// The server closed this transport's `[MC-SMP]` session.
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn smp_closed_by_server(&self) -> bool {

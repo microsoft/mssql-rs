@@ -22,7 +22,7 @@ use std::pin::Pin;
 use std::sync::{Arc, PoisonError};
 use std::task::{Context, Poll};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BytesMut};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, Sleep};
 use tracing::{debug, trace, warn};
@@ -571,13 +571,13 @@ impl SmpDriver {
             // later EOF or read error never preempts frames that fully arrived.
             let needed = match self.next_buffered_frame() {
                 Ok(BufferedFrame::Complete(header)) => {
-                    let payload_len = header.payload_len();
-                    // Exact-size copy: a payload shares no allocation with the read
-                    // buffer, so a paused session never pins other sessions' bytes.
-                    let payload =
-                        Bytes::copy_from_slice(&self.rx[SMP_HEADER_SIZE..][..payload_len]);
-                    self.rx.advance(SMP_HEADER_SIZE + payload_len);
-                    if let Err(err) = self.dispatch_inbound_frame(header, payload) {
+                    let frame_len = SMP_HEADER_SIZE + header.payload_len();
+                    // The session copies a valid DATA payload out of `rx` into its own
+                    // arena, so no other session's bytes are pinned by it.
+                    let dispatched =
+                        self.dispatch_inbound_frame(header, &self.rx[SMP_HEADER_SIZE..frame_len]);
+                    self.rx.advance(frame_len);
+                    if let Err(err) = dispatched {
                         self.fail_and_abort(FatalSmpError::protocol(err));
                         return LoopStep::Done;
                     }
@@ -635,7 +635,7 @@ impl SmpDriver {
         })
     }
 
-    fn dispatch_inbound_frame(&self, header: SmpHeader, payload: Bytes) -> TdsResult<()> {
+    fn dispatch_inbound_frame(&self, header: SmpHeader, payload: &[u8]) -> TdsResult<()> {
         trace!(
             sid = header.sid,
             flags = ?header.flags,

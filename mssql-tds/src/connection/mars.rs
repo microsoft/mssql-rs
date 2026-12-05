@@ -1300,6 +1300,7 @@ impl MarsConnection {
             *self.lifecycle.lock(),
             ConnectionLifecycleState::Live { .. }
         ) {
+            transport.release_smp_recv_arena();
             let rejected = self
                 .session_cache
                 .lock()
@@ -4383,6 +4384,40 @@ mod tests {
         };
         assert_eq!(fin.sid, grown_sid);
         assert_eq!(mux.growth_pool_available(), 960);
+    }
+
+    /// A session idles in the cache without the arena its payloads were copied into.
+    #[tokio::test]
+    async fn cached_sessions_hold_no_receive_arena() {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpHeader};
+        use tokio::io::AsyncWriteExt;
+
+        let (client_stream, mut server) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &ns,
+            RecoveryContext::new(),
+        );
+        let session = mux.open_session().unwrap();
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(session.sid(), 2000, 1, 4)
+            .unwrap()
+            .encode(&mut raw);
+        server.write_all(&raw).await.unwrap();
+        server.write_all(&[5; 2000]).await.unwrap();
+        assert_eq!(session.recv_data().await.unwrap().unwrap().len(), 2000);
+        assert!(session.recv_arena_capacity() > 0);
+
+        mars.checkin_session(NetworkTransport::from_smp_session(
+            session,
+            &test_template(),
+        ));
+        assert_eq!(mars.cached_session_count(), 1);
+        let cached = mars.checkout_session().unwrap();
+        assert_eq!(cached.smp_recv_arena_capacity(), Some(0));
     }
 
     #[tokio::test]

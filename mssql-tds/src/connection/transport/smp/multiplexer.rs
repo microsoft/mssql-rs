@@ -567,6 +567,24 @@ impl SmpSession {
             .holds_grown_window()
     }
 
+    /// Frees the session's receive arena when nothing is queued for its reader.
+    pub(crate) fn release_recv_arena(&self) {
+        self.entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release_recv_arena();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recv_arena_capacity(&self) -> usize {
+        self.entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recv_arena_capacity()
+    }
+
     /// Enqueues one SMP `DATA` packet after reserving send-window credit and
     /// awaits physical wire flush (`MC-SMP 3.1.4.3`, `3.1.5.2.1`).
     #[cfg(test)]
