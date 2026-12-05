@@ -591,6 +591,9 @@ struct StreamedWriteContext {
     /// Row position when the open parameter is a table-valued parameter. The
     /// PLP fields above then describe its open cell, if any.
     table: Option<Box<streamed_tvp::StreamedTableCursor>>,
+    /// The RPC is paused before a data-at-execution value that the ODBC layer
+    /// must convert from its collected chunks before serialization.
+    awaiting_deferred: bool,
 }
 
 #[derive(Debug)]

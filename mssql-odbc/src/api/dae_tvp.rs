@@ -232,7 +232,7 @@ pub(super) fn drive_streaming(
                     Ok(client) => client,
                     Err(rc) => return rc,
                 };
-                match end_open_param(dbc, stmt, statement_handle, client, false) {
+                match end_open_param(dbc, stmt, statement_handle, client, false, None) {
                     CloseOutcome::NextOpen => {}
                     CloseOutcome::Finished(rc) => return rc,
                 }
