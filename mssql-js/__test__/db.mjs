@@ -16,7 +16,7 @@ export async function openConnection(context) {
 export async function createContext() {
   const context = {
     serverName: process.env.DB_HOST || 'localhost',
-    port: 1433,
+    port: Number(process.env.DB_PORT || 1433),
     userName: process.env.DB_USER || 'sa',
     password: await getPassword(),
     database: 'master',

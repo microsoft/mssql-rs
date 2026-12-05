@@ -5,6 +5,7 @@ import importlib.util
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 from types import SimpleNamespace
 
@@ -209,3 +210,72 @@ def test_runner_suite_is_selected_by_ci():
     assert "scripts/test_sql_pool_keys_runner.py" in command.split()
     assert "-k" not in command.split()
     assert "continueOnError" not in step
+
+
+def test_auth_contract_ci_builds_fresh_extensions_and_publishes_failures():
+    stages = yaml.safe_load(
+        (ROOT / ".pipeline" / "templates" / "validation-stages.yml").read_text(encoding="utf-8")
+    )["stages"]
+    stage = next(item for item in stages if item.get("stage") == "Build_mssql_python")
+    job = next(item for item in stage["jobs"] if item.get("job") == "Test_SQL_Pool_Keys")
+    steps = job["steps"]
+    windows = next(step for step in steps if step.get("displayName") == "Generate Windows mock TLS identity")
+    unix = next(step for step in steps if step.get("displayName") == "Generate Unix mock TLS identity")
+    assert "eq(variables['Agent.OS'], 'Windows_NT')" in windows["condition"]
+    assert "ne(variables['Agent.OS'], 'Windows_NT')" in unix["condition"]
+    auth = next(step for step in steps if "recovery-auth-venv" in step.get("pwsh", ""))
+    command = auth["pwsh"]
+    assert "python -m venv $venv" in command
+    assert "mssql-py-core/Cargo.toml" in command
+    assert "mssql-mock-tds-py/Cargo.toml" in command
+    assert "maturin build" in command
+    assert "--interpreter $python" in command
+    assert "azure-identity>=1.25.3" in command
+    assert "aiohttp>=3.12" in command
+    for name in [
+        "test_async_entra_id_token_factory.py",
+        "test_async_entra_id_connect.py",
+        "test_async_entra_builtin_credentials.py",
+        "test_async_entra_recovery.py",
+    ]:
+        assert f"mssql-py-core/tests/{name}" in command
+    assert "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }" in command
+    assert "continueOnError" not in auth
+    publication = next(
+        step for step in steps
+        if step.get("task") == "PublishTestResults@2"
+        and "recovery-auth-junit.xml" in step["inputs"]["testResultsFiles"]
+    )
+    assert publication["condition"] == "succeededOrFailed()"
+    assert publication["inputs"]["failTaskOnFailedTests"] is True
+    assert publication["inputs"]["failTaskOnMissingResultsFile"] is True
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="PowerShell is not installed")
+@pytest.mark.parametrize(
+    ("report", "succeeds"),
+    [
+        ('<testsuites><testsuite tests="204" skipped="0"/></testsuites>', True),
+        ('<testsuites><testsuite tests="204" skipped="1"/></testsuites>', False),
+        ('<testsuites><testsuite tests="0" skipped="0"/></testsuites>', False),
+        ('<testsuites/>', False),
+    ],
+)
+def test_auth_contract_ci_rejects_skipped_or_empty_execution(tmp_path, report, succeeds):
+    stages = yaml.safe_load(
+        (ROOT / ".pipeline" / "templates" / "validation-stages.yml").read_text(encoding="utf-8")
+    )["stages"]
+    stage = next(item for item in stages if item.get("stage") == "Build_mssql_python")
+    job = next(item for item in stage["jobs"] if item.get("job") == "Test_SQL_Pool_Keys")
+    command = next(step["pwsh"] for step in job["steps"] if "recovery-auth-venv" in step.get("pwsh", ""))
+    validation = command[command.index("$suites ="):]
+    junit = tmp_path / "auth.xml"
+    junit.write_text(report, encoding="utf-8")
+    quoted_path = str(junit).replace("'", "''")
+    result = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command",
+         f"$ErrorActionPreference = 'Stop'; $junit = '{quoted_path}'; {validation}"],
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) is succeeds, result.stderr

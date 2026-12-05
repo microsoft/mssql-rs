@@ -15,7 +15,9 @@ not as a database or authentication service.
 
 - **Connection setup:** PreLogin and Login7, with database, collation, and
   4096-byte packet-size ENVCHANGE responses.
-- **TLS:** optional TLS for TDS 7.4 and strict TLS for TDS 8.0.
+- **TLS:** TLS 1.2 for PreLogin-wrapped TDS 7.4; strict TDS 8.0 uses the
+  host's supported TLS versions. SQL Server requires
+  [TDS 8.0 for TLS 1.3](https://learn.microsoft.com/en-us/sql/relational-databases/security/networking/tls-1-3).
 - **Authentication testing:** username/password and FedAuth login flows,
   including received-token inspection; credentials are not validated.
 - **Custom results:** register query responses with column metadata and rows.

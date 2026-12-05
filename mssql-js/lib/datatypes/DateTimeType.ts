@@ -26,6 +26,7 @@ export class DateTimeType extends DataType {
     value: bigint | number | string | Date | boolean | null,
     _encoding?: Encoding,
   ): unknown {
+    void _encoding;
     this.validate(value);
     return fromJsToNapiDateTimeTransformer(value as Date | null);
   }

@@ -24,15 +24,17 @@
     "@napi-rs/cli": "^2.18.4",
     "@types/benchmark": "^2.1.5",
     "@types/node": "^24.12.0",
-    "@typescript-eslint/eslint-plugin": "^8.57.0",
-    "@typescript-eslint/parser": "^8.57.0",
-    "ava": "^6.4.1",
+    "@typescript-eslint/eslint-plugin": "^8.74.0",
+    "@typescript-eslint/parser": "^8.74.0",
+    "ava": "^7.0.0",
     "benchmark": "^2.1.4",
+    "cross-spawn": "https://github.com/moxystudio/node-cross-spawn/archive/515dc55a97592a3d96745b8ed47d084baff00f1f.tar.gz",
     "eslint": "^9.39.4",
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-prettier": "^5.5.5",
     "prettier": "^3.8.1",
     "tap-xunit": "^2.4.1",
+    "tar": "7.5.24",
     "typescript": "^5.9.3"
   },
   "ava": {
@@ -57,13 +59,15 @@
   },
   "packageManager": "yarn@4.9.2",
   "resolutions": {
-    "js-yaml": "4.2.0",
+    "cross-spawn": "https://github.com/moxystudio/node-cross-spawn/archive/515dc55a97592a3d96745b8ed47d084baff00f1f.tar.gz",
+    "js-yaml": "4.3.2",
     "lodash": "4.18.1",
-    "tar": "7.5.16"
+    "tar": "7.5.24"
   },
   "overrides": {
-    "js-yaml": "4.2.0",
+    "cross-spawn": "https://github.com/moxystudio/node-cross-spawn/archive/515dc55a97592a3d96745b8ed47d084baff00f1f.tar.gz",
+    "js-yaml": "4.3.2",
     "lodash": "4.18.1",
-    "tar": "7.5.16"
+    "tar": "7.5.24"
   }
 }

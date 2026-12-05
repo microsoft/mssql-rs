@@ -114,6 +114,10 @@ VM and:
    `--save-baseline base`.
 3. `critcmp base candidate` into `results/comparison.txt`.
 
+Windows images must provide Git or an installed `winget`/Chocolatey package
+manager. The runner can install Git through either manager, but does not bootstrap
+Chocolatey by evaluating downloaded scripts or bypassing execution policy.
+
 The harness is always built from the candidate tree (it does not exist at the
 baseline commit); only the `mssql-tds` *source* is swapped, so the harness, Criterion
 version, and toolchain stay constant. `SQL_SERVER` and `SQL_PASSWORD` are injected
