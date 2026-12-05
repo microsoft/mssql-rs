@@ -96,3 +96,26 @@ async fn stamping_waits_for_a_transaction_request_within_its_bounds() {
     assert_eq!(started.elapsed(), Duration::from_secs(1));
     drop(transaction_request);
 }
+
+/// An absolute deadline earlier than the budget, a bulk copy's, ends the wait at
+/// that deadline.
+#[tokio::test(start_paused = true)]
+async fn an_absolute_deadline_ends_the_wait_before_the_budget() {
+    let (mut primary, mars, _peer) = mars_primary();
+    let transaction_request = Arc::clone(&mars.txn_barrier).write_owned().await;
+    let started = tokio::time::Instant::now();
+    let deadline = (started + Duration::from_secs(1)).into_std();
+    let mut budget = Some(30);
+    let expired = tokio::time::timeout(
+        Duration::from_secs(60),
+        primary.stamp_mars_transaction_within(&mut budget, Some(deadline), None),
+    )
+    .await
+    .expect("the wait ends at the deadline");
+    assert!(
+        matches!(expired, Err(crate::error::Error::TimeoutError(_))),
+        "{expired:?}"
+    );
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+    drop(transaction_request);
+}

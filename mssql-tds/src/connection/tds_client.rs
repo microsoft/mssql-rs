@@ -1617,16 +1617,35 @@ impl TdsClient {
         send_timeout: &mut Option<u32>,
         cancel: Option<&CancelHandle>,
     ) -> TdsResult<Option<OwnedRwLockReadGuard<()>>> {
+        self.stamp_mars_transaction_within(send_timeout, None, cancel)
+            .await
+    }
+
+    /// [`Self::stamp_mars_transaction`] for a request also bound by an absolute
+    /// `deadline`, which bounds the wait too.
+    pub(crate) async fn stamp_mars_transaction_within(
+        &mut self,
+        send_timeout: &mut Option<u32>,
+        deadline: Option<Instant>,
+        cancel: Option<&CancelHandle>,
+    ) -> TdsResult<Option<OwnedRwLockReadGuard<()>>> {
         let Some(mars) = self.mars.as_ref() else {
             return Ok(None);
         };
         mars.check_internal_transaction(self.internal_txn_owner())?;
         let started = tokio::time::Instant::now();
-        let deadline = send_timeout
+        let budget_deadline = send_timeout
             .and_then(NonZeroU32::new)
             .map(|seconds| started + Duration::from_secs(u64::from(seconds.get())));
-        let guard = mars.read_txn_barrier(deadline, cancel).await?;
-        if deadline.is_some() {
+        let wait_deadline = match (
+            budget_deadline,
+            deadline.map(tokio::time::Instant::from_std),
+        ) {
+            (Some(budget), Some(deadline)) => Some(budget.min(deadline)),
+            (budget, deadline) => budget.or(deadline),
+        };
+        let guard = mars.read_txn_barrier(wait_deadline, cancel).await?;
+        if budget_deadline.is_some() {
             *send_timeout = Self::deduct_timeout(*send_timeout, started.elapsed())
                 .into_timeout()?
                 .seconds();
@@ -5089,7 +5108,7 @@ impl TdsClient {
         // Held until the data message is sent: the rows load in the transaction
         // the preamble ran in.
         let mars_txn_guard = self
-            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .stamp_mars_transaction_within(&mut timeout_sec, operation_deadline, cancel_handle)
             .await?;
         self.send_batch_and_consume_response(
             insert_bulk_command,
@@ -11243,7 +11262,6 @@ impl TdsClient {
         // An intentional close is not a recoverable disconnect: disable recovery
         // so a later call on a lingering handle cannot silently resurrect it.
         self.recovery_context.session_recovery_negotiated = false;
-        self.transport.mark_known_dead();
         if let Some(mars) = self.mars.clone() {
             let is_primary = self
                 .mars_state
@@ -11255,9 +11273,15 @@ impl TdsClient {
                     state.primary_reset_guard = None;
                     state.primary_token = None;
                 }
-                return mars.close_graceful().await;
+                // Marked dead only once the connection is closed: a session marked
+                // dead while its request may still run retires the connection,
+                // which would turn this graceful close into an abort.
+                let closed = mars.close_graceful().await;
+                self.transport.mark_known_dead();
+                return closed;
             }
         }
+        self.transport.mark_known_dead();
         self.transport.close_transport().await?;
         Ok(())
     }

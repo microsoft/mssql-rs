@@ -1762,6 +1762,36 @@ async fn mock_mars_cancelled_request_waits_for_its_acknowledgement_alone() {
     }
 }
 
+/// Closing the primary client while it still reads a response closes the
+/// connection gracefully: the running session gets its FIN before the stream
+/// shuts down, as every session does, rather than the connection being retired
+/// and the stream aborted.
+#[tokio::test]
+async fn mock_mars_primary_closed_mid_response_closes_gracefully() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let values: Vec<i32> = (0..20_000).collect();
+    registry
+        .lock()
+        .await
+        .register("SELECT MANY", int_rows_response("v", &values));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    assert_eq!(
+        client.execute("SELECT MANY".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&client.next_row().await.unwrap().unwrap()), 0);
+
+    client.close_connection().await.unwrap();
+
+    let smp = wait_for_smp_details(&store, |smp| !smp.fin_sids.is_empty()).await;
+    assert_eq!(smp.fin_sids, smp.opened_sids, "{smp:?}");
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 /// A cancellation the server does not acknowledge within its bound retires the
 /// connection while the request that sent it is still held: its session can no
 /// longer be settled, and the other sessions must not wait, on a connection
