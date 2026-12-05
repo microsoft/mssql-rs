@@ -1014,6 +1014,13 @@ pub fn return_status(value: i32) -> ScriptedToken {
     ))
 }
 
+/// ORDER without preceding metadata exercises an unexpected first response token.
+pub fn order() -> ScriptedToken {
+    ScriptedToken(Tokens::Order(crate::token::tokens::OrderToken {
+        _order_columns: Vec::new(),
+    }))
+}
+
 /// A terminal DONE token (no more results — end of batch).
 pub fn done_no_more() -> ScriptedToken {
     ScriptedToken(Tokens::Done(DoneToken {

@@ -347,7 +347,7 @@ async fn execute_on_client(
         let requests_admitted = client.requests_admitted();
         client
             .begin_transaction_with_options(
-                TransactionIsolationLevel::ReadCommitted,
+                TransactionIsolationLevel::NoChange,
                 None,
                 options.clone(),
             )
@@ -956,6 +956,7 @@ pub(crate) fn execute<'py>(
             }
             Err(error) => {
                 record_result_set_status("error");
+                client.discard_on_error(&error.error);
                 operation_guard.settle(error.breaks_session(has_open_batch));
                 worker_control.complete_if_released();
                 Err(map_execute_error(error.error, info_messages))
@@ -1216,6 +1217,7 @@ pub(crate) fn executemany<'py>(
                 }
                 Err(error) => {
                     record_result_set_status("error");
+                    client.discard_on_error(&error.failure.error);
                     let connection_marked_broken = error.failure.breaks_session(has_open_batch);
                     operation_guard.settle(connection_marked_broken);
                     interruption_guard.complete();
@@ -1770,6 +1772,73 @@ asyncio.run(run())",
     async fn executemany_yields_at_execution_and_buffer_boundaries() {
         assert_yields_at_boundary(EXECUTEMANY_EXECUTION_YIELD_INTERVAL).await;
         assert_yields_at_boundary(EXECUTEMANY_BUFFER_YIELD_INTERVAL).await;
+    }
+
+    #[tokio::test]
+    async fn implicit_transactions_inherit_session_isolation_after_commit_and_rollback() {
+        use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+        use mssql_tds::test_client_support::{
+            done_no_more, env_change_begin_transaction, env_change_commit_transaction,
+            env_change_rollback_transaction, tds_client_from_tokens_capturing,
+        };
+
+        let (mut client, sent) = tds_client_from_tokens_capturing(vec![
+            done_no_more(),
+            env_change_begin_transaction(7),
+            done_no_more(),
+            done_no_more(),
+            env_change_commit_transaction(),
+            done_no_more(),
+            env_change_begin_transaction(8),
+            done_no_more(),
+            done_no_more(),
+            env_change_rollback_transaction(),
+            done_no_more(),
+            env_change_begin_transaction(9),
+            done_no_more(),
+            done_no_more(),
+        ]);
+        client
+            .initialize_session(TransactionIsolationLevel::Serializable, ())
+            .await
+            .unwrap();
+        let state = AsyncConnectionState::new();
+        let claim = state.claim_execute(1).unwrap();
+        let prepared = tokio::sync::Mutex::new(PreparedState::default());
+        for iteration in 0..3 {
+            sent.lock().unwrap().clear();
+            let result = super::execute_on_client(
+                &mut client,
+                &prepared,
+                &claim,
+                super::ExecuteRequest {
+                    operation: "SELECT 1".into(),
+                    rpc_parameters: Vec::new(),
+                    parameter_signature: Vec::new(),
+                    use_prepare: false,
+                    reset_cursor: false,
+                    timeout: 0,
+                    autocommit: false,
+                    drain_previous: false,
+                },
+            )
+            .await;
+            assert!(result.is_ok());
+            assert!(client.has_active_transaction());
+            {
+                let sent = sent.lock().unwrap();
+                assert_eq!(sent[0], 0x0e, "Expected a transaction-manager request");
+                let headers = u32::from_le_bytes(sent[8..12].try_into().unwrap()) as usize;
+                let begin = 8 + headers;
+                assert_eq!(&sent[begin..begin + 2], &5_u16.to_le_bytes());
+                assert_eq!(sent[begin + 2], 0, "BEGIN must preserve session isolation");
+            }
+            match iteration {
+                0 => client.commit_transaction(None, None).await.unwrap(),
+                1 => client.rollback_transaction(None, None).await.unwrap(),
+                _ => (),
+            }
+        }
     }
 
     #[test]

@@ -363,6 +363,12 @@ pub(super) enum SecuritySignal {
     /// A key did not match: the service could not read the ticket, or the
     /// client could not verify the service's answer.
     KeyMismatch,
+    /// A ticket or reply failed its integrity check where it was decrypted:
+    /// a referral ticket the receiving domain's KDC could not decrypt with
+    /// the secret the two trusting domains share, or a KDC's reply the
+    /// client's own key could not. It does not establish that SQL Server's
+    /// key did not match.
+    IntegrityCheckFailed,
     /// The service had no key it could use to read the client's ticket. It does
     /// not establish that a key it had did not match.
     ServiceKeyUnavailable,
@@ -421,9 +427,8 @@ impl SecuritySignal {
             KRB5_KDC_UNREACH | KRB5_REALM_CANT_RESOLVE => Self::KdcUnreachable,
             KRB5_REALM_UNKNOWN => Self::KdcNotFound,
             KRB5_CONFIG_NODEFREALM => Self::NoDefaultRealm,
-            KRB5KRB_AP_ERR_MODIFIED | KRB5KRB_AP_ERR_BAD_INTEGRITY | KRB5KRB_AP_ERR_BADKEYVER => {
-                Self::KeyMismatch
-            }
+            KRB5KRB_AP_ERR_MODIFIED | KRB5KRB_AP_ERR_BADKEYVER => Self::KeyMismatch,
+            KRB5KRB_AP_ERR_BAD_INTEGRITY => Self::IntegrityCheckFailed,
             KRB5KRB_AP_ERR_NOKEY => Self::ServiceKeyUnavailable,
             KRB5KRB_AP_ERR_MUT_FAIL => Self::MutualAuthenticationFailed,
             _ => return None,
@@ -469,6 +474,7 @@ impl SecuritySignal {
                 Domain::undetermined(&[auth_domain, "connectivity.network"]),
             ),
             Self::KeyMismatch
+            | Self::IntegrityCheckFailed
             | Self::ServiceKeyUnavailable
             | Self::ClientLacksEncryptionType
             | Self::MutualAuthenticationFailed => {
@@ -582,6 +588,15 @@ impl SecuritySignal {
                     "A Kerberos key did not match ({code}): the SPN may be registered on an \
                      account other than the one SQL Server runs as, or that account's key may \
                      have changed; this signal alone does not establish which."
+                ),
+            ),
+            Self::IntegrityCheckFailed => (
+                "diagnose.finding.kerberos_integrity_check_failed",
+                format!(
+                    "A Kerberos integrity check failed ({code}): a ticket or reply could not be \
+                     decrypted with the key expected, such as a referral ticket with the secret \
+                     two trusting domains share, or a KDC's reply with the client's own key; \
+                     this signal alone does not establish which."
                 ),
             ),
             Self::ServiceKeyUnavailable => (
@@ -993,25 +1008,29 @@ mod tests {
     }
 
     /// A service key that was not available is not a key that did not match,
-    /// which Kerberos's own key codes still are; and a realm whose KDC the
-    /// library could not find is not a configuration that names no realm.
+    /// which Kerberos's own key codes still are; an integrity check that failed
+    /// is not read as SQL Server's key, since a KDC reports it for a referral
+    /// ticket the trust's shared secret could not decrypt; and a realm whose
+    /// KDC the library could not find is not a configuration that names no
+    /// realm.
     #[test]
     fn a_missing_service_key_and_an_unfound_kdc_say_no_more_than_their_codes() {
         let (signal, text) = kerberos_finding(KRB5KRB_AP_ERR_NOKEY);
         assert_eq!(signal, SecuritySignal::ServiceKeyUnavailable);
         assert!(text.contains("(KRB5KRB_AP_ERR_NOKEY)"), "{text}");
         assert!(!text.contains("key did not match"), "{text}");
-        for mismatch in [
-            KRB5KRB_AP_ERR_MODIFIED,
-            KRB5KRB_AP_ERR_BAD_INTEGRITY,
-            KRB5KRB_AP_ERR_BADKEYVER,
-        ] {
-            assert_eq!(
-                kerberos_finding(mismatch).0,
-                SecuritySignal::KeyMismatch,
-                "{mismatch}"
-            );
+        for mismatch in [KRB5KRB_AP_ERR_MODIFIED, KRB5KRB_AP_ERR_BADKEYVER] {
+            let (signal, text) = kerberos_finding(mismatch);
+            assert_eq!(signal, SecuritySignal::KeyMismatch, "{mismatch}");
+            assert!(text.contains("SQL Server runs as"), "{text}");
         }
+        let (signal, text) = kerberos_finding(KRB5KRB_AP_ERR_BAD_INTEGRITY);
+        assert_eq!(signal, SecuritySignal::IntegrityCheckFailed);
+        assert!(text.contains("(KRB5KRB_AP_ERR_BAD_INTEGRITY)"), "{text}");
+        assert!(text.contains("two trusting domains share"), "{text}");
+        assert!(!text.contains("SQL Server"), "{text}");
+        assert!(!text.contains("key did not match"), "{text}");
+        assert!(text.contains("does not establish which"), "{text}");
 
         let (signal, text) = kerberos_finding(KRB5_REALM_UNKNOWN);
         assert_eq!(signal, SecuritySignal::KdcNotFound);
@@ -1056,11 +1075,12 @@ mod tests {
     fn only_specific_signals_are_diagnosed() {
         let none = SecurityCodes::default();
         let windows = "security.authentication.windows";
-        // A key mismatch, a service key that was not available, the client's
-        // own library lacking an encryption type, and mutual authentication
-        // failing each leave the cause open.
+        // A key mismatch, an integrity check that failed, a service key that
+        // was not available, the client's own library lacking an encryption
+        // type, and mutual authentication failing each leave the cause open.
         for open in [
             SecuritySignal::KeyMismatch,
+            SecuritySignal::IntegrityCheckFailed,
             SecuritySignal::ServiceKeyUnavailable,
             SecuritySignal::ClientLacksEncryptionType,
             SecuritySignal::MutualAuthenticationFailed,

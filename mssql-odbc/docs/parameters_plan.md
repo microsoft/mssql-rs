@@ -107,9 +107,11 @@ transparent reconnects.
   A C-type/SQL-type wideness mismatch
   within the character family (e.g. `SQL_C_WCHAR` against a narrow SQL type)
   is transcoded incrementally by `DaeTranscode`, retaining incomplete encoded
-  units between chunks. Mixed sequences can still buffer an earlier streamable
-  parameter until a later buffered parameter is available, preserving
-  `SQLParamData` bind order. A msodbcsql parity run for the narrow-to-wide
+  units between chunks. When a streamable DAE parameter precedes a buffered
+  scalar DAE parameter, the former streams before the RPC pauses to collect and
+  convert the latter; a buffered first DAE parameter and buffered TVP still use
+  deferred execution. This preserves `SQLParamData` bind order. A msodbcsql
+  parity run for the narrow-to-wide
   direction measured a UTF-8 character split across two `SQLPutData` calls coming back as 5
   UTF-16 units instead of 4
   (`NarrowCTypeAgainstWideSqlTypeDataAtExecutionTranscodesASplitCharacter`,

@@ -474,6 +474,24 @@ impl ConnectionActionChain {
         None
     }
 
+    /// Whether the chain opens the pipe SQL Server Browser listed: `np:`, or
+    /// a named instance without a prefix (Windows only).
+    #[cfg(windows)]
+    pub fn opens_a_listed_pipe(&self) -> bool {
+        fn opens(action: &ConnectionAction) -> bool {
+            match action {
+                ConnectionAction::ConnectNamedPipeFromSlot {
+                    path_slot: ResultSlot::ResolvedPipePath,
+                    ..
+                } => true,
+                ConnectionAction::TrySequence { actions, .. }
+                | ConnectionAction::TryParallel { actions, .. } => actions.iter().any(opens),
+                _ => false,
+            }
+        }
+        self.actions.iter().any(opens)
+    }
+
     /// Return the first Shared Memory transport in the chain, if any.
     #[cfg(windows)]
     pub fn first_shared_memory_transport(&self) -> Option<super::client_context::TransportContext> {
