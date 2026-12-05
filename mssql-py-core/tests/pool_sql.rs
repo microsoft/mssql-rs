@@ -137,6 +137,37 @@ async fn live_mars_pool_reuses_a_quiescent_physical_connection() {
     owner.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+#[ignore = "requires the shared SQL Server TCP fixture"]
+async fn live_mars_release_lets_a_dropped_requests_session_settle_and_reuses_it() {
+    let owner = manager();
+    let spec = spec_with_mars(true);
+    let isolation = || TransactionIsolationLevel::ReadCommitted.try_into().unwrap();
+    let mut first = acquire(&owner, &spec, isolation()).await;
+    let spid = scalar(first.client_mut(), "SELECT @@SPID").await;
+    let physical = first.client_mut().client_connection_id();
+    {
+        let mut dropped = first.client_mut().create_request().unwrap();
+        dropped
+            .execute(
+                "SELECT a.object_id FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b"
+                    .into(),
+                (),
+            )
+            .await
+            .unwrap();
+        dropped.next_row().await.unwrap().unwrap();
+    }
+    assert_eq!(first.client_mut().active_mars_request_count(), 1);
+    first.release().await.unwrap();
+
+    let mut reused = acquire(&owner, &spec, isolation()).await;
+    assert_eq!(reused.client_mut().client_connection_id(), physical);
+    assert_eq!(scalar(reused.client_mut(), "SELECT @@SPID").await, spid);
+    reused.release().await.unwrap();
+    owner.shutdown().await.unwrap();
+}
+
 #[test]
 fn mock_recovery_keeps_the_lease_and_sends_the_application_batch_once() {
     std::thread::Builder::new()

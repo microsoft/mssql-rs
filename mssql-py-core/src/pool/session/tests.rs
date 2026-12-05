@@ -1703,6 +1703,137 @@ async fn release_shares_one_budget_and_caps_a_callers_deadline() {
     }
 }
 
+/// Leases a MARS connection to the mock with a dropped request still settling:
+/// the mock acknowledges its cleanup's attention only after `attention_delay`.
+/// With `in_transaction`, a transaction begun meanwhile is open too.
+async fn lease_with_a_settling_mars_request(
+    manager: &AsyncPoolManager,
+    attention_delay: Duration,
+    in_transaction: bool,
+) -> (PoolLease, tokio::sync::oneshot::Sender<()>) {
+    use mssql_mock_tds::{
+        ATTENTION_DELAY_KEY, ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row,
+        SmpMockConfig, SqlDataType,
+    };
+    use mssql_tds::connection::tds_client::ResultSet;
+    use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+    use mssql_tds::core::EncryptionSetting;
+
+    let server = MockTdsServer::new("127.0.0.1:0")
+        .await
+        .unwrap()
+        .with_smp_config(SmpMockConfig::default());
+    let address = server.local_addr();
+    {
+        let registry = server.query_registry();
+        let mut registry = registry.lock().await;
+        let rows = (0..100_000)
+            .map(|n| Row::new(vec![ColumnValue::Int(n)]))
+            .collect();
+        registry.register(
+            "SELECT BIG",
+            QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
+        );
+        registry.register(
+            ATTENTION_DELAY_KEY,
+            QueryResponse::select_one().with_delay(attention_delay),
+        );
+    }
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(server.run_with_shutdown(shutdown_rx));
+    let mut context = ClientContext::default();
+    context.user_name = "sa".into();
+    context.password = "MockPass123!".into();
+    context.encryption_options.mode = EncryptionSetting::PreferOff;
+    context.mars_enabled = true;
+    let client = TdsConnectionProvider
+        .create_client(
+            context,
+            &format!("tcp:{},{}", address.ip(), address.port()),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut first = lease(manager, client).await;
+    {
+        let mut dropped = first.client_mut().create_request().unwrap();
+        dropped.execute("SELECT BIG".into(), ()).await.unwrap();
+        dropped.next_row().await.unwrap().unwrap();
+    }
+    // Begun after the drop: a request dropped inside a transaction retires the
+    // connection instead of settling.
+    if in_transaction {
+        first
+            .client_mut()
+            .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        first.client_mut().active_mars_request_count(),
+        1,
+        "in_transaction: {in_transaction}"
+    );
+    (first, shutdown)
+}
+
+/// Release lets a dropped MARS request's session settle before rolling back, so
+/// the connection is reused: the mock rejects a rollback sent while it settles
+/// with error 3981, and an unsettled request is not quiescent.
+#[tokio::test]
+async fn release_waits_for_a_settling_mars_request_and_reuses_the_connection() {
+    for in_transaction in [false, true] {
+        let manager = manager(1);
+        let (mut first, shutdown) = lease_with_a_settling_mars_request(
+            &manager,
+            Duration::from_millis(300),
+            in_transaction,
+        )
+        .await;
+        let id = first.client_mut().client_connection_id();
+        first.release().await.unwrap();
+        let factory = Factory::new(vec![]);
+        let mut reused = manager
+            .acquire(
+                key(),
+                &spec(),
+                &factory,
+                isolation(),
+                control(CancellationToken::new()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.client_mut().client_connection_id(), id);
+        assert!(quiescent(reused.client_mut()));
+        assert_eq!(factory.calls.load(Ordering::SeqCst), 0);
+        let _ = shutdown.send(());
+    }
+}
+
+#[tokio::test]
+async fn release_discards_a_mars_connection_whose_dropped_request_outlasts_the_cleanup_budget() {
+    let manager = manager(1);
+    let (first, shutdown) =
+        lease_with_a_settling_mars_request(&manager, Duration::from_secs(5), false).await;
+    let start = Instant::now();
+    assert!(matches!(
+        first
+            .release_with_deadline(start + Duration::from_millis(200))
+            .await,
+        Err(PoolError::CleanupTimeout)
+    ));
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    let mut slot = manager
+        .reserve(key(), control(CancellationToken::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(slot.take_value().is_none());
+    let _ = shutdown.send(());
+}
+
 #[tokio::test]
 async fn discard_expired_deadline_and_unpolled_release_never_clean_or_cache() {
     for mode in 0..4 {

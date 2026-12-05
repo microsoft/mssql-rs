@@ -309,6 +309,14 @@ impl PoolLease {
                         ),
                     )));
                 }
+                // A dropped MARS request's session may still be settling: a
+                // transaction request sent meanwhile can fail with error 3981
+                // (spec-ambiguities.md, MS-TDS 2.2.5.3.2), and an unsettled request
+                // fails `quiescent`, discarding a reusable connection.
+                client
+                    .wait_for_mars_idle(None, None)
+                    .await
+                    .map_err(|error| PoolError::Cleanup(Box::new(error)))?;
                 if client.has_active_transaction() {
                     let cancel = OperationCancel::new();
                     client

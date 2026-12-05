@@ -37,7 +37,7 @@ For native SQL initialization and reuse, see
 | `PoolLease` in [session.rs](session.rs) | Uniquely owns the client and capacity guard. Client access is borrowed from the lease; Drop discards rather than returning a reusable session. |
 | `PoolLease::run` in [session.rs](session.rs) | Supplies TDS execution options carrying cancellation and the remaining command budget, rounded up to whole seconds under the original absolute timer. Retains the same slot through recovery and execution. Untimed commands use connection timeout only for recovery. Successful work and TDS-synchronized SQL-server errors may retain a live client; all other execution errors irreversibly mark discard, even without a cached dead flag or open-batch marker. |
 | `PoolLease::activate_auth` / `run_authenticated` in [session.rs](session.rs) | Activate the leased physical context's callback with the current-loop adapter and trusted binding reader, then own that scope through tracked work. Reject a scope from another physical context. Check binding before resuming work and before publication, and record successful recovery expiry. A command deadline is optional; cancellation and runtime checks are not. |
-| `PoolLease::release` / `release_with_deadline` in [session.rs](session.rs) | Drain before residual rollback under one capped cleanup deadline, then atomically return only a quiescent client to its accepting generation. Cancellation or failure discards before slot return. |
+| `PoolLease::release` / `release_with_deadline` in [session.rs](session.rs) | Drain, and on MARS let dropped requests' sessions settle, before residual rollback under one capped cleanup deadline, then atomically return only a quiescent client to its accepting generation. Cancellation or failure discards before slot return. |
 | `PoolResult`, `PoolError` and `OpenError` in [error.rs](error.rs) | Typed outcomes, including preserved TDS/provider causes. Routine `Display`/`Debug` excludes source messages; Python error mapping is later integration work. |
 
 `max_waiting = None` means unlimited waiting; a configured limit is positive and
@@ -175,9 +175,14 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
 - Pool initialization/reset uses TDS `initialize_session`, whose private
   per-operation path never reconnects or changes application recovery policy.
   For MARS-enabled connections, `quiescent` also requires zero active MARS
-  requests/cleanup tasks, `release_with_deadline` revokes idle handles via
-  `try_revoke_if_idle`, and `initialize` arms reset via
-  `try_prepare_reset_connection(false)` before `initialize_session`.
+  requests/cleanup tasks. `release_with_deadline` first waits, within its
+  cleanup deadline, for dropped requests' sessions to settle
+  (`wait_for_mars_idle`), because a rollback sent meanwhile can fail with SQL
+  Server error 3981 ([ledger](../../../docs/protocols/spec-ambiguities.md),
+  `MS-TDS 2.2.5.3.2`); a request still active at the deadline discards the
+  connection. It then revokes idle handles via `try_revoke_if_idle`, and
+  `initialize` arms reset via `try_prepare_reset_connection(false)` before
+  `initialize_session`.
   Return drains and rolls back through operations that already never reconnect.
   Recovery is application pre-send work, never a substitute for reset acknowledgement
   or a reason to reconnect during return. AQE must use tracked lease operations;
