@@ -335,7 +335,9 @@ on the same connection path. Advertising a larger initial `WNDW` (and therefore 
 containers): the server streams up to the advertised credit with no error, up to a 1024-packet
 `SYN` window, and accepts a `WNDW` that jumps by hundreds of packets in one ACK, on every one of
 these versions. SQL Server itself still advertises four packets and ACKs every two, so
-client-to-server throughput is unchanged.
+client-to-server throughput is unchanged: a 1 MiB batch through a MARS request takes 2.5× as long
+as over plain TDS on SQL Server 2025, and 2.8× with TLS (`mssql-tds-bench`
+`mars_workloads/big_send`).
 
 Beyond about 64 packets, credit stops being the limit; **ACK frequency** is. With 64 packets of
 credit and an ACK every 16, the server still holds 31–60 credits after each burst of DATA, but its
@@ -353,10 +355,14 @@ the current response at 32 MiB/s or faster grows its window ×4, up to `8 MiB / 
 per-connection pool, so the sessions of one connection together hold at most one grown window
 beyond their base windows. One queued ACK per session is stamped with the latest window. Every
 other peer, including Azure SQL Database's fixed `12.0` version, keeps the spec default of 4 packets
-and an ACK every 2, and never grows.
+and an ACK every 2, and never grows. With it, a 4 MiB read through a MARS request
+(`mars_workloads/big_result`) runs at 535 / 354 MiB/s (TLS off / on) on SQL Server 2025, against
+539 / 403 MiB/s over plain TDS.
 
 **Authoritative source.** Empirical measurement against `mcr.microsoft.com/mssql/server`
-`2017-latest`, `2019-latest`, `2022-latest`, and `2025-latest`.
+`2017-latest`, `2019-latest`, `2022-latest`, and `2025-latest`. `mssql-tds-bench` measures the
+shipped configuration: `native-perf pairs` runs `mars_workloads` with MARS off and on, and
+`mars_overlap` with it on.
 
 **Pinned by.** `mssql-tds/src/connection/transport/smp/session.rs` +
 `wide_window_admits_full_credit_and_acks_every_quarter`,
