@@ -26,6 +26,7 @@ mod mars_live_tests {
         RpcParameter, StatusFlags, StreamedSqlType,
     };
     use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+    use mssql_tds::token::tokens::SqlCollation;
 
     #[ctor::ctor]
     fn init() {
@@ -381,6 +382,79 @@ mod mars_live_tests {
         drop((r1, r2, next));
         client.close_connection().await?;
         Ok(())
+    }
+
+    /// The resync also asks for the database's collation, which non-Unicode
+    /// parameters and bulk copy encode with. A request still running when a
+    /// sibling switched to a database of another collation copies its own
+    /// database back when it ends, and no `ENVCHANGE` reports that collation.
+    #[tokio::test]
+    async fn live_mars_resync_reports_the_collation_of_the_database_it_finds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const DATABASE: &str = "mars_resync_collation";
+        // Stalls mid-result on SMP flow control until it is read.
+        const STALLED: &str = "SELECT TOP (5000) REPLICATE(N'P', 400) AS pad \
+                               FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+        /// The collation a plain connection's `USE` reports in `ENVCHANGE`.
+        async fn collation_of(
+            client: &mut TdsClient,
+            database: &str,
+        ) -> mssql_tds::core::TdsResult<SqlCollation> {
+            client.execute(format!("USE [{database}]"), ()).await?;
+            client.close_query().await?;
+            Ok(client.get_collation())
+        }
+
+        let mut admin =
+            connect_mars_with(EncryptionSetting::On, |ctx| ctx.mars_enabled = false).await?;
+        admin
+            .execute(
+                format!(
+                    "IF DB_ID(N'{DATABASE}') IS NOT NULL DROP DATABASE [{DATABASE}]; \
+                     CREATE DATABASE [{DATABASE}] COLLATE Japanese_CI_AS"
+                ),
+                (),
+            )
+            .await?;
+        admin.close_query().await?;
+        let japanese = collation_of(&mut admin, DATABASE).await?;
+        let master = collation_of(&mut admin, "master").await?;
+        assert_ne!(japanese, master);
+
+        let outcome = async {
+            for (start, switched_to, collation) in
+                [("master", DATABASE, master), (DATABASE, "master", japanese)]
+            {
+                let mut client =
+                    connect_mars_with(EncryptionSetting::On, |ctx| ctx.database = start.into())
+                        .await?;
+                let mut running = client.create_request()?;
+                running.execute(STALLED.to_string(), ()).await?;
+                let mut switch = client.create_request()?;
+                switch.execute(format!("USE [{switched_to}]"), ()).await?;
+                switch.close_query().await?;
+                assert_eq!(client.current_database(), switched_to);
+                assert_ne!(client.get_collation(), collation);
+                // Ending last, it copies `start` back.
+                running.close_query().await?;
+
+                let (mut next, _) = client.execute_request("SELECT 1".to_string(), ()).await?;
+                next.close_query().await?;
+                assert_eq!(client.current_database(), start);
+                assert_eq!(client.get_collation(), collation);
+
+                drop((running, switch, next));
+                client.close_connection().await?;
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        }
+        .await;
+        admin
+            .execute(format!("DROP DATABASE [{DATABASE}]"), ())
+            .await?;
+        admin.close_query().await?;
+        admin.close_connection().await?;
+        outcome
     }
 
     /// SQL Server copies a MARS request's whole environment back to the

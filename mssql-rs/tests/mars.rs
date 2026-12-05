@@ -338,15 +338,17 @@ async fn mars_request_interrupted_mid_operation_is_not_reused() {
         // The abandoned response may have changed the environment, so the next
         // request admitted alone asks the server for it.
         reg.register(
-            "SELECT DB_NAME(), @@LANGUAGE",
+            "SELECT DB_NAME(), @@LANGUAGE, CAST(NULL AS varchar(1))",
             QueryResponse::new(
                 vec![
+                    ColumnDefinition::new("", SqlDataType::NVarChar),
                     ColumnDefinition::new("", SqlDataType::NVarChar),
                     ColumnDefinition::new("", SqlDataType::NVarChar),
                 ],
                 vec![Row::new(vec![
                     ColumnValue::NVarChar("master".to_string()),
                     ColumnValue::NVarChar("us_english".to_string()),
+                    ColumnValue::NVarChar(String::new()),
                 ])],
             ),
         );

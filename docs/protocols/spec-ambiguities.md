@@ -260,7 +260,10 @@ final `DONE`, which publishes only the fields the batch changed. Each request's 
 admission to the end of its response, is stamped; a change whose interval overlapped another
 request's, and any response abandoned unread, leave the environment uncertain while the change read
 last stays published. Only a command admitted while no other request runs asks the server
-(`SELECT DB_NAME(), @@LANGUAGE`) before it is sent; inside a transaction the environment stays
+(`SELECT DB_NAME(), @@LANGUAGE, CAST(NULL AS varchar(1))`) before it is sent: the cast takes the
+database's default collation, and its column metadata carries the same five bytes `ENVCHANGE`
+type 7 (`SqlCollation`) reports, as checked live for a SQL collation and a Windows one. Inside a
+transaction the environment stays
 uncertain until a command after it. A per-database answer shared across sessions, the Always
 Encrypted describe cache, is kept only from a request that overlapped no other: a sibling that
 already ended on the server may have switched the database while its response is still unread, which
@@ -277,8 +280,10 @@ SQL Server team, *Introducing Multiple Active Result Sets (MARS) (2)*,
 `mssql-tds/src/connection/tds_client/tests/mars_always_encrypted.rs` +
 `a_describe_made_beside_another_request_is_not_shared`; `mssql-tds/tests/test_mars.rs` +
 `mock_mars_change_beside_a_running_request_is_resynced_once_alone`,
-`mock_mars_batch_publishes_only_the_settings_it_changed`, `mock_mars_isolated_changes_are_final`;
-`mssql-tds/tests/test_mars_live.rs` + `live_mars_environment_follows_the_request_that_ends_last`.
+`mock_mars_batch_publishes_only_the_settings_it_changed`, `mock_mars_isolated_changes_are_final`,
+`mock_mars_uncertain_environment_is_resynced_before_the_next_request`;
+`mssql-tds/tests/test_mars_live.rs` + `live_mars_environment_follows_the_request_that_ends_last`,
+`live_mars_resync_reports_the_collation_of_the_database_it_finds`.
 
 ## MC-SMP 2.1 — SMP frames over a TLS-encrypted connection
 

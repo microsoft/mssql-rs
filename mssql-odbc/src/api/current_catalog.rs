@@ -683,15 +683,17 @@ mod tests {
 
         let (mut h, server, stmt) = statement_with_rows(";MARS_Connection=Yes");
         server.register_query(
-            "SELECT DB_NAME(), @@LANGUAGE",
+            "SELECT DB_NAME(), @@LANGUAGE, CAST(NULL AS varchar(1))",
             QueryResponse::new(
                 vec![
+                    ColumnDefinition::new("", SqlDataType::NVarChar),
                     ColumnDefinition::new("", SqlDataType::NVarChar),
                     ColumnDefinition::new("", SqlDataType::NVarChar),
                 ],
                 vec![Row::new(vec![
                     ColumnValue::NVarChar("master".to_string()),
                     ColumnValue::NVarChar("us_english".to_string()),
+                    ColumnValue::NVarChar(String::new()),
                 ])],
             ),
         );

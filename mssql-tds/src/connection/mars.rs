@@ -62,6 +62,11 @@ const DIRTY_DROP_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on a graceful `[MC-SMP]` shutdown before the physical stream is aborted.
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// What the environment resync asks the server. A `varchar` cast takes the
+/// current database's default collation, and its column metadata carries the
+/// same five bytes `ENVCHANGE` type 7 (`SqlCollation`) reports.
+const ENV_RESYNC_QUERY: &str = "SELECT DB_NAME(), @@LANGUAGE, CAST(NULL AS varchar(1))";
+
 /// First SQL Server major version (2017) verified to honor an `[MC-SMP]` receive
 /// window wider than the four packets of `MC-SMP 3.1.3.1`, up to 1024 packets; see
 /// `docs/protocols/spec-ambiguities.md`.
@@ -2347,8 +2352,8 @@ impl MarsConnection {
         self.is_env_state_uncertain() && self.current_transaction_descriptor() == 0
     }
 
-    /// Asks the server for the connection-default database and language once a
-    /// change raced another request (see [`SharedEnvState`]).
+    /// Asks the server for the connection's database, its collation, and the
+    /// language once a change raced another request (see [`SharedEnvState`]).
     ///
     /// Only a request admitted alone (`request`) asks: while another request
     /// runs, it may still end and copy an older environment back over the answer.
@@ -2402,7 +2407,7 @@ impl MarsConnection {
         let res = async {
             client
                 .execute_internal_resync(
-                    "SELECT DB_NAME(), @@LANGUAGE".to_string(),
+                    ENV_RESYNC_QUERY.to_string(),
                     ExecuteOptions {
                         timeout,
                         cancel,
@@ -2410,14 +2415,18 @@ impl MarsConnection {
                     },
                 )
                 .await?;
+            let collation = client
+                .get_metadata()
+                .get(2)
+                .and_then(ColumnMetadata::get_collation);
             let row = client.next_row().await?;
             client.close_query().await?;
-            Ok::<_, Error>(row)
+            Ok::<_, Error>(row.map(|row| (row, collation)))
         }
         .await;
         client.end_mars_operation();
         match res {
-            Ok(Some(row)) => {
+            Ok(Some((row, collation))) => {
                 let db = match row.first() {
                     Some(ColumnValues::String(s)) => Some(s.to_utf8_string()),
                     _ => None,
@@ -2437,6 +2446,9 @@ impl MarsConnection {
                         }
                         if let Some(lang) = lang {
                             env.language = lang;
+                        }
+                        if let Some(collation) = collation {
+                            env.database_collation = collation;
                         }
                         env.database_change_count = env.database_change_count.wrapping_add(1);
                         env.env_state_uncertain = false;

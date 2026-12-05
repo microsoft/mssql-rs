@@ -18,6 +18,7 @@ use mssql_tds::core::{CancelHandle, EncryptionOptions, EncryptionSetting};
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::error::Error;
 use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+use mssql_tds::token::tokens::SqlCollation;
 use tokio::sync::oneshot;
 
 fn mars_context(_addr: std::net::SocketAddr) -> ClientContext {
@@ -2090,17 +2091,32 @@ async fn mock_mars_admission_wait_is_charged_to_the_command_timeout() {
     let _ = server_handle.await;
 }
 
-const ENV_PROBE: &str = "SELECT DB_NAME(), @@LANGUAGE";
+const ENV_PROBE: &str = "SELECT DB_NAME(), @@LANGUAGE, CAST(NULL AS varchar(1))";
+
+/// `Japanese_CI_AS`, which the mock's login does not report.
+const JAPANESE_CI_AS: [u8; 5] = [0x11, 0x04, 0xD0, 0x00, 0x00];
 
 fn env_probe_response(database: &str, language: &str) -> QueryResponse {
+    let collation = ColumnDefinition::new("", SqlDataType::NVarChar).collation;
+    env_probe_response_in(database, language, collation)
+}
+
+/// The probe's answer from a database whose default collation is `collation`,
+/// which the third column's metadata carries.
+fn env_probe_response_in(database: &str, language: &str, collation: [u8; 5]) -> QueryResponse {
     QueryResponse::new(
         vec![
             ColumnDefinition::new("", SqlDataType::NVarChar),
             ColumnDefinition::new("", SqlDataType::NVarChar),
+            ColumnDefinition {
+                collation,
+                ..ColumnDefinition::new("", SqlDataType::NVarChar)
+            },
         ],
         vec![Row::new(vec![
             ColumnValue::NVarChar(database.to_string()),
             ColumnValue::NVarChar(language.to_string()),
+            ColumnValue::NVarChar(String::new()),
         ])],
     )
 }
@@ -2149,17 +2165,22 @@ async fn mock_mars_uncertain_environment_is_resynced_before_the_next_request() {
     let mut client = connect_client(mars_context(addr), addr)
         .await
         .expect("MARS connect");
+    let login_collation = client.get_collation();
     overlap_database_changes(&mut client, &registry).await;
-    registry
-        .lock()
-        .await
-        .register(ENV_PROBE, env_probe_response("A_DB", "Deutsch"));
+    registry.lock().await.register(
+        ENV_PROBE,
+        env_probe_response_in("A_DB", "Deutsch", JAPANESE_CI_AS),
+    );
 
     let mut next = client.create_request().unwrap();
     next.execute("SELECT 2".to_string(), ()).await.unwrap();
     next.close_query().await.unwrap();
     assert_eq!(client.current_database(), "A_DB");
     assert_eq!(client.current_language(), "Deutsch");
+    // The database the resync found brings its own collation.
+    let resynced = SqlCollation::try_from(&JAPANESE_CI_AS[..]).unwrap();
+    assert_ne!(resynced, login_collation);
+    assert_eq!(client.get_collation(), resynced);
 
     drop(next);
     client.close_connection().await.unwrap();
