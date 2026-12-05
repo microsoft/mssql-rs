@@ -4075,6 +4075,78 @@ async fn mock_mars_commit_waits_for_a_parked_streamed_request() {
     let _ = server_handle.await;
 }
 
+/// A bulk copy in the connection's transaction keeps it stamped until its rows'
+/// end-of-message is sent, so a COMMIT from another session cannot end the
+/// transaction between INSERT BULK and the rows it announced.
+#[tokio::test]
+async fn mock_mars_commit_waits_for_a_bulk_copy_to_send_its_rows() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let (addr, _registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut bulk = client.create_request().unwrap();
+
+    let copy = async {
+        bulk.bulk_copy("dbo.t")
+            .await?
+            .with_destination_metadata_for_test(bulk_int_destination())
+            .write_to_server_zerocopy([BulkIntRow {
+                value: 1,
+                gate: Some((Arc::clone(&reached), Arc::clone(&release))),
+            }])
+            .await
+    };
+    let commit = async {
+        reached.notified().await;
+        let commit = client.commit_transaction_shared(None, ());
+        tokio::pin!(commit);
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut commit)
+            .await
+            .is_ok();
+        release.notify_one();
+        (early, commit.await)
+    };
+    let (copied, (early, committed)) = tokio::join!(copy, commit);
+    copied.unwrap();
+    assert!(!early, "COMMIT must wait for the bulk copy's rows");
+    committed.unwrap();
+
+    let smp = first_smp_details(&store).await;
+    let seen = stamped_descriptors(&smp);
+    let types: Vec<u8> = seen.iter().map(|(t, _)| *t).collect();
+    assert_eq!(types, [0x0E, 0x01, 0x0E], "BEGIN, INSERT BULK, COMMIT");
+    assert_ne!(seen[1].1, 0);
+    assert_eq!(
+        seen[2].1, seen[1].1,
+        "COMMIT names the bulk copy's transaction"
+    );
+    let rows_eom = smp
+        .tds_packets
+        .iter()
+        .position(|p| p.packet_type == 0x07 && p.status & 0x01 != 0)
+        .expect("bulk load end-of-message");
+    let commit_at = smp
+        .tds_packets
+        .iter()
+        .rposition(|p| p.packet_type == 0x0E)
+        .unwrap();
+    assert!(rows_eom < commit_at, "{:?}", smp.tds_packets);
+
+    drop(bulk);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 fn int_param(
     name: &str,
     value: i32,
