@@ -1983,6 +1983,12 @@ impl MarsConnection {
     /// `token`, so idle waits, resets and graceful close account for it. A task
     /// that cannot be spawned, or is cancelled before it finishes, retires the
     /// connection.
+    ///
+    /// The tasks are not capped: each settles a session its request already
+    /// held, so there are never more than the requests the application ran at
+    /// once, and each is bounded by `DIRTY_DROP_SETTLEMENT_TIMEOUT` (a streamed
+    /// write's withdrawal by its own write timeout). Retiring the connection past
+    /// a cap would turn a burst of dropped requests into a failed connection.
     fn spawn_settlement(
         self: &Arc<Self>,
         token: ActiveRequestToken,
