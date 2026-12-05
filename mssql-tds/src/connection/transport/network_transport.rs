@@ -2575,6 +2575,12 @@ impl NetworkTransport {
                     "Cannot read TDS packet: connection has been closed".to_string(),
                 )
             })?;
+            // Parked across the read as the poll path parks on `Pending`: a caller
+            // dropping this future between two reads of one packet leaves its first
+            // part for the next read, which a settlement draining packet by packet
+            // relies on. Framing the packet replaces the park.
+            self.tds_read_buffer.pending_bytes = bytes_available;
+            self.tds_read_buffer.pending_bytes_offset = base_offset;
             let dst = &mut self.tds_read_buffer.working_buffer[base_offset + bytes_available..];
             let bytes_read = match io {
                 TransportIo::Direct(stream) => match stream.read(dst).await {
@@ -5543,6 +5549,64 @@ pub(crate) mod tests {
 
         assert!(!transport.try_read_tds_packet().unwrap());
         assert_eq!(transport.tds_read_buffer.get_buffered_slice(), b"first");
+    }
+
+    /// Drops a read that has the first 12 bytes of a packet, then delivers the
+    /// rest through `deliver`: the next read must frame the whole packet.
+    async fn assert_a_dropped_read_leaves_its_part<F: Future<Output = ()>>(
+        transport: &mut NetworkTransport,
+        packet: &[u8],
+        deliver: impl FnOnce(Vec<u8>) -> F,
+    ) {
+        let read = timeout(Duration::from_millis(200), transport.read_tds_packet()).await;
+        assert!(read.is_err(), "part of a packet must not complete a read");
+        assert_eq!(
+            transport.tds_read_buffer.pending_bytes, 12,
+            "the dropped read took the first part"
+        );
+        deliver(packet[12..].to_vec()).await;
+        transport.read_tds_packet().await.unwrap();
+        assert_eq!(
+            transport.tds_read_buffer.get_buffered_slice(),
+            &packet[PacketWriter::PACKET_HEADER_SIZE..]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_dropped_mid_packet_leaves_its_part_for_the_next_read() {
+        let context = ClientContext {
+            packet_size: 512,
+            ..Default::default()
+        };
+        let (mut transport, mut server) = create_readable_network_transport(&context);
+        let packet = tabular_packet(b"first part, then the rest", true);
+        server.write_all(&packet[..12]).await.unwrap();
+        assert_a_dropped_read_leaves_its_part(&mut transport, &packet, |rest| async move {
+            server.write_all(&rest).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_smp_read_dropped_mid_packet_leaves_its_part_for_the_next_read() {
+        use crate::connection::transport::smp::SmpHeader;
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let packet = tabular_packet(b"first part, then the rest", true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, 12, 1, 4).unwrap(),
+            &packet[..12],
+        )
+        .await;
+        assert_a_dropped_read_leaves_its_part(&mut transport, &packet, |rest| async move {
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, rest.len(), 2, 4).unwrap(),
+                &rest,
+            )
+            .await;
+        })
+        .await;
     }
 
     #[tokio::test]
