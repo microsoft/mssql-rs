@@ -39,8 +39,8 @@
     },
     {
       "id": "diagnose.client.line",
-      "message": "Client: {client}; time limit {seconds} s per step (-l), {browser_seconds} s for SQL Server Browser",
-      "translation": "Client: {client}; time limit {seconds} s per step (-l), {browser_seconds} s for SQL Server Browser",
+      "message": "Client: {client}",
+      "translation": "Client: {client}",
       "placeholders": [
         {
           "id": "client",
@@ -49,22 +49,6 @@
           "underlyingType": "string",
           "argNum": 1,
           "expr": "client"
-        },
-        {
-          "id": "seconds",
-          "string": "%[2]s",
-          "type": "string",
-          "underlyingType": "string",
-          "argNum": 2,
-          "expr": "seconds"
-        },
-        {
-          "id": "browser_seconds",
-          "string": "%[3]s",
-          "type": "string",
-          "underlyingType": "string",
-          "argNum": 3,
-          "expr": "browser_seconds"
         }
       ]
     },
@@ -3742,6 +3726,492 @@
           "underlyingType": "string",
           "argNum": 2,
           "expr": "instance"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.listed_pipe_fallback",
+      "message": "TCP did not connect; without a protocol prefix sqlcmd then tries named pipes, so the connection attempt was made over the pipe SQL Server Browser listed.",
+      "translation": "TCP did not connect; without a protocol prefix sqlcmd then tries named pipes, so the connection attempt was made over the pipe SQL Server Browser listed.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.listed_pipe_fallback_untried",
+      "message": "TCP did not connect; without a protocol prefix sqlcmd then tries the pipe SQL Server Browser listed.",
+      "translation": "TCP did not connect; without a protocol prefix sqlcmd then tries the pipe SQL Server Browser listed.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.listed_pipe_fallback_after_attempt",
+      "message": "The connection attempt over TCP failed; without a protocol prefix sqlcmd then tries named pipes, so the connection attempt was made over the pipe SQL Server Browser listed.",
+      "translation": "The connection attempt over TCP failed; without a protocol prefix sqlcmd then tries named pipes, so the connection attempt was made over the pipe SQL Server Browser listed.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.detail.redirected_to",
+      "message": "redirected to {target}",
+      "translation": "redirected to {target}",
+      "placeholders": [
+        {
+          "id": "target",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "target"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.redirect_target_unreachable",
+      "message": "The server redirected the connection to {target}, but the TCP connection there did not succeed ({result}). The TCP check above is of the address the redirect started from; reaching it does not show that the redirect target is reachable.",
+      "translation": "The server redirected the connection to {target}, but the TCP connection there did not succeed ({result}). The TCP check above is of the address the redirect started from; reaching it does not show that the redirect target is reachable.",
+      "placeholders": [
+        {
+          "id": "target",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "target"
+        },
+        {
+          "id": "result",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "result"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.stage.certificate",
+      "message": "certificate",
+      "translation": "certificate",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.detail.certificate_valid",
+      "message": "certificate valid until {date} ({days} d)",
+      "translation": "certificate valid until {date} ({days} d)",
+      "placeholders": [
+        {
+          "id": "date",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "date"
+        },
+        {
+          "id": "days",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "days"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.certificate_expired",
+      "message": "certificate expired on {date}",
+      "translation": "certificate expired on {date}",
+      "placeholders": [
+        {
+          "id": "date",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "date"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.certificate_not_yet_valid",
+      "message": "certificate not valid before {date}",
+      "translation": "certificate not valid before {date}",
+      "placeholders": [
+        {
+          "id": "date",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "date"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.certificate_names",
+      "message": "certificate names {name}",
+      "translation": "certificate names {name}",
+      "placeholders": [
+        {
+          "id": "name",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "name"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.certificate_does_not_name",
+      "message": "certificate does not name {name}",
+      "translation": "certificate does not name {name}",
+      "placeholders": [
+        {
+          "id": "name",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "name"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.certificate_subject",
+      "message": "certificate subject {subject}",
+      "translation": "certificate subject {subject}",
+      "placeholders": [
+        {
+          "id": "subject",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "subject"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.certificate_alternative_names",
+      "message": "certificate alternative names {names}",
+      "translation": "certificate alternative names {names}",
+      "placeholders": [
+        {
+          "id": "names",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "names"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.certificate_expired",
+      "message": "The server certificate expired on {date} by this computer's clock; the clock here may differ from the server's.",
+      "translation": "The server certificate expired on {date} by this computer's clock; the clock here may differ from the server's.",
+      "placeholders": [
+        {
+          "id": "date",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "date"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.certificate_not_yet_valid",
+      "message": "The server certificate is not valid before {date} by this computer's clock; the clock here may differ from the server's.",
+      "translation": "The server certificate is not valid before {date} by this computer's clock; the clock here may differ from the server's.",
+      "placeholders": [
+        {
+          "id": "date",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "date"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.certificate_expires_soon",
+      "message": "The server certificate expires on {date}, in {days} d.",
+      "translation": "The server certificate expires on {date}, in {days} d.",
+      "placeholders": [
+        {
+          "id": "days",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "days"
+        },
+        {
+          "id": "date",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "date"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.limitation.certificate_details_unavailable",
+      "message": "The server certificate's subject, alternative names and validity are not available: the TLS stack rejected the connection before exposing the certificate, and diagnose does not accept a certificate it cannot validate in order to read it.",
+      "translation": "The server certificate's subject, alternative names and validity are not available: the TLS stack rejected the connection before exposing the certificate, and diagnose does not accept a certificate it cannot validate in order to read it.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.settings.server_spn",
+      "message": "SPN",
+      "translation": "SPN",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.settings.attach_db_file",
+      "message": "database file",
+      "translation": "database file",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.settings.server_certificate",
+      "message": "server certificate file",
+      "translation": "server certificate file",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.settings.failover_partner",
+      "message": "failover partner",
+      "translation": "failover partner",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.settings.ip_address_preference",
+      "message": "IP address preference",
+      "translation": "IP address preference",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.settings.transparent_network_ip_resolution",
+      "message": "transparent network IP resolution",
+      "translation": "transparent network IP resolution",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.failover_partner",
+      "message": "The data source sets Failover_Partner. The diagnostic client (mssql-tds) does not fail over to a partner server, and the native ODBC driver on Linux and macOS, where a data source is read, does not support database mirroring, so the evidence is of the principal server only.",
+      "translation": "The data source sets Failover_Partner. The diagnostic client (mssql-tds) does not fail over to a partner server, and the native ODBC driver on Linux and macOS, where a data source is read, does not support database mirroring, so the evidence is of the principal server only.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.transparent_network_ip_resolution",
+      "message": "The data source enables TransparentNetworkIPResolution. The ODBC driver honors it in sqlcmd's own connection; the diagnostic client (mssql-tds) does not model it and tries the server's addresses its own way.",
+      "translation": "The data source enables TransparentNetworkIPResolution. The ODBC driver honors it in sqlcmd's own connection; the diagnostic client (mssql-tds) does not model it and tries the server's addresses its own way.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.depth.server_spn",
+      "message": "; SPN {spn}",
+      "translation": "; SPN {spn}",
+      "placeholders": [
+        {
+          "id": "spn",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "spn"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.depth.attach_db_file",
+      "message": "; database file {file}",
+      "translation": "; database file {file}",
+      "placeholders": [
+        {
+          "id": "file",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "file"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.depth.server_certificate",
+      "message": "; server certificate file {file}",
+      "translation": "; server certificate file {file}",
+      "placeholders": [
+        {
+          "id": "file",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "file"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.depth.failover_partner",
+      "message": "; failover partner {name}",
+      "translation": "; failover partner {name}",
+      "placeholders": [
+        {
+          "id": "name",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "name"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.depth.ip_address_preference",
+      "message": "; IP address preference {preference}",
+      "translation": "; IP address preference {preference}",
+      "placeholders": [
+        {
+          "id": "preference",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "preference"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.depth.tnir_enabled",
+      "message": "; transparent network IP resolution enabled",
+      "translation": "; transparent network IP resolution enabled",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.depth.tnir_disabled",
+      "message": "; transparent network IP resolution disabled",
+      "translation": "; transparent network IP resolution disabled",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.diagnostic_client",
+      "message": "This evidence comes from the diagnostic client (mssql-tds), not from the ODBC driver sqlcmd uses for queries, so TLS and login behavior can differ from the connection a query would use.",
+      "translation": "This evidence comes from the diagnostic client (mssql-tds), not from the ODBC driver sqlcmd uses for queries, so TLS and login behavior can differ from the connection a query would use.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.client.sqlcmd_version",
+      "message": "; sqlcmd {version}",
+      "translation": "; sqlcmd {version}",
+      "placeholders": [
+        {
+          "id": "version",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "version"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.execution.duration",
+      "message": " in {ms} ms",
+      "translation": " in {ms} ms",
+      "placeholders": [
+        {
+          "id": "ms",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "ms"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.client.driver",
+      "message": "; driver {driver}",
+      "translation": "; driver {driver}",
+      "placeholders": [
+        {
+          "id": "driver",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "driver"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.certificate_chain_validated",
+      "message": "certificate chain validated",
+      "translation": "certificate chain validated",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.detail.certificate_chain_not_validated",
+      "message": "certificate chain not validated",
+      "translation": "certificate chain not validated",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.detail.certificate_name_validated",
+      "message": "certificate name validated",
+      "translation": "certificate name validated",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.detail.certificate_name_not_validated",
+      "message": "certificate name not validated",
+      "translation": "certificate name not validated",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.detail.certificate_pinned",
+      "message": "certificate pinned to a file",
+      "translation": "certificate pinned to a file",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.server_certificate_file_timed_out",
+      "message": "The server certificate file was not read within the {seconds} s time limit, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "translation": "The server certificate file was not read within the {seconds} s time limit, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "placeholders": [
+        {
+          "id": "seconds",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "seconds"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.limitation.server_certificate_file_not_regular",
+      "message": "The server certificate file is not a regular file, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "translation": "The server certificate file is not a regular file, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.server_certificate_file_too_large",
+      "message": "The server certificate file is larger than {limit}, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "translation": "The server certificate file is larger than {limit}, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "placeholders": [
+        {
+          "id": "limit",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "limit"
         }
       ]
     }

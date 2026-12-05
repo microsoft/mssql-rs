@@ -15,9 +15,9 @@
 //! than trusted. With local detail requested, database and user names are
 //! shown as they are too.
 //!
-//! Certificate subject or SAN names and file paths would be pseudonymized the
-//! same way; no check reports one. (`-F`, the host name the server certificate
-//! must carry, names the endpoint and is shown as it is.)
+//! Certificate subject or SAN names and file paths are pseudonymized the same
+//! way (`file-1`). (`-F`, the host name the server certificate must carry,
+//! names the endpoint and is shown as it is.)
 
 use std::collections::HashMap;
 
@@ -36,6 +36,11 @@ pub enum Category {
     // Pseudonymized unless local detail is requested.
     Database,
     User,
+    /// A file path: shown only with local detail.
+    File,
+    /// A name read from the server's certificate (its subject or alternative
+    /// names): shown only with local detail.
+    CertificateName,
 }
 
 impl Category {
@@ -50,6 +55,8 @@ impl Category {
             | Category::Pipe => None,
             Category::Database => Some("database"),
             Category::User => Some("user"),
+            Category::File => Some("file"),
+            Category::CertificateName => Some("certificate"),
         }
     }
 }

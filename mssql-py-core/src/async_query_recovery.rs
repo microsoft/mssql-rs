@@ -45,6 +45,7 @@ struct State {
     completed: bool,
     delivered: bool,
     cursor: Option<Py<PyAny>>,
+    recovery: Option<DeliveryRecovery>,
 }
 
 struct DeliveryRecovery {
@@ -62,7 +63,6 @@ pub(crate) struct QueryControl {
     deadline: OnceLock<tokio::time::Instant>,
     operation: &'static str,
     delivery_finished: CancellationToken,
-    recovery: Option<DeliveryRecovery>,
 }
 
 impl QueryControl {
@@ -105,13 +105,13 @@ impl QueryControl {
                 completed: false,
                 delivered: false,
                 cursor,
+                recovery,
             }),
             cancelled: CancellationToken::new(),
             settled: watch::channel(false).0,
             deadline: OnceLock::new(),
             operation,
             delivery_finished: CancellationToken::new(),
-            recovery,
         })
     }
 
@@ -126,7 +126,7 @@ impl QueryControl {
     fn register(&self, target: Target) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.target = Some(target);
-        if self.recovery.is_some() {
+        if state.recovery.is_some() {
             let (operation_id, fetch_id) = target.ids();
             self.session.defer_query_delivery(operation_id, fetch_id);
         }
@@ -173,25 +173,34 @@ impl QueryControl {
     }
 
     pub(crate) fn complete(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        self.complete_locked(&mut state);
+        let resources = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            self.complete_locked(&mut state)
+        };
+        drop(resources);
+        self.settled.send_replace(true);
     }
 
     pub(crate) fn complete_if_released(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(target) = state.target {
+        let resources = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let Some(target) = state.target else {
+                return;
+            };
             let (operation_id, fetch_id) = target.ids();
-            if !self.session.owns_query(operation_id, fetch_id) {
-                self.complete_locked(&mut state);
+            if self.session.owns_query(operation_id, fetch_id) {
+                return;
             }
-        }
+            self.complete_locked(&mut state)
+        };
+        drop(resources);
+        self.settled.send_replace(true);
     }
 
-    fn complete_locked(&self, state: &mut State) {
+    fn complete_locked(&self, state: &mut State) -> (Option<Py<PyAny>>, Option<DeliveryRecovery>) {
         state.completed = true;
         state.target = None;
-        state.cursor = None;
-        self.settled.send_replace(true);
+        (state.cursor.take(), state.recovery.take())
     }
 
     fn retire_if_unsettled(&self) -> bool {
@@ -209,12 +218,11 @@ impl QueryControl {
     }
 
     async fn recover_undelivered(&self) -> PyResult<()> {
-        let target = self
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .target;
-        let Some((target, recovery)) = target.zip(self.recovery.as_ref()) else {
+        let recovery = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.target.zip(state.recovery.take())
+        };
+        let Some((target, recovery)) = recovery else {
             return Ok(());
         };
         let (operation_id, fetch_id) = target.ids();

@@ -95,6 +95,10 @@ pub enum DiagnosticStop {
     /// pre-login. With strict encryption (TDS 8.0) the TLS handshake is part
     /// of opening the transport.
     Transport,
+    /// After pre-login and, when the server encrypts, the TLS handshake;
+    /// before login, so no credentials are sent. The attempt connects to the
+    /// first address that answers only, not to the others after it.
+    Tls,
 }
 
 /// What a diagnostic connection attempt does beyond a normal one, and whether
@@ -130,12 +134,19 @@ impl Diagnosis {
 
     /// Whether the attempt stops at `stop`; if so, notes it. The caller then
     /// fails with [`Self::stop_error`].
+    #[must_use]
     pub(crate) fn stops_at(&self, stop: DiagnosticStop) -> bool {
         let stops = self.stop_after == Some(stop);
         if stops {
-            self.stopped.store(true, Ordering::Relaxed);
+            self.note_stopped();
         }
         stops
+    }
+
+    /// Notes a stop the login handler took (see
+    /// `HandlerFactory::stop_before_login`).
+    pub(crate) fn note_stopped(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
     }
 
     /// The error a diagnostic stop unwinds the attempt with.
@@ -145,6 +156,17 @@ impl Diagnosis {
 
     fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
+    }
+
+    /// Whether the attempt stops before login, after the handshake.
+    pub(crate) fn stops_before_login(&self) -> bool {
+        self.stop_after == Some(DiagnosticStop::Tls)
+    }
+
+    /// Whether the connects to the addresses after the one used are made, so
+    /// that each is reported.
+    pub(crate) fn tries_the_other_addresses(&self) -> bool {
+        !self.stops_before_login()
     }
 
     /// Runs the connect to an address after the one used, kept to wait for.
@@ -460,11 +482,11 @@ impl TdsConnectionProvider {
                         });
                     } else {
                         debug!(server, instance, "SSRP cache miss");
-                        Self::resolve_ssrp(&action_chain, &mut exec_context, context.ssrp_timeout_ms, diagnosis.is_some()).await?;
+                        Self::resolve_ssrp(&action_chain, &mut exec_context, ssrp::SSRP_PORT, context.ssrp_timeout_ms, diagnosis.is_some()).await?;
                         cache_key = Some((server.to_string(), instance.to_string()));
                     }
                 } else {
-                    Self::resolve_ssrp(&action_chain, &mut exec_context, context.ssrp_timeout_ms, diagnosis.is_some()).await?;
+                    Self::resolve_ssrp(&action_chain, &mut exec_context, ssrp::SSRP_PORT, context.ssrp_timeout_ms, diagnosis.is_some()).await?;
                 }
             }
 
@@ -516,9 +538,7 @@ impl TdsConnectionProvider {
             let (transport_contexts, context) = (action_chain.resolve_transport_contexts_with_context(&exec_context), context.clone());
 
             if transport_contexts.is_empty() {
-                return Err(Error::ProtocolError(
-                    "No transport protocols available in action chain".to_string()
-                ));
+                return Err(Self::no_transport_error(&action_chain));
             }
 
             debug!("Resolved {} transport context(s) from action chain", transport_contexts.len());
@@ -615,13 +635,15 @@ impl TdsConnectionProvider {
         .await
     }
 
-    /// Query SQL Browser (SSRP) to resolve the TCP port or named pipe path for a named instance.
+    /// Query SQL Browser (SSRP), at UDP `ssrp_port`, to resolve the TCP port
+    /// or named pipe path for a named instance.
     /// A diagnostic attempt (`bound_resolution`) has resolving the server count
     /// against `ssrp_timeout_ms` too, so a slow resolver cannot outlast the
     /// limit reported for the lookup.
     async fn resolve_ssrp(
         action_chain: &ConnectionActionChain,
         exec_context: &mut ExecutionContext,
+        ssrp_port: u16,
         ssrp_timeout_ms: u64,
         bound_resolution: bool,
     ) -> TdsResult<()> {
@@ -645,14 +667,9 @@ impl TdsConnectionProvider {
 
         let timeout_ms = Self::ssrp_timeout(ssrp_timeout_ms);
         if request == SsrpRequest::DacPort {
-            let port = Self::look_up_dac_port(
-                &server,
-                &instance,
-                ssrp::SSRP_PORT,
-                timeout_ms,
-                bound_resolution,
-            )
-            .await?;
+            let port =
+                Self::look_up_dac_port(&server, &instance, ssrp_port, timeout_ms, bound_resolution)
+                    .await?;
             exec_context.store_outcome(ActionOutcome::SsrpResolvedDac { port });
             return Ok(());
         }
@@ -671,10 +688,37 @@ impl TdsConnectionProvider {
             error = tracing::field::Empty,
             ok = tracing::field::Empty
         );
+        // A listed pipe that is not `\\machine\...` makes an answer one that
+        // does not parse when the client would open the pipe (`np:`, or no
+        // prefix; Windows only), as SNI's ParseSsrpString fails it: another
+        // address's answer may still be taken. `tcp:` never opens the pipe,
+        // and SNI skips the protocols it does not use.
+        #[cfg(windows)]
+        let opens_pipe = action_chain.opens_a_listed_pipe();
+        let accept = |protocols: &[ssrp::SsrpInstanceInfo]| -> TdsResult<()> {
+            #[cfg(windows)]
+            if opens_pipe
+                && let Some(listed) = protocols
+                    .iter()
+                    .filter_map(|info| info.pipe_path.as_deref())
+                    .find(|listed| {
+                        crate::connection::transport::named_pipes::pipe_on_server(listed, &server)
+                            .is_none()
+                    })
+            {
+                return Err(Error::ProtocolError(format!(
+                    "SSRP response lists a pipe that is not a pipe path (\\\\machine\\...): \
+                     {listed}"
+                )));
+            }
+            #[cfg(not(windows))]
+            let _ = protocols;
+            Ok(())
+        };
         let instance_info = ssrp::query_instance(
             &server,
             &instance,
-            ssrp::SSRP_PORT,
+            ssrp_port,
             timeout_ms,
             bound_resolution,
             |addresses| {
@@ -685,27 +729,10 @@ impl TdsConnectionProvider {
                     );
                 }
             },
+            accept,
         )
         .await
-        .map_err(|lookup| {
-            if !stage.is_disabled() {
-                stage.record(connect_stage::RESULT, lookup.code());
-                if let Some(code) = lookup.os_error() {
-                    stage.record(connect_stage::OS_ERROR, code);
-                }
-                if let Some(detail) = lookup.detail() {
-                    stage.record(connect_stage::ERROR, detail);
-                }
-                stage.record(connect_stage::OK, false);
-            }
-            let e = Error::from(lookup);
-            Error::ConnectionError(format!(
-                "Error Locating Server/Instance Specified [{}\\{}]. \
-                     Ensure the instance name is correct and SQL Server Browser \
-                     service is running on the host. ({})",
-                server, instance, e
-            ))
-        })?;
+        .map_err(|lookup| Self::instance_lookup_failed(&stage, &server, &instance, lookup))?;
 
         let transports = ssrp::build_transport_list(instance_info, &server, &instance);
 
@@ -715,38 +742,30 @@ impl TdsConnectionProvider {
             _ => None,
         });
 
-        // Extract named pipe path if available (Windows only)
+        // The pipe the Browser listed (Windows only), on the server as given
+        // (`.` for this computer), as SNI opens it, not on the name the
+        // Browser's machine gives itself. One that is not `\\machine\...`
+        // reaches here only for `tcp:`, which ignores it.
         #[cfg(windows)]
         let pipe_path = transports.iter().find_map(|t| match t {
-            TransportContext::NamedPipe { pipe_name } => Some(pipe_name.clone()),
+            TransportContext::NamedPipe { pipe_name } => {
+                crate::connection::transport::named_pipes::pipe_on_server(pipe_name, &server)
+            }
             _ => None,
         });
 
-        if tcp_port.is_none() {
-            #[cfg(windows)]
-            let no_endpoint = pipe_path.is_none();
-            #[cfg(not(windows))]
-            let no_endpoint = true;
-            if no_endpoint {
-                stage.record(connect_stage::RESULT, connect_stage::NO_ENDPOINT);
-                stage.record(connect_stage::OK, false);
-            }
-
-            #[cfg(windows)]
-            if pipe_path.is_none() {
-                return Err(Error::ConnectionError(format!(
-                    "SQL Browser returned instance information for '{}' \
-                     but no TCP or Named Pipe endpoint was available.",
-                    instance
-                )));
-            }
-
-            #[cfg(not(windows))]
-            return Err(Error::ConnectionError(format!(
-                "SQL Browser returned instance information for '{}' \
-                 but no TCP endpoint was available.",
-                instance
-            )));
+        // No endpoint this client can use (no TCP port, nor a pipe on
+        // Windows) leaves no protocol to try, whatever the prefix: SNI drops
+        // every protocol the answer does not list and, with none left, fails
+        // as for a prefix whose protocol the answer does not list.
+        #[cfg(windows)]
+        let no_endpoint = tcp_port.is_none() && pipe_path.is_none();
+        #[cfg(not(windows))]
+        let no_endpoint = tcp_port.is_none();
+        if no_endpoint {
+            stage.record(connect_stage::RESULT, connect_stage::NO_ENDPOINT);
+            stage.record(connect_stage::OK, false);
+            return Err(Self::no_transport_error(action_chain));
         }
 
         if let Some(port) = tcp_port {
@@ -757,9 +776,6 @@ impl TdsConnectionProvider {
 
         #[cfg(windows)]
         if let Some(pipe) = pipe_path {
-            // Normalize for local connections: \\COMPUTERNAME\pipe\... → \\.\pipe\...
-            // This avoids SMB round-trips and "Access is denied" errors.
-            let pipe = crate::connection::transport::named_pipes::localize_pipe_path(&pipe);
             debug!(pipe = %pipe, "SSRP resolved named pipe path");
             stage.record(connect_stage::PIPE_PATH, pipe.as_str());
             exec_context.store_outcome(ActionOutcome::SsrpResolvedPipe { pipe_path: pipe });
@@ -769,12 +785,61 @@ impl TdsConnectionProvider {
         Ok(())
     }
 
+    /// The error for an instance lookup that failed with `lookup`, recorded
+    /// on its connect `stage`: SNI's "Error Locating Server/Instance
+    /// Specified".
+    fn instance_lookup_failed(
+        stage: &tracing::Span,
+        server: &str,
+        instance: &str,
+        lookup: ssrp::SsrpLookupError,
+    ) -> Error {
+        if !stage.is_disabled() {
+            stage.record(connect_stage::RESULT, lookup.code());
+            if let Some(code) = lookup.os_error() {
+                stage.record(connect_stage::OS_ERROR, code);
+            }
+            if let Some(detail) = lookup.detail() {
+                stage.record(connect_stage::ERROR, detail);
+            }
+            stage.record(connect_stage::OK, false);
+        }
+        let e = Error::from(lookup);
+        Error::ConnectionError(format!(
+            "Error Locating Server/Instance Specified [{}\\{}]. \
+                 Ensure the instance name is correct and SQL Server Browser \
+                 service is running on the host. ({})",
+            server, instance, e
+        ))
+    }
+
     /// SQL Server Browser's time limit: `ssrp_timeout_ms`, or the default.
     fn ssrp_timeout(ssrp_timeout_ms: u64) -> u64 {
         if ssrp_timeout_ms == 0 {
             ssrp::DEFAULT_SSRP_TIMEOUT_MS
         } else {
             ssrp_timeout_ms
+        }
+    }
+
+    /// The error for a chain left with no transport to try. After SQL Server
+    /// Browser answered, it listed no endpoint this client can use (no TCP
+    /// port, nor a pipe on Windows), or none for the protocol the prefix asks
+    /// for (`tcp:` and no TCP port, `np:` and no pipe): SNI's "Server doesn't
+    /// support requested protocol" (open.cpp), whatever the prefix.
+    fn no_transport_error(chain: &ConnectionActionChain) -> Error {
+        let instance = chain.actions().iter().find_map(|a| match a {
+            ConnectionAction::QuerySsrp { instance, .. } => Some(instance),
+            _ => None,
+        });
+        match instance {
+            Some(instance) => Error::ConnectionError(format!(
+                "Server doesn't support requested protocol: SQL Server Browser listed no \
+                 endpoint for instance '{instance}' over the protocol requested."
+            )),
+            None => {
+                Error::ProtocolError("No transport protocols available in action chain".to_string())
+            }
         }
     }
 
@@ -1129,11 +1194,20 @@ impl TdsConnectionProvider {
             context: context.clone(),
             recovery_data,
             dns_resolution,
+            stop_before_login: diagnosis
+                .is_some_and(Diagnosis::stops_before_login)
+                .then(|| AtomicBool::new(false)),
         };
         let session_result = factory
             .session_handler(transport_context)
             .execute(&mut transport)
             .await;
+
+        if let Some(diagnosis) = diagnosis
+            && factory.stopped_before_login()
+        {
+            diagnosis.note_stopped();
+        }
 
         match session_result {
             Ok((negotiated_settings, info_messages, session_state_tokens)) => {
@@ -1180,6 +1254,7 @@ impl TdsConnectionProvider {
             context: context.clone(),
             recovery_data: None,
             dns_resolution: None,
+            stop_before_login: None,
         };
         let session_result = factory
             .session_handler(transport_context)
@@ -1817,6 +1892,51 @@ mod tests {
             matches!(result, Ok(None))
         }
 
+        /// A stop before login ends the attempt: `Ok(None)`, no LOGIN7 sent,
+        /// and the `login` stage is not recorded as failed. This server does
+        /// not encrypt, so there is no handshake before the stop here.
+        #[test]
+        fn a_tls_stop_ends_before_login_without_a_failed_login_stage() {
+            let (ready, listening) = std::sync::mpsc::channel();
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async move {
+                        let server = mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
+                            .await
+                            .unwrap();
+                        ready
+                            .send((server.local_addr().port(), server.connection_store()))
+                            .unwrap();
+                        let _ = server.run_with_shutdown(shutdown_rx).await;
+                    });
+            });
+            let (port, store) = listening.recv().unwrap();
+
+            let (result, log) =
+                diagnose(&format!("tcp:127.0.0.1,{port}"), Some(DiagnosticStop::Tls));
+            assert!(stopped(&result), "{:?}", result.err());
+            let login = log.named(stage::LOGIN);
+            assert_eq!(login.len(), 1, "{:#?}", log.stages());
+            assert_eq!(login[0].field(stage::OK), None, "{login:#?}");
+            assert_eq!(login[0].field(stage::ERROR), None, "{login:#?}");
+
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                store
+                    .blocking_lock()
+                    .all()
+                    .values()
+                    .all(|c| !c.authenticated),
+                "no login was sent"
+            );
+            let _ = shutdown.send(());
+            server.join().unwrap();
+        }
+
         /// Accepts connections on 127.0.0.1 and closes each at once.
         fn closing_listener() -> (std::net::TcpListener, u16) {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2175,6 +2295,169 @@ mod tests {
                     stages[lookup].field(stage::INSTANCE),
                     Some("NoSuchDiagnoseInstance")
                 );
+            }
+        }
+
+        /// A prefix whose protocol SQL Server Browser's answer did not list
+        /// leaves nothing to try: SNI's "Server doesn't support requested
+        /// protocol". `np:` no longer falls back to the instance's standard
+        /// pipe, as SNI never does.
+        #[test]
+        fn a_browser_answer_without_the_requested_protocol_leaves_no_transport() {
+            let mut context = context();
+            let chain =
+                TdsConnectionProvider::action_chain(&mut context, r"tcp:db01\INST").unwrap();
+            assert!(
+                chain
+                    .resolve_transport_contexts_with_context(&ExecutionContext::new())
+                    .is_empty()
+            );
+            let error = TdsConnectionProvider::no_transport_error(&chain).to_string();
+            assert!(
+                error.contains(
+                    "Server doesn't support requested protocol: SQL Server Browser listed no \
+                     endpoint for instance 'INST' over the protocol requested."
+                ),
+                "{error}"
+            );
+
+            #[cfg(windows)]
+            {
+                let chain =
+                    TdsConnectionProvider::action_chain(&mut context, r"np:db01\INST").unwrap();
+                let mut tcp_only = ExecutionContext::new();
+                tcp_only.store_outcome(ActionOutcome::SsrpResolved { port: 50001 });
+                assert!(
+                    chain
+                        .resolve_transport_contexts_with_context(&tcp_only)
+                        .is_empty()
+                );
+                let mut listed = ExecutionContext::new();
+                listed.store_outcome(ActionOutcome::SsrpResolvedPipe {
+                    pipe_path: r"\\db01\pipe\custom\path".to_string(),
+                });
+                let transports: Vec<TransportContext> = chain
+                    .resolve_transport_contexts_with_context(&listed)
+                    .into_iter()
+                    .map(|(transport, _)| transport)
+                    .collect();
+                assert_eq!(
+                    transports,
+                    [TransportContext::NamedPipe {
+                        pipe_name: r"\\db01\pipe\custom\path".to_string()
+                    }]
+                );
+            }
+        }
+
+        /// The instance lookup of `datasource`, whose SQL Server Browser, on a
+        /// UDP port of its own, answers describing the instance with
+        /// `payload`.
+        fn instance_lookup(datasource: &str, payload: &str) -> (TdsResult<()>, StageLog) {
+            let browser = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let ssrp_port = browser.local_addr().unwrap().port();
+            browser
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let answer = ssrp::instance_answer(payload);
+            let answered = std::thread::spawn(move || {
+                let mut request = [0u8; 512];
+                let (_, client) = browser.recv_from(&mut request).unwrap();
+                browser.send_to(&answer, client).unwrap();
+            });
+            let datasource = datasource.to_string();
+            let output = observe(|| async move {
+                let mut context = context();
+                let chain = TdsConnectionProvider::action_chain(&mut context, &datasource).unwrap();
+                TdsConnectionProvider::resolve_ssrp(
+                    &chain,
+                    &mut ExecutionContext::new(),
+                    ssrp_port,
+                    2000,
+                    false,
+                )
+                .await
+            });
+            answered.join().expect("SQL Server Browser is asked");
+            output
+        }
+
+        /// An answer with no endpoint this client can use, whatever the
+        /// prefix, is SNI's "Server doesn't support requested protocol", as
+        /// for a prefix whose protocol the answer does not list: one with
+        /// only the instance's description, and, off Windows, where this
+        /// client opens no pipe, one with only a pipe.
+        #[test]
+        fn a_browser_answer_with_no_usable_endpoint_is_an_unsupported_protocol() {
+            const DESCRIPTION_ONLY: &str =
+                "ServerName;DB01;InstanceName;INST;IsClustered;No;Version;16.0.1000.6;;";
+            const PIPE_ONLY: &str = "ServerName;DB01;InstanceName;INST;IsClustered;No;\
+                                     Version;16.0.1000.6;np;\\\\DB01\\pipe\\MSSQL$INST\\sql\\query;;";
+            let mut cases = vec![
+                (r"127.0.0.1\INST", DESCRIPTION_ONLY),
+                (r"tcp:127.0.0.1\INST", DESCRIPTION_ONLY),
+            ];
+            if cfg!(windows) {
+                cases.push((r"np:127.0.0.1\INST", DESCRIPTION_ONLY));
+            } else {
+                cases.push((r"127.0.0.1\INST", PIPE_ONLY));
+                cases.push((r"tcp:127.0.0.1\INST", PIPE_ONLY));
+            }
+            for (datasource, payload) in cases {
+                let (result, log) = instance_lookup(datasource, payload);
+                let error = result
+                    .expect_err("no endpoint is left to connect to")
+                    .to_string();
+                assert!(
+                    error.contains(
+                        "Server doesn't support requested protocol: SQL Server Browser listed no \
+                         endpoint for instance 'INST' over the protocol requested."
+                    ),
+                    "{datasource} ({payload}): {error}"
+                );
+                let lookup = log.named(stage::INSTANCE_LOOKUP);
+                assert_eq!(lookup.len(), 1, "{datasource}: {:#?}", log.stages());
+                assert_eq!(
+                    lookup[0].field(stage::RESULT),
+                    Some(stage::NO_ENDPOINT),
+                    "{datasource}"
+                );
+                assert_eq!(lookup[0].field(stage::OK), Some("false"), "{datasource}");
+            }
+        }
+
+        /// A pipe SQL Server Browser listed that is not `\\machine\...`
+        /// (Windows also takes `/` as a separator, so it can name another
+        /// machine) fails the answer when the client would open it, as SNI's
+        /// `ParseSsrpString` fails it, and no pipe is kept; `tcp:`, which does
+        /// not open it, goes on with the port.
+        #[cfg(windows)]
+        #[test]
+        fn a_listed_pipe_that_is_no_pipe_path_fails_the_answer() {
+            for listed in [r"\\OTHER/pipe/sql/query", "//OTHER/pipe/sql/query"] {
+                let payload = format!(
+                    "ServerName;DB01;InstanceName;INST;IsClustered;No;Version;16.0.1000.6;\
+                     tcp;50001;np;{listed};;"
+                );
+                for datasource in [r"np:127.0.0.1\INST", r"127.0.0.1\INST"] {
+                    let (result, log) = instance_lookup(datasource, &payload);
+                    let error = result.expect_err(datasource).to_string();
+                    assert!(
+                        error.contains("Error Locating Server/Instance Specified"),
+                        "{datasource} {listed}: {error}"
+                    );
+                    let lookup = log.named(stage::INSTANCE_LOOKUP);
+                    assert_eq!(lookup.len(), 1, "{:#?}", log.stages());
+                    assert_eq!(lookup[0].field(stage::RESULT), Some("invalidResponse"));
+                    assert_eq!(lookup[0].field(stage::PIPE_PATH), None);
+                    assert_eq!(lookup[0].field(stage::OK), Some("false"));
+                }
+                let (result, log) = instance_lookup(r"tcp:127.0.0.1\INST", &payload);
+                result.expect("tcp: goes on with the port");
+                let lookup = log.named(stage::INSTANCE_LOOKUP);
+                assert_eq!(lookup[0].field(stage::PORT), Some("50001"));
+                assert_eq!(lookup[0].field(stage::PIPE_PATH), None);
+                assert_eq!(lookup[0].field(stage::OK), Some("true"));
             }
         }
 
