@@ -6,12 +6,14 @@
 //! does not retain streaming state or alter the process locale.
 
 use std::borrow::Cow;
+use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
 use mssql_tds::datatypes::sql_string::ResolvedEncoding;
 use mssql_tds::encoding_rs;
 
 use super::error::ConvError;
+use crate::api::util::{DecodedUnit, StackDecoder};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClientEncoding(u32);
@@ -67,6 +69,41 @@ impl<'a> ClientText<'a> {
         match self {
             Self::Str(text) => Cow::Borrowed(text),
             Self::Encoded(bytes, encoding) => encoding.decode_without_bom_handling(bytes).0,
+        }
+    }
+
+    /// Visits the characters of [`Self::decoded`] in order until `visit`
+    /// breaks, decoding through a stack buffer instead of a `String`.
+    pub(crate) fn try_for_each_char<B>(
+        self,
+        mut visit: impl FnMut(char) -> Result<ControlFlow<B>, ConvError>,
+    ) -> Result<ControlFlow<B>, ConvError> {
+        let mut visit_all = |text: &str| -> Result<ControlFlow<B>, ConvError> {
+            for ch in text.chars() {
+                if let ControlFlow::Break(value) = visit(ch)? {
+                    return Ok(ControlFlow::Break(value));
+                }
+            }
+            Ok(ControlFlow::Continue(()))
+        };
+        let (mut bytes, encoding) = match self {
+            Self::Str(text) => return visit_all(text),
+            Self::Encoded(bytes, encoding) => (bytes, encoding),
+        };
+        let mut decoder = StackDecoder::new(encoding).ok_or(ConvError::Internal)?;
+        let mut decoded = [0_u8; 256];
+        loop {
+            let (result, read, written, _) =
+                <u8 as DecodedUnit>::decode_last(&mut decoder, bytes, &mut decoded);
+            bytes = &bytes[read..];
+            // The decoder writes whole characters only.
+            let text = std::str::from_utf8(&decoded[..written]).map_err(|_| ConvError::Internal)?;
+            if let ControlFlow::Break(value) = visit_all(text)? {
+                return Ok(ControlFlow::Break(value));
+            }
+            if result == encoding_rs::CoderResult::InputEmpty {
+                return Ok(ControlFlow::Continue(()));
+            }
         }
     }
 }
@@ -161,6 +198,64 @@ mod tests {
                 encoding.utf8_offset_for_client_bytes(text, offset).unwrap(),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn measured_characters_match_encoding_each_one_alone() {
+        for code_page in [65001, 1252, 1251, 932] {
+            let encoding = ClientEncoding::for_code_page(code_page).unwrap();
+            for ch in ['A', '\0', 'é', '€', 'あ', '✓', '😀', 'Ā', '\u{fffd}'] {
+                let alone = ch.to_string();
+                let encoded = encoding.encode(&alone).unwrap();
+                assert_eq!(
+                    encoding.measure_char(ch).unwrap(),
+                    (encoded.bytes.len(), encoded.had_loss),
+                    "{ch:?} on {code_page}"
+                );
+            }
+        }
+    }
+
+    /// The walk decodes through a stack buffer a block at a time; the long
+    /// texts here take several blocks, and each ends malformed.
+    #[test]
+    fn encoded_text_visits_its_decoded_characters_in_order() {
+        let long = "あ😀A".repeat(150);
+        let mut utf16: Vec<u8> = long.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        utf16.extend_from_slice(&[0x00, 0xd8, 0x41]);
+        let mut shift_jis = encoding_rs::SHIFT_JIS.encode(&long).0.into_owned();
+        shift_jis.push(0x82);
+        let oem = b"\x80\xff A".repeat(100);
+        for (bytes, encoding) in [
+            (&utf16[..], ResolvedEncoding::from(encoding_rs::UTF_16LE)),
+            (&shift_jis[..], encoding_rs::SHIFT_JIS.into()),
+            (&oem[..], ResolvedEncoding::Oem437),
+        ] {
+            let text = ClientText::Encoded(bytes, encoding);
+            let expected: Vec<char> = text.decoded().chars().collect();
+            let mut visited = Vec::new();
+            assert_eq!(
+                text.try_for_each_char(|ch| {
+                    visited.push(ch);
+                    Ok(ControlFlow::<()>::Continue(()))
+                }),
+                Ok(ControlFlow::Continue(()))
+            );
+            assert_eq!(visited, expected, "{}", encoding.name());
+            let mut count = 0;
+            assert_eq!(
+                text.try_for_each_char(|_| {
+                    count += 1;
+                    Ok(if count == expected.len() - 1 {
+                        ControlFlow::Break(count)
+                    } else {
+                        ControlFlow::Continue(())
+                    })
+                }),
+                Ok(ControlFlow::Break(expected.len() - 1))
+            );
+            assert_eq!(count, expected.len() - 1);
         }
     }
 
@@ -360,6 +455,20 @@ impl ClientEncoding {
         platform::decode(self, bytes).map(Cow::Owned)
     }
 
+    /// What [`Self::encode`] makes of `ch` alone: its length in bytes and
+    /// whether it took the code page's default.
+    pub(crate) fn measure_char(self, ch: char) -> Result<(usize, bool), ConvError> {
+        #[cfg(windows)]
+        if !self.is_utf8() && !(self.is_ascii_compatible() && ch.is_ascii()) {
+            #[cfg(test)]
+            test_support::check(test_support::Call::Encode)?;
+            return platform::encode_char(self, ch);
+        }
+        let mut utf8 = [0; 4];
+        let encoded = self.encode(ch.encode_utf8(&mut utf8))?;
+        Ok((encoded.bytes.len(), encoded.had_loss))
+    }
+
     /// Returns the source UTF-8 offset after the client-encoded byte offset.
     /// An offset inside a multibyte character consumes that whole character;
     /// decoding a byte suffix at that position would fail or corrupt the carry.
@@ -373,9 +482,8 @@ impl ClientEncoding {
         }
         let mut encoded_bytes = 0_usize;
         for (source_offset, character) in text.char_indices() {
-            let mut utf8 = [0; 4];
-            let encoded = self.encode(character.encode_utf8(&mut utf8))?;
-            encoded_bytes = encoded_bytes.saturating_add(encoded.bytes.len());
+            let (length, _) = self.measure_char(character)?;
+            encoded_bytes = encoded_bytes.saturating_add(length);
             if encoded_bytes >= byte_offset {
                 return Ok(source_offset + character.len_utf8());
             }
@@ -1299,6 +1407,17 @@ mod platform {
             Ok(written) if written > 0 => Ok((written, used_default.as_bool())),
             _ => Err(native_error("WideCharToMultiByte", encoding)),
         }
+    }
+
+    /// [`encode_units`] of `ch` alone through stack buffers: the bytes it
+    /// takes and whether it took the default character.
+    pub(super) fn encode_char(
+        encoding: ClientEncoding,
+        ch: char,
+    ) -> Result<(usize, bool), ConvError> {
+        let mut units = [0_u16; 2];
+        let mut out = [0_u8; 8];
+        encode_units(encoding, ch.encode_utf16(&mut units), &mut out)
     }
 
     pub(super) fn decode(encoding: ClientEncoding, bytes: &[u8]) -> Result<String, ConvError> {

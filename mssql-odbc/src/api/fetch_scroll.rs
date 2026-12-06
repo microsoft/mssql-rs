@@ -49,8 +49,9 @@ use crate::api::exec_common::{
 };
 use crate::api::get_data::{
     TextError, bytes_to_hex, column_value_to_bytes, column_value_to_text, convert_typed_c,
-    converted_narrow_indicator, copy_hex_with_nul, decode_narrow_into_pending, hex_buffer_elements,
-    is_utf16_ascii, render_short_text, utf16le_chunk_to_utf8, widen_into_pending,
+    converted_narrow_indicator, copy_hex_with_nul, decode_narrow_into_pending,
+    decode_utf16le_chunk, hex_buffer_elements, is_utf16_ascii, render_short_text,
+    widen_into_pending,
 };
 use crate::api::odbc_types::{
     SQL_BIND_BY_COLUMN, SQL_C_BINARY, SQL_C_BIT, SQL_C_CHAR, SQL_C_DEFAULT, SQL_C_DOUBLE,
@@ -2429,7 +2430,7 @@ unsafe fn encode_client_chunks(
     })?;
     let loss = text_output.warn_on_loss
         && had_loss
-        && (!truncated || text_output.range_has_loss(&text.decoded(), 0, take)?);
+        && (!truncated || text_output.text_range_has_loss(text, 0, take)?);
     if take > 0 {
         if chunks == 1 {
             // SAFETY: `take <= room`, and `first` holds the whole encoded text.
@@ -2866,24 +2867,27 @@ unsafe fn deliver_bound_plp(
                 }
             }
         } else if transcode_utf16_to_utf8 {
-            let utf8 = utf16le_chunk_to_utf8(
+            // Whole characters only: a partial UTF-8 sequence in the caller's
+            // buffer would not decode. The rest of the chunk still updates the
+            // carries, as decoding it whole did.
+            decode_utf16le_chunk(
                 &scratch[..chunk.read],
                 chunk.reached_end,
                 &mut pending_byte,
                 &mut pending_high_surrogate,
-            );
-            // Whole characters only: a partial UTF-8 sequence in the caller's
-            // buffer would not decode.
-            for ch in utf8.chars() {
-                let need = ch.len_utf8();
-                if out_bytes.len() + need <= capacity_elements {
+                |ch| {
+                    if truncated {
+                        return;
+                    }
                     let mut enc = [0u8; 4];
-                    out_bytes.extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
-                } else {
-                    truncated = true;
-                    break;
-                }
-            }
+                    let encoded = ch.encode_utf8(&mut enc);
+                    if out_bytes.len() + encoded.len() <= capacity_elements {
+                        out_bytes.extend_from_slice(encoded.as_bytes());
+                    } else {
+                        truncated = true;
+                    }
+                },
+            );
         } else if verbatim_utf8_text {
             // Binary is excluded from `verbatim_utf8_text`: `trim_partial_utf8`
             // would drop a truncated tail that a binary caller asked for
@@ -5716,6 +5720,17 @@ mod tests {
             b"\xe9\xe9",
             b"x",
         ];
+        // UTF-8 for a UTF-8 client, cut only between characters: a pair split
+        // across wire chunks, a cut before a 3- and a 4-byte character, and an
+        // exact fit.
+        let wides = [
+            "\u{1F600}\u{1F600}\u{1F600}\u{1F600}",
+            "a\u{e9}\u{2713}\u{1F600}",
+            "abcdefghijklmn\u{2713}",
+            "",
+            "\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}",
+            "x",
+        ];
         let mut oem = ColumnDefinition::new("oem", SqlDataType::VarCharMax);
         // SQL sort ID 30 selects code page 437, which an OEM table decodes.
         oem.collation = [0x09, 0x04, 0, 0, 30];
@@ -5727,10 +5742,12 @@ mod tests {
                 ColumnDefinition::new("latin", SqlDataType::VarCharMax),
                 oem,
                 ColumnDefinition::new("narrow", SqlDataType::VarCharMax),
+                ColumnDefinition::new("wide", SqlDataType::NVarCharMax),
             ],
             (0..6)
                 .map(|k| {
                     let units: Vec<u16> = docs[k].encode_utf16().collect();
+                    let wide: Vec<u16> = wides[k].encode_utf16().collect();
                     Row::new(vec![
                         ColumnValue::NVarCharMax(plp_chunks(&units)),
                         ColumnValue::VarBinaryMax(plp_chunks(blobs[k])),
@@ -5738,6 +5755,7 @@ mod tests {
                         ColumnValue::VarCharMax(plp_chunks(latins[k])),
                         ColumnValue::VarCharMax(plp_chunks(oems[k])),
                         ColumnValue::VarCharMax(plp_chunks(narrows[k])),
+                        ColumnValue::NVarCharMax(plp_chunks(&wide)),
                     ])
                 })
                 .collect(),
@@ -5750,6 +5768,7 @@ mod tests {
             (SQL_C_WCHAR, 32, cp1252),
             (SQL_C_WCHAR, 32, cp1252),
             (SQL_C_CHAR, 32, TextOutput::UTF8),
+            (SQL_C_CHAR, 16, TextOutput::UTF8),
         ];
         let windows_1252 = ResolvedEncoding::from(encoding_rs::WINDOWS_1252);
         for scratch_len in [PLP_BOUND_CHUNK, 3] {
@@ -5783,6 +5802,31 @@ mod tests {
                 let narrow_length = narrow.len() as SqlLen;
                 let narrow = narrow.as_bytes();
                 assert_bound_value(&row[5], narrow, 31, 1, narrow_length, &context("narrow"));
+
+                // The whole characters that fit in 15 bytes, worked out from
+                // the text rather than the wire.
+                let mut fits = 0;
+                for ch in wides[k].chars() {
+                    if fits + ch.len_utf8() > 15 {
+                        break;
+                    }
+                    fits += ch.len_utf8();
+                }
+                let utf8 = wides[k].as_bytes();
+                let (outcome, slot, reported) = &row[6];
+                let cut = fits < utf8.len();
+                assert_eq!(&slot[..fits], &utf8[..fits], "{}", context("wide"));
+                assert_eq!(slot[fits], 0, "{}", context("wide"));
+                assert_eq!(
+                    (*outcome, *reported),
+                    if cut {
+                        (RowOutcome::Info(RowIssue::StringTruncated), SQL_NO_TOTAL)
+                    } else {
+                        (RowOutcome::Success, utf8.len() as SqlLen)
+                    },
+                    "{}",
+                    context("wide")
+                );
             }
         }
     }

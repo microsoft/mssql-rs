@@ -419,6 +419,50 @@ mod tests {
         }
     }
 
+    /// A decoder left holding a lead byte, or finished, decodes after a restart
+    /// exactly as a new decoder for the target encoding does.
+    #[test]
+    fn restarted_decoder_forgets_held_and_finished_state() {
+        let shift_jis = ResolvedEncoding::from(encoding_rs::SHIFT_JIS);
+        let targets = [
+            shift_jis,
+            encoding_rs::UTF_8.into(),
+            ResolvedEncoding::Oem850,
+        ];
+        for previous in [shift_jis, ResolvedEncoding::Oem437] {
+            for finish in [false, true] {
+                for target in targets {
+                    let mut decoder = previous.new_decoder_without_bom_handling();
+                    let mut output = [0; 16];
+                    let (result, ..) = decoder.decode_to_utf8(b"A\x82", &mut output, finish);
+                    assert_eq!(result, CoderResult::InputEmpty);
+                    decoder.restart_without_bom_handling(target);
+                    let mut fresh = target.new_decoder_without_bom_handling();
+                    let mut expected = [0; 16];
+                    // A held 0x82 would pair with 0xa0 into U+3042.
+                    let input = b"\xa0B\xc3";
+                    assert_eq!(
+                        decoder.decode_to_utf8(input, &mut output, false),
+                        fresh.decode_to_utf8(input, &mut expected, false),
+                        "{} to {}",
+                        previous.name(),
+                        target.name()
+                    );
+                    assert_eq!(output, expected);
+                    assert_eq!(
+                        decoder.has_pending_narrow_character(),
+                        fresh.has_pending_narrow_character()
+                    );
+                    assert_eq!(
+                        decoder.decode_to_utf8(&[], &mut output, true),
+                        fresh.decode_to_utf8(&[], &mut expected, true)
+                    );
+                    assert_eq!(output, expected);
+                }
+            }
+        }
+    }
+
     // Unicode output of bytes(range(128, 256)).decode("cp437"/"cp850").
     const OEM_FIXTURES: [(ResolvedEncoding, &str); 2] = [
         (

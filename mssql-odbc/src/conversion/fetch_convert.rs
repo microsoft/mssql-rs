@@ -20,6 +20,7 @@
 //! (e.g. the character conversion in `get_data`).
 
 use std::fmt::Write as _;
+use std::ops::ControlFlow;
 
 use crate::api::odbc_types::{
     SQL_C_BIT, SQL_C_DATE, SQL_C_DOUBLE, SQL_C_FLOAT, SQL_C_GUID, SQL_C_LONG, SQL_C_SBIGINT,
@@ -43,7 +44,7 @@ use mssql_tds::datatypes::column_values::{
     ColumnValues, SqlDate, SqlDateTime2, SqlDateTimeOffset, SqlTime,
 };
 
-use super::client_encoding::ClientEncoding;
+use super::client_encoding::{ClientEncoding, ClientText};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TextOutput {
@@ -68,24 +69,36 @@ impl TextOutput {
         offset: usize,
         length: usize,
     ) -> Result<bool, ConvError> {
+        self.text_range_has_loss(ClientText::Str(text), offset, length)
+    }
+
+    /// [`Self::range_has_loss`] over text that may still be in its wire
+    /// encoding, each character encoded on its own.
+    pub(crate) fn text_range_has_loss(
+        self,
+        text: ClientText<'_>,
+        offset: usize,
+        length: usize,
+    ) -> Result<bool, ConvError> {
         if length == 0 {
             return Ok(false);
         }
         let end = offset.saturating_add(length);
         let mut written = 0_usize;
-        let mut scalar = [0; 4];
-        for ch in text.chars() {
-            let encoded = self.encoding.encode(ch.encode_utf8(&mut scalar))?;
-            let next = written.saturating_add(encoded.bytes.len());
-            if next > offset && written < end && encoded.had_loss {
-                return Ok(true);
+        let found = text.try_for_each_char(|ch| {
+            let (encoded, had_loss) = self.encoding.measure_char(ch)?;
+            let next = written.saturating_add(encoded);
+            if next > offset && written < end && had_loss {
+                return Ok(ControlFlow::Break(true));
             }
             written = next;
-            if written >= end {
-                break;
-            }
-        }
-        Ok(false)
+            Ok(if written >= end {
+                ControlFlow::Break(false)
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
+        Ok(found == ControlFlow::Break(true))
     }
 }
 
@@ -732,6 +745,80 @@ mod tests {
     use super::*;
     use crate::api::odbc_types::SqlPointer;
     use mssql_tds::datatypes::sql_string::SqlString;
+
+    fn cp1252_warning_output() -> TextOutput {
+        TextOutput {
+            encoding: ClientEncoding::for_code_page(1252).unwrap(),
+            warn_on_loss: true,
+        }
+    }
+
+    /// Loss is reported exactly when a delivered byte window overlaps a
+    /// character that took the default, each character encoded alone, for
+    /// text in hand or still in its wire encoding.
+    #[test]
+    fn range_loss_covers_only_substitutions_in_the_window() {
+        let output = cp1252_warning_output();
+        let text = "A✓Bé😀C✓✓";
+        let mut spans = Vec::new();
+        let mut total = 0;
+        for ch in text.chars() {
+            let alone = ch.to_string();
+            let encoded = output.encoding.encode(&alone).unwrap();
+            spans.push((total, total + encoded.bytes.len(), encoded.had_loss));
+            total += encoded.bytes.len();
+        }
+        let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let sources = [
+            ClientText::Str(text),
+            ClientText::Encoded(&wide, mssql_tds::encoding_rs::UTF_16LE.into()),
+        ];
+        for offset in 0..=total + 1 {
+            for length in 0..=total + 1 - offset {
+                let expected = length > 0
+                    && spans
+                        .iter()
+                        .any(|&(start, end, loss)| loss && end > offset && start < offset + length);
+                assert_eq!(
+                    output.range_has_loss(text, offset, length),
+                    Ok(expected),
+                    "{offset}+{length}"
+                );
+                for source in sources {
+                    assert_eq!(
+                        output.text_range_has_loss(source, offset, length),
+                        Ok(expected),
+                        "{offset}+{length}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[cfg_attr(miri, ignore = "the counting allocator is not installed under Miri")]
+    fn range_loss_checks_stay_off_the_heap() {
+        use crate::test_support::count_allocations;
+
+        let output = cp1252_warning_output();
+        let text = "Gr\u{fc}\u{df}e \u{3042}\u{1f600} ".repeat(60);
+        let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let encoded = ClientText::Encoded(&wide, mssql_tds::encoding_rs::UTF_16LE.into());
+        let (results, allocations) = count_allocations(|| {
+            [
+                output.text_range_has_loss(encoded, 400, 300),
+                output.range_has_loss(&text, 400, 300),
+                output.text_range_has_loss(encoded, 0, 3),
+            ]
+        });
+        assert_eq!(results, [Ok(true), Ok(true), Ok(false)]);
+        assert_eq!(allocations, 0);
+        let (offset, allocations) =
+            count_allocations(|| output.encoding.utf8_offset_for_client_bytes(&text, 500));
+        assert!(offset.unwrap() > 500);
+        assert_eq!(allocations, 0);
+    }
 
     mod memory_safety {
         use super::*;

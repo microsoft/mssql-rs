@@ -299,6 +299,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   without entering the async runtime, so delivering them no longer
   allocates per value.
 
+- `mssql-odbc`: `MAX` values read in chunks through `SQLGetData` reuse the
+  conversion buffers and decoder the statement keeps (up to 64 KiB per
+  buffer), decode UTF-16 straight into the pending text, check a Windows
+  client code page for lost characters one character at a time on the stack,
+  and write hex digit by digit, so chunked reads no longer allocate per
+  chunk or per value. Bound `nvarchar(max)` columns read as `SQL_C_CHAR` by
+  a UTF-8 client no longer allocate per chunk either.
+
 ### Removed
 
 - `mssql-tds`: the public `connection::odbc_authentication_transformer`,
