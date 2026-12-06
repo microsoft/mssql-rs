@@ -23,8 +23,9 @@
 use super::target::Protocol;
 use super::{BROWSER_REQUEST, Check, CheckId, DAC_PORT, Encrypt, ErrorRecord, LocalizedText, Skip};
 
-/// The client that made the connection attempt, as sqlcmd's error lines name it.
-pub const CLIENT: &str = "mssql-tds";
+/// What sqlcmd's error lines name as the source of an error that comes from
+/// diagnose's own checks.
+pub const CLIENT: &str = "sqlcmd diagnose";
 
 /// SNI error 26, with the fixed status SNI shows when its SQL Server Browser
 /// lookup fails: no answer, an answer it cannot parse, or a host name that

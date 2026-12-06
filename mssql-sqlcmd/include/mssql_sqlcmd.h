@@ -223,6 +223,18 @@ int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_json_add_message(
     MssqlSqlcmdJsonDocument* document,
     const MssqlSqlcmdMessage* message);
 
+/* The server names sqlcmd -L (or -Lc) discovered, as one serverList entry, in
+   the order given, duplicates included. count may be 0 (servers may then be
+   NULL) for a discovery that found nothing: the list is present and empty. A
+   failed discovery adds no list; report its errors with add_message. The entry
+   implies no connection. Unlike a row value, a server whose data is NULL is not
+   allowed: it returns MSSQL_SQLCMD_NULL_ARGUMENT and records nothing; an empty
+   text with non-NULL data is the empty string. */
+int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_json_add_server_list(
+    MssqlSqlcmdJsonDocument* document,
+    const MssqlSqlcmdText* servers,
+    size_t count);
+
 /* Renders the document as UTF-16 into *out, with its length in UTF-16 code
    units (not bytes) in *out_len. Release it with mssql_sqlcmd_free_text,
    passing that same length back. The document still has to be freed. On failure
@@ -261,6 +273,16 @@ void MSSQL_SQLCMD_CALL mssql_sqlcmd_free_text(const uint16_t* text, size_t len);
                                                   connection, Windows
                                                   authentication (Kerberos
                                                   elsewhere) otherwise */
+/* A login method from outside the ones above, which today only a data source
+   can give (-D, Linux and macOS: its Authentication keyword, e.g.
+   ActiveDirectoryMsi). request->authentication_name is required (not NULL, not
+   empty) and names it; authentication_source and authentication_source_name
+   say where it came from. sqlcmd's own driver logs in with it. diagnose
+   reports the method by name, makes no login of its own, assumes nothing
+   about user and password (they may be absent; they are ignored and never
+   reported) and says in a limitation that it does not evaluate the method:
+   the result of driver_connect is authoritative. */
+#define MSSQL_SQLCMD_AUTH_OTHER 5
 
 #define MSSQL_SQLCMD_ENCRYPT_OPTIONAL 0  /* -No */
 #define MSSQL_SQLCMD_ENCRYPT_MANDATORY 1 /* -N, -Nm (sqlcmd's default) */
@@ -447,6 +469,23 @@ typedef struct MssqlSqlcmdDiagnosticsRequest {
     MssqlSqlcmdText failover_partner_source_name;
     MssqlSqlcmdText ip_address_preference_source_name;
     MssqlSqlcmdText transparent_network_ip_resolution_source_name;
+    /* Appended after the settings above; zeroed (NULL, 0) leaves them off. */
+    MssqlSqlcmdText authentication_name; /* the method of MSSQL_SQLCMD_AUTH_OTHER,
+                                            e.g. ActiveDirectoryMsi: required (not
+                                            NULL, not empty) with it, ignored
+                                            otherwise */
+    int32_t client_certificate_set;      /* 0 or 1 (any other value is invalid):
+                                            the data source sets ClientCertificate
+                                            (mutual TLS). Only that it is set,
+                                            never its value, which can carry the
+                                            private key's password. Requires a
+                                            found data source (dsn_status FOUND
+                                            or NO_SERVER), which is its source.
+                                            diagnose then makes no TLS handshake
+                                            of its own (no certificate details or
+                                            TLS timing, no login of its own) and
+                                            says so in a limitation: the result
+                                            of driver_connect is authoritative */
 } MssqlSqlcmdDiagnosticsRequest;
 
 /* Diagnoses the connection up to request->depth (name resolution, SQL Server

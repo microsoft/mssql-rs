@@ -702,6 +702,39 @@ pub unsafe extern "C" fn mssql_sqlcmd_json_add_message(
     }
 }
 
+/// Records the server names `sqlcmd -L` (or `-Lc`) discovered as one
+/// `serverList` entry, in the order given, duplicates included. `count` may be
+/// 0, with `servers` null or not, for a discovery that found nothing: the list
+/// is then present and empty. A failed discovery adds no list; its errors go
+/// through [`mssql_sqlcmd_json_add_message`]. The entry implies no connection.
+///
+/// A server is a name, not a value that can be absent: unlike a row value, an
+/// element whose `data` is null is [`MSSQL_SQLCMD_NULL_ARGUMENT`], and nothing is
+/// recorded. An element that is empty, with non-null data, is the empty string.
+///
+/// # Safety
+/// `document` as for [`mssql_sqlcmd_json_free`]; `servers` must point to
+/// `count` texts. It may be null when `count` is 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mssql_sqlcmd_json_add_server_list(
+    document: *mut MssqlSqlcmdJsonDocument,
+    servers: *const MssqlSqlcmdText,
+    count: usize,
+) -> i32 {
+    // SAFETY: forwarded from the caller's guarantees.
+    unsafe {
+        with_document(document, |document| {
+            let servers = read_array(servers, count, |server| read_text(server))
+                .ok_or(MSSQL_SQLCMD_NULL_ARGUMENT)?
+                .into_iter()
+                .collect::<Option<Vec<String>>>()
+                .ok_or(MSSQL_SQLCMD_NULL_ARGUMENT)?;
+            document.add_server_list(servers);
+            Ok(())
+        })
+    }
+}
+
 /// The run end for a `MSSQL_SQLCMD_RUN_*` value; `None` for an unknown value.
 fn run_end_from(value: i32) -> Option<RunEnd> {
     match value {
@@ -814,6 +847,16 @@ pub const MSSQL_SQLCMD_AUTH_ENTRA_ACCESS_TOKEN: i32 = 3;
 /// requires it on an encrypted connection, and with Windows authentication
 /// (Kerberos off Windows) otherwise.
 pub const MSSQL_SQLCMD_AUTH_ENTRA_INTEGRATED: i32 = 4;
+/// A login method from outside the ones above, which today only a data source
+/// can give (`-D`, Linux and macOS: its `Authentication` keyword, e.g.
+/// `ActiveDirectoryMsi`). `authentication_name` is required (not null, not
+/// empty) and names the method; `authentication_source` and its name say where
+/// it came from. sqlcmd's driver logs in with it. diagnose reports the method
+/// by name, makes no login of its own, assumes nothing about `user` and
+/// `password` (they may be absent, and are ignored and never reported) and
+/// says in a limitation that it does not evaluate the method: the result of
+/// `driver_connect` is authoritative.
+pub const MSSQL_SQLCMD_AUTH_OTHER: i32 = 5;
 
 /// The `authentication` of a [`MssqlSqlcmdDiagnosticsRequest`], read once from
 /// its `MSSQL_SQLCMD_AUTH_*` value. Each use matches every kind, so a kind added
@@ -825,6 +868,7 @@ enum AuthKind {
     EntraPassword,
     EntraAccessToken,
     EntraIntegrated,
+    Other,
 }
 
 impl AuthKind {
@@ -837,6 +881,7 @@ impl AuthKind {
             MSSQL_SQLCMD_AUTH_ENTRA_PASSWORD => Self::EntraPassword,
             MSSQL_SQLCMD_AUTH_ENTRA_ACCESS_TOKEN => Self::EntraAccessToken,
             MSSQL_SQLCMD_AUTH_ENTRA_INTEGRATED => Self::EntraIntegrated,
+            MSSQL_SQLCMD_AUTH_OTHER => Self::Other,
             _ => return None,
         })
     }
@@ -845,7 +890,9 @@ impl AuthKind {
     fn needs_user(self) -> bool {
         match self {
             Self::SqlPassword | Self::EntraPassword => true,
-            Self::Integrated | Self::EntraAccessToken | Self::EntraIntegrated => false,
+            Self::Integrated | Self::EntraAccessToken | Self::EntraIntegrated | Self::Other => {
+                false
+            }
         }
     }
 
@@ -854,17 +901,19 @@ impl AuthKind {
     fn needs_password(self) -> bool {
         match self {
             Self::SqlPassword | Self::EntraPassword | Self::EntraAccessToken => true,
-            Self::Integrated | Self::EntraIntegrated => false,
+            Self::Integrated | Self::EntraIntegrated | Self::Other => false,
         }
     }
 
-    /// The option that selects this kind on sqlcmd's command line.
+    /// The option that selects this kind on sqlcmd's command line, or for
+    /// [`Self::Other`] the data source keyword that does.
     #[cfg(target_pointer_width = "64")]
     fn command_name(self) -> &'static str {
         match self {
             Self::SqlPassword => "-U",
             Self::Integrated => "-E",
             Self::EntraPassword | Self::EntraAccessToken | Self::EntraIntegrated => "-G",
+            Self::Other => "Authentication",
         }
     }
 }
@@ -1102,6 +1151,20 @@ pub struct MssqlSqlcmdDiagnosticsRequest {
     pub failover_partner_source_name: MssqlSqlcmdText,
     pub ip_address_preference_source_name: MssqlSqlcmdText,
     pub transparent_network_ip_resolution_source_name: MssqlSqlcmdText,
+    /// The method name for [`MSSQL_SQLCMD_AUTH_OTHER`], e.g.
+    /// `ActiveDirectoryMsi`; required (not null, not empty) with it, ignored
+    /// otherwise. The method's source is `authentication_source` and
+    /// `authentication_source_name`.
+    pub authentication_name: MssqlSqlcmdText,
+    /// Non-zero when the data source sets `ClientCertificate` (mutual TLS):
+    /// only that it is set, never its value, which can carry the private key's
+    /// password. Requires a data source that was found (`dsn_status`
+    /// [`MSSQL_SQLCMD_DSN_FOUND`] or [`MSSQL_SQLCMD_DSN_NO_SERVER`]), which is
+    /// its source. diagnose then makes no TLS handshake of its own (so
+    /// reports no certificate details or TLS timing and makes no login of its
+    /// own) and says so in a limitation: the result of `driver_connect` is
+    /// authoritative. 0 or 1; any other value is invalid.
+    pub client_certificate_set: i32,
 }
 
 /// Diagnoses the connection `request` describes, up to its depth, and renders
@@ -1174,6 +1237,11 @@ pub unsafe extern "C" fn mssql_sqlcmd_diagnostics_run(
     let Some(authentication) = AuthKind::from_c(request.authentication) else {
         return MSSQL_SQLCMD_INVALID_ARGUMENT;
     };
+    // SAFETY: the text follows the caller's guarantees.
+    let authentication_name = unsafe { read_optional_text(request.authentication_name) };
+    if authentication == AuthKind::Other && authentication_name.is_none() {
+        return MSSQL_SQLCMD_INVALID_ARGUMENT;
+    }
     let valid = matches!(
         request.encrypt,
         MSSQL_SQLCMD_ENCRYPT_OPTIONAL
@@ -1192,6 +1260,13 @@ pub unsafe extern "C" fn mssql_sqlcmd_diagnostics_run(
             .contains(&request.transparent_network_ip_resolution)
         && sources.into_iter().all(source_value_valid)
         && (MSSQL_SQLCMD_DSN_NONE..=MSSQL_SQLCMD_DSN_NO_SERVER).contains(&request.dsn_status)
+        && matches!(request.client_certificate_set, 0 | 1)
+        // A client certificate is a data source's setting.
+        && (request.client_certificate_set == 0
+            || matches!(
+                request.dsn_status,
+                MSSQL_SQLCMD_DSN_FOUND | MSSQL_SQLCMD_DSN_NO_SERVER
+            ))
         // Only a data source that was found supplies settings.
         && (matches!(
             request.dsn_status,
@@ -1373,6 +1448,7 @@ pub unsafe extern "C" fn mssql_sqlcmd_diagnostics_run(
             server,
             database: read_optional_text(request.database),
             authentication,
+            authentication_name: authentication_name.unwrap_or_default(),
             user: user.unwrap_or_default(),
             password: password.unwrap_or_default(),
             encrypt: request.encrypt,
@@ -1414,6 +1490,7 @@ pub unsafe extern "C" fn mssql_sqlcmd_diagnostics_run(
             failover_partner: read_optional_text(request.failover_partner),
             ip_address_preference: request.ip_address_preference,
             transparent_network_ip_resolution: request.transparent_network_ip_resolution,
+            client_certificate_set: request.client_certificate_set != 0,
         }
     };
 
@@ -1440,6 +1517,8 @@ struct DiagnosticsInput {
     server: String,
     database: Option<String>,
     authentication: AuthKind,
+    /// The method name of [`AuthKind::Other`]; empty for any other kind.
+    authentication_name: String,
     user: String,
     password: String,
     encrypt: i32,
@@ -1474,6 +1553,8 @@ struct DiagnosticsInput {
     ip_address_preference: i32,
     /// An `MSSQL_SQLCMD_TNIR_*` value.
     transparent_network_ip_resolution: i32,
+    /// The data source sets `ClientCertificate`.
+    client_certificate_set: bool,
 }
 
 /// The caller's context pointer, passed back to its callback as it is.
@@ -1612,6 +1693,9 @@ fn diagnose(input: DiagnosticsInput) -> Option<(String, i32)> {
                 file: input.password,
             },
             AuthKind::EntraIntegrated => Authentication::EntraIntegrated,
+            AuthKind::Other => Authentication::Other {
+                name: input.authentication_name,
+            },
         },
         encrypt: match input.encrypt {
             MSSQL_SQLCMD_ENCRYPT_OPTIONAL => Encrypt::Optional,
@@ -1665,6 +1749,7 @@ fn diagnose(input: DiagnosticsInput) -> Option<(String, i32)> {
             MSSQL_SQLCMD_TNIR_DISABLED => Some(false),
             _ => None,
         },
+        client_certificate_set: input.client_certificate_set,
     };
     let mut report = diagnostics::run(request);
     // An empty version would leave a dangling "; sqlcmd " on the Client line.
@@ -2180,6 +2265,128 @@ mod tests {
         assert_eq!(out_len, 0);
     }
 
+    /// The native caller's discovery: names in as UTF-16, one entry out; null
+    /// and zero-count lists, a null name, invalid UTF-16 and a failed
+    /// discovery.
+    #[test]
+    fn a_native_caller_adds_a_server_list() {
+        let document = mssql_sqlcmd_json_new();
+        let host = utf16("HOST1");
+        let instance = utf16("HOST2\\INST");
+        let unicode = utf16("Ünïcode \"😀\"");
+        let empty = utf16("");
+        let lone_surrogate = [0x0041, 0xD800, 0x0042];
+        let servers = [
+            text(&host),
+            text(&instance),
+            text(&host),
+            text(&unicode),
+            text(&empty),
+            text(&lone_surrogate),
+        ];
+        let with_null = [text(&host), NULL_TEXT];
+        // SAFETY: test pointers are valid for each call.
+        unsafe {
+            assert_eq!(
+                mssql_sqlcmd_json_add_server_list(document, std::ptr::null(), 3),
+                MSSQL_SQLCMD_NULL_ARGUMENT
+            );
+            assert_eq!(
+                mssql_sqlcmd_json_add_server_list(document, with_null.as_ptr(), 2),
+                MSSQL_SQLCMD_NULL_ARGUMENT,
+                "a name cannot be absent, and nothing is recorded"
+            );
+            assert_eq!(
+                mssql_sqlcmd_json_add_server_list(document, std::ptr::null(), 0),
+                MSSQL_SQLCMD_OK,
+                "an empty list may be null"
+            );
+            assert_eq!(
+                mssql_sqlcmd_json_add_server_list(document, servers.as_ptr(), 0),
+                MSSQL_SQLCMD_OK
+            );
+            assert_eq!(
+                mssql_sqlcmd_json_add_server_list(document, servers.as_ptr(), servers.len()),
+                MSSQL_SQLCMD_OK
+            );
+        }
+        let rendered = render(document, NO_CONNECTION);
+        // SAFETY: freed once.
+        unsafe { mssql_sqlcmd_json_free(document) };
+        let output =
+            serde_json::from_str::<serde_json::Value>(&rendered).unwrap()["output"].clone();
+        assert_eq!(
+            output,
+            serde_json::json!([
+                { "type": "serverList", "servers": [] },
+                { "type": "serverList", "servers": [] },
+                {
+                    "type": "serverList",
+                    "servers": [
+                        "HOST1", "HOST2\\INST", "HOST1", "Ünïcode \"😀\"", "", "A\u{FFFD}B"
+                    ]
+                }
+            ])
+        );
+        assert!(rendered.contains("\"server\": null"), "{rendered}");
+        assert!(rendered.contains("\"servers\": []"), "{rendered}");
+    }
+
+    /// A failed discovery is reported through errors alone, beside a document
+    /// that found servers.
+    #[test]
+    fn a_failed_discovery_is_errors_and_no_server_list() {
+        let (found, failed) = (mssql_sqlcmd_json_new(), mssql_sqlcmd_json_new());
+        let (host, instance) = (utf16("HOST1"), utf16("HOST2\\INST"));
+        let (source, reason) = (
+            utf16("Microsoft ODBC Driver 18 for SQL Server"),
+            utf16("Unable to browse for servers."),
+        );
+        let servers = [text(&host), text(&instance)];
+        // SAFETY: test pointers are valid for each call.
+        unsafe {
+            assert_eq!(
+                mssql_sqlcmd_json_add_server_list(found, servers.as_ptr(), 2),
+                MSSQL_SQLCMD_OK
+            );
+            assert_eq!(
+                mssql_sqlcmd_json_add_message(
+                    failed,
+                    &MssqlSqlcmdMessage {
+                        source: text(&source),
+                        ..message(1, &reason)
+                    }
+                ),
+                MSSQL_SQLCMD_OK
+            );
+        }
+        let found_json = render(found, NO_CONNECTION);
+        let failed_json = render_with(failed, NO_CONNECTION, 1, MSSQL_SQLCMD_RUN_FINISHED);
+        // SAFETY: each freed once.
+        unsafe {
+            mssql_sqlcmd_json_free(found);
+            mssql_sqlcmd_json_free(failed);
+        }
+        assert!(
+            found_json.contains(
+                "\"operationOutcome\": \"succeeded\",\n  \"exitCode\": 0,\n  \"output\": [\n    \
+                 {\n      \"type\": \"serverList\",\n      \"servers\": [\n        \"HOST1\",\n        \
+                 \"HOST2\\\\INST\"\n      ]\n    }\n  ]\n}\n"
+            ),
+            "{found_json}"
+        );
+        assert!(!failed_json.contains("serverList"), "{failed_json}");
+        assert!(
+            failed_json.contains(
+                "\"operationOutcome\": \"failed\",\n  \"exitCode\": 1,\n  \"output\": [\n    \
+                 {\n      \"type\": \"error\",\n      \
+                 \"source\": \"Microsoft ODBC Driver 18 for SQL Server\",\n      \
+                 \"text\": \"Unable to browse for servers.\"\n    }\n  ]\n}\n"
+            ),
+            "{failed_json}"
+        );
+    }
+
     #[test]
     fn null_arguments_are_reported_not_dereferenced() {
         let one = utf16("1");
@@ -2191,6 +2398,10 @@ mod tests {
             // before any other input is read.
             assert_eq!(
                 mssql_sqlcmd_json_add_row(std::ptr::null_mut(), row.as_ptr(), 1),
+                MSSQL_SQLCMD_NULL_ARGUMENT
+            );
+            assert_eq!(
+                mssql_sqlcmd_json_add_server_list(std::ptr::null_mut(), row.as_ptr(), 1),
                 MSSQL_SQLCMD_NULL_ARGUMENT
             );
             assert_eq!(
@@ -2504,6 +2715,8 @@ mod tests {
             failover_partner_source_name: NULL_TEXT,
             ip_address_preference_source_name: NULL_TEXT,
             transparent_network_ip_resolution_source_name: NULL_TEXT,
+            authentication_name: NULL_TEXT,
+            client_certificate_set: 0,
         }
     }
 
@@ -3101,6 +3314,70 @@ mod tests {
         );
     }
 
+    /// A login method a data source gave, and its client certificate, are
+    /// reported by name and as a fact with their limitations: the password
+    /// the caller also has (and a user) is never used or shown, and the
+    /// certificate has no value to show. Nothing is evaluated without the
+    /// driver's connection.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn diagnose_reports_a_login_method_and_a_client_certificate_a_data_source_gave() {
+        let (server, user, password) = (
+            utf16("tcp:127.0.0.1,1"),
+            utf16("marker-user-4f1c"),
+            utf16("marker-password-9d3a"),
+        );
+        let (dsn, method) = (utf16("Prod"), utf16("ActiveDirectoryMsi"));
+        let mut request = diagnostics_request(&server, &user, &password);
+        request.authentication = MSSQL_SQLCMD_AUTH_OTHER;
+        request.authentication_name = text(&method);
+        request.authentication_source = MSSQL_SQLCMD_SOURCE_DSN;
+        request.dsn = text(&dsn);
+        request.dsn_status = MSSQL_SQLCMD_DSN_FOUND;
+        request.client_certificate_set = 1;
+        request.depth = MSSQL_SQLCMD_DEPTH_CONNECTION_ATTEMPT;
+        let mut renderings = Vec::new();
+        for format in [MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_REPORT_JSON] {
+            let (status, rendered, _) = run_diagnostics(&request, format);
+            assert_eq!(status, MSSQL_SQLCMD_OK, "{rendered}");
+            for marker in ["marker-password-9d3a", "marker-user-4f1c"] {
+                assert!(!rendered.contains(marker), "{marker} in {rendered}");
+            }
+            for expected in [
+                "ActiveDirectoryMsi",
+                "The data source Prod sets Authentication=ActiveDirectoryMsi.",
+                "The data source Prod sets ClientCertificate. diagnose cannot present a client certificate",
+            ] {
+                assert!(rendered.contains(expected), "{expected}: {rendered}");
+            }
+            // The key is named, never a value.
+            assert!(!rendered.contains("ClientCertificate="), "{rendered}");
+            renderings.push(rendered);
+        }
+        let value: serde_json::Value = serde_json::from_str(&renderings[1]).unwrap();
+        assert_eq!(
+            value["checks"][0]["sources"]["authentication"],
+            serde_json::json!({ "source": "dsn", "name": "Prod" })
+        );
+        let limitations = value["limitations"].as_array().unwrap();
+        assert_eq!(limitations.len(), 2, "{limitations:?}");
+
+        // Without the client certificate only the method is reported, and
+        // below the connection attempt neither is.
+        request.client_certificate_set = 0;
+        let (_, rendered, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
+        let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(value["limitations"].as_array().unwrap().len(), 1);
+        request.depth = MSSQL_SQLCMD_DEPTH_CONNECTION_INPUT;
+        let (_, rendered, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
+        let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert!(
+            value
+                .get("limitations")
+                .is_none_or(|l| l.as_array().unwrap().is_empty())
+        );
+    }
+
     #[test]
     fn diagnostics_reject_bad_arguments_before_connecting() {
         let (server, user, password) = (utf16("tcp:127.0.0.1,1"), utf16("sa"), utf16("x"));
@@ -3110,8 +3387,32 @@ mod tests {
         bad.authentication = 7;
         cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_INVALID_ARGUMENT));
         let mut bad = diagnostics_request(&server, &user, &password);
-        bad.authentication = MSSQL_SQLCMD_AUTH_ENTRA_INTEGRATED + 1;
+        bad.authentication = MSSQL_SQLCMD_AUTH_OTHER + 1;
         cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_INVALID_ARGUMENT));
+        // A login method from outside the modeled ones needs its name.
+        let mut bad = diagnostics_request(&server, &user, &password);
+        bad.authentication = MSSQL_SQLCMD_AUTH_OTHER;
+        cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_INVALID_ARGUMENT));
+        let mut bad = diagnostics_request(&server, &user, &password);
+        bad.authentication = MSSQL_SQLCMD_AUTH_OTHER;
+        bad.authentication_name = text(&empty);
+        cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_INVALID_ARGUMENT));
+        // A client certificate is 0 or 1, and a data source's setting.
+        let dsn_name = utf16("Prod");
+        for flag in [-1, 2] {
+            let mut bad = diagnostics_request(&server, &user, &password);
+            bad.dsn = text(&dsn_name);
+            bad.dsn_status = MSSQL_SQLCMD_DSN_FOUND;
+            bad.client_certificate_set = flag;
+            cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_INVALID_ARGUMENT));
+        }
+        for dsn_status in [MSSQL_SQLCMD_DSN_NONE, MSSQL_SQLCMD_DSN_NOT_FOUND] {
+            let mut bad = diagnostics_request(&server, &user, &password);
+            bad.dsn = text(&dsn_name);
+            bad.dsn_status = dsn_status;
+            bad.client_certificate_set = 1;
+            cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_INVALID_ARGUMENT));
+        }
         // An Entra password login needs its user, as a SQL login does; an
         // access token needs its file.
         let mut bad = diagnostics_request(&server, &user, &password);
@@ -3384,6 +3685,7 @@ mod tests {
                 "MSSQL_SQLCMD_AUTH_ENTRA_INTEGRATED",
                 MSSQL_SQLCMD_AUTH_ENTRA_INTEGRATED,
             ),
+            ("MSSQL_SQLCMD_AUTH_OTHER", MSSQL_SQLCMD_AUTH_OTHER),
             (
                 "MSSQL_SQLCMD_ENCRYPT_OPTIONAL",
                 MSSQL_SQLCMD_ENCRYPT_OPTIONAL,
@@ -3561,6 +3863,8 @@ mod tests {
                     "failover_partner_source_name",
                     "ip_address_preference_source_name",
                     "transparent_network_ip_resolution_source_name",
+                    "authentication_name",
+                    "client_certificate_set",
                 ]));
             }
         }
