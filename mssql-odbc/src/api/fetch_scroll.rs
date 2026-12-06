@@ -26,7 +26,7 @@ use mssql_tds::datatypes::column_values::{
     ColumnValues, SqlDate, SqlDateTime, SqlDateTime2, SqlDateTimeOffset, SqlMoney,
     SqlSmallDateTime, SqlSmallMoney, SqlTime, SqlXml,
 };
-use mssql_tds::datatypes::decoder::{DECIMAL_STR_LEN, DecimalParts};
+use mssql_tds::datatypes::decoder::DecimalParts;
 use mssql_tds::datatypes::row_writer::RowWriter;
 use mssql_tds::datatypes::sql_json::SqlJson;
 use mssql_tds::datatypes::sql_string::{EncodingType, SqlString, get_encoding_type};
@@ -44,9 +44,9 @@ use crate::api::exec_common::{
     RowDelivery, is_continued_statement_error, release_busy_if_row_exhausted,
 };
 use crate::api::get_data::{
-    TextError, column_value_to_bytes, column_value_to_text, convert_typed_c,
-    converted_narrow_indicator, decode_narrow_into_pending, hex_buffer_elements,
-    split_sub_one_leading_zero, utf16le_chunk_to_utf8, widen_into_pending,
+    TextError, bytes_to_hex, column_value_to_bytes, column_value_to_text, convert_typed_c,
+    converted_narrow_indicator, copy_hex_with_nul, decode_narrow_into_pending, hex_buffer_elements,
+    render_short_text, utf16le_chunk_to_utf8, widen_into_pending,
 };
 use crate::api::odbc_types::{
     SQL_BIND_BY_COLUMN, SQL_C_BINARY, SQL_C_BIT, SQL_C_CHAR, SQL_C_DEFAULT, SQL_C_DOUBLE,
@@ -61,8 +61,8 @@ use crate::api::odbc_types::{
 };
 use crate::api::type_rules::resolve_default_c_type;
 use crate::api::util::{
-    copy_cp1252_with_nul, copy_utf16le_with_nul, copy_with_nul, is_cp1252, is_surrogate_pair,
-    write_if_some,
+    StackText, copy_cp1252_with_nul, copy_utf16_with_nul, copy_utf16le_with_nul, copy_with_nul,
+    is_cp1252, is_surrogate_pair, utf16_len, write_if_some,
 };
 use crate::conversion::datetime::DateTimeParts;
 use crate::conversion::error::{ConvError, ConvOk};
@@ -572,40 +572,6 @@ impl<'a> BoundRowWriter<'a> {
         };
         self.outcome = self.outcome.merge(delivered);
     }
-
-    /// Renders a `decimal` / `numeric` bound as `SQL_C_CHAR` through a stack
-    /// buffer. The per-row `String` the general conversion allocates is the hot
-    /// path's only heap traffic for such a column; any other target, or text
-    /// that does not fit whole, takes the general path.
-    fn write_decimal_parts(
-        &mut self,
-        col: usize,
-        val: DecimalParts,
-        wrap: fn(DecimalParts) -> ColumnValues,
-    ) {
-        let Some(binding) = self.take_binding(col) else {
-            return;
-        };
-        let direct = if binding.target_type == SQL_C_CHAR
-            && self.text_output.encoding.is_ascii_compatible()
-        {
-            unsafe {
-                try_deliver_bound_decimal_char(binding, self.row_index, self.bind_offset, &val)
-            }
-        } else {
-            None
-        };
-        let delivered = direct.unwrap_or_else(|| unsafe {
-            deliver_bound(
-                binding,
-                self.row_index,
-                self.bind_offset,
-                &wrap(val),
-                self.text_output,
-            )
-        });
-        self.outcome = self.outcome.merge(delivered);
-    }
 }
 
 impl RowWriter for BoundRowWriter<'_> {
@@ -667,16 +633,27 @@ impl RowWriter for BoundRowWriter<'_> {
         self.outcome = self.outcome.merge(delivered);
     }
 
-    /// Copies wire bytes straight into a `SQL_C_BINARY` slot; other targets take
-    /// the general conversion path.
+    /// Copies wire bytes straight into a `SQL_C_BINARY` slot, or renders them as
+    /// hex into a character slot; other targets take the general conversion
+    /// path.
     fn write_bytes(&mut self, col: usize, bytes: Cow<'_, [u8]>) {
         let Some(binding) = self.take_binding(col) else {
             return;
         };
-        let delivered = if binding.target_type == SQL_C_BINARY {
-            unsafe { deliver_bound_binary(binding, self.row_index, self.bind_offset, &bytes) }
-        } else {
-            unsafe {
+        let delivered = match binding.target_type {
+            SQL_C_BINARY => unsafe {
+                deliver_bound_binary(binding, self.row_index, self.bind_offset, &bytes)
+            },
+            SQL_C_CHAR | SQL_C_WCHAR => unsafe {
+                deliver_bound_hex(
+                    binding,
+                    self.row_index,
+                    self.bind_offset,
+                    &bytes,
+                    self.text_output,
+                )
+            },
+            _ => unsafe {
                 deliver_bound(
                     binding,
                     self.row_index,
@@ -684,19 +661,19 @@ impl RowWriter for BoundRowWriter<'_> {
                     &ColumnValues::Bytes(bytes.into_owned()),
                     self.text_output,
                 )
-            }
+            },
         };
         self.outcome = self.outcome.merge(delivered);
     }
 
-    /// Delivers a decoded `decimal`; see [`BoundRowWriter::write_decimal_parts`].
+    /// Delivers a decoded `decimal` through the established conversion path.
     fn write_decimal(&mut self, col: usize, val: DecimalParts) {
-        self.write_decimal_parts(col, val, ColumnValues::Decimal);
+        self.write_value(col, ColumnValues::Decimal(val));
     }
 
-    /// Delivers a decoded `numeric`; see [`BoundRowWriter::write_decimal_parts`].
+    /// Delivers a decoded `numeric` through the established conversion path.
     fn write_numeric(&mut self, col: usize, val: DecimalParts) {
-        self.write_decimal_parts(col, val, ColumnValues::Numeric);
+        self.write_value(col, ColumnValues::Numeric(val));
     }
 
     /// Writes a `date` directly into `SQL_DATE_STRUCT` when requested.
@@ -2998,42 +2975,52 @@ unsafe fn deliver_bound(
         };
     }
 
-    let text = match column_value_to_text(value) {
-        Ok(t) => t,
-        Err(TextError::Malformed) => return RowOutcome::Error(RowIssue::InvalidCharacter),
-        Err(TextError::Unsupported) => return RowOutcome::Error(RowIssue::Unsupported),
+    if let ColumnValues::Bytes(bytes) = value {
+        return unsafe {
+            write_hex_slot(
+                slot,
+                stride,
+                indicator,
+                octet_length,
+                binding.target_type,
+                bytes,
+                text_output,
+            )
+        };
+    }
+
+    let mut short_text = StackText::new();
+    let rendered;
+    let text = match render_short_text(value, &mut short_text) {
+        Some(text) => text,
+        None => {
+            rendered = match column_value_to_text(value) {
+                Ok(t) => t,
+                Err(TextError::Malformed) => return RowOutcome::Error(RowIssue::InvalidCharacter),
+                Err(TextError::Unsupported) => return RowOutcome::Error(RowIssue::Unsupported),
+            };
+            rendered.as_str()
+        }
     };
     unsafe { clear_stale_null_indicator(indicator, octet_length) };
 
     let buf_elements = char_buf_elements(binding.target_type, stride);
-    let buf_elements = if matches!(value, ColumnValues::Bytes(_)) {
-        if binding.target_type == SQL_C_CHAR && !text_output.encoding.is_ascii_compatible() {
-            let width = match client_hex_pair_width(text_output) {
-                Ok(width) => width,
-                Err(diag) => return typed_conv_outcome(Err(diag)),
-            };
-            if buf_elements == 0 {
-                0
-            } else {
-                whole_pair_capacity(buf_elements - 1, width) + 1
-            }
-        } else {
-            hex_buffer_elements(buf_elements)
-        }
-    } else {
-        buf_elements
-    };
     if binding.target_type == SQL_C_WCHAR {
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        unsafe { write_if_some(octet_length, (utf16.len() * 2) as SqlLen) };
-        let truncated = unsafe { copy_with_nul(slot as *mut SqlWChar, buf_elements, &utf16) };
-        if truncated || (slot.is_null() && !utf16.is_empty()) {
+        let units = utf16_len(text);
+        unsafe {
+            write_if_some(
+                octet_length,
+                SqlLen::try_from(units.saturating_mul(2)).unwrap_or(SqlLen::MAX),
+            )
+        };
+        let truncated = unsafe { copy_utf16_with_nul(slot.cast(), buf_elements, text) };
+        if truncated || (slot.is_null() && units != 0) {
             return RowOutcome::Info(RowIssue::StringTruncated);
         }
     } else {
         if !text_output.can_copy_utf8(text.as_bytes()) {
             return unsafe {
-                deliver_client_text(slot, octet_length, buf_elements, &text, text_output)
+                deliver_client_text(slot, octet_length, buf_elements, text, text_output)
             };
         }
         let bytes = text.as_bytes();
@@ -3119,44 +3106,96 @@ unsafe fn deliver_bound_binary(
     unsafe { write_binary_slot(slot, stride, indicator, octet_length, bytes) }
 }
 
-/// [`deliver_bound`] for a `decimal` / `numeric` bound as `SQL_C_CHAR` in an
-/// ASCII-compatible client encoding, rendered through a stack buffer.
-///
-/// Returns `None`, writing nothing, when there is no data buffer or the text
-/// and its terminator do not fit, so truncation keeps the general path's
-/// reporting.
+/// [`deliver_bound`] for binary read as character data, rendered as hex
+/// straight from the borrowed wire bytes.
 ///
 /// # Safety
 /// The [`deliver_bound`] contract.
-unsafe fn try_deliver_bound_decimal_char(
+unsafe fn deliver_bound_hex(
     binding: &ColumnBinding,
     row_index: usize,
     bind_offset: usize,
-    parts: &DecimalParts,
-) -> Option<RowOutcome> {
+    bytes: &[u8],
+    text_output: TextOutput,
+) -> RowOutcome {
     let stride = element_stride(binding.target_type, binding.buffer_length);
-    let mut formatted = [0_u8; DECIMAL_STR_LEN];
-    let (prefix, rest) = split_sub_one_leading_zero(parts.format_into(&mut formatted).as_bytes());
-    let len = prefix.len() + rest.len();
-    let slot = unsafe { bound_slot(binding, row_index, bind_offset, stride) };
-    if slot.is_null() || len >= char_buf_elements(binding.target_type, stride) {
-        return None;
-    }
     let indicator = unsafe { displaced_len_ptr(binding.strlen_or_ind_ptr, bind_offset, row_index) };
     let octet_length =
         unsafe { displaced_len_ptr(binding.octet_length_ptr, bind_offset, row_index) };
-    // SAFETY: `slot` is non-null and, per the `deliver_bound` contract, writable
-    // for `stride` bytes; `len < stride` leaves room for the terminator. The
-    // rendered text lives on this stack frame, so it overlaps nothing the
-    // application owns, and both length pointers are null or writable.
+    let slot = unsafe { bound_slot(binding, row_index, bind_offset, stride) };
     unsafe {
-        clear_stale_null_indicator(indicator, octet_length);
-        write_if_some(octet_length, SqlLen::try_from(len).unwrap_or(SqlLen::MAX));
-        std::ptr::copy_nonoverlapping(prefix.as_ptr(), slot, prefix.len());
-        std::ptr::copy_nonoverlapping(rest.as_ptr(), slot.add(prefix.len()), rest.len());
-        slot.add(len).write(0);
+        write_hex_slot(
+            slot,
+            stride,
+            indicator,
+            octet_length,
+            binding.target_type,
+            bytes,
+            text_output,
+        )
     }
-    Some(RowOutcome::Success)
+}
+
+/// Writes binary bytes into a `SQL_C_CHAR` or `SQL_C_WCHAR` slot as upper-case
+/// hex, two characters per byte, truncated to whole pairs. The hex is written
+/// directly rather than built as a `String`, except for a client code page
+/// that is not ASCII-compatible, which still encodes through one.
+///
+/// # Safety
+/// `slot` must be null or writable for `stride` bytes and must not overlap
+/// `bytes`; `indicator` and `octet_length` must each be null or writable for
+/// one `SqlLen`.
+unsafe fn write_hex_slot(
+    slot: *mut u8,
+    stride: usize,
+    indicator: *mut SqlLen,
+    octet_length: *mut SqlLen,
+    target_type: SqlSmallInt,
+    bytes: &[u8],
+    text_output: TextOutput,
+) -> RowOutcome {
+    unsafe { clear_stale_null_indicator(indicator, octet_length) };
+    let buf_elements = char_buf_elements(target_type, stride);
+    if target_type == SQL_C_CHAR && !text_output.encoding.is_ascii_compatible() {
+        let width = match client_hex_pair_width(text_output) {
+            Ok(width) => width,
+            Err(diag) => return typed_conv_outcome(Err(diag)),
+        };
+        let buf_elements = if buf_elements == 0 {
+            0
+        } else {
+            whole_pair_capacity(buf_elements - 1, width) + 1
+        };
+        return unsafe {
+            deliver_client_text(
+                slot,
+                octet_length,
+                buf_elements,
+                &bytes_to_hex(bytes),
+                text_output,
+            )
+        };
+    }
+    let buf_elements = hex_buffer_elements(buf_elements);
+    let chars = bytes.len().saturating_mul(2);
+    let wide = target_type == SQL_C_WCHAR;
+    let octets = if wide { chars.saturating_mul(2) } else { chars };
+    unsafe {
+        write_if_some(
+            octet_length,
+            SqlLen::try_from(octets).unwrap_or(SqlLen::MAX),
+        )
+    };
+    let truncated = if wide {
+        unsafe { copy_hex_with_nul(slot.cast::<SqlWChar>(), buf_elements, bytes) }
+    } else {
+        unsafe { copy_hex_with_nul(slot, buf_elements, bytes) }
+    };
+    if truncated || (slot.is_null() && chars != 0) {
+        RowOutcome::Info(RowIssue::StringTruncated)
+    } else {
+        RowOutcome::Success
+    }
 }
 
 fn typed_conv_outcome(converted: Result<ConvOk, ConvError>) -> RowOutcome {
@@ -3242,6 +3281,7 @@ mod tests {
     use crate::handles::stmt::STMT_STATE_CURSOR_OPEN;
     use crate::test_support::TestHandles;
     use crate::test_support::assert_last_diag;
+    use crate::test_support::{count_allocations, short_text_sample_values};
     use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
     use mssql_tds::test_client_support::{
         col_metadata_empty, done_no_more, done_select_no_more, int_columns, mixed_lob_columns,
@@ -8258,40 +8298,69 @@ mod tests {
         })
     }
 
-    /// The row writer renders a bound `SQL_C_CHAR` decimal through a stack
-    /// buffer instead of the general path's per-row `String`. Both must leave
-    /// identical bytes, lengths and outcomes, including msodbcsql's sub-one form
-    /// and a value one byte too long for its terminator, which falls back.
+    /// What delivering the ASCII `text` as `target` to row [`ROW`] must leave,
+    /// written independently of the delivery code: `copy_with_nul` semantics
+    /// into `buf_elements` of the `buffer_length`-byte slot, the indicator
+    /// cleared, and the octet length counting all of the text.
+    fn expected_text_delivery(
+        target: SqlSmallInt,
+        buffer_length: usize,
+        buf_elements: usize,
+        text: &str,
+    ) -> Delivered {
+        let unit = if target == SQL_C_WCHAR { 2 } else { 1 };
+        let mut expected = deliver_into(target, buffer_length, |_| RowOutcome::Success);
+        let copied = text.len().min(buf_elements.saturating_sub(1));
+        if buf_elements > 0 {
+            let slot = OFFSET + ROW * buffer_length;
+            for (index, byte) in text.bytes().take(copied).chain([0]).enumerate() {
+                let at = slot + index * unit;
+                expected.data[at..at + unit]
+                    .copy_from_slice(&u16::from(byte).to_le_bytes()[..unit]);
+            }
+        }
+        let at = OFFSET + ROW * size_of::<SqlLen>();
+        expected.indicators[at..at + size_of::<SqlLen>()].copy_from_slice(&0_isize.to_le_bytes());
+        expected.lengths[at..at + size_of::<SqlLen>()]
+            .copy_from_slice(&((text.len() * unit) as SqlLen).to_le_bytes());
+        if copied < text.len() {
+            expected.outcome = RowOutcome::Info(RowIssue::StringTruncated);
+        }
+        expected
+    }
+
+    /// Bound character delivery renders the short column types into a stack
+    /// buffer and widens them straight into the slot. Every byte, length and
+    /// outcome must be what copying `column_value_to_text`'s text leaves,
+    /// narrow or wide, at each buffer size around the text's length.
     #[test]
-    fn bound_decimal_char_matches_the_general_conversion() {
-        for (text, precision, scale) in [
-            ("0.4500", 18, 4),
-            ("-0.1250", 18, 4),
-            ("42.0000", 18, 4),
-            ("-12345678901234567890.12", 38, 2),
-            ("0", 10, 0),
-        ] {
-            let parts = DecimalParts::from_string(text, precision, scale).unwrap();
-            for numeric in [false, true] {
-                let value = if numeric {
-                    ColumnValues::Numeric(parts)
-                } else {
-                    ColumnValues::Decimal(parts)
-                };
-                for buffer_length in [0, 1, 5, 6, 7, 8, 48] {
-                    let direct = deliver_via_writer(SQL_C_CHAR, buffer_length, |writer| {
-                        if numeric {
-                            writer.write_numeric(0, parts);
-                        } else {
-                            writer.write_decimal(0, parts);
-                        }
-                    });
-                    let general = deliver_via_general_path(SQL_C_CHAR, buffer_length, &value);
-                    assert_eq!(direct, general, "{text} into {buffer_length} bytes");
+    fn bound_short_text_matches_column_value_to_text() {
+        let mut checked = 0;
+        for value in short_text_sample_values() {
+            let Ok(text) = column_value_to_text(&value) else {
+                continue;
+            };
+            for target in [SQL_C_CHAR, SQL_C_WCHAR] {
+                let unit = if target == SQL_C_WCHAR { 2 } else { 1 };
+                for capacity in [0, 1, 2, text.len() - 1, text.len(), text.len() + 1] {
+                    assert_eq!(
+                        deliver_via_general_path(target, capacity * unit, &value),
+                        expected_text_delivery(target, capacity * unit, capacity, &text),
+                        "{value:?} as {target} into {capacity}"
+                    );
+                    checked += 1;
                 }
             }
         }
+        // 60 samples with a text rendering, 2 targets, 6 sizes.
+        assert_eq!(
+            checked,
+            60 * 2 * 6,
+            "every renderable sample value was checked"
+        );
 
+        // msodbcsql's sub-one form, through the row writer: whole, one byte
+        // short of the terminator, and wide.
         let negative = DecimalParts::from_string("-0.1250", 18, 4).unwrap();
         let fits = deliver_via_writer(SQL_C_CHAR, 8, |w| w.write_decimal(0, negative));
         assert_eq!(fits.outcome, RowOutcome::Success);
@@ -8299,6 +8368,99 @@ mod tests {
         let short = deliver_via_writer(SQL_C_CHAR, 6, |w| w.write_decimal(0, negative));
         assert_eq!(short.outcome, RowOutcome::Info(RowIssue::StringTruncated));
         assert_eq!(short.row(6), (&b"-.125\0"[..], 0, 6));
+        assert_eq!(
+            deliver_via_writer(SQL_C_WCHAR, 16, |w| w.write_numeric(0, negative)),
+            expected_text_delivery(SQL_C_WCHAR, 16, 8, "-.1250")
+        );
+    }
+
+    /// Binary read as character data is written as hex straight from the
+    /// bytes, borrowed through the row writer or from a materialized value. Both
+    /// must match `bytes_to_hex`'s text cut to whole pairs, narrow or wide.
+    #[test]
+    fn bound_hex_matches_bytes_to_hex() {
+        let bytes = [0x00_u8, 0x1F, 0xA0, 0xFF];
+        let hex = bytes_to_hex(&bytes);
+        assert_eq!(hex, "001FA0FF");
+        let value = ColumnValues::Bytes(bytes.to_vec());
+        for target in [SQL_C_CHAR, SQL_C_WCHAR] {
+            let unit = if target == SQL_C_WCHAR { 2 } else { 1 };
+            for capacity in 0..=hex.len() + 2 {
+                let buffer_length = capacity * unit;
+                let expected = expected_text_delivery(
+                    target,
+                    buffer_length,
+                    hex_buffer_elements(capacity),
+                    &hex,
+                );
+                assert_eq!(
+                    deliver_via_writer(target, buffer_length, |w| {
+                        w.write_bytes(0, Cow::Borrowed(&bytes))
+                    }),
+                    expected,
+                    "borrowed as {target} into {capacity}"
+                );
+                assert_eq!(
+                    deliver_via_general_path(target, buffer_length, &value),
+                    expected,
+                    "materialized as {target} into {capacity}"
+                );
+            }
+        }
+    }
+
+    /// A heap allocation per row on this path once tipped the Windows heap into
+    /// rebuilding a subsegment on every row, doubling bound fetch time as soon
+    /// as a second thread shared the heap. Bound character delivery of the
+    /// short types, and of binary as hex, must stay off the heap.
+    #[test]
+    fn bound_short_text_and_hex_do_not_allocate() {
+        let mut checked = 0;
+        for value in short_text_sample_values() {
+            if render_short_text(&value, &mut StackText::new()).is_none() {
+                continue;
+            }
+            for target in [SQL_C_CHAR, SQL_C_WCHAR] {
+                for text_output in [TextOutput::UTF8, client_output(1252, true)] {
+                    for buffer_length in [4, 128] {
+                        let mut buf = [0_u8; 128];
+                        let mut indicator: SqlLen = 0;
+                        let bound = binding(
+                            1,
+                            target,
+                            buf.as_mut_ptr().cast(),
+                            buffer_length,
+                            &mut indicator,
+                        );
+                        let (_, allocations) = count_allocations(|| unsafe {
+                            deliver_bound(&bound, 0, 0, &value, text_output)
+                        });
+                        assert_eq!(allocations, 0, "{value:?} as {target} in {buffer_length}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        // 57 samples render on the stack; 2 targets, 2 encodings, 2 sizes.
+        assert_eq!(checked, 57 * 8, "every short sample value was checked");
+
+        let bytes = [0xAB_u8; 64];
+        for target in [SQL_C_CHAR, SQL_C_WCHAR] {
+            let mut buf = [0_u8; 512];
+            let mut indicator: SqlLen = 0;
+            let bindings = [binding(
+                1,
+                target,
+                buf.as_mut_ptr().cast(),
+                512,
+                &mut indicator,
+            )];
+            let mut writer = BoundRowWriter::new(&bindings, 0, 0, TextOutput::UTF8);
+            let ((), allocations) =
+                count_allocations(|| writer.write_bytes(0, Cow::Borrowed(&bytes)));
+            assert_eq!(allocations, 0, "hex as {target}");
+            assert_eq!(writer.outcome, RowOutcome::Success);
+        }
     }
 
     /// Bound `SQL_C_BINARY` copies straight from the wire bytes; it must match

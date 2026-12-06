@@ -19,6 +19,10 @@ pub mod fuzz_support;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: test_support::CountingAllocator = test_support::CountingAllocator;
+
 pub(crate) use tracing_init::init_tracing;
 
 /// Initializes tracing and wraps an FFI entry-point body in `catch_unwind` so

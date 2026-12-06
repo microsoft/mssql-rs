@@ -186,17 +186,31 @@ pub(crate) unsafe fn copy_with_nul<T: Copy + Default>(
 /// # Safety
 /// - `dst`, if non-null, must be writable for `buf_len` `SqlWChar`s.
 pub(crate) unsafe fn copy_utf16_with_nul(dst: *mut SqlWChar, buf_len: usize, src: &str) -> bool {
+    unsafe { copy_utf16_from_with_nul(dst, buf_len, src, 0) }
+}
+
+/// [`copy_utf16_with_nul`] from the `skip`-th UTF-16 unit of `src`, so a
+/// chunked read resumes mid-text without collecting the text into a `Vec`.
+///
+/// # Safety
+/// - `dst`, if non-null, must be writable for `buf_len` `SqlWChar`s.
+pub(crate) unsafe fn copy_utf16_from_with_nul(
+    dst: *mut SqlWChar,
+    buf_len: usize,
+    src: &str,
+    skip: usize,
+) -> bool {
     if dst.is_null() {
         return false;
     }
 
-    let src_len = src.encode_utf16().count();
+    let src_len = utf16_len(src).saturating_sub(skip);
     if buf_len == 0 {
         return src_len != 0;
     }
 
     let copy_len = src_len.min(buf_len - 1);
-    for (index, unit) in src.encode_utf16().take(copy_len).enumerate() {
+    for (index, unit) in src.encode_utf16().skip(skip).take(copy_len).enumerate() {
         // SAFETY: `dst` is non-null and writable for `buf_len` units per the
         // contract, and `index < copy_len <= buf_len - 1`.
         unsafe { dst.add(index).write_unaligned(unit) };
@@ -205,6 +219,71 @@ pub(crate) unsafe fn copy_utf16_with_nul(dst: *mut SqlWChar, buf_len: usize, src
     // within the buffer even when the value was truncated.
     unsafe { dst.add(copy_len).write_unaligned(0) };
     copy_len < src_len
+}
+
+/// Length of `text` in UTF-16 code units.
+pub(crate) fn utf16_len(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    }
+}
+
+/// Bytes a [`StackText`] holds: room for any `decimal`, `money`, GUID,
+/// date/time or integer text, and for every `float` short of a huge exponent.
+pub(crate) const STACK_TEXT_CAPACITY: usize = 64;
+
+/// A [`std::fmt::Write`] sink on the stack, for the character forms that are
+/// short enough to render without a heap allocation. A write past its capacity
+/// fails, so text that does not fit is never silently cut: the caller renders
+/// it through a `String` instead.
+pub(crate) struct StackText {
+    buf: [u8; STACK_TEXT_CAPACITY],
+    len: usize,
+}
+
+impl StackText {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: [0; STACK_TEXT_CAPACITY],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        // Only whole `&str`s are ever written, so the prefix is valid UTF-8.
+        std::str::from_utf8(self.buf.get(..self.len).unwrap_or_default()).unwrap_or_default()
+    }
+
+    /// Removes the zero before the decimal point of a value below one, as
+    /// [`split_sub_one_leading_zero`](crate::api::get_data::split_sub_one_leading_zero)
+    /// describes: `0.5000` becomes `.5000`, `-0.0001` becomes `-.0001`.
+    pub(crate) fn strip_sub_one_leading_zero(&mut self) {
+        let text = self.buf.get(..self.len).unwrap_or_default();
+        let (prefix, _) = crate::api::get_data::split_sub_one_leading_zero(text);
+        // The prefix is `.` or `-.`; the zero it replaces sits just before the point.
+        if let Some(zero) = prefix.len().checked_sub(1) {
+            self.buf.copy_within(zero + 1..self.len, zero);
+            self.len -= 1;
+        }
+    }
+}
+
+impl std::fmt::Write for StackText {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self
+            .len
+            .checked_add(s.len())
+            .filter(|&end| end <= STACK_TEXT_CAPACITY)
+            .ok_or(std::fmt::Error)?;
+        self.buf
+            .get_mut(self.len..end)
+            .ok_or(std::fmt::Error)?
+            .copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
 }
 
 /// Read a UTF-16 string from a raw pointer and an explicit or NUL-terminated length.

@@ -248,6 +248,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   from for the life of the process; a rotated secret creates a new cache entry
   rather than replacing the old one.
 
+- `mssql-odbc`: integer, float, `bit`, `decimal`, `money`, GUID and date/time
+  values read as character data, through bound columns or `SQLGetData`, and
+  binary bound to a binary or character buffer, are delivered without a heap
+  allocation per value. On Windows that per-row allocation could make the heap
+  re-initialize memory on every row once another thread shared it, roughly
+  doubling bound fetch time with MARS on.
+
 ### Removed
 
 - `mssql-tds`: the public `connection::odbc_authentication_transformer`,

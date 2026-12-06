@@ -9,7 +9,15 @@
 //! child-before-parent, matching the order `SQLFreeHandle` requires (a parent
 //! free `debug_assert!`s its child list is empty).
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::ffi::c_void;
+
+use mssql_tds::datatypes::column_values::{
+    ColumnValues, SqlDate, SqlDateTime, SqlDateTime2, SqlDateTimeOffset, SqlMoney,
+    SqlSmallDateTime, SqlSmallMoney, SqlTime,
+};
+use mssql_tds::datatypes::decoder::DecimalParts;
 
 use crate::api::alloc_handle::sql_alloc_handle;
 use crate::api::free_handle::sql_free_handle;
@@ -57,6 +65,177 @@ impl SplitMix64 {
     pub(crate) fn below(&mut self, bound: usize) -> usize {
         (self.next() % bound as u64) as usize
     }
+}
+
+/// The unit-test binary's global allocator: [`System`], counting this thread's
+/// allocations while [`count_allocations`] runs, so a test can pin that a hot
+/// path stays off the heap.
+pub(crate) struct CountingAllocator;
+
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn note_allocation() {
+    // `try_with`: a thread-local destructor can allocate after these are gone.
+    let _ = COUNTING.try_with(|counting| {
+        if counting.get() {
+            let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        }
+    });
+}
+
+// SAFETY: every call is forwarded to `System` unchanged; counting only touches
+// const-initialized thread-local `Cell`s, which never allocate.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        note_allocation();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        note_allocation();
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        note_allocation();
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+/// Runs `f`, returning its result and the heap allocations it made on this
+/// thread.
+pub(crate) fn count_allocations<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    ALLOCATIONS.with(|count| count.set(0));
+    COUNTING.with(|counting| counting.set(true));
+    let result = f();
+    COUNTING.with(|counting| counting.set(false));
+    (result, ALLOCATIONS.with(Cell::get))
+}
+
+/// A value of every column type `get_data::render_short_text` serves, at the
+/// edges of its text: extreme integers, sub-one and 38-digit decimals and
+/// money, special floats and floats too long to render on the stack, every
+/// temporal type, and a `datetime` with no text rendering at all.
+pub(crate) fn short_text_sample_values() -> Vec<ColumnValues> {
+    let money = |scaled: i64| {
+        ColumnValues::Money(SqlMoney {
+            lsb_part: scaled as i32,
+            msb_part: (scaled >> 32) as i32,
+        })
+    };
+    let time = |ticks: u64, scale: u8| SqlTime {
+        time_nanoseconds: ticks,
+        scale,
+    };
+    // SELECT CAST('2023-01-01 12:34:56.1234567 +05:30' AS datetimeoffset(7)),
+    // stored as UTC 07:04:56.1234567 on 2023-01-01.
+    let utc_ticks = (7 * 3600 + 4 * 60 + 56) * 10_000_000 + 1_234_567;
+    let mut values = vec![
+        ColumnValues::TinyInt(0),
+        ColumnValues::TinyInt(u8::MAX),
+        ColumnValues::SmallInt(i16::MIN),
+        ColumnValues::SmallInt(i16::MAX),
+        ColumnValues::Int(i32::MIN),
+        ColumnValues::Int(7),
+        ColumnValues::Int(i32::MAX),
+        ColumnValues::BigInt(i64::MIN),
+        ColumnValues::BigInt(i64::MAX),
+        ColumnValues::Bit(false),
+        ColumnValues::Bit(true),
+        ColumnValues::Uuid(uuid::Uuid::from_u128(
+            0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+        )),
+        money(0),
+        money(5_000),
+        money(-1),
+        money(123_456_789),
+        money(i64::MIN),
+        money(i64::MAX),
+        ColumnValues::SmallMoney(SqlSmallMoney { int_val: 0 }),
+        ColumnValues::SmallMoney(SqlSmallMoney { int_val: -1 }),
+        ColumnValues::SmallMoney(SqlSmallMoney { int_val: i32::MIN }),
+        ColumnValues::SmallMoney(SqlSmallMoney { int_val: i32::MAX }),
+        ColumnValues::Date(SqlDate::create(738_685).unwrap()),
+        ColumnValues::Time(time(0, 0)),
+        ColumnValues::Time(time(863_999_999_999, 7)),
+        ColumnValues::DateTime2(SqlDateTime2 {
+            days: 738_685,
+            time: time(12 * 3600 * 10_000_000 + 1_000_000, 3),
+        }),
+        ColumnValues::DateTimeOffset(SqlDateTimeOffset {
+            datetime2: SqlDateTime2 {
+                days: 738_520,
+                time: time(utc_ticks, 7),
+            },
+            offset: 330,
+        }),
+        ColumnValues::DateTimeOffset(SqlDateTimeOffset {
+            datetime2: SqlDateTime2 {
+                days: 730_178,
+                time: time(0, 7),
+            },
+            offset: -330,
+        }),
+        ColumnValues::DateTime(SqlDateTime {
+            days: 45_090,
+            time: 12 * 3600 * 300 + 1,
+        }),
+        ColumnValues::SmallDateTime(SqlSmallDateTime {
+            days: 45_090,
+            time: 12 * 60,
+        }),
+        // A time past midnight: `datetime` has no text rendering for it.
+        ColumnValues::DateTime(SqlDateTime {
+            days: 45_090,
+            time: 24 * 60 * 60 * 300,
+        }),
+    ];
+    for (text, precision, scale) in [
+        ("0.4500", 18, 4),
+        ("-0.1250", 18, 4),
+        ("42.0000", 18, 4),
+        ("0", 10, 0),
+        ("-12345678901234567890.12", 38, 2),
+        ("99999999999999999999999999999999999999", 38, 0),
+        ("-0.99999999999999999999999999999999999999", 38, 38),
+    ] {
+        let parts = DecimalParts::from_string(text, precision, scale).unwrap();
+        values.push(ColumnValues::Decimal(parts));
+        values.push(ColumnValues::Numeric(parts));
+    }
+    for x in [
+        0.0,
+        -0.0,
+        0.5,
+        1.5e-5,
+        f32::MAX,
+        f32::MIN_POSITIVE,
+        f32::NAN,
+        f32::NEG_INFINITY,
+    ] {
+        values.push(ColumnValues::Real(x));
+    }
+    // The last three render hundreds of digits: longer than a stack buffer.
+    for x in [
+        0.1,
+        -2.5,
+        1e16,
+        1e-7,
+        f64::INFINITY,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        5e-324,
+    ] {
+        values.push(ColumnValues::Float(x));
+    }
+    values
 }
 
 /// Rebuild an ODBC connection string from a template, expanding the credential

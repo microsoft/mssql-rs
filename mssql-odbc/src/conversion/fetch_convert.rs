@@ -19,6 +19,8 @@
 //! [`ConvError::NotHandledHere`] so callers can fall back to their existing paths
 //! (e.g. the character conversion in `get_data`).
 
+use std::fmt::Write as _;
+
 use crate::api::odbc_types::{
     SQL_C_BIT, SQL_C_DATE, SQL_C_DOUBLE, SQL_C_FLOAT, SQL_C_GUID, SQL_C_LONG, SQL_C_SBIGINT,
     SQL_C_SHORT, SQL_C_SLONG, SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET, SQL_C_SSHORT,
@@ -28,7 +30,7 @@ use crate::api::odbc_types::{
     SqlTimeStruct, SqlTimestampStruct,
 };
 use crate::api::type_rules::is_integer_c_type;
-use crate::api::util::write_if_some;
+use crate::api::util::{StackText, write_if_some};
 use crate::conversion::datetime::{
     DAYS_0001_TO_1900, DateTimeParts, MAX_DAYS_SINCE_0001, TICKS_PER_DAY,
     civil_from_days_since_0001, current_local_date, hms_from_ticks_100ns, parse_datetime_literal,
@@ -675,22 +677,38 @@ pub(crate) unsafe fn convert_datetime_c(
 /// scale of 7 digits) with trailing zeros trimmed; a zero fraction is omitted.
 pub(crate) fn format_datetime_parts(p: &DateTimeParts) -> String {
     let mut s = String::new();
+    // Writing into a `String` cannot fail.
+    let _ = write_datetime_parts(&mut s, p);
+    s
+}
+
+/// The text [`format_datetime_parts`] produces, written into `out`; a bound
+/// fetch renders it into a stack buffer this way, once per row.
+pub(crate) fn write_datetime_parts(
+    out: &mut impl std::fmt::Write,
+    p: &DateTimeParts,
+) -> std::fmt::Result {
     if p.has_date {
-        s.push_str(&format!("{:04}-{:02}-{:02}", p.year, p.month, p.day));
+        write!(out, "{:04}-{:02}-{:02}", p.year, p.month, p.day)?;
     }
     if p.has_time {
         if p.has_date {
-            s.push(' ');
+            out.write_char(' ')?;
         }
-        s.push_str(&format!("{:02}:{:02}:{:02}", p.hour, p.minute, p.second));
+        write!(out, "{:02}:{:02}:{:02}", p.hour, p.minute, p.second)?;
         // Pad to the column's declared scale so every row of a column renders
         // the same width, matching msodbcsql (which applications rely on when
         // sizing buffers from SQLDescribeCol).
         if p.scale > 0 {
             let hundred_ns = p.fraction_ns / 100;
-            let frac = format!("{hundred_ns:07}");
-            s.push('.');
-            s.push_str(&frac[..usize::from(p.scale).min(frac.len())]);
+            let mut frac = StackText::new();
+            write!(frac, "{hundred_ns:07}")?;
+            let frac = frac.as_str();
+            out.write_char('.')?;
+            out.write_str(
+                frac.get(..usize::from(p.scale).min(frac.len()))
+                    .unwrap_or(frac),
+            )?;
         }
     }
     if p.has_tz {
@@ -699,13 +717,14 @@ pub(crate) fn format_datetime_parts(p: &DateTimeParts) -> String {
         } else {
             '+'
         };
-        s.push_str(&format!(
+        write!(
+            out,
             " {sign}{:02}:{:02}",
             p.tz_hour.unsigned_abs(),
             p.tz_minute.unsigned_abs()
-        ));
+        )?;
     }
-    s
+    Ok(())
 }
 
 #[cfg(test)]
