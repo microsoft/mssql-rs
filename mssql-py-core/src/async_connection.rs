@@ -23,7 +23,7 @@ use tracing::instrument::WithSubscriber;
 
 use mssql_tds::connection::client_context::TdsAuthenticationMethod;
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
-use mssql_tds::error::Error as TdsError;
+use mssql_tds::error::{Error as TdsError, SqlInfoMessage};
 
 use crate::async_cursor::PyAsyncCursor;
 use crate::async_entra_credentials::BuiltInEntraCredential;
@@ -555,35 +555,42 @@ impl PyAsyncConnection {
                 if mars {
                     connection.drain_mars_requests().await?;
                 } else {
-                    client.close_query().await?;
+                    client
+                        .close_query()
+                        .await
+                        .map_err(|error| (error, client.take_info_messages()))?;
                 }
                 if guard.session_state.is_broken() {
-                    return Err(TdsError::OperationCancelledError(
-                        match mode {
-                            CloseMode::Commit => {
-                                "Cannot commit a broken connection; connection discarded"
+                    return Err((
+                        TdsError::OperationCancelledError(
+                            match mode {
+                                CloseMode::Commit => {
+                                    "Cannot commit a broken connection; connection discarded"
+                                }
+                                CloseMode::Rollback => {
+                                    "Cannot roll back a broken connection; connection discarded"
+                                }
                             }
-                            CloseMode::Rollback => {
-                                "Cannot roll back a broken connection; connection discarded"
-                            }
-                        }
-                        .into(),
+                            .into(),
+                        ),
+                        Vec::new(),
                     ));
                 }
                 if client.has_active_transaction() {
                     match mode {
-                        CloseMode::Commit => client.commit_transaction(None, None).await?,
-                        CloseMode::Rollback => client.rollback_transaction(None, None).await?,
+                        CloseMode::Commit => client.commit_transaction(None, None).await,
+                        CloseMode::Rollback => client.rollback_transaction(None, None).await,
                     }
+                    .map_err(|error| (error, client.take_info_messages()))?;
                 }
-                Ok::<(), TdsError>(())
+                Ok::<(), (TdsError, Vec<SqlInfoMessage>)>(())
             }
             .await;
-            let result = result.map_err(|error| {
+            let result = result.map_err(|(error, info_messages)| {
                 crate::async_errors::map_tds_error(
                     "Transaction completion failed",
                     error,
-                    client.take_info_messages(),
+                    info_messages,
                 )
             });
             drop(client);
@@ -759,6 +766,57 @@ asyncio.run(run())",
         // As on a single session, the drained cursor has no result set left.
         assert_eq!(state.claim_fetch(1).unwrap_err(), ClaimError::NoResultSet);
         let _ = shutdown.send(());
+    }
+
+    #[test]
+    fn mars_commit_and_rollback_preserve_failing_cursor_drain_info_messages() {
+        use pyo3::types::PyDict;
+
+        let runtime = pyo3_async_runtimes::tokio::get_runtime();
+        for method in ["commit", "rollback"] {
+            let (connection, shutdown) =
+                runtime.block_on(crate::async_handle::mars_connection_with_failing_cursor_drain());
+            let state = connection.state.clone();
+            let wrapper = PyAsyncConnection {
+                tds_client: Some(connection),
+                tracing_dispatch: None,
+                autocommit: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                session_state: state.clone(),
+                default_query_timeout: 0,
+            };
+            Python::attach(|py| {
+                let globals = PyDict::new(py);
+                globals
+                    .set_item("conn", Py::new(py, wrapper).unwrap())
+                    .unwrap();
+                globals
+                    .set_item(
+                        "DatabaseError",
+                        py.get_type::<crate::async_errors::DatabaseError>(),
+                    )
+                    .unwrap();
+                globals.set_item("method", method).unwrap();
+                py.run(
+                    cr"import asyncio
+async def run():
+    try:
+        await getattr(conn, method)()
+    except DatabaseError as exc:
+        assert [e['number'] for e in exc.sql_errors] == [50000], exc.sql_errors
+        assert [(m['number'], m['message']) for m in exc.info_messages] == [
+            (50001, 'before rows'),
+            (50002, 'before drain error'),
+        ], exc.info_messages
+    else:
+        raise AssertionError('expected DatabaseError from failing MARS drain')
+asyncio.run(run())",
+                    Some(&globals),
+                    None,
+                )
+                .unwrap();
+            });
+            let _ = shutdown.send(());
+        }
     }
 
     #[test]

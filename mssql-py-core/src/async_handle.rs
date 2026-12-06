@@ -370,7 +370,10 @@ impl LogicalConnection {
     /// SQL Server rejects COMMIT and ROLLBACK while requests of the
     /// transaction have pending results (error 3981), and a request dropped
     /// with unread results inside a transaction retires the connection.
-    pub(crate) async fn drain_mars_requests(&self) -> TdsResult<()> {
+    ///
+    /// Returns any informational messages captured on the failing request
+    /// alongside its error so callers can attach them to the mapped exception.
+    pub(crate) async fn drain_mars_requests(&self) -> Result<(), (Error, Vec<SqlInfoMessage>)> {
         if !self.mars_enabled {
             return Ok(());
         }
@@ -382,7 +385,11 @@ impl LogicalConnection {
             .cloned()
             .collect();
         for request in requests {
-            request.lock().await.close_query().await?;
+            let mut request = request.lock().await;
+            if let Err(error) = request.close_query().await {
+                let info_messages = request.take_info_messages();
+                return Err((error, info_messages));
+            }
         }
         Ok(())
     }
@@ -439,8 +446,8 @@ impl LogicalConnection {
                 ))
             } else {
                 let drained = match timeout_at(deadline, connection.drain_mars_requests()).await {
-                    Ok(result) => result.map_err(|error| {
-                        map_tds_error("Connection cleanup failed", error, Vec::new())
+                    Ok(result) => result.map_err(|(error, info_messages)| {
+                        map_tds_error("Connection cleanup failed", error, info_messages)
                     }),
                     Err(_) => Err(OperationalError::new_err(
                         "Connection cleanup timed out; connection discarded",
@@ -759,6 +766,109 @@ pub(crate) async fn mars_connection_with_pending_cursor() -> (
     }
     assert!(connection.state.finish_execute(claim.operation_id, true));
     (connection, store, shutdown)
+}
+
+/// A MARS connection to `mssql-mock-tds` inside a shared transaction whose
+/// cursor 1 has an unread result set followed by INFO tokens and a trailing
+/// server error, while the primary client carries its own INFO message from
+/// `BEGIN`.
+#[cfg(test)]
+pub(crate) async fn mars_connection_with_failing_cursor_drain()
+-> (Arc<LogicalConnection>, tokio::sync::oneshot::Sender<()>) {
+    use mssql_mock_tds::{
+        ColumnDefinition, ColumnValue, InfoMessage, MockTdsServer, QueryResponse,
+        ResultSetResponse, Row, SmpMockConfig, SqlDataType, TM_INFO_KEY, TerminalError,
+    };
+    use mssql_tds::connection::client_context::ClientContext;
+    use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+    use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+
+    let server = MockTdsServer::new("127.0.0.1:0")
+        .await
+        .expect("bind mock server")
+        .with_smp_config(SmpMockConfig::default());
+    let addr = server.local_addr();
+    let registry = server.query_registry();
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            TM_INFO_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_info_tokens(vec![InfoMessage::new(
+                50010,
+                10,
+                "primary begin info",
+            )]),
+        );
+        reg.register_result_sets(
+            "SELECT FAIL_DRAIN",
+            vec![
+                ResultSetResponse::new(
+                    QueryResponse::new(
+                        vec![ColumnDefinition::new("n", SqlDataType::Int)],
+                        vec![Row::new(vec![ColumnValue::Int(1)])],
+                    )
+                    .with_info_tokens(vec![InfoMessage::new(
+                        50001,
+                        10,
+                        "before rows",
+                    )]),
+                    Vec::new(),
+                ),
+                ResultSetResponse::new(
+                    QueryResponse::error_only(TerminalError::new(50000, 16, "cursor drain failed"))
+                        .with_info_tokens(vec![InfoMessage::new(50002, 10, "before drain error")]),
+                    Vec::new(),
+                ),
+            ],
+        );
+    }
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+
+    let mut ctx = ClientContext::default();
+    ctx.user_name = "sa".to_string();
+    ctx.password = "MockPass123!".to_string();
+    ctx.database = "master".to_string();
+    ctx.encryption_options = EncryptionOptions {
+        mode: EncryptionSetting::PreferOff,
+        trust_server_certificate: true,
+        host_name_in_cert: None,
+        server_certificate: None,
+    };
+    ctx.mars_enabled = true;
+    let datasource = format!("tcp:{},{}", addr.ip(), addr.port());
+    let client = TdsConnectionProvider {}
+        .create_client(ctx, &datasource, None)
+        .await
+        .expect("MARS connect");
+    let connection = Arc::new(LogicalConnection::new(client));
+
+    let (begin, _) = connection.state.claim_connection_operation().unwrap();
+    connection
+        .lock_operation(begin)
+        .await
+        .unwrap()
+        .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+        .await
+        .expect("BEGIN");
+    connection.state.release_operation(begin);
+
+    let claim = connection.state.claim_execute(1).unwrap();
+    {
+        let mut cursor = connection
+            .lock_cursor_operation(claim.operation_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            cursor
+                .execute("SELECT FAIL_DRAIN".into(), ExecuteOptions::default())
+                .await
+                .expect("execute on cursor 1"),
+            StatementResult::Rows
+        );
+    }
+    assert!(connection.state.finish_execute(claim.operation_id, true));
+    (connection, shutdown)
 }
 
 /// Request types of the transaction manager requests the mock received.
@@ -1751,5 +1861,63 @@ mod tests {
             "BEGIN, then COMMIT"
         );
         let _ = shutdown.send(());
+    }
+
+    #[tokio::test]
+    async fn mars_close_preserves_failing_cursor_drain_info_messages() {
+        use crate::async_errors::DatabaseError;
+        use pyo3::types::{PyAnyMethods, PyDict, PyList};
+
+        for mode in [CloseMode::Commit, CloseMode::Rollback] {
+            let (connection, shutdown) = super::mars_connection_with_failing_cursor_drain().await;
+            let error =
+                LogicalConnection::wait_closed(connection.start_close(mode, CLOSE_TIMEOUT, None))
+                    .await
+                    .expect_err("close must surface cursor drain failure");
+            Python::attach(|py| {
+                assert!(error.is_instance_of::<DatabaseError>(py), "{error:?}");
+                let value = error.value(py);
+                let sql_errors = value.getattr("sql_errors").unwrap();
+                let sql_errors = sql_errors.cast::<PyList>().unwrap();
+                let error_numbers: Vec<u32> = sql_errors
+                    .iter()
+                    .map(|item| {
+                        item.cast::<PyDict>()
+                            .unwrap()
+                            .get_item("number")
+                            .unwrap()
+                            .unwrap()
+                            .extract()
+                            .unwrap()
+                    })
+                    .collect();
+                assert_eq!(error_numbers, vec![50000]);
+
+                let info_messages = value.getattr("info_messages").unwrap();
+                let info_messages = info_messages.cast::<PyList>().unwrap();
+                let messages: Vec<(u32, String)> = info_messages
+                    .iter()
+                    .map(|item| {
+                        let dict = item.cast::<PyDict>().unwrap();
+                        (
+                            dict.get_item("number").unwrap().unwrap().extract().unwrap(),
+                            dict.get_item("message")
+                                .unwrap()
+                                .unwrap()
+                                .extract()
+                                .unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    messages,
+                    vec![
+                        (50001, "before rows".to_string()),
+                        (50002, "before drain error".to_string()),
+                    ]
+                );
+            });
+            let _ = shutdown.send(());
+        }
     }
 }

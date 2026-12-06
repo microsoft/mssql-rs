@@ -18,6 +18,8 @@ const PLP_TYPE_LENGTH_MARKER: u16 = 0xFFFF;
 const MAX_BOUNDED_STRING_BYTES: u16 = 8000;
 /// DONE status flag: more result sets follow in this response.
 const DONE_MORE: u16 = 0x0001;
+/// DONE status flag: the completed statement failed (MS-TDS 2.2.7.6).
+const DONE_ERROR: u16 = 0x0002;
 /// SQL_Latin1_General_CP1_CI_AS per `MS-TDS 2.2.5.1.2`: LCID 0x0409 in the low
 /// 20 bits of a little-endian DWORD, case-, kana- and width-insensitive
 /// ColFlags (0x0D), version 0, then SortId 52. The `MS-TDS 4.4` Login Response
@@ -1100,22 +1102,18 @@ pub fn build_info_token(info: &crate::query_response::InfoMessage) -> BytesMut {
     buf
 }
 
-/// Build a raw ERROR token (0xAA) followed by a DONE token carrying the MORE
-/// and ERROR flags. Models a statement-scoped error inside a multi-statement
-/// batch: the batch is not aborted, so the server keeps streaming afterward.
-/// The returned bytes are raw tokens (no packet wrapper).
-pub fn build_leading_error_tokens(error: &crate::query_response::LeadingError) -> BytesMut {
+fn build_error_token(number: u32, severity: u8, message: &str) -> BytesMut {
     let mut buf = BytesMut::new();
 
     buf.put_u8(TokenType::Error as u8);
     let length_pos = buf.len();
     buf.put_u16_le(0); // placeholder for token length
 
-    buf.put_u32_le(error.number);
+    buf.put_u32_le(number);
     buf.put_u8(1); // state
-    buf.put_u8(error.severity);
+    buf.put_u8(severity);
 
-    let message_utf16: Vec<u16> = error.message.encode_utf16().collect();
+    let message_utf16: Vec<u16> = message.encode_utf16().collect();
     buf.put_u16_le(message_utf16.len() as u16);
     for ch in message_utf16 {
         buf.put_u16_le(ch);
@@ -1129,11 +1127,23 @@ pub fn build_leading_error_tokens(error: &crate::query_response::LeadingError) -
     let mut length_bytes = &mut buf[length_pos..length_pos + 2];
     length_bytes.put_u16_le(token_length);
 
+    buf
+}
+
+/// Build a raw ERROR token (0xAA) followed by a DONE token carrying the MORE
+/// and ERROR flags. Models a statement-scoped error inside a multi-statement
+/// batch: the batch is not aborted, so the server keeps streaming afterward.
+/// The returned bytes are raw tokens (no packet wrapper).
+pub fn build_leading_error_tokens(error: &crate::query_response::LeadingError) -> BytesMut {
+    let mut buf = build_error_token(error.number, error.severity, &error.message);
+
     // DONE with DONE_MORE (0x01) | DONE_ERROR (0x02): the batch continues.
-    buf.put_u8(TokenType::Done as u8);
-    buf.put_u16_le(0x0003);
-    buf.put_u16_le(0x00C1); // CurCmd: SELECT
-    buf.put_u64_le(0); // row count
+    buf.extend_from_slice(&build_done_family_token(
+        TokenType::Done,
+        DONE_MORE | DONE_ERROR,
+        0x00C1,
+        0,
+    ));
 
     buf
 }
@@ -1168,35 +1178,15 @@ pub fn prepend_info_tokens(
 /// further result set — e.g. SQL Server error 1222 on a lock-timed-out
 /// `SELECT`. The returned bytes are raw tokens (no packet wrapper).
 pub fn build_terminal_error_tokens(error: &crate::query_response::TerminalError) -> BytesMut {
-    let mut buf = BytesMut::new();
-
-    buf.put_u8(TokenType::Error as u8);
-    let length_pos = buf.len();
-    buf.put_u16_le(0); // placeholder for token length
-
-    buf.put_u32_le(error.number);
-    buf.put_u8(1); // state
-    buf.put_u8(error.severity);
-
-    let message_utf16: Vec<u16> = error.message.encode_utf16().collect();
-    buf.put_u16_le(message_utf16.len() as u16);
-    for ch in message_utf16 {
-        buf.put_u16_le(ch);
-    }
-
-    buf.put_u8(0); // server name (empty)
-    buf.put_u8(0); // procedure name (empty)
-    buf.put_u32_le(1); // line number
-
-    let token_length = (buf.len() - length_pos - 2) as u16;
-    let mut length_bytes = &mut buf[length_pos..length_pos + 2];
-    length_bytes.put_u16_le(token_length);
+    let mut buf = build_error_token(error.number, error.severity, &error.message);
 
     // DONE with DONE_ERROR (0x02) only: the batch ends here, no MORE.
-    buf.put_u8(TokenType::Done as u8);
-    buf.put_u16_le(0x0002);
-    buf.put_u16_le(0x00C1); // CurCmd: SELECT
-    buf.put_u64_le(0); // row count
+    buf.extend_from_slice(&build_done_family_token(
+        TokenType::Done,
+        DONE_ERROR,
+        0x00C1,
+        0,
+    ));
 
     buf
 }
@@ -1231,7 +1221,9 @@ pub fn build_query_result_with_extras(
 /// after it, every DONE but the last carrying `DONE_MORE`. `trailing_info`
 /// follows the last set's rows.
 ///
-/// Only the first set's `leading_error` and `terminal_error` are honoured.
+/// Only the first set's `leading_error` is honoured. A `following` entry with
+/// `terminal_error` emits its `info_tokens`, the ERROR token, any
+/// `trailing_info`, and a `DONE` carrying `DONE_ERROR`.
 pub fn build_query_results(
     response: &crate::query_response::QueryResponse,
     data_classification: &[u8],
@@ -1243,6 +1235,9 @@ pub fn build_query_results(
     // A terminal error replaces the result set entirely: no ColMetadata, no
     // rows, no trailing DONE — the error's own DONE ends the batch.
     if let Some(terminal_error) = &response.terminal_error {
+        for info in &response.info_tokens {
+            result.extend_from_slice(&build_info_token(info));
+        }
         result.extend_from_slice(&build_terminal_error_tokens(terminal_error));
         return frame_message(PacketType::TabularResult, result);
     }
@@ -1395,6 +1390,23 @@ fn append_result_set(
     more: bool,
     done: TokenType,
 ) {
+    if let Some(terminal_error) = &response.terminal_error {
+        for info in &response.info_tokens {
+            result.extend_from_slice(&build_info_token(info));
+        }
+        result.extend_from_slice(&build_error_token(
+            terminal_error.number,
+            terminal_error.severity,
+            &terminal_error.message,
+        ));
+        for info in trailing_info {
+            result.extend_from_slice(&build_info_token(info));
+        }
+        let status = DONE_ERROR | if more { DONE_MORE } else { 0x0000 };
+        result.extend_from_slice(&build_done_family_token(done, status, 0x00C1, 0));
+        return;
+    }
+
     result.put_u8(TokenType::ColMetadata as u8);
     result.put_u16_le(response.columns.len() as u16); // Column count
 
@@ -2474,6 +2486,36 @@ mod tests {
         assert_eq!(
             without_error[PACKET_HEADER_SIZE],
             TokenType::ColMetadata as u8
+        );
+    }
+
+    #[test]
+    fn test_build_query_results_appends_following_terminal_error_with_info() {
+        use crate::query_response::{InfoMessage, QueryResponse, ResultSetResponse, TerminalError};
+
+        let first = QueryResponse::select_one();
+        let failing = QueryResponse::error_only(TerminalError::new(50000, 16, "boom"))
+            .with_info_tokens(vec![InfoMessage::new(50001, 10, "note")]);
+        let packet = build_query_results(
+            &first,
+            &[],
+            &[ResultSetResponse::new(failing, Vec::new())],
+            &[],
+        );
+
+        let payload = &packet[PACKET_HEADER_SIZE..];
+        let mut expected_tail = BytesMut::new();
+        expected_tail.extend_from_slice(&build_info_token(&InfoMessage::new(50001, 10, "note")));
+        expected_tail.extend_from_slice(&build_terminal_error_tokens(&TerminalError::new(
+            50000, 16, "boom",
+        )));
+        assert_eq!(payload[0], TokenType::ColMetadata as u8);
+        assert!(payload.ends_with(&expected_tail));
+        let first_done_start = payload.len() - expected_tail.len() - 13;
+        assert_eq!(payload[first_done_start], TokenType::Done as u8);
+        assert_eq!(
+            u16::from_le_bytes([payload[first_done_start + 1], payload[first_done_start + 2]]),
+            DONE_MORE
         );
     }
 
