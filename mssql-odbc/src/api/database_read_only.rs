@@ -309,7 +309,8 @@ mod tests {
     use crate::handles::handle_from_raw;
     use crate::handles::wire::{ClaimPolicy, WireOwner};
     use crate::test_support::{
-        MockServer, TestHandles, connect_mock_server, mars_dbc_awaiting_env_resync,
+        MockServer, TestHandles, connect_mock_server, connect_to_mock_with,
+        mars_dbc_awaiting_env_resync,
     };
 
     fn response(value: &str) -> QueryResponse {
@@ -950,5 +951,103 @@ mod tests {
         let state = dbc(&h).inner.lock().unwrap();
         assert!(state.database_read_only.is_none());
         assert!(state.wire.owner().is_none());
+    }
+
+    /// Delays `READ_ONLY_QUERY` itself on a MARS connection so the lookup times
+    /// out after sending the batch, acknowledges `ATTENTION` cleanly without
+    /// retiring the connection, and returns a fresh server answer on reuse.
+    #[test]
+    fn mars_lookup_timeout_acknowledges_attention_and_reuses_the_connection() {
+        let server = MockServer::start();
+        server.register_query(
+            READ_ONLY_QUERY,
+            response("N").with_delay(Duration::from_secs(8)),
+        );
+        let h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        dbc(&h).set_connection_timeout(1);
+
+        let started = Instant::now();
+        let (rc, _, _) = info(h.dbc);
+
+        assert_eq!(rc, SQL_ERROR);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "lookup must be bounded by the connection timeout: {:?}",
+            started.elapsed()
+        );
+        assert_diag(&h, b"HYT00");
+        assert_eq!(server.connection_count(), 1);
+        {
+            let state = dbc(&h).inner.lock().unwrap();
+            assert!(state.database_read_only.is_none());
+            assert!(state.wire.owner().is_none());
+            assert_eq!(
+                state.wire.client().unwrap().active_mars_request_count(),
+                0,
+                "timed-out lookup must settle via acknowledged ATTENTION before returning"
+            );
+        }
+        let smp = server.smp_details();
+        assert_eq!(smp.len(), 1);
+        let batch_pos = smp[0]
+            .tds_packets
+            .iter()
+            .position(|pkt| pkt.packet_type == 0x01)
+            .expect("READ_ONLY_QUERY batch must be sent before timeout");
+        let attention_positions: Vec<usize> = smp[0]
+            .tds_packets
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, pkt)| (pkt.packet_type == 0x06).then_some(idx))
+            .collect();
+        assert_eq!(
+            attention_positions.len(),
+            1,
+            "expected one ATTENTION packet, saw packets: {:?}",
+            smp[0].tds_packets
+        );
+        assert!(
+            attention_positions[0] > batch_pos,
+            "ATTENTION must follow READ_ONLY_QUERY"
+        );
+        assert_eq!(
+            smp[0].tds_packets[attention_positions[0]].sid, smp[0].tds_packets[batch_pos].sid,
+            "ATTENTION must target the lookup's SMP session"
+        );
+        assert!(
+            smp[0].fins_on_active_requests.is_empty(),
+            "must not send FIN while lookup is active: {:?}",
+            smp[0].fins_on_active_requests
+        );
+        assert!(
+            smp[0].protocol_violations.is_empty(),
+            "unexpected SMP protocol violations: {:?}",
+            smp[0].protocol_violations
+        );
+
+        server.register_query(READ_ONLY_QUERY, response("Y"));
+        assert_eq!(info(h.dbc), (SQL_SUCCESS, "Y".to_string(), 2));
+        assert_eq!(mode(h.dbc), (SQL_SUCCESS, SQL_MODE_READ_ONLY, 4));
+        assert_eq!(server.connection_count(), 1);
+        let state = dbc(&h).inner.lock().unwrap();
+        assert!(state.database_read_only.as_ref().unwrap().read_only);
+        assert!(state.wire.owner().is_none());
+        assert_eq!(state.wire.client().unwrap().active_mars_request_count(), 0);
+        let smp = server.smp_details();
+        let batch_count = smp[0]
+            .tds_packets
+            .iter()
+            .filter(|pkt| pkt.packet_type == 0x01)
+            .count();
+        assert_eq!(
+            batch_count, 2,
+            "fresh lookup must execute a second READ_ONLY_QUERY batch on the reused connection"
+        );
+        assert!(smp[0].fins_on_active_requests.is_empty());
+        assert!(smp[0].protocol_violations.is_empty());
     }
 }

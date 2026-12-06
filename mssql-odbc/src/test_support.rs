@@ -740,6 +740,18 @@ impl MockServer {
         })
     }
 
+    /// SMP / MARS wire telemetry across all accepted connections.
+    pub(crate) fn smp_details(&self) -> Vec<mssql_mock_tds::SmpConnectionDetails> {
+        self.server_runtime.block_on(async {
+            let store = self.connection_store.lock().await;
+            store
+                .all()
+                .keys()
+                .filter_map(|&id| store.smp_details(id).cloned())
+                .collect()
+        })
+    }
+
     /// The ALL_HEADERS transaction descriptor of every batch and RPC.
     pub(crate) fn request_transaction_descriptors(&self) -> Vec<u64> {
         self.server_runtime.block_on(async {

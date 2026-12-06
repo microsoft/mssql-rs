@@ -643,7 +643,15 @@ three above — which the `CURRENT_CATALOG` contrast shows is not safe.
   Always Encrypted (`COLUMN_ENCRYPTION`, `CEKEYSTOREPROVIDER`, `CEKEYSTOREDATA`,
   `CEKCACHETTL`, `TRUSTEDCMKPATHS`), DTC/XA enlistment, BCP, perf counters,
   browse-connect, `SQL_COPT_SS_QUOTED_IDENT` / `ANSI_NPW` / `CONCAT_NULL`.
-  MARS (`SQL_COPT_SS_MARS_ENABLED`) is implemented; see `docs/mars-design.md`.
+- **MARS (`SQL_COPT_SS_MARS_ENABLED`, 1224)** is implemented (see
+  `docs/mars-design.md`):
+  - **Set:** pre-connect-only (`HY011` once connected); accepts `0`
+    (`SQL_MARS_ENABLED_NO`) or `1` (`SQL_MARS_ENABLED_YES`), returns `HY092` for
+    values above `1` (matching retail msodbcsql18), and overrides the
+    `MARS_Connection` connection-string keyword.
+  - **Get:** returns a 4-byte `u32` — the configured override or default `0`
+    (off) before connect, and the negotiated effective connection setting while
+    connected.
 
 **Acceptance:** every id in `sqlcmisc.cpp`'s connect switch is either honored or
 returns the same `(SQLRETURN, SQLSTATE)` as msodbcsql under the S1 parity sweep;
