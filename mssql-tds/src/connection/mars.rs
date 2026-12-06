@@ -2609,17 +2609,21 @@ impl MarsConnection {
         let timeout = options.timeout;
         let cancel = options.cancel.map(|c| c.child_handle());
         let deadline = command_deadline(timeout);
-        let internal_txn = self.check_internal_transaction(owner);
+        let owner = owner.clone();
         async move {
             let mut info_messages = Vec::new();
             let result = async {
-                internal_txn?;
+                self.check_internal_transaction(&owner)?;
                 // Admitted before locking: a reset carrier this request waits for
                 // needs the read lock to send, so holding the write lock across
                 // admission deadlocks.
                 let admitted = self
                     .admit_request(None, allow_recovery, timeout, cancel.as_ref())
                     .await?;
+                // A bulk copy's claim counts only admitted requests, so a claim
+                // taken while this one waited above left it unseen. Checked again
+                // now that it is counted, one of the two refuses the other.
+                self.check_internal_transaction(&owner)?;
                 // Serialize TM transition against concurrent request snapshot-to-EOM dispatches.
                 let _txn_write = self.lock_txn_barrier(deadline, cancel.as_ref()).await?;
                 if unless_active && self.current_transaction_descriptor() != 0 {
@@ -4015,6 +4019,63 @@ mod tests {
                 }
             ));
         }
+    }
+
+    /// A transaction request that passed the ownership check before a bulk copy
+    /// claimed the connection, and was still waiting for admission, must not run
+    /// once the claim exists: the claim only counted requests already admitted.
+    #[tokio::test]
+    async fn a_transaction_request_parked_in_admission_is_refused_by_a_later_claim() {
+        let (client_stream, _server_stream) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(mux, test_template(), &ns, RecoveryContext::new());
+        let handle = MarsHandle {
+            mars: Arc::clone(&mars),
+        };
+        mars.try_prepare_reset(true).unwrap();
+        // The carrier of an in-flight reset keeps admission closed behind it.
+        let carrier = handle.try_acquire_session_now().unwrap().expect("admitted");
+
+        let sibling = tokio::spawn({
+            let mars = Arc::clone(&mars);
+            async move {
+                let commit = TransactionManagementType::Commit {
+                    name: None,
+                    create_txn_params: None,
+                };
+                mars.execute_shared_transaction_request(
+                    commit,
+                    ExecuteOptions::default(),
+                    &Weak::new(),
+                )
+                .await
+            }
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!sibling.is_finished(), "the sibling should be waiting");
+        assert_eq!(
+            mars.active_request_count(),
+            1,
+            "only the carrier is admitted"
+        );
+
+        let claim = mars.claim_internal_transaction(1).unwrap();
+        drop(carrier);
+
+        let error = tokio::time::timeout(Duration::from_secs(5), sibling)
+            .await
+            .expect("the sibling settled")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::UsageError(message)
+                if message.contains("internal transaction is open")),
+            "{error:?}"
+        );
+        drop(claim);
     }
 
     /// A describe is shared only while the connection is known to be in the
