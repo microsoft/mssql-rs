@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- Multiple Active Result Sets (MARS) over `[MC-SMP]`, opt-in and off by
+  default in every crate. `mssql-tds`: `ClientContext::mars_enabled` and
+  `TdsClient::create_request()`, an owned `Send` `TdsRequest` that lets one
+  client run concurrent requests, bulk copies, data-at-execution streams and
+  shared transactions; a request dropped while it may still run is cancelled
+  and settled, or the connection is retired. `mssql-odbc`: `MARS_Connection`
+  and `SQL_COPT_SS_MARS_ENABLED`, one session per statement handle. `mssql-rs`:
+  `Config::mars(bool)` and request streams that borrow `&Client`.
+  `mssql-js`: `marsEnabled` and `SqlJsConnection.createRequest()`.
+  `mssql-py-core`: `mars_enabled` in the pool key and multi-cursor use. The
+  pooled async connect still rejects it. `mssql-mock-tds` gains an SMP engine
+  with MARS fault injection. See `docs/mars-design.md`.
+
 - `mssql-sqlcmd`/`mssql-tds`: sqlcmd diagnose reports the endpoint a routing
   redirect sent the client to and the TCP connect there; the server
   certificate's validity (by the client's clock), name match, validation
