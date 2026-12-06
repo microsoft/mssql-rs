@@ -187,7 +187,7 @@ def wrapper_steps(value):
 @pytest.mark.parametrize(
     ("template", "count", "shared"),
     [
-        ("build-template-container.yml", 11, {"Build in Container", "Build JavaScript bindings"}),
+        ("build-template-container.yml", 12, {"Build in Container", "Build JavaScript bindings"}),
         ("build-template-alpine.yml", 1, {"Rust Alpine container build"}),
         ("test-mssql-python-odbc-template.yml", 1, {"Build mssql-odbc driver"}),
         ("validation-stages.yml", 1, set()),
