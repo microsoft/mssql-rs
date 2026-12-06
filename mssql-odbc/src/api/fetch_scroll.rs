@@ -8818,6 +8818,7 @@ mod tests {
     /// as a second thread shared the heap. Bound character delivery of the
     /// short types, and of binary as hex, must stay off the heap.
     #[test]
+    #[cfg_attr(miri, ignore = "the counting allocator is not installed under Miri")]
     fn bound_short_text_and_hex_do_not_allocate() {
         let mut checked = 0;
         for value in short_text_sample_values() {

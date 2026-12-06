@@ -69,7 +69,8 @@ impl SplitMix64 {
 
 /// The unit-test binary's global allocator: [`System`], counting this thread's
 /// allocations while [`count_allocations`] runs, so a test can pin that a hot
-/// path stays off the heap.
+/// path stays off the heap. Not installed under Miri.
+#[cfg_attr(miri, allow(dead_code))]
 pub(crate) struct CountingAllocator;
 
 thread_local! {
