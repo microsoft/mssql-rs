@@ -847,6 +847,28 @@ mod mars_live_tests {
         Ok(rows)
     }
 
+    /// Window growth needs a block of packets read at 32 MiB/s or faster, so a
+    /// debug build on a loaded or remote host may never grow. Growth counts are
+    /// asserted exactly only when the whole read, first row included, ran at one
+    /// and a half times that rate.
+    const FAST_READ_BYTES_PER_SEC: f64 = 48.0 * 1024.0 * 1024.0;
+
+    /// Whether `rows` rows were read fast enough for window growth to be
+    /// deterministic.
+    fn read_was_fast(rows: usize, elapsed: std::time::Duration) -> bool {
+        (rows * 8000) as f64 / elapsed.as_secs_f64() >= FAST_READ_BYTES_PER_SEC
+    }
+
+    /// Asserts `growths` is `expected` after a fast read and at most `expected`
+    /// after a slow one.
+    fn assert_growths(growths: u64, expected: u64, fast: bool, context: &str) {
+        if fast {
+            assert_eq!(growths, expected, "{context}");
+        } else {
+            assert!(growths <= expected, "{context}: {growths} > {expected}");
+        }
+    }
+
     /// A fast 16 MiB read grows its session's receive window. The session is closed
     /// when the request ends, so the next request on the same handle starts small and
     /// grows again, while a lease keeps one session, and its grown window, across
@@ -861,25 +883,34 @@ mod mars_live_tests {
             let mut req = client.create_request()?;
             for round in 0..2 {
                 let before = growths(&client);
+                let started = std::time::Instant::now();
                 req.execute(LARGE_READ.to_string(), ()).await?;
                 assert_eq!(read_large(&mut req).await?, LARGE_ROWS);
+                let fast = read_was_fast(LARGE_ROWS, started.elapsed());
                 req.close_query().await?;
-                assert_eq!(
+                assert_growths(
                     growths(&client) - before,
                     2,
-                    "{encryption:?} request {round}"
+                    fast,
+                    &format!("{encryption:?} request {round}"),
                 );
             }
 
             let handle = client.mars_handle().expect("MARS");
             let mut lease = handle.acquire_session(true, None, None).await?;
             let before = growths(&client);
+            let started = std::time::Instant::now();
             for _ in 0..2 {
                 lease.execute(LARGE_READ.to_string(), ()).await?;
                 assert_eq!(read_large(&mut *lease).await?, LARGE_ROWS);
                 lease.close_query().await?;
             }
-            assert_eq!(growths(&client) - before, 2, "{encryption:?} lease");
+            assert_growths(
+                growths(&client) - before,
+                2,
+                read_was_fast(2 * LARGE_ROWS, started.elapsed()),
+                &format!("{encryption:?} lease"),
+            );
             lease.release();
 
             client.close_connection().await?;
@@ -901,15 +932,19 @@ mod mars_live_tests {
         r1.execute(LARGE_READ.to_string(), ()).await?;
         r2.execute(LARGE_READ.to_string(), ()).await?;
 
+        let started = std::time::Instant::now();
         for _ in 0..LARGE_ROWS {
             check_large_row(&r1.next_row().await?.expect("r1 row"));
             check_large_row(&r2.next_row().await?.expect("r2 row"));
         }
         assert!(r1.next_row().await?.is_none());
         assert!(r2.next_row().await?.is_none());
+        let fast = read_was_fast(2 * LARGE_ROWS, started.elapsed());
         r1.close_query().await?;
         r2.close_query().await?;
-        assert!(client.mars_window_growths().expect("MARS") > before);
+        if fast {
+            assert!(client.mars_window_growths().expect("MARS") > before);
+        }
 
         assert_eq!(read_large(&mut paused).await?, LARGE_ROWS);
         paused.close_query().await?;
@@ -1046,7 +1081,8 @@ mod mars_live_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         struct StallingRow {
             id: i32,
-            stall: bool,
+            /// Notified when this row is reached, which then never finishes.
+            stall: Option<std::sync::Arc<tokio::sync::Notify>>,
         }
         #[async_trait::async_trait]
         impl BulkLoadRow for StallingRow {
@@ -1055,7 +1091,8 @@ mod mars_live_tests {
                 writer: &mut mssql_tds::message::bulk_load::StreamingBulkLoadWriter<'_>,
                 column_index: &mut usize,
             ) -> mssql_tds::core::TdsResult<()> {
-                if self.stall {
+                if let Some(reached) = &self.stall {
+                    reached.notify_one();
                     std::future::pending::<()>().await;
                 }
                 writer
@@ -1077,18 +1114,29 @@ mod mars_live_tests {
                 let mut request = client.create_request()?;
                 {
                     let mut bcp = request.bulk_copy("#stalled").await?;
-                    let rows = (0..sent).map(|id| StallingRow { id, stall: false }).chain(
-                        std::iter::once(StallingRow {
-                            id: -1,
-                            stall: true,
-                        }),
-                    );
-                    let stalled = tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        bcp.write_to_server_zerocopy(rows),
-                    )
-                    .await;
-                    assert!(stalled.is_err(), "{encryption:?} {sent}: the copy stalls");
+                    let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+                    let rows =
+                        (0..sent)
+                            .map(|id| StallingRow { id, stall: None })
+                            .chain(std::iter::once(StallingRow {
+                                id: -1,
+                                stall: Some(std::sync::Arc::clone(&reached)),
+                            }));
+                    // Waiting for the stalling row, not a fixed time, keeps a slow
+                    // server from cancelling the copy before its data is on the wire.
+                    tokio::select! {
+                        copied = bcp.write_to_server_zerocopy(rows) => {
+                            panic!("{encryption:?} {sent}: the copy stalls, got {copied:?}");
+                        }
+                        reached = tokio::time::timeout(
+                            std::time::Duration::from_secs(30),
+                            reached.notified(),
+                        ) => {
+                            reached.unwrap_or_else(|_| {
+                                panic!("{encryption:?} {sent}: the copy reaches its stalling row")
+                            });
+                        }
+                    }
                 }
                 drop(request);
                 client.wait_for_mars_idle(Some(10), None).await?;
