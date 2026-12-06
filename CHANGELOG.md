@@ -259,6 +259,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   once another thread shared it, roughly doubling bound fetch time with MARS
   on.
 
+- `mssql-tds`: the row cursor parks each row it positions, through
+  `next_row_cursor`, `try_next_row_cursor` or a peek past the current row, in
+  the allocation the previous row finished with, so reading rows one at a
+  time no longer allocates per row.
+
 ### Removed
 
 - `mssql-tds`: the public `connection::odbc_authentication_transformer`,

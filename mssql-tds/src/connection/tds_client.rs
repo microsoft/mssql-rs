@@ -930,6 +930,11 @@ pub struct TdsClient {
     // Active PLP stream state when row decoding paused at a PLP target column.
     active_row_read_state: ActiveRowReadState,
 
+    /// The box of the last row the cursor finished, kept for the next row it
+    /// parks: a row-wise fetch parks every row, and a fresh box per row costs
+    /// an allocation and a free each time.
+    spare_row_pause: Option<Box<RowPauseState>>,
+
     /// Set by [`peek_past_current_row`](Self::peek_past_current_row) when it
     /// finds another row: that row is fully positioned (its header has been
     /// read) but not yet exposed to a caller, so the *next*
@@ -1219,6 +1224,7 @@ impl TdsClient {
             discarding_response: false,
             empty_metadata: Vec::new(),
             active_row_read_state: ActiveRowReadState::Idle,
+            spare_row_pause: None,
             row_already_positioned: false,
             parked_token: None,
             #[cfg(test)]

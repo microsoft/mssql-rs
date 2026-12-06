@@ -329,8 +329,39 @@ impl TdsClient {
         if let Some(start) = start {
             self.update_remaining_timeout(start);
         }
-        self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
+        self.park_row(pause_state);
         Ok(CursorPoll::Ready(true))
+    }
+
+    /// Parks a positioned row in the box the last finished row left, if any.
+    fn park_row(&mut self, pause_state: RowPauseState) {
+        let parked = match self.spare_row_pause.take() {
+            Some(mut spare) => {
+                *spare = pause_state;
+                spare
+            }
+            None => Box::new(pause_state),
+        };
+        self.active_row_read_state = ActiveRowReadState::RowPaused(parked);
+    }
+
+    /// Keeps a finished row's box for [`Self::park_row`]. The row's NBC bitmap
+    /// and decryptor go now: the transport reuses its bitmap buffer only while
+    /// nothing else holds it.
+    fn keep_row_pause(&mut self, mut pause_state: Box<RowPauseState>) {
+        pause_state.nbc_null_bitmap = None;
+        pause_state.decryptor = None;
+        self.spare_row_pause = Some(pause_state);
+    }
+
+    /// Puts a row back after one of its columns was read, or keeps its box
+    /// once that was the last column.
+    fn after_row_column(&mut self, pause_state: Box<RowPauseState>) {
+        if pause_state.next_column_index < pause_state.columns().len() {
+            self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
+        } else {
+            self.keep_row_pause(pause_state);
+        }
     }
 
     /// Attempts to decode the next row directly into `writer` from bytes already
@@ -532,8 +563,7 @@ impl TdsClient {
                     // Positioned before column 0; columns are pulled lazily via
                     // `read_row_column`. A zero-column row parks here too and
                     // drains as a no-op on the next advance.
-                    self.active_row_read_state =
-                        ActiveRowReadState::RowPaused(Box::new(pause_state));
+                    self.park_row(pause_state);
                     return Ok(true);
                 }
                 RowHeader::Token(token) => {
@@ -638,9 +668,7 @@ impl TdsClient {
                 ));
             };
             pause_state.next_column_index = target + 1;
-            if pause_state.next_column_index < column_count {
-                self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
-            }
+            self.after_row_column(pause_state);
             return Ok(CursorPoll::Ready(CursorColumn::Value {
                 value: ColumnValues::Null,
                 variant_base: None,
@@ -678,9 +706,7 @@ impl TdsClient {
                     }));
                 Ok(CursorPoll::Ready(CursorColumn::PlpStreaming { collation }))
             } else {
-                if pause_state.next_column_index < column_count {
-                    self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
-                }
+                self.after_row_column(pause_state);
                 Ok(CursorPoll::Ready(CursorColumn::Value {
                     value: ColumnValues::Null,
                     variant_base: None,
@@ -711,9 +737,7 @@ impl TdsClient {
             ));
         };
         pause_state.next_column_index = target + 1;
-        if pause_state.next_column_index < column_count {
-            self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
-        }
+        self.after_row_column(pause_state);
         Ok(CursorPoll::Ready(CursorColumn::Value {
             value,
             variant_base,
@@ -836,7 +860,11 @@ impl TdsClient {
             self.update_remaining_timeout(start);
         }
         if complete {
-            self.active_row_read_state = ActiveRowReadState::Idle;
+            if let ActiveRowReadState::RowPaused(pause_state) =
+                std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle)
+            {
+                self.keep_row_pause(pause_state);
+            }
             writer.end_row();
         }
         Ok(complete)

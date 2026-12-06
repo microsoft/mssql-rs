@@ -8203,8 +8203,9 @@ mod tests {
     }
 
     /// A row read through `SQLGetData` hands its value storage to the next
-    /// fetch: the next row's strings land in the same allocations, and its
-    /// character reads stay off the heap whichever conversion delivers them.
+    /// fetch: the next row's strings land in the same allocations, and neither
+    /// that fetch nor its character reads touch the heap, whichever conversion
+    /// delivers them.
     #[test]
     #[cfg_attr(miri, ignore = "the counting allocator is not installed under Miri")]
     fn get_data_rows_reuse_the_previous_rows_storage() {
@@ -8294,7 +8295,9 @@ mod tests {
             assert_eq!(read_row(), [SQL_SUCCESS; 3]);
         }
         let previous = string_storage(stmt.inner.lock().unwrap().spare_get_data_row.as_ref());
-        assert_eq!(fetch(), SQL_SUCCESS);
+        let (rc, allocations) = count_allocations(fetch);
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(allocations, 0);
         assert_eq!(
             string_storage(stmt.inner.lock().unwrap().buffered_get_data_row.as_ref()),
             previous

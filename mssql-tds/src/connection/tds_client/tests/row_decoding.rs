@@ -544,6 +544,73 @@ async fn try_finish_row_into_completes_a_fully_buffered_row() {
     ));
 }
 
+/// A row-wise cursor parks every row it reads, so each row is parked in the
+/// box the previous row finished in rather than costing an allocation and a
+/// free per row, whether the row was finished whole or column by column. A
+/// finished row lets go of its NBC bitmap, which keeps the transport reusing
+/// one bitmap buffer.
+#[tokio::test]
+async fn row_cursor_parks_each_row_in_the_previous_rows_box() {
+    let rows: [(u8, &[i32]); 3] = [(0b00, &[1, 2]), (0b10, &[3]), (0b01, &[6])];
+    let mut payload = vec![0xff];
+    for (bitmap, values) in rows {
+        payload.extend_from_slice(&[TokenType::NbcRow as u8, bitmap]);
+        payload.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+    }
+    let mut packet =
+        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut transport =
+        create_network_transport_with_data(&packet.append_bytes(&payload).build());
+    assert_eq!(transport.read_byte().await.unwrap(), 0xff);
+    let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
+    client.current_metadata = Some(int_column_metadata(2));
+    client.current_result_set_has_been_read_till_end = false;
+
+    let expected = [
+        [ColumnValues::Int(1), ColumnValues::Int(2)],
+        [ColumnValues::Int(3), ColumnValues::Null],
+        [ColumnValues::Null, ColumnValues::Int(6)],
+    ];
+    let (mut parked, mut bitmap) = (None, None);
+    for (index, row) in expected.into_iter().enumerate() {
+        assert_eq!(
+            client.try_next_row_cursor().unwrap(),
+            CursorPoll::Ready(true)
+        );
+        let ActiveRowReadState::RowPaused(state) = &client.active_row_read_state else {
+            panic!("row {index} was not parked");
+        };
+        let row_bitmap = state.nbc_null_bitmap.as_ref().unwrap().as_ptr();
+        let state: *const RowPauseState = &**state;
+        assert_eq!(*parked.get_or_insert(state), state, "row {index}");
+        assert_eq!(*bitmap.get_or_insert(row_bitmap), row_bitmap, "row {index}");
+        assert!(client.spare_row_pause.is_none(), "row {index}");
+
+        if index == 1 {
+            for (column, value) in row.into_iter().enumerate() {
+                assert_eq!(
+                    client.try_read_row_column(column).unwrap(),
+                    CursorPoll::Ready(CursorColumn::Value {
+                        value,
+                        variant_base: None,
+                    })
+                );
+            }
+        } else {
+            let mut writer = crate::datatypes::row_writer::DefaultRowWriter::new(2);
+            assert!(client.try_finish_row_into(&mut writer).unwrap());
+            assert_eq!(writer.take_row(), row);
+        }
+        assert!(matches!(
+            client.active_row_read_state,
+            ActiveRowReadState::Idle
+        ));
+        let spare = client.spare_row_pause.as_deref().unwrap();
+        assert_eq!(spare as *const RowPauseState, state, "row {index}");
+        assert!(spare.nbc_null_bitmap.is_none(), "row {index}");
+    }
+}
+
 #[tokio::test]
 async fn next_row_into_uses_buffered_dispatch() {
     let expected = [0x1234_5678_i32, -42_i32];
