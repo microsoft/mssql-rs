@@ -141,6 +141,20 @@ enum DecoderKind {
 }
 
 impl ResolvedDecoder {
+    /// Starts a new stream in `encoding`, as
+    /// [`ResolvedEncoding::new_decoder_without_bom_handling`] would, discarding
+    /// any input this decoder still holds and lifting its end-of-stream state.
+    /// A decoder that already boxes `encoding_rs` state keeps its allocation, so
+    /// a caller decoding one value after another allocates only once.
+    pub fn restart_without_bom_handling(&mut self, encoding: ResolvedEncoding) {
+        match (&mut self.inner, encoding) {
+            (DecoderKind::EncodingRs(decoder), ResolvedEncoding::EncodingRs(encoding)) => {
+                **decoder = encoding.new_decoder_without_bom_handling();
+            }
+            _ => *self = encoding.new_decoder_without_bom_handling(),
+        }
+    }
+
     /// Whether an ASCII-compatible narrow decoder holds an incomplete character.
     /// Query before finalization; OEM encodings never buffer source bytes.
     pub fn has_pending_narrow_character(&self) -> bool {
@@ -304,6 +318,53 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn restarted_decoder_decodes_like_a_new_one_and_keeps_its_storage() {
+        fn storage(decoder: &ResolvedDecoder) -> Option<*const Decoder> {
+            match &decoder.inner {
+                DecoderKind::EncodingRs(decoder) => Some(&**decoder),
+                DecoderKind::Oem(_) => None,
+            }
+        }
+        let mut decoder =
+            ResolvedEncoding::from(encoding_rs::SHIFT_JIS).new_decoder_without_bom_handling();
+        let boxed = storage(&decoder);
+        // Holds a lead byte, as a truncated bound value leaves its decoder.
+        assert_eq!(
+            decoder.decode_to_utf8(b"A\x82", &mut [0; 8], false),
+            (CoderResult::InputEmpty, 2, 1, false)
+        );
+        // Each stream ends, so the next restart must also lift the end state.
+        for (encoding, input, reuses) in [
+            (
+                ResolvedEncoding::from(encoding_rs::SHIFT_JIS),
+                &b"\xa0\x82\xa0"[..],
+                true,
+            ),
+            (
+                encoding_rs::UTF_8.into(),
+                "\u{e9}\u{1F600}".as_bytes(),
+                true,
+            ),
+            (ResolvedEncoding::Oem850, &b"\x82Z"[..], false),
+            (encoding_rs::GBK.into(), &b"\x81\x30\x81\x30A"[..], false),
+        ] {
+            decoder.restart_without_bom_handling(encoding);
+            if reuses {
+                assert_eq!(storage(&decoder), boxed, "{}", encoding.name());
+            }
+            let mut fresh = encoding.new_decoder_without_bom_handling();
+            let (mut output, mut expected) = ([0; 16], [0; 16]);
+            assert_eq!(
+                decoder.decode_to_utf8(input, &mut output, true),
+                fresh.decode_to_utf8(input, &mut expected, true),
+                "{}",
+                encoding.name()
+            );
+            assert_eq!(output, expected, "{}", encoding.name());
+        }
+    }
 
     #[test]
     fn finalizing_without_replacement_reports_buffered_source() {

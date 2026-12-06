@@ -265,6 +265,14 @@ the next fetch. The connection retains one heap-allocated protocol client to
 avoid large client copies during result retrieval; cancellation and connection
 ownership behavior are unchanged.
 
+Bound large-value columns (`varchar(max)`, `nvarchar(max)`, `varbinary(max)`,
+`xml`, `json`) convert through storage the statement keeps between fetches
+rather than allocating it for each value: an 8 KiB wire chunk, decoding
+buffers bounded by that chunk, and output buffers that grow to the largest
+bound buffer they have filled, or to at most 1 MiB for a value converted to an
+integer, floating-point, GUID, or date/time type. Freeing the statement
+releases it.
+
 Maintainer-level data-path contracts are in the
 [ODBC driver engineering guidelines](../../.github/instructions/mssql-odbc.instructions.md#11-performance-and-ffi-data-movement).
 Measurements and trade-offs live beside the implementing code; subsystem design

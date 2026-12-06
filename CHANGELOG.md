@@ -148,6 +148,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   caller's `RowWriter` and report a `ColumnRead`, so a caller that keeps its
   own storage does not materialize each value.
 
+- `mssql-tds`: `ResolvedDecoder::restart_without_bom_handling` starts a new
+  stream in an existing decoder, keeping its `encoding_rs` allocation.
+
 - Initial public release of the mssql-rs workspace.
 
 ### Changed
@@ -289,6 +292,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - `mssql-odbc`: `vector` values read as `SQL_C_CHAR` or `SQL_C_WCHAR`, bound
   or through `SQLGetData`, are written straight into the application buffer
   instead of through a `String` per value and one per element.
+
+- `mssql-odbc`: bound `MAX` columns convert through buffers and decoders each
+  statement keeps between fetches, take their encodings from the cursor's
+  metadata instead of a per-fetch snapshot, and read chunks already buffered
+  without entering the async runtime, so delivering them no longer
+  allocates per value.
 
 ### Removed
 

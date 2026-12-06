@@ -742,10 +742,11 @@ For ODBC hot paths:
       update metadata flags (e.g. `has_json_columns`) in
       `StmtState::refresh_metadata_caches()` / `clear_result_metadata()`, cache
       parked-client MARS state on `ConnectionWire` (staying exact across
-      `install`, `uninstall`, `claim_for_reset`, and `restore`), skip
-      `plp_columns` snapshots when `bindings.is_empty()`, and avoid dirtying
-      cache lines on empty `DiagRecords::clear()` or unchanged
-      `publish_data_classification_version` stores.
+      `install`, `uninstall`, `claim_for_reset`, and `restore`), and avoid
+      dirtying cache lines on empty `DiagRecords::clear()` or unchanged
+      `publish_data_classification_version` stores. A streamed bound column
+      takes its encodings from the cursor's metadata, so the fetch keeps no
+      per-column snapshot.
     - Do not repeat lookahead work already settled by `SQLFetch`: when
       `fill_rowset` parks the next row (`Ok(true)` on a complete buffered row),
       `finish_get_data` skips re-locking the DBC and re-peeking unless the row

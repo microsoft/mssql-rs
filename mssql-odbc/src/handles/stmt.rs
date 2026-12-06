@@ -497,6 +497,9 @@ pub(crate) struct StmtState {
     /// Reused by bounded PLP read-ahead so each MAX value does not allocate a
     /// fresh carry buffer.
     pub(crate) plp_prefetch_scratch: Vec<u8>,
+    /// Buffers bound PLP delivery reuses across fetches; out of the statement
+    /// while a fetch uses them.
+    pub(crate) bound_plp: Option<Box<crate::api::fetch_scroll::BoundPlpStorage>>,
     /// Set once a fetch has confirmed — possibly by peeking one token past
     /// the row it just delivered — that no further rows exist for the
     /// current cursor. Distinct from `STMT_STATE_CURSOR_OPEN`, which stays
@@ -2625,6 +2628,7 @@ impl StmtHandle {
                 column_names_utf16: Vec::new(),
                 has_json_columns: false,
                 plp_prefetch_scratch: Vec::new(),
+                bound_plp: None,
                 result_set_exhausted: false,
                 batch_exhausted: false,
                 pending_fetch_error: None,
