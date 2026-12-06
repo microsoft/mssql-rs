@@ -374,6 +374,40 @@ mod tests {
         assert_eq!(&*encoded.bytes, b"A");
         assert!(!encoded.had_loss);
     }
+
+    /// Multiple transliterated or unmappable characters inside a 32-character
+    /// batch must encode identically to encoding each scalar on its own (guards
+    /// against Apple's macOS 14/15 Citrus libiconv `do_conv` `off += total` bug).
+    #[test]
+    fn translit_batches_match_single_character_encoding() {
+        let samples = [
+            "ää_ä__ä___ä____ä_____ä______ä______________________".to_string(),
+            "Gr\u{fc}\u{df}e \u{2713} \u{1F600} ".repeat(40),
+        ];
+        for code_page in [1252, 1251, 932] {
+            let encoding = ClientEncoding::for_code_page(code_page).unwrap();
+            for sample in &samples {
+                let whole = encoding.encode(sample).unwrap();
+                let mut per_char = Vec::new();
+                let mut per_char_loss = false;
+                let mut scalar = [0; 4];
+                for ch in sample.chars() {
+                    let piece = encoding.encode(ch.encode_utf8(&mut scalar)).unwrap();
+                    per_char.extend_from_slice(&piece.bytes);
+                    per_char_loss |= piece.had_loss;
+                }
+                assert_eq!(
+                    whole.bytes.as_ref(),
+                    per_char.as_slice(),
+                    "code page {code_page}, sample {sample:?}"
+                );
+                assert_eq!(
+                    whole.had_loss, per_char_loss,
+                    "loss flag mismatch on code page {code_page}"
+                );
+            }
+        }
+    }
 }
 
 impl ClientEncoding {
@@ -914,6 +948,19 @@ mod platform {
                 error: (result == usize::MAX).then(std::io::Error::last_os_error),
             }
         }
+
+        fn reset(&mut self) {
+            // SAFETY: Passing NULL buffers resets shift state per POSIX iconv(3).
+            unsafe {
+                iconv(
+                    self.0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
     }
 
     impl Drop for Converter {
@@ -940,7 +987,18 @@ mod platform {
             let mut written = 0;
             let mut loss = false;
             loop {
-                let remaining = input.get(read..).ok_or(ConvError::Internal)?;
+                let mut remaining = input.get(read..).ok_or(ConvError::Internal)?;
+                if cfg!(target_os = "macos")
+                    && let Some(text) = source_text
+                    && let Some(ch) = text.get(read..).and_then(|s| s.chars().next())
+                {
+                    // Apple's macOS 14/15 Citrus libiconv (`citrus_iconv_std.c` `do_conv`)
+                    // advances `off += total` instead of `off = total` when `//TRANSLIT`
+                    // maps more than one character in a 32-character batch, corrupting
+                    // output and reading past `csid[32]`/`idx[32]`. Feeding one scalar
+                    // at a time keeps `*cnt == 1` so the loop exits after one iteration.
+                    remaining = &remaining[..ch.len_utf8()];
+                }
                 let tail = output.get_mut(written..).ok_or(ConvError::Internal)?;
                 let converted = converter.convert(Some(remaining), tail);
                 read += converted.read;
@@ -973,6 +1031,7 @@ mod platform {
                             .fill(b'?');
                         written += replacements;
                         read += ch.len_utf8();
+                        converter.reset();
                         loss = true;
                         tracing::trace!(%error, ?to, offset = read, "Substituting unrepresentable client character");
                         continue;
@@ -982,6 +1041,9 @@ mod platform {
                         Some(libc::EILSEQ | libc::EINVAL) => ConvError::InvalidCharacterValue,
                         _ => ConvError::Internal,
                     });
+                }
+                if read < input.len() && converted.read > 0 {
+                    continue;
                 }
                 break;
             }
