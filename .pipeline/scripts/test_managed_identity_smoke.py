@@ -22,6 +22,8 @@ def fixture(function=None, **_):
 
 pytest = types.ModuleType("pytest")
 pytest.fixture = fixture
+pytest.param = lambda *values, **_: values[0]
+pytest.mark = types.SimpleNamespace(integration=object())
 pytest.skip = unittest.skip
 pytest.fail = AssertionError
 
