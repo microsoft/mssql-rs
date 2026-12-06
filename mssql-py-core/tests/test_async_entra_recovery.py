@@ -173,7 +173,10 @@ def test_provider_cancellation_stops_recovery_before_query_submission(
         else:
             await asyncio.wait_for(wait_for_request(True), 3)
             if outcome in ("cancel-once", "provider-failure-once"):
-                assert sum(info.request_count for info in connections) == 2
+                # Closing the cursor unprepares the recovered connection's handle.
+                assert sum(info.request_count for info in connections) == (
+                    3 if use_prepare else 2
+                )
                 cancelled_recovery = [
                     info for info in recovery if not info.authenticated
                 ]
