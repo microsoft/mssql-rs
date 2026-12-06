@@ -22,7 +22,6 @@ use crate::core::{
 use crate::datatypes::column_values::ColumnValues;
 use crate::datatypes::decoder::{GenericDecoder, PlpColumnStream};
 use crate::datatypes::row_writer::RowWriter;
-use crate::datatypes::sqldatatypes::TdsDataType;
 use crate::error::Error::{OperationCancelledError, TimeoutError};
 use crate::error::TimeoutErrorType;
 use crate::handler::handler_factory::SessionSettings;
@@ -4024,6 +4023,7 @@ impl NetworkTransport {
     }
 
     /// Decodes the next ordinary buffered column without consuming on a miss.
+    #[cfg_attr(not(any(test, feature = "test-util", fuzzing)), allow(dead_code))]
     pub(crate) fn try_read_buffered_column(
         &mut self,
         pause_state: &RowPauseState,
@@ -4056,50 +4056,13 @@ impl NetworkTransport {
         Ok(Some(value))
     }
 
-    /// Decodes the next buffered column and preserves its `sql_variant` base type.
-    pub(crate) fn try_read_buffered_column_with_base(
-        &mut self,
-        pause_state: &RowPauseState,
-        target: usize,
-    ) -> TdsResult<Option<(ColumnValues, Option<TdsDataType>)>> {
-        if target != pause_state.next_column_index {
-            return Ok(None);
-        }
-        let Some(metadata) = pause_state.metadata.columns.get(target) else {
-            return Ok(None);
-        };
-        if pause_state
-            .nbc_null_bitmap
-            .as_ref()
-            .is_some_and(|bitmap| bitmap[target / 8] & (1 << (target % 8)) != 0)
-        {
-            return Ok(Some((ColumnValues::Null, None)));
-        }
-        if metadata.data_type != TdsDataType::SsVariant {
-            return self
-                .try_read_buffered_column(pause_state, target)
-                .map(|value| value.map(|value| (value, None)));
-        }
-        if pause_state.decryptor.is_some() {
-            return Ok(None);
-        }
-        let decoder = GenericDecoder::default();
-        let Some((base, value, used)) =
-            decoder.try_decode_buffered_variant(self.tds_read_buffer.get_buffered_slice())?
-        else {
-            return Ok(None);
-        };
-        self.tds_read_buffer.consume_bytes(used)?;
-        Ok(Some((value, base)))
-    }
-
     /// Attempts to read `target`'s 8-byte PLP header from bytes already buffered in
     /// `tds_read_buffer`, consuming those bytes only on success.
     ///
-    /// Returns `Ok(None)` when `target` has no column metadata or the header isn't fully
-    /// buffered yet (not ready; retry once more bytes arrive). `Ok(Some(None))` means the
-    /// column is SQL NULL. `Ok(Some(Some(stream)))` returns a [`PlpColumnStream`] positioned
-    /// to read chunk payload via the buffered path.
+    /// Returns `Ok(None)` when `target` has no column metadata, the header isn't fully
+    /// buffered yet (not ready; retry once more bytes arrive), or the value is encrypted and
+    /// not NULL. `Ok(Some(None))` means the column is SQL NULL. `Ok(Some(Some(stream)))`
+    /// returns a [`PlpColumnStream`] positioned to read chunk payload via the buffered path.
     pub(crate) fn try_begin_buffered_plp(
         &mut self,
         pause_state: &RowPauseState,
@@ -4115,6 +4078,11 @@ impl NetworkTransport {
         else {
             return Ok(None);
         };
+        // The async reader rejects streaming an encrypted PLP value rather
+        // than hand out its ciphertext. PLP_NULL is not encrypted.
+        if stream.is_some() && metadata.crypto_metadata.is_some() {
+            return Ok(None);
+        }
         self.tds_read_buffer.consume_bytes(used)?;
         Ok(Some(stream))
     }
@@ -4124,9 +4092,10 @@ impl NetworkTransport {
     /// [`PlpColumnStream`] behind.
     ///
     /// See [`CompleteBufferedPlp`] for the exact outer/inner/tuple semantics of the result;
-    /// `Ok(None)` also covers `target` having no column metadata, and a known-length header
-    /// whose chunk isn't a single complete chunk (caller must fall back to
-    /// `try_begin_buffered_plp` + `try_read_buffered_plp`).
+    /// `Ok(None)` also covers `target` having no column metadata or an encrypted value that
+    /// is not NULL (left to the async reader), and a known-length header whose chunk isn't a
+    /// single complete chunk (caller must fall back to `try_begin_buffered_plp` +
+    /// `try_read_buffered_plp`).
     pub(crate) fn try_read_complete_buffered_plp_column(
         &mut self,
         pause_state: &RowPauseState,
@@ -4145,6 +4114,9 @@ impl NetworkTransport {
             self.tds_read_buffer.consume_bytes(header_used)?;
             return Ok(Some(None));
         };
+        if metadata.crypto_metadata.is_some() {
+            return Ok(None);
+        }
         let Some(remaining) = buffered.get(header_used..) else {
             return Ok(None);
         };
@@ -8380,20 +8352,23 @@ pub(crate) mod tests {
             }],
             cek_table: Vec::new(),
         });
-        let pause_state = RowPauseState {
+        let mut pause_state = RowPauseState {
             next_column_index: 0,
             metadata,
             nbc_null_bitmap: Some(Arc::from([1_u8])),
             decryptor: None,
         };
         let mut reader = create_network_transport_with_data(&[]);
+        let mut writer = DefaultRowWriter::new(1);
 
-        assert_eq!(
+        assert!(
             reader
-                .try_read_buffered_column_with_base(&pause_state, 0)
-                .unwrap(),
-            Some((ColumnValues::Null, None))
+                .try_read_buffered_row_prefix_into(&mut pause_state, 1, &mut writer)
+                .unwrap()
         );
+        assert_eq!(writer.variant_base(0), None);
+        assert_eq!(writer.take_row(), vec![ColumnValues::Null]);
+        assert_eq!(pause_state.next_column_index, 1);
     }
 
     #[tokio::test]

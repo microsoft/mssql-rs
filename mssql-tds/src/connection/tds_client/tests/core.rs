@@ -891,6 +891,7 @@ fn row_fetch_futures_stay_small() {
     // free to build and drop unpolled. Each borrow ends with its statement.
     let next_row_cursor = std::mem::size_of_val(&client.next_row_cursor());
     let read_row_column = std::mem::size_of_val(&client.read_row_column(0));
+    let read_row_column_into = std::mem::size_of_val(&client.read_row_column_into(0, &mut sink));
     let drain_rows = std::mem::size_of_val(&client.drain_rows());
     let next_row_into = std::mem::size_of_val(&client.next_row_into(&mut sink));
     let next_row_into_dyn =
@@ -901,6 +902,7 @@ fn row_fetch_futures_stay_small() {
     for (name, size) in [
         ("next_row_cursor", next_row_cursor),
         ("read_row_column", read_row_column),
+        ("read_row_column_into", read_row_column_into),
         ("drain_rows", drain_rows),
         ("next_row_into", next_row_into),
         ("next_row_into (dyn writer)", next_row_into_dyn),

@@ -397,6 +397,27 @@ pub enum CursorColumn {
     RowEnded,
 }
 
+/// Outcome of [`TdsClient::read_row_column_into`]: [`CursorColumn`] with the
+/// value delivered to the caller's [`RowWriter`] instead of returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnRead {
+    /// The value (or NULL) of `target` was written to the writer under its
+    /// column index, preceded by [`RowWriter::write_variant_base_type`] for a
+    /// `sql_variant` column.
+    Written,
+    /// `target` is a PLP column; nothing was written. Its bytes are streamed
+    /// via [`TdsClient::read_active_plp_chunk`], as for
+    /// [`CursorColumn::PlpStreaming`].
+    PlpStreaming {
+        /// Collation for the whole stream; `None` for binary PLP types.
+        collation: Option<SqlCollation>,
+    },
+    /// As [`CursorColumn::AlreadyConsumed`].
+    AlreadyConsumed,
+    /// As [`CursorColumn::RowEnded`].
+    RowEnded,
+}
+
 /// Result of a non-blocking pull-cursor attempt on concrete [`TdsClient`].
 ///
 /// This polling surface is not part of [`ResultSet`]; synchronous bindings use
@@ -957,6 +978,10 @@ pub struct TdsClient {
     /// an allocation and a free each time.
     spare_row_pause: Option<Box<RowPauseState>>,
 
+    /// The same for a row paused at a PLP column, whose state is boxed apart
+    /// from the row's.
+    spare_plp_pause: Option<Box<PlpPauseState>>,
+
     /// Set by [`peek_past_current_row`](Self::peek_past_current_row) when it
     /// finds another row: that row is fully positioned (its header has been
     /// read) but not yet exposed to a caller, so the *next*
@@ -1248,6 +1273,7 @@ impl TdsClient {
             empty_metadata: Vec::new(),
             active_row_read_state: ActiveRowReadState::Idle,
             spare_row_pause: None,
+            spare_plp_pause: None,
             row_already_positioned: false,
             parked_token: None,
             #[cfg(test)]

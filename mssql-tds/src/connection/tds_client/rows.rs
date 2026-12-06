@@ -2,6 +2,29 @@
 // Licensed under the MIT License.
 
 use super::*;
+use crate::datatypes::decoder::PlpColumnStream;
+use crate::datatypes::row_writer::ColumnCapture;
+
+/// The owned [`CursorColumn`] for a column read into a [`ColumnCapture`].
+fn captured_column(
+    capture: ColumnCapture,
+    read: ColumnRead,
+    target: usize,
+) -> TdsResult<CursorColumn> {
+    Ok(match read {
+        ColumnRead::Written => CursorColumn::Value {
+            value: capture.value.ok_or_else(|| {
+                crate::error::Error::ProtocolError(format!(
+                    "Decoder produced no value for non-null column {target}"
+                ))
+            })?,
+            variant_base: capture.variant_base,
+        },
+        ColumnRead::PlpStreaming { collation } => CursorColumn::PlpStreaming { collation },
+        ColumnRead::AlreadyConsumed => CursorColumn::AlreadyConsumed,
+        ColumnRead::RowEnded => CursorColumn::RowEnded,
+    })
+}
 
 impl TdsClient {
     pub(crate) fn active_plp_reached_end(&self) -> bool {
@@ -278,6 +301,8 @@ impl TdsClient {
     /// Returns [`CursorPoll::Pending`] without consuming bytes or cursor state
     /// when the current row must first be drained, the next token needs async
     /// parsing, encryption keys need resolving, or the row header is incomplete.
+    /// A current row with nothing left to read, including a trailing PLP value
+    /// read to its end, is retired either way: draining it reads nothing.
     pub fn try_next_row_cursor(&mut self) -> TdsResult<CursorPoll<bool>> {
         let result = self.try_next_row_cursor_inner();
         self.end_walk_on_try_read_error(result)
@@ -297,12 +322,7 @@ impl TdsClient {
         if self.current_result_set_has_been_read_till_end {
             return Ok(CursorPoll::Ready(false));
         }
-        if !matches!(self.active_row_read_state, ActiveRowReadState::Idle)
-            || self
-                .cancel_handle
-                .as_ref()
-                .is_some_and(|handle| handle.cancel_token.is_cancelled())
-        {
+        if self.cancel_requested() || !self.row_fully_read() {
             return Ok(CursorPoll::Pending);
         }
 
@@ -317,6 +337,9 @@ impl TdsClient {
             return Ok(CursorPoll::Pending);
         }
 
+        // Before the header read: an NBCROW header refills the transport's
+        // bitmap buffer only once the previous row no longer holds it.
+        self.retire_fully_read_row();
         let context = ParserContext::ColumnMetadata(metadata, None);
         let start = self.request_timeout_start();
         let pause_state = self
@@ -345,6 +368,48 @@ impl TdsClient {
         self.active_row_read_state = ActiveRowReadState::RowPaused(parked);
     }
 
+    /// Parks a row paused at a PLP column in the last PLP pause's box, if any.
+    fn park_plp(&mut self, plp_state: PlpPauseState) {
+        let parked = match self.spare_plp_pause.take() {
+            Some(mut spare) => {
+                *spare = plp_state;
+                spare
+            }
+            None => Box::new(plp_state),
+        };
+        self.active_row_read_state = ActiveRowReadState::PlpPaused(parked);
+    }
+
+    /// Moves a parked row out of its box, keeping the box for [`Self::park_row`].
+    fn unpark_row(&mut self, mut parked: Box<RowPauseState>) -> RowPauseState {
+        let vacant = Self::vacant_row_pause(&parked.metadata);
+        let pause_state = std::mem::replace(&mut *parked, vacant);
+        self.spare_row_pause = Some(parked);
+        pause_state
+    }
+
+    /// Moves the row out of a PLP pause, keeping the box for
+    /// [`Self::park_plp`]. The stream left in it is plain data, overwritten
+    /// when the box is reused.
+    fn unpark_plp_row(&mut self, mut parked: Box<PlpPauseState>) -> RowPauseState {
+        let vacant = Self::vacant_row_pause(&parked.row_pause_state.metadata);
+        let pause_state = std::mem::replace(&mut parked.row_pause_state, vacant);
+        self.spare_plp_pause = Some(parked);
+        pause_state
+    }
+
+    /// The state a kept box holds. Like [`Self::keep_row_pause`], it holds no
+    /// NBC bitmap: the transport reuses its bitmap buffer only while nothing
+    /// else holds it.
+    fn vacant_row_pause(metadata: &Arc<ColMetadataToken>) -> RowPauseState {
+        RowPauseState {
+            next_column_index: 0,
+            metadata: Arc::clone(metadata),
+            nbc_null_bitmap: None,
+            decryptor: None,
+        }
+    }
+
     /// Keeps a finished row's box for [`Self::park_row`]. The row's NBC bitmap
     /// and decryptor go now: the transport reuses its bitmap buffer only while
     /// nothing else holds it.
@@ -362,6 +427,110 @@ impl TdsClient {
         } else {
             self.keep_row_pause(pause_state);
         }
+    }
+
+    /// [`Self::after_row_column`] for a row already out of its box.
+    fn after_unparked_row_column(&mut self, pause_state: RowPauseState) {
+        if pause_state.next_column_index < pause_state.columns().len() {
+            self.park_row(pause_state);
+        }
+    }
+
+    /// The positioned row's state, including the row of a PLP stream read to
+    /// its end: no bytes of that value remain before the row's next column.
+    fn readable_row(&self) -> Option<&RowPauseState> {
+        match &self.active_row_read_state {
+            ActiveRowReadState::RowPaused(pause_state) => Some(pause_state),
+            ActiveRowReadState::PlpPaused(plp_state) if plp_state.reached_end() => {
+                Some(&plp_state.row_pause_state)
+            }
+            _ => None,
+        }
+    }
+
+    /// Advances the positioned row past a column read from buffered bytes. A
+    /// finished PLP stream gives its row back; the row's box is kept once no
+    /// column remains.
+    fn finish_buffered_column(&mut self, next_column_index: usize) -> TdsResult<()> {
+        match std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle) {
+            ActiveRowReadState::RowPaused(mut pause_state) => {
+                pause_state.next_column_index = next_column_index;
+                self.after_row_column(pause_state);
+                Ok(())
+            }
+            ActiveRowReadState::PlpPaused(plp_state) => {
+                let mut pause_state = self.unpark_plp_row(plp_state);
+                pause_state.next_column_index = next_column_index;
+                self.after_unparked_row_column(pause_state);
+                Ok(())
+            }
+            ActiveRowReadState::Idle => Err(crate::error::Error::ImplementationError(
+                "buffered column decode lost its row pause state".to_string(),
+            )),
+        }
+    }
+
+    /// Opens the stream of a PLP column whose header was read from buffered
+    /// bytes. A finished stream's box is reused in place.
+    fn begin_buffered_plp(
+        &mut self,
+        next_column_index: usize,
+        plp_stream: PlpColumnStream,
+    ) -> TdsResult<()> {
+        match std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle) {
+            ActiveRowReadState::RowPaused(pause_state) => {
+                let mut row_pause_state = self.unpark_row(pause_state);
+                row_pause_state.next_column_index = next_column_index;
+                self.park_plp(PlpPauseState {
+                    row_pause_state,
+                    plp_stream,
+                });
+                Ok(())
+            }
+            ActiveRowReadState::PlpPaused(mut plp_state) => {
+                plp_state.row_pause_state.next_column_index = next_column_index;
+                plp_state.plp_stream = plp_stream;
+                self.active_row_read_state = ActiveRowReadState::PlpPaused(plp_state);
+                Ok(())
+            }
+            ActiveRowReadState::Idle => Err(crate::error::Error::ImplementationError(
+                "buffered PLP decode lost its row pause state".to_string(),
+            )),
+        }
+    }
+
+    /// Whether the positioned row has nothing left on the wire: every column
+    /// was read, including the whole of a trailing PLP value.
+    fn row_fully_read(&self) -> bool {
+        match &self.active_row_read_state {
+            ActiveRowReadState::Idle => true,
+            ActiveRowReadState::RowPaused(pause_state) => {
+                pause_state.next_column_index >= pause_state.columns().len()
+            }
+            ActiveRowReadState::PlpPaused(plp_state) => {
+                plp_state.reached_end()
+                    && plp_state.row_pause_state.next_column_index
+                        >= plp_state.row_pause_state.columns().len()
+            }
+        }
+    }
+
+    /// Retires a fully read row without I/O, keeping its boxes, as draining it
+    /// would: the drain reads nothing once no column remains.
+    fn retire_fully_read_row(&mut self) {
+        match std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle) {
+            ActiveRowReadState::RowPaused(pause_state) => self.keep_row_pause(pause_state),
+            ActiveRowReadState::PlpPaused(plp_state) => {
+                self.unpark_plp_row(plp_state);
+            }
+            ActiveRowReadState::Idle => {}
+        }
+    }
+
+    fn cancel_requested(&self) -> bool {
+        self.cancel_handle
+            .as_ref()
+            .is_some_and(|handle| handle.cancel_token.is_cancelled())
     }
 
     /// Attempts to decode the next row directly into `writer` from bytes already
@@ -429,7 +598,7 @@ impl TdsClient {
             writer.end_row();
             Ok(BufferedRowPoll::Complete)
         } else {
-            self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
+            self.park_row(pause_state);
             Ok(BufferedRowPoll::Partial)
         }
     }
@@ -493,7 +662,7 @@ impl TdsClient {
         if let Some(start) = start {
             self.update_remaining_timeout(start);
         }
-        self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
+        self.park_row(pause_state);
         Ok(if complete {
             BufferedRowPoll::Complete
         } else {
@@ -623,18 +792,63 @@ impl TdsClient {
         &mut self,
         target: usize,
     ) -> TdsResult<CursorPoll<CursorColumn>> {
-        let (next_column, column_count) = match &self.active_row_read_state {
-            ActiveRowReadState::Idle => return Ok(CursorPoll::Ready(CursorColumn::RowEnded)),
-            ActiveRowReadState::PlpPaused(_) => return Ok(CursorPoll::Pending),
-            ActiveRowReadState::RowPaused(pause_state) => {
-                (pause_state.next_column_index, pause_state.columns().len())
+        let mut capture = ColumnCapture::default();
+        match self.try_read_row_column_into_inner(target, &mut capture)? {
+            CursorPoll::Ready(read) => {
+                Ok(CursorPoll::Ready(captured_column(capture, read, target)?))
             }
+            CursorPoll::Pending => Ok(CursorPoll::Pending),
+        }
+    }
+
+    /// [`Self::try_read_row_column`] decoding the value into `writer`, under
+    /// its column index, instead of returning it.
+    ///
+    /// The writer is called only for [`ColumnRead::Written`], and never
+    /// receives [`RowWriter::end_row`]. Continue a [`CursorPoll::Pending`]
+    /// with [`Self::read_row_column_into`] and the same writer.
+    pub fn try_read_row_column_into<W>(
+        &mut self,
+        target: usize,
+        writer: &mut W,
+    ) -> TdsResult<CursorPoll<ColumnRead>>
+    where
+        W: RowWriter + ?Sized,
+    {
+        let result = self.try_read_row_column_into_inner(target, writer);
+        self.end_walk_on_try_read_error(result)
+    }
+
+    pub(super) fn try_read_row_column_into_inner<W>(
+        &mut self,
+        target: usize,
+        writer: &mut W,
+    ) -> TdsResult<CursorPoll<ColumnRead>>
+    where
+        W: RowWriter + ?Sized,
+    {
+        if matches!(self.active_row_read_state, ActiveRowReadState::Idle) {
+            return Ok(CursorPoll::Ready(ColumnRead::RowEnded));
+        }
+        let in_plp = matches!(self.active_row_read_state, ActiveRowReadState::PlpPaused(_));
+        let Some(pause_state) = self.readable_row() else {
+            return Ok(CursorPoll::Pending);
         };
-        if self
-            .cancel_handle
-            .as_ref()
-            .is_some_and(|handle| handle.cancel_token.is_cancelled())
-        {
+        let next_column = pause_state.next_column_index;
+        let column_count = pause_state.columns().len();
+        let is_null = pause_state.nbc_null_bitmap.as_ref().is_some_and(|bitmap| {
+            target < column_count && bitmap[target / 8] & (1 << (target % 8)) != 0
+        });
+        let is_plp = pause_state
+            .columns()
+            .get(target)
+            .is_some_and(|metadata| metadata.is_plp());
+        if self.cancel_requested() {
+            return Ok(CursorPoll::Pending);
+        }
+        // After a PLP stream the async path settles the stream before judging
+        // any column but the next one.
+        if in_plp && target != next_column {
             return Ok(CursorPoll::Pending);
         }
         if target >= column_count {
@@ -643,7 +857,7 @@ impl TdsClient {
             )));
         }
         if target < next_column {
-            return Ok(CursorPoll::Ready(CursorColumn::AlreadyConsumed));
+            return Ok(CursorPoll::Ready(ColumnRead::AlreadyConsumed));
         }
         if target != next_column {
             // Skipping intervening columns can require arbitrarily shaped
@@ -651,97 +865,57 @@ impl TdsClient {
             return Ok(CursorPoll::Pending);
         }
 
-        let buffered_null = matches!(
-            &self.active_row_read_state,
-            ActiveRowReadState::RowPaused(pause_state)
-                if pause_state
-                    .nbc_null_bitmap
-                    .as_ref()
-                    .is_some_and(|bitmap| bitmap[target / 8] & (1 << (target % 8)) != 0)
-        );
-        if buffered_null {
-            let ActiveRowReadState::RowPaused(mut pause_state) =
-                std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle)
-            else {
-                return Err(crate::error::Error::ImplementationError(
-                    "buffered NULL decode lost its row pause state".to_string(),
-                ));
-            };
-            pause_state.next_column_index = target + 1;
-            self.after_row_column(pause_state);
-            return Ok(CursorPoll::Ready(CursorColumn::Value {
-                value: ColumnValues::Null,
-                variant_base: None,
-            }));
+        if is_null {
+            writer.write_null(target);
+            self.finish_buffered_column(target + 1)?;
+            return Ok(CursorPoll::Ready(ColumnRead::Written));
         }
 
-        let buffered_plp = match &self.active_row_read_state {
-            ActiveRowReadState::RowPaused(pause_state)
-                if pause_state
-                    .columns()
-                    .get(target)
-                    .is_some_and(|metadata| metadata.is_plp()) =>
-            {
-                self.transport
-                    .try_begin_buffered_plp(pause_state, target)
-                    .map_err(Self::buffered_read_error)?
+        if is_plp {
+            let begun = match &self.active_row_read_state {
+                ActiveRowReadState::RowPaused(pause_state) => {
+                    self.transport.try_begin_buffered_plp(pause_state, target)
+                }
+                ActiveRowReadState::PlpPaused(plp_state) => self
+                    .transport
+                    .try_begin_buffered_plp(&plp_state.row_pause_state, target),
+                ActiveRowReadState::Idle => Ok(None),
             }
-            _ => None,
-        };
-        if let Some(stream) = buffered_plp {
-            let ActiveRowReadState::RowPaused(mut pause_state) =
-                std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle)
-            else {
-                return Err(crate::error::Error::ImplementationError(
-                    "buffered PLP decode lost its row pause state".to_string(),
-                ));
-            };
-            pause_state.next_column_index = target + 1;
-            return if let Some(plp_stream) = stream {
-                let collation = plp_stream.collation();
-                self.active_row_read_state =
-                    ActiveRowReadState::PlpPaused(Box::new(PlpPauseState {
-                        row_pause_state: *pause_state,
-                        plp_stream,
-                    }));
-                Ok(CursorPoll::Ready(CursorColumn::PlpStreaming { collation }))
-            } else {
-                self.after_row_column(pause_state);
-                Ok(CursorPoll::Ready(CursorColumn::Value {
-                    value: ColumnValues::Null,
-                    variant_base: None,
-                }))
+            .map_err(Self::buffered_read_error)?;
+            return match begun {
+                Some(Some(plp_stream)) => {
+                    let collation = plp_stream.collation();
+                    self.begin_buffered_plp(target + 1, plp_stream)?;
+                    Ok(CursorPoll::Ready(ColumnRead::PlpStreaming { collation }))
+                }
+                Some(None) => {
+                    writer.write_null(target);
+                    self.finish_buffered_column(target + 1)?;
+                    Ok(CursorPoll::Ready(ColumnRead::Written))
+                }
+                None => Ok(CursorPoll::Pending),
             };
         }
 
         let start = self.request_timeout_start();
-        let value = match &self.active_row_read_state {
+        let decoded = match &mut self.active_row_read_state {
             ActiveRowReadState::RowPaused(pause_state) => self
                 .transport
-                .try_read_buffered_column_with_base(pause_state, target)
-                .map_err(Self::buffered_read_error)?,
-            ActiveRowReadState::Idle | ActiveRowReadState::PlpPaused(_) => None,
-        };
-        let Some((value, variant_base)) = value else {
+                .try_read_buffered_column_into(pause_state, target, writer),
+            ActiveRowReadState::PlpPaused(plp_state) => self
+                .transport
+                .try_read_buffered_column_into(&mut plp_state.row_pause_state, target, writer),
+            ActiveRowReadState::Idle => Ok(false),
+        }
+        .map_err(Self::buffered_read_error)?;
+        if !decoded {
             return Ok(CursorPoll::Pending);
-        };
+        }
         if let Some(start) = start {
             self.update_remaining_timeout(start);
         }
-
-        let ActiveRowReadState::RowPaused(mut pause_state) =
-            std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle)
-        else {
-            return Err(crate::error::Error::ImplementationError(
-                "buffered column decode lost its row pause state".to_string(),
-            ));
-        };
-        pause_state.next_column_index = target + 1;
-        self.after_row_column(pause_state);
-        Ok(CursorPoll::Ready(CursorColumn::Value {
-            value,
-            variant_base,
-        }))
+        self.finish_buffered_column(target + 1)?;
+        Ok(CursorPoll::Ready(ColumnRead::Written))
     }
 
     /// Attempts to consume one complete buffered PLP column without opening a stream.
@@ -759,55 +933,37 @@ impl TdsClient {
         target: usize,
         out: &mut [u8],
     ) -> TdsResult<CursorPoll<Option<PlpChunk>>> {
-        if self
-            .cancel_handle
-            .as_ref()
-            .is_some_and(|handle| handle.cancel_token.is_cancelled())
-        {
+        if self.cancel_requested() {
             return Ok(CursorPoll::Pending);
         }
-        let (next_column, column_count) = match &self.active_row_read_state {
-            ActiveRowReadState::RowPaused(pause_state) => {
-                (pause_state.next_column_index, pause_state.columns().len())
-            }
-            _ => return Ok(CursorPoll::Pending),
+        let Some(pause_state) = self.readable_row() else {
+            return Ok(CursorPoll::Pending);
         };
-        if target != next_column || target >= column_count {
+        if target != pause_state.next_column_index || target >= pause_state.columns().len() {
             return Ok(CursorPoll::Pending);
         }
-        let is_null = matches!(
-            &self.active_row_read_state,
-            ActiveRowReadState::RowPaused(pause_state)
-                if pause_state
-                    .nbc_null_bitmap
-                    .as_ref()
-                    .is_some_and(|bitmap| bitmap[target / 8] & (1 << (target % 8)) != 0)
-        );
+        let is_null = pause_state
+            .nbc_null_bitmap
+            .as_ref()
+            .is_some_and(|bitmap| bitmap[target / 8] & (1 << (target % 8)) != 0);
         let result = if is_null {
             Some(None)
         } else {
             match &self.active_row_read_state {
                 ActiveRowReadState::RowPaused(pause_state) => self
                     .transport
-                    .try_read_complete_buffered_plp_column(pause_state, target, out)
-                    .map_err(Self::buffered_read_error)?,
-                _ => None,
+                    .try_read_complete_buffered_plp_column(pause_state, target, out),
+                ActiveRowReadState::PlpPaused(plp_state) => self
+                    .transport
+                    .try_read_complete_buffered_plp_column(&plp_state.row_pause_state, target, out),
+                ActiveRowReadState::Idle => Ok(None),
             }
+            .map_err(Self::buffered_read_error)?
         };
         let Some(result) = result else {
             return Ok(CursorPoll::Pending);
         };
-        let ActiveRowReadState::RowPaused(mut pause_state) =
-            std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle)
-        else {
-            return Err(crate::error::Error::ImplementationError(
-                "complete buffered PLP lost its row pause state".to_string(),
-            ));
-        };
-        pause_state.next_column_index = target + 1;
-        if pause_state.next_column_index < column_count {
-            self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
-        }
+        self.finish_buffered_column(target + 1)?;
         Ok(CursorPoll::Ready(result.map(
             |(read, known_total, total_read)| PlpChunk {
                 read,
@@ -990,7 +1146,7 @@ impl TdsClient {
     {
         let state = std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle);
         let pause_state = match state {
-            ActiveRowReadState::RowPaused(pause_state) => pause_state,
+            ActiveRowReadState::RowPaused(pause_state) => self.unpark_row(pause_state),
             state => {
                 self.active_row_read_state = state;
                 return Err(UsageError(
@@ -1003,7 +1159,7 @@ impl TdsClient {
         let result = self
             .transport
             .resume_row_into(
-                *pause_state,
+                pause_state,
                 self.remaining_request_timeout,
                 self.cancel_handle.as_ref(),
                 ColumnPolicy::DecodeAll,
@@ -1021,13 +1177,13 @@ impl TdsClient {
                 Ok(())
             }
             Ok(RowReadResult::RowPaused(pause_state)) => {
-                self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
+                self.park_row(pause_state);
                 Err(crate::error::Error::ProtocolError(
                     "DecodeAll unexpectedly paused while finishing a row".to_string(),
                 ))
             }
             Ok(RowReadResult::PlpPaused(pause_state)) => {
-                self.active_row_read_state = ActiveRowReadState::PlpPaused(Box::new(pause_state));
+                self.park_plp(pause_state);
                 Err(crate::error::Error::ProtocolError(
                     "DecodeAll unexpectedly paused at a PLP value while finishing a row"
                         .to_string(),
@@ -1056,7 +1212,7 @@ impl TdsClient {
     {
         let state = std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle);
         let pause_state = match state {
-            ActiveRowReadState::RowPaused(pause_state) => pause_state,
+            ActiveRowReadState::RowPaused(pause_state) => self.unpark_row(pause_state),
             state => {
                 self.active_row_read_state = state;
                 return Err(UsageError(
@@ -1068,7 +1224,7 @@ impl TdsClient {
         let result = self
             .transport
             .resume_row_into(
-                *pause_state,
+                pause_state,
                 self.remaining_request_timeout,
                 self.cancel_handle.as_ref(),
                 ColumnPolicy::DecodePrefix(prefix_len),
@@ -1083,11 +1239,11 @@ impl TdsClient {
             Ok(RowReadResult::RowPaused(pause_state))
                 if pause_state.next_column_index == prefix_len =>
             {
-                self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
+                self.park_row(pause_state);
                 Ok(())
             }
             Ok(RowReadResult::RowPaused(pause_state)) => {
-                self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
+                self.park_row(pause_state);
                 Err(crate::error::Error::ProtocolError(
                     "Inline prefix decode paused at the wrong column".to_string(),
                 ))
@@ -1096,7 +1252,7 @@ impl TdsClient {
                 "Inline prefix decode consumed the complete row".to_string(),
             )),
             Ok(RowReadResult::PlpPaused(pause_state)) => {
-                self.active_row_read_state = ActiveRowReadState::PlpPaused(Box::new(pause_state));
+                self.park_plp(pause_state);
                 Err(crate::error::Error::ProtocolError(
                     "Inline prefix decode consumed the PLP header".to_string(),
                 ))
@@ -1150,24 +1306,49 @@ impl TdsClient {
     /// out-of-range and returns `UsageError`.
     // Avoid a span for every SQLGetData column; row and token events retain observability.
     pub async fn read_row_column(&mut self, target: usize) -> TdsResult<CursorColumn> {
+        let mut capture = ColumnCapture::default();
+        let read = self.read_row_column_into(target, &mut capture).await?;
+        captured_column(capture, read, target).map_err(|error| self.end_walk_on_read_error(error))
+    }
+
+    /// [`Self::read_row_column`] decoding the value into `writer`, under its
+    /// column index, instead of returning it, so a caller that keeps its own
+    /// storage does not materialize the value.
+    ///
+    /// The writer is called only for [`ColumnRead::Written`], and never
+    /// receives [`RowWriter::end_row`]. Errors are those of
+    /// [`Self::read_row_column`].
+    pub async fn read_row_column_into<W>(
+        &mut self,
+        target: usize,
+        writer: &mut W,
+    ) -> TdsResult<ColumnRead>
+    where
+        W: RowWriter + Send + ?Sized,
+    {
         match std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle) {
-            ActiveRowReadState::Idle => Ok(CursorColumn::RowEnded),
+            ActiveRowReadState::Idle => Ok(ColumnRead::RowEnded),
             ActiveRowReadState::RowPaused(pause_state) => {
-                self.resume_to_column(*pause_state, target).await
+                let pause_state = self.unpark_row(pause_state);
+                self.resume_to_column(pause_state, target, writer).await
             }
             ActiveRowReadState::PlpPaused(mut plp_state) => {
                 self.drain_active_plp(&mut plp_state).await?;
-                self.resume_to_column(plp_state.row_pause_state, target)
-                    .await
+                let pause_state = self.unpark_plp_row(plp_state);
+                self.resume_to_column(pause_state, target, writer).await
             }
         }
     }
 
-    pub(super) async fn resume_to_column(
+    pub(super) async fn resume_to_column<W>(
         &mut self,
         pause_state: RowPauseState,
         target: usize,
-    ) -> TdsResult<CursorColumn> {
+        writer: &mut W,
+    ) -> TdsResult<ColumnRead>
+    where
+        W: RowWriter + Send + ?Sized,
+    {
         let column_count = pause_state.columns().len();
         if target >= column_count {
             // Out-of-range: decoding with ColumnPolicy::DecodeOne(target) would skip
@@ -1176,7 +1357,7 @@ impl TdsClient {
             // cursor positioned so valid pulls still work. ODBC validates the
             // column index first, so this guards the public API against other
             // callers.
-            self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
+            self.park_row(pause_state);
             return Err(UsageError(format!(
                 "read_row_column target column {target} is out of range (row has {column_count} columns)"
             )));
@@ -1185,11 +1366,10 @@ impl TdsClient {
         if target < pause_state.next_column_index {
             // Forward-only: the target column's bytes are already gone. Keep the
             // cursor where it is so later (valid) pulls still work.
-            self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
-            return Ok(CursorColumn::AlreadyConsumed);
+            self.park_row(pause_state);
+            return Ok(ColumnRead::AlreadyConsumed);
         }
 
-        let mut capture = DefaultRowWriter::new(1);
         let start = self.request_timeout_start();
         let result = self
             .transport
@@ -1198,7 +1378,7 @@ impl TdsClient {
                 self.remaining_request_timeout,
                 self.cancel_handle.as_ref(),
                 ColumnPolicy::DecodeOne(target),
-                &mut capture,
+                writer,
             )
             .await;
         if let Some(start) = start {
@@ -1211,19 +1391,8 @@ impl TdsClient {
 
         match result {
             RowReadResult::RowPaused(next_pause) => {
-                self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(next_pause));
-                let variant_base = capture.variant_base(0);
-                let Some(value) = capture.take_row().into_iter().next() else {
-                    return Err(
-                        self.end_walk_on_read_error(crate::error::Error::ProtocolError(format!(
-                            "Decoder produced no value for non-null column {target}"
-                        ))),
-                    );
-                };
-                Ok(CursorColumn::Value {
-                    value,
-                    variant_base,
-                })
+                self.park_row(next_pause);
+                Ok(ColumnRead::Written)
             }
             RowReadResult::RowWritten => {
                 // `target` was the last column; the row is now fully consumed.
@@ -1231,23 +1400,12 @@ impl TdsClient {
                 // pull reports `RowEnded`. Callers needing to distinguish a
                 // rewind from "no row positioned" track the column themselves.
                 self.active_row_read_state = ActiveRowReadState::Idle;
-                let variant_base = capture.variant_base(0);
-                let Some(value) = capture.take_row().into_iter().next() else {
-                    return Err(
-                        self.end_walk_on_read_error(crate::error::Error::ProtocolError(format!(
-                            "Decoder produced no value for non-null column {target}"
-                        ))),
-                    );
-                };
-                Ok(CursorColumn::Value {
-                    value,
-                    variant_base,
-                })
+                Ok(ColumnRead::Written)
             }
             RowReadResult::PlpPaused(plp_state) => {
                 let collation = plp_state.collation();
-                self.active_row_read_state = ActiveRowReadState::PlpPaused(Box::new(plp_state));
-                Ok(CursorColumn::PlpStreaming { collation })
+                self.park_plp(plp_state);
+                Ok(ColumnRead::PlpStreaming { collation })
             }
             RowReadResult::Token(_) => Err(self.end_walk_on_read_error(
                 crate::error::Error::ProtocolError(
@@ -1269,6 +1427,12 @@ impl TdsClient {
         // handed to a caller), so a stale peek can no longer be honored.
         self.row_already_positioned = false;
 
+        // A cancelled drain still reports the cancellation, as the async read would.
+        if !self.cancel_requested() && self.row_fully_read() {
+            self.retire_fully_read_row();
+            return Ok(());
+        }
+
         // Mixing the pull and push APIs is rare. Keep that large continuation
         // out of every ordinary row-fetch future, paying only on this recovery path.
         Box::pin(self.drain_active_row()).await
@@ -1278,15 +1442,17 @@ impl TdsClient {
         match std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle) {
             ActiveRowReadState::Idle => Ok(()),
             ActiveRowReadState::RowPaused(pause_state) => {
+                let pause_state = self.unpark_row(pause_state);
                 let mut sink = DiscardRowWriter;
-                self.resume_row_loop(*pause_state, ColumnPolicy::SkipAll, &mut sink)
+                self.resume_row_loop(pause_state, ColumnPolicy::SkipAll, &mut sink)
                     .await?;
                 Ok(())
             }
             ActiveRowReadState::PlpPaused(mut plp_state) => {
                 self.drain_active_plp(&mut plp_state).await?;
+                let pause_state = self.unpark_plp_row(plp_state);
                 let mut sink = DiscardRowWriter;
-                self.resume_row_loop(plp_state.row_pause_state, ColumnPolicy::SkipAll, &mut sink)
+                self.resume_row_loop(pause_state, ColumnPolicy::SkipAll, &mut sink)
                     .await?;
                 Ok(())
             }
@@ -1371,11 +1537,11 @@ impl TdsClient {
                 Ok(true)
             }
             RowReadResult::RowPaused(next_pause) => {
-                self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(next_pause));
+                self.park_row(next_pause);
                 Ok(true)
             }
             RowReadResult::PlpPaused(plp_state) => {
-                self.active_row_read_state = ActiveRowReadState::PlpPaused(Box::new(plp_state));
+                self.park_plp(plp_state);
                 Ok(true)
             }
             RowReadResult::Token(token) => {

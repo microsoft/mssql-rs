@@ -10,7 +10,6 @@ use futures::future::Either;
 use crate::connection::transport::network_transport::NetworkTransport;
 use crate::connection::transport::tds_transport::TdsTransport;
 use crate::core::{CancelHandle, TdsResult};
-use crate::datatypes::column_values::ColumnValues;
 use crate::datatypes::row_writer::RowWriter;
 use crate::io::packet_reader::TdsPacketReader;
 use crate::io::reader_writer::NetworkWriter;
@@ -252,34 +251,41 @@ impl AnyTransport {
         }
     }
 
-    /// Attempts to decode one buffered column while retaining a `sql_variant` base type.
-    pub(crate) fn try_read_buffered_column_with_base(
+    /// Decodes `target`, the row's next column, from bytes already buffered by
+    /// the active transport into `writer`, advancing `pause_state` past it.
+    /// `Ok(false)` consumes and writes nothing.
+    pub(crate) fn try_read_buffered_column_into<W: RowWriter + ?Sized>(
         &mut self,
-        pause_state: &RowPauseState,
+        pause_state: &mut RowPauseState,
         target: usize,
-    ) -> TdsResult<
-        Option<(
-            ColumnValues,
-            Option<crate::datatypes::sqldatatypes::TdsDataType>,
-        )>,
-    > {
+        writer: &mut W,
+    ) -> TdsResult<bool> {
+        if target != pause_state.next_column_index {
+            return Ok(false);
+        }
         match self {
             Self::Network(transport) => {
-                transport.try_read_buffered_column_with_base(pause_state, target)
+                transport.try_read_buffered_row_prefix_into(pause_state, target + 1, writer)
             }
             #[cfg(any(test, feature = "test-util", fuzzing))]
-            Self::Dynamic(transport) => transport
-                .try_read_buffered_column(pause_state, target)
-                .map(|value| value.map(|value| (value, None))),
+            Self::Dynamic(transport) => {
+                let Some(value) = transport.try_read_buffered_column(pause_state, target)? else {
+                    return Ok(false);
+                };
+                crate::datatypes::row_writer::write_column_value(writer, target, value);
+                pause_state.next_column_index = target + 1;
+                Ok(true)
+            }
         }
     }
 
     /// Attempts to read `target`'s 8-byte PLP header from bytes already buffered by the
     /// active transport.
     ///
-    /// Returns `Ok(None)` when `target` has no column metadata or the header isn't fully
-    /// buffered yet (not ready; retry once more bytes arrive). `Ok(Some(None))` means the
-    /// column is SQL NULL. `Ok(Some(Some(stream)))` returns a
+    /// Returns `Ok(None)` when `target` has no column metadata, the header isn't fully
+    /// buffered yet (not ready; retry once more bytes arrive), or the value is encrypted and
+    /// not NULL. `Ok(Some(None))` means the column is SQL NULL. `Ok(Some(Some(stream)))`
+    /// returns a
     /// [`crate::datatypes::decoder::PlpColumnStream`] positioned to read chunk payload via
     /// the buffered path. The dynamic test arm never has buffered data, so it always reports
     /// not ready.
