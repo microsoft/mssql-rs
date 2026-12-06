@@ -19,7 +19,7 @@ use super::sqlstate::*;
 use crate::api::describe_col::odbc_sql_type;
 use crate::api::exec_common::post_claim_error;
 use crate::api::exec_common::{finish_cancelled_cursor, release_busy_if_row_exhausted};
-use crate::api::fetch_scroll::{element_stride, typed_plp_chunk_fits};
+use crate::api::fetch_scroll::{SlotWriter, element_stride, typed_plp_chunk_fits};
 use crate::api::odbc_types::SqlWChar;
 use crate::api::type_rules::{canonical_c_type, is_valid_c_type, resolve_default_c_type};
 use crate::api::util::{
@@ -31,7 +31,7 @@ use crate::error::{free_errors, post_sql_error};
 use crate::handles::stmt::{ActivePlpStream, CapturedPlpWire, STMT_STATE_CURSOR_OPEN, StmtState};
 use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
 use crate::handles::{HandleType, OdbcVersion, StmtHandle, handle_from_raw};
-use mssql_tds::connection::tds_client::{CursorColumn, CursorPoll, PlpChunk};
+use mssql_tds::connection::tds_client::{ColumnRead, CursorPoll, PlpChunk};
 use mssql_tds::core::TdsResult;
 use mssql_tds::encoding_rs;
 
@@ -350,9 +350,7 @@ fn sql_get_data_operation(
         // Length and base type are lifted out of the row before any
         // `stmt_state` mutation, so the row borrow ends here.
         let probe = if binary_probe {
-            row.values
-                .get(col_index - 1)
-                .and_then(Option::as_ref)
+            row.unread(col_index - 1)
                 .filter(|value| !matches!(value, ColumnValues::Null))
                 .map(|value| {
                     (
@@ -399,25 +397,21 @@ fn sql_get_data_operation(
                 .is_some_and(Option::is_some);
         let direct_string = direct_buffered
             && matches!(target_type, SQL_C_CHAR | SQL_C_WCHAR)
-            && row
-                .values
-                .get(col_index - 1)
-                .and_then(Option::as_ref)
-                .is_some_and(|value| unsafe {
-                    // SAFETY: forwards the SQLGetData buffer contract —
-                    // `target_value_ptr` is null or writable for `buffer_length`
-                    // bytes and `strlen_or_ind_ptr` null or writable for one
-                    // `SqlLen`. `value` is borrowed from the buffered row, which
-                    // the application buffer cannot alias.
-                    (target_type != SQL_C_CHAR || can_copy_narrow_value(text_output, value))
-                        && try_write_complete_buffered_string(
-                            value,
-                            target_type,
-                            target_value_ptr,
-                            buffer_length,
-                            strlen_or_ind_ptr,
-                        )
-                });
+            && row.unread(col_index - 1).is_some_and(|value| unsafe {
+                // SAFETY: forwards the SQLGetData buffer contract —
+                // `target_value_ptr` is null or writable for `buffer_length`
+                // bytes and `strlen_or_ind_ptr` null or writable for one
+                // `SqlLen`. `value` is borrowed from the buffered row, which
+                // the application buffer cannot alias.
+                (target_type != SQL_C_CHAR || can_copy_narrow_value(text_output, value))
+                    && try_write_complete_buffered_string(
+                        value,
+                        target_type,
+                        target_value_ptr,
+                        buffer_length,
+                        strlen_or_ind_ptr,
+                    )
+            });
         if direct_string {
             let variant_base = row.variant_bases.get(col_index - 1).copied().flatten();
             row.consumed = row.consumed.max(col_index);
@@ -429,20 +423,16 @@ fn sql_get_data_operation(
         let direct_decimal = direct_buffered
             && target_type == SQL_C_CHAR
             && text_output.encoding.is_ascii_compatible()
-            && row
-                .values
-                .get(col_index - 1)
-                .and_then(Option::as_ref)
-                .is_some_and(|value| unsafe {
-                    // SAFETY: same SQLGetData buffer contract as the string path
-                    // above, with `value` borrowed from the non-aliasing row.
-                    try_write_complete_buffered_decimal(
-                        value,
-                        target_value_ptr,
-                        buffer_length,
-                        strlen_or_ind_ptr,
-                    )
-                });
+            && row.unread(col_index - 1).is_some_and(|value| unsafe {
+                // SAFETY: same SQLGetData buffer contract as the string path
+                // above, with `value` borrowed from the non-aliasing row.
+                try_write_complete_buffered_decimal(
+                    value,
+                    target_value_ptr,
+                    buffer_length,
+                    strlen_or_ind_ptr,
+                )
+            });
         if direct_decimal {
             let variant_base = row.variant_bases.get(col_index - 1).copied().flatten();
             row.consumed = row.consumed.max(col_index);
@@ -451,22 +441,13 @@ fn sql_get_data_operation(
             stmt_state.partial_text_offset = None;
             return finish_get_data(stmt, statement_handle, stmt_state, col_index, SQL_SUCCESS);
         }
-        let direct_scalar = row
-            .values
-            .get(col_index - 1)
-            .and_then(Option::as_ref)
-            .is_some_and(|value| unsafe {
-                // SAFETY: the fixed-size arms only write when `target_type`
-                // names a C type the DM sized `target_value_ptr` for, and
-                // `strlen_or_ind_ptr` is null or writable for one `SqlLen`.
-                // `value` is borrowed from the non-aliasing buffered row.
-                try_write_exact_buffered_scalar(
-                    value,
-                    target_type,
-                    target_value_ptr,
-                    strlen_or_ind_ptr,
-                )
-            });
+        let direct_scalar = row.unread(col_index - 1).is_some_and(|value| unsafe {
+            // SAFETY: the fixed-size arms only write when `target_type`
+            // names a C type the DM sized `target_value_ptr` for, and
+            // `strlen_or_ind_ptr` is null or writable for one `SqlLen`.
+            // `value` is borrowed from the non-aliasing buffered row.
+            try_write_exact_buffered_scalar(value, target_type, target_value_ptr, strlen_or_ind_ptr)
+        });
         if direct_scalar {
             let variant_base = row.variant_bases.get(col_index - 1).copied().flatten();
             row.consumed = row.consumed.max(col_index);
@@ -477,23 +458,17 @@ fn sql_get_data_operation(
         }
         let typed_buffered = is_typed_c_target(target_type)
             && row
-                .values
-                .get(col_index - 1)
-                .and_then(Option::as_ref)
+                .unread(col_index - 1)
                 .is_some_and(|value| !matches!(value, ColumnValues::Null));
         if typed_buffered {
             let variant_base = row.variant_bases.get(col_index - 1).copied().flatten();
-            let converted =
-                row.values
-                    .get(col_index - 1)
-                    .and_then(Option::as_ref)
-                    .map(|value| unsafe {
-                        // SAFETY: `is_typed_c_target` restricts `target_type` to
-                        // the fixed-size C types the DM sized `target_value_ptr`
-                        // for; `strlen_or_ind_ptr` is null or writable for one
-                        // `SqlLen`.
-                        convert_typed_c(value, target_type, target_value_ptr, strlen_or_ind_ptr)
-                    });
+            let converted = row.unread(col_index - 1).map(|value| unsafe {
+                // SAFETY: `is_typed_c_target` restricts `target_type` to
+                // the fixed-size C types the DM sized `target_value_ptr`
+                // for; `strlen_or_ind_ptr` is null or writable for one
+                // `SqlLen`.
+                convert_typed_c(value, target_type, target_value_ptr, strlen_or_ind_ptr)
+            });
             let Some(converted) = converted else {
                 post_diag(&mut stmt_state, ERR_INVALID_DESCRIPTOR_INDEX);
                 return SQL_ERROR;
@@ -513,7 +488,7 @@ fn sql_get_data_operation(
             return finish_get_data(stmt, statement_handle, stmt_state, col_index, rc);
         }
 
-        let captured = row.values.get_mut(col_index - 1).and_then(Option::take);
+        let captured = row.take_unread(col_index - 1);
         if let Some(value) = captured {
             row.consumed = row.consumed.max(col_index);
             let variant_base = row.variant_bases.get(col_index - 1).copied().flatten();
@@ -532,12 +507,9 @@ fn sql_get_data_operation(
         }
 
         // A deferred slot marks the first PLP or a later column. The TDS cursor
-        // is already paused at that boundary, so discard the now-inaccessible
-        // prefix and continue through the ordinary streaming/resume path.
+        // is already paused at that boundary, so the prefix is inaccessible
+        // from here on; its slots keep their storage for the next row.
         if let Some(row) = stmt_state.buffered_get_data_row.as_mut() {
-            for value in row.values.iter_mut().take(row.consumed) {
-                *value = None;
-            }
             row.wire_deferred = true;
             row.next_row_parked = false;
         }
@@ -2114,17 +2086,7 @@ fn retain_completed_buffered_value(stmt_state: &mut StmtState, col_index: usize)
     if captured_column != col_index {
         return;
     }
-    let Some(slot_index) = col_index.checked_sub(1) else {
-        return;
-    };
-    let Some(slot) = stmt_state
-        .buffered_get_data_row
-        .as_mut()
-        .and_then(|row| row.values.get_mut(slot_index))
-    else {
-        return;
-    };
-    *slot = Some(value);
+    stmt_state.keep_captured_storage(col_index, value);
 }
 
 fn resume_row_to_column(
@@ -2133,10 +2095,11 @@ fn resume_row_to_column(
     column_number: usize,
 ) -> SqlReturn {
     let dbc = stmt.parent_dbc();
+    let target = column_number - 1; // 0-based
 
-    {
+    let seed = {
         // validate row is positioned before resuming
-        let Ok(stmt_state) = stmt.inner.lock() else {
+        let Ok(mut stmt_state) = stmt.inner.lock() else {
             error!("SQLGetData: stmt mutex poisoned while preparing row resume");
             return SQL_ERROR;
         };
@@ -2145,7 +2108,6 @@ fn resume_row_to_column(
             // fires first — but return a diagnostic rather than a bare
             // SQL_ERROR so a future guard reorder can't yield an empty
             // SQLGetDiagRec.
-            let mut stmt_state = stmt_state;
             post_sql_error(
                 &mut stmt_state,
                 SQLSTATE_24000,
@@ -2154,9 +2116,13 @@ fn resume_row_to_column(
             );
             return SQL_ERROR;
         }
+        stmt_state
+            .column_seeds
+            .get_mut(target)
+            .and_then(Option::take)
     };
+    let mut writer = SlotWriter::new(seed);
 
-    let target = column_number - 1; // 0-based
     let Ok(mut dbc_state) = dbc.inner.lock() else {
         error!("SQLGetData: dbc mutex poisoned while resuming row");
         return SQL_ERROR;
@@ -2167,7 +2133,7 @@ fn resume_row_to_column(
         .wire
         .parked_client_mut(owner, ClaimPolicy::IdleOrOwn)
     {
-        Ok(client) => client.try_read_row_column(target),
+        Ok(client) => client.try_read_row_column_into(target, &mut writer),
         Err(claim_error) => {
             post_claim_error(dbc_state, stmt, claim_error);
             return SQL_ERROR;
@@ -2194,7 +2160,9 @@ fn resume_row_to_column(
             };
             drop(dbc_state);
 
-            let result = dbc.runtime.block_on(client.read_row_column(target));
+            let result = dbc
+                .runtime
+                .block_on(client.read_row_column_into(target, &mut writer));
 
             if !dbc.return_lease(client, LeaseReturn::KeepReservation) {
                 return SQL_ERROR;
@@ -2203,25 +2171,37 @@ fn resume_row_to_column(
         }
     };
 
-    apply_cursor_result(stmt, statement_handle, column_number, cursor_result)
+    apply_cursor_result(stmt, statement_handle, column_number, cursor_result, writer)
 }
 
 /// Applies one TDS cursor result to the statement's `SQLGetData` state.
 ///
 /// Materialized values are captured for conversion, PLP values leave the
 /// transport stream active, and terminal/error states update diagnostics and
-/// row-exhaustion bookkeeping.
+/// row-exhaustion bookkeeping. A seed the read did not use goes back for the
+/// column's next read.
 fn apply_cursor_result(
     stmt: &StmtHandle,
     statement_handle: SqlHandle,
     column_number: usize,
-    cursor_result: TdsResult<CursorColumn>,
+    cursor_result: TdsResult<ColumnRead>,
+    mut writer: SlotWriter,
 ) -> SqlReturn {
     match cursor_result {
-        Ok(CursorColumn::Value {
-            value,
-            variant_base,
-        }) => {
+        Ok(ColumnRead::Written) => {
+            let Some((value, variant_base)) = writer.take_written() else {
+                let error = mssql_tds::error::Error::ProtocolError(format!(
+                    "Decoder produced no value for non-null column {}",
+                    column_number - 1
+                ));
+                return apply_cursor_result(
+                    stmt,
+                    statement_handle,
+                    column_number,
+                    Err(error),
+                    writer,
+                );
+            };
             if let Ok(mut stmt_state) = stmt.inner.lock() {
                 stmt_state.last_captured = Some((column_number, value));
                 stmt_state.captured_narrow_copy = None;
@@ -2232,17 +2212,20 @@ fn apply_cursor_result(
             }
             SQL_ERROR
         }
-        Ok(CursorColumn::PlpStreaming { .. }) => {
+        Ok(ColumnRead::PlpStreaming { .. }) => {
             // Target is a PLP column: leave last_captured empty so the caller
             // switches to chunked streaming via stream_active_plp_chunk.
             if let Ok(mut stmt_state) = stmt.inner.lock() {
                 stmt_state.last_captured = None;
                 stmt_state.row_exhausted = false;
+                if let Some(seed) = writer.into_seed() {
+                    stmt_state.keep_column_seed(column_number - 1, seed);
+                }
                 return SQL_SUCCESS;
             }
             SQL_ERROR
         }
-        Ok(CursorColumn::AlreadyConsumed) => {
+        Ok(ColumnRead::AlreadyConsumed) => {
             // Forward-only violation. The caller's own last-column guard should
             // catch this first; treat any residual case as no-data.
             if let Ok(mut stmt_state) = stmt.inner.lock() {
@@ -2251,7 +2234,7 @@ fn apply_cursor_result(
             }
             SQL_ERROR
         }
-        Ok(CursorColumn::RowEnded) => {
+        Ok(ColumnRead::RowEnded) => {
             if let Ok(mut stmt_state) = stmt.inner.lock() {
                 stmt_state.last_captured = None;
                 stmt_state.row_exhausted = true;
@@ -4824,6 +4807,7 @@ mod tests {
     use crate::handles::stmt::BufferedGetDataRow;
     use crate::test_support::TestHandles;
     use crate::test_support::assert_last_diag;
+    use mssql_tds::connection::tds_client::CursorColumn;
     use mssql_tds::datatypes::sql_string::SqlString;
     use mssql_tds::datatypes::sqldatatypes::TdsDataType;
     use mssql_tds::test_client_support::{
@@ -8311,6 +8295,294 @@ mod tests {
         assert_eq!(indicators, [5, 10, 3]);
     }
 
+    /// The characters below are Latin-1, which code page 1252 maps one to one.
+    fn latin1(text: &str) -> Vec<u8> {
+        text.chars()
+            .map(|c| u8::try_from(u32::from(c)).unwrap())
+            .collect()
+    }
+
+    fn exec_mock(
+        handles: &TestHandles,
+        query: &str,
+        response: mssql_mock_tds::QueryResponse,
+    ) -> crate::test_support::MockServer {
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+        let server = crate::test_support::connect_mock_server(dbc, query, response);
+        let sql: Vec<u16> = format!("{query}\0").encode_utf16().collect();
+        assert_eq!(
+            unsafe {
+                crate::api::exec_direct::sql_exec_direct_w(
+                    handles.stmt,
+                    sql.as_ptr(),
+                    SQL_NTS.into(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        server
+    }
+
+    /// A row read only in part still hands its storage to a later fetch, and
+    /// a column skipped on the way to a later one keeps its storage too.
+    #[test]
+    #[cfg_attr(miri, ignore = "the counting allocator is not installed under Miri")]
+    fn partially_read_rows_reuse_their_storage() {
+        use crate::test_support::count_allocations;
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+        // The two rows the fetches alternate between are primed with each
+        // column's longest value; later values only reuse that storage.
+        let rows = [
+            (
+                "the longest first value",
+                "Gr\u{fc}\u{df}e, the longest second value",
+            ),
+            (
+                "a second long first value",
+                "Gr\u{fc}\u{df}e, a long second value too",
+            ),
+            ("2", "two"),
+            ("third", "Gr\u{fc}\u{df}e"),
+            ("row 4", "Gr\u{fc}\u{df}e, four"),
+            ("five", ""),
+            ("", "six"),
+            ("last", "Gr\u{fc}\u{df}e last"),
+        ];
+        for read_column in [1_u16, 2] {
+            let handles = TestHandles::with_env_dbc_stmt_encoding(
+                ClientEncoding::for_code_page(1252).unwrap(),
+            );
+            let response = QueryResponse::new(
+                vec![
+                    ColumnDefinition::new("first", SqlDataType::NVarChar),
+                    ColumnDefinition::new("second", SqlDataType::NVarChar),
+                    ColumnDefinition::new("number", SqlDataType::Int),
+                ],
+                rows.iter()
+                    .enumerate()
+                    .map(|(index, (first, second))| {
+                        Row::new(vec![
+                            ColumnValue::NVarChar((*first).into()),
+                            ColumnValue::NVarChar((*second).into()),
+                            ColumnValue::Int(index as i32),
+                        ])
+                    })
+                    .collect(),
+            );
+            let _server = exec_mock(&handles, "SELECT partial", response);
+            let mut output = [0xCC_u8; 64];
+            let mut indicator: SqlLen = 0;
+            for (index, (first, second)) in rows.iter().enumerate() {
+                let ((fetched, read), allocations) = count_allocations(|| unsafe {
+                    (
+                        crate::api::fetch::sql_fetch(handles.stmt),
+                        sql_get_data(
+                            handles.stmt,
+                            read_column,
+                            SQL_C_CHAR,
+                            output.as_mut_ptr().cast(),
+                            64,
+                            &mut indicator,
+                        ),
+                    )
+                });
+                let context = format!("column {read_column}, row {index}");
+                assert_eq!((fetched, read), (SQL_SUCCESS, SQL_SUCCESS), "{context}");
+                let expected = latin1(if read_column == 1 { first } else { second });
+                assert_eq!(indicator, expected.len() as SqlLen, "{context}");
+                assert_eq!(&output[..expected.len()], expected, "{context}");
+                assert_eq!(output[expected.len()], 0, "{context}");
+                // Two rows prime the storage the fetches then alternate between;
+                // the last fetch also reads the set's end.
+                if (2..rows.len() - 1).contains(&index) {
+                    assert_eq!(allocations, 0, "{context}");
+                }
+            }
+        }
+    }
+
+    /// Columns after a `MAX` column stay on the wire at fetch time; reading
+    /// them decodes into the storage the previous row's values used, so a
+    /// row-wise read of such rows stays off the heap however the values
+    /// change from row to row.
+    #[test]
+    #[cfg_attr(miri, ignore = "the counting allocator is not installed under Miri")]
+    fn columns_after_a_max_column_reuse_their_storage() {
+        use crate::test_support::count_allocations;
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+        struct Source {
+            name: &'static str,
+            doc: &'static str,
+            note: &'static str,
+            number: Option<i32>,
+            tail: &'static str,
+        }
+        // Prefix columns alternate between two rows' storage and columns after
+        // the `MAX` column reuse one seed each, so the first two rows carry
+        // each column's longest value.
+        let rows = [
+            (
+                "the longest name",
+                "first document",
+                "Gr\u{fc}\u{df}e, the longest note of all",
+                Some(1),
+                "the longest tail",
+            ),
+            ("a long name too", "doc", "a second note", None, "tail two"),
+            ("gamma", "a much longer third document", "x", Some(-3), "3"),
+            ("d", "four", "Gr\u{fc}\u{df}e", Some(4), "the fourth tail"),
+            ("echo", "5", "", None, "t5"),
+            ("", "six six", "six", Some(6), "six"),
+            ("golf", "seven", "Gr\u{fc}\u{df}e 7", Some(7), "t7"),
+            ("hotel", "the last document", "end", None, "last tail"),
+        ]
+        .map(|(name, doc, note, number, tail)| Source {
+            name,
+            doc,
+            note,
+            number,
+            tail,
+        });
+        let handles =
+            TestHandles::with_env_dbc_stmt_encoding(ClientEncoding::for_code_page(1252).unwrap());
+        let units = |text: &str| -> Vec<u16> { text.encode_utf16().collect() };
+        let response = QueryResponse::new(
+            vec![
+                ColumnDefinition::new("id", SqlDataType::Int),
+                ColumnDefinition::new("name", SqlDataType::NVarChar),
+                ColumnDefinition::new("doc", SqlDataType::NVarCharMax),
+                ColumnDefinition::new("note", SqlDataType::NVarChar),
+                ColumnDefinition::new("number", SqlDataType::Int),
+                ColumnDefinition::new("tail", SqlDataType::NVarCharMax),
+            ],
+            rows.iter()
+                .enumerate()
+                .map(|(index, row)| {
+                    let doc = units(row.doc);
+                    let (head, rest) = doc.split_at(doc.len().div_ceil(2));
+                    Row::new(vec![
+                        ColumnValue::Int(index as i32),
+                        ColumnValue::NVarChar(row.name.into()),
+                        ColumnValue::NVarCharMax(
+                            [head, rest]
+                                .into_iter()
+                                .filter(|chunk| !chunk.is_empty())
+                                .map(<[u16]>::to_vec)
+                                .collect(),
+                        ),
+                        ColumnValue::NVarChar(row.note.into()),
+                        row.number.map_or(ColumnValue::Null, ColumnValue::Int),
+                        ColumnValue::NVarCharMax(vec![units(row.tail)]),
+                    ])
+                })
+                .collect(),
+        );
+        let _server = exec_mock(&handles, "SELECT after_max", response);
+
+        let mut id = 0_i32;
+        let mut name = [0xCC_u8; 64];
+        let mut doc = Vec::with_capacity(64);
+        let mut piece = [0_u16; 4];
+        let mut note = [0xCC_u8; 64];
+        let mut number = 0_i32;
+        let mut tail = [0_u16; 64];
+        let mut indicators = [0 as SqlLen; 5];
+        for (index, row) in rows.iter().enumerate() {
+            doc.clear();
+            let (codes, allocations) = count_allocations(|| unsafe {
+                let mut codes = [SQL_ERROR; 7];
+                codes[0] = crate::api::fetch::sql_fetch(handles.stmt);
+                codes[1] = sql_get_data(
+                    handles.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&mut id as *mut i32).cast(),
+                    0,
+                    &mut indicators[0],
+                );
+                codes[2] = sql_get_data(
+                    handles.stmt,
+                    2,
+                    SQL_C_CHAR,
+                    name.as_mut_ptr().cast(),
+                    64,
+                    &mut indicators[1],
+                );
+                loop {
+                    let mut length: SqlLen = 0;
+                    let rc = sql_get_data(
+                        handles.stmt,
+                        3,
+                        SQL_C_WCHAR,
+                        piece.as_mut_ptr().cast(),
+                        8,
+                        &mut length,
+                    );
+                    let units = usize::try_from(length).unwrap().min(6) / 2;
+                    doc.extend_from_slice(&piece[..units]);
+                    if rc != SQL_SUCCESS_WITH_INFO {
+                        codes[3] = rc;
+                        break;
+                    }
+                }
+                codes[4] = sql_get_data(
+                    handles.stmt,
+                    4,
+                    SQL_C_CHAR,
+                    note.as_mut_ptr().cast(),
+                    64,
+                    &mut indicators[2],
+                );
+                codes[5] = sql_get_data(
+                    handles.stmt,
+                    5,
+                    SQL_C_SLONG,
+                    (&mut number as *mut i32).cast(),
+                    0,
+                    &mut indicators[3],
+                );
+                codes[6] = sql_get_data(
+                    handles.stmt,
+                    6,
+                    SQL_C_WCHAR,
+                    tail.as_mut_ptr().cast(),
+                    128,
+                    &mut indicators[4],
+                );
+                codes
+            });
+            let context = format!("row {index}");
+            assert_eq!(codes, [SQL_SUCCESS; 7], "{context}");
+            assert_eq!(id, index as i32, "{context}");
+            let expected_name = latin1(row.name);
+            assert_eq!(indicators[1], expected_name.len() as SqlLen, "{context}");
+            assert_eq!(&name[..expected_name.len()], expected_name, "{context}");
+            assert_eq!(name[expected_name.len()], 0, "{context}");
+            assert_eq!(String::from_utf16(&doc).unwrap(), row.doc, "{context}");
+            let expected_note = latin1(row.note);
+            assert_eq!(indicators[2], expected_note.len() as SqlLen, "{context}");
+            assert_eq!(&note[..expected_note.len()], expected_note, "{context}");
+            assert_eq!(note[expected_note.len()], 0, "{context}");
+            match row.number {
+                Some(value) => assert_eq!((indicators[3], number), (4, value), "{context}"),
+                None => assert_eq!(indicators[3], SQL_NULL_DATA, "{context}"),
+            }
+            let expected_tail = units(row.tail);
+            assert_eq!(
+                indicators[4],
+                2 * expected_tail.len() as SqlLen,
+                "{context}"
+            );
+            assert_eq!(&tail[..expected_tail.len()], expected_tail, "{context}");
+            assert_eq!(tail[expected_tail.len()], 0, "{context}");
+            if (2..rows.len() - 1).contains(&index) {
+                assert_eq!(allocations, 0, "{context}");
+            }
+        }
+    }
+
     /// A partial `SQL_C_BINARY` read leaves a byte offset that a following
     /// character read applies to the converted text, as the rendering path
     /// always has: past the end of the shorter text it delivers nothing.
@@ -8812,8 +9084,58 @@ mod tests {
         assert!(state.buffered_get_data_row.is_none());
         let row = state.spare_get_data_row.as_ref().unwrap();
         assert!(row.wire_deferred);
-        assert!(row.values.iter().all(Option::is_none));
         assert_eq!(row.consumed, 1);
+        assert_eq!(row.unread(0), None);
+        assert_eq!(row.unread(1), None);
+    }
+
+    /// A skipped column keeps its storage for the next row, but reading it
+    /// after a later column was partly read is still refused, not served.
+    #[test]
+    fn skipped_buffered_column_is_not_served_after_a_later_partial_read() {
+        // Eight columns take the direct paths, two the captured one.
+        for columns in [2, 8] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let mut row = vec![ColumnValues::Int(0); columns];
+            row[0] = ColumnValues::String(SqlString::new(b"first".to_vec(), EncodingType::Utf8));
+            row[1] =
+                ColumnValues::String(SqlString::new(b"second value".to_vec(), EncodingType::Utf8));
+            stmt_with_buffered_values(&h, row);
+            let mut partial = [0xCC_u8; 4];
+            let mut indicator = 0;
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        2,
+                        SQL_C_CHAR,
+                        partial.as_mut_ptr().cast(),
+                        4,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS_WITH_INFO,
+                "{columns} columns"
+            );
+            assert_eq!(&partial, b"sec\0", "{columns} columns");
+
+            let mut skipped = [0xCC_u8; 16];
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        SQL_C_CHAR,
+                        skipped.as_mut_ptr().cast(),
+                        16,
+                        &mut indicator,
+                    )
+                },
+                SQL_ERROR,
+                "{columns} columns"
+            );
+            assert_eq!(skipped, [0xCC; 16], "{columns} columns");
+        }
     }
 
     #[test]
@@ -8843,7 +9165,8 @@ mod tests {
         assert!(state.buffered_get_data_row.is_none());
         let row = state.spare_get_data_row.as_ref().unwrap();
         assert!(row.wire_deferred);
-        assert!(row.values.iter().all(Option::is_none));
+        assert_eq!(row.unread(0), None);
+        assert_eq!(row.unread(1), None);
         assert_eq!(state.current_row_last_col, 2);
         drop(state);
         assert_eq!(

@@ -21,7 +21,7 @@ use std::borrow::Cow;
 
 use tracing::{debug, error, warn};
 
-use mssql_tds::connection::tds_client::{BufferedRowPoll, CursorColumn, CursorPoll, ResultSet};
+use mssql_tds::connection::tds_client::{BufferedRowPoll, ColumnRead, CursorPoll, ResultSet};
 use mssql_tds::datatypes::column_values::{
     ColumnValues, SqlDate, SqlDateTime, SqlDateTime2, SqlDateTimeOffset, SqlMoney,
     SqlSmallDateTime, SqlSmallMoney, SqlTime, SqlXml,
@@ -117,26 +117,32 @@ impl BufferedGetDataRow {
         row
     }
 
-    /// Drops unread buffered values before zero-based column `col`.
+    /// Retires unread buffered values before zero-based column `col`.
     ///
-    /// Slots already covered by `consumed` are not touched again.
+    /// A retired slot keeps its storage for the next row decoded into this
+    /// one, but is no longer readable: see [`Self::unread`].
     #[inline]
     pub(crate) fn discard_before(&mut self, col: usize) {
-        if col <= self.consumed {
-            return;
-        }
-        self.discard_before_slow(col);
+        self.consumed = self.consumed.max(col.min(self.values.len()));
     }
 
-    #[cold]
-    fn discard_before_slow(&mut self, col: usize) {
-        let end = col.min(self.values.len());
-        if self.consumed < end {
-            for value in &mut self.values[self.consumed..end] {
-                *value = None;
-            }
-            self.consumed = end;
+    /// The value of zero-based column `col`, unless it was already delivered
+    /// or discarded.
+    #[inline]
+    pub(crate) fn unread(&self, col: usize) -> Option<&ColumnValues> {
+        if col < self.consumed {
+            return None;
         }
+        self.values.get(col).and_then(Option::as_ref)
+    }
+
+    /// Takes the value of zero-based column `col`, unless it was already
+    /// delivered or discarded.
+    pub(crate) fn take_unread(&mut self, col: usize) -> Option<ColumnValues> {
+        if col < self.consumed {
+            return None;
+        }
+        self.values.get_mut(col).and_then(Option::take)
     }
 
     fn write_value(&mut self, col: usize, value: ColumnValues) {
@@ -197,26 +203,15 @@ impl RowWriter for BufferedGetDataRow {
     }
 
     fn write_string(&mut self, col: usize, bytes: Cow<'_, [u8]>, encoding_type: EncodingType) {
-        if let Some(Some(ColumnValues::String(existing))) = self.values.get_mut(col)
-            && existing.encoding_type() == &encoding_type
-        {
-            existing.bytes.clear();
-            existing.bytes.extend_from_slice(&bytes);
-            return;
+        if let Some(slot) = self.values.get_mut(col) {
+            store_string(slot, bytes, encoding_type);
         }
-        self.write_value(
-            col,
-            ColumnValues::String(SqlString::new(bytes.into_owned(), encoding_type)),
-        );
     }
 
     fn write_bytes(&mut self, col: usize, bytes: Cow<'_, [u8]>) {
-        if let Some(Some(ColumnValues::Bytes(existing))) = self.values.get_mut(col) {
-            existing.clear();
-            existing.extend_from_slice(&bytes);
-            return;
+        if let Some(slot) = self.values.get_mut(col) {
+            store_bytes(slot, bytes);
         }
-        self.write_value(col, ColumnValues::Bytes(bytes.into_owned()));
     }
 
     fn write_decimal(&mut self, col: usize, val: DecimalParts) {
@@ -273,6 +268,183 @@ impl RowWriter for BufferedGetDataRow {
 
     fn write_vector(&mut self, col: usize, val: SqlVector) {
         self.write_value(col, ColumnValues::Vector(val));
+    }
+
+    fn end_row(&mut self) {}
+}
+
+/// Stores wire text in `slot`, reusing the storage of a string value of the
+/// same encoding already there.
+fn store_string(
+    slot: &mut Option<ColumnValues>,
+    bytes: Cow<'_, [u8]>,
+    encoding_type: EncodingType,
+) {
+    if let Some(ColumnValues::String(existing)) = slot
+        && existing.encoding_type() == &encoding_type
+    {
+        existing.bytes.clear();
+        existing.bytes.extend_from_slice(&bytes);
+        return;
+    }
+    *slot = Some(ColumnValues::String(SqlString::new(
+        bytes.into_owned(),
+        encoding_type,
+    )));
+}
+
+/// Stores wire bytes in `slot`, reusing the storage of a binary value already
+/// there.
+fn store_bytes(slot: &mut Option<ColumnValues>, bytes: Cow<'_, [u8]>) {
+    if let Some(ColumnValues::Bytes(existing)) = slot {
+        existing.clear();
+        existing.extend_from_slice(&bytes);
+        return;
+    }
+    *slot = Some(ColumnValues::Bytes(bytes.into_owned()));
+}
+
+/// Receives one column pulled from the wire, decoding a string or binary
+/// value into the storage of the column's previous value (its seed).
+pub(crate) struct SlotWriter {
+    value: Option<ColumnValues>,
+    variant_base: Option<TdsDataType>,
+    written: bool,
+}
+
+impl SlotWriter {
+    pub(crate) fn new(seed: Option<ColumnValues>) -> Self {
+        Self {
+            value: seed,
+            variant_base: None,
+            written: false,
+        }
+    }
+
+    /// The value and `sql_variant` base type the read wrote, or `None` when it
+    /// wrote nothing and the slot still holds only the seed.
+    pub(crate) fn take_written(&mut self) -> Option<(ColumnValues, Option<TdsDataType>)> {
+        if !self.written {
+            return None;
+        }
+        self.written = false;
+        self.value
+            .take()
+            .map(|value| (value, self.variant_base.take()))
+    }
+
+    /// The seed, when no value was written over it.
+    pub(crate) fn into_seed(self) -> Option<ColumnValues> {
+        if self.written { None } else { self.value }
+    }
+
+    fn set(&mut self, value: ColumnValues) {
+        self.value = Some(value);
+        self.written = true;
+    }
+}
+
+impl RowWriter for SlotWriter {
+    fn write_null(&mut self, _col: usize) {
+        self.set(ColumnValues::Null);
+    }
+
+    fn write_variant_base_type(&mut self, _col: usize, base: TdsDataType) {
+        self.variant_base = Some(base);
+    }
+
+    fn write_bool(&mut self, _col: usize, val: bool) {
+        self.set(ColumnValues::Bit(val));
+    }
+
+    fn write_u8(&mut self, _col: usize, val: u8) {
+        self.set(ColumnValues::TinyInt(val));
+    }
+
+    fn write_i16(&mut self, _col: usize, val: i16) {
+        self.set(ColumnValues::SmallInt(val));
+    }
+
+    fn write_i32(&mut self, _col: usize, val: i32) {
+        self.set(ColumnValues::Int(val));
+    }
+
+    fn write_i64(&mut self, _col: usize, val: i64) {
+        self.set(ColumnValues::BigInt(val));
+    }
+
+    fn write_f32(&mut self, _col: usize, val: f32) {
+        self.set(ColumnValues::Real(val));
+    }
+
+    fn write_f64(&mut self, _col: usize, val: f64) {
+        self.set(ColumnValues::Float(val));
+    }
+
+    fn write_string(&mut self, _col: usize, bytes: Cow<'_, [u8]>, encoding_type: EncodingType) {
+        store_string(&mut self.value, bytes, encoding_type);
+        self.written = true;
+    }
+
+    fn write_bytes(&mut self, _col: usize, bytes: Cow<'_, [u8]>) {
+        store_bytes(&mut self.value, bytes);
+        self.written = true;
+    }
+
+    fn write_decimal(&mut self, _col: usize, val: DecimalParts) {
+        self.set(ColumnValues::Decimal(val));
+    }
+
+    fn write_numeric(&mut self, _col: usize, val: DecimalParts) {
+        self.set(ColumnValues::Numeric(val));
+    }
+
+    fn write_date(&mut self, _col: usize, val: SqlDate) {
+        self.set(ColumnValues::Date(val));
+    }
+
+    fn write_time(&mut self, _col: usize, val: SqlTime) {
+        self.set(ColumnValues::Time(val));
+    }
+
+    fn write_datetime(&mut self, _col: usize, val: SqlDateTime) {
+        self.set(ColumnValues::DateTime(val));
+    }
+
+    fn write_smalldatetime(&mut self, _col: usize, val: SqlSmallDateTime) {
+        self.set(ColumnValues::SmallDateTime(val));
+    }
+
+    fn write_datetime2(&mut self, _col: usize, val: SqlDateTime2) {
+        self.set(ColumnValues::DateTime2(val));
+    }
+
+    fn write_datetimeoffset(&mut self, _col: usize, val: SqlDateTimeOffset) {
+        self.set(ColumnValues::DateTimeOffset(val));
+    }
+
+    fn write_money(&mut self, _col: usize, val: SqlMoney) {
+        self.set(ColumnValues::Money(val));
+    }
+
+    fn write_smallmoney(&mut self, _col: usize, val: SqlSmallMoney) {
+        self.set(ColumnValues::SmallMoney(val));
+    }
+
+    fn write_uuid(&mut self, _col: usize, val: Uuid) {
+        self.set(ColumnValues::Uuid(val));
+    }
+
+    fn write_xml(&mut self, _col: usize, val: SqlXml) {
+        self.set(ColumnValues::Xml(val));
+    }
+
+    fn write_json(&mut self, _col: usize, val: SqlJson) {
+        self.set(ColumnValues::Json(val));
+    }
+
+    fn write_vector(&mut self, _col: usize, val: SqlVector) {
+        self.set(ColumnValues::Vector(val));
     }
 
     fn end_row(&mut self) {}
@@ -1450,22 +1622,25 @@ fn fill_rowset(
                     continue;
                 }
                 let target = column - 1;
-                let cursor_poll = client.try_read_row_column(target);
+                // Decodes straight into the bound buffer, as a complete row
+                // does, rather than materializing the value first.
+                let mut writer = BoundRowWriter::new(
+                    std::slice::from_ref(binding),
+                    rows_filled as usize,
+                    bind_offset,
+                    text_output,
+                );
+                let cursor_poll = client.try_read_row_column_into(target, &mut writer);
                 let pulled = cursor_poll.and_then(|poll| {
-                    poll.resolve(|| dbc.runtime.block_on(client.read_row_column(target)))
+                    poll.resolve(|| {
+                        dbc.runtime
+                            .block_on(client.read_row_column_into(target, &mut writer))
+                    })
                 });
                 columns_read = column;
                 let result = match pulled {
-                    Ok(CursorColumn::Value { value, .. }) => unsafe {
-                        deliver_bound(
-                            binding,
-                            rows_filled as usize,
-                            bind_offset,
-                            &value,
-                            text_output,
-                        )
-                    },
-                    Ok(CursorColumn::PlpStreaming { .. }) => {
+                    Ok(ColumnRead::Written) => writer.outcome,
+                    Ok(ColumnRead::PlpStreaming { .. }) => {
                         let scratch = plp_scratch.get_or_insert_with(|| vec![0u8; PLP_BOUND_CHUNK]);
                         let delivered = unsafe {
                             deliver_bound_plp(
@@ -1489,7 +1664,7 @@ fn fill_rowset(
                     }
                     // Reading ascending and once per column, neither of these is
                     // reachable; treat them as a row error rather than assuming.
-                    Ok(CursorColumn::RowEnded) | Ok(CursorColumn::AlreadyConsumed) => {
+                    Ok(ColumnRead::RowEnded) | Ok(ColumnRead::AlreadyConsumed) => {
                         RowOutcome::Error(RowIssue::Restricted)
                     }
                     Err(e) => {
@@ -3496,6 +3671,7 @@ mod tests {
     use crate::test_support::TestHandles;
     use crate::test_support::assert_last_diag;
     use crate::test_support::{collation_encoding, count_allocations, short_text_sample_values};
+    use mssql_tds::connection::tds_client::CursorColumn;
     use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
     use mssql_tds::test_client_support::{
         col_metadata_empty, done_no_more, done_select_no_more, int_columns, mixed_lob_columns,
@@ -4391,6 +4567,160 @@ mod tests {
         }
     }
 
+    /// Columns after a `MAX` column are pulled one at a time, each written
+    /// straight into its bound buffer with the conversion, truncation and NULL
+    /// handling a complete row gets, row after row and across a block.
+    #[test]
+    fn bound_columns_after_a_max_column_are_written_in_place() {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+        let rows = [
+            ("first", "Gr\u{fc}\u{df}e", Some(1)),
+            ("second", "a name longer than its slot", None),
+            ("third", "", Some(-3)),
+            ("fourth", "x", Some(4)),
+            ("fifth", "Gr\u{fc}\u{df}e und mehr", Some(5)),
+        ];
+        // Code page 1252 maps these characters one to one from Latin-1.
+        let latin1 = |text: &str| -> Vec<u8> {
+            text.chars()
+                .map(|c| u8::try_from(u32::from(c)).unwrap())
+                .collect()
+        };
+        for rowset in [1_usize, 3] {
+            let h = TestHandles::with_env_dbc_stmt_encoding(client_output(1252, false).encoding);
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let response = QueryResponse::new(
+                vec![
+                    ColumnDefinition::new("doc", SqlDataType::NVarCharMax),
+                    ColumnDefinition::new("name", SqlDataType::NVarChar),
+                    ColumnDefinition::new("wide", SqlDataType::NVarChar),
+                    ColumnDefinition::new("number", SqlDataType::Int),
+                ],
+                rows.iter()
+                    .map(|(doc, name, number)| {
+                        Row::new(vec![
+                            ColumnValue::NVarCharMax(vec![doc.encode_utf16().collect()]),
+                            ColumnValue::NVarChar((*name).into()),
+                            ColumnValue::NVarChar((*name).into()),
+                            number.map_or(ColumnValue::Null, ColumnValue::Int),
+                        ])
+                    })
+                    .collect(),
+            );
+            let _server =
+                crate::test_support::connect_mock_server(dbc, "SELECT after_max", response);
+            let sql: Vec<u16> = "SELECT after_max\0".encode_utf16().collect();
+            assert_eq!(
+                unsafe {
+                    crate::api::exec_direct::sql_exec_direct_w(
+                        h.stmt,
+                        sql.as_ptr(),
+                        crate::api::odbc_types::SQL_NTS as _,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            let mut docs = vec![[0_u16; 16]; rowset];
+            let mut names = vec![[0xCC_u8; 8]; rowset];
+            let mut wides = vec![[0xCCCC_u16; 8]; rowset];
+            let mut numbers = vec![0_i32; rowset];
+            let mut lengths = [(); 4].map(|()| vec![-99 as SqlLen; rowset]);
+            let mut statuses = vec![SQL_ROW_NOROW; rowset];
+            let mut fetched = 0;
+            set_row_array_size(&h, rowset as SqlULen);
+            set_rows_fetched_ptr(&h, &mut fetched);
+            set_row_status_ptr(&h, statuses.as_mut_ptr());
+            let [doc_lengths, name_lengths, wide_lengths, number_lengths] = &mut lengths;
+            for (column, target, buffer, length, indicators) in [
+                (1, SQL_C_WCHAR, docs.as_mut_ptr().cast(), 32, doc_lengths),
+                (2, SQL_C_CHAR, names.as_mut_ptr().cast(), 8, name_lengths),
+                (3, SQL_C_WCHAR, wides.as_mut_ptr().cast(), 16, wide_lengths),
+                (
+                    4,
+                    SQL_C_SLONG,
+                    numbers.as_mut_ptr().cast(),
+                    0,
+                    number_lengths,
+                ),
+            ] {
+                assert_eq!(
+                    unsafe {
+                        sql_bind_col(
+                            h.stmt,
+                            column,
+                            target,
+                            buffer,
+                            length,
+                            indicators.as_mut_ptr(),
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+            }
+
+            let mut next = 0;
+            while next < rows.len() {
+                let rc = unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) };
+                let block = rows.len().saturating_sub(next).min(rowset);
+                assert_eq!(fetched, block as SqlULen, "rowset {rowset} at row {next}");
+                let mut truncated_block = false;
+                for slot in 0..block {
+                    let (doc, name, number) = rows[next + slot];
+                    let context = format!("rowset {rowset}, row {}", next + slot);
+                    let doc_units: Vec<u16> = doc.encode_utf16().collect();
+                    assert_eq!(&docs[slot][..doc_units.len()], doc_units, "{context}");
+                    assert_eq!(lengths[0][slot], 2 * doc_units.len() as SqlLen, "{context}");
+
+                    let narrow = latin1(name);
+                    let copied = narrow.len().min(7);
+                    assert_eq!(&names[slot][..copied], &narrow[..copied], "{context}");
+                    assert_eq!(names[slot][copied], 0, "{context}");
+                    assert_eq!(lengths[1][slot], narrow.len() as SqlLen, "{context}");
+
+                    let units: Vec<u16> = name.encode_utf16().collect();
+                    let copied = units.len().min(7);
+                    assert_eq!(&wides[slot][..copied], &units[..copied], "{context}");
+                    assert_eq!(wides[slot][copied], 0, "{context}");
+                    assert_eq!(lengths[2][slot], 2 * units.len() as SqlLen, "{context}");
+
+                    match number {
+                        Some(value) => {
+                            assert_eq!(numbers[slot], value, "{context}");
+                            assert_eq!(lengths[3][slot], 4, "{context}");
+                        }
+                        None => assert_eq!(lengths[3][slot], SQL_NULL_DATA, "{context}"),
+                    }
+                    let truncated = narrow.len() > 7;
+                    truncated_block |= truncated;
+                    assert_eq!(
+                        statuses[slot],
+                        if truncated {
+                            SQL_ROW_SUCCESS_WITH_INFO
+                        } else {
+                            SQL_ROW_SUCCESS
+                        },
+                        "{context}"
+                    );
+                }
+                assert_eq!(
+                    rc,
+                    if truncated_block {
+                        SQL_SUCCESS_WITH_INFO
+                    } else {
+                        SQL_SUCCESS
+                    },
+                    "rowset {rowset} at row {next}"
+                );
+                next += block;
+            }
+            assert_eq!(
+                unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+                SQL_NO_DATA
+            );
+        }
+    }
+
     #[test]
     fn client_codec_fetch_failures_preserve_diagnostics_and_following_columns() {
         use crate::conversion::client_encoding::test_support::{Call, with_failure};
@@ -5026,24 +5356,32 @@ mod tests {
     }
 
     #[test]
-    fn buffered_row_discards_each_leading_slot_once() {
+    fn discarded_buffered_slots_keep_storage_but_cannot_be_read() {
         let mut reusable = None;
         let mut row = BufferedGetDataRow::empty(&mut reusable, 4);
+        let text = SqlString::new(b"skipped".to_vec(), EncodingType::Utf8);
+        let storage = text.bytes.as_ptr();
         row.values = vec![
             Some(ColumnValues::Int(1)),
-            Some(ColumnValues::Int(2)),
+            Some(ColumnValues::String(text)),
             Some(ColumnValues::Int(3)),
             None,
         ];
 
-        row.discard_before(1);
-        row.values[0] = Some(ColumnValues::Int(99));
         row.discard_before(2);
+        row.discard_before(1);
 
-        assert_eq!(row.values[0], Some(ColumnValues::Int(99)));
-        assert_eq!(row.values[1], None);
-        assert_eq!(row.values[2], Some(ColumnValues::Int(3)));
         assert_eq!(row.consumed, 2);
+        assert_eq!(row.unread(0), None);
+        assert_eq!(row.unread(1), None);
+        assert_eq!(row.take_unread(1), None);
+        let Some(ColumnValues::String(kept)) = &row.values[1] else {
+            panic!("discarded slot lost its storage: {:?}", row.values[1]);
+        };
+        assert_eq!(kept.bytes.as_ptr(), storage);
+        assert_eq!(row.unread(2), Some(&ColumnValues::Int(3)));
+        assert_eq!(row.take_unread(2), Some(ColumnValues::Int(3)));
+        assert_eq!(row.unread(3), None);
     }
 
     #[test]

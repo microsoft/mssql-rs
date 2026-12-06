@@ -280,6 +280,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   column reuses the previous one's allocation, so reading such rows one
   column at a time no longer allocates per row.
 
+- `mssql-odbc`: columns read through `SQLGetData` after a `MAX` column decode
+  into the storage of the column's previous value, a row read only in part
+  hands its storage to a later fetch, and bound columns after a `MAX` column
+  are written straight into their buffers, so none of these allocate per
+  row.
+
 ### Removed
 
 - `mssql-tds`: the public `connection::odbc_authentication_transformer`,

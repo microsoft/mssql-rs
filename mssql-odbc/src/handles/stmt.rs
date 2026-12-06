@@ -434,6 +434,10 @@ pub(crate) const STMT_STATE_EXEC_CONTEXT: u32 = 0x0000_1000;
 /// still writing through: the mutating entry points refuse while it is set.
 pub(crate) const STMT_STATE_FETCH_IN_PROGRESS: u32 = 0x0000_2000;
 
+/// Largest storage kept as a column seed: twice the longest non-PLP value
+/// (8000 bytes), allowing for `Vec` growth.
+const MAX_SEED_CAPACITY: usize = 16 * 1024;
+
 /// Statement handle
 ///
 /// Created by `SQLAllocHandle(SQL_HANDLE_STMT, hdbc, ...)`.
@@ -627,6 +631,10 @@ pub(crate) struct StmtState {
     pub(crate) buffered_get_data_row: Option<BufferedGetDataRow>,
     /// Emptied row storage retained across fetches to avoid per-row allocations.
     pub(crate) spare_get_data_row: Option<BufferedGetDataRow>,
+    /// Per 0-based column, the string or binary storage of a value last read
+    /// from the wire, which the next wire read of that column decodes into
+    /// instead of allocating. Never read as a value.
+    pub(crate) column_seeds: Vec<Option<ColumnValues>>,
     /// Base type of `last_captured` when that column is `sql_variant`, with its
     /// 1-based column index. Set per value, since a variant column can hold a
     /// different type in every row.
@@ -2054,6 +2062,10 @@ impl StmtState {
             .column_metadata
             .iter()
             .any(|column| column.data_type == TdsDataType::Json);
+        // Sized here so keeping a seed never allocates on a row.
+        self.column_seeds.clear();
+        self.column_seeds
+            .resize_with(self.column_metadata.len(), || None);
     }
 
     /// Clears result metadata and every cache derived from it.
@@ -2062,6 +2074,7 @@ impl StmtState {
         self.result_generation = self.result_generation.wrapping_add(1);
         self.column_names_utf16.clear();
         self.has_json_columns = false;
+        self.column_seeds.clear();
     }
 
     /// Makes `metadata` the first result set of a new execution.
@@ -2105,9 +2118,54 @@ impl StmtState {
     /// clear the same fields, but keeping them named apart means a future
     /// row-scoped field that must differ between the two cases can't silently
     /// inherit the invalidate value.
+    ///
+    /// The previous row's storage outlives it: the buffered row becomes the
+    /// spare a later fetch decodes into, whether or not every column was read.
     pub(crate) fn begin_row(&mut self) {
+        if let Some((column, value)) = self.last_captured.take() {
+            self.keep_captured_storage(column, value);
+        }
+        if self.spare_get_data_row.is_none() {
+            self.spare_get_data_row = self.buffered_get_data_row.take();
+        }
         self.reset_row_stream();
         self.row_positioned = true;
+    }
+
+    /// Keeps the storage of a value captured from 1-based `column` for a later
+    /// row: in its slot of the buffered row it was taken from, or else as the
+    /// seed of the column's next wire read.
+    pub(crate) fn keep_captured_storage(&mut self, column: usize, value: ColumnValues) {
+        let Some(index) = column.checked_sub(1) else {
+            return;
+        };
+        if let Some(row) = self.buffered_get_data_row.as_mut()
+            && !row.wire_deferred
+        {
+            if let Some(slot) = row.values.get_mut(index) {
+                *slot = Some(value);
+            }
+            return;
+        }
+        self.keep_column_seed(index, value);
+    }
+
+    /// Keeps string or binary storage for the next wire read of 0-based
+    /// column `index`.
+    pub(crate) fn keep_column_seed(&mut self, index: usize, value: ColumnValues) {
+        // Only values the size of a non-PLP column: a typed PLP capture can
+        // be arbitrarily large.
+        let reusable = match &value {
+            ColumnValues::String(text) => text.bytes.capacity() <= MAX_SEED_CAPACITY,
+            ColumnValues::Bytes(bytes) => bytes.capacity() <= MAX_SEED_CAPACITY,
+            _ => false,
+        };
+        if !reusable {
+            return;
+        }
+        if let Some(slot) = self.column_seeds.get_mut(index) {
+            *slot = Some(value);
+        }
     }
 
     /// Moves the current prepared statement's live server handle into
@@ -2590,6 +2648,7 @@ impl StmtHandle {
                 captured_plp_wire: None,
                 buffered_get_data_row: None,
                 spare_get_data_row: None,
+                column_seeds: Vec::new(),
                 last_variant_base: None,
                 row_exhausted: false,
                 active_plp: None,
