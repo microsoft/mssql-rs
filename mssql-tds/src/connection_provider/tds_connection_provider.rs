@@ -418,18 +418,11 @@ impl TdsConnectionProvider {
                     None => connect_future.await,
                 };
                 // A route received over shared memory is followed over TCP like
-                // any other, instead of surfacing as a permanent failure below.
-                match Self::follow_redirects(context, sm_result, deadline, &mut redirect_count, diagnosis).await {
-                    Ok((transport, negotiated_settings, execution_context, info_messages, session_state_tokens)) => {
+                // any other, instead of surfacing as a permanent failure below,
+                // and MARS starts as on any other transport.
+                match Self::logged_in(context, sm_result, deadline, &mut redirect_count, diagnosis).await {
+                    Ok(client) => {
                         debug!("Shared Memory connection succeeded, skipping SSRP");
-                        let mut client = TdsClient::new(
-                            transport,
-                            negotiated_settings,
-                            execution_context,
-                            context.clone(),
-                            session_state_tokens,
-                        );
-                        client.extend_info_messages(info_messages);
                         return Ok(client);
                     }
                     Err(err) => {

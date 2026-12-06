@@ -176,6 +176,63 @@ async fn mock_mars_concurrent_interleaved_requests() {
     assert_eq!(smp.smp_syn_count, 3);
 }
 
+/// A login the shared-memory shortcut completes starts SMP like any other, so
+/// the client does not speak plain TDS on a connection the server multiplexes.
+/// The pipe `\\.\pipe\SQLLocal\<instance>` that a local named instance's
+/// shortcut opens before SSRP is relayed to the mock server.
+#[cfg(windows)]
+#[tokio::test]
+async fn mock_mars_starts_after_a_shared_memory_login() {
+    use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 1", int_rows_response("v", &[7]));
+    let instance = format!("MARS{}", std::process::id());
+    let mut pipe = ServerOptions::new()
+        .first_pipe_instance(true)
+        .pipe_mode(PipeMode::Message)
+        .create(format!(r"\\.\pipe\SQLLocal\{instance}"))
+        .expect("create the shared-memory pipe");
+    let relay = tokio::spawn(async move {
+        pipe.connect()
+            .await
+            .expect("accept the shared-memory client");
+        let mut server = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect to the mock server");
+        let _ = tokio::io::copy_bidirectional(&mut pipe, &mut server).await;
+    });
+
+    let provider = TdsConnectionProvider {};
+    let mut client = tokio::time::timeout(
+        Duration::from_secs(10),
+        provider.create_client(mars_context(addr), &format!(r".\{instance}"), None),
+    )
+    .await
+    .expect("shared-memory login settled")
+    .expect("MARS over shared memory");
+    assert!(client.is_mars_enabled());
+
+    let mut request = client.create_request().unwrap();
+    assert_eq!(
+        request.execute("SELECT 1".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 7);
+    request.close_query().await.unwrap();
+    drop(request);
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    let _ = relay.await;
+    assert!(first_smp_details(&store).await.mars_negotiated);
+}
+
 #[tokio::test]
 async fn mock_mars_split_smp_frames_and_zero_byte_data() {
     let cfg = SmpMockConfig {
