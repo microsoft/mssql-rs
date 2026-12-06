@@ -625,7 +625,7 @@ fn captured_can_copy_narrow(state: &mut StmtState) -> bool {
     direct
 }
 
-fn is_utf16_ascii(bytes: &[u8]) -> bool {
+pub(crate) fn is_utf16_ascii(bytes: &[u8]) -> bool {
     bytes.len().is_multiple_of(2)
         && bytes
             .as_chunks::<2>()

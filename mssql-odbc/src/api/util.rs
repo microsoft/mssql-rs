@@ -134,6 +134,38 @@ pub(crate) unsafe fn copy_utf16le_with_nul(
     copied < units
 }
 
+/// Narrows ASCII-only UTF-16LE code units into bytes, one per unit. Capacity
+/// and truncation follow [`copy_with_nul`], in bytes.
+///
+/// # Safety
+/// - `dst`, if non-null, must be writable for `buf_len` bytes.
+/// - `dst` and `bytes` must not overlap.
+/// - `bytes` must hold whole UTF-16LE units, each an ASCII code point.
+pub(crate) unsafe fn copy_narrowed_utf16le_with_nul(
+    dst: *mut u8,
+    buf_len: usize,
+    bytes: &[u8],
+) -> bool {
+    debug_assert!(bytes.len().is_multiple_of(2));
+    if dst.is_null() {
+        return false;
+    }
+    let units = bytes.len() / 2;
+    if buf_len == 0 {
+        return units != 0;
+    }
+    let copied = units.min(buf_len - 1);
+    for (index, &[low, _]) in bytes.as_chunks::<2>().0.iter().take(copied).enumerate() {
+        // SAFETY: `index < copied <= buf_len - 1` and `dst` is writable for
+        // `buf_len` bytes.
+        unsafe { dst.add(index).write(low) };
+    }
+    // SAFETY: as above; the terminator lands within the buffer even when the
+    // text was truncated.
+    unsafe { dst.add(copied).write(0) };
+    copied < units
+}
+
 /// Copies `src` into a caller buffer, NUL-terminating within the buffer.
 /// Returns `true` if `src` was truncated (i.e., did not fit including the NUL
 /// terminator). A null `dst` reports no truncation - callers use it to query
