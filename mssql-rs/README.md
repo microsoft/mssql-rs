@@ -137,7 +137,10 @@ A failed or cancelled session reset always retires the connection.
 On a MARS connection, dropping an in-flight operation of a `Request` handle
 poisons only that `Request`: its later operations fail with
 `Error::Tds(mssql_tds::error::Error::UsageError(...))`. Drop it and create a new
-one; the client and its other requests stay usable.
+one. The client and its other requests stay usable when the driver settles the
+dropped request's session. When it cannot (for example an `ATTENTION` the server
+does not acknowledge in time), it retires the physical connection: check
+`is_connection_dead()` on the client or any request, and discard the client.
 
 Cancellation does not guarantee that SQL stopped executing or rolled back, so
 do not automatically retry writes. Native cooperative cancellation requires

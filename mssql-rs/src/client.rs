@@ -830,10 +830,14 @@ impl Client {
 ///
 /// Dropping an operation of this request while its I/O is pending leaves the
 /// request's session mid-response, so later operations on the same `Request`
-/// fail without I/O; drop it and create a new one. The [`Client`] and sibling
-/// requests stay usable: dropping the `Request` hands its session to the
-/// driver's cleanup, which settles it or retires the connection. As on
-/// [`Client`], streams may be dropped between yielded rows.
+/// fail without I/O; drop it and create a new one. Dropping the `Request` hands
+/// its session to the driver's cleanup. When the cleanup settles the session,
+/// the [`Client`] and sibling requests stay usable. When it cannot (an
+/// `ATTENTION` the server does not acknowledge within its bound, or a failed
+/// read or write), it retires the physical connection instead: the [`Client`]
+/// and every sibling request then report it dead through
+/// [`is_connection_dead`](Self::is_connection_dead) and must be discarded. As
+/// on [`Client`], streams may be dropped between yielded rows.
 pub struct Request<'a> {
     state: RequestState,
     send_string_parameters_as_unicode: bool,
