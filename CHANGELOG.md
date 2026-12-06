@@ -251,11 +251,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - `mssql-odbc`: integer, float, `bit`, `decimal`, `money`, GUID and date/time
   values read as character data, through bound columns or `SQLGetData`, binary
   bound to a binary or character buffer, and bound strings read as
-  `SQL_C_WCHAR`, or as `SQL_C_CHAR` when they are ASCII or the client code page
-  is UTF-8, are delivered without a heap allocation per value. On Windows that
-  per-row allocation could make the heap re-initialize memory on every row
-  once another thread shared it, roughly doubling bound fetch time with MARS
-  on.
+  `SQL_C_WCHAR`, or as `SQL_C_CHAR` when they are ASCII, already in the
+  client's single-byte code page, or the client code page is UTF-8, are
+  delivered without a heap allocation per value. On Windows that per-row
+  allocation could make the heap re-initialize memory on every row once
+  another thread shared it, roughly doubling bound fetch time with MARS on.
 
 ### Removed
 

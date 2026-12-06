@@ -2757,7 +2757,11 @@ unsafe fn deliver_encoded_string(
             && std::str::from_utf8(&bytes).is_ok())
             || (text_output.encoding.is_ascii_compatible()
                 && matches!(encoding, EncodingType::Utf8 | EncodingType::LcidBased(_))
-                && bytes.is_ascii()));
+                && bytes.is_ascii())
+            || (matches!(encoding, EncodingType::LcidBased(_))
+                && encoding
+                    .resolved_encoding()
+                    .is_some_and(|column| text_output.encoding.passes_through(column, &bytes))));
     // ASCII-only UTF-16 narrows unit for unit: exactly what decoding it and
     // encoding it in any ASCII-compatible client code page would produce.
     let narrowed_char = binding.target_type == SQL_C_CHAR
@@ -8513,14 +8517,11 @@ mod tests {
         encoding: EncodingType,
         bytes: &[u8],
         capacities: &[usize],
+        outputs: &[TextOutput],
     ) {
         let unit = if target == SQL_C_WCHAR { 2 } else { 1 };
         let value = ColumnValues::String(SqlString::new(bytes.to_vec(), encoding));
-        for text_output in [
-            TextOutput::UTF8,
-            client_output(1252, true),
-            client_output(932, true),
-        ] {
+        for &text_output in outputs {
             for &capacity in capacities {
                 let buffer_length = capacity * unit;
                 let direct = deliver_into(target, buffer_length, |b| {
@@ -8599,6 +8600,11 @@ mod tests {
                 *encoding,
                 bytes,
                 &[0, 1, 2, 5, 11, 12, 16, 17, 40],
+                &[
+                    TextOutput::UTF8,
+                    client_output(1252, true),
+                    client_output(932, true),
+                ],
             );
         }
         let narrowed = deliver_via_writer(SQL_C_CHAR, 5, |w| {
@@ -8708,8 +8714,19 @@ mod tests {
         let capacities = [
             0, 1, 2, 3, 4, 5, 7, 8, 11, 12, 16, 17, 40, 255, 256, 257, 511, 513, 2000,
         ];
+        let outputs = [
+            TextOutput::UTF8,
+            client_output(1252, true),
+            client_output(932, true),
+        ];
         for (target, encoding, bytes) in &cases {
-            assert_string_delivery_matches_decoding(*target, *encoding, bytes, &capacities);
+            assert_string_delivery_matches_decoding(
+                *target,
+                *encoding,
+                bytes,
+                &capacities,
+                &outputs,
+            );
         }
 
         let wide = |encoding, bytes: &[u8], buffer_length| {
@@ -8740,6 +8757,60 @@ mod tests {
         });
         assert_eq!(narrow.row(9), (&b"Gr\xC3\xBC\xC3\x9Fe\0\x7E"[..], 0, 7));
         assert_eq!(narrow.outcome, RowOutcome::Success);
+    }
+
+    /// Single-byte code-page text already in the client's code page is copied
+    /// as is when every byte survives decoding and re-encoding unchanged. Each
+    /// byte value, alone and in runs, must leave what that conversion leaves,
+    /// and a column in another code page must still be converted.
+    #[test]
+    fn bound_single_byte_text_passes_through_as_reencoding_does() {
+        let high: Vec<u8> = (0x80..=u8::MAX).collect();
+        for (code_page, lcid, sample) in [
+            (1252, 0x0409, &b"Caf\xE9 \xD1and\xFA \x80"[..]),
+            (1250, 0x0405, &b"Plze\xF2 \xA3\xF3d\x9F"[..]),
+            (1251, 0x0419, &b"\xCF\xF0\xE8\xE2\xE5\xF2"[..]),
+            // 0xAA is unassigned in Windows-1253.
+            (1253, 0x0408, &b"\xC1\xE8\xAA"[..]),
+        ] {
+            let encoding = collation_encoding(lcid, 0);
+            let outputs = [
+                client_output(code_page, false),
+                client_output(code_page, true),
+                client_output(1252, true),
+            ];
+            for byte in 0..=u8::MAX {
+                assert_string_delivery_matches_decoding(
+                    SQL_C_CHAR,
+                    encoding,
+                    &[byte],
+                    &[0, 1, 2],
+                    &outputs,
+                );
+            }
+            assert_string_delivery_matches_decoding(
+                SQL_C_CHAR,
+                encoding,
+                &high,
+                &[0, 1, 64, 127, 128, 129],
+                &outputs,
+            );
+            assert_string_delivery_matches_decoding(
+                SQL_C_CHAR,
+                encoding,
+                sample,
+                &[0, 1, 4, 5, 6, 40],
+                &outputs,
+            );
+        }
+        let delivered = deliver_into(SQL_C_CHAR, 6, |b| {
+            let bindings = [b];
+            let mut writer = BoundRowWriter::new(&bindings, ROW, OFFSET, client_output(1252, true));
+            writer.write_string(0, Cow::Borrowed(b"Caf\xE9"), collation_encoding(0x0409, 0));
+            writer.outcome
+        });
+        assert_eq!(delivered.row(6), (&b"Caf\xE9\0\x7E"[..], 0, 4));
+        assert_eq!(delivered.outcome, RowOutcome::Success);
     }
 
     /// A heap allocation per row on this path once tipped the Windows heap into
@@ -8863,6 +8934,34 @@ mod tests {
                     writer.outcome
                 );
             }
+        }
+
+        for (code_page, lcid, text) in [
+            (1252, 0x0409, &b"Caf\xE9 \xD1and\xFA"[..]),
+            (1250, 0x0405, &b"Plze\xF2 \xA3\xF3d\x9F"[..]),
+        ] {
+            let text_output = client_output(code_page, true);
+            let encoding = collation_encoding(lcid, 0);
+            // Also builds the code page's round-trip set before counting.
+            assert!(
+                text_output
+                    .encoding
+                    .passes_through(encoding.resolved_encoding().unwrap(), text)
+            );
+            let mut buf = [0_u8; 64];
+            let mut indicator: SqlLen = 0;
+            let bindings = [binding(
+                1,
+                SQL_C_CHAR,
+                buf.as_mut_ptr().cast(),
+                64,
+                &mut indicator,
+            )];
+            let mut writer = BoundRowWriter::new(&bindings, 0, 0, text_output);
+            let ((), allocations) =
+                count_allocations(|| writer.write_string(0, Cow::Borrowed(text), encoding));
+            assert_eq!(allocations, 0, "{encoding:?} to code page {code_page}");
+            assert_eq!(writer.outcome, RowOutcome::Success);
         }
     }
 
