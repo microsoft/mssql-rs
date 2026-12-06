@@ -16,12 +16,12 @@ use crate::protocol::{
     build_transaction_manager_response_for, build_update_count_response, parse_fedauth_token,
     parse_login7, parse_login7_auth, parse_prelogin_mars_requested, parse_sql_batch,
     parse_transaction_descriptor_header, parse_transaction_manager_flags,
-    parse_transaction_manager_request, prepend_env_changes,
+    parse_transaction_manager_request, prepend_env_changes, prepend_info_tokens,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry,
     TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY, TM_COMMIT_ERROR_KEY,
-    TM_ROLLBACK_DELAY_KEY,
+    TM_INFO_KEY, TM_ROLLBACK_DELAY_KEY,
 };
 use crate::smp::{SmpConnectionDetails, SmpMockConfig, run_smp_connection};
 use bytes::BytesMut;
@@ -862,6 +862,15 @@ impl ConnectionProcessor {
                         flags.is_some_and(|flags| flags & TM_BEGIN_NEW_XACT != 0),
                     )
                 };
+                let tm_info = self
+                    .query_registry
+                    .lock()
+                    .await
+                    .get(TM_INFO_KEY)
+                    .map(|r| r.info_tokens.clone());
+                if let Some(info) = tm_info {
+                    tokens = prepend_info_tokens(&info, tokens);
+                }
                 let mut packet_id = 1;
                 if request_type == TM_BEGIN_XACT {
                     let delay = self

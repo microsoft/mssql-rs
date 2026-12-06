@@ -1466,6 +1466,10 @@ impl TdsClient {
     }
 
     /// Begins a shared connection-scoped transaction on a MARS connection via `&self`.
+    ///
+    /// The server's informational messages for the request are discarded, as
+    /// `&self` leaves nowhere to keep them; use [`Self::begin_transaction`]
+    /// or a `TdsRequest` to read them.
     pub async fn begin_transaction_shared<'a>(
         &self,
         isolation_level: TransactionIsolationLevel,

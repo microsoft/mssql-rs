@@ -398,6 +398,12 @@ pub const TM_ROLLBACK_DELAY_KEY: &str = "__MOCK_TDS_TM_ROLLBACK_DELAY__";
 /// committing; only the key's presence is consulted.
 pub const TM_COMMIT_ERROR_KEY: &str = "__MOCK_TDS_TM_COMMIT_ERROR__";
 
+/// Makes the mock server send the registered response's
+/// [`QueryResponse::info_tokens`] ahead of every transaction manager response
+/// (begin, commit, rollback, save), failed or not. Nothing else in the
+/// registered response is consulted.
+pub const TM_INFO_KEY: &str = "__MOCK_TDS_TM_INFO__";
+
 /// Delays ATTENTION acknowledgement to exercise cancellation settlement limits.
 pub const ATTENTION_DELAY_KEY: &str = "__MOCK_TDS_ATTENTION_DELAY__";
 /// Reserved [`QueryRegistry`] key that delays the mock server's answer to an

@@ -22,11 +22,12 @@ use crate::protocol::{
     build_error_response, build_query_results, build_terminal_error_tokens,
     build_transaction_manager_response_for, build_update_count_response, parse_sql_batch,
     parse_transaction_descriptor_header, parse_transaction_manager_flags,
-    parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
+    parse_transaction_manager_request, prepend_env_changes, prepend_info_tokens,
+    prepend_reset_connection_ack,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, QueryRegistry, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY,
-    TM_COMMIT_ERROR_KEY, TM_ROLLBACK_DELAY_KEY, TerminalError,
+    TM_COMMIT_ERROR_KEY, TM_INFO_KEY, TM_ROLLBACK_DELAY_KEY, TerminalError,
 };
 
 /// `MC-SMP 2.2.1`: SMP magic byte (`SMID`).
@@ -1027,6 +1028,15 @@ async fn process_session_tds_packets(
                         request_type,
                         flags.is_some_and(|f| f & TM_BEGIN_NEW_XACT != 0),
                     )
+                };
+                let tm_info = query_registry
+                    .lock()
+                    .await
+                    .get(TM_INFO_KEY)
+                    .map(|r| r.info_tokens.clone());
+                let tokens = match tm_info {
+                    Some(info) => prepend_info_tokens(&info, tokens),
+                    None => tokens,
                 };
                 let total = (PACKET_HEADER_SIZE + tokens.len()) as u16;
                 let mut pkt = BytesMut::with_capacity(total as usize);

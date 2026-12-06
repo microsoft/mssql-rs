@@ -282,13 +282,18 @@ impl TdsClient {
                     cancel,
                     ..Default::default()
                 };
-                let res = Box::pin(mars.send_shared_transaction_request(
+                let (res, info_messages) = Box::pin(mars.send_shared_transaction_request(
                     transaction_params,
                     mars_opts,
                     self.internal_txn_owner(),
                     unless_active,
                 ))
                 .await;
+                // Nothing was sent for `Ok(false)`, so there is no new command
+                // whose messages replace the last one's.
+                if !matches!(res, Ok(false)) {
+                    self.replace_info_messages(info_messages);
+                }
                 self.execution_context
                     .set_transaction_descriptor(mars.current_transaction_descriptor());
                 mars.sync_env_into_settings(&mut self.negotiated_settings);

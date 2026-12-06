@@ -2157,6 +2157,103 @@ async fn mock_mars_failed_transaction_request_settles_its_reset_and_session() {
     let _ = server_handle.await;
 }
 
+/// A transaction request runs on a session of its own that goes back to the
+/// cache, so the INFO the server sent with its response must be handed to the
+/// client that issued it — failed or not, and replacing the last command's, as
+/// on a plain connection.
+#[tokio::test]
+async fn mock_mars_primary_transaction_requests_keep_their_info_messages() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let tm_info = |message: &str| {
+        QueryResponse::new(Vec::new(), Vec::new())
+            .with_info_tokens(vec![mssql_mock_tds::InfoMessage::new(50001, 10, message)])
+    };
+    registry
+        .lock()
+        .await
+        .register(mssql_mock_tds::TM_INFO_KEY, tm_info("on begin"));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let messages = |client: &TdsClient| -> Vec<String> {
+        client
+            .info_messages()
+            .iter()
+            .map(|info| info.message.clone())
+            .collect()
+    };
+
+    client
+        .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+        .await
+        .unwrap();
+    assert_eq!(messages(&client), ["on begin"]);
+
+    {
+        let mut reg = registry.lock().await;
+        reg.register(mssql_mock_tds::TM_INFO_KEY, tm_info("on failed commit"));
+        reg.register(
+            mssql_mock_tds::TM_COMMIT_ERROR_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()),
+        );
+    }
+    let error = client.commit_transaction(None, None).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::SqlServerError { diagnostics }
+            if diagnostics.errors.iter().any(|e| e.number == 3902)),
+        "{error:?}"
+    );
+    assert_eq!(messages(&client), ["on failed commit"]);
+
+    registry.lock().await.register(
+        mssql_mock_tds::TM_INFO_KEY,
+        QueryResponse::new(Vec::new(), Vec::new()),
+    );
+    client.rollback_transaction(None, None).await.unwrap();
+    assert!(messages(&client).is_empty(), "{:?}", messages(&client));
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A request that begins a shared transaction reports the INFO that came with
+/// the response, beside whatever its last statement left.
+#[tokio::test]
+async fn mock_mars_request_begin_transaction_keeps_its_info_messages() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry.lock().await.register(
+        mssql_mock_tds::TM_INFO_KEY,
+        QueryResponse::new(Vec::new(), Vec::new()).with_info_tokens(vec![
+            mssql_mock_tds::InfoMessage::new(50001, 10, "on begin"),
+        ]),
+    );
+    let client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut request = client.create_request().unwrap();
+
+    request
+        .begin_transaction_with_options(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    let messages: Vec<_> = request
+        .info_messages()
+        .iter()
+        .map(|info| info.message.clone())
+        .collect();
+    assert_eq!(messages, ["on begin"]);
+    assert!(client.has_active_transaction());
+
+    drop(request);
+    let mut client = client;
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 /// A COMMIT whose future is dropped after the server received it may have ended
 /// the transaction unseen, so the connection is retired.
 #[tokio::test]

@@ -1147,6 +1147,22 @@ pub fn build_commit_without_transaction_tokens() -> BytesMut {
     ))
 }
 
+/// Prefixes a transaction manager response's `tokens` with INFO tokens.
+pub fn prepend_info_tokens(
+    info: &[crate::query_response::InfoMessage],
+    tokens: BytesMut,
+) -> BytesMut {
+    if info.is_empty() {
+        return tokens;
+    }
+    let mut prefixed = BytesMut::new();
+    for message in info {
+        prefixed.extend_from_slice(&build_info_token(message));
+    }
+    prefixed.extend_from_slice(&tokens);
+    prefixed
+}
+
 /// Build a raw ERROR token (0xAA) followed by a DONE token carrying only the
 /// ERROR flag. Models a statement that fails outright — no MORE flag, no
 /// further result set — e.g. SQL Server error 1222 on a lock-timed-out

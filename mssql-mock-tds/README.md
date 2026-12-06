@@ -122,7 +122,8 @@ Registering the same query again replaces its response.
 Use `QueryResponse::with_delay` with `TM_BEGIN_DELAY_KEY`, `TM_COMMIT_DELAY_KEY`,
 or `TM_ROLLBACK_DELAY_KEY` to delay transaction responses. `ATTENTION_DELAY_KEY`
 delays cancellation acknowledgements, including those interrupting a delayed
-query, so tests can exercise unresponsive-peer cleanup.
+query, so tests can exercise unresponsive-peer cleanup. The `info_tokens` of a
+response registered under `TM_INFO_KEY` precede every transaction response.
 
 ### Supported data types
 

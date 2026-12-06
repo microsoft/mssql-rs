@@ -2577,6 +2577,9 @@ impl MarsConnection {
             .remove(&id)
     }
 
+    /// As [`send_shared_transaction_request`](Self::send_shared_transaction_request),
+    /// for callers with nowhere to keep the informational messages: they are
+    /// discarded.
     pub(crate) fn execute_shared_transaction_request(
         self: &Arc<Self>,
         transaction_params: TransactionManagementType,
@@ -2584,69 +2587,80 @@ impl MarsConnection {
         owner: &Weak<()>,
     ) -> impl Future<Output = TdsResult<()>> + Send + '_ {
         let sent = self.send_shared_transaction_request(transaction_params, options, owner, false);
-        async move { sent.await.map(|_| ()) }
+        async move { sent.await.0.map(|_| ()) }
     }
 
     /// Sends a transaction manager request on a session of its own, serialized
     /// under `txn_barrier`'s write lock. With `unless_active`, nothing is sent
     /// and `false` returned if a transaction is active once the lock is held, so
     /// concurrent callers begin at most one transaction between them.
+    ///
+    /// The informational messages the response carried come back beside the
+    /// result, failed or not: that session goes back to the cache, so they are
+    /// the caller's only copy.
     pub(crate) fn send_shared_transaction_request(
         self: &Arc<Self>,
         transaction_params: TransactionManagementType,
         options: ExecuteOptions<'_>,
         owner: &Weak<()>,
         unless_active: bool,
-    ) -> impl Future<Output = TdsResult<bool>> + Send + '_ {
+    ) -> impl Future<Output = (TdsResult<bool>, Vec<SqlInfoMessage>)> + Send + '_ {
         let allow_recovery = matches!(transaction_params, TransactionManagementType::Begin(_));
         let timeout = options.timeout;
         let cancel = options.cancel.map(|c| c.child_handle());
         let deadline = command_deadline(timeout);
         let internal_txn = self.check_internal_transaction(owner);
         async move {
-            internal_txn?;
-            // Admitted before locking: a reset carrier this request waits for
-            // needs the read lock to send, so holding the write lock across
-            // admission deadlocks.
-            let admitted = self
-                .admit_request(None, allow_recovery, timeout, cancel.as_ref())
-                .await?;
-            // Serialize TM transition against concurrent request snapshot-to-EOM dispatches.
-            let _txn_write = self.lock_txn_barrier(deadline, cancel.as_ref()).await?;
-            if unless_active && self.current_transaction_descriptor() != 0 {
-                return Ok(false);
+            let mut info_messages = Vec::new();
+            let result = async {
+                internal_txn?;
+                // Admitted before locking: a reset carrier this request waits for
+                // needs the read lock to send, so holding the write lock across
+                // admission deadlocks.
+                let admitted = self
+                    .admit_request(None, allow_recovery, timeout, cancel.as_ref())
+                    .await?;
+                // Serialize TM transition against concurrent request snapshot-to-EOM dispatches.
+                let _txn_write = self.lock_txn_barrier(deadline, cancel.as_ref()).await?;
+                if unless_active && self.current_transaction_descriptor() != 0 {
+                    return Ok(false);
+                }
+                let mut client = self.build_admitted_client(&admitted)?;
+                let opts = ExecuteOptions {
+                    timeout,
+                    cancel: cancel.as_ref(),
+                    ..Default::default()
+                };
+                let mut in_flight = TmRequestInFlight {
+                    mars: self,
+                    armed: true,
+                };
+                let res = Box::pin(
+                    client.execute_transaction_request_mars_direct(transaction_params, opts),
+                )
+                .await;
+                in_flight.armed = false;
+                info_messages = client.take_info_messages();
+                let mut reset_guard = admitted.reset_guard;
+                settle_carrier_guard(&mut client, &mut reset_guard);
+                // A server error is read to the end of its response; any other error
+                // can leave the session out of step with the server.
+                if matches!(res, Ok(()) | Err(Error::SqlServerError { .. }))
+                    && let Some(net) = client.take_network_transport_for_mars_cache()
+                {
+                    self.checkin_session(net);
+                }
+                // A session the error left with a request that may still run retires
+                // the connection when it is dropped, which must happen while the
+                // admission still counts it: released first, a failure published
+                // meanwhile could find the connection idle and recover it.
+                drop(client);
+                drop(reset_guard);
+                drop(admitted.token);
+                res.map(|()| true)
             }
-            let mut client = self.build_admitted_client(&admitted)?;
-            let opts = ExecuteOptions {
-                timeout,
-                cancel: cancel.as_ref(),
-                ..Default::default()
-            };
-            let mut in_flight = TmRequestInFlight {
-                mars: self,
-                armed: true,
-            };
-            let res =
-                Box::pin(client.execute_transaction_request_mars_direct(transaction_params, opts))
-                    .await;
-            in_flight.armed = false;
-            let mut reset_guard = admitted.reset_guard;
-            settle_carrier_guard(&mut client, &mut reset_guard);
-            // A server error is read to the end of its response; any other error
-            // can leave the session out of step with the server.
-            if matches!(res, Ok(()) | Err(Error::SqlServerError { .. }))
-                && let Some(net) = client.take_network_transport_for_mars_cache()
-            {
-                self.checkin_session(net);
-            }
-            // A session the error left with a request that may still run retires
-            // the connection when it is dropped, which must happen while the
-            // admission still counts it: released first, a failure published
-            // meanwhile could find the connection idle and recover it.
-            drop(client);
-            drop(reset_guard);
-            drop(admitted.token);
-            res.map(|()| true)
+            .await;
+            (result, info_messages)
         }
     }
 }
@@ -2931,6 +2945,17 @@ struct RequestOutputs {
 }
 
 impl RequestOutputs {
+    fn empty() -> Self {
+        Self {
+            return_values: Vec::new(),
+            return_status: None,
+            info_messages: Vec::new(),
+            last_rows_affected: -1,
+            dml_result_counts: Vec::new(),
+            code_page_conversion_loss: false,
+        }
+    }
+
     /// Moves a finished response's results out of its session client; `None`
     /// when it left nothing to report.
     fn take_from(client: &mut TdsClient) -> Option<Box<Self>> {
@@ -3661,6 +3686,9 @@ impl TdsRequest {
     }
 
     /// Begins a shared connection-scoped transaction on the underlying MARS connection.
+    ///
+    /// Informational messages the server sends with the response are added to
+    /// [`info_messages`](Self::info_messages), whether or not the request fails.
     pub async fn begin_transaction_with_options<'a>(
         &mut self,
         isolation_level: crate::message::transaction_management::TransactionIsolationLevel,
@@ -3669,7 +3697,7 @@ impl TdsRequest {
     ) -> TdsResult<()> {
         self.verify_generation()?;
         let opts = options.into();
-        Box::pin(self.mars.execute_shared_transaction_request(
+        let (res, info_messages) = Box::pin(self.mars.send_shared_transaction_request(
             TransactionManagementType::Begin(
                 crate::message::transaction_management::CreateTxnParams {
                     level: isolation_level,
@@ -3678,8 +3706,25 @@ impl TdsRequest {
             ),
             opts,
             &Weak::new(),
+            false,
         ))
-        .await
+        .await;
+        self.record_info_messages(info_messages);
+        res.map(|_| ())
+    }
+
+    fn record_info_messages(&mut self, messages: Vec<SqlInfoMessage>) {
+        if messages.is_empty() {
+            return;
+        }
+        match self.inner.as_deref_mut() {
+            Some(client) => client.extend_info_messages(messages),
+            None => self
+                .outputs
+                .get_or_insert_with(|| Box::new(RequestOutputs::empty()))
+                .info_messages
+                .extend(messages),
+        }
     }
 
     /// Drains the code-page conversion-loss flag for this request.
