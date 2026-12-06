@@ -206,6 +206,7 @@ For performance-sensitive changes:
 | [variant-hunting](./skills/variant-hunting/SKILL.md) | Sweeping sibling features and uncovered shape/scale/path axes after fixing a bug |
 | [harvest-lesson](./skills/harvest-lesson/SKILL.md) | Turning hard bugs into class-level regression tests and durable skill/ledger updates |
 | [definition-of-done](./skills/definition-of-done/SKILL.md) | Sweeping sub-items and deferred edges before declaring a track complete |
+| [perf-regression-triage](./skills/perf-regression-triage/SKILL.md) | Isolating, profiling, ablating, and fixing benchmark regressions without semantic trade-offs |
 | [code-review](./skills/code-review/SKILL.md) | Reviewing PRs and diffs against repo conventions and reference drivers |
 
 ### Path-Scoped Instructions (`.github/instructions/`)

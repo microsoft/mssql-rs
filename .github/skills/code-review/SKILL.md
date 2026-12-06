@@ -342,6 +342,17 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `&#9749;` (U+2615) an "eight-byte numeric character reference" and totalled three of
   them as 24 bytes offered to a `varchar(3)`; it is seven bytes, so 21. The 8 belonged
   to the five-digit `&#26085;` (U+65E5) example nearby.
+- **Per-call amplification on million-call ODBC entry points.** Changes touching
+  `ffi_entry!`, `exports.rs`, `get_data.rs`, `describe_col.rs`, `fetch.rs`,
+  `fetch_scroll.rs`, `exec_common.rs`, `handles/wire.rs`, or `error/diag.rs` run
+  millions of times per row-wise query, where small per-call costs compound into
+  double-digit benchmark regressions. Check for: duplicated macro bodies breaking
+  single-call-site inlining, hot exports degrading into out-of-line stubs,
+  out-of-line `Drop` calls on disarmed RAII guards, per-fetch allocations or
+  `column_metadata` scans for properties fixed per result set (or unused when
+  `bindings.is_empty()`), redundant DBC/STMT locks or repeated lookahead peeks
+  after `SQLFetch` already parked the next row, and unconditional writes to empty
+  `DiagRecords` or unchanged atomics.
 
 ## Reviewing Alongside Other Reviewers
 

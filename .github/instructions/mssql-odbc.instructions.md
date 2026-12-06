@@ -727,3 +727,26 @@ For ODBC hot paths:
     a buffered unbound row or past an ERROR token until the call msodbcsql
     would read it. Closing abandons later sets, and any held completion,
     without reporting or re-executing them.
+  - Keep million-call FFI entry points (`ffi_entry!`, `SQLFetch`/`SQLFetchScroll`,
+    `SQLGetData`, `SQLDescribeColW`) single-call-site and free of cold bloat:
+    - Do not duplicate `$body` across macro arms in `ffi_entry!`; duplicating
+      the body blocks LLVM single-call-site inlining. Keep trace setup and
+      teardown in `#[cold] #[inline(never)]` helpers behind a pointer-sized
+      RAII guard (`TracedScope`) so TLS cleanup still runs if the finish path
+      unwinds.
+    - Split rare wire-peek, cancellation, and error tails out of hot functions
+      into `#[cold] #[inline(never)]` helpers, and verify disarmed RAII guards
+      (such as `StatementOperation` after `finish_unless_cancelled` returns
+      `Ok(true)`) do not emit out-of-line `Drop` calls on the common return.
+    - Derive result-set and connection invariants once rather than per call:
+      update metadata flags (e.g. `has_json_columns`) in
+      `StmtState::refresh_metadata_caches()` / `clear_result_metadata()`, cache
+      parked-client MARS state on `ConnectionWire` (staying exact across
+      `install`, `uninstall`, `claim_for_reset`, and `restore`), skip
+      `plp_columns` snapshots when `bindings.is_empty()`, and avoid dirtying
+      cache lines on empty `DiagRecords::clear()` or unchanged
+      `publish_data_classification_version` stores.
+    - Do not repeat lookahead work already settled by `SQLFetch`: when
+      `fill_rowset` parks the next row (`Ok(true)` on a complete buffered row),
+      `finish_get_data` skips re-locking the DBC and re-peeking unless the row
+      was deferred/unpeeked or parameter-array state is active.
