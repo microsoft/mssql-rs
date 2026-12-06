@@ -639,10 +639,11 @@ three above — which the `CURRENT_CATALOG` contrast shows is not safe.
   statements, as msodbcsql does at `sqlcmisc.cpp:2879` — generalizing the
   `set_query_timeout` walk that already exists.
 - **Deferred, but cleanly rejected** with the SQLSTATE msodbcsql uses (not a
-  generic `HYC00` if msodbcsql differs): MARS (`SQL_COPT_SS_MARS_ENABLED`),
+  generic `HYC00` if msodbcsql differs):
   Always Encrypted (`COLUMN_ENCRYPTION`, `CEKEYSTOREPROVIDER`, `CEKEYSTOREDATA`,
   `CEKCACHETTL`, `TRUSTEDCMKPATHS`), DTC/XA enlistment, BCP, perf counters,
   browse-connect, `SQL_COPT_SS_QUOTED_IDENT` / `ANSI_NPW` / `CONCAT_NULL`.
+  MARS (`SQL_COPT_SS_MARS_ENABLED`) is implemented; see `docs/mars-design.md`.
 
 **Acceptance:** every id in `sqlcmisc.cpp`'s connect switch is either honored or
 returns the same `(SQLRETURN, SQLSTATE)` as msodbcsql under the S1 parity sweep;

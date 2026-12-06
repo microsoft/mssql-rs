@@ -1642,13 +1642,20 @@ msodbcsql build is measured.
     statement or `SQL_ATTR_CURRENT_CATALOG` changes the database copies its own,
     older database back when it ends, with no ENVCHANGE
     ([MS-TDS 2.2.7.9 under MARS](../../docs/protocols/spec-ambiguities.md)).
-    msodbcsql keeps reporting the database it last saw change. This driver
+    msodbcsql keeps reporting the database it last saw change: its ENVCHANGE
+    handler copies the new name into `conninfo.DataBase` and nothing else
+    refreshes it
+    (`Sql/Ntdbms/sqlncli/odbc/sqlctokn.cpp`, `case ENV_DATABASE`), and
+    `SQLGetConnectAttr(SQL_ATTR_CURRENT_CATALOG)` returns that field without
+    asking the server (`Sql/Ntdbms/sqlncli/odbc/sqlcmisc.cpp`). This driver
     marks the environment uncertain once changes overlap a running batch, and
     the next request admitted alone asks the server, so the attribute reports
     the database later statements run in.
 
-    **Evidence level: measured, without a source reading** (the msodbcsql
-    source was not available to this change). msodbcsql 18.07.0001 and this
+    **Evidence level: measured, plus a source reading of the msodbcsql
+    catalog path** (the source shows the field is only written by ENVCHANGE and
+    by `SQLSetConnectAttr`; it does not show what the server sends under
+    overlap, which the measurement establishes). msodbcsql 18.07.0001 and this
     driver against SQL Server 2025 (`17.0.5065`), `MARS_Connection=Yes`. With
     rows still pending on one statement, setting `SQL_ATTR_CURRENT_CATALOG` to
     `tempdb` returns `SQL_SUCCESS_WITH_INFO` (01000/5701) on both, and that

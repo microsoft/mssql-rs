@@ -194,7 +194,7 @@ the binding.
 | N10 | **`SQL_ATTR_RESET_CONNECTION` / connection pooling reset** | `sqlcmisc.cpp:2373-2463` | Pooling is not implemented in this driver yet. mssql-python's `Connection::reset` (`connection.cpp:478-524`) needs it, but it is a separate work item; the isolation-reset half of it is already covered by G3. |
 | N11 | **DM-faking `SQL_CB_PRESERVE` first-call trick** | `sqlcinfo.cpp:1139-1154` | Windows Driver Manager work-around that returns `SQL_CB_PRESERVE` on the *first* `SQL_CURSOR_COMMIT_BEHAVIOR` call to suppress statement re-preparation. We always return the truthful `SQL_CB_CLOSE`. Deliberate, documented divergence. |
 | N12 | **`SQLTransact` (ODBC 2.x)** | Not defined in msodbcsql either | The Driver Manager maps `SQLTransact` onto `SQLEndTran`; no driver export is needed. |
-| N13 | **MARS-specific transaction interaction** | `sqlccmd.cpp:10360` | MARS is not implemented in this driver. |
+| N13 | *(Implemented — see [mars-design.md](../../docs/mars-design.md) §5.)* **MARS-specific transaction interaction** | — | With `MARS_Connection=Yes` the transaction is connection-wide: statements on different `HSTMT`s share it, the manual-commit begin runs once (`begin_transaction_if_none`, re-checked under the transaction lock), and `SQLEndTran` takes the lock exclusively so no statement stamps a stale descriptor. |
 | N14 | **`SET XACT_ABORT` management** | — | Not emitted by msodbcsql either; purely an application concern. |
 
 ---

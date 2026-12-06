@@ -247,11 +247,11 @@ status describes the current crate, not merely whether supporting code exists in
 - High-performance bulk import/export targeting >50K rows/sec
 - FFI wiring for all BCP entry points
 
-### Phase 14: MARS — Deferred
-- SQLSetConnectAttr(SQL_COPT_SS_MARS_ENABLED) to enable/disable MARS
-- Multiple active SQLExecDirect / SQLFetch calls on separate statements sharing one connection
-- TDS session multiplexing — delegated to mssql-tds; ODBC layer routes results to correct statement handle
-- When MARS is off, return HY000 if a second statement executes while results are pending
+### Phase 14: MARS — Implemented
+- `MARS_Connection=Yes|No` and symmetric `SQLSetConnectAttr(SQL_COPT_SS_MARS_ENABLED)` (`HY011` once connected, `HY092` above `SQL_MARS_ENABLED_YES`); `SQL_ACTIVE_STATEMENTS` stays 1, as msodbcsql reports
+- Multiple active `SQLExecDirect` / `SQLFetch` calls on separate statements sharing one connection, each `HSTMT` holding its own MARS slot
+- TDS session multiplexing — delegated to mssql-tds; the ODBC layer checks out a `WireLease` per call and routes results to the right statement handle
+- Design, slices and test plan: `docs/mars-design.md` (Slice 6) and `docs/mars-test-plan.md`
 
 ### Phase 15: Asynchronous Execution (Polling Method) — Planned
 

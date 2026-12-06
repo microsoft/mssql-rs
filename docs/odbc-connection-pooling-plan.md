@@ -175,7 +175,7 @@ Validated topologies:
 | Azure SQL Database (via gateway) | **not covered** |
 | Azure SQL Managed Instance | **not covered** |
 | Down-level SQL Server (2016/2017/2019) | **not covered** |
-| MARS | n/a — this driver does not implement MARS |
+| MARS | **not covered** — outside this matrix; the reset path under MARS is specified in [mars-design.md](mars-design.md) §5 |
 
 The residual risk is scoped, not eliminated: if any of the uncovered topologies
 honours the bit without emitting type 18, the failure surfaces on whichever
