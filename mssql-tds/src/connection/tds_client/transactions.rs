@@ -74,7 +74,10 @@ impl TdsClient {
     /// (e.g. the autocommit-off prologue a driver runs before every statement)
     /// cannot wait past a caller-supplied deadline. Mirrors msodbcsql's
     /// `CheckOptions`, which passes `GetQueryTimeOut(lpstmt)` to
-    /// `ExecTMRImmediate` (`sqlccmd.cpp:10572-10586`).
+    /// `ExecTMRImmediate` (`sqlccmd.cpp:10572-10586`). It begins one even when
+    /// a transaction is active; on a MARS connection, where another session may
+    /// begin one at any time, a begin that should happen only without one
+    /// belongs in [`begin_transaction_if_none`](Self::begin_transaction_if_none).
     #[instrument(skip(self, options), level = "info")]
     pub async fn begin_transaction_with_options<'a>(
         &mut self,
@@ -82,11 +85,7 @@ impl TdsClient {
         name: Option<String>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        if self.command_is_busy() {
-            return Err(UsageError(
-                "Cannot begin transaction while another batch is executing.".to_string(),
-            ));
-        }
+        self.start_transaction_request("begin transaction")?;
         self.execute_transaction_request(
             TransactionManagementType::Begin(CreateTxnParams {
                 level: isolation_level,
@@ -112,11 +111,7 @@ impl TdsClient {
         name: Option<String>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<bool> {
-        if self.command_is_busy() {
-            return Err(UsageError(
-                "Cannot begin transaction while another batch is executing.".to_string(),
-            ));
-        }
+        self.start_transaction_request("begin transaction")?;
         self.send_transaction_request(
             TransactionManagementType::Begin(CreateTxnParams {
                 level: isolation_level,
@@ -135,11 +130,7 @@ impl TdsClient {
     /// [`rollback_transaction`](Self::rollback_transaction) to partially undo work.
     #[instrument(skip(self), level = "info")]
     pub async fn save_transaction(&mut self, name: String) -> TdsResult<()> {
-        if self.command_is_busy() {
-            return Err(UsageError(
-                "Cannot save transaction while another batch is executing.".to_string(),
-            ));
-        }
+        self.start_transaction_request("save transaction")?;
         self.execute_transaction_request(
             TransactionManagementType::Save(name),
             ExecuteOptions::default(),
@@ -172,11 +163,7 @@ impl TdsClient {
         create_txn_params: Option<CreateTxnParams>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        if self.command_is_busy() {
-            return Err(UsageError(
-                "Cannot commit transaction while another batch is executing.".to_string(),
-            ));
-        }
+        self.start_transaction_request("commit transaction")?;
         self.execute_transaction_request(
             TransactionManagementType::Commit {
                 name,
@@ -212,11 +199,7 @@ impl TdsClient {
         create_txn_params: Option<CreateTxnParams>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        if self.command_is_busy() {
-            return Err(UsageError(
-                "Cannot rollback transaction while another batch is executing.".to_string(),
-            ));
-        }
+        self.start_transaction_request("rollback transaction")?;
         self.execute_transaction_request(
             TransactionManagementType::Rollback {
                 name,
@@ -239,6 +222,20 @@ impl TdsClient {
             .map(|_| ())
     }
 
+    /// Refuses a transaction request while a command runs, naming it as
+    /// `operation`. Clears
+    /// [`last_transaction_request_began`](Self::last_transaction_request_began)
+    /// first, so a refused call does not report an earlier call's transaction.
+    fn start_transaction_request(&mut self, operation: &str) -> TdsResult<()> {
+        self.last_transaction_request_began = false;
+        if self.command_is_busy() {
+            return Err(UsageError(format!(
+                "Cannot {operation} while another batch is executing."
+            )));
+        }
+        Ok(())
+    }
+
     /// Sends a transaction manager request. With `unless_active`, nothing is
     /// sent and `false` returned if a transaction is active, judged where the
     /// request is serialized against other transaction requests.
@@ -249,12 +246,7 @@ impl TdsClient {
         operation_deadline: Option<Instant>,
         unless_active: bool,
     ) -> TdsResult<bool> {
-        if self.command_is_busy() {
-            return Err(UsageError(
-                "Cannot execute a transaction request while another batch is executing."
-                    .to_string(),
-            ));
-        }
+        self.start_transaction_request("execute a transaction request")?;
         Self::bulk_copy_time_remaining(operation_deadline)?;
         if let Some(mars) = self.mars.as_ref() {
             mars.check_internal_transaction(self.internal_txn_owner())?;
@@ -277,43 +269,51 @@ impl TdsClient {
                 .as_ref()
                 .is_some_and(|s| !s.is_child_session);
             if is_primary {
+                // The primary keeps a finished command's session until its next
+                // command, and this request runs on a session of its own: hand
+                // the session over first, so a response end the server still
+                // owes on it is settled, and waited for, like a request's.
+                self.release_mars_primary_session_if_clean();
                 let mars_opts = ExecuteOptions {
                     timeout,
                     cancel,
                     ..Default::default()
                 };
-                let (res, info_messages) = Box::pin(mars.send_shared_transaction_request(
+                let outcome = Box::pin(mars.send_shared_transaction_request(
                     transaction_params,
                     mars_opts,
                     self.internal_txn_owner(),
                     unless_active,
+                    operation_deadline,
                 ))
                 .await;
+                self.last_transaction_request_began = outcome.began_transaction;
                 // Nothing was sent for `Ok(false)`, so there is no new command
                 // whose messages replace the last one's.
-                if !matches!(res, Ok(false)) {
-                    self.replace_info_messages(info_messages);
+                if !matches!(outcome.result, Ok(false)) {
+                    self.replace_info_messages(outcome.info_messages);
                 }
                 self.execution_context
                     .set_transaction_descriptor(mars.current_transaction_descriptor());
                 mars.sync_env_into_settings(&mut self.negotiated_settings);
-                return res;
+                return outcome.result;
             }
             // Child MARS session (e.g. `MarsSessionLease` in `mssql-odbc`):
-            // serialize against concurrent statement sends via `txn_barrier` write lock.
-            let deadline = match (
+            // serialize against concurrent statement sends via `txn_barrier` write
+            // lock, once other sessions' settlements are done. One deadline covers
+            // that wait, the lock and the request.
+            let deadline = crate::connection::mars::earliest_deadline(
                 operation_deadline.map(tokio::time::Instant::from_std),
                 crate::connection::mars::command_deadline(timeout),
-            ) {
-                (Some(operation), Some(command)) => Some(operation.min(command)),
-                (operation, command) => operation.or(command),
-            };
-            let _txn_write_guard = mars.lock_txn_barrier(deadline, cancel).await?;
+            );
+            let _txn_write_guard = mars.lock_txn_barrier_settled(deadline, cancel).await?;
             self.execution_context
                 .set_transaction_descriptor(mars.current_transaction_descriptor());
-            if unless_active && self.execution_context.has_active_transaction() {
+            let active = self.execution_context.has_active_transaction();
+            if unless_active && active {
                 return Ok(false);
             }
+            let begin = matches!(transaction_params, TransactionManagementType::Begin(_));
             if let Some(state) = self.mars_state.as_mut() {
                 state.in_tm_request = true;
             }
@@ -322,26 +322,53 @@ impl TdsClient {
                     transaction_params,
                     timeout,
                     cancel,
-                    operation_deadline,
+                    deadline.map(tokio::time::Instant::into_std),
                 )
                 .await;
             if let Some(state) = self.mars_state.as_mut() {
                 state.in_tm_request = false;
             }
+            // The response's final DONE can still be followed by the packet
+            // that ends its message, and this session stays with its owner.
+            // Read it while the transaction lock is held, so the next
+            // transaction request cannot reach the server while this one
+            // still counts as pending (spec-ambiguities.md, MS-TDS 2.2.5.3.2).
+            // As in a settlement, the outcome stands and a failure retires the
+            // connection: this session could not be settled.
+            if matches!(
+                res,
+                Ok(()) | Err(crate::error::Error::SqlServerError { .. })
+            ) && let Some(net) = self.transport.as_network_mut()
+                && let Err(error) = net.read_response_tail().await
+            {
+                warn!(
+                    %error,
+                    "MARS transaction response's final packet was not read; retiring physical connection"
+                );
+                mars.mark_unrecoverable();
+            }
+            // Judged under the lock, so no other transaction request ran since.
+            self.last_transaction_request_began =
+                begin && !active && mars.current_transaction_descriptor() != 0;
             return res.map(|()| true);
         }
 
-        if unless_active && self.execution_context.has_active_transaction() {
+        let active = self.execution_context.has_active_transaction();
+        if unless_active && active {
             return Ok(false);
         }
-        self.execute_transaction_request_raw(
-            transaction_params,
-            timeout,
-            cancel,
-            operation_deadline,
-        )
-        .await
-        .map(|()| true)
+        let begin = matches!(transaction_params, TransactionManagementType::Begin(_));
+        let res = self
+            .execute_transaction_request_raw(
+                transaction_params,
+                timeout,
+                cancel,
+                operation_deadline,
+            )
+            .await;
+        self.last_transaction_request_began =
+            begin && !active && self.execution_context.has_active_transaction();
+        res.map(|()| true)
     }
 
     pub(super) async fn execute_transaction_request_raw(

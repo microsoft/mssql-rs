@@ -16,8 +16,8 @@ use tracing::{debug, warn};
 
 use crate::prepared::{PreparedPlans, RpcProcCall};
 use crate::protocol::{
-    PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError, TM_BEGIN_NEW_XACT, TM_BEGIN_XACT,
-    TM_COMMIT_XACT, TM_ROLLBACK_XACT, build_attention_ack_packet,
+    PACKET_HEADER_SIZE, PacketHeader, PacketStatus, PacketType, ProtocolError, TM_BEGIN_NEW_XACT,
+    TM_BEGIN_XACT, TM_COMMIT_XACT, TM_ROLLBACK_XACT, build_attention_ack_packet,
     build_commit_without_transaction_tokens, build_done_token, build_done_token_with_status,
     build_error_response, build_query_results, build_terminal_error_tokens,
     build_transaction_manager_response_for, build_update_count_response, parse_sql_batch,
@@ -26,8 +26,8 @@ use crate::protocol::{
     prepend_reset_connection_ack,
 };
 use crate::query_response::{
-    ATTENTION_DELAY_KEY, QueryRegistry, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY,
-    TM_COMMIT_ERROR_KEY, TM_INFO_KEY, TM_ROLLBACK_DELAY_KEY, TerminalError,
+    ATTENTION_DELAY_KEY, QueryRegistry, TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY,
+    TM_COMMIT_DELAY_KEY, TM_COMMIT_ERROR_KEY, TM_INFO_KEY, TM_ROLLBACK_DELAY_KEY, TerminalError,
 };
 
 /// `MC-SMP 2.2.1`: SMP magic byte (`SMID`).
@@ -194,6 +194,11 @@ pub struct SmpMockConfig {
     /// DONE arriving in a packet without EOM, as a server whose last token fills
     /// a packet can send it.
     pub empty_eom_after_response: bool,
+    /// Holds the payload-free end-of-message packet of
+    /// `empty_eom_after_response` this long after its response, as a server that
+    /// still owes a response's last packet; its request counts as pending
+    /// meanwhile, so a COMMIT or ROLLBACK from another session fails with 3981.
+    pub empty_eom_delay: Option<std::time::Duration>,
 }
 
 impl Default for SmpMockConfig {
@@ -209,6 +214,7 @@ impl Default for SmpMockConfig {
             stall_ack_release_after: None,
             server_fin_after_response_on_sid: None,
             empty_eom_after_response: false,
+            empty_eom_delay: None,
         }
     }
 }
@@ -245,6 +251,12 @@ pub struct SmpConnectionDetails {
     /// arrival order (MS-TDS 2.2.6.6), such as `sp_prepexec`, `sp_execute` or
     /// `sp_unprepare` and the handle it names.
     pub rpc_calls: Vec<(u16, RpcProcCall)>,
+    /// Request types (`MS-TDS 2.2.6.9`) of the transaction manager requests that
+    /// arrived while a request on another session was still pending (running or
+    /// owing output), in arrival order. SQL Server refuses COMMIT and ROLLBACK
+    /// then with error 3981 (spec-ambiguities.md, MS-TDS 2.2.5.3.2); this records
+    /// every type, including those the mock answers normally.
+    pub tm_requests_beside_pending: Vec<u16>,
 }
 
 /// One TDS packet the mock received inside an SMP `DATA` frame.
@@ -297,6 +309,8 @@ struct ServerSmpSession {
     in_flight_task: Option<AbortHandle>,
     /// The server sent `FIN`: the session is in FIN SENT (`MC-SMP 3.1.1.2`).
     fin_sent: bool,
+    /// A response's last packet held until the instant, per `empty_eom_delay`.
+    held_eom: Option<(Bytes, tokio::time::Instant)>,
 }
 
 impl ServerSmpSession {
@@ -315,6 +329,21 @@ impl ServerSmpSession {
             current_message_reset: false,
             in_flight_task: None,
             fin_sent: false,
+            held_eom: None,
+        }
+    }
+
+    /// Whether this session's request still runs or owes output.
+    fn request_pending(&self) -> bool {
+        self.in_flight_task.is_some() || !self.pending_sends.is_empty() || self.held_eom.is_some()
+    }
+
+    /// Queues a held last packet once its time has come.
+    fn release_held_eom(&mut self, now: tokio::time::Instant) {
+        if self.held_eom.as_ref().is_some_and(|&(_, at)| at <= now)
+            && let Some((eom, _)) = self.held_eom.take()
+        {
+            self.pending_sends.push_back(eom);
         }
     }
 
@@ -341,7 +370,7 @@ impl ServerSmpSession {
                 packet[1] &= !0x01;
                 let next_id = packet[6].wrapping_add(1);
                 self.pending_sends.push_back(packet.freeze());
-                self.pending_sends.push_back(Bytes::copy_from_slice(&[
+                let eom = Bytes::copy_from_slice(&[
                     PacketType::TabularResult as u8,
                     0x01,
                     0x00,
@@ -350,7 +379,13 @@ impl ServerSmpSession {
                     0x00,
                     next_id,
                     0x00,
-                ]));
+                ]);
+                match config.empty_eom_delay {
+                    Some(delay) => {
+                        self.held_eom = Some((eom, tokio::time::Instant::now() + delay));
+                    }
+                    None => self.pending_sends.push_back(eom),
+                }
             } else {
                 self.pending_sends.push_back(packet.freeze());
             }
@@ -367,6 +402,8 @@ struct CompletedResponse {
     sid: u16,
     response: BytesMut,
     after: AfterResponse,
+    /// Not the response's last part: its request stays in flight.
+    partial: bool,
 }
 
 /// What the server does once a response is sent.
@@ -409,6 +446,10 @@ where
     let mut prepared = PreparedPlans::default();
 
     loop {
+        let now = tokio::time::Instant::now();
+        for session in sessions.values_mut() {
+            session.release_held_eom(now);
+        }
         // Flush any outbound SMP frames whose send window is currently open.
         flush_all_outbound(
             &mut writer,
@@ -418,7 +459,17 @@ where
         .await?;
 
         let release_at = stall_release;
+        let held_until = sessions
+            .values()
+            .filter_map(|session| session.held_eom.as_ref().map(|&(_, at)| at))
+            .min();
         tokio::select! {
+            () = async {
+                match held_until {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
             () = async {
                 match release_at {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -519,9 +570,8 @@ where
                                     header.sid
                                 )));
                             };
-                            let active = session.in_flight_task.is_some()
-                                || !session.pending_batch.is_empty()
-                                || !session.pending_sends.is_empty();
+                            let active = session.request_pending()
+                                || !session.pending_batch.is_empty();
                             if let Some(abort) = session.in_flight_task.take() {
                                 abort.abort();
                             }
@@ -544,14 +594,12 @@ where
                             on_update(details, tx_headers, tm_requests).await;
                         }
                         SmpFlags::Data => {
-                            // SQL Server answers COMMIT or ROLLBACK with error 3981 while
-                            // another request of the connection still runs or has output
-                            // it cannot send.
+                            // SQL Server refuses COMMIT, ROLLBACK and a BEGIN outside a
+                            // transaction while another request of the connection still
+                            // runs or has output it cannot send.
                             let requests_pending_elsewhere =
                                 sessions.iter().any(|(&sid, other)| {
-                                    sid != header.sid
-                                        && (other.in_flight_task.is_some()
-                                            || !other.pending_sends.is_empty())
+                                    sid != header.sid && other.request_pending()
                                 });
                             let session = sessions.get_mut(&header.sid).ok_or_else(|| {
                                 ProtocolError::Protocol(format!(
@@ -638,10 +686,13 @@ where
             }
             Some(completed) = resp_rx.recv() => {
                 if let Some(session) = sessions.get_mut(&completed.sid) {
-                    session.in_flight_task = None;
+                    if !completed.partial {
+                        session.in_flight_task = None;
+                    }
                     session.enqueue_tds_response(completed.response, &config);
-                    if config.server_fin_after_response_on_sid == Some(completed.sid)
-                        || completed.after == AfterResponse::FinSession
+                    if !completed.partial
+                        && (config.server_fin_after_response_on_sid == Some(completed.sid)
+                            || completed.after == AfterResponse::FinSession)
                     {
                         session.pending_server_fin = true;
                     }
@@ -698,7 +749,12 @@ async fn flush_all_outbound<W: AsyncWrite + Unpin>(
             );
             write_smp_frame(writer, hdr, &payload).await?;
         }
-        if session.pending_sends.is_empty() && session.pending_server_fin {
+        // A held last packet goes out before the FIN (MC-SMP 3.1.5.1.1: no DATA
+        // follows a FIN).
+        if session.pending_sends.is_empty()
+            && session.held_eom.is_none()
+            && session.pending_server_fin
+        {
             session.pending_server_fin = false;
             session.fin_sent = true;
             let fin = SmpHeader::fin(
@@ -975,15 +1031,35 @@ async fn process_session_tds_packets(
                 let request_type = parse_transaction_manager_request(packet_body).unwrap_or(0);
                 let flags = parse_transaction_manager_flags(packet_body);
                 tm_requests.push((request_type, flags));
-                if requests_pending_elsewhere
-                    && matches!(request_type, TM_COMMIT_XACT | TM_ROLLBACK_XACT)
-                {
-                    let tokens = build_terminal_error_tokens(&TerminalError::new(
+                if requests_pending_elsewhere {
+                    details.tm_requests_beside_pending.push(request_type);
+                }
+                // While another request of the connection is pending, SQL Server
+                // refuses COMMIT and ROLLBACK with 3981, and a BEGIN outside a
+                // transaction with 3988, beginning nothing (spec-ambiguities.md,
+                // MS-TDS 2.2.5.3.2).
+                let refusal = match request_type {
+                    _ if !requests_pending_elsewhere => None,
+                    TM_COMMIT_XACT | TM_ROLLBACK_XACT => Some((
                         3981,
-                        16,
                         "The transaction operation cannot be performed because there are \
                          pending requests working on this transaction.",
-                    ));
+                    )),
+                    TM_BEGIN_XACT
+                        if parse_transaction_descriptor_header(packet_body)
+                            .is_some_and(|(descriptor, _)| descriptor == 0) =>
+                    {
+                        Some((
+                            3988,
+                            "New transaction is not allowed because there are other threads \
+                             running in the session.",
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some((number, message)) = refusal {
+                    let tokens =
+                        build_terminal_error_tokens(&TerminalError::new(number, 16, message));
                     let total = (PACKET_HEADER_SIZE + tokens.len()) as u16;
                     let mut pkt = BytesMut::with_capacity(total as usize);
                     PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
@@ -1047,15 +1123,34 @@ async fn process_session_tds_packets(
                 } else {
                     pkt
                 };
-                dispatch_response(
-                    session,
-                    resp_tx,
-                    config,
-                    sid,
-                    delay,
-                    resp,
-                    AfterResponse::Nothing,
-                );
+                let completion_delay = if request_type == TM_BEGIN_XACT && !commit_fails {
+                    query_registry
+                        .lock()
+                        .await
+                        .get(TM_BEGIN_COMPLETION_DELAY_KEY)
+                        .and_then(|r| r.delay)
+                } else {
+                    None
+                };
+                match completion_delay {
+                    Some(completion_delay) => dispatch_begun_then_done(
+                        session,
+                        resp_tx,
+                        sid,
+                        delay,
+                        resp,
+                        completion_delay,
+                    ),
+                    None => dispatch_response(
+                        session,
+                        resp_tx,
+                        config,
+                        sid,
+                        delay,
+                        resp,
+                        AfterResponse::Nothing,
+                    ),
+                }
             }
             PacketType::BulkLoad => {
                 // Rows are not stored; a final DONE completes the bulk load.
@@ -1107,6 +1202,7 @@ fn dispatch_response(
                 sid,
                 response,
                 after,
+                partial: false,
             });
         });
         session.in_flight_task = Some(handle.abort_handle());
@@ -1115,6 +1211,7 @@ fn dispatch_response(
             sid,
             response,
             after,
+            partial: false,
         });
     } else {
         session.enqueue_tds_response(response, config);
@@ -1124,6 +1221,55 @@ fn dispatch_response(
             session.pending_server_fin = true;
         }
     }
+}
+
+/// Sends a one-packet BEGIN response (after `delay`) in two parts, as
+/// [`TM_BEGIN_COMPLETION_DELAY_KEY`] asks: its transaction ENVCHANGE in a packet
+/// without EOM, then its final DONE once `completion_delay` passes. The request
+/// stays in flight in between, so an ATTENTION then cancels only the DONE: the
+/// transaction has begun.
+fn dispatch_begun_then_done(
+    session: &mut ServerSmpSession,
+    resp_tx: &mpsc::UnboundedSender<CompletedResponse>,
+    sid: u16,
+    delay: Option<Duration>,
+    response: BytesMut,
+    completion_delay: Duration,
+) {
+    let packet = |payload: &[u8], id: u8, last: bool| {
+        let total = (PACKET_HEADER_SIZE + payload.len()) as u16;
+        let mut header = PacketHeader::new(PacketType::TabularResult, total, id);
+        if !last {
+            header.status = PacketStatus::normal();
+        }
+        let mut packet = BytesMut::with_capacity(usize::from(total));
+        header.write(&mut packet);
+        packet.extend_from_slice(payload);
+        packet
+    };
+    let split = response.len() - build_done_token(0).len();
+    let begun = packet(&response[PACKET_HEADER_SIZE..split], 1, false);
+    let done = packet(&response[split..], 2, true);
+    let tx = resp_tx.clone();
+    let handle = tokio::spawn(async move {
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let _ = tx.send(CompletedResponse {
+            sid,
+            response: begun,
+            after: AfterResponse::Nothing,
+            partial: true,
+        });
+        tokio::time::sleep(completion_delay).await;
+        let _ = tx.send(CompletedResponse {
+            sid,
+            response: done,
+            after: AfterResponse::Nothing,
+            partial: false,
+        });
+    });
+    session.in_flight_task = Some(handle.abort_handle());
 }
 
 #[cfg(test)]
@@ -1711,5 +1857,65 @@ mod tests {
         drop(client_io);
         let (result, _) = server_task.await.unwrap();
         result.unwrap();
+    }
+
+    /// As SQL Server 2025 answers it, a BEGIN outside a transaction fails with
+    /// 3988 while another request has unsent output. One inside a transaction
+    /// was not measured, so it is answered as usual.
+    #[tokio::test]
+    async fn begin_outside_a_transaction_while_another_request_has_unsent_output_fails_with_3988() {
+        for (descriptor, refused) in [(0u64, true), (0x55, false)] {
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let rows: Vec<Row> = (0..10_000)
+                .map(|i| Row::new(vec![ColumnValue::Int(i)]))
+                .collect();
+            registry.lock().await.register(
+                "SELECT BIG",
+                QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
+            );
+            let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+            write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+            write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
+            let big = build_sql_batch_packet("SELECT BIG");
+            write_frame(&mut client_io, SmpHeader::data(0, big.len(), 1, 4), &big).await;
+
+            let mut begin_body = Vec::new();
+            begin_body.extend_from_slice(&22u32.to_le_bytes());
+            begin_body.extend_from_slice(&18u32.to_le_bytes());
+            begin_body.extend_from_slice(&2u16.to_le_bytes());
+            begin_body.extend_from_slice(&descriptor.to_le_bytes());
+            begin_body.extend_from_slice(&1u32.to_le_bytes());
+            begin_body.extend_from_slice(&TM_BEGIN_XACT.to_le_bytes());
+            begin_body.extend_from_slice(&[0, 0]); // isolation level, no name
+            let begin = tds_packet(PacketType::TransactionManager as u8, 0x01, &begin_body);
+            write_frame(
+                &mut client_io,
+                SmpHeader::data(1, begin.len(), 1, 4),
+                &begin,
+            )
+            .await;
+
+            let answer = loop {
+                let (hdr, body) = read_frame_within(&mut client_io).await;
+                if hdr.sid == 1 {
+                    break body;
+                }
+            };
+            if refused {
+                assert_eq!(answer[PACKET_HEADER_SIZE], 0xAA, "ERROR token");
+                let number = u32::from_le_bytes(
+                    answer[PACKET_HEADER_SIZE + 3..PACKET_HEADER_SIZE + 7]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(number, 3988);
+            } else {
+                assert_eq!(answer[PACKET_HEADER_SIZE], 0xE3, "ENVCHANGE beginning it");
+            }
+
+            drop(client_io);
+            let (result, _) = server_task.await.unwrap();
+            result.unwrap();
+        }
     }
 }

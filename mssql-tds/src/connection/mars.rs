@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -26,7 +26,8 @@ use crate::connection::execution_context::ExecutionContext;
 use crate::connection::session_recovery::{RecoveryContext, SessionRecoveryData};
 use crate::connection::tds_client::{
     BufferedRowPoll, CursorColumn, CursorPoll, ExecuteOptions, PlpChunk, PreparedStatement,
-    ResultSet, StatementId, StatementResult, StreamedParamStatus, TdsClient, reconnect_with_policy,
+    ResultSet, ResultSetDescription, StatementId, StatementResult, StreamedParamStatus, TdsClient,
+    reconnect_with_policy,
 };
 use crate::connection::transport::any_transport::AnyTransport;
 use crate::connection::transport::network_transport::{
@@ -366,6 +367,17 @@ pub(crate) fn command_deadline(timeout_sec: Option<u32>) -> Option<tokio::time::
     timeout_sec
         .filter(|seconds| *seconds > 0)
         .map(|seconds| tokio::time::Instant::now() + Duration::from_secs(u64::from(seconds)))
+}
+
+/// The earlier of two optional deadlines; `None` only when neither is set.
+pub(crate) fn earliest_deadline(
+    a: Option<tokio::time::Instant>,
+    b: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Awaits `wait` unless `deadline` passes or `cancel` fires first.
@@ -794,6 +806,12 @@ pub(crate) struct MarsConnection {
     /// instead of deep-cloning `negotiated_template` for every command.
     spare_settings: Mutex<Vec<NegotiatedSettings>>,
     cleanup_tasks: Mutex<JoinSet<()>>,
+    /// Settlements in flight: sessions of requests that finished or were
+    /// dropped, whose response the server may still be sending. Transaction
+    /// manager requests wait for them (see `lock_txn_barrier_settled`).
+    settlements: AtomicUsize,
+    /// Woken when the last settlement in flight ends.
+    settled_notify: Notify,
     #[cfg(any(test, feature = "test-util"))]
     unparsed_settlements: Mutex<MarsSettlementCounts>,
 }
@@ -846,6 +864,8 @@ impl MarsConnection {
             negotiated_template: Mutex::new(negotiated_clone),
             spare_settings: Mutex::new(Vec::new()),
             cleanup_tasks: Mutex::new(JoinSet::new()),
+            settlements: AtomicUsize::new(0),
+            settled_notify: Notify::new(),
             #[cfg(any(test, feature = "test-util"))]
             unparsed_settlements: Mutex::new(MarsSettlementCounts::default()),
         });
@@ -1425,8 +1445,25 @@ impl MarsConnection {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<AdmittedMarsOp> {
+        self.admit_request_until(
+            caller_generation,
+            allow_recovery,
+            command_deadline(timeout_sec),
+            cancel_handle,
+        )
+        .await
+    }
+
+    /// [`admit_request`](Self::admit_request) within an absolute `deadline`, for a
+    /// command whose budget also covers waits before and after its admission.
+    pub(crate) async fn admit_request_until(
+        self: &Arc<Self>,
+        caller_generation: Option<u64>,
+        allow_recovery: bool,
+        deadline: Option<tokio::time::Instant>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<AdmittedMarsOp> {
         let mut bound_gen = caller_generation;
-        let deadline = command_deadline(timeout_sec);
 
         loop {
             if cancel_handle.is_some_and(|h| h.cancel_token.is_cancelled()) {
@@ -2006,9 +2043,13 @@ impl MarsConnection {
                     warn!("MARS session cleanup cancelled before settling; retiring connection");
                     self.mars.mark_unrecoverable();
                 }
+                if self.mars.settlements.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    self.mars.settled_notify.notify_waiters();
+                }
             }
         }
 
+        self.settlements.fetch_add(1, Ordering::AcqRel);
         let guard = CleanupGuard {
             mars: Arc::clone(self),
             _token: token,
@@ -2149,6 +2190,52 @@ impl MarsConnection {
             "waiting for other MARS requests to finish sending",
         )
         .await
+    }
+
+    /// Waits until no settlement is in flight (see `settlements`).
+    pub(crate) async fn wait_for_settlements(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        cancel: Option<&CancelHandle>,
+    ) -> TdsResult<()> {
+        loop {
+            let settled = self.settled_notify.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            if self.settlements.load(Ordering::Acquire) == 0 {
+                return Ok(());
+            }
+            bounded_wait(
+                settled,
+                deadline,
+                cancel,
+                "waiting for finished MARS requests to settle",
+            )
+            .await?;
+        }
+    }
+
+    /// [`lock_txn_barrier`](Self::lock_txn_barrier) for a transaction manager
+    /// request, taken once no settlement is in flight. A request that finished
+    /// or was dropped can still be running server-side, or owe the packet that
+    /// ends its response (`SmpSettlement::Tail`); SQL Server counts it as
+    /// pending and refuses COMMIT and ROLLBACK with error 3981 then
+    /// (spec-ambiguities.md, MS-TDS 2.2.5.3.2). Only work the application let go
+    /// of is waited for: a request it still holds is its own to finish, as with
+    /// msodbcsql. The wait happens outside the lock, which a withdrawal being
+    /// settled may still hold for reading, and is checked again under it.
+    pub(crate) async fn lock_txn_barrier_settled(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        cancel: Option<&CancelHandle>,
+    ) -> TdsResult<OwnedRwLockWriteGuard<()>> {
+        loop {
+            self.wait_for_settlements(deadline, cancel).await?;
+            let barrier = self.lock_txn_barrier(deadline, cancel).await?;
+            if self.settlements.load(Ordering::Acquire) == 0 {
+                return Ok(barrier);
+            }
+        }
     }
 
     /// Waits behind a transaction manager request holding the barrier, which can
@@ -2586,8 +2673,9 @@ impl MarsConnection {
         options: ExecuteOptions<'_>,
         owner: &Weak<()>,
     ) -> impl Future<Output = TdsResult<()>> + Send + '_ {
-        let sent = self.send_shared_transaction_request(transaction_params, options, owner, false);
-        async move { sent.await.0.map(|_| ()) }
+        let sent =
+            self.send_shared_transaction_request(transaction_params, options, owner, false, None);
+        async move { sent.await.result.map(|_| ()) }
     }
 
     /// Sends a transaction manager request on a session of its own, serialized
@@ -2595,38 +2683,46 @@ impl MarsConnection {
     /// and `false` returned if a transaction is active once the lock is held, so
     /// concurrent callers begin at most one transaction between them.
     ///
-    /// The informational messages the response carried come back beside the
-    /// result, failed or not: that session goes back to the cache, so they are
-    /// the caller's only copy.
+    /// One deadline, the earlier of the command timeout's and
+    /// `operation_deadline`, bounds admission, the wait for settlements, the
+    /// lock, the send and the response.
     pub(crate) fn send_shared_transaction_request(
         self: &Arc<Self>,
         transaction_params: TransactionManagementType,
         options: ExecuteOptions<'_>,
         owner: &Weak<()>,
         unless_active: bool,
-    ) -> impl Future<Output = (TdsResult<bool>, Vec<SqlInfoMessage>)> + Send + '_ {
+        operation_deadline: Option<std::time::Instant>,
+    ) -> impl Future<Output = SharedTransactionOutcome> + Send + '_ {
         let allow_recovery = matches!(transaction_params, TransactionManagementType::Begin(_));
         let timeout = options.timeout;
         let cancel = options.cancel.map(|c| c.child_handle());
-        let deadline = command_deadline(timeout);
+        let deadline = earliest_deadline(
+            command_deadline(timeout),
+            operation_deadline.map(tokio::time::Instant::from_std),
+        );
         let owner = owner.clone();
         async move {
             let mut info_messages = Vec::new();
+            let mut began_transaction = false;
             let result = async {
                 self.check_internal_transaction(&owner)?;
                 // Admitted before locking: a reset carrier this request waits for
                 // needs the read lock to send, so holding the write lock across
                 // admission deadlocks.
                 let admitted = self
-                    .admit_request(None, allow_recovery, timeout, cancel.as_ref())
+                    .admit_request_until(None, allow_recovery, deadline, cancel.as_ref())
                     .await?;
                 // A bulk copy's claim counts only admitted requests, so a claim
                 // taken while this one waited above left it unseen. Checked again
                 // now that it is counted, one of the two refuses the other.
                 self.check_internal_transaction(&owner)?;
                 // Serialize TM transition against concurrent request snapshot-to-EOM dispatches.
-                let _txn_write = self.lock_txn_barrier(deadline, cancel.as_ref()).await?;
-                if unless_active && self.current_transaction_descriptor() != 0 {
+                let _txn_write = self
+                    .lock_txn_barrier_settled(deadline, cancel.as_ref())
+                    .await?;
+                let active = self.current_transaction_descriptor() != 0;
+                if unless_active && active {
                     return Ok(false);
                 }
                 let mut client = self.build_admitted_client(&admitted)?;
@@ -2639,20 +2735,29 @@ impl MarsConnection {
                     mars: self,
                     armed: true,
                 };
-                let res = Box::pin(
-                    client.execute_transaction_request_mars_direct(transaction_params, opts),
-                )
+                let begin = matches!(transaction_params, TransactionManagementType::Begin(_));
+                let res = Box::pin(client.execute_transaction_request_mars_direct(
+                    transaction_params,
+                    opts,
+                    deadline.map(tokio::time::Instant::into_std),
+                ))
                 .await;
                 in_flight.armed = false;
+                // Judged under the lock, so no other transaction request ran since.
+                began_transaction = begin && !active && self.current_transaction_descriptor() != 0;
                 info_messages = client.take_info_messages();
                 let mut reset_guard = admitted.reset_guard;
                 settle_carrier_guard(&mut client, &mut reset_guard);
+                let mut token = Some(admitted.token);
                 // A server error is read to the end of its response; any other error
-                // can leave the session out of step with the server.
+                // can leave the session out of step with the server. The response's
+                // final DONE can still be followed by the packet that ends its
+                // message: settled like a request's, the session keeps its
+                // admission until that packet is read, then is cached again.
                 if matches!(res, Ok(()) | Err(Error::SqlServerError { .. }))
                     && let Some(net) = client.take_network_transport_for_mars_cache()
                 {
-                    self.checkin_session(net);
+                    self.settle_session(net, token.take(), None);
                 }
                 // A session the error left with a request that may still run retires
                 // the connection when it is dropped, which must happen while the
@@ -2660,13 +2765,28 @@ impl MarsConnection {
                 // meanwhile could find the connection idle and recover it.
                 drop(client);
                 drop(reset_guard);
-                drop(admitted.token);
+                drop(token);
                 res.map(|()| true)
             }
             .await;
-            (result, info_messages)
+            SharedTransactionOutcome {
+                result,
+                info_messages,
+                began_transaction,
+            }
         }
     }
+}
+
+/// What [`MarsConnection::send_shared_transaction_request`] reports.
+pub(crate) struct SharedTransactionOutcome {
+    pub(crate) result: TdsResult<bool>,
+    /// The informational messages the response carried, failed or not: its
+    /// session goes back to the cache, so they are the caller's only copy.
+    pub(crate) info_messages: Vec<SqlInfoMessage>,
+    /// The request began a transaction, even if it then failed: a BEGIN whose
+    /// transaction ENVCHANGE arrived before its timeout did.
+    pub(crate) began_transaction: bool,
 }
 
 /// Retires the connection when a transaction manager request is dropped after it
@@ -2946,6 +3066,9 @@ struct RequestOutputs {
     last_rows_affected: i64,
     dml_result_counts: Vec<i64>,
     code_page_conversion_loss: bool,
+    /// The last result set's metadata and classification, readable after the
+    /// response ended as on a client.
+    description: Option<ResultSetDescription>,
 }
 
 impl RequestOutputs {
@@ -2957,6 +3080,7 @@ impl RequestOutputs {
             last_rows_affected: -1,
             dml_result_counts: Vec::new(),
             code_page_conversion_loss: false,
+            description: None,
         }
     }
 
@@ -2970,13 +3094,15 @@ impl RequestOutputs {
             last_rows_affected: client.last_rows_affected(),
             dml_result_counts: client.take_dml_result_counts(),
             code_page_conversion_loss: client.take_code_page_conversion_loss(),
+            description: client.take_result_set_description(),
         };
         let empty = outputs.return_values.is_empty()
             && outputs.return_status.is_none()
             && outputs.info_messages.is_empty()
             && outputs.last_rows_affected == -1
             && outputs.dml_result_counts.is_empty()
-            && !outputs.code_page_conversion_loss;
+            && !outputs.code_page_conversion_loss
+            && outputs.description.is_none();
         (!empty).then(|| Box::new(outputs))
     }
 }
@@ -3474,6 +3600,9 @@ impl TdsRequest {
         client.begin_mars_operation();
         let res = client.next_row_into(writer).await;
         client.end_mars_operation();
+        if matches!(res, Ok(false)) {
+            self.release_session_if_clean();
+        }
         res
     }
 
@@ -3485,7 +3614,11 @@ impl TdsRequest {
         let Some(client) = self.client_for_read()? else {
             return Ok(BufferedRowPoll::Exhausted);
         };
-        client.try_next_buffered_row_into(writer)
+        let res = client.try_next_buffered_row_into(writer);
+        if matches!(res, Ok(BufferedRowPoll::Exhausted)) {
+            self.release_session_if_clean();
+        }
+        res
     }
 
     /// Finishes a partially decoded buffered row into `writer`.
@@ -3510,6 +3643,9 @@ impl TdsRequest {
         client.begin_mars_operation();
         let res = client.next_row_cursor().await;
         client.end_mars_operation();
+        if matches!(res, Ok(false)) {
+            self.release_session_if_clean();
+        }
         res
     }
 
@@ -3518,7 +3654,11 @@ impl TdsRequest {
         let Some(client) = self.client_for_read()? else {
             return Ok(CursorPoll::Ready(false));
         };
-        client.try_next_row_cursor()
+        let res = client.try_next_row_cursor();
+        if matches!(res, Ok(CursorPoll::Ready(false))) {
+            self.release_session_if_clean();
+        }
+        res
     }
 
     /// Reads column `target` from the positioned pull-cursor row.
@@ -3690,6 +3830,9 @@ impl TdsRequest {
     }
 
     /// Begins a shared connection-scoped transaction on the underlying MARS connection.
+    /// It begins one even when a transaction is active; a begin that should
+    /// happen only without one (an implicit begin before a statement, say)
+    /// belongs in [`begin_transaction_if_none`](Self::begin_transaction_if_none).
     ///
     /// Informational messages the server sends with the response are added to
     /// [`info_messages`](Self::info_messages), whether or not the request fails.
@@ -3699,22 +3842,50 @@ impl TdsRequest {
         name: Option<String>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
+        self.send_begin(isolation_level, name, options.into(), false)
+            .await
+            .map(|_| ())
+    }
+
+    /// Begins a shared transaction unless one is active, and reports whether it
+    /// began one. The check is made under the lock that serializes transaction
+    /// requests, so requests doing this at once begin one transaction between
+    /// them, where checking [`has_active_transaction`](Self::has_active_transaction)
+    /// first could begin one each (`@@TRANCOUNT` 2, so one COMMIT would leave
+    /// the work uncommitted).
+    pub async fn begin_transaction_if_none<'a>(
+        &mut self,
+        isolation_level: crate::message::transaction_management::TransactionIsolationLevel,
+        name: Option<String>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<bool> {
+        self.send_begin(isolation_level, name, options.into(), true)
+            .await
+    }
+
+    async fn send_begin(
+        &mut self,
+        isolation_level: crate::message::transaction_management::TransactionIsolationLevel,
+        name: Option<String>,
+        options: ExecuteOptions<'_>,
+        unless_active: bool,
+    ) -> TdsResult<bool> {
         self.verify_generation()?;
-        let opts = options.into();
-        let (res, info_messages) = Box::pin(self.mars.send_shared_transaction_request(
+        let outcome = Box::pin(self.mars.send_shared_transaction_request(
             TransactionManagementType::Begin(
                 crate::message::transaction_management::CreateTxnParams {
                     level: isolation_level,
                     name,
                 },
             ),
-            opts,
+            options,
             &Weak::new(),
-            false,
+            unless_active,
+            None,
         ))
         .await;
-        self.record_info_messages(info_messages);
-        res.map(|_| ())
+        self.record_info_messages(outcome.info_messages);
+        outcome.result
     }
 
     fn record_info_messages(&mut self, messages: Vec<SqlInfoMessage>) {
@@ -3745,13 +3916,26 @@ impl TdsRequest {
 
 impl ResultSet for TdsRequest {
     fn get_metadata(&self) -> &Vec<ColumnMetadata> {
-        self.inner
-            .as_ref()
-            .map_or(&self.empty_metadata, |c| c.get_metadata())
+        match self.inner.as_deref() {
+            Some(client) => client.get_metadata(),
+            None => self
+                .outputs
+                .as_ref()
+                .and_then(|outputs| outputs.description.as_ref())
+                .map_or(&self.empty_metadata, ResultSetDescription::columns),
+        }
     }
 
     fn data_classification(&self) -> Option<&DataClassificationMetadata> {
-        self.inner.as_ref().and_then(|c| c.data_classification())
+        match self.inner.as_deref() {
+            Some(client) => client.data_classification(),
+            None => self
+                .outputs
+                .as_ref()?
+                .description
+                .as_ref()?
+                .data_classification(),
+        }
     }
 
     async fn next_row(&mut self) -> TdsResult<Option<Vec<ColumnValues>>> {
@@ -3761,17 +3945,14 @@ impl ResultSet for TdsRequest {
         client.begin_mars_operation();
         let res = client.next_row().await;
         client.end_mars_operation();
+        if matches!(res, Ok(None)) {
+            self.release_session_if_clean();
+        }
         res
     }
 
     async fn next_row_into(&mut self, writer: &mut (dyn RowWriter + Send)) -> TdsResult<bool> {
-        let Some(client) = self.client_for_read()? else {
-            return Ok(false);
-        };
-        client.begin_mars_operation();
-        let res = client.next_row_into(writer).await;
-        client.end_mars_operation();
-        res
+        TdsRequest::next_row_into(self, writer).await
     }
 
     fn maybe_has_unread_rows(&self) -> bool {

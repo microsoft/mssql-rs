@@ -394,3 +394,59 @@ async fn mars_request_interrupted_mid_operation_is_not_reused() {
         .expect("join mock server")
         .expect("mock server exited cleanly");
 }
+
+/// Committing right after a stream on another request read to its end waits
+/// for that response to end server-side: its final DONE can arrive before the
+/// packet that ends its message, and SQL Server refuses COMMIT with error 3981
+/// while it still owes that packet (spec-ambiguities.md, MS-TDS 2.2.5.3.2).
+#[tokio::test]
+async fn mars_commit_waits_for_a_finished_streams_response_end() {
+    for close in [true, false] {
+        let server = MockTdsServer::new("127.0.0.1:0")
+            .await
+            .expect("bind mock server")
+            .with_smp_config(SmpMockConfig {
+                empty_eom_after_response: true,
+                empty_eom_delay: Some(Duration::from_millis(200)),
+                ..Default::default()
+            });
+        let addr = server.local_addr();
+        server
+            .query_registry()
+            .lock()
+            .await
+            .register("SELECT A", int_rows("a", &[1, 2]));
+        let (tx, rx) = oneshot::channel();
+        let handle = tokio::spawn(async move { server.run_with_shutdown(rx).await });
+
+        let client = Client::connect(&mars_config(addr))
+            .await
+            .expect("MARS connect");
+        client
+            .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted)
+            .await
+            .expect("begin shared txn");
+        let mut request = client.request().expect("request");
+        {
+            let mut rows = request.simple_query_streamed("SELECT A");
+            let mut got = Vec::new();
+            while let Some(row) = rows.next().await {
+                got.push(row.expect("row").get::<i32, _>("a").expect("int a"));
+            }
+            assert_eq!(got, vec![1, 2]);
+        }
+        if close {
+            request.close().await.expect("close");
+        }
+        let committed = client.commit_transaction_shared().await;
+        assert!(committed.is_ok(), "close {close}: {committed:?}");
+
+        drop(request);
+        drop(client);
+        tx.send(()).expect("shutdown mock server");
+        handle
+            .await
+            .expect("join mock server")
+            .expect("mock server exited cleanly");
+    }
+}

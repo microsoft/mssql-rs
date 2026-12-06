@@ -266,24 +266,26 @@ impl CursorClientGuard<'_> {
         }
     }
 
-    pub(crate) async fn begin_transaction_with_options<'a>(
+    /// Under MARS the check is atomic with the BEGIN, so concurrent cursors
+    /// begin one transaction between them.
+    pub(crate) async fn begin_transaction_if_none<'a>(
         &mut self,
         isolation_level: TransactionIsolationLevel,
         name: Option<String>,
         options: ExecuteOptions<'a>,
-    ) -> TdsResult<()> {
+    ) -> TdsResult<bool> {
         match self {
             Self::Single(c) => {
-                c.begin_transaction_with_options(isolation_level, name, options)
+                c.begin_transaction_if_none(isolation_level, name, options)
                     .await
             }
             Self::Mars(r) => {
-                r.begin_transaction_with_options(isolation_level, name, options)
+                r.begin_transaction_if_none(isolation_level, name, options)
                     .await
             }
             #[cfg(test)]
             Self::Direct(c) => {
-                c.begin_transaction_with_options(isolation_level, name, options)
+                c.begin_transaction_if_none(isolation_level, name, options)
                     .await
             }
         }
@@ -582,10 +584,15 @@ impl LogicalConnection {
             None => {
                 let created = {
                     let guard = self.handle.lock().await;
-                    let Some(ConnHandle::Direct(client)) = guard.as_ref() else {
-                        return Err(ClaimError::Closed);
-                    };
-                    client.create_request().map_err(|_| ClaimError::Broken)?
+                    match guard.as_ref() {
+                        Some(ConnHandle::Direct(client)) => {
+                            client.create_request().map_err(|_| ClaimError::Broken)?
+                        }
+                        Some(ConnHandle::Pooled(lease)) => lease
+                            .create_mars_request()
+                            .map_err(|_| ClaimError::Broken)?,
+                        None => return Err(ClaimError::Closed),
+                    }
                 };
                 let mut map = self.mars_requests.lock().unwrap_or_else(|e| e.into_inner());
                 Arc::clone(
@@ -609,6 +616,11 @@ impl LogicalConnection {
         let result = async {
             check_cleanup_deadline(deadline)?;
             client.close_query().await?;
+            // A drained cursor's session can still be settling; SQL Server
+            // refuses COMMIT and ROLLBACK (3981, ending the transaction) while it
+            // owes that response's last packet (spec-ambiguities.md, MS-TDS
+            // 2.2.5.3.2). Bounded by the caller's cleanup deadline.
+            client.wait_for_mars_idle(None, None).await?;
             check_cleanup_deadline(deadline)
         }
         .await;
@@ -690,18 +702,20 @@ impl LogicalConnection {
     }
 }
 
-/// A MARS connection to `mssql-mock-tds` inside a shared transaction whose
-/// cursor 1 has read one row of a result larger than the client's receive
-/// window, so the server still holds unsent output on that session.
+/// A MARS connection to `mssql-mock-tds` (configured by `config`) inside a
+/// shared transaction whose cursor 1 has read one row of a result larger than
+/// the client's receive window, so the server still holds unsent output on
+/// that session.
 #[cfg(test)]
-pub(crate) async fn mars_connection_with_pending_cursor() -> (
+pub(crate) async fn mars_connection_with_pending_cursor(
+    config: mssql_mock_tds::SmpMockConfig,
+) -> (
     Arc<LogicalConnection>,
     Arc<Mutex<mssql_mock_tds::ConnectionStore>>,
     tokio::sync::oneshot::Sender<()>,
 ) {
     use mssql_mock_tds::{
-        ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SmpMockConfig,
-        SqlDataType,
+        ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SqlDataType,
     };
     use mssql_tds::connection::client_context::ClientContext;
     use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
@@ -710,7 +724,7 @@ pub(crate) async fn mars_connection_with_pending_cursor() -> (
     let server = MockTdsServer::new("127.0.0.1:0")
         .await
         .expect("bind mock server")
-        .with_smp_config(SmpMockConfig::default());
+        .with_smp_config(config);
     let addr = server.local_addr();
     let rows = (0..100_000)
         .map(|n| Row::new(vec![ColumnValue::Int(n)]))
@@ -765,6 +779,106 @@ pub(crate) async fn mars_connection_with_pending_cursor() -> (
         assert!(cursor.next_row_into(&mut writer).await.unwrap());
     }
     assert!(connection.state.finish_execute(claim.operation_id, true));
+    (connection, store, shutdown)
+}
+
+/// A MARS connection to `mssql-mock-tds` inside a shared transaction whose
+/// cursor 1 read its response's final DONE, while the server holds that
+/// response's last packet for `tail`: the session settles in the background,
+/// and the server counts the request as pending until it does.
+#[cfg(test)]
+pub(crate) async fn mars_connection_with_settling_tail(
+    tail: Duration,
+) -> (
+    Arc<LogicalConnection>,
+    Arc<Mutex<mssql_mock_tds::ConnectionStore>>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    use mssql_mock_tds::{
+        ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SmpMockConfig,
+        SqlDataType,
+    };
+    use mssql_tds::connection::client_context::ClientContext;
+    use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+    use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+
+    let server = MockTdsServer::new("127.0.0.1:0")
+        .await
+        .expect("bind mock server")
+        .with_smp_config(SmpMockConfig {
+            empty_eom_after_response: true,
+            empty_eom_delay: Some(tail),
+            ..Default::default()
+        });
+    let addr = server.local_addr();
+    server.query_registry().lock().await.register(
+        "SELECT TAIL",
+        QueryResponse::new(
+            vec![ColumnDefinition::new("n", SqlDataType::Int)],
+            vec![Row::new(vec![ColumnValue::Int(1)])],
+        ),
+    );
+    let store = server.connection_store();
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+
+    let mut ctx = ClientContext::default();
+    ctx.user_name = "sa".to_string();
+    ctx.password = "MockPass123!".to_string();
+    ctx.database = "master".to_string();
+    ctx.encryption_options = EncryptionOptions {
+        mode: EncryptionSetting::PreferOff,
+        trust_server_certificate: true,
+        host_name_in_cert: None,
+        server_certificate: None,
+    };
+    ctx.mars_enabled = true;
+    let datasource = format!("tcp:{},{}", addr.ip(), addr.port());
+    let client = TdsConnectionProvider {}
+        .create_client(ctx, &datasource, None)
+        .await
+        .expect("MARS connect");
+    let connection = Arc::new(LogicalConnection::new(client));
+
+    let (begin, _) = connection.state.claim_connection_operation().unwrap();
+    {
+        let mut primary = connection.lock_operation(begin).await.unwrap();
+        primary
+            .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+            .await
+            .expect("BEGIN");
+        // The BEGIN's own response ends with a held packet too.
+        primary.wait_for_mars_idle(Some(5), None).await.unwrap();
+    }
+    connection.state.release_operation(begin);
+
+    let claim = connection.state.claim_execute(1).unwrap();
+    {
+        let mut cursor = connection
+            .lock_cursor_operation(claim.operation_id)
+            .await
+            .unwrap();
+        cursor
+            .execute("SELECT TAIL".into(), ExecuteOptions::default())
+            .await
+            .expect("execute on cursor 1");
+        let mut writer = mssql_tds::datatypes::row_writer::DefaultRowWriter::new(1);
+        assert!(cursor.next_row_into(&mut writer).await.unwrap());
+        assert!(!cursor.next_row_into(&mut writer).await.unwrap());
+        cursor.close_query().await.unwrap();
+    }
+    assert!(connection.state.finish_execute(claim.operation_id, true));
+    {
+        let (probe, _) = connection.state.claim_connection_operation().unwrap();
+        let primary = connection.lock_operation(probe).await.unwrap();
+        assert_eq!(
+            primary.active_mars_request_count(),
+            1,
+            "cursor 1's session still settles"
+        );
+        drop(primary);
+        connection.state.release_operation(probe);
+    }
     (connection, store, shutdown)
 }
 
@@ -1845,7 +1959,9 @@ mod tests {
 
     #[tokio::test]
     async fn mars_close_with_commit_drains_cursor_results_first() {
-        let (connection, store, shutdown) = super::mars_connection_with_pending_cursor().await;
+        let (connection, store, shutdown) =
+            super::mars_connection_with_pending_cursor(mssql_mock_tds::SmpMockConfig::default())
+                .await;
         // Dropping cursor 1's request with unread results inside the transaction
         // would retire the connection, and SQL Server rejects the COMMIT (3981).
         LogicalConnection::wait_closed(connection.start_close(
@@ -1855,6 +1971,121 @@ mod tests {
         ))
         .await
         .expect("close drains cursor 1, then commits");
+        assert_eq!(
+            super::transaction_request_types(&store).await,
+            vec![5, 7],
+            "BEGIN, then COMMIT"
+        );
+        let _ = shutdown.send(());
+    }
+
+    /// Two MARS cursors starting a manual-commit transaction at once begin
+    /// one between them: each checks under the transaction lock, so one COMMIT
+    /// ends their work (`@@TRANCOUNT` 2 would leave it uncommitted).
+    #[tokio::test]
+    async fn mars_cursors_beginning_at_once_begin_one_transaction() {
+        use mssql_mock_tds::{MockTdsServer, QueryResponse, SmpMockConfig, TM_BEGIN_DELAY_KEY};
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+
+        let server = MockTdsServer::new("127.0.0.1:0")
+            .await
+            .expect("bind mock server")
+            .with_smp_config(SmpMockConfig::default());
+        let addr = server.local_addr();
+        server.query_registry().lock().await.register(
+            TM_BEGIN_DELAY_KEY,
+            QueryResponse::select_one().with_delay(Duration::from_millis(300)),
+        );
+        let store = server.connection_store();
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+
+        let mut ctx = ClientContext::default();
+        ctx.user_name = "sa".to_string();
+        ctx.password = "MockPass123!".to_string();
+        ctx.database = "master".to_string();
+        ctx.encryption_options = EncryptionOptions {
+            mode: EncryptionSetting::PreferOff,
+            trust_server_certificate: true,
+            host_name_in_cert: None,
+            server_certificate: None,
+        };
+        ctx.mars_enabled = true;
+        let datasource = format!("tcp:{},{}", addr.ip(), addr.port());
+        let client = TdsConnectionProvider {}
+            .create_client(ctx, &datasource, None)
+            .await
+            .expect("MARS connect");
+        let connection = Arc::new(LogicalConnection::new(client));
+
+        let claim1 = connection.state.claim_execute(1).unwrap();
+        let claim2 = connection.state.claim_execute(2).unwrap();
+        let mut c1 = connection
+            .lock_cursor_operation(claim1.operation_id)
+            .await
+            .unwrap();
+        let mut c2 = connection
+            .lock_cursor_operation(claim2.operation_id)
+            .await
+            .unwrap();
+        assert!(!c1.has_active_transaction() && !c2.has_active_transaction());
+        let (a, b) = tokio::join!(
+            c1.begin_transaction_if_none(
+                TransactionIsolationLevel::NoChange,
+                None,
+                ExecuteOptions::default()
+            ),
+            c2.begin_transaction_if_none(
+                TransactionIsolationLevel::NoChange,
+                None,
+                ExecuteOptions::default()
+            ),
+        );
+        assert_eq!(
+            [a.unwrap(), b.unwrap()]
+                .into_iter()
+                .filter(|&began| began)
+                .count(),
+            1
+        );
+        assert_eq!(super::transaction_request_types(&store).await, vec![5]);
+        drop(c1);
+        drop(c2);
+        connection.state.release_operation(claim1.operation_id);
+        connection.state.release_operation(claim2.operation_id);
+
+        LogicalConnection::wait_closed(connection.start_close(
+            CloseMode::Commit,
+            CLOSE_TIMEOUT,
+            None,
+        ))
+        .await
+        .expect("commit on close");
+        assert_eq!(
+            super::transaction_request_types(&store).await,
+            vec![5, 7],
+            "one BEGIN, one COMMIT"
+        );
+        let _ = shutdown.send(());
+        let _ = server_task.await;
+    }
+
+    /// Closing with COMMIT waits for a cursor's session to settle first: SQL
+    /// Server refuses the COMMIT (3981) while it owes that response's last
+    /// packet, ending the transaction.
+    #[tokio::test]
+    async fn mars_close_with_commit_waits_for_a_settling_session() {
+        let (connection, store, shutdown) =
+            super::mars_connection_with_settling_tail(Duration::from_millis(300)).await;
+        LogicalConnection::wait_closed(connection.start_close(
+            CloseMode::Commit,
+            CLOSE_TIMEOUT,
+            None,
+        ))
+        .await
+        .expect("close waits for cursor 1's session, then commits");
         assert_eq!(
             super::transaction_request_types(&store).await,
             vec![5, 7],

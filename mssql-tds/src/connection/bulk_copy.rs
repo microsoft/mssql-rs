@@ -1282,7 +1282,15 @@ impl<'a> BulkCopy<'a> {
             // On MARS the transaction is connection-wide, so the batch holds the
             // connection's claim until it commits or rolls back.
             let _internal_txn = if use_internal_transaction {
-                let claim = match self.client.claim_internal_mars_transaction() {
+                let claim_deadline = crate::connection::mars::earliest_deadline(
+                    operation_deadline.map(tokio::time::Instant::from_std),
+                    crate::connection::mars::command_deadline(timeout_sec),
+                );
+                let claim = match self
+                    .client
+                    .claim_internal_mars_transaction(claim_deadline)
+                    .await
+                {
                     Ok(claim) => claim,
                     Err(error) => {
                         self.client.extend_info_messages(accumulated_info);

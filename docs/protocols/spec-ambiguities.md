@@ -29,7 +29,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.1.7` | A cancelled MARS batch's transaction and environment | SQL Server rolls back a transaction a MARS batch began when the batch ends, `ATTENTION` included, but the batch's `USE` still lands, so a cancelled response is skipped unparsed with the environment left uncertain and session recovery disabled, and no `@@TRANCOUNT` probe |
 | `MS-TDS` | `2.2.1.7` | The answer to a withdrawn message | SQL Server answers a withdrawn SQL batch with a single `DONE_ERROR` but a withdrawn bulk load's data with `INFO` 3621 first, so a withdrawal settles on a `DONE_ERROR` after nothing but `INFO` tokens, and any other answer retires the connection |
 | `MS-TDS` | `2.2.3.1.2` | `RESETCONNECTION` with cached idle MARS `[MC-SMP]` sessions | Pre-existing idle cached SMP sessions survive `RESETCONNECTION` carried on another SID and remain usable for concurrent requests without needing `FIN` |
-| `MS-TDS` | `2.2.5.3.2` / `2.2.6.9` | MARS `ALL_HEADERS` `OutstandingRequestCount` & error 3981 on `TM_COMMIT` | Send `OutstandingRequestCount = 1`; `TM_COMMIT` while another MARS session has a pending multi-packet result fails with error 3981 and terminates the server transaction (`@@TRANCOUNT = 0`) with a transaction-end `ENVCHANGE` |
+| `MS-TDS` | `2.2.5.3.2` / `2.2.6.9` | MARS `ALL_HEADERS` `OutstandingRequestCount`, errors 3981 and 3988 | Send `OutstandingRequestCount = 1`; `TM_COMMIT` while another MARS session has a pending multi-packet result fails with error 3981 and terminates the server transaction (`@@TRANCOUNT = 0`) with a transaction-end `ENVCHANGE`, and a `TM_BEGIN` outside a transaction fails with 3988 and begins nothing; transaction requests first wait for finished requests whose response's last packet is still owed |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
 | `MS-TDS` | `2.2.6.4` | LOGIN7 `PacketSize` with MARS over TLS | An encrypted SQL Server grants 16,384 to larger requests and then resets a MARS connection on its first 16,400-byte SMP frame, so MARS over TLS requests at most 16,368 |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | `NEWVALUE` is 0 bytes and `OLDVALUE` is the 8-byte LE ended transaction descriptor (matching the section table, not the contradictory prose note) |
@@ -130,7 +130,7 @@ arming the reset.
 **Pinned by.** `mssql-tds/tests/test_mars_live.rs` +
 `live_mars_batch_env_copying_temp_table_error_3997_and_reset_cached_sessions`.
 
-## MS-TDS 2.2.5.3.2 / 2.2.6.9 — MARS `ALL_HEADERS` `OutstandingRequestCount` & error 3981
+## MS-TDS 2.2.5.3.2 / 2.2.6.9 — MARS `ALL_HEADERS` `OutstandingRequestCount`, errors 3981 and 3988
 
 **What the spec says / leaves open.** `[MS-TDS] 2.2.5.3.2` describes `OutstandingRequestCount` in
 the `ALL_HEADERS` transaction-descriptor header as `1` for non-MARS and the number of outstanding
@@ -143,21 +143,41 @@ requests inside explicit transactions. `Microsoft.Data.SqlClient` instead sends 
 results, so a second concurrent autocommit reader carries `2`. Issuing `TM_COMMIT`
 while a sibling MARS session still has a pending multi-packet result fails with SQL Server error
 3981 (`class 16`), ends the transaction server-side (`@@TRANCOUNT = 0`), and emits a
-transaction-end `ENVCHANGE`.
+transaction-end `ENVCHANGE`. A `TM_BEGIN` outside a transaction in the same situation fails with
+error 3988 (`class 16`, "New transaction is not allowed because there are other threads running
+in the session.") and begins nothing (`@@TRANCOUNT = 0`).
 
 **Resolution (what we do).** Send `OutstandingRequestCount = 1` with the active connection-scoped
 `TransactionDescriptor` (synchronized under `txn_barrier`) and rely on server transaction-end
 `ENVCHANGE` tokens (types 9/10/12/17) to clear `TransactionState` so `has_active_transaction()`
-matches server `@@TRANCOUNT` even after error 3981.
+matches server `@@TRANCOUNT` even after error 3981. A request whose final `DONE` was read can
+still owe the packet framing it (`SmpSettlement::Tail`) and settles in the background;
+`mssql-tds` transaction requests wait for every such settlement before taking `txn_barrier`
+(a request read to its end hands its session over there), and settle or read their own
+response's tail before another transaction request can start. Requests the application still
+holds are not waited for and get the server's error, as with `msodbcsql`. That the server counts
+such a request as pending is modeled by the mock's `empty_eom_delay`, not measured: a live sweep
+of responses sized across one packet saw none end with its last packet still owed. The mock
+answers a `TM_BEGIN` outside a transaction with 3988 wherever it answers `TM_COMMIT` with 3981; a
+`TM_BEGIN` inside one was not measured and is answered as usual.
 
-**Authoritative source.** Empirical measurement on live SQL Server 2025 (`17.0.4025.3`);
-`Microsoft.Data.SqlClient` (`TdsParser.cs` `WriteMarsHeaderData`, which writes
-`IncrementAndObtainOpenResultCount`).
+**Authoritative source.** Empirical measurement on live SQL Server 2025 (`17.0.4025.3`, the 3988
+case on its LocalDB edition); `Microsoft.Data.SqlClient` (`TdsParser.cs` `WriteMarsHeaderData`,
+which writes `IncrementAndObtainOpenResultCount`).
 
 **Pinned by.** `mssql-tds/tests/test_mars_live.rs` +
-`live_mars_shared_transaction_visibility_and_error_3981`; SqlClient's counts by
+`live_mars_shared_transaction_visibility_and_error_3981` and
+`live_mars_begin_beside_a_pending_result`; SqlClient's counts by
 `mssql-mock-tds/tests/sqlclient_reference.rs` +
-`sqlclient_reads_plain_typed_error_and_mars_responses`.
+`sqlclient_reads_plain_typed_error_and_mars_responses`; the mock's 3988 by
+`mssql-mock-tds` `smp::tests::begin_outside_a_transaction_while_another_request_has_unsent_output_fails_with_3988`
+and `mssql-tds/tests/test_mars.rs` + `mock_mars_begin_beside_a_held_pending_result_fails_with_3988`;
+the settling tail by `mock_mars_transaction_requests_wait_for_finished_responses`,
+`mock_mars_session_lease_transaction_request_reads_its_response_end` and
+`mock_mars_shared_transaction_begin_commit_rollback` (each response-end shape), and by
+`mssql-py-core` `async_connection::tests::mars_commit_and_rollback_wait_for_a_settling_session`.
+`live_mars_commit_right_after_reads_ending_near_packet_boundaries` reports how many of its
+responses ended with their last packet still owed.
 
 ## MS-TDS 2.2.5.4.3 / 2.2.7.4 — `INTNTYPE` columns without `fNullable`
 

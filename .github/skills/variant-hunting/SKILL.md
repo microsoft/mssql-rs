@@ -34,7 +34,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      empty vs non-empty, `NULL` vs typed `NULL`, fixed-length vs PLP/MAX, `float32` vs `float16`).
    - **Scale / threshold:** trivial fixture hiding a threshold (e.g., payload below vs above
      `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands, SMP
-     flow-control window rollover).
+     flow-control window rollover, a MARS response ending with its final DONE in the EOM packet
+     vs a payload-free EOM packet still owed after it — `SmpMockConfig::empty_eom_after_response`
+     and `empty_eom_delay`).
    - **Cross-path / sibling features:** same encoder, framing, cancellation, or error-mapping path
      used by another request type or another crate (`mssql-tds`, `mssql-odbc`, `mssql-py-core`,
      `mssql-js`, `mssql-rs`, `mssql-sqlcmd`).

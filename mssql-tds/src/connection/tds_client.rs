@@ -661,6 +661,26 @@ struct ResultSetClassification {
     classification: DataClassificationMetadata,
 }
 
+/// A result set's metadata and classification, which a `TdsRequest` keeps once
+/// it hands its session back at the end of its response, as a client keeps them
+/// after its own response ends.
+#[derive(Debug)]
+pub(crate) struct ResultSetDescription {
+    metadata: Arc<ColMetadataToken>,
+    classification: Option<Box<ResultSetClassification>>,
+}
+
+impl ResultSetDescription {
+    pub(crate) fn columns(&self) -> &Vec<ColumnMetadata> {
+        &self.metadata.columns
+    }
+
+    pub(crate) fn data_classification(&self) -> Option<&DataClassificationMetadata> {
+        let entry = self.classification.as_deref()?;
+        Arc::ptr_eq(&self.metadata, &entry.metadata).then_some(&entry.classification)
+    }
+}
+
 /// Per-client MARS bookkeeping, boxed inside [`TdsClient`] so non-MARS clients
 /// pay zero heap or inline-state overhead.
 #[derive(Debug)]
@@ -785,6 +805,8 @@ pub struct TdsClient {
     count_map: HashMap<CurrentCommand, u64>,
     /// See [`requests_admitted`](Self::requests_admitted).
     requests_admitted: u64,
+    /// See [`last_transaction_request_began`](Self::last_transaction_request_began).
+    last_transaction_request_began: bool,
     /// Rows affected by the most recent statement; see [`last_rows_affected`](Self::last_rows_affected).
     last_rows_affected: i64,
     /// Per-statement affected-row counts captured (in order) from every counted
@@ -1190,6 +1212,7 @@ impl TdsClient {
             buffered_row_support: None,
             count_map: HashMap::new(),
             requests_admitted: 0,
+            last_transaction_request_began: false,
             last_rows_affected: -1,
             dml_result_counts: Vec::new(),
             prepared_batch: None,
@@ -1699,8 +1722,19 @@ impl TdsClient {
     /// Claims the MARS connection for one batch of a bulk copy's internal
     /// transaction; requests from other sessions are refused until the returned
     /// claim drops. `None` on a connection without MARS.
-    pub(crate) fn claim_internal_mars_transaction(&mut self) -> TdsResult<Option<Arc<()>>> {
-        let (Some(mars), Some(state)) = (self.mars.as_ref(), self.mars_state.as_mut()) else {
+    ///
+    /// Requests that finished or were dropped while their sessions still settle
+    /// are not the application's to finish: the claim waits for those
+    /// settlements, until `deadline`, instead of refusing.
+    pub(crate) async fn claim_internal_mars_transaction(
+        &mut self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> TdsResult<Option<Arc<()>>> {
+        let Some(mars) = self.mars.clone() else {
+            return Ok(None);
+        };
+        mars.wait_for_settlements(deadline, None).await?;
+        let Some(state) = self.mars_state.as_mut() else {
             return Ok(None);
         };
         // A session client is checked out under its own admission; the primary
@@ -1803,6 +1837,7 @@ impl TdsClient {
         &mut self,
         transaction_params: TransactionManagementType,
         options: ExecuteOptions<'_>,
+        operation_deadline: Option<Instant>,
     ) -> TdsResult<()> {
         if let Some(state) = self.mars_state.as_mut() {
             state.in_tm_request = true;
@@ -1812,7 +1847,7 @@ impl TdsClient {
                 transaction_params,
                 options.timeout,
                 options.cancel,
-                None,
+                operation_deadline,
             )
             .await;
         if let Some(state) = self.mars_state.as_mut() {
@@ -2578,6 +2613,20 @@ impl TdsClient {
         self.requests_admitted
     }
 
+    /// Whether the last transaction request sent through this client began a
+    /// transaction, even if it then failed: a BEGIN whose transaction ENVCHANGE
+    /// arrived before its timeout began one. On a MARS connection another
+    /// session can also begin one, so after a failed BEGIN
+    /// [`has_active_transaction`](Self::has_active_transaction) cannot tell a
+    /// caller undoing it whose transaction is active; this can, as it is judged
+    /// while the request still holds the lock that serializes transaction
+    /// requests. Every `&mut self` transaction call clears it first, one refused
+    /// before sending included; the `&self` `*_transaction_shared` calls leave
+    /// it unchanged.
+    pub fn last_transaction_request_began(&self) -> bool {
+        self.last_transaction_request_began
+    }
+
     pub(crate) fn get_current_metadata(&self) -> Option<&ColMetadataToken> {
         self.current_metadata.as_deref()
     }
@@ -2597,6 +2646,18 @@ impl TdsClient {
     /// zero. Routing and session recovery replace this with the new login's value.
     pub fn negotiated_json_version(&self) -> Option<u8> {
         self.negotiated_settings.session_settings.json_version()
+    }
+
+    /// Moves the current result set's description out, for a request whose
+    /// session client is handed back.
+    pub(crate) fn take_result_set_description(&mut self) -> Option<ResultSetDescription> {
+        let classification = self.current_data_classification.take();
+        self.current_metadata
+            .take()
+            .map(|metadata| ResultSetDescription {
+                metadata,
+                classification,
+            })
     }
 
     /// Rows affected by the most recently executed statement.
@@ -2706,7 +2767,7 @@ impl TdsClient {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now().into_std());
         if remaining.is_zero() {
             return Err(crate::error::Error::TimeoutError(
-                crate::error::TimeoutErrorType::String("bulk copy timeout exhausted".to_string()),
+                crate::error::TimeoutErrorType::String("operation timeout exhausted".to_string()),
             ));
         }
         Ok(Some(remaining))

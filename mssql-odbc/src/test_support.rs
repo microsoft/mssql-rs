@@ -617,13 +617,19 @@ pub(crate) struct MockServer {
 
 impl MockServer {
     pub(crate) fn start() -> Self {
+        Self::start_with_smp_config(mssql_mock_tds::SmpMockConfig::default())
+    }
+
+    /// [`start`](Self::start) with the MARS / `[MC-SMP]` behavior `config`.
+    pub(crate) fn start_with_smp_config(config: mssql_mock_tds::SmpMockConfig) -> Self {
         let server_runtime =
             tokio::runtime::Runtime::new().expect("failed to build mock-server runtime");
         let (address, shutdown_tx, server_handle, query_registry, connection_store) =
             server_runtime.block_on(async {
                 let server = mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
                     .await
-                    .expect("failed to start mock server");
+                    .expect("failed to start mock server")
+                    .with_smp_config(config);
                 let addr = server.local_addr();
                 let registry = server.query_registry();
                 let connections = server.connection_store();
@@ -686,6 +692,16 @@ impl MockServer {
         });
     }
 
+    /// Holds BEGIN's DONE back for `delay` after its transaction ENVCHANGE.
+    pub(crate) fn set_tm_begin_completion_delay(&self, delay: std::time::Duration) {
+        self.server_runtime.block_on(async {
+            self.query_registry.lock().await.register(
+                mssql_mock_tds::TM_BEGIN_COMPLETION_DELAY_KEY,
+                mssql_mock_tds::QueryResponse::select_one().with_delay(delay),
+            );
+        });
+    }
+
     pub(crate) fn set_tm_end_delay(&self, commit: bool, delay: std::time::Duration) {
         let key = if commit {
             mssql_mock_tds::TM_COMMIT_DELAY_KEY
@@ -706,6 +722,20 @@ impl MockServer {
                 .all()
                 .values()
                 .flat_map(|info| info.transaction_manager_requests.iter().copied())
+                .collect()
+        })
+    }
+
+    /// Types of the TransactionManager requests that arrived while a request on
+    /// another MARS session was still pending.
+    pub(crate) fn tm_requests_beside_pending(&self) -> Vec<u16> {
+        self.server_runtime.block_on(async {
+            let store = self.connection_store.lock().await;
+            store
+                .all()
+                .keys()
+                .filter_map(|&id| store.smp_details(id))
+                .flat_map(|smp| smp.tm_requests_beside_pending.iter().copied())
                 .collect()
         })
     }

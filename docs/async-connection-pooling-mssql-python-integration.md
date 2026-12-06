@@ -710,7 +710,8 @@ does not imply a clean protocol state or permission to retry.
 | Identity mismatch/expired known token | `OperationalError`; fail closed, no direct fallback |
 
 A busy same-connection operation keeps AQE's documented single-owner behavior;
-pooling does not turn multiple cursors into parallel MARS sessions. Error taxonomy
+pooling does not turn multiple cursors into parallel MARS sessions unless the
+connection requested `mars_enabled=True`. Error taxonomy
 integration is a release dependency, not something to leave as a RuntimeError
 catch-all after shipping.
 
@@ -825,8 +826,10 @@ and subsequent commit/rollback on direct, fresh pooled and reused connections.
 
 Pooled options go through Rust's private key/spec preparation, not a Python key.
 SQL-password authentication is the only enabled pooled mode. Unsupported fields,
-trusted/token/provider authentication, MARS, and Always Encrypted are rejected
-before network I/O, including when a manager is disabled. Omitted pooled recovery
+trusted/token/provider authentication, and Always Encrypted are rejected
+before network I/O, including when a manager is disabled. `mars_enabled=True` is
+accepted and partitions the pool key, so MARS and non-MARS physical connections
+are never shared. Omitted pooled recovery
 count is zero; explicit nonzero values are rejected. The adapter resolves omitted
 or zero packet size to the existing async default, 4096, before key preparation.
 Other packet sizes must be in 512–32768; unlike direct legacy adaptation,

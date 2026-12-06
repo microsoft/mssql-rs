@@ -233,6 +233,107 @@ mod mars_live_tests {
         Ok(())
     }
 
+    /// A request read to its end can still owe the packet that ends its
+    /// response, and the server counts it as pending until that arrives
+    /// (spec-ambiguities.md, MS-TDS 2.2.5.3.2): a COMMIT right after the read
+    /// waits for it rather than failing with 3981. Responses are sized across
+    /// one default packet; how many ended with that packet still owed is
+    /// recorded. SQL Server 2025 sent none here, so this pins the COMMIT path,
+    /// not the server's counting.
+    #[tokio::test]
+    async fn live_mars_commit_right_after_reads_ending_near_packet_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = connect_mars(EncryptionSetting::On).await?;
+        client
+            .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+            .await?;
+        let mut failures = Vec::new();
+        for length in 3800..=4100 {
+            let mut request = client.create_request()?;
+            request
+                .execute(
+                    format!("SELECT CAST(REPLICATE('x', {length}) AS VARCHAR(8000))"),
+                    (),
+                )
+                .await?;
+            assert!(request.next_row().await?.is_some());
+            assert!(request.next_row().await?.is_none());
+            if let Err(error) = client.commit_transaction_shared(None, ()).await {
+                failures.push((length, error));
+            }
+            drop(request);
+            if !client.has_active_transaction() {
+                client
+                    .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+                    .await?;
+            }
+        }
+        let tails = client
+            .mars_unparsed_settlements()
+            .map(|counts| counts.tails);
+        eprintln!(
+            "EMPIRICAL tails: {tails:?}, commits failed: {}",
+            failures.len()
+        );
+        assert!(failures.is_empty(), "{failures:?}");
+        client.rollback_transaction_shared(None, ()).await?;
+
+        client.close_connection().await?;
+        Ok(())
+    }
+
+    /// Records what SQL Server answers a BEGIN sent while a sibling MARS
+    /// request's multi-packet result is still pending (expected: error 3988),
+    /// and that client transaction tracking matches `@@TRANCOUNT` either way.
+    /// The mock models 3988 only once this is measured.
+    #[tokio::test]
+    async fn live_mars_begin_beside_a_pending_result() -> Result<(), Box<dyn std::error::Error>> {
+        let mut client = connect_mars(EncryptionSetting::On).await?;
+        let mut r_open = client.create_request()?;
+        r_open
+            .execute(
+                "SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'X', 400) AS pad \
+                 FROM sys.all_objects a CROSS JOIN sys.all_objects b"
+                    .to_string(),
+                (),
+            )
+            .await?;
+        assert!(r_open.next_row().await?.is_some());
+
+        let begin = client
+            .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+            .await;
+        let active_after_begin = client.has_active_transaction();
+        r_open.abandon_query(10).await?;
+
+        let (mut r_tc, _) = client
+            .execute_request("SELECT @@TRANCOUNT".to_string(), ())
+            .await?;
+        let server_trancount = expect_int(&r_tc.next_row().await?.unwrap());
+        r_tc.close_query().await?;
+        eprintln!(
+            "EMPIRICAL 3988: begin={begin:?}, client_active_after_begin={active_after_begin}, \
+             server_trancount={server_trancount}"
+        );
+
+        match &begin {
+            Ok(()) => {}
+            Err(Error::SqlServerError { diagnostics }) => assert!(
+                diagnostics.errors.iter().any(|e| e.number == 3988),
+                "expected success or SQL Server error 3988, got: {:?}",
+                diagnostics.errors
+            ),
+            other => panic!("expected success or SQL Server error 3988, got {other:?}"),
+        }
+        assert_eq!(client.has_active_transaction(), server_trancount > 0);
+        if client.has_active_transaction() {
+            client.rollback_transaction_shared(None, ()).await?;
+        }
+
+        client.close_connection().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn live_mars_batch_env_copying_temp_table_error_3997_and_reset_cached_sessions()
     -> Result<(), Box<dyn std::error::Error>> {

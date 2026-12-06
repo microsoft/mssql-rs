@@ -126,12 +126,15 @@ impl PyMockTdsServer {
     /// Args:
     ///     port: Port to listen on (0 for automatic port selection)
     ///     tls: Enable TLS encryption (requires certificates in mssql-tds/tests/test_certificates/)
+    ///     empty_eom_delay_ms: On MARS sessions, end every response with a
+    ///         payload-free end-of-message packet held back this long, so a
+    ///         request that read its final DONE is still pending server-side
     ///
     /// Returns:
     ///     PyMockTdsServer instance
     #[new]
-    #[pyo3(signature = (port=0, tls=false))]
-    pub fn new(port: u16, tls: bool) -> PyResult<Self> {
+    #[pyo3(signature = (port=0, tls=false, empty_eom_delay_ms=None))]
+    pub fn new(port: u16, tls: bool, empty_eom_delay_ms: Option<u64>) -> PyResult<Self> {
         let runtime = Runtime::new().map_err(|e| {
             PyRuntimeError::new_err(format!("Failed to create Tokio runtime: {}", e))
         })?;
@@ -139,7 +142,7 @@ impl PyMockTdsServer {
         let addr = format!("127.0.0.1:{}", port);
 
         // Create the server - FedAuth and user/pass are always supported
-        let server = runtime
+        let mut server = runtime
             .block_on(async {
                 if tls {
                     // Load TLS identity from test certificates
@@ -152,6 +155,13 @@ impl PyMockTdsServer {
                 }
             })
             .map_err(|e| PyRuntimeError::new_err(format!("Failed to create mock server: {}", e)))?;
+        if let Some(delay_ms) = empty_eom_delay_ms {
+            server = server.with_smp_config(mssql_mock_tds::SmpMockConfig {
+                empty_eom_after_response: true,
+                empty_eom_delay: Some(std::time::Duration::from_millis(delay_ms)),
+                ..Default::default()
+            });
+        }
 
         let local_addr = server.local_addr();
         let actual_port = local_addr.port();

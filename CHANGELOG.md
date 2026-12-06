@@ -17,9 +17,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   and `SQL_COPT_SS_MARS_ENABLED`, one session per statement handle. `mssql-rs`:
   `Config::mars(bool)` and request streams that borrow `&Client`.
   `mssql-js`: `marsEnabled` and `SqlJsConnection.createRequest()`.
-  `mssql-py-core`: `mars_enabled` in the pool key and multi-cursor use. The
-  pooled async connect still rejects it. `mssql-mock-tds` gains an SMP engine
-  with MARS fault injection. See `docs/mars-design.md`.
+  `mssql-py-core`: `mars_enabled` in the pool key, multi-cursor use, and pooled
+  async MARS connections. `mssql-mock-tds` gains an SMP engine
+  with MARS fault injection. Transaction requests wait for finished requests
+  whose response's last packet is still owed (SQL Server error 3981
+  otherwise), and implicit begins use `begin_transaction_if_none`, checked
+  under the transaction lock, so concurrent sessions begin one transaction;
+  `last_transaction_request_began` tells a caller undoing a failed BEGIN
+  whether it began one. See `docs/mars-design.md`.
 
 - `mssql-sqlcmd`/`mssql-tds`: sqlcmd diagnose reports the endpoint a routing
   redirect sent the client to and the TCP connect there; the server

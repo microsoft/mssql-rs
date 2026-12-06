@@ -120,7 +120,10 @@ The registry includes `SELECT 1` and `SELECT CAST(1 AS BIGINT), 2, 3` by default
 Registering the same query again replaces its response.
 
 Use `QueryResponse::with_delay` with `TM_BEGIN_DELAY_KEY`, `TM_COMMIT_DELAY_KEY`,
-or `TM_ROLLBACK_DELAY_KEY` to delay transaction responses. `ATTENTION_DELAY_KEY`
+or `TM_ROLLBACK_DELAY_KEY` to delay transaction responses.
+`TM_BEGIN_COMPLETION_DELAY_KEY` sends a BEGIN's transaction `ENVCHANGE` at once
+and holds back its DONE, so a timeout or cancellation lands after the
+transaction began. `ATTENTION_DELAY_KEY`
 delays cancellation acknowledgements, including those interrupting a delayed
 query, so tests can exercise unresponsive-peer cleanup. The `info_tokens` of a
 response registered under `TM_INFO_KEY` precede every transaction response.
@@ -256,7 +259,9 @@ set's metadata. `set_data_classification_ack` (`DataClassificationAck`) controls
 how Login7's Data Classification request is acknowledged; with
 `set_session_recovery` and `close_connection_after`, tests can drive session
 recovery. Under MARS, `fin_session_after` closes the session that answered a
-SQL batch with a server `FIN` once its response is sent.
+SQL batch with a server `FIN` once its response is sent. A request carrying
+`RESETCONNECTION` is acknowledged with its `ENVCHANGE` (type 18), with or
+without MARS, unless `SmpMockConfig::omit_reset_connection_ack` is set.
 `set_database_change` and `set_language_change` start a SQL batch's
 answer with a Database or Language `ENVCHANGE`, as `USE` and `SET LANGUAGE` do,
 whether or not the batch is registered.
@@ -272,7 +277,7 @@ database its recovery data asked to return to.
 | SQL execution | No SQL engine or persistent data. Batch matching is case-insensitive and exact after parsing; no regex or wildcard matching. |
 | Unregistered requests | Unmatched SQL batches and RPCs return an empty DONE response, not an unknown-query error. Register expected responses explicitly. |
 | RPC | Matches registered text as uppercase UTF-16LE bytes within the raw request; send uppercase SQL on this path. `sp_prepexec`, `sp_execute`, and `sp_unprepare` share the connection's handles; a handle the mock did not issue is matched by text like any other RPC. No general parameter decoder, stored-procedure execution, or cursor engine. |
-| Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Under MARS, as in SQL Server, a commit or rollback fails with error 3981 while another request still runs or has output it could not send. Isolation and data changes are not enforced. |
+| Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Under MARS, as in SQL Server, a commit or rollback fails with error 3981, and a begin outside a transaction with error 3988, while another request still runs or has output it could not send. `SmpMockConfig::empty_eom_after_response` with `empty_eom_delay` holds back the packet ending each response, keeping a request that read its final DONE pending meanwhile; `SmpConnectionDetails::tm_requests_beside_pending` records every transaction request received while another request was pending. Isolation and data changes are not enforced. |
 | Types and metadata | Only the types above are exposed, and every column is reported as nullable; metadata is simplified, not a full SQL Server schema model. |
 | Packet sizes | Query results are split across the advertised 4096-byte TDS packets, including under MARS. SQL batch requests spanning several packets are reassembled before matching; under MARS, RPC and bulk-load requests are reassembled too. Bulk-load rows are not stored; the mock answers with DONE. |
 | Authentication | Login flows and token inspection are test aids, not credential verification. |

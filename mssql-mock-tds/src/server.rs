@@ -17,6 +17,7 @@ use crate::protocol::{
     parse_login7, parse_login7_auth, parse_prelogin_mars_requested, parse_sql_batch,
     parse_transaction_descriptor_header, parse_transaction_manager_flags,
     parse_transaction_manager_request, prepend_env_changes, prepend_info_tokens,
+    prepend_reset_connection_ack,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry,
@@ -140,6 +141,9 @@ pub struct ConnectionProcessor {
     /// The first header and the bodies so far of a `SqlBatch` awaiting its
     /// EOM packet
     pending_batch: BytesMut,
+    /// The first packet of `pending_batch` asked for RESETCONNECTION or
+    /// RESETCONNECTIONSKIPTRAN (MS-TDS 2.2.3.1.2), which only a first packet carries.
+    pending_batch_reset: bool,
     /// Optional redirection configuration
     redirection: Option<RedirectionConfig>,
     /// Shared store used to record connection state as soon as it is known
@@ -217,6 +221,7 @@ impl ConnectionProcessor {
             query_registry,
             buffer: BytesMut::with_capacity(4096),
             pending_batch: BytesMut::new(),
+            pending_batch_reset: false,
             redirection,
             connection_store,
             transaction_descriptor_headers: Vec::new(),
@@ -460,7 +465,7 @@ impl ConnectionProcessor {
     where
         S: AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     {
-        let (header, packet_data) = loop {
+        let (header, packet_data, reset_requested) = loop {
             if self.buffer.len() < PACKET_HEADER_SIZE {
                 return Ok(None);
             }
@@ -486,6 +491,8 @@ impl ConnectionProcessor {
             }
 
             let packet_data = self.buffer.split_to(header.length as usize);
+            let reset_requested = header.status.is_reset_connection()
+                || header.status.is_reset_connection_skip_tran();
 
             // A batch larger than the packet size spans several packets, and
             // only the last carries EOM. Answer once, for the whole batch.
@@ -494,6 +501,7 @@ impl ConnectionProcessor {
                     // MS-TDS 2.2.1.7: the server discards a withdrawn batch
                     // and answers with a single DONE carrying DONE_ERROR.
                     self.pending_batch.clear();
+                    self.pending_batch_reset = false;
                     let done = crate::protocol::build_done_token_with_status(0x0002, 0); // DONE_ERROR
                     let total_length = (PACKET_HEADER_SIZE + done.len()) as u16;
                     let mut packet = BytesMut::with_capacity(total_length as usize);
@@ -505,6 +513,7 @@ impl ConnectionProcessor {
                 if !header.status.is_end_of_message() {
                     if self.pending_batch.is_empty() {
                         self.pending_batch.extend_from_slice(&packet_data);
+                        self.pending_batch_reset = reset_requested;
                     } else {
                         self.pending_batch
                             .extend_from_slice(&packet_data[PACKET_HEADER_SIZE..]);
@@ -514,12 +523,13 @@ impl ConnectionProcessor {
                 if !self.pending_batch.is_empty() {
                     let mut batch = std::mem::take(&mut self.pending_batch);
                     batch.extend_from_slice(&packet_data[PACKET_HEADER_SIZE..]);
-                    break (header, batch);
+                    break (header, batch, std::mem::take(&mut self.pending_batch_reset));
                 }
             } else {
                 self.pending_batch.clear();
+                self.pending_batch_reset = false;
             }
-            break (header, packet_data);
+            break (header, packet_data, reset_requested);
         };
 
         // Process the packet and build response
@@ -917,7 +927,19 @@ impl ConnectionProcessor {
             }
         };
 
-        Ok(response)
+        // MS-TDS 2.2.3.1.2: the response to a request carrying RESETCONNECTION
+        // or RESETCONNECTIONSKIPTRAN acknowledges it with ENVCHANGE type 18.
+        let acknowledges_reset = reset_requested
+            && !self.smp_config.omit_reset_connection_ack
+            && matches!(
+                header.packet_type,
+                PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
+            );
+        Ok(if acknowledges_reset {
+            response.map(prepend_reset_connection_ack)
+        } else {
+            response
+        })
     }
 
     /// Checks whether a complete `Attention` (0x06) packet is now sitting at

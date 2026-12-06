@@ -346,11 +346,7 @@ async fn execute_on_client(
     if !autocommit && !client.has_active_transaction() {
         let requests_admitted = client.requests_admitted();
         client
-            .begin_transaction_with_options(
-                TransactionIsolationLevel::NoChange,
-                None,
-                options.clone(),
-            )
+            .begin_transaction_if_none(TransactionIsolationLevel::NoChange, None, options.clone())
             .await
             .map_err(|error| {
                 control_command_failure(

@@ -2400,6 +2400,22 @@ impl NetworkTransport {
                 "A request was sent on a MARS session still owed the previous response".to_string(),
             ));
         }
+        self.read_framing_tail().await
+    }
+
+    /// Reads the packets still framing a response whose final DONE was read
+    /// (`SmpSettlement::Tail`); a no-op for any other session state. Until they
+    /// arrive the server counts the request as pending.
+    pub(crate) async fn read_response_tail(&mut self) -> TdsResult<()> {
+        if self.smp_settlement() != SmpSettlement::Tail {
+            return Ok(());
+        }
+        self.read_framing_tail().await
+    }
+
+    /// Reads a response's framing tail within the attention timeout: the
+    /// request's outcome is already known, so its own deadline does not apply.
+    async fn read_framing_tail(&mut self) -> TdsResult<()> {
         let deadline = Instant::now() + Duration::from_secs(ATTENTION_TIMEOUT_SECONDS);
         let framed = self
             .drain_unparsed(deadline, UnparsedEnd::FramingTail)

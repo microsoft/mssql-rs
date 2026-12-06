@@ -374,16 +374,6 @@ pub(crate) fn connect<'py>(
             "Pooled connections support only SQL password authentication",
         ));
     }
-    // The native manager partitions MARS sessions, but the pooled async
-    // lifecycle does not support MARS yet (pool/README.md).
-    if let Some(value) = options.get_item("mars_enabled")?
-        && value.is_instance_of::<PyBool>()
-        && value.extract::<bool>()?
-    {
-        return Err(InterfaceError::new_err(
-            "Pooled connections do not support MARS",
-        ));
-    }
     let options = options.copy()?;
     if let Some(value) = options.get_item("connect_retry_count")? {
         if value.is_instance_of::<PyBool>() || value.extract::<u32>().ok() != Some(0) {

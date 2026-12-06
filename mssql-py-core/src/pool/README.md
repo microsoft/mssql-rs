@@ -119,9 +119,10 @@ applies requested isolation and creates fresh logical settings. Recovery values
 remain in the fingerprint; the pool foundation permits SQL-password recovery,
 but the native AQE adapter rejects nonzero recovery counts before admission
 until tracked recovery is integrated. The adapter supplies zero when omitted.
-Likewise, MARS partitions the key and the manager settles MARS sessions on
-release, but the adapter rejects `mars_enabled=True` before admission until the
-pooled async lifecycle supports MARS.
+Likewise, MARS (`mars_enabled`) partitions the key. Pooled MARS cursors create
+their requests from the lease on the pool's runtime; release drains them, waits
+for their sessions to settle and revokes idle request handles, and reuse arms
+`RESETCONNECTION` only once no request is active.
 Public API rollout and authentication beyond SQL password remain separate work.
 
 The native async adapter resolves omitted/zero packet size to 4096 before this

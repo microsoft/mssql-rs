@@ -1523,6 +1523,63 @@ mod mock_server_tests {
         Ok(())
     }
 
+    /// A request carrying RESETCONNECTION on a plain (non-MARS) connection is
+    /// acknowledged (MS-TDS 2.2.3.1.2), so pooled reuse can be tested against the
+    /// mock; `omit_reset_connection_ack` drops the acknowledgement, which the
+    /// client verifies and fails.
+    #[tokio::test]
+    async fn test_plain_reset_connection_is_acknowledged_unless_omitted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for omit in [false, true] {
+            let server = MockTdsServer::new("127.0.0.1:0").await?.with_smp_config(
+                mssql_mock_tds::SmpMockConfig {
+                    omit_reset_connection_ack: omit,
+                    ..Default::default()
+                },
+            );
+            let server_addr = server.local_addr();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let server_handle =
+                tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+            let datasource = format!("tcp:{},{}", server_addr.ip(), server_addr.port());
+            let mut context = ClientContext::default();
+            context.user_name = "sa".to_string();
+            context.password = generate_test_password();
+            context.database = "master".to_string();
+            context.encryption_options = EncryptionOptions {
+                mode: EncryptionSetting::PreferOff,
+                trust_server_certificate: true,
+                host_name_in_cert: None,
+                server_certificate: None,
+            };
+            let mut client = TdsConnectionProvider {}
+                .create_client(context, &datasource, None)
+                .await?;
+
+            client.prepare_reset_connection(false);
+            let carried = client.execute("SELECT 1".to_string(), ()).await;
+            if omit {
+                assert!(
+                    matches!(
+                        carried,
+                        Err(mssql_tds::error::Error::ConnectionResetNotAcknowledged)
+                    ),
+                    "{carried:?}"
+                );
+                assert!(client.is_connection_dead());
+            } else {
+                carried?;
+                client.close_query().await?;
+                assert!(!client.reset_pending());
+            }
+
+            drop(client);
+            let _ = shutdown_tx.send(());
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_transaction_completion_zero_and_none_wait_for_delayed_response()
     -> Result<(), Box<dyn std::error::Error>> {

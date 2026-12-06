@@ -5,7 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use mssql_tds::connection::tds_client::{ExecuteOptions, TdsClient};
+use mssql_tds::connection::tds_client::{ExecuteOptions, TdsClient, TdsRequest};
 use mssql_tds::core::{CancelHandle, TdsResult};
 use mssql_tds::message::transaction_management::TransactionIsolationLevel;
 use tokio::time::Instant;
@@ -37,12 +37,19 @@ impl TryFrom<TransactionIsolationLevel> for Isolation {
 }
 
 impl Isolation {
-    pub(crate) async fn apply(&self, client: &mut TdsClient) -> PoolResult<()> {
-        let cancel = OperationCancel::new();
-        client
-            .initialize_session(self.0.clone(), ExecuteOptions::new().cancel(&cancel.handle))
-            .await
-            .map_err(|error| PoolError::Initialize(Box::new(error)))
+    /// Type-erased so callers' `Send` proofs do not recurse through the
+    /// session batch's transport futures (E0275).
+    pub(crate) fn apply<'a>(
+        &'a self,
+        client: &'a mut TdsClient,
+    ) -> Pin<Box<dyn Future<Output = PoolResult<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let cancel = OperationCancel::new();
+            client
+                .initialize_session(self.0.clone(), ExecuteOptions::new().cancel(&cancel.handle))
+                .await
+                .map_err(|error| PoolError::Initialize(Box::new(error)))
+        })
     }
 }
 
@@ -105,6 +112,22 @@ impl PoolLease {
             .value_mut()
             .expect("published client")
             .client_mut()
+    }
+
+    /// Creates a MARS request on the leased client. It shares the physical
+    /// connection, so it must run on the pool's runtime, and release revokes it
+    /// (`try_revoke_if_idle`) before another borrower can reach that connection.
+    pub(crate) fn create_mars_request(&self) -> PoolResult<TdsRequest> {
+        if self.discard {
+            return Err(PoolError::InvalidSession);
+        }
+        self.slot.runtime()?;
+        self.slot
+            .value()
+            .expect("published client")
+            .client()
+            .create_request()
+            .map_err(|error| PoolError::Execute(Box::new(error)))
     }
 
     pub(crate) fn mark_discard(&mut self) {
@@ -343,6 +366,13 @@ impl PoolLease {
                         )
                         .await
                         .map_err(|error| PoolError::Cleanup(Box::new(error)))?;
+                    // The ROLLBACK's own response may still owe the packet that
+                    // ends it, settled in the background like a request's; an
+                    // unsettled session fails the revocation below.
+                    client
+                        .wait_for_mars_idle(None, None)
+                        .await
+                        .map_err(|error| PoolError::Cleanup(Box::new(error)))?;
                 }
                 if client.is_mars_enabled() {
                     client
@@ -423,6 +453,12 @@ async fn initialize(
         }
     }
     isolation.apply(client).await?;
+    // The isolation batch's MARS session can still settle the packets framing
+    // its final DONE; that is not a dirty session. Bounded by the acquire stage.
+    client
+        .wait_for_mars_idle(None, None)
+        .await
+        .map_err(|error| PoolError::Initialize(Box::new(error)))?;
     if !quiescent(client) {
         return Err(PoolError::InvalidSession);
     }

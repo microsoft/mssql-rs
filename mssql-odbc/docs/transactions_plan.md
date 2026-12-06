@@ -312,7 +312,9 @@ connected, wire idle            → SET TRANSACTION ISOLATION LEVEL <level>
 With a driver-begun transaction open (after the autocommit OFF switch or
 `SQLEndTran`), this driver rolls it back, sends the SET, and begins again;
 msodbcsql sends only the SET. Only SNAPSHOT differs observably
-([parity entry 46](parity-deviations.md)).
+([parity entry 46](parity-deviations.md)). The begin again is skipped if a
+transaction is active by then: under MARS a manual-commit statement on another
+session can begin one in between.
 
 ### 4.6 Disconnect
 
