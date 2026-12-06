@@ -369,6 +369,7 @@ steps:
       corepack yarn format:check
       echo "Compiling Typescript files"
       corepack yarn buildapi
+      corepack yarn exec ava __test__/unittests/dependency_tooling.spec.mjs
     displayName: Build JS Integration
     env:
       RUST_BACKTRACE: full

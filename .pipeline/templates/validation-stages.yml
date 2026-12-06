@@ -548,9 +548,8 @@ stages:
           osType: MacOS
           buildType: ${{ parameters.buildType }}
           testFilter: -E 'not (test(connectivity))'
-          # JS build and macOS wheels dominate this job's runtime and nothing in a
-          # PR run consumes their output, so they only run on CI (non-PR) builds.
-          enableJsBuild: ${{ ne(variables['Build.Reason'], 'PullRequest') }}
+          # Git-prepared JS security dependencies need actual macOS qualification.
+          enableJsBuild: true
           enableTests: false
       - ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
         - template: build-python-wheels-template.yml
