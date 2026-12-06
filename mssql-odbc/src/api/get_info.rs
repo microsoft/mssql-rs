@@ -1334,7 +1334,9 @@ fn database_user_name(dbc: &DbcHandle) -> String {
     // that, since by then the claim has already read the new session's
     // generation. Reading it here means there is no window to catch: a fresh
     // connect clears the entry, so the claim simply finds nothing.
-    let Some((mut client, generation, fallback)) = try_claim_idle_dbc_client(dbc) else {
+    let Some((mut client, generation, fallback, timeout_secs)) =
+        try_claim_idle_dbc_client(dbc, timeout_secs)
+    else {
         debug!("SQLGetInfoW(SQL_USER_NAME): connection is busy; reporting the cached value");
         return busy_fallback;
     };
@@ -3133,6 +3135,31 @@ mod tests {
         );
     }
 
+    /// A reset takes the client out of the DBC like any other claim, so
+    /// `SQL_COLLATION_SEQ` answers from the fallback fields while it runs. The
+    /// reset claim must refresh them first, as `try_claim_idle_dbc_client` does.
+    #[test]
+    fn collation_seq_stays_answerable_while_a_reset_holds_the_client() {
+        use crate::api::txn::{claim_dbc_client_for_reset, release_dbc_client};
+
+        let (h, _server) = user_name_fixture(user_name_row("dbo"));
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let live = get_wide_str(h.dbc, odbc::SQL_COLLATION_SEQ).1;
+        dbc.inner.lock().unwrap().last_collation_code_page = Some(437);
+        assert_eq!(collation_seq_name(Some(437)), Some("Code page 437"));
+
+        let lease = claim_dbc_client_for_reset(dbc, "test").unwrap();
+        assert!(dbc.inner.lock().unwrap().wire.client().is_none());
+
+        assert_eq!(
+            get_wide_str(h.dbc, odbc::SQL_COLLATION_SEQ).1,
+            live,
+            "while the reset holds the client, SQL_COLLATION_SEQ must still describe this \
+             connection — not whatever was left in the fallback fields"
+        );
+        assert!(release_dbc_client(dbc, lease));
+    }
+
     /// A drain failure *after* the name was read must not throw the name away.
     /// msodbcsql has already written `DBUserName` in `SQLGetData` by the time
     /// it calls `SQLMoreResults`, so the value survives a later failure — the
@@ -3307,8 +3334,8 @@ mod tests {
         let (h, _server) = user_name_fixture(user_name_row("dbo"));
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
 
-        let (client, generation, _) =
-            try_claim_idle_dbc_client(dbc).expect("fixture leaves the connection idle");
+        let (client, generation, _, _) =
+            try_claim_idle_dbc_client(dbc, 0).expect("fixture leaves the connection idle");
         assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
 
         // The generation is deliberately unchanged — a disconnect alone does

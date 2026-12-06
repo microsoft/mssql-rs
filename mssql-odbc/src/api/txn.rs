@@ -11,12 +11,15 @@
 //! batch (`sqlcmisc.cpp:1760`), so the transaction-manager request carries
 //! `NoChange` and inherits the session setting.
 
+use std::time::Instant;
+
 use mssql_tds::connection::tds_client::{ExecuteOptions, TdsClient};
 use mssql_tds::core::CancelHandle;
 use mssql_tds::message::transaction_management::{CreateTxnParams, TransactionIsolationLevel};
 use tracing::{debug, error};
 
 use super::close_cursor::{Sweep, close_cursor_for_connection_op};
+use super::exec_common::deduct_query_timeout;
 use super::odbc_types::{
     SQL_AUTOCOMMIT_OFF, SQL_AUTOCOMMIT_ON, SQL_ERROR, SQL_RESET_CONNECTION_YES, SQL_SUCCESS,
     SQL_SUCCESS_WITH_INFO, SQL_TXN_READ_COMMITTED, SQL_TXN_READ_UNCOMMITTED,
@@ -130,7 +133,10 @@ pub(super) fn claim_dbc_client(dbc: &DbcHandle, op: &str) -> Result<WireLease, S
     }
 }
 
-fn claim_dbc_client_for_reset(dbc: &DbcHandle, op: &str) -> Result<WireLease, SqlReturn> {
+pub(super) fn claim_dbc_client_for_reset(
+    dbc: &DbcHandle,
+    op: &str,
+) -> Result<WireLease, SqlReturn> {
     let Ok(mut state) = dbc.inner.lock() else {
         error!("{op}: dbc mutex poisoned");
         return Err(SQL_ERROR);
@@ -140,8 +146,20 @@ fn claim_dbc_client_for_reset(dbc: &DbcHandle, op: &str) -> Result<WireLease, Sq
         post_diag(&mut state, ERR_CONNECTION_DOES_NOT_EXIST);
         return Err(SQL_ERROR);
     }
+    // `claim_for_reset` takes the primary client out of the DBC, so
+    // `SQL_COLLATION_SEQ` answers from these fields until the reset returns it.
+    let cache = state
+        .wire
+        .client()
+        .map(super::get_info::collation_cache_inputs);
     match state.wire.claim_for_reset() {
-        Ok(lease) => Ok(lease),
+        Ok(lease) => {
+            if let Some((code_page, char_set)) = cache {
+                state.last_collation_code_page = code_page;
+                state.last_char_set = char_set;
+            }
+            Ok(lease)
+        }
         Err(claim_error) => {
             error!(?claim_error, "{op}: connection is not available for reset");
             post_diag(&mut state, claim_error_diag(claim_error));
@@ -166,17 +184,22 @@ fn claim_dbc_client_for_reset(dbc: &DbcHandle, op: &str) -> Result<WireLease, Sq
 /// lock: the caller uses it as the value to report if the lookup yields
 /// nothing, and reading it separately would let a session change land in
 /// between and attach one session's principal to another.
-pub(super) fn try_claim_idle_dbc_client(dbc: &DbcHandle) -> Option<(WireLease, u64, String)> {
+///
+/// Under MARS a session that needs asynchronous admission (an environment
+/// resync after an abandoned response, idle-session recovery, a reset in
+/// flight) is waited for with the DBC lock released. That wait counts against
+/// `budget`, the lookup's connection timeout (`0` is unlimited), and the budget
+/// left for the lookup itself is the last element returned.
+pub(super) fn try_claim_idle_dbc_client(
+    dbc: &DbcHandle,
+    budget: u32,
+) -> Option<(WireLease, u64, String, u32)> {
+    let started = Instant::now();
     let mut state = dbc.inner.lock().ok()?;
     if state.connection_state != ConnectionState::Connected {
         return None;
     }
     let generation = state.session_generation;
-    let cached = state
-        .database_user_name
-        .as_ref()
-        .map(|entry| entry.value.clone())
-        .unwrap_or_default();
     // Snapshot the collation before the client leaves the DBC, exactly as
     // `claim_connection` does: `SQL_COLLATION_SEQ` reads the live client when it
     // is present and these fields when it is not, so a concurrent read during
@@ -186,15 +209,48 @@ pub(super) fn try_claim_idle_dbc_client(dbc: &DbcHandle) -> Option<(WireLease, u
         .wire
         .client()
         .map(super::get_info::collation_cache_inputs);
-    let lease = state
+    let lease = match state
         .wire
         .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
-        .ok()?;
+    {
+        Ok(lease) => lease,
+        Err(ClaimError::NeedsAsyncMars) => {
+            let mars_handle = state.wire.mars_handle()?;
+            drop(state);
+            let session = dbc
+                .runtime
+                .block_on(mars_handle.acquire_session(true, Some(budget), None))
+                .inspect_err(|error| debug!(%error, "internal lookup: MARS admission failed"))
+                .ok()?;
+            state = dbc.inner.lock().ok()?;
+            // A disconnect and reconnect can land while the lock is released;
+            // the session then belongs to a connection nobody is asking about.
+            if state.session_generation != generation
+                || state.connection_state != ConnectionState::Connected
+            {
+                return None;
+            }
+            state
+                .wire
+                .register_async_mars_lease(WireOwner::Connection, session)
+                .ok()?
+        }
+        Err(_) => return None,
+    };
+    let Ok(remaining) = deduct_query_timeout(budget, started.elapsed()) else {
+        let _ = dbc.restore_lease(&mut state, lease, LeaseReturn::Release);
+        return None;
+    };
     if let Some((code_page, char_set)) = cache {
         state.last_collation_code_page = code_page;
         state.last_char_set = char_set;
     }
-    Some((lease, generation, cached))
+    let cached = state
+        .database_user_name
+        .as_ref()
+        .map(|entry| entry.value.clone())
+        .unwrap_or_default();
+    Some((lease, generation, cached, remaining))
 }
 
 /// Returns a lease claimed by [`claim_dbc_client`] or
@@ -1415,7 +1471,10 @@ mod tests {
         SQL_ATTR_RESET_CONNECTION, SQL_ATTR_TXN_ISOLATION, SQL_CD_FALSE, SQL_CD_TRUE, SQL_COMMIT,
         SQL_HANDLE_DBC, SQL_ROLLBACK, SqlInteger, SqlPointer,
     };
-    use crate::test_support::{MockServer, TestHandles, connect_mock_server, connect_to_mock_with};
+    use crate::test_support::{
+        MockServer, TestHandles, connect_mock_server, connect_to_mock_with,
+        mars_dbc_with_a_settling_session,
+    };
     use mssql_mock_tds::{ATTENTION_DELAY_KEY, QueryResponse, TM_ROLLBACK_DELAY_KEY};
     use std::time::{Duration, Instant};
 
@@ -3029,46 +3088,6 @@ mod tests {
         );
     }
 
-    /// Connects `h` with MARS to a mock whose `SELECT BIG` outruns the receive
-    /// window, then drops a session after its first row, as releasing a
-    /// statement's lease mid-response does: the session settles in the
-    /// background (ATTENTION, then a DONE_ATTN delayed by `attention_delay`).
-    fn mars_dbc_with_a_settling_session(attention_delay: Duration) -> (TestHandles, MockServer) {
-        use mssql_mock_tds::{ColumnDefinition, ColumnValue, Row, SqlDataType};
-        use mssql_tds::connection::tds_client::ResultSet;
-
-        let server = MockServer::start();
-        server.register_query(
-            "SELECT BIG",
-            QueryResponse::new(
-                vec![ColumnDefinition::new("v", SqlDataType::Int)],
-                (0..100_000)
-                    .map(|v| Row::new(vec![ColumnValue::Int(v)]))
-                    .collect(),
-            ),
-        );
-        server.register_query(
-            ATTENTION_DELAY_KEY,
-            QueryResponse::select_one().with_delay(attention_delay),
-        );
-        let h = TestHandles::with_env_dbc_stmt();
-        assert_eq!(
-            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
-            SQL_SUCCESS
-        );
-        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        let mars = dbc.inner.lock().unwrap().wire.mars_handle().expect("MARS");
-        dbc.runtime.block_on(async {
-            let mut session = mars.acquire_session(true, None, None).await.unwrap();
-            session.execute("SELECT BIG".to_string(), ()).await.unwrap();
-            session.next_row().await.unwrap().expect("first row");
-        });
-        let state = dbc.inner.lock().unwrap();
-        assert_eq!(state.wire.client().unwrap().active_mars_request_count(), 1);
-        drop(state);
-        (h, server)
-    }
-
     /// A MARS session dropped mid-response may still be settling when the pool
     /// resets the connection: the reset waits for it rather than retiring a
     /// healthy connection, and the next request carries the reset.
@@ -3656,7 +3675,7 @@ mod tests {
                 claim_dbc_client(dbc, "SQLEndTran").unwrap()
             }),
             ("SQL_USER_NAME / alias-type lookup", |dbc| {
-                try_claim_idle_dbc_client(dbc).unwrap().0
+                try_claim_idle_dbc_client(dbc, 0).unwrap().0
             }),
         ];
         for (name, claim) in claims {

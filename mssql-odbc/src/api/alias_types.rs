@@ -151,7 +151,9 @@ fn refresh_alias_types(dbc: &DbcHandle) {
 
     match route {
         Route::Session => {
-            let Some((mut client, generation, _)) = try_claim_idle_dbc_client(dbc) else {
+            let Some((mut client, generation, _, timeout_secs)) =
+                try_claim_idle_dbc_client(dbc, timeout_secs)
+            else {
                 return;
             };
             let names = dbc
@@ -309,7 +311,7 @@ mod tests {
     use crate::api::txn::release_dbc_client;
     use crate::handles::handle_from_raw;
     use crate::handles::stmt::STMT_STATE_EXEC_CONTEXT;
-    use crate::test_support::{TestHandles, connect_mock_server};
+    use crate::test_support::{TestHandles, connect_mock_server, mars_dbc_awaiting_env_resync};
 
     /// `ALIAS_TYPE_QUERY`'s result: one `(usertype, name)` row per alias type.
     fn lookup_response(alias_types: &[(i16, &str)]) -> QueryResponse {
@@ -509,7 +511,7 @@ mod tests {
         stale.catalog = "sales".to_string();
         dbc.inner.lock().unwrap().alias_types = Some(stale.clone());
         describe_columns(&h, &[257]);
-        let (client, _, _) = try_claim_idle_dbc_client(dbc).expect("the session is idle");
+        let (client, _, _, _) = try_claim_idle_dbc_client(dbc, 0).expect("the session is idle");
 
         assert_eq!(type_name(&h, 1, SQL_DESC_TYPE_NAME), "int");
 
@@ -630,6 +632,27 @@ mod tests {
                 .block_on(client.execute("SELECT 1".to_string(), ())),
             Ok(StatementResult::Rows)
         ));
+    }
+
+    /// Under MARS the lookup rides a session; with the environment awaiting
+    /// resync the idle claim needs asynchronous admission, and the lookup waits
+    /// for it instead of reporting base type names.
+    #[test]
+    fn mars_lookup_waits_for_admission_before_naming_alias_types() {
+        let (h, server) = mars_dbc_awaiting_env_resync(Duration::from_millis(50));
+        server.register_query(ALIAS_TYPE_QUERY, lookup_response(&[(257, "phone_number")]));
+        describe_columns(&h, &[257]);
+
+        assert_eq!(type_name(&h, 1, SQL_DESC_TYPE_NAME), "phone_number");
+
+        let state = dbc(&h).inner.lock().unwrap();
+        let cache = state.alias_types.as_ref().expect("the lookup was cached");
+        assert_eq!(cache.catalog, "tempdb", "cached for the resynced database");
+        assert_eq!(
+            cache.names.get(&257).map(String::as_str),
+            Some("phone_number")
+        );
+        assert!(state.wire.owner().is_none());
     }
 
     #[test]

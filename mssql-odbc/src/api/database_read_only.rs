@@ -134,7 +134,9 @@ pub(super) fn database_read_only(dbc: &DbcHandle) -> Result<bool, SqlReturn> {
 
     let (client, lookup) = match route {
         Route::Session => {
-            let Some((mut client, claimed_generation, _)) = try_claim_idle_dbc_client(dbc) else {
+            let Some((mut client, claimed_generation, _, timeout_secs)) =
+                try_claim_idle_dbc_client(dbc, timeout_secs)
+            else {
                 let Ok(mut state) = dbc.inner.lock() else {
                     return Err(SQL_ERROR);
                 };
@@ -293,7 +295,9 @@ mod tests {
     use crate::error::post_sql_error;
     use crate::handles::handle_from_raw;
     use crate::handles::wire::{ClaimPolicy, WireOwner};
-    use crate::test_support::{MockServer, TestHandles, connect_mock_server};
+    use crate::test_support::{
+        MockServer, TestHandles, connect_mock_server, mars_dbc_awaiting_env_resync,
+    };
 
     fn response(value: &str) -> QueryResponse {
         QueryResponse::new(
@@ -582,7 +586,7 @@ mod tests {
     #[test]
     fn claimed_session_is_an_explicit_error_not_a_writable_answer() {
         let (h, _server) = fixture(response("Y"));
-        let (client, _, _) = try_claim_idle_dbc_client(dbc(&h)).unwrap();
+        let (client, _, _, _) = try_claim_idle_dbc_client(dbc(&h), 0).unwrap();
         assert_eq!(info(h.dbc).0, SQL_ERROR);
         assert_diag(&h, b"HY000");
         assert!(super::super::txn::release_dbc_client(dbc(&h), client));
@@ -895,5 +899,42 @@ mod tests {
             read_updateability,
         ));
         assert!(size <= 4096, "secondary lookup future is {size} bytes");
+    }
+
+    /// Under MARS the lookup rides a session; with the environment awaiting
+    /// resync the idle claim needs asynchronous admission rather than reporting
+    /// a busy connection.
+    #[test]
+    fn mars_lookup_waits_for_admission_instead_of_reporting_busy() {
+        let (h, server) = mars_dbc_awaiting_env_resync(Duration::from_millis(50));
+        server.register_query(READ_ONLY_QUERY, response("Y"));
+
+        let (rc, value, _) = info(h.dbc);
+
+        assert_eq!(rc, SQL_SUCCESS, "the lookup must wait for admission");
+        assert_eq!(value, "Y");
+        let state = dbc(&h).inner.lock().unwrap();
+        assert!(state.database_read_only.as_ref().unwrap().read_only);
+        assert!(state.wire.owner().is_none());
+    }
+
+    #[test]
+    fn mars_lookup_admission_counts_against_the_connection_timeout() {
+        let (h, server) = mars_dbc_awaiting_env_resync(Duration::from_secs(4));
+        server.register_query(READ_ONLY_QUERY, response("Y"));
+        dbc(&h).set_connection_timeout(1);
+
+        let started = Instant::now();
+        let (rc, _, _) = info(h.dbc);
+
+        assert_eq!(rc, SQL_ERROR);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "admission must be bounded by the connection timeout: {:?}",
+            started.elapsed()
+        );
+        let state = dbc(&h).inner.lock().unwrap();
+        assert!(state.database_read_only.is_none());
+        assert!(state.wire.owner().is_none());
     }
 }

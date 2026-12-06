@@ -688,6 +688,118 @@ pub(crate) fn connect_to_mock_with(
     }
 }
 
+/// Connects `h` with MARS to a mock whose `SELECT BIG` outruns the receive
+/// window, then drops a session after its first row, as releasing a
+/// statement's lease mid-response does: the session settles in the
+/// background (ATTENTION, then a DONE_ATTN delayed by `attention_delay`).
+pub(crate) fn mars_dbc_with_a_settling_session(
+    attention_delay: std::time::Duration,
+) -> (TestHandles, MockServer) {
+    use mssql_mock_tds::{
+        ATTENTION_DELAY_KEY, ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType,
+    };
+    use mssql_tds::connection::tds_client::ResultSet;
+
+    let server = MockServer::start();
+    server.register_query(
+        "SELECT BIG",
+        QueryResponse::new(
+            vec![ColumnDefinition::new("v", SqlDataType::Int)],
+            (0..100_000)
+                .map(|v| Row::new(vec![ColumnValue::Int(v)]))
+                .collect(),
+        ),
+    );
+    server.register_query(
+        ATTENTION_DELAY_KEY,
+        QueryResponse::select_one().with_delay(attention_delay),
+    );
+    let h = TestHandles::with_env_dbc_stmt();
+    assert_eq!(
+        connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+        crate::api::odbc_types::SQL_SUCCESS
+    );
+    let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+    let mars = dbc.inner.lock().unwrap().wire.mars_handle().expect("MARS");
+    dbc.runtime.block_on(async {
+        let mut session = mars.acquire_session(true, None, None).await.unwrap();
+        session.execute("SELECT BIG".to_string(), ()).await.unwrap();
+        session.next_row().await.unwrap().expect("first row");
+    });
+    let state = dbc.inner.lock().unwrap();
+    assert_eq!(state.wire.client().unwrap().active_mars_request_count(), 1);
+    drop(state);
+    (h, server)
+}
+
+/// Connects `h` with MARS, then leaves the environment uncertain with no
+/// request running: a `USE` overlapped another session's request, so which
+/// database the server ended in is unknown until a request admitted alone asks
+/// (`SELECT DB_NAME(), ...`, answered after `resync_delay`). The next claim
+/// then needs asynchronous admission.
+pub(crate) fn mars_dbc_awaiting_env_resync(
+    resync_delay: std::time::Duration,
+) -> (TestHandles, MockServer) {
+    use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+    use mssql_tds::connection::tds_client::ResultSet;
+
+    let server = MockServer::start();
+    server.set_database_change("USE [tempdb]", "tempdb");
+    server.register_query(
+        "SELECT A",
+        QueryResponse::new(
+            vec![ColumnDefinition::new("a", SqlDataType::Int)],
+            (0..3)
+                .map(|v| Row::new(vec![ColumnValue::Int(v)]))
+                .collect(),
+        ),
+    );
+    server.register_query(
+        "SELECT DB_NAME(), @@LANGUAGE, CAST(NULL AS varchar(1))",
+        QueryResponse::new(
+            vec![
+                ColumnDefinition::new("", SqlDataType::NVarChar),
+                ColumnDefinition::new("", SqlDataType::NVarChar),
+                ColumnDefinition::new("", SqlDataType::NVarChar),
+            ],
+            vec![Row::new(vec![
+                ColumnValue::NVarChar("tempdb".to_string()),
+                ColumnValue::NVarChar("us_english".to_string()),
+                ColumnValue::NVarChar(String::new()),
+            ])],
+        )
+        .with_delay(resync_delay),
+    );
+    let h = TestHandles::with_env_dbc_stmt();
+    assert_eq!(
+        connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+        crate::api::odbc_types::SQL_SUCCESS
+    );
+    let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+    let mars = dbc.inner.lock().unwrap().wire.mars_handle().expect("MARS");
+    dbc.runtime.block_on(async {
+        let mut running = mars.acquire_session(true, None, None).await.unwrap();
+        running.execute("SELECT A".to_string(), ()).await.unwrap();
+        running.next_row().await.unwrap().expect("first row");
+
+        let mut switching = mars.acquire_session(true, None, None).await.unwrap();
+        switching
+            .execute("USE [tempdb]".to_string(), ())
+            .await
+            .unwrap();
+        switching.close_query().await.unwrap();
+        switching.release();
+
+        running.close_query().await.unwrap();
+        running.release();
+    });
+    assert!(
+        mars.try_acquire_session_now().unwrap().is_none(),
+        "the overlapped USE must leave the environment awaiting a resync"
+    );
+    (h, server)
+}
+
 /// [`connect_mock_server`], with info tokens emitted after the response's last
 /// row instead of before its first — where SQL Server puts an aggregate
 /// warning, and the only placement a driver's terminal read-ahead can observe.
