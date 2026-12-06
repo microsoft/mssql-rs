@@ -187,13 +187,17 @@ fn mock_recovery_keeps_the_lease_and_sends_the_application_batch_once() {
 async fn mock_recovery_on_small_stack() {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
-    use mssql_mock_tds::{MockTdsServer, QueryResponse};
+    use mssql_mock_tds::{MockTdsServer, QueryResponse, SmpMockConfig};
     use mssql_tds::connection::client_context::ClientContext;
     use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
 
     let server = MockTdsServer::new(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).to_string())
         .await
-        .unwrap();
+        .unwrap()
+        .with_smp_config(SmpMockConfig {
+            omit_reset_connection_ack: true,
+            ..Default::default()
+        });
     let address = server.local_addr();
     let connections = server.connection_store();
     {

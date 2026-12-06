@@ -8779,54 +8779,66 @@ mod tests {
             ("", "six"),
             ("last", "Gr\u{fc}\u{df}e last"),
         ];
-        for read_column in [1_u16, 2] {
-            let handles = TestHandles::with_env_dbc_stmt_encoding(
-                ClientEncoding::for_code_page(1252).unwrap(),
-            );
-            let response = QueryResponse::new(
-                vec![
-                    ColumnDefinition::new("first", SqlDataType::NVarChar),
-                    ColumnDefinition::new("second", SqlDataType::NVarChar),
-                    ColumnDefinition::new("number", SqlDataType::Int),
-                ],
-                rows.iter()
-                    .enumerate()
-                    .map(|(index, (first, second))| {
-                        Row::new(vec![
-                            ColumnValue::NVarChar((*first).into()),
-                            ColumnValue::NVarChar((*second).into()),
-                            ColumnValue::Int(index as i32),
-                        ])
-                    })
-                    .collect(),
-            );
-            let _server = exec_mock(&handles, "SELECT partial", response);
-            let mut output = [0xCC_u8; 64];
-            let mut indicator: SqlLen = 0;
-            for (index, (first, second)) in rows.iter().enumerate() {
-                let ((fetched, read), allocations) = count_allocations(|| unsafe {
-                    (
-                        crate::api::fetch::sql_fetch(handles.stmt),
-                        sql_get_data(
-                            handles.stmt,
-                            read_column,
-                            SQL_C_CHAR,
-                            output.as_mut_ptr().cast(),
-                            64,
-                            &mut indicator,
-                        ),
-                    )
-                });
-                let context = format!("column {read_column}, row {index}");
-                assert_eq!((fetched, read), (SQL_SUCCESS, SQL_SUCCESS), "{context}");
-                let expected = latin1(if read_column == 1 { first } else { second });
-                assert_eq!(indicator, expected.len() as SqlLen, "{context}");
-                assert_eq!(&output[..expected.len()], expected, "{context}");
-                assert_eq!(output[expected.len()], 0, "{context}");
-                // Two rows prime the storage the fetches then alternate between;
-                // the last fetch also reads the set's end.
-                if (2..rows.len() - 1).contains(&index) {
-                    assert_eq!(allocations, 0, "{context}");
+        // Non-Windows targets keep the allocating `iconv` path for single-byte
+        // client code pages, so pin UTF-8 everywhere and add CP1252 on Windows.
+        let mut encodings = vec![(ClientEncoding::UTF8, false)];
+        if cfg!(windows) {
+            encodings.push((ClientEncoding::for_code_page(1252).unwrap(), true));
+        }
+        for (encoding, is_latin1) in encodings {
+            for read_column in [1_u16, 2] {
+                let handles = TestHandles::with_env_dbc_stmt_encoding(encoding);
+                let response = QueryResponse::new(
+                    vec![
+                        ColumnDefinition::new("first", SqlDataType::NVarChar),
+                        ColumnDefinition::new("second", SqlDataType::NVarChar),
+                        ColumnDefinition::new("number", SqlDataType::Int),
+                    ],
+                    rows.iter()
+                        .enumerate()
+                        .map(|(index, (first, second))| {
+                            Row::new(vec![
+                                ColumnValue::NVarChar((*first).into()),
+                                ColumnValue::NVarChar((*second).into()),
+                                ColumnValue::Int(index as i32),
+                            ])
+                        })
+                        .collect(),
+                );
+                let _server = exec_mock(&handles, "SELECT partial", response);
+                let mut output = [0xCC_u8; 64];
+                let mut indicator: SqlLen = 0;
+                for (index, (first, second)) in rows.iter().enumerate() {
+                    let ((fetched, read), allocations) = count_allocations(|| unsafe {
+                        (
+                            crate::api::fetch::sql_fetch(handles.stmt),
+                            sql_get_data(
+                                handles.stmt,
+                                read_column,
+                                SQL_C_CHAR,
+                                output.as_mut_ptr().cast(),
+                                64,
+                                &mut indicator,
+                            ),
+                        )
+                    });
+                    let context =
+                        format!("encoding {encoding:?}, column {read_column}, row {index}");
+                    assert_eq!((fetched, read), (SQL_SUCCESS, SQL_SUCCESS), "{context}");
+                    let source = if read_column == 1 { first } else { second };
+                    let expected = if is_latin1 {
+                        latin1(source)
+                    } else {
+                        source.as_bytes().to_vec()
+                    };
+                    assert_eq!(indicator, expected.len() as SqlLen, "{context}");
+                    assert_eq!(&output[..expected.len()], expected, "{context}");
+                    assert_eq!(output[expected.len()], 0, "{context}");
+                    // Two rows prime the storage the fetches then alternate between;
+                    // the last fetch also reads the set's end.
+                    if (2..rows.len() - 1).contains(&index) {
+                        assert_eq!(allocations, 0, "{context}");
+                    }
                 }
             }
         }
@@ -8875,140 +8887,153 @@ mod tests {
             number,
             tail,
         });
-        let handles =
-            TestHandles::with_env_dbc_stmt_encoding(ClientEncoding::for_code_page(1252).unwrap());
+        let mut encodings = vec![(ClientEncoding::UTF8, false)];
+        if cfg!(windows) {
+            encodings.push((ClientEncoding::for_code_page(1252).unwrap(), true));
+        }
         let units = |text: &str| -> Vec<u16> { text.encode_utf16().collect() };
-        let response = QueryResponse::new(
-            vec![
-                ColumnDefinition::new("id", SqlDataType::Int),
-                ColumnDefinition::new("name", SqlDataType::NVarChar),
-                ColumnDefinition::new("doc", SqlDataType::NVarCharMax),
-                ColumnDefinition::new("note", SqlDataType::NVarChar),
-                ColumnDefinition::new("number", SqlDataType::Int),
-                ColumnDefinition::new("tail", SqlDataType::NVarCharMax),
-            ],
-            rows.iter()
-                .enumerate()
-                .map(|(index, row)| {
-                    let doc = units(row.doc);
-                    let (head, rest) = doc.split_at(doc.len().div_ceil(2));
-                    Row::new(vec![
-                        ColumnValue::Int(index as i32),
-                        ColumnValue::NVarChar(row.name.into()),
-                        ColumnValue::NVarCharMax(
-                            [head, rest]
-                                .into_iter()
-                                .filter(|chunk| !chunk.is_empty())
-                                .map(<[u16]>::to_vec)
-                                .collect(),
-                        ),
-                        ColumnValue::NVarChar(row.note.into()),
-                        row.number.map_or(ColumnValue::Null, ColumnValue::Int),
-                        ColumnValue::NVarCharMax(vec![units(row.tail)]),
-                    ])
-                })
-                .collect(),
-        );
-        let _server = exec_mock(&handles, "SELECT after_max", response);
-
-        let mut id = 0_i32;
-        let mut name = [0xCC_u8; 64];
-        let mut doc = Vec::with_capacity(64);
-        let mut piece = [0_u16; 4];
-        let mut note = [0xCC_u8; 64];
-        let mut number = 0_i32;
-        let mut tail = [0_u16; 64];
-        let mut indicators = [0 as SqlLen; 5];
-        for (index, row) in rows.iter().enumerate() {
-            doc.clear();
-            let (codes, allocations) = count_allocations(|| unsafe {
-                let mut codes = [SQL_ERROR; 7];
-                codes[0] = crate::api::fetch::sql_fetch(handles.stmt);
-                codes[1] = sql_get_data(
-                    handles.stmt,
-                    1,
-                    SQL_C_SLONG,
-                    (&mut id as *mut i32).cast(),
-                    0,
-                    &mut indicators[0],
-                );
-                codes[2] = sql_get_data(
-                    handles.stmt,
-                    2,
-                    SQL_C_CHAR,
-                    name.as_mut_ptr().cast(),
-                    64,
-                    &mut indicators[1],
-                );
-                loop {
-                    let mut length: SqlLen = 0;
-                    let rc = sql_get_data(
-                        handles.stmt,
-                        3,
-                        SQL_C_WCHAR,
-                        piece.as_mut_ptr().cast(),
-                        8,
-                        &mut length,
-                    );
-                    let units = usize::try_from(length).unwrap().min(6) / 2;
-                    doc.extend_from_slice(&piece[..units]);
-                    if rc != SQL_SUCCESS_WITH_INFO {
-                        codes[3] = rc;
-                        break;
-                    }
-                }
-                codes[4] = sql_get_data(
-                    handles.stmt,
-                    4,
-                    SQL_C_CHAR,
-                    note.as_mut_ptr().cast(),
-                    64,
-                    &mut indicators[2],
-                );
-                codes[5] = sql_get_data(
-                    handles.stmt,
-                    5,
-                    SQL_C_SLONG,
-                    (&mut number as *mut i32).cast(),
-                    0,
-                    &mut indicators[3],
-                );
-                codes[6] = sql_get_data(
-                    handles.stmt,
-                    6,
-                    SQL_C_WCHAR,
-                    tail.as_mut_ptr().cast(),
-                    128,
-                    &mut indicators[4],
-                );
-                codes
-            });
-            let context = format!("row {index}");
-            assert_eq!(codes, [SQL_SUCCESS; 7], "{context}");
-            assert_eq!(id, index as i32, "{context}");
-            let expected_name = latin1(row.name);
-            assert_eq!(indicators[1], expected_name.len() as SqlLen, "{context}");
-            assert_eq!(&name[..expected_name.len()], expected_name, "{context}");
-            assert_eq!(name[expected_name.len()], 0, "{context}");
-            assert_eq!(String::from_utf16(&doc).unwrap(), row.doc, "{context}");
-            let expected_note = latin1(row.note);
-            assert_eq!(indicators[2], expected_note.len() as SqlLen, "{context}");
-            assert_eq!(&note[..expected_note.len()], expected_note, "{context}");
-            assert_eq!(note[expected_note.len()], 0, "{context}");
-            match row.number {
-                Some(value) => assert_eq!((indicators[3], number), (4, value), "{context}"),
-                None => assert_eq!(indicators[3], SQL_NULL_DATA, "{context}"),
-            }
-            let expected_tail = units(row.tail);
-            assert_eq!(
-                indicators[4],
-                2 * expected_tail.len() as SqlLen,
-                "{context}"
+        for (encoding, is_latin1) in encodings {
+            let handles = TestHandles::with_env_dbc_stmt_encoding(encoding);
+            let response = QueryResponse::new(
+                vec![
+                    ColumnDefinition::new("id", SqlDataType::Int),
+                    ColumnDefinition::new("name", SqlDataType::NVarChar),
+                    ColumnDefinition::new("doc", SqlDataType::NVarCharMax),
+                    ColumnDefinition::new("note", SqlDataType::NVarChar),
+                    ColumnDefinition::new("number", SqlDataType::Int),
+                    ColumnDefinition::new("tail", SqlDataType::NVarCharMax),
+                ],
+                rows.iter()
+                    .enumerate()
+                    .map(|(index, row)| {
+                        let doc = units(row.doc);
+                        let (head, rest) = doc.split_at(doc.len().div_ceil(2));
+                        Row::new(vec![
+                            ColumnValue::Int(index as i32),
+                            ColumnValue::NVarChar(row.name.into()),
+                            ColumnValue::NVarCharMax(
+                                [head, rest]
+                                    .into_iter()
+                                    .filter(|chunk| !chunk.is_empty())
+                                    .map(<[u16]>::to_vec)
+                                    .collect(),
+                            ),
+                            ColumnValue::NVarChar(row.note.into()),
+                            row.number.map_or(ColumnValue::Null, ColumnValue::Int),
+                            ColumnValue::NVarCharMax(vec![units(row.tail)]),
+                        ])
+                    })
+                    .collect(),
             );
-            assert_eq!(&tail[..expected_tail.len()], expected_tail, "{context}");
-            assert_eq!(tail[expected_tail.len()], 0, "{context}");
-            if (2..rows.len() - 1).contains(&index) {
-                assert_eq!(allocations, 0, "{context}");
+            let _server = exec_mock(&handles, "SELECT after_max", response);
+
+            let mut id = 0_i32;
+            let mut name = [0xCC_u8; 64];
+            let mut doc = Vec::with_capacity(64);
+            let mut piece = [0_u16; 4];
+            let mut note = [0xCC_u8; 64];
+            let mut number = 0_i32;
+            let mut tail = [0_u16; 64];
+            let mut indicators = [0 as SqlLen; 5];
+            for (index, row) in rows.iter().enumerate() {
+                doc.clear();
+                let (codes, allocations) = count_allocations(|| unsafe {
+                    let mut codes = [SQL_ERROR; 7];
+                    codes[0] = crate::api::fetch::sql_fetch(handles.stmt);
+                    codes[1] = sql_get_data(
+                        handles.stmt,
+                        1,
+                        SQL_C_SLONG,
+                        (&mut id as *mut i32).cast(),
+                        0,
+                        &mut indicators[0],
+                    );
+                    codes[2] = sql_get_data(
+                        handles.stmt,
+                        2,
+                        SQL_C_CHAR,
+                        name.as_mut_ptr().cast(),
+                        64,
+                        &mut indicators[1],
+                    );
+                    loop {
+                        let mut length: SqlLen = 0;
+                        let rc = sql_get_data(
+                            handles.stmt,
+                            3,
+                            SQL_C_WCHAR,
+                            piece.as_mut_ptr().cast(),
+                            8,
+                            &mut length,
+                        );
+                        let units = usize::try_from(length).unwrap().min(6) / 2;
+                        doc.extend_from_slice(&piece[..units]);
+                        if rc != SQL_SUCCESS_WITH_INFO {
+                            codes[3] = rc;
+                            break;
+                        }
+                    }
+                    codes[4] = sql_get_data(
+                        handles.stmt,
+                        4,
+                        SQL_C_CHAR,
+                        note.as_mut_ptr().cast(),
+                        64,
+                        &mut indicators[2],
+                    );
+                    codes[5] = sql_get_data(
+                        handles.stmt,
+                        5,
+                        SQL_C_SLONG,
+                        (&mut number as *mut i32).cast(),
+                        0,
+                        &mut indicators[3],
+                    );
+                    codes[6] = sql_get_data(
+                        handles.stmt,
+                        6,
+                        SQL_C_WCHAR,
+                        tail.as_mut_ptr().cast(),
+                        128,
+                        &mut indicators[4],
+                    );
+                    codes
+                });
+                let context = format!("encoding {encoding:?}, row {index}");
+                assert_eq!(codes, [SQL_SUCCESS; 7], "{context}");
+                assert_eq!(id, index as i32, "{context}");
+                let expected_name = if is_latin1 {
+                    latin1(row.name)
+                } else {
+                    row.name.as_bytes().to_vec()
+                };
+                assert_eq!(indicators[1], expected_name.len() as SqlLen, "{context}");
+                assert_eq!(&name[..expected_name.len()], expected_name, "{context}");
+                assert_eq!(name[expected_name.len()], 0, "{context}");
+                assert_eq!(String::from_utf16(&doc).unwrap(), row.doc, "{context}");
+                let expected_note = if is_latin1 {
+                    latin1(row.note)
+                } else {
+                    row.note.as_bytes().to_vec()
+                };
+                assert_eq!(indicators[2], expected_note.len() as SqlLen, "{context}");
+                assert_eq!(&note[..expected_note.len()], expected_note, "{context}");
+                assert_eq!(note[expected_note.len()], 0, "{context}");
+                match row.number {
+                    Some(value) => assert_eq!((indicators[3], number), (4, value), "{context}"),
+                    None => assert_eq!(indicators[3], SQL_NULL_DATA, "{context}"),
+                }
+                let expected_tail = units(row.tail);
+                assert_eq!(
+                    indicators[4],
+                    2 * expected_tail.len() as SqlLen,
+                    "{context}"
+                );
+                assert_eq!(&tail[..expected_tail.len()], expected_tail, "{context}");
+                assert_eq!(tail[expected_tail.len()], 0, "{context}");
+                if (2..rows.len() - 1).contains(&index) {
+                    assert_eq!(allocations, 0, "{context}");
+                }
             }
         }
     }
