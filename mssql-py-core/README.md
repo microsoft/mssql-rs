@@ -46,10 +46,16 @@ For SDK authors integrating the native runtime:
   applies to `mssql_py_core`, not the ODBC backend.
 - Async cursors retain their logical connection when the connection wrapper is
   collected. Explicit `await connection.close()` revokes cursor access;
-  `await cursor.close()` leaves the parent and sibling cursors usable. The last
-  logical owner discards any remaining direct client. After parent revocation,
-  cursor close releases local results even if an earlier close attempt was
-  interrupted by connection shutdown.
+  `await cursor.close()` leaves the parent and sibling cursors usable when its
+  session is safely settled. Failed or timed-out MARS settlement retires the
+  physical connection. Abandoning an unfinished MARS request that ran inside or
+  changed the shared transaction also retires it because transaction state is
+  uncertain; a normal completed cursor close does not. After retirement, discard
+  the connection and establish a new one. See the
+  [MARS lifecycle design](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-design.md).
+  The last logical owner discards any remaining direct client. After parent
+  revocation, cursor close releases local results even if an earlier close
+  attempt was interrupted by connection shutdown.
 - Native async execute, executemany, and streaming fetch/nextset awaitables
   expose an internal `_cancel_and_settle()` hook for SDK integration. Buffered
   and exhausted fetch/nextset paths and `fetchmany(size <= 0)` do not expose

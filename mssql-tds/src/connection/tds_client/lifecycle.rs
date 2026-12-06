@@ -78,10 +78,17 @@ impl TdsClient {
     /// pooled consumers discard the connection rather than reusing it. On a
     /// direct `TdsClient`, the next request after a stream desynchronization
     /// fails with [`ConnectionClosed`](crate::error::Error::ConnectionClosed)
-    /// before anything is sent, because session recovery is disabled. After a
-    /// transport loss (I/O, TLS, or connection closed) recovery stays enabled,
-    /// so if session recovery is available the next request may reconnect
-    /// transparently.
+    /// before anything is sent, because session recovery is disabled. On a
+    /// non-MARS connection, transport loss (I/O, TLS, or connection closed)
+    /// leaves recovery enabled, so an eligible next request may reconnect.
+    /// MARS recovery requires an eligible idle failure: no active requests,
+    /// open transaction, or in-flight reset. Transport failure during active
+    /// work, failed session settlement, or abandonment of an unfinished request
+    /// that ran inside or changed the shared transaction retires the physical
+    /// connection permanently because safe reuse cannot be established.
+    /// Dropping remaining requests does not restore recovery; discard the
+    /// connection and establish a new one. See the
+    /// [MARS lifecycle design](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-design.md).
     #[instrument(skip(self), level = "info")]
     pub async fn close_query(&mut self) -> TdsResult<()> {
         self.interrupted_read_settled = false;
