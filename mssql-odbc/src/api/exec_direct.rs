@@ -456,7 +456,9 @@ fn sql_exec_direct_w_operation(
         // A buffered parameter cannot be declared until its bytes are all in,
         // so no RPC is opened: the sequence collects its values and runs
         // `sp_executesql` from the last `SQLParamData` (AB#47590).
-        if dae_params.iter().any(|param| param.is_buffered()) {
+        if dae_params.iter().any(|param| param.is_buffered())
+            && !super::exec_common::can_stream_before_buffered(&dae_params)
+        {
             return park_deferred_dae(
                 stmt,
                 client,
@@ -589,6 +591,81 @@ mod tests {
     use crate::api::odbc_types::{SQL_NTS, SQL_NULL_HANDLE};
     use crate::handles::DescHandle;
     use crate::test_support::TestHandles;
+
+    #[test]
+    fn lob_reaches_wire_before_buffered_null_and_streaming_resumes_after_it() {
+        use crate::api::exports::{SQLBindParameter, SQLExecDirectW, SQLParamData, SQLPutData};
+        use crate::api::odbc_types::*;
+        use mssql_tds::test_client_support::{done_no_more, tds_client_from_tokens_capturing};
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let (client, sent) = tds_client_from_tokens_capturing(vec![done_no_more()]);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.parent_dbc()
+            .inner
+            .lock()
+            .unwrap()
+            .wire
+            .put_client_for_test(client);
+        let mut indicators = [SQL_DATA_AT_EXEC; 3];
+        let mut tokens = [0u8; 3];
+        for (i, (c_type, sql_type, size)) in [
+            (SQL_C_BINARY, SQL_VARBINARY, 0),
+            (SQL_C_CHAR, SQL_INTEGER, 10),
+            (SQL_C_BINARY, SQL_VARBINARY, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                unsafe {
+                    SQLBindParameter(
+                        h.stmt,
+                        (i + 1) as u16,
+                        SQL_PARAM_INPUT,
+                        c_type,
+                        sql_type,
+                        size,
+                        0,
+                        (&raw mut tokens[i]).cast(),
+                        0,
+                        &mut indicators[i],
+                    )
+                },
+                SQL_SUCCESS
+            );
+        }
+        let sql: Vec<u16> = "SELECT ?, ?, ?\0".encode_utf16().collect();
+        assert_eq!(
+            unsafe { SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
+            SQL_NEED_DATA
+        );
+        let mut token = std::ptr::null_mut();
+        let mut chunk = vec![0xABu8; 16 * 1024];
+        for (i, token_byte) in tokens.iter_mut().enumerate() {
+            assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_NEED_DATA);
+            assert_eq!(token, std::ptr::from_mut(token_byte).cast());
+            let (ptr, len) = match i {
+                0 => (chunk.as_mut_ptr().cast(), chunk.len() as SqlLen),
+                1 => {
+                    let wire = sent.lock().unwrap();
+                    assert!(
+                        wire.windows(64).any(|bytes| bytes == [0xAB; 64]),
+                        "LOB data must already have been sent before the buffered value is supplied"
+                    );
+                    (std::ptr::null_mut(), SQL_NULL_DATA)
+                }
+                _ => (chunk.as_mut_ptr().cast(), 1),
+            };
+            assert_eq!(unsafe { SQLPutData(h.stmt, ptr, len) }, SQL_SUCCESS);
+        }
+        assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_SUCCESS);
+        let wire = sent.lock().unwrap();
+        // Positional INTN(4), NULL; positional BIGVARBINARY(max) header.
+        let boundary = [0, 0, 0x26, 4, 0, 0, 0, 0xA5, 0xFF, 0xFF];
+        assert!(wire.windows(boundary.len()).any(|bytes| bytes == boundary));
+    }
 
     /// A canonical call whose fixed-row TVP has a cell supplied at execution
     /// streams the table: every named parameter is declared and sent, and the

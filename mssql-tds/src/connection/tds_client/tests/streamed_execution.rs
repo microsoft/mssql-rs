@@ -184,6 +184,184 @@ async fn streamed_write_mixes_materialized_and_data_at_exec() {
     );
 }
 
+#[tokio::test]
+async fn streamed_write_resumes_after_deferred_value() {
+    let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+    let deferred = RpcParameter::new(
+        Some("@b".to_string()),
+        StatusFlags::BY_REF_VALUE,
+        SqlType::Int(None),
+    )
+    .into_deferred_data_at_exec()
+    .unwrap();
+    let mut declaration = String::new();
+    deferred
+        .write_declaration_entry("@b", &mut declaration)
+        .unwrap();
+    assert_eq!(declaration, "@b int OUTPUT");
+    let status = client
+        .begin_sp_executesql(
+            "SELECT @a, @b".to_string(),
+            vec![streamed_varbinary("@a"), deferred],
+            (),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        &status,
+        StreamedParamStatus::NeedData { param_name } if param_name == "@a"
+    ));
+
+    client.write_streamed_chunk(&[0xAA, 0xBB]).await.unwrap();
+    assert!(matches!(
+        client.end_streamed_param().await.unwrap(),
+        StreamedParamStatus::NeedData { param_name } if param_name == "@b"
+    ));
+    assert!(matches!(
+        client.write_streamed_chunk(&[0xCD]).await,
+        Err(UsageError(_))
+    ));
+    assert!(matches!(client.write_streamed_null(), Err(UsageError(_))));
+    assert!(matches!(
+        client.end_streamed_param().await,
+        Err(UsageError(_))
+    ));
+    assert!(matches!(
+        client
+            .end_streamed_param_with_deferred_value(RpcParameter::new(
+                Some("@b".to_string()),
+                StatusFlags::BY_REF_VALUE,
+                SqlType::Int(Some(123)),
+            ))
+            .await
+            .unwrap(),
+        StreamedParamStatus::Complete(_)
+    ));
+
+    let payload = reassemble_sent(&sent.lock().unwrap());
+    let plp = find_last(&payload, &PLP_UNKNOWN_LEN_BYTES).unwrap();
+    assert!(find_last(&payload[..plp], &utf16le("@a varbinary(max),@b int OUTPUT")).is_some());
+    assert_eq!(
+        &payload[plp + PLP_UNKNOWN_LEN_BYTES.len()..],
+        &[
+            2, 0, 0, 0, 0xAA, 0xBB, 0, 0, 0, 0, // chunk and PLP terminator
+            0, 1, 0x26, 4, 4, 123, 0, 0, 0, // positional INTN output parameter
+        ],
+    );
+}
+
+#[tokio::test]
+async fn mismatched_deferred_value_discards_the_incomplete_rpc() {
+    for (name, status) in [("@a", StatusFlags::BY_REF_VALUE), ("@b", StatusFlags::NONE)] {
+        let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+        let marker = RpcParameter::new(
+            Some("@b".into()),
+            StatusFlags::BY_REF_VALUE,
+            SqlType::Int(None),
+        )
+        .into_deferred_data_at_exec()
+        .unwrap();
+        client
+            .begin_sp_executesql(
+                "SELECT @a, @b".into(),
+                vec![streamed_varbinary("@a"), marker],
+                (),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.end_streamed_param().await.unwrap(),
+            StreamedParamStatus::NeedData { param_name } if param_name == "@b"
+        ));
+        let value = RpcParameter::new(Some(name.into()), status, SqlType::Int(Some(123)));
+        assert!(
+            matches!(
+                client.end_streamed_param_with_deferred_value(value).await,
+                Err(UsageError(_))
+            ),
+            "unexpectedly accepted {name} with status {status:?}"
+        );
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "the incomplete RPC never left the client"
+        );
+        client.execute("SELECT 1".into(), ()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unsupported_deferred_vector_retracts_the_partially_sent_rpc() {
+    use crate::datatypes::sql_vector::SqlVector;
+    use crate::datatypes::sqldatatypes::VectorBaseType;
+    use crate::message::messages::PacketStatusFlags;
+
+    let (mut client, sent) = create_capturing_client(vec![done_no_more(), done_no_more()]);
+    set_vector_ack(&mut client, Some((1, true)));
+    let vector = |value, base| {
+        RpcParameter::new(
+            Some("@v".into()),
+            StatusFlags::NONE,
+            SqlType::Vector(value, 2, base),
+        )
+    };
+    let marker = vector(None, VectorBaseType::Float32)
+        .into_deferred_data_at_exec()
+        .unwrap();
+    client
+        .begin_sp_executesql(
+            "SELECT @lob, @v".into(),
+            vec![streamed_varbinary("@lob"), marker],
+            (),
+        )
+        .await
+        .unwrap();
+    client
+        .write_streamed_chunk(&vec![0xAB; 10_000])
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.end_streamed_param().await.unwrap(),
+        StreamedParamStatus::NeedData { param_name } if param_name == "@v"
+    ));
+    let prefix_len = sent.lock().unwrap().len();
+    assert!(prefix_len > 0);
+
+    let value = vector(
+        Some(SqlVector::try_from_f16(vec![1.0, -2.0]).unwrap()),
+        VectorBaseType::Float16,
+    );
+    assert!(matches!(
+        client.end_streamed_param_with_deferred_value(value).await,
+        Err(UsageError(message)) if message.contains("negotiated vector version 2")
+    ));
+    {
+        let wire = sent.lock().unwrap();
+        let withdrawal = &wire[prefix_len..];
+        assert_eq!(withdrawal.len(), PacketWriter::PACKET_HEADER_SIZE);
+        assert_eq!(
+            withdrawal[1],
+            PacketStatusFlags::Eom as u8 | PacketStatusFlags::Ignore as u8
+        );
+    }
+    client.execute("SELECT 1".into(), ()).await.unwrap();
+}
+
+#[tokio::test]
+async fn deferred_value_cannot_start_streamed_rpc() {
+    let (mut client, _sent) = create_capturing_client(Vec::new());
+    let deferred = RpcParameter::new(
+        Some("@b".to_string()),
+        StatusFlags::NONE,
+        SqlType::Int(None),
+    )
+    .into_deferred_data_at_exec()
+    .unwrap();
+    let result = client
+        .begin_sp_executesql("SELECT @b".to_string(), vec![deferred], ())
+        .await;
+    assert!(result.is_err());
+}
+
 /// After `begin_sp_executesql` parks the message, the streamed state must
 /// retain the un-emitted parameters and the collation used to write their
 /// TYPE_INFO. Analogue of the read side's pause-state-preserves-collation

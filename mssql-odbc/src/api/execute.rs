@@ -431,7 +431,9 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             // are all in, so the RPC cannot be opened yet: park the sequence
             // with no request in flight and run the execute from the last
             // `SQLParamData`, once every value can be built (AB#47590).
-            if dae_params.iter().any(|param| param.is_buffered()) {
+            if dae_params.iter().any(|param| param.is_buffered())
+                && !super::exec_common::can_stream_before_buffered(&dae_params)
+            {
                 return park_deferred_dae(
                     stmt,
                     client,

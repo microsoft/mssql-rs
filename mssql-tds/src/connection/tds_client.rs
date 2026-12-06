@@ -607,6 +607,9 @@ struct StreamedWriteContext {
     /// The parked request's transaction stamp, held until its end-of-message is
     /// sent or it is withdrawn (`TdsClient::stamp_mars_transaction`).
     txn_guard: Option<OwnedRwLockReadGuard<()>>,
+    /// The RPC is paused before a data-at-execution value that the ODBC layer
+    /// must convert from its collected chunks before serialization.
+    awaiting_deferred: bool,
 }
 
 #[derive(Debug)]

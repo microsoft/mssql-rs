@@ -81,10 +81,12 @@ pub const TLS: &str = "tls";
 
 /// LOGIN7 and the server's response, up to a successful login. Fields:
 /// [`REDIRECTED`] when the server routed the login elsewhere, with [`HOST`]
-/// and [`PORT`] naming where it sent the client; [`SPN`] with integrated
-/// authentication; [`AUTHENTICATION`] when the client chose how an
-/// `ActiveDirectoryIntegrated` login authenticates; on failure [`OS_ERROR`]
-/// and [`ERROR`].
+/// and [`PORT`] naming where it sent the client; with integrated
+/// authentication, [`PACKAGE`], [`SPN`] once the security context is made,
+/// and, once it reports them, [`NEGOTIATED_PACKAGE`],
+/// [`NEGOTIATION_COMPLETE`] and [`SPN_RETRY`]; [`AUTHENTICATION`] when the
+/// client chose how an `ActiveDirectoryIntegrated` login authenticates; on
+/// failure [`OS_ERROR`] and [`ERROR`].
 pub const LOGIN: &str = "login";
 
 /// The field the login stage records, as `true`, when the server ended the
@@ -133,6 +135,22 @@ pub const AUTHENTICATION_ENTRA: &str = "entra";
 /// The SPN integrated authentication requested, in the form the platform
 /// takes (SSPI's `service/host:port`, GSSAPI's `service@host`).
 pub const SPN: &str = "spn";
+/// The security package integrated authentication asked for: SSPI's
+/// `Negotiate`, `Kerberos` or `NTLM`, GSSAPI's `Kerberos`, or a custom
+/// context provider's. It is recorded before the security context is made,
+/// so a context that cannot be made still shows it (a custom provider's only
+/// when it names one, with `SecurityContextProvider::requested_package`); one
+/// that is made then names its own.
+pub const PACKAGE: &str = "package";
+/// The package the security context reports negotiating: Negotiate's choice
+/// (`Kerberos` or `NTLM`) with SSPI, the mechanism GSSAPI used. While
+/// [`NEGOTIATION_COMPLETE`] is `false`, the one being tried.
+pub const NEGOTIATED_PACKAGE: &str = "negotiated_package";
+/// Whether the security context reports its negotiation complete.
+pub const NEGOTIATION_COMPLETE: &str = "negotiation_complete";
+/// `true` when the security context gave up the SPN and retried without one,
+/// which lets Negotiate fall back to NTLM (Windows, loopback only).
+pub const SPN_RETRY: &str = "spn_retry";
 /// The operating system's error code, as an integer.
 pub const OS_ERROR: &str = "os_error";
 /// The `std::io::ErrorKind` of a failed I/O operation, as `Debug` prints it.
