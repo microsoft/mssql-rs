@@ -353,15 +353,32 @@ if ! ensure_python_stats; then
     exit 1
 fi
 
+resolve_active_rust_toolchain() {
+    local source_root="$1"
+    if ! command -v rustup >/dev/null 2>&1; then
+        return 0
+    fi
+    (
+        cd "$source_root"
+        rustup show active-toolchain | awk 'NR == 1 { print $1 }'
+    )
+}
+
 build_driver() {
     # Separate target directories keep the two Rust driver builds comparable and
     # prevent Cargo from reusing candidate artifacts for the pinned baseline.
+    # Pinning RUSTUP_TOOLCHAIN keeps baseline and candidate on the same compiler
+    # even when the baseline checkout carries an older rust-toolchain.toml.
     local source_root="$1"
     local target_dir="$2"
     local label="$3"
+    local toolchain="${4:-}"
     echo ">>> Building $label mssql-odbc driver..."
     (
         cd "$source_root"
+        if [ -n "$toolchain" ]; then
+            export RUSTUP_TOOLCHAIN="$toolchain"
+        fi
         CARGO_TARGET_DIR="$target_dir" cargo build \
             --manifest-path mssql-odbc/Cargo.toml --release
     )
@@ -392,13 +409,14 @@ driver_artifact() {
     printf '%s/release/lib%s.so\n' "$target_dir" "$target_name"
 }
 
-build_driver "$REPO_ROOT" "$CANDIDATE_TARGET_DIR" "candidate"
+DRIVER_TOOLCHAIN="$(resolve_active_rust_toolchain "$REPO_ROOT")"
+build_driver "$REPO_ROOT" "$CANDIDATE_TARGET_DIR" "candidate" "$DRIVER_TOOLCHAIN"
 
 BASELINE_TEMP_DIR="$(mktemp -d)"
 BASELINE_TREE="$BASELINE_TEMP_DIR/worktree"
 echo ">>> Adding baseline worktree for $BASELINE_COMMIT..."
 git worktree add --detach "$BASELINE_TREE" "$BASELINE_COMMIT"
-build_driver "$BASELINE_TREE" "$BASELINE_TARGET_DIR" "baseline"
+build_driver "$BASELINE_TREE" "$BASELINE_TARGET_DIR" "baseline" "$DRIVER_TOOLCHAIN"
 
 CANDIDATE_DRIVER="$(driver_artifact "$REPO_ROOT" "$CANDIDATE_TARGET_DIR")"
 BASELINE_DRIVER="$(driver_artifact "$BASELINE_TREE" "$BASELINE_TARGET_DIR")"
@@ -449,6 +467,7 @@ fi
 {
     echo "candidate_commit=$(git rev-parse HEAD)"
     echo "baseline_commit=$BASELINE_COMMIT"
+    echo "driver_toolchain=$DRIVER_TOOLCHAIN"
     echo "microsoft_reference_pin=$MICROSOFT_VERSION"
     echo "microsoft_driver_package=$MICROSOFT_PACKAGE_VERSION"
     echo "microsoft_driver_path=$MICROSOFT_DRIVER"

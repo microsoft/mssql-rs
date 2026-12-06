@@ -1271,6 +1271,7 @@ impl TdsClient {
     }
 
     /// Returns `true` when MARS (`[MC-SMP]`) was negotiated and activated on this connection.
+    #[inline]
     pub fn is_mars_enabled(&self) -> bool {
         self.mars.is_some()
     }
@@ -2578,6 +2579,7 @@ impl TdsClient {
     /// Data Classification version the server enabled at login, or `None` when
     /// it was not requested or the server declined it. Result sets carry
     /// classification only when this is `Some`.
+    #[inline]
     pub fn negotiated_data_classification_version(&self) -> Option<DataClassificationVersion> {
         self.negotiated_settings
             .session_settings

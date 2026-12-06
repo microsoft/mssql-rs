@@ -891,6 +891,7 @@ impl TdsClient {
 
     /// Returns whether the current result can be consumed as complete rows
     /// without changing the pull cursor's PLP streaming behavior.
+    #[inline]
     pub fn current_result_supports_row_into(&self) -> bool {
         let Some(metadata) = self.current_metadata.as_ref() else {
             return false;

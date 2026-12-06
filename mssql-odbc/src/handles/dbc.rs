@@ -460,8 +460,10 @@ impl DbcHandle {
             Some(DataClassificationVersion::Version2) => 2,
             _ => 0,
         };
-        self.data_classification_version
-            .store(value, Ordering::Relaxed);
+        if self.data_classification_version.load(Ordering::Relaxed) != value {
+            self.data_classification_version
+                .store(value, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn odbc_version(&self) -> OdbcVersion {

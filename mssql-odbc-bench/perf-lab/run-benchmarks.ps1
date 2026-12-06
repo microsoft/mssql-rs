@@ -286,18 +286,44 @@ function Find-CMake {
     throw 'CMake not found'
 }
 
+function Resolve-ActiveRustToolchain {
+    param([Parameter(Mandatory)][string]$SourceRoot)
+    if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+        return $null
+    }
+    Push-Location $SourceRoot
+    try {
+        $line = (Invoke-Native { rustup show active-toolchain } | Select-Object -First 1)
+        if ($null -eq $line) {
+            return $null
+        }
+        $name = ($line.ToString().Trim() -split '\s+')[0]
+        if ([string]::IsNullOrWhiteSpace($name)) { return $null }
+        return $name
+    } finally {
+        Pop-Location
+    }
+}
+
 function Build-Driver {
     # Isolated Cargo targets prevent candidate artifacts from contaminating the
-    # detached baseline build.
+    # detached baseline build. Pinning RUSTUP_TOOLCHAIN keeps baseline and
+    # candidate on the same compiler even when the baseline checkout carries an
+    # older rust-toolchain.toml.
     param(
         [Parameter(Mandatory)][string]$SourceRoot,
         [Parameter(Mandatory)][string]$TargetDir,
-        [Parameter(Mandatory)][string]$Label
+        [Parameter(Mandatory)][string]$Label,
+        [string]$Toolchain
     )
 
     Write-Host ">>> Building $Label mssql-odbc driver..."
     $previousTarget = $env:CARGO_TARGET_DIR
+    $previousToolchain = $env:RUSTUP_TOOLCHAIN
     $env:CARGO_TARGET_DIR = $TargetDir
+    if (-not [string]::IsNullOrWhiteSpace($Toolchain)) {
+        $env:RUSTUP_TOOLCHAIN = $Toolchain
+    }
     Push-Location $SourceRoot
     try {
         Invoke-Native {
@@ -309,6 +335,11 @@ function Build-Driver {
             Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
         } else {
             $env:CARGO_TARGET_DIR = $previousTarget
+        }
+        if ($null -eq $previousToolchain) {
+            Remove-Item Env:RUSTUP_TOOLCHAIN -ErrorAction SilentlyContinue
+        } else {
+            $env:RUSTUP_TOOLCHAIN = $previousToolchain
         }
     }
 }
@@ -753,12 +784,13 @@ try {
     }
     $script:BenchPython = $StatsPython
 
-    Build-Driver -SourceRoot $RepoRoot -TargetDir $CandidateTargetDir -Label 'candidate'
+    $DriverToolchain = Resolve-ActiveRustToolchain -SourceRoot $RepoRoot
+    Build-Driver -SourceRoot $RepoRoot -TargetDir $CandidateTargetDir -Label 'candidate' -Toolchain $DriverToolchain
 
     New-Item -ItemType Directory -Force -Path $BaselineTempDir | Out-Null
     Write-Host ">>> Adding baseline worktree for $BaselineCommit..."
     Invoke-Native { git worktree add --detach $BaselineTree $BaselineCommit }
-    Build-Driver -SourceRoot $BaselineTree -TargetDir $BaselineTargetDir -Label 'baseline'
+    Build-Driver -SourceRoot $BaselineTree -TargetDir $BaselineTargetDir -Label 'baseline' -Toolchain $DriverToolchain
 
     $CandidateDriver = Get-DriverArtifact -SourceRoot $RepoRoot -TargetDir $CandidateTargetDir
     $BaselineDriver = Get-DriverArtifact -SourceRoot $BaselineTree -TargetDir $BaselineTargetDir
@@ -791,6 +823,7 @@ try {
     $context = @(
         "candidate_commit=$CandidateCommit",
         "baseline_commit=$BaselineCommit",
+        "driver_toolchain=$DriverToolchain",
         "microsoft_reference_pin=$MicrosoftVersion",
         "microsoft_driver_path=$MicrosoftDriver",
         "microsoft_driver_sha256=$MicrosoftDriverSha256",

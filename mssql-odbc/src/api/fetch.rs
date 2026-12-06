@@ -34,6 +34,7 @@ use crate::api::odbc_types::{SQL_FETCH_NEXT, SqlHandle, SqlReturn};
 /// `SQL_ATTR_ROW_STATUS_PTR` for `SQL_ATTR_ROW_ARRAY_SIZE` `SqlUSmallInt`
 /// values, and `SQL_ATTR_ROW_BIND_OFFSET_PTR` must be readable for one
 /// `SqlULen`, whenever those attributes are non-null.
+#[inline]
 pub(crate) unsafe fn sql_fetch(statement_handle: SqlHandle) -> SqlReturn {
     crate::ffi_entry!(
         "SQLFetch",

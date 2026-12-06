@@ -119,6 +119,10 @@ pub(crate) struct BufferedGetDataRow {
     pub(crate) consumed: usize,
     /// The TDS cursor still owns deferred columns after the captured prefix.
     pub(crate) wire_deferred: bool,
+    /// `SQLFetch` already peeked past this complete row and parked the next row
+    /// (`Ok(true)`), so `finish_get_data` does not need to claim the wire to
+    /// peek again.
+    pub(crate) next_row_parked: bool,
 }
 
 #[derive(Debug)]
@@ -484,6 +488,8 @@ pub(crate) struct StmtState {
     pub(crate) result_generation: u64,
     /// UTF-16 column names built once when result metadata changes.
     pub(crate) column_names_utf16: Vec<Vec<u16>>,
+    /// Whether any column in `column_metadata` has wire type `TdsDataType::Json`.
+    pub(crate) has_json_columns: bool,
     /// Reused by bounded PLP read-ahead so each MAX value does not allocate a
     /// fresh carry buffer.
     pub(crate) plp_prefetch_scratch: Vec<u8>,
@@ -2044,6 +2050,10 @@ impl StmtState {
                 .iter()
                 .map(|column| column.column_name.encode_utf16().collect()),
         );
+        self.has_json_columns = self
+            .column_metadata
+            .iter()
+            .any(|column| column.data_type == TdsDataType::Json);
     }
 
     /// Clears result metadata and every cache derived from it.
@@ -2051,6 +2061,7 @@ impl StmtState {
         self.column_metadata.clear();
         self.result_generation = self.result_generation.wrapping_add(1);
         self.column_names_utf16.clear();
+        self.has_json_columns = false;
     }
 
     /// Makes `metadata` the first result set of a new execution.
@@ -2554,6 +2565,7 @@ impl StmtHandle {
                 column_metadata: Vec::new(),
                 result_generation: 0,
                 column_names_utf16: Vec::new(),
+                has_json_columns: false,
                 plp_prefetch_scratch: Vec::new(),
                 result_set_exhausted: false,
                 batch_exhausted: false,
@@ -3441,6 +3453,7 @@ mod tests {
                 variant_bases: vec![Some(TdsDataType::Int4)],
                 consumed: 0,
                 wire_deferred: false,
+                next_row_parked: false,
             });
 
             s.begin_row();
@@ -3480,6 +3493,28 @@ mod tests {
 
             assert!(s.column_metadata.is_empty());
             assert!(s.column_names_utf16.is_empty());
+            assert!(!s.has_json_columns);
+        });
+    }
+
+    #[test]
+    fn result_metadata_cache_tracks_json_columns() {
+        with_state(|s| {
+            let mut json_meta = int_columns(2);
+            json_meta[1].data_type = TdsDataType::Json;
+            s.begin_result_set(json_meta);
+            assert!(s.has_json_columns);
+
+            s.begin_result_set(int_columns(2));
+            assert!(!s.has_json_columns);
+
+            let mut json_again = int_columns(1);
+            json_again[0].data_type = TdsDataType::Json;
+            s.begin_result_set(json_again);
+            assert!(s.has_json_columns);
+
+            s.clear_result_metadata();
+            assert!(!s.has_json_columns);
         });
     }
 

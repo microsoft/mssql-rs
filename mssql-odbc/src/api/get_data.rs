@@ -74,6 +74,7 @@ const TYPED_PLP_CHUNK_BYTES: usize = 8 * 1024;
 /// is still measured in bytes. For a fixed-width target it must be writable for
 /// the full size of `target_type`, even when `buffer_length` is zero or smaller.
 /// `strlen_or_ind_ptr`, when non-null, must be writable for one `SqlLen`.
+#[inline]
 pub(crate) unsafe fn sql_get_data(
     statement_handle: SqlHandle,
     column_number: SqlUSmallInt,
@@ -247,10 +248,11 @@ fn sql_get_data_operation(
         None => target_type,
     };
 
-    if stmt_state
-        .column_metadata
-        .get(col_index - 1)
-        .is_some_and(|meta| meta.data_type == TdsDataType::Json)
+    if stmt_state.has_json_columns
+        && stmt_state
+            .column_metadata
+            .get(col_index - 1)
+            .is_some_and(|meta| meta.data_type == TdsDataType::Json)
         && !matches!(target_type, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY)
     {
         post_diag(
@@ -328,7 +330,9 @@ fn sql_get_data_operation(
         );
         return finish_get_data(stmt, statement_handle, stmt_state, col_index, rc);
     }
-    stmt_state.captured_plp_wire = None;
+    if stmt_state.captured_plp_wire.is_some() {
+        stmt_state.captured_plp_wire = None;
+    }
 
     let mut try_complete_buffered_plp = false;
     if let Some(row) = stmt_state.buffered_get_data_row.as_mut() {
@@ -532,6 +536,7 @@ fn sql_get_data_operation(
                 *value = None;
             }
             row.wire_deferred = true;
+            row.next_row_parked = false;
         }
         try_complete_buffered_plp = target_type == SQL_C_WCHAR
             && !strlen_or_ind_ptr.is_null()
@@ -999,6 +1004,7 @@ fn try_deliver_complete_buffered_unicode_plp(
 /// keep the column resident and re-readable. A rejected typed PLP value,
 /// however, is drained: stream initialization already advanced the column,
 /// so clearing `active_plp` makes a terminal error eligible to release busy.
+#[inline]
 fn finish_get_data(
     stmt: &StmtHandle,
     statement_handle: SqlHandle,
@@ -1006,38 +1012,61 @@ fn finish_get_data(
     col_index: usize,
     rc: SqlReturn,
 ) -> SqlReturn {
-    if stmt_state.current_row_last_col >= col_index
-        || stmt_state
-            .last_captured
-            .as_ref()
-            .is_none_or(|(column, _)| *column != col_index)
+    if stmt_state.captured_plp_wire.is_some()
+        && (stmt_state.current_row_last_col >= col_index
+            || stmt_state
+                .last_captured
+                .as_ref()
+                .is_none_or(|(column, _)| *column != col_index))
     {
         stmt_state.captured_plp_wire = None;
     }
     let ready = stmt_state.current_row_last_col == col_index
         && col_index == stmt_state.column_metadata.len()
         && stmt_state.active_plp.is_none();
+    if !ready {
+        drop(stmt_state);
+        return rc;
+    }
+    let row = stmt_state.buffered_get_data_row.take();
+    // When `SQLFetch` already peeked past this complete row and parked the
+    // next row (`Ok(true)`), another peek here would be a no-op; keep the
+    // full path whenever a parameter-array completion is pending or the row
+    // was deferred/unpeeked.
+    let skip_wire_peek = row
+        .as_ref()
+        .is_some_and(|r| r.next_row_parked && !r.wire_deferred)
+        && stmt_state.deferred_array_update.is_none()
+        && stmt_state.parameter_array.is_none();
+    stmt_state.spare_get_data_row = row;
+    if skip_wire_peek {
+        drop(stmt_state);
+        return rc;
+    }
+    finish_get_data_wire_peek(stmt, statement_handle, stmt_state, rc)
+}
+
+#[cold]
+#[inline(never)]
+fn finish_get_data_wire_peek(
+    stmt: &StmtHandle,
+    statement_handle: SqlHandle,
+    mut stmt_state: MutexGuard<'_, StmtState>,
+    rc: SqlReturn,
+) -> SqlReturn {
     // A buffered fetch deferred the set's completion; msodbcsql reads its DONE
     // once SQLGetData reaches the last column, unless an ERROR token follows
     // the row, which it leaves for the next fetch (measured on 18.6.2.1).
-    let deferred_array_update = if ready {
-        stmt_state.spare_get_data_row = stmt_state.buffered_get_data_row.take();
-        if stmt_state
-            .deferred_array_update
-            .as_ref()
-            .is_some_and(|update| !update.has_failed_set())
-        {
-            stmt_state.deferred_array_update.take()
-        } else {
-            None
-        }
+    let deferred_array_update = if stmt_state
+        .deferred_array_update
+        .as_ref()
+        .is_some_and(|update| !update.has_failed_set())
+    {
+        stmt_state.deferred_array_update.take()
     } else {
         None
     };
     drop(stmt_state);
-    if !ready {
-        return rc;
-    }
     let rc = match deferred_array_update {
         None => rc,
         Some(update) => {
@@ -1067,7 +1096,7 @@ fn finish_get_data(
     // A row's column was genuinely captured to reach this point (`ready`
     // requires it), so a row was always delivered here — unlike
     // `fetch_scroll.rs`'s zero-row fetch case.
-    let Ok((has_server_info, _, cancelled, _)) = release_busy_if_row_exhausted(
+    let Ok(outcome) = release_busy_if_row_exhausted(
         dbc,
         stmt,
         statement_handle,
@@ -1077,9 +1106,9 @@ fn finish_get_data(
     ) else {
         return SQL_ERROR;
     };
-    if cancelled {
+    if outcome.cancelled {
         SQL_ERROR
-    } else if rc == SQL_SUCCESS && has_server_info {
+    } else if rc == SQL_SUCCESS && outcome.has_server_info {
         SQL_SUCCESS_WITH_INFO
     } else {
         rc
@@ -6450,6 +6479,7 @@ mod tests {
             values: values.into_iter().map(Some).collect(),
             consumed: 0,
             wire_deferred: false,
+            next_row_parked: false,
         });
     }
 
@@ -6468,6 +6498,7 @@ mod tests {
             values: vec![Some(ColumnValues::String(value))],
             consumed: 0,
             wire_deferred: false,
+            next_row_parked: false,
         });
     }
 
@@ -6484,6 +6515,7 @@ mod tests {
                 variant_bases: vec![None, None],
                 consumed: 0,
                 wire_deferred: false,
+                next_row_parked: false,
             });
         }
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
@@ -9824,6 +9856,103 @@ mod tests {
         assert!(stmt_handle.inner.lock().unwrap().result_set_exhausted);
     }
 
+    #[test]
+    fn buffered_get_data_skips_wire_peek_when_next_row_already_parked() {
+        let h = TestHandles::with_env_dbc_stmt();
+        stmt_with_buffered_get_data_row(&h, vec![42]);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.inner
+            .lock()
+            .unwrap()
+            .buffered_get_data_row
+            .as_mut()
+            .unwrap()
+            .next_row_parked = true;
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut client = mssql_tds::test_client_support::tds_client_from_tokens(vec![
+            mssql_tds::test_client_support::col_metadata_empty(),
+            mssql_tds::test_client_support::done_no_more(),
+        ]);
+        dbc.runtime
+            .block_on(client.execute("SELECT 42;".to_string(), ()))
+            .unwrap();
+        {
+            let mut dbc_state = dbc.inner.lock().unwrap();
+            dbc_state.wire.put_client_for_test(client);
+            dbc_state.wire.set_owner_for_test(Some(h.stmt));
+        }
+
+        let mut value = 0_i32;
+        let mut ind: SqlLen = 0;
+        let rc = unsafe {
+            sql_get_data(
+                h.stmt,
+                1,
+                SQL_C_SLONG,
+                (&mut value as *mut i32).cast(),
+                std::mem::size_of::<i32>() as SqlLen,
+                &mut ind,
+            )
+        };
+
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(value, 42);
+        assert_eq!(
+            dbc.inner.lock().unwrap().wire.statement_owner(),
+            Some(h.stmt)
+        );
+        assert!(!stmt.inner.lock().unwrap().result_set_exhausted);
+    }
+
+    #[test]
+    fn buffered_get_data_still_peeks_when_parameter_array_is_active() {
+        let h = TestHandles::with_env_dbc_stmt();
+        stmt_with_buffered_get_data_row(&h, vec![42]);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state
+                .buffered_get_data_row
+                .as_mut()
+                .unwrap()
+                .next_row_parked = true;
+            state.parameter_array = Some(crate::api::execute::BatchClientResults::empty_for_test());
+        }
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut client = mssql_tds::test_client_support::tds_client_from_tokens(vec![
+            mssql_tds::test_client_support::col_metadata_empty(),
+            mssql_tds::test_client_support::done_no_more(),
+        ]);
+        dbc.runtime
+            .block_on(client.execute("SELECT 42;".to_string(), ()))
+            .unwrap();
+        {
+            let mut dbc_state = dbc.inner.lock().unwrap();
+            dbc_state.wire.put_client_for_test(client);
+            dbc_state.wire.set_owner_for_test(Some(h.stmt));
+        }
+
+        let mut value = 0_i32;
+        let mut ind: SqlLen = 0;
+        let rc = unsafe {
+            sql_get_data(
+                h.stmt,
+                1,
+                SQL_C_SLONG,
+                (&mut value as *mut i32).cast(),
+                std::mem::size_of::<i32>() as SqlLen,
+                &mut ind,
+            )
+        };
+
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(value, 42);
+        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
+        assert!(stmt.inner.lock().unwrap().result_set_exhausted);
+    }
+
     /// The mirror image: column 1 of a *two*-column result is not the last
     /// column, so a trailing `SQLGetData` call could still legitimately
     /// retrieve column 2. The busy claim must stay exactly as it was — and
@@ -12353,6 +12482,7 @@ mod tests {
                     variant_bases: vec![None; 2],
                     consumed: 0,
                     wire_deferred: false,
+                    next_row_parked: false,
                 });
             }
             let mut output = [0xcc; 8];

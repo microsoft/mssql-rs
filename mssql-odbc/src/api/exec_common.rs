@@ -175,7 +175,12 @@ pub(super) fn finish_operation(
     rc: SqlReturn,
 ) -> SqlReturn {
     match operation.finish_unless_cancelled() {
-        Ok(true) => rc,
+        Ok(true) => {
+            // `finish_unless_cancelled` already disarmed `operation`; forgetting
+            // it suppresses an out-of-line `Drop` call on the hot path.
+            std::mem::forget(operation);
+            rc
+        }
         Ok(false) => settle_late_cancellation(stmt, statement_handle, rc),
         Err(rc) => rc,
     }
@@ -662,13 +667,25 @@ pub(super) fn try_claim_idle_client(
 /// so it has to be recorded first; its return value reports whether it posted
 /// a server message. Callers with nothing pending pass `|_| false`.
 ///
-/// Returns `(has_server_info, preceding_ran, cancelled, array_failed)`.
-/// `preceding_ran` is `false` when the statement lock was poisoned and the
-/// closure therefore never ran, so a caller that relies on it having posted can
-/// fall back rather than assume. `array_failed` reports a completed parameter
-/// set whose failure the status array cannot carry; its diagnostics are posted
-/// and `has_server_info` is set. A stale lease returns `SQL_ERROR` without
-/// publishing state.
+/// Outcome of [`release_busy_if_row_exhausted`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ReleaseBusyOutcome {
+    pub(super) has_server_info: bool,
+    pub(super) preceding_ran: bool,
+    pub(super) cancelled: bool,
+    pub(super) array_failed: bool,
+    /// `true` only when the lookahead peek returned `Ok(true)` and parked the
+    /// next row in the current result set, so a later peek for the same
+    /// buffered row would be a no-op.
+    pub(super) next_row_parked: bool,
+}
+
+/// Returns a [`ReleaseBusyOutcome`]. `preceding_ran` is `false` when the
+/// statement lock was skipped or poisoned so a caller that relies on it having
+/// posted can fall back rather than assume. `array_failed` reports a completed
+/// parameter set whose failure the status array cannot carry; its diagnostics
+/// are posted and `has_server_info` is set. A stale lease returns `SQL_ERROR`
+/// without publishing state.
 ///
 /// `delivery` says how this call read the row it delivered, which decides
 /// whether msodbcsql has already read the set's DONE (measured on 18.6.2.1).
@@ -685,13 +702,39 @@ pub(super) fn release_busy_if_row_exhausted(
     mut client: WireLease,
     delivery: RowDelivery,
     post_preceding: impl FnOnce(&mut StmtState) -> bool,
-) -> Result<(bool, bool, bool, bool), SqlReturn> {
+) -> Result<ReleaseBusyOutcome, SqlReturn> {
     debug_assert_eq!(client.owner(), WireOwner::Statement(statement_handle));
     let peek_result = match client.try_peek_past_current_row() {
         Ok(CursorPoll::Ready(has_row)) => Ok(has_row),
         Ok(CursorPoll::Pending) => dbc.runtime.block_on(client.peek_past_current_row()),
         Err(error) => Err(error),
     };
+
+    if matches!(peek_result, Ok(true)) {
+        let drained_info = client.take_info_messages();
+        if !dbc.return_lease(client, LeaseReturn::KeepReservation) {
+            return Err(SQL_ERROR);
+        }
+        if drained_info.is_empty() {
+            return Ok(ReleaseBusyOutcome {
+                next_row_parked: true,
+                ..ReleaseBusyOutcome::default()
+            });
+        }
+        let mut has_server_info = false;
+        let mut preceding_ran = false;
+        if let Ok(mut stmt_state) = stmt.inner.lock() {
+            preceding_ran = true;
+            has_server_info = post_preceding(&mut stmt_state);
+            has_server_info |= post_tds_info_messages(&mut stmt_state, &drained_info);
+        }
+        return Ok(ReleaseBusyOutcome {
+            has_server_info,
+            preceding_ran,
+            next_row_parked: true,
+            ..ReleaseBusyOutcome::default()
+        });
+    }
 
     // `Ok(true)`: another row, already parked for the next fetch — never
     // exhausted. `Ok(false)`: the current result set's own DONE token was
@@ -813,14 +856,18 @@ pub(super) fn release_busy_if_row_exhausted(
     // later close or cancel cannot discard it. Published after the STMT lock is
     // released: the IPD is read first and must not nest beneath it. An
     // internal failure fails the call rather than downgrading to a warning.
-    let array_rc = super::execute::try_apply_parameter_array_update(stmt, array_update?)?;
+    let array_rc = match array_update? {
+        Some(update) => super::execute::try_apply_parameter_array_update(stmt, Some(update))?,
+        None => SQL_SUCCESS,
+    };
     has_server_info |= array_rc != SQL_SUCCESS;
-    Ok((
+    Ok(ReleaseBusyOutcome {
         has_server_info,
         preceding_ran,
         cancelled,
-        array_rc == SQL_ERROR,
-    ))
+        array_failed: array_rc == SQL_ERROR,
+        next_row_parked: false,
+    })
 }
 
 /// How a call that releases an exhausted cursor read the row it delivered.
@@ -3033,7 +3080,7 @@ mod tests {
         assert!(
             !release_busy_if_row_exhausted(dbc, stmt, h.stmt, client, RowDelivery::None, |_| false)
                 .unwrap()
-                .0
+                .has_server_info
         );
 
         assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
@@ -3104,7 +3151,7 @@ mod tests {
         assert!(
             !release_busy_if_row_exhausted(dbc, stmt, h.stmt, client, RowDelivery::None, |_| false)
                 .unwrap()
-                .0
+                .has_server_info
         );
 
         assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
@@ -3208,7 +3255,7 @@ mod tests {
         assert!(
             release_busy_if_row_exhausted(dbc, stmt, h.stmt, client, RowDelivery::None, |_| false)
                 .unwrap()
-                .0,
+                .has_server_info,
             "the fetch caller must be told to return SQL_SUCCESS_WITH_INFO"
         );
 
@@ -3388,7 +3435,7 @@ mod tests {
         assert!(
             release_busy_if_row_exhausted(dbc, stmt, h.stmt, client, RowDelivery::None, |_| false)
                 .unwrap()
-                .0,
+                .has_server_info,
             "the caller must be told a server message was posted"
         );
 
@@ -3439,7 +3486,7 @@ mod tests {
         assert!(
             release_busy_if_row_exhausted(dbc, stmt, h.stmt, client, RowDelivery::None, |_| false)
                 .unwrap()
-                .0
+                .has_server_info
         );
 
         assert!(
@@ -3490,7 +3537,7 @@ mod tests {
         );
 
         let ran = std::cell::Cell::new(false);
-        let (_, preceding_ran, _, _) =
+        let outcome =
             release_busy_if_row_exhausted(dbc, stmt, h.stmt, client, RowDelivery::None, |_| {
                 ran.set(true);
                 true
@@ -3499,7 +3546,7 @@ mod tests {
 
         assert!(!ran.get(), "the poisoned lock must skip the closure");
         assert!(
-            !preceding_ran,
+            !outcome.preceding_ran,
             "a skipped closure must be reported, not assumed to have posted"
         );
     }
@@ -3542,7 +3589,7 @@ mod tests {
                 post_tds_info_messages(s, &earlier)
             })
             .unwrap()
-            .0
+            .has_server_info
         );
 
         let ss = stmt.inner.lock().unwrap();
