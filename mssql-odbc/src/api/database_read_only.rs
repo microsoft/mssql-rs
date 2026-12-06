@@ -16,10 +16,10 @@ use super::odbc_types::{
 };
 use super::secondary_lookup::{Route, cache_is_current, read_on_secondary, select_route};
 use super::sqlstate::{
-    ERR_CONNECTION_BUSY, ERR_FUNCTION_SEQUENCE, ERR_INVALID_ATTRIBUTE_VALUE, SQLSTATE_HY000,
-    post_diag, post_tds_error,
+    ERR_CONNECTION_BUSY, ERR_FUNCTION_SEQUENCE, ERR_INVALID_ATTRIBUTE_VALUE, SQLSTATE_08S01,
+    SQLSTATE_HY000, post_diag, post_tds_error,
 };
-use super::txn::try_claim_idle_dbc_client;
+use super::txn::{IdleClaimFailure, claim_idle_dbc_client};
 use super::util::write_if_some;
 use crate::error::free_errors;
 use crate::handles::DbcHandle;
@@ -134,14 +134,26 @@ pub(super) fn database_read_only(dbc: &DbcHandle) -> Result<bool, SqlReturn> {
 
     let (client, lookup) = match route {
         Route::Session => {
-            let Some((mut client, claimed_generation, _, timeout_secs)) =
-                try_claim_idle_dbc_client(dbc, timeout_secs)
-            else {
-                let Ok(mut state) = dbc.inner.lock() else {
+            let (mut client, claimed_generation, _, timeout_secs) = match claim_idle_dbc_client(
+                dbc,
+                timeout_secs,
+            ) {
+                Ok(claim) => claim,
+                Err(failure) => {
+                    let Ok(mut state) = dbc.inner.lock() else {
+                        return Err(SQL_ERROR);
+                    };
+                    match failure {
+                        IdleClaimFailure::Unavailable => {
+                            post_diag(&mut state, ERR_CONNECTION_BUSY);
+                        }
+                        IdleClaimFailure::Admission(error) => {
+                            error!(%error, "database updateability lookup: MARS admission failed");
+                            post_tds_error(&mut state, &error, SQLSTATE_08S01);
+                        }
+                    }
                     return Err(SQL_ERROR);
-                };
-                post_diag(&mut state, ERR_CONNECTION_BUSY);
-                return Err(SQL_ERROR);
+                }
             };
             if claimed_generation != generation {
                 let _ = super::txn::release_dbc_client(dbc, client);
@@ -289,6 +301,7 @@ mod tests {
         SQL_ATTR_ACCESS_MODE, SQL_ATTR_RESET_CONNECTION, SQL_C_SLONG, SQL_DATA_SOURCE_READ_ONLY,
         SQL_NO_DATA, SQL_SUCCESS_WITH_INFO, SqlHandle, SqlSmallInt,
     };
+    use crate::api::txn::try_claim_idle_dbc_client;
     use crate::api::{
         SQLExecDirectW, SQLFetch, SQLGetConnectAttrW, SQLGetData, SQLGetInfoW, SQLSetConnectAttrW,
     };
@@ -933,6 +946,7 @@ mod tests {
             "admission must be bounded by the connection timeout: {:?}",
             started.elapsed()
         );
+        assert_diag(&h, b"HYT00");
         let state = dbc(&h).inner.lock().unwrap();
         assert!(state.database_read_only.is_none());
         assert!(state.wire.owner().is_none());

@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use mssql_tds::connection::tds_client::{ExecuteOptions, TdsClient};
 use mssql_tds::core::CancelHandle;
+use mssql_tds::error::{Error as TdsError, TimeoutErrorType};
 use mssql_tds::message::transaction_management::{CreateTxnParams, TransactionIsolationLevel};
 use tracing::{debug, error};
 
@@ -194,10 +195,30 @@ pub(super) fn try_claim_idle_dbc_client(
     dbc: &DbcHandle,
     budget: u32,
 ) -> Option<(WireLease, u64, String, u32)> {
+    claim_idle_dbc_client(dbc, budget).ok()
+}
+
+/// Why [`claim_idle_dbc_client`] returned no lease.
+pub(super) enum IdleClaimFailure {
+    /// Not connected, or the wire is reserved or checked out: contention, not
+    /// an error.
+    Unavailable,
+    /// Asynchronous MARS admission failed or exhausted `budget`. Callers that
+    /// report a failure surface this instead of calling it contention.
+    Admission(TdsError),
+}
+
+/// [`try_claim_idle_dbc_client`] that keeps the cause of a refusal.
+pub(super) fn claim_idle_dbc_client(
+    dbc: &DbcHandle,
+    budget: u32,
+) -> Result<(WireLease, u64, String, u32), IdleClaimFailure> {
+    use IdleClaimFailure::{Admission, Unavailable};
+
     let started = Instant::now();
-    let mut state = dbc.inner.lock().ok()?;
+    let mut state = dbc.inner.lock().map_err(|_| Unavailable)?;
     if state.connection_state != ConnectionState::Connected {
-        return None;
+        return Err(Unavailable);
     }
     let generation = state.session_generation;
     // Snapshot the collation before the client leaves the DBC, exactly as
@@ -215,31 +236,33 @@ pub(super) fn try_claim_idle_dbc_client(
     {
         Ok(lease) => lease,
         Err(ClaimError::NeedsAsyncMars) => {
-            let mars_handle = state.wire.mars_handle()?;
+            let mars_handle = state.wire.mars_handle().ok_or(Unavailable)?;
             drop(state);
             let session = dbc
                 .runtime
                 .block_on(mars_handle.acquire_session(true, Some(budget), None))
                 .inspect_err(|error| debug!(%error, "internal lookup: MARS admission failed"))
-                .ok()?;
-            state = dbc.inner.lock().ok()?;
+                .map_err(Admission)?;
+            state = dbc.inner.lock().map_err(|_| Unavailable)?;
             // A disconnect and reconnect can land while the lock is released;
             // the session then belongs to a connection nobody is asking about.
             if state.session_generation != generation
                 || state.connection_state != ConnectionState::Connected
             {
-                return None;
+                return Err(Unavailable);
             }
             state
                 .wire
                 .register_async_mars_lease(WireOwner::Connection, session)
-                .ok()?
+                .map_err(|_| Unavailable)?
         }
-        Err(_) => return None,
+        Err(_) => return Err(Unavailable),
     };
     let Ok(remaining) = deduct_query_timeout(budget, started.elapsed()) else {
         let _ = dbc.restore_lease(&mut state, lease, LeaseReturn::Release);
-        return None;
+        return Err(Admission(TdsError::TimeoutError(TimeoutErrorType::String(
+            "SQL_ATTR_CONNECTION_TIMEOUT expired before the lookup could be sent".to_string(),
+        ))));
     };
     if let Some((code_page, char_set)) = cache {
         state.last_collation_code_page = code_page;
@@ -250,7 +273,7 @@ pub(super) fn try_claim_idle_dbc_client(
         .as_ref()
         .map(|entry| entry.value.clone())
         .unwrap_or_default();
-    Some((lease, generation, cached, remaining))
+    Ok((lease, generation, cached, remaining))
 }
 
 /// Returns a lease claimed by [`claim_dbc_client`] or
