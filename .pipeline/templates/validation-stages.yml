@@ -1524,11 +1524,20 @@ stages:
             echo "##vso[task.logissue type=warning]No coverage inputs found to merge"
             exit 0
           fi
+          echo "##vso[task.setvariable variable=coverageInputs]true"
           python3 .pipeline/scripts/merge-cobertura.py \
             --output "$(Build.SourcesDirectory)/target/cobertura.xml" \
             "${inputs[@]}"
           echo "##vso[task.setvariable variable=coverageMerged]true"
         displayName: Merge Cobertura reports
+      # An agent that ends the merge step early still reports it as succeeded, which
+      # skips every publish step and leaves the GitHub coverage report waiting for an
+      # artifact that never arrives. Fail here instead.
+      - bash: |
+          echo "##vso[task.logissue type=error]Coverage inputs were found but the merge step did not complete"
+          exit 1
+        condition: and(succeeded(), eq(variables['coverageInputs'], 'true'), ne(variables['coverageMerged'], 'true'))
+        displayName: Fail when merged coverage is missing
       - task: PublishPipelineArtifact@1
         condition: and(succeeded(), eq(variables['coverageMerged'], 'true'))
         displayName: Publish merged Cobertura coverage artifact

@@ -214,6 +214,22 @@ def test_container_coverage_merges_profraw_instead_of_one_file_per_process():
     assert match.start() < script.index("cargo llvm-cov nextest")
 
 
+def test_coverage_merge_fails_when_inputs_exist_but_merge_did_not_finish():
+    stages = load_template("validation-stages.yml")["stages"]
+    coverage = next(stage for stage in stages if stage["stage"] == "Coverage")
+    steps = next(job for job in coverage["jobs"] if job["job"] == "Merge_Coverage")["steps"]
+    names = [step.get("displayName") for step in steps]
+    merge = steps[names.index("Merge Cobertura reports")]
+    guard = steps[names.index("Merge Cobertura reports") + 1]
+    assert guard["displayName"] == "Fail when merged coverage is missing"
+    script = merge["bash"]
+    assert script.index("variable=coverageInputs") < script.index("merge-cobertura.py")
+    assert script.index("merge-cobertura.py") < script.index("variable=coverageMerged")
+    assert "eq(variables['coverageInputs'], 'true')" in guard["condition"]
+    assert "ne(variables['coverageMerged'], 'true')" in guard["condition"]
+    assert "exit 1" in guard["bash"]
+
+
 @pytest.mark.skipif(_BASH is None, reason="needs Bash")
 @pytest.mark.parametrize("fetch_exit", [0, 1])
 def test_container_tests_fetch_locked_dependencies_before_frozen_run(tmp_path, fetch_exit):
