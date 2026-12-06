@@ -252,11 +252,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   values read as character data, binary read as binary or as hex characters,
   and strings read as `SQL_C_WCHAR`, or as `SQL_C_CHAR` when they are ASCII,
   already in the client's single-byte code page, or the client code page is
-  UTF-8, are delivered without a heap allocation per value, through bound
-  columns or `SQLGetData`; values read through `SQLGetData` keep their storage
-  for the next row. On Windows that per-row allocation could make the heap
-  re-initialize memory on every row once another thread shared it, roughly
-  doubling bound fetch time with MARS on.
+  UTF-8 (on Windows, in any client code page), are delivered without a heap
+  allocation per value, through bound columns or `SQLGetData`; values read
+  through `SQLGetData` keep their storage for the next row. On Windows that
+  per-row allocation could make the heap re-initialize memory on every row
+  once another thread shared it, roughly doubling bound fetch time with MARS
+  on.
 
 ### Removed
 

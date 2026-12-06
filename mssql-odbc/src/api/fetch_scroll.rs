@@ -65,6 +65,9 @@ use crate::api::util::{
     copy_utf16_with_nul, copy_utf16le_with_nul, copy_with_nul, decode_with_nul, is_cp1252,
     is_surrogate_pair, utf16_len, write_if_some,
 };
+use crate::conversion::client_encoding::ClientText;
+#[cfg(windows)]
+use crate::conversion::client_encoding::ENCODE_CHUNK_BYTES;
 use crate::conversion::datetime::DateTimeParts;
 use crate::conversion::error::{ConvError, ConvOk};
 use crate::conversion::fetch_convert::{
@@ -2047,6 +2050,11 @@ fn whole_pair_capacity(capacity: usize, pair_width: usize) -> usize {
     capacity / pair_width * pair_width
 }
 
+/// Encodes `text` for the client into one bound slot: the whole characters
+/// that fit before a NUL, the full encoded length, and the truncation and
+/// code-page-loss outcome. Nothing is written unless every conversion step
+/// succeeds.
+///
 /// # Safety
 /// `slot` is null or writable for `capacity` bytes, and `length` is null or
 /// writable for one `SqlLen`.
@@ -2054,10 +2062,16 @@ unsafe fn deliver_client_text(
     slot: *mut u8,
     length: *mut SqlLen,
     capacity: usize,
-    text: &str,
+    text: ClientText<'_>,
     text_output: TextOutput,
 ) -> RowOutcome {
-    let encoded = match text_output.encoding.encode(text) {
+    #[cfg(windows)]
+    if !text_output.encoding.is_utf8() {
+        // SAFETY: forwards this function's contract.
+        return unsafe { deliver_client_chunks(slot, length, capacity, text, text_output) };
+    }
+    let text = text.decoded();
+    let encoded = match text_output.encoding.encode(&text) {
         Ok(encoded) => encoded,
         Err(diag) => return typed_conv_outcome(Err(diag)),
     };
@@ -2076,7 +2090,7 @@ unsafe fn deliver_client_text(
     let truncated = take < encoded.bytes.len();
     let loss = if text_output.warn_on_loss && encoded.had_loss {
         if truncated {
-            match text_output.range_has_loss(text, 0, take) {
+            match text_output.range_has_loss(&text, 0, take) {
                 Ok(loss) => loss,
                 Err(diag) => return typed_conv_outcome(Err(diag)),
             }
@@ -2096,6 +2110,81 @@ unsafe fn deliver_client_text(
             slot.add(take).write(0);
         }
     }
+    client_text_outcome(truncated, loss)
+}
+
+/// [`deliver_client_text`] through stack chunks: a first pass encodes the
+/// text to measure it, find the whole characters that fit and settle the loss
+/// warning; only then is the slot written, from the first chunk's bytes when
+/// the text is one chunk long and otherwise by encoding it again, which
+/// repeats conversions that already succeeded.
+///
+/// # Safety
+/// Same contract as [`deliver_client_text`].
+#[cfg(windows)]
+unsafe fn deliver_client_chunks(
+    slot: *mut u8,
+    length: *mut SqlLen,
+    capacity: usize,
+    text: ClientText<'_>,
+    text_output: TextOutput,
+) -> RowOutcome {
+    let encoding = text_output.encoding;
+    let payload_capacity = if slot.is_null() {
+        0
+    } else {
+        capacity.saturating_sub(1)
+    };
+    let mut first = [0_u8; ENCODE_CHUNK_BYTES];
+    let (mut chunks, mut total, mut take, mut truncated) = (0_usize, 0_usize, 0_usize, false);
+    let measured = encoding.encode_chunks(text, |bytes| {
+        if chunks == 0 {
+            first[..bytes.len()].copy_from_slice(bytes);
+        }
+        chunks += 1;
+        if !truncated {
+            let fits = encoding.prefix_len(bytes, payload_capacity - take)?;
+            take += fits;
+            truncated = fits < bytes.len();
+        }
+        total = total.saturating_add(bytes.len());
+        Ok(())
+    });
+    let had_loss = match measured {
+        Ok(had_loss) => had_loss,
+        Err(diag) => return typed_conv_outcome(Err(diag)),
+    };
+    let loss = if truncated && text_output.warn_on_loss && had_loss {
+        match text_output.range_has_loss(&text.decoded(), 0, take) {
+            Ok(loss) => loss,
+            Err(diag) => return typed_conv_outcome(Err(diag)),
+        }
+    } else {
+        false
+    };
+    if !slot.is_null() && capacity > 0 {
+        if chunks == 1 {
+            // SAFETY: `take <= payload_capacity < capacity` bytes of the slot,
+            // and `first` holds the whole encoded text.
+            unsafe { std::ptr::copy_nonoverlapping(first.as_ptr(), slot, take) };
+        } else if take > 0 {
+            let mut copied = 0;
+            let copy = encoding.reencode_chunks(text, |bytes| {
+                let count = bytes.len().min(take - copied);
+                // SAFETY: `copied + count <= take < capacity`.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot.add(copied), count) };
+                copied += count;
+                Ok(())
+            });
+            if let Err(diag) = copy {
+                return typed_conv_outcome(Err(diag));
+            }
+        }
+        // SAFETY: `take < capacity`.
+        unsafe { slot.add(take).write(0) };
+    }
+    // SAFETY: the caller guarantees `length` is null or writable.
+    unsafe { write_if_some(length, SqlLen::try_from(total).unwrap_or(SqlLen::MAX)) };
     client_text_outcome(truncated, loss)
 }
 
@@ -2883,15 +2972,21 @@ unsafe fn deliver_encoded_string(
         };
     }
     if client_char {
-        let text = if matches!(encoding, EncodingType::Utf8) {
-            String::from_utf8_lossy(&bytes)
-        } else {
-            let Some(encoding) = encoding.resolved_encoding() else {
-                return RowOutcome::Error(RowIssue::Unsupported);
-            };
-            encoding.decode_without_bom_handling(&bytes).0
+        let lossy;
+        let text = match encoding {
+            EncodingType::Utf8 => match std::str::from_utf8(&bytes) {
+                Ok(text) => ClientText::Str(text),
+                Err(_) => {
+                    lossy = String::from_utf8_lossy(&bytes);
+                    ClientText::Str(&lossy)
+                }
+            },
+            _ => match encoding.resolved_encoding() {
+                Some(resolved) => ClientText::Encoded(&bytes, resolved),
+                None => return RowOutcome::Error(RowIssue::Unsupported),
+            },
         };
-        return unsafe { deliver_client_text(slot, octet_length, stride, &text, text_output) };
+        return unsafe { deliver_client_text(slot, octet_length, stride, text, text_output) };
     }
     if let Some(decoder) = decoder.as_mut() {
         let wide = binding.target_type == SQL_C_WCHAR;
@@ -3133,7 +3228,13 @@ unsafe fn deliver_bound(
     } else {
         if !text_output.can_copy_utf8(text.as_bytes()) {
             return unsafe {
-                deliver_client_text(slot, octet_length, buf_elements, text, text_output)
+                deliver_client_text(
+                    slot,
+                    octet_length,
+                    buf_elements,
+                    ClientText::Str(text),
+                    text_output,
+                )
             };
         }
         let bytes = text.as_bytes();
@@ -3284,7 +3385,7 @@ unsafe fn write_hex_slot(
                 slot,
                 octet_length,
                 buf_elements,
-                &bytes_to_hex(bytes),
+                ClientText::Str(&bytes_to_hex(bytes)),
                 text_output,
             )
         };
@@ -3658,6 +3759,160 @@ mod tests {
             assert_eq!(&output[1][..expected.len()], expected);
             assert_eq!(output[1][expected.len()], 0);
             assert_eq!(lengths, [-99, expected.len() as SqlLen]);
+        }
+    }
+
+    /// Bound text for an ANSI client code page is encoded through stack
+    /// chunks of `ENCODE_CHUNK_UNITS` UTF-16 units, so every slot must hold
+    /// what encoding the whole value at once leaves: the whole characters
+    /// that fit, the whole value's length, and a loss warning only for loss
+    /// in what was delivered. The values put a surrogate pair, a double-byte
+    /// character and substituted characters on chunk boundaries.
+    #[cfg(windows)]
+    #[test]
+    fn bound_client_text_matches_whole_value_encoding_across_chunks() {
+        use crate::conversion::client_encoding::ENCODE_CHUNK_UNITS;
+
+        let before = "a".repeat(ENCODE_CHUNK_UNITS - 1);
+        let mixed = "Gr\u{fc}\u{df}e \u{2713} \u{1F600} ".repeat(60);
+        let cyrillic =
+            "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}, \u{43c}\u{438}\u{440}! ".repeat(25);
+        let texts = [
+            format!("{before}\u{1F600}b"),
+            format!("{before}\u{3042}{}", "\u{416}".repeat(300)),
+            format!("{}\u{20ac}", "\u{e9}".repeat(600)),
+            // Loss, where there is any, only in the first chunk.
+            format!("\u{3042}{}", "a".repeat(600)),
+            mixed.clone(),
+            // Moves the first high surrogate onto the last unit of a chunk.
+            format!("xxxxx{mixed}"),
+            cyrillic.clone(),
+        ];
+        let windows_1251 = collation_encoding(0x0419, 0);
+        for code_page in [1252, 1251, 932, 936, 949, 950] {
+            for warn_on_loss in [false, true] {
+                let text_output = client_output(code_page, warn_on_loss);
+                let client = text_output.encoding;
+                for text in &texts {
+                    let whole = client.encode(text).unwrap();
+                    let total = whole.bytes.len();
+                    let mut sources = vec![
+                        (EncodingType::Utf8, text.as_bytes().to_vec()),
+                        (EncodingType::Utf16, utf16le(text)),
+                    ];
+                    if *text == cyrillic && code_page != 1251 {
+                        let (bytes, _, unmappable) =
+                            mssql_tds::encoding_rs::WINDOWS_1251.encode(text);
+                        assert!(!unmappable);
+                        sources.push((windows_1251, bytes.into_owned()));
+                    }
+                    let capacities = (0..=total + 2).filter(|capacity| {
+                        *capacity < 8
+                            || capacity % 256 < 4
+                            || capacity % 256 > 252
+                            || capacity % 61 == 0
+                            || capacity + 4 > total
+                    });
+                    for capacity in capacities.map(Some).chain([None]) {
+                        let payload = capacity.map_or(0, |capacity| capacity.saturating_sub(1));
+                        let take = client.prefix_len(&whole.bytes, payload).unwrap();
+                        let truncated = take < total;
+                        let loss = warn_on_loss
+                            && whole.had_loss
+                            && (!truncated || text_output.range_has_loss(text, 0, take).unwrap());
+                        for (encoding, source) in &sources {
+                            let mut output = vec![0xcc_u8; total + 8];
+                            let mut length = -99;
+                            let binding = binding(
+                                1,
+                                SQL_C_CHAR,
+                                match capacity {
+                                    Some(_) => unsafe { output.as_mut_ptr().add(1).cast() },
+                                    None => std::ptr::null_mut(),
+                                },
+                                capacity.unwrap_or(16) as SqlLen,
+                                &mut length,
+                            );
+                            let outcome = unsafe {
+                                deliver_encoded_string(
+                                    &binding,
+                                    0,
+                                    0,
+                                    Cow::Borrowed(source),
+                                    *encoding,
+                                    text_output,
+                                )
+                            };
+                            let context = format!(
+                                "{encoding:?} into {capacity:?} on {code_page}, warn {warn_on_loss}: {:?}",
+                                text.chars().take(12).collect::<String>()
+                            );
+                            assert_eq!(outcome, client_text_outcome(truncated, loss), "{context}");
+                            assert_eq!(length, total as SqlLen, "{context}");
+                            let written = match capacity {
+                                Some(capacity) if capacity > 0 => {
+                                    assert_eq!(
+                                        &output[1..1 + take],
+                                        &whole.bytes[..take],
+                                        "{context}"
+                                    );
+                                    assert_eq!(output[1 + take], 0, "{context}");
+                                    take + 1
+                                }
+                                _ => 0,
+                            };
+                            assert_eq!(output[0], 0xcc, "{context}");
+                            assert!(
+                                output[1 + written..].iter().all(|byte| *byte == 0xcc),
+                                "{context}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every fallible step runs before a bound slot is written: an encode or
+    /// character-boundary failure in any chunk, or a failure while checking
+    /// the delivered part for loss, leaves the slot and its length untouched.
+    #[cfg(windows)]
+    #[test]
+    fn bound_client_text_failures_in_any_chunk_write_nothing() {
+        use crate::conversion::client_encoding::test_support::{Call, with_failure};
+
+        // 600 units: three chunks, the last two reached only after the first fits.
+        let japanese = utf16le(&"\u{3042}".repeat(600));
+        let latin = utf16le(&format!("\u{3042}{}", "\u{e9}".repeat(600)));
+        for (code_page, source, call, after, capacity) in [
+            (932, &japanese, Call::Encode, 0, 1300),
+            (932, &japanese, Call::Prefix, 0, 1300),
+            (932, &japanese, Call::Prefix, 1, 1300),
+            (932, &japanese, Call::Prefix, 2, 1300),
+            (1252, &latin, Call::Encode, 1, 100),
+        ] {
+            let mut output = vec![0xcc_u8; 1300];
+            let mut length = -99;
+            let binding = binding(
+                1,
+                SQL_C_CHAR,
+                output.as_mut_ptr().cast(),
+                capacity,
+                &mut length,
+            );
+            let outcome = with_failure(call, after, || unsafe {
+                deliver_encoded_string(
+                    &binding,
+                    0,
+                    0,
+                    Cow::Borrowed(source),
+                    EncodingType::Utf16,
+                    client_output(code_page, true),
+                )
+            });
+            assert_eq!(outcome, RowOutcome::Error(RowIssue::Internal));
+            assert!(output.iter().all(|byte| *byte == 0xcc));
+            assert_eq!(length, -99);
         }
     }
 
@@ -4217,6 +4472,8 @@ mod tests {
                     crate::api::exports::SQLFetch(h.stmt)
                 });
                 assert_eq!(rc, SQL_ERROR);
+                assert_eq!(output, [0xcc; 8]);
+                assert_eq!(length, -99);
                 {
                     let state = stmt.inner.lock().unwrap();
                     let diagnostic = state.diag_records.last().unwrap();
@@ -9004,6 +9261,60 @@ mod tests {
                 count_allocations(|| writer.write_string(0, Cow::Borrowed(text), encoding));
             assert_eq!(allocations, 0, "{encoding:?} to code page {code_page}");
             assert_eq!(writer.outcome, RowOutcome::Success);
+        }
+    }
+
+    /// Bound text for an ANSI client code page is encoded through stack
+    /// chunks, so converting it from another encoding stays off the heap too,
+    /// however many chunks the value takes.
+    #[cfg(windows)]
+    #[test]
+    #[cfg_attr(miri, ignore = "the counting allocator is not installed under Miri")]
+    fn bound_cross_code_page_text_does_not_allocate() {
+        let mixed = "Gr\u{fc}\u{df}e \u{2713} \u{1F600} ".repeat(40);
+        let japanese = "\u{3042}\u{3044}\u{3046}".repeat(100);
+        let cyrillic = "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442} ".repeat(100);
+        let windows_1251 = mssql_tds::encoding_rs::WINDOWS_1251.encode(&cyrillic).0;
+        for (code_page, encoding, source, text) in [
+            (1252, EncodingType::Utf16, utf16le(&mixed), &mixed),
+            (1252, EncodingType::Utf8, mixed.as_bytes().to_vec(), &mixed),
+            (1251, EncodingType::Utf16, utf16le(&mixed), &mixed),
+            (932, EncodingType::Utf16, utf16le(&japanese), &japanese),
+            (
+                932,
+                collation_encoding(0x0419, 0),
+                windows_1251.to_vec(),
+                &cyrillic,
+            ),
+        ] {
+            let whole = client_output(code_page, false)
+                .encoding
+                .encode(text)
+                .unwrap();
+            for (warn_on_loss, buffer_length) in [(false, 16), (false, 4096), (true, 4096)] {
+                let mut buf = vec![0_u8; buffer_length];
+                let mut indicator: SqlLen = 0;
+                let bindings = [binding(
+                    1,
+                    SQL_C_CHAR,
+                    buf.as_mut_ptr().cast(),
+                    buffer_length as SqlLen,
+                    &mut indicator,
+                )];
+                let mut writer =
+                    BoundRowWriter::new(&bindings, 0, 0, client_output(code_page, warn_on_loss));
+                let ((), allocations) =
+                    count_allocations(|| writer.write_string(0, Cow::Borrowed(&source), encoding));
+                let context = format!("{encoding:?} in {buffer_length} on {code_page}");
+                assert_eq!(allocations, 0, "{context}");
+                assert_eq!(indicator, whole.bytes.len() as SqlLen, "{context}");
+                let truncated = buffer_length <= whole.bytes.len();
+                assert_eq!(
+                    writer.outcome,
+                    client_text_outcome(truncated, warn_on_loss && whole.had_loss),
+                    "{context}"
+                );
+            }
         }
     }
 

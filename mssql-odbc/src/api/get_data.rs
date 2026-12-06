@@ -36,6 +36,8 @@ use mssql_tds::core::TdsResult;
 use mssql_tds::encoding_rs;
 
 use crate::conversion::client_encoding::ClientEncoding;
+#[cfg(windows)]
+use crate::conversion::client_encoding::{ClientText, ENCODE_CHUNK_BYTES};
 use crate::conversion::error::{ConvError, ConvOk};
 use crate::conversion::fetch_convert::{
     TextOutput, convert_datetime_c, convert_float_c, convert_guid_c, convert_integer_c, date_parts,
@@ -1519,7 +1521,7 @@ fn write_captured_column(
     stmt_state.direct_text_target = None;
 
     // SAFETY: as for the direct chunk above.
-    if let Some((truncated, consumed, remaining)) = unsafe {
+    if let Some(chunk) = unsafe {
         try_write_converted_captured_chunk(
             value,
             target_type,
@@ -1530,12 +1532,24 @@ fn write_captured_column(
             stmt_state.text_output,
         )
     } {
+        let ConvertedChunk {
+            truncated,
+            consumed,
+            remaining,
+            loss,
+        } = match chunk {
+            Ok(chunk) => chunk,
+            Err(diag) => return post_conversion_failure(stmt_state, diag),
+        };
         let rc = if truncated {
             post_diag(stmt_state, WARN_STRING_TRUNCATION);
             SQL_SUCCESS_WITH_INFO
         } else {
             SQL_SUCCESS
         };
+        if !matches!(loss, Ok(false)) && post_conversion_loss(stmt_state, loss) == SQL_ERROR {
+            return SQL_ERROR;
+        }
         if truncated && consumed < remaining {
             stmt_state.partial_text_offset = Some((col_index, offset + consumed));
             if let Some(wire) = stmt_state.captured_plp_wire.as_mut() {
@@ -1767,12 +1781,64 @@ unsafe fn try_write_direct_captured_string_chunk(
     Some((truncated, consumed, remaining_units))
 }
 
+/// What one converted read delivered from its offset: whether it was
+/// truncated, how many target units it delivered and how many followed the
+/// offset, and whether code-page loss fell in what it delivered -- checked,
+/// as the rendering path checks it, only for a truncated read that warns on
+/// loss, and `Err` when that check failed after the data was delivered.
+struct ConvertedChunk {
+    truncated: bool,
+    consumed: usize,
+    remaining: usize,
+    loss: Result<bool, ConvError>,
+}
+
+impl ConvertedChunk {
+    fn lossless(truncated: bool, remaining: usize, buf_elements: usize) -> Self {
+        Self {
+            truncated,
+            consumed: buf_elements.saturating_sub(1).min(remaining),
+            remaining,
+            loss: Ok(false),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn post_conversion_failure(
+    stmt_state: &mut crate::handles::stmt::StmtState,
+    diag: ConvError,
+) -> SqlReturn {
+    post_diag(stmt_state, diag.into());
+    SQL_ERROR
+}
+
+/// Posts, after a truncated read's 01004, what its loss check found: the
+/// loss warning, or the check's own failure, which fails the read.
+#[cold]
+#[inline(never)]
+fn post_conversion_loss(
+    stmt_state: &mut crate::handles::stmt::StmtState,
+    loss: Result<bool, ConvError>,
+) -> SqlReturn {
+    match loss {
+        Ok(true) => {
+            post_diag(stmt_state, WARN_CODE_PAGE_CONVERSION_LOSS);
+            SQL_SUCCESS_WITH_INFO
+        }
+        Ok(false) => SQL_SUCCESS_WITH_INFO,
+        Err(diag) => post_conversion_failure(stmt_state, diag),
+    }
+}
+
 /// Delivers one chunk of a captured string or binary value that the direct
 /// path declines -- ASCII UTF-16 narrowed to `SQL_C_CHAR`, code-page text the
-/// client's code page already holds, text decoded into the target's encoding,
-/// and binary as hex -- straight from the captured bytes. Each leaves what the
-/// general path leaves by rendering the whole value to a `String` and copying
-/// it from `offset`; `None` sends the value down that path.
+/// client's code page already holds, text decoded or encoded into the target's
+/// encoding, and binary as hex -- straight from the captured bytes. Each leaves
+/// what the general path leaves by rendering the whole value to a `String` and
+/// copying it from `offset`; `None` sends the value down that path, and `Err`
+/// means a conversion failed before anything was written.
 ///
 /// Eligibility is checked on every chunk, because `direct_text_target` only
 /// records that the direct path's own copy precondition held.
@@ -1787,13 +1853,13 @@ unsafe fn try_write_converted_captured_chunk(
     strlen_or_ind_ptr: *mut SqlLen,
     offset: usize,
     text_output: TextOutput,
-) -> Option<(bool, usize, usize)> {
+) -> Option<Result<ConvertedChunk, ConvError>> {
     let wide = match target_type {
         SQL_C_WCHAR => true,
         SQL_C_CHAR => false,
         _ => return None,
     };
-    let (truncated, remaining, buf_elements) = match value {
+    let chunk = match value {
         ColumnValues::Bytes(bytes) => {
             // Whole pairs per chunk keep every offset even.
             if (!wide && !text_output.encoding.is_ascii_compatible()) || !offset.is_multiple_of(2) {
@@ -1810,11 +1876,11 @@ unsafe fn try_write_converted_captured_chunk(
                     copy_hex_with_nul(target_value_ptr.cast::<u8>(), buf_elements, rest)
                 }
             };
-            (truncated, rest.len() * 2, buf_elements)
+            ConvertedChunk::lossless(truncated, rest.len() * 2, buf_elements)
         }
         ColumnValues::String(value) => {
             // SAFETY: forwards the caller's contract.
-            let (truncated, remaining) = unsafe {
+            let chunk = unsafe {
                 write_converted_string(
                     value,
                     wide,
@@ -1824,7 +1890,10 @@ unsafe fn try_write_converted_captured_chunk(
                     text_output,
                 )
             }?;
-            (truncated, remaining, buf_elements)
+            match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => return Some(Err(error)),
+            }
         }
         _ => return None,
     };
@@ -1834,19 +1903,13 @@ unsafe fn try_write_converted_captured_chunk(
     unsafe {
         write_if_some(
             strlen_or_ind_ptr,
-            SqlLen::try_from(remaining.saturating_mul(unit_bytes)).unwrap_or(SqlLen::MAX),
+            SqlLen::try_from(chunk.remaining.saturating_mul(unit_bytes)).unwrap_or(SqlLen::MAX),
         );
     }
-    Some((
-        truncated,
-        buf_elements.saturating_sub(1).min(remaining),
-        remaining,
-    ))
+    Some(Ok(chunk))
 }
 
-/// The string half of [`try_write_converted_captured_chunk`]: whether the
-/// window from `offset` was truncated, and how many target units followed
-/// `offset`.
+/// The string half of [`try_write_converted_captured_chunk`].
 ///
 /// # Safety
 /// Same contract as [`try_write_direct_captured_string_chunk`].
@@ -1857,27 +1920,32 @@ unsafe fn write_converted_string(
     buf_elements: usize,
     offset: usize,
     text_output: TextOutput,
-) -> Option<(bool, usize)> {
+) -> Option<Result<ConvertedChunk, ConvError>> {
     let bytes = &value.bytes;
     let encoding = *value.encoding_type();
     let client = text_output.encoding;
     if wide {
         let dst = target_value_ptr.cast::<SqlWChar>();
-        return match encoding {
+        let (truncated, remaining) = match encoding {
             EncodingType::Utf8 => {
                 let text = std::str::from_utf8(bytes).ok()?;
                 let remaining = utf16_len(text).saturating_sub(offset);
                 // SAFETY: forwards the caller's contract.
                 let truncated =
                     unsafe { copy_utf16_from_with_nul(dst, buf_elements, text, offset) };
-                Some((truncated, remaining))
+                (truncated, remaining)
             }
             EncodingType::Utf16 | EncodingType::LcidBased(_) => {
                 // SAFETY: forwards the caller's contract.
-                unsafe { decode_captured_window(dst, buf_elements, bytes, encoding, offset) }
+                unsafe { decode_captured_window(dst, buf_elements, bytes, encoding, offset) }?
             }
-            EncodingType::DelayedSet => None,
+            EncodingType::DelayedSet => return None,
         };
+        return Some(Ok(ConvertedChunk::lossless(
+            truncated,
+            remaining,
+            buf_elements,
+        )));
     }
     let dst = target_value_ptr.cast::<u8>();
     if client.is_ascii_compatible()
@@ -1887,7 +1955,11 @@ unsafe fn write_converted_string(
         let rest = &bytes[offset.min(bytes.len() / 2) * 2..];
         // SAFETY: forwards the caller's contract; `rest` holds whole units.
         let truncated = unsafe { copy_narrowed_utf16le_with_nul(dst, buf_elements, rest) };
-        return Some((truncated, rest.len() / 2));
+        return Some(Ok(ConvertedChunk::lossless(
+            truncated,
+            rest.len() / 2,
+            buf_elements,
+        )));
     }
     if matches!(encoding, EncodingType::LcidBased(_))
         && encoding
@@ -1897,13 +1969,116 @@ unsafe fn write_converted_string(
         let rest = &bytes[offset.min(bytes.len())..];
         // SAFETY: forwards the caller's contract.
         let truncated = unsafe { copy_with_nul(dst, buf_elements, rest) };
-        return Some((truncated, rest.len()));
+        return Some(Ok(ConvertedChunk::lossless(
+            truncated,
+            rest.len(),
+            buf_elements,
+        )));
     }
     if client.is_utf8() && matches!(encoding, EncodingType::Utf16 | EncodingType::LcidBased(_)) {
         // SAFETY: forwards the caller's contract.
-        return unsafe { decode_captured_window(dst, buf_elements, bytes, encoding, offset) };
+        let (truncated, remaining) =
+            unsafe { decode_captured_window(dst, buf_elements, bytes, encoding, offset) }?;
+        return Some(Ok(ConvertedChunk::lossless(
+            truncated,
+            remaining,
+            buf_elements,
+        )));
+    }
+    #[cfg(windows)]
+    if !client.is_utf8() {
+        let text = match encoding {
+            EncodingType::Utf8 => ClientText::Str(std::str::from_utf8(bytes).ok()?),
+            EncodingType::Utf16 | EncodingType::LcidBased(_) => {
+                ClientText::Encoded(bytes, encoding.resolved_encoding()?)
+            }
+            EncodingType::DelayedSet => return None,
+        };
+        // SAFETY: forwards the caller's contract.
+        return Some(unsafe {
+            encode_captured_window(dst, buf_elements, text, text_output, offset)
+        });
     }
     None
+}
+
+/// The client-code-page bytes of `text` from byte `offset` on, copied into a
+/// buffer of `buf_elements` bytes as copying them out of the whole encoded
+/// text would. A first pass through stack chunks measures the text; the
+/// window then comes from the first chunk when the text is one chunk long,
+/// and from encoding it again otherwise.
+///
+/// # Safety
+/// `dst` is null or writable for `buf_elements` bytes, and does not overlap
+/// the source.
+#[cfg(windows)]
+unsafe fn encode_captured_window(
+    dst: *mut u8,
+    buf_elements: usize,
+    text: ClientText<'_>,
+    text_output: TextOutput,
+    offset: usize,
+) -> Result<ConvertedChunk, ConvError> {
+    let encoding = text_output.encoding;
+    let mut first = [0_u8; ENCODE_CHUNK_BYTES];
+    let (mut chunks, mut total) = (0_usize, 0_usize);
+    let had_loss = encoding.encode_chunks(text, |bytes| {
+        if chunks == 0 {
+            first[..bytes.len()].copy_from_slice(bytes);
+        }
+        chunks += 1;
+        total = total.saturating_add(bytes.len());
+        Ok(())
+    })?;
+    let remaining = total.saturating_sub(offset);
+    let payload = buf_elements.saturating_sub(1);
+    let consumed = remaining.min(payload);
+    let truncated = !dst.is_null()
+        && if buf_elements == 0 {
+            remaining != 0
+        } else {
+            remaining > payload
+        };
+    if !dst.is_null() && buf_elements > 0 {
+        if chunks == 1 && consumed > 0 {
+            // SAFETY: the window lies within the one chunk `first` holds, and
+            // `consumed <= payload < buf_elements`.
+            unsafe { std::ptr::copy_nonoverlapping(first.as_ptr().add(offset), dst, consumed) };
+        } else if consumed > 0 {
+            let end = offset + consumed;
+            let mut position = 0_usize;
+            encoding.reencode_chunks(text, |bytes| {
+                let from = position.max(offset);
+                let to = (position + bytes.len()).min(end);
+                if from < to {
+                    // SAFETY: `offset <= from < to <= offset + consumed`, inside
+                    // the caller's buffer.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr().add(from - position),
+                            dst.add(from - offset),
+                            to - from,
+                        )
+                    };
+                }
+                position += bytes.len();
+                Ok(())
+            })?;
+        }
+        // SAFETY: `consumed < buf_elements`.
+        unsafe { dst.add(consumed).write(0) };
+    }
+    let loss = if had_loss && text_output.warn_on_loss && truncated {
+        text_output.range_has_loss(&text.decoded(), offset, consumed)
+    } else {
+        Ok(false)
+    };
+    Ok(ConvertedChunk {
+        truncated,
+        consumed,
+        remaining,
+        loss,
+    })
 }
 
 /// Decodes `bytes` and copies the units from `offset` on, as
@@ -4732,30 +4907,38 @@ mod tests {
             &h,
             ColumnValues::String(SqlString::new(utf16le("\u{3042}"), EncodingType::Utf16)),
         );
-        let mut output = [0xcc; 8];
-        let mut length = -99;
-        let mut read = || unsafe {
+        let read = |output: &mut [u8; 8], length: &mut SqlLen| unsafe {
             crate::api::exports::SQLGetData(
                 h.stmt,
                 1,
                 SQL_C_CHAR,
                 output.as_mut_ptr().cast(),
                 8,
-                &mut length,
+                length,
             )
         };
-        assert_eq!(with_failure(Call::Encode, 0, &mut read), SQL_ERROR);
+        let mut output = [0xcc; 8];
+        let mut length = -99;
+        assert_eq!(
+            with_failure(Call::Encode, 0, || read(&mut output, &mut length)),
+            SQL_ERROR
+        );
+        assert_eq!(output, [0xcc; 8]);
+        assert_eq!(length, -99);
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         assert_last_diag(
             &stmt.inner.lock().unwrap().diag_records,
             ERR_INTERNAL_CONVERSION,
         );
-        assert_eq!(read(), SQL_SUCCESS);
+        assert_eq!(read(&mut output, &mut length), SQL_SUCCESS);
         assert_eq!(&output[..3], b"\x82\xa0\0");
         assert_eq!(length, 2);
         assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
     }
 
+    /// The loss check runs after a truncated read has delivered its window,
+    /// as the whole-value conversion runs it: a failure there reports the
+    /// truncation and then the failure, and leaves the read to be repeated.
     #[cfg(windows)]
     #[test]
     fn client_codec_failure_during_loss_reporting_is_not_a_truncation_success() {
@@ -4770,24 +4953,53 @@ mod tests {
                 EncodingType::Utf16,
             )),
         );
-        let mut output = [0xcc; 4];
-        let mut length = -99;
-        let rc = with_failure(Call::Encode, 1, || unsafe {
-            crate::api::exports::SQLGetData(
-                h.stmt,
-                1,
-                SQL_C_CHAR,
-                output.as_mut_ptr().cast(),
-                2,
-                &mut length,
-            )
-        });
-        assert_eq!(rc, SQL_ERROR);
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        assert_last_diag(
-            &stmt.inner.lock().unwrap().diag_records,
-            ERR_INTERNAL_CONVERSION,
+        let read = || {
+            let mut output = [0xcc; 4];
+            let mut length = -99;
+            let rc = unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    1,
+                    SQL_C_CHAR,
+                    output.as_mut_ptr().cast(),
+                    2,
+                    &mut length,
+                )
+            };
+            let states: Vec<_> = stmt
+                .inner
+                .lock()
+                .unwrap()
+                .diag_records
+                .iter()
+                .map(|record| record.sql_state)
+                .collect();
+            (rc, states, length, output)
+        };
+        assert_eq!(
+            with_failure(Call::Encode, 1, read),
+            (
+                SQL_ERROR,
+                vec![WARN_STRING_TRUNCATION.state, ERR_INTERNAL_CONVERSION.state],
+                2,
+                [b'?', 0, 0xcc, 0xcc]
+            )
         );
+        assert_eq!(
+            read(),
+            (
+                SQL_SUCCESS_WITH_INFO,
+                vec![
+                    WARN_STRING_TRUNCATION.state,
+                    WARN_CODE_PAGE_CONVERSION_LOSS.state
+                ],
+                2,
+                [b'?', 0, 0xcc, 0xcc]
+            )
+        );
+        assert_eq!(read(), (SQL_SUCCESS, vec![], 1, [b'?', 0, 0xcc, 0xcc]));
+        assert_eq!(read().0, SQL_NO_DATA);
     }
 
     #[cfg(unix)]
@@ -7521,20 +7733,24 @@ mod tests {
         }
     }
 
-    /// What one `SQLGetData` call left: its return code, the last diagnostic's
-    /// SQLSTATE, the indicator, and the whole buffer, sentinel tail included.
-    type GetDataCall = (SqlReturn, Option<[u8; 5]>, SqlLen, Vec<u8>);
+    /// What one `SQLGetData` call left: its return code, the SQLSTATEs it
+    /// posted in order, the indicator, and the whole buffer, sentinel tail
+    /// included.
+    type GetDataCall = (SqlReturn, Vec<[u8; 5]>, SqlLen, Vec<u8>);
 
     /// The `SQLGetData` calls that read `output` -- the value's full text in the
     /// target encoding, `unit` bytes per element -- in chunks of
     /// `buffer_elements`, written from the ODBC contract: each call reports
     /// what remains, delivers what fits before a NUL, and a delivered column
-    /// answers `SQL_NO_DATA`. Hex keeps whole pairs per chunk.
+    /// answers `SQL_NO_DATA`. Hex keeps whole pairs per chunk. A truncated
+    /// call that delivers bytes of a `lossy` range -- a character the client
+    /// code page took its default character for -- also warns of the loss.
     fn expected_get_data_calls(
         output: &[u8],
         unit: usize,
         buffer_elements: usize,
         whole_pairs: bool,
+        lossy: &[std::ops::Range<usize>],
     ) -> Vec<GetDataCall> {
         let len = output.len() / unit;
         let elements = if whole_pairs && buffer_elements > 0 {
@@ -7562,16 +7778,20 @@ mod tests {
             }
             let indicator = (remaining * unit) as SqlLen;
             if !truncated {
-                calls.push((SQL_SUCCESS, None, indicator, buffer));
-                calls.push((SQL_NO_DATA, None, -99, untouched));
+                calls.push((SQL_SUCCESS, vec![], indicator, buffer));
+                calls.push((SQL_NO_DATA, vec![], -99, untouched));
                 return calls;
             }
-            calls.push((
-                SQL_SUCCESS_WITH_INFO,
-                Some(WARN_STRING_TRUNCATION.state),
-                indicator,
-                buffer,
-            ));
+            let (start, end) = (offset * unit, (offset + consumed) * unit);
+            let mut states = vec![WARN_STRING_TRUNCATION.state];
+            if consumed > 0
+                && lossy
+                    .iter()
+                    .any(|range| range.start < end && range.end > start)
+            {
+                states.push(WARN_CODE_PAGE_CONVERSION_LOSS.state);
+            }
+            calls.push((SQL_SUCCESS_WITH_INFO, states, indicator, buffer));
             if consumed == 0 {
                 return calls;
             }
@@ -7603,16 +7823,43 @@ mod tests {
                         &mut indicator,
                     )
                 };
-                let state = stmt
+                let states = stmt
                     .inner
                     .lock()
                     .unwrap()
                     .diag_records
-                    .last()
-                    .map(|record| record.sql_state);
-                (rc, state, indicator, buffer)
+                    .iter()
+                    .map(|record| record.sql_state)
+                    .collect();
+                (rc, states, indicator, buffer)
             })
             .collect()
+    }
+
+    /// The byte ranges, in `client`'s encoding of `text`, of the characters
+    /// that take the code page's default character when encoded on their own.
+    fn lossy_ranges(
+        client: ClientEncoding,
+        text: &str,
+        output: &[u8],
+    ) -> Vec<std::ops::Range<usize>> {
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        let mut scalar = [0; 4];
+        for ch in text.chars() {
+            let encoded = client.encode(ch.encode_utf8(&mut scalar)).unwrap();
+            assert_eq!(
+                output.get(start..start + encoded.bytes.len()),
+                Some(encoded.bytes.as_ref()),
+                "{ch:?} encodes on its own as within {text:?}"
+            );
+            if encoded.had_loss {
+                ranges.push(start..start + encoded.bytes.len());
+            }
+            start += encoded.bytes.len();
+        }
+        assert_eq!(start, output.len());
+        ranges
     }
 
     /// Strings and binary read as characters, from a captured value or a
@@ -7657,20 +7904,46 @@ mod tests {
                 EncodingType::Utf8,
             )),
             ColumnValues::Bytes(vec![0x00, 0x1F, 0xA0, 0xFF, 0x7E, 0x80, 0x09]),
+            // A surrogate pair across the first chunk boundary of the encoder
+            // for an ANSI client code page, from text in hand and decoded.
+            ColumnValues::String(SqlString::new(
+                format!("{}\u{1F600}b", "a".repeat(255)).into_bytes(),
+                EncodingType::Utf8,
+            )),
+            ColumnValues::String(SqlString::new(
+                utf16le(&format!("{}\u{1F600}b", "a".repeat(255))),
+                EncodingType::Utf16,
+            )),
+            ColumnValues::String(SqlString::new(
+                utf16le(&"\u{3042}\u{3044}\u{3046}\u{3048}\u{304a}".repeat(60)),
+                EncodingType::Utf16,
+            )),
         ];
         for value in &values {
-            for code_page in [65001, 1252, 1251] {
+            for code_page in [65001, 1252, 1251, 932] {
                 let client = ClientEncoding::for_code_page(code_page).unwrap();
                 let text = match value {
                     ColumnValues::String(s) => SqlString::decode(&s.bytes, *s.encoding_type()),
                     ColumnValues::Bytes(b) => b.iter().map(|byte| format!("{byte:02X}")).collect(),
                     _ => unreachable!(),
                 };
-                for (target, unit) in [(SQL_C_CHAR, 1), (SQL_C_WCHAR, 2)] {
-                    let output = if target == SQL_C_WCHAR {
+                for (target, unit, warn) in [
+                    (SQL_C_CHAR, 1, false),
+                    (SQL_C_CHAR, 1, true),
+                    (SQL_C_WCHAR, 2, false),
+                ] {
+                    if warn && code_page == 65001 {
+                        continue;
+                    }
+                    let output: Vec<u8> = if target == SQL_C_WCHAR {
                         text.encode_utf16().flat_map(u16::to_le_bytes).collect()
                     } else {
                         client.encode(&text).unwrap().bytes.into_owned()
+                    };
+                    let lossy = if warn && matches!(value, ColumnValues::String(_)) {
+                        lossy_ranges(client, &text, &output)
+                    } else {
+                        Vec::new()
                     };
                     for buffer_elements in [0, 1, 2, 3, 4, 5, 8, 13, 64, 300, 4096] {
                         let expected = expected_get_data_calls(
@@ -7678,10 +7951,11 @@ mod tests {
                             unit,
                             buffer_elements,
                             matches!(value, ColumnValues::Bytes(_)),
+                            &lossy,
                         );
                         for columns in [0, 2, 8] {
                             let h = TestHandles::with_env_dbc_stmt();
-                            client_code_page(&h, code_page, false);
+                            client_code_page(&h, code_page, warn);
                             if columns > 0 {
                                 let mut row = vec![ColumnValues::Int(0); columns];
                                 row[0] = value.clone();
@@ -7693,7 +7967,7 @@ mod tests {
                                 get_data_calls(&h, target, buffer_elements, expected.len());
                             assert_eq!(
                                 actual, expected,
-                                "{value:?} as {target} into {buffer_elements} on {code_page}, {columns} columns"
+                                "{value:?} as {target} into {buffer_elements} on {code_page}, warn {warn}, {columns} columns"
                             );
                         }
                     }
@@ -7788,6 +8062,90 @@ mod tests {
                 });
                 assert_eq!(rc, SQL_SUCCESS, "{value:?} as {target}");
                 assert_eq!(allocations, 0, "{value:?} as {target}, {columns} columns");
+            }
+        }
+    }
+
+    /// Text read as `SQL_C_CHAR` for an ANSI client code page it is not
+    /// already in is encoded through stack chunks, so it stays off the heap
+    /// too, however many chunks the value takes.
+    #[cfg(windows)]
+    #[test]
+    #[cfg_attr(miri, ignore = "the counting allocator is not installed under Miri")]
+    fn get_data_cross_code_page_reads_do_not_allocate() {
+        use crate::test_support::{collation_encoding, count_allocations};
+
+        let mixed = "Gr\u{fc}\u{df}e \u{2713} \u{1F600} ".repeat(40);
+        let cases = [
+            (
+                1252,
+                ColumnValues::String(SqlString::new(utf16le(&mixed), EncodingType::Utf16)),
+            ),
+            (
+                1252,
+                ColumnValues::String(SqlString::new(
+                    mixed.as_bytes().to_vec(),
+                    EncodingType::Utf8,
+                )),
+            ),
+            (
+                1251,
+                ColumnValues::String(SqlString::new(
+                    b"Caf\xE9".to_vec(),
+                    collation_encoding(0x0409, 0),
+                )),
+            ),
+            (
+                932,
+                ColumnValues::String(SqlString::new(
+                    b"\xCF\xF0\xE8\xE2\xE5\xF2 ".repeat(100),
+                    collation_encoding(0x0419, 0),
+                )),
+            ),
+        ];
+        for (code_page, value) in &cases {
+            let ColumnValues::String(string) = value else {
+                unreachable!()
+            };
+            let text = SqlString::decode(&string.bytes, *string.encoding_type());
+            let whole = ClientEncoding::for_code_page(*code_page)
+                .unwrap()
+                .encode(&text)
+                .unwrap();
+            for warn in [false, true] {
+                for columns in [0, 2] {
+                    let h = TestHandles::with_env_dbc_stmt();
+                    client_code_page(&h, *code_page, warn);
+                    if columns > 0 {
+                        let mut row = vec![ColumnValues::Int(0); columns];
+                        row[0] = value.clone();
+                        stmt_with_buffered_values(&h, row);
+                    } else {
+                        stmt_with_captured(&h, value.clone());
+                    }
+                    let mut buffer = vec![0xAA_u8; 4096];
+                    let mut indicator: SqlLen = 0;
+                    let (rc, allocations) = count_allocations(|| unsafe {
+                        sql_get_data(
+                            h.stmt,
+                            1,
+                            SQL_C_CHAR,
+                            buffer.as_mut_ptr().cast(),
+                            4096,
+                            &mut indicator,
+                        )
+                    });
+                    let context = format!("{value:?} on {code_page}, {columns} columns");
+                    assert_eq!(rc, SQL_SUCCESS, "{context}");
+                    assert_eq!(allocations, 0, "{context}");
+                    assert_eq!(indicator, whole.bytes.len() as SqlLen, "{context}");
+                    assert_eq!(
+                        &buffer[..whole.bytes.len()],
+                        whole.bytes.as_ref(),
+                        "{context}"
+                    );
+                    assert_eq!(buffer[whole.bytes.len()], 0, "{context}");
+                }
             }
         }
     }

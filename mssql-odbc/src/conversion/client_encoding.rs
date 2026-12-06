@@ -53,6 +53,33 @@ pub(crate) struct ClientEncoded<'a> {
     pub(crate) had_loss: bool,
 }
 
+/// Text to encode for the client: in hand, or still in its wire encoding.
+#[derive(Clone, Copy)]
+pub(crate) enum ClientText<'a> {
+    Str(&'a str),
+    Encoded(&'a [u8], ResolvedEncoding),
+}
+
+impl<'a> ClientText<'a> {
+    /// The text, decoded with malformed input replaced as
+    /// `SqlString::decode` replaces it.
+    pub(crate) fn decoded(self) -> Cow<'a, str> {
+        match self {
+            Self::Str(text) => Cow::Borrowed(text),
+            Self::Encoded(bytes, encoding) => encoding.decode_without_bom_handling(bytes).0,
+        }
+    }
+}
+
+/// UTF-16 units [`ClientEncoding::encode_chunks`] converts per call.
+#[cfg(windows)]
+pub(crate) const ENCODE_CHUNK_UNITS: usize = 256;
+
+/// The most bytes one [`ClientEncoding::encode_chunks`] chunk holds: an ANSI
+/// code page takes at most two bytes per UTF-16 unit, so four leave room.
+#[cfg(windows)]
+pub(crate) const ENCODE_CHUNK_BYTES: usize = ENCODE_CHUNK_UNITS * 4;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,6 +439,126 @@ impl ClientEncoding {
     #[cfg(any(test, feature = "e2e-test-client-code-page"))]
     pub(crate) fn for_code_page(code_page: u32) -> Option<Self> {
         platform::for_code_page(code_page)
+    }
+}
+
+#[cfg(windows)]
+impl ClientEncoding {
+    /// Encodes `text` for this client a chunk at a time through stack buffers,
+    /// handing each chunk's bytes to `sink`, and returns whether any character
+    /// took the code page's default. The chunks concatenate to what
+    /// [`Self::encode`] returns for the decoded text: `WideCharToMultiByte`
+    /// maps each character on its own, and no chunk ends inside a surrogate
+    /// pair. The ANSI code pages give a pair two default characters either
+    /// way, but keeping it whole holds whatever a code page does with one.
+    pub(crate) fn encode_chunks(
+        self,
+        text: ClientText<'_>,
+        mut sink: impl FnMut(&[u8]) -> Result<(), ConvError>,
+    ) -> Result<bool, ConvError> {
+        #[cfg(test)]
+        test_support::check(test_support::Call::Encode)?;
+        self.chunked(text, &mut sink)
+    }
+
+    /// [`Self::encode_chunks`] again over a text it already encoded once, to
+    /// copy bytes it measured; it is not another conversion of the value.
+    pub(crate) fn reencode_chunks(
+        self,
+        text: ClientText<'_>,
+        mut sink: impl FnMut(&[u8]) -> Result<(), ConvError>,
+    ) -> Result<bool, ConvError> {
+        self.chunked(text, &mut sink)
+    }
+
+    fn chunked(
+        self,
+        text: ClientText<'_>,
+        sink: &mut impl FnMut(&[u8]) -> Result<(), ConvError>,
+    ) -> Result<bool, ConvError> {
+        let mut chunks = Utf16Chunks {
+            units: [0; ENCODE_CHUNK_UNITS],
+            filled: 0,
+            out: [0; ENCODE_CHUNK_BYTES],
+            had_loss: false,
+        };
+        match text {
+            ClientText::Str(text) => {
+                for unit in text.encode_utf16() {
+                    chunks.units[chunks.filled] = unit;
+                    chunks.filled += 1;
+                    if chunks.filled == ENCODE_CHUNK_UNITS {
+                        chunks.flush(self, sink)?;
+                    }
+                }
+            }
+            ClientText::Encoded(mut bytes, encoding) => {
+                let mut decoder =
+                    crate::api::util::StackDecoder::new(encoding).ok_or(ConvError::Internal)?;
+                loop {
+                    let (result, read, written, _) =
+                        <u16 as crate::api::util::DecodedUnit>::decode_last(
+                            &mut decoder,
+                            bytes,
+                            &mut chunks.units[chunks.filled..],
+                        );
+                    bytes = &bytes[read..];
+                    chunks.filled += written;
+                    if result == encoding_rs::CoderResult::InputEmpty {
+                        break;
+                    }
+                    chunks.flush(self, sink)?;
+                }
+            }
+        }
+        if chunks.filled > 0 {
+            let filled = chunks.filled;
+            chunks.encode(self, filled, sink)?;
+        }
+        Ok(chunks.had_loss)
+    }
+}
+
+/// UTF-16 waiting to be encoded, and the stack buffer its bytes go through.
+#[cfg(windows)]
+struct Utf16Chunks {
+    units: [u16; ENCODE_CHUNK_UNITS],
+    filled: usize,
+    out: [u8; ENCODE_CHUNK_BYTES],
+    had_loss: bool,
+}
+
+#[cfg(windows)]
+impl Utf16Chunks {
+    /// Encodes the pending units, except a trailing high surrogate, which is
+    /// kept to be encoded with the low surrogate that follows it.
+    fn flush(
+        &mut self,
+        encoding: ClientEncoding,
+        sink: &mut impl FnMut(&[u8]) -> Result<(), ConvError>,
+    ) -> Result<(), ConvError> {
+        let kept = usize::from(
+            self.filled > 0 && crate::api::util::is_high_surrogate(self.units[self.filled - 1]),
+        );
+        let ready = self.filled - kept;
+        if ready > 0 {
+            self.encode(encoding, ready, sink)?;
+        }
+        self.units.copy_within(ready..self.filled, 0);
+        self.filled = kept;
+        Ok(())
+    }
+
+    fn encode(
+        &mut self,
+        encoding: ClientEncoding,
+        units: usize,
+        sink: &mut impl FnMut(&[u8]) -> Result<(), ConvError>,
+    ) -> Result<(), ConvError> {
+        let (written, loss) =
+            platform::encode_units(encoding, &self.units[..units], &mut self.out)?;
+        self.had_loss |= loss;
+        sink(&self.out[..written])
     }
 }
 
@@ -1121,6 +1268,37 @@ mod platform {
             return Err(ConvError::Internal);
         }
         Ok((bytes, used_default.as_bool()))
+    }
+
+    /// Encodes `units` into `out`, which must hold at least four bytes per
+    /// unit, with [`encode`]'s flags and default character. Returns the bytes
+    /// written and whether the default character was used.
+    pub(super) fn encode_units(
+        encoding: ClientEncoding,
+        units: &[u16],
+        out: &mut [u8],
+    ) -> Result<(usize, bool), ConvError> {
+        debug_assert!(out.len() >= units.len() * 4);
+        if units.is_empty() {
+            return Ok((0, false));
+        }
+        let mut used_default = BOOL::default();
+        // SAFETY: both slices carry their own lengths, which fit i32, and
+        // `out` has room for any ANSI code page's output for `units`.
+        let written = unsafe {
+            WideCharToMultiByte(
+                encoding.0,
+                0,
+                units,
+                Some(out),
+                PCSTR::null(),
+                Some(&mut used_default),
+            )
+        };
+        match usize::try_from(written) {
+            Ok(written) if written > 0 => Ok((written, used_default.as_bool())),
+            _ => Err(native_error("WideCharToMultiByte", encoding)),
+        }
     }
 
     pub(super) fn decode(encoding: ClientEncoding, bytes: &[u8]) -> Result<String, ConvError> {
