@@ -322,12 +322,12 @@ impl ConnectionParams {
     }
 }
 
-/// Quote a free-form value for the redacted ODBC connection-string rendering used
-/// in diagnostic logs. Values containing a delimiter (`;`), brace, or `=` are
+/// Quote a free-form value for ODBC connection-string rendering.
+/// Values containing a delimiter (`;`), brace, or `=` are
 /// wrapped in braces with any inner `}` doubled — matching the parser's
 /// brace-quoting rules — so the logged string stays unambiguous. Ordinary values
 /// are returned unchanged.
-fn quote_odbc_value(value: &str) -> String {
+pub(crate) fn quote_odbc_value(value: &str) -> String {
     if value.contains([';', '{', '}', '=']) {
         format!("{{{}}}", value.replace('}', "}}"))
     } else {
