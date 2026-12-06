@@ -2215,6 +2215,31 @@ def test_miri_is_limited_to_windows_and_linux_x64_pr_jobs():
     assert found == expected.keys()
 
 
+def test_linux_x64_frees_dead_builds_before_the_alpine_build():
+    build = next(
+        stage for stage in load_template("validation-stages.yml")["stages"]
+        if stage["stage"] == "Build"
+    )
+    steps = next(job for job in build["jobs"] if job.get("job") == "Build_Linux")["steps"]
+    publish = next(
+        i for i, step in enumerate(steps)
+        if step.get("displayName") == "Publish ODBC Miri test results (Linux x64)"
+    )
+    free = next(
+        i for i, step in enumerate(steps)
+        if step.get("displayName") == "Free disk space before the Alpine build"
+    )
+    alpine = next(
+        i for i, step in enumerate(steps) if step.get("template") == "build-template-alpine.yml"
+    )
+    assert publish < free < alpine
+    script = steps[free]["bash"]
+    assert "set -euo pipefail" in script
+    assert "target/llvm-cov-target" in script
+    assert "target/miri" in script
+    assert "target/nextest" not in script
+
+
 def test_shared_miri_filter_does_not_require_the_odbc_package():
     config = (_ROOT / ".config" / "nextest.toml").read_text(encoding="utf-8")
     profile = config.split("[profile.miri-odbc]\n", 1)[1].split("\n[", 1)[0]
