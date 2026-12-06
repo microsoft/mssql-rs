@@ -6,8 +6,8 @@ update-ca-certificates
 source ~/.cargo/env
 export PATH="/root/.local/share/fnm:$PATH"
 eval "$(fnm env --shell bash)"
-fnm install 20.20.2
-fnm use 20.20.2
+fnm install 22.23.5
+fnm use 22.23.5
 corepack enable
 
 # Enable corepack and allow automatic downloads without prompting (required for CI)

@@ -9,11 +9,28 @@ supported npm release.
 ## Build from source
 
 Install the repository's pinned Rust toolchain, Node.js, Corepack, and a native
-compiler/linker (MSVC Build Tools on Windows). The package pins Yarn 4.9.2.
-Development tooling requires Node.js 20.19 or later (or a supported Node.js 22+
-release); AVA 7 replaces the vulnerable glob/minimatch dependency chain.
+compiler/linker (MSVC Build Tools on Windows). The package pins Yarn 4.12.0,
+which fixes Git dependency cloning with Git 2.52 and later.
+Development tooling uses Node.js 22.23.5; AVA 7 replaces the vulnerable
+glob/minimatch dependency chain. CMake must be on `PATH`; Windows also needs
+Git Bash and the Visual Studio CMake component for source dependency preparation.
+On Windows, run the commands below in Git Bash, or put Git's `bin` directory
+before Windows `System32` on `PATH` to avoid invoking the WSL Bash shim.
+For Windows Git source checkouts, enable long paths for the current process:
+
+```powershell
+$env:GIT_CONFIG_COUNT = '1'
+$env:GIT_CONFIG_KEY_0 = 'core.longpaths'
+$env:GIT_CONFIG_VALUE_0 = 'true'
+```
+
 The cross-spawn security patch is pinned to its official upstream commit
 because the Microsoft npm mirror does not yet serve that release.
+The tar 8.1.3 source is pinned to its official release commit because the registry
+does not serve the fixed package. The paired node-pre-gyp pin is the reviewed
+tar-8 migration in [mapbox/node-pre-gyp#1032](https://github.com/mapbox/node-pre-gyp/pull/1032),
+not a published release. Replace these temporary pins with supported releases
+when available; forcing tar 8 onto the unmodified caller is incompatible.
 This development prerequisite does not change the package's consumer Node.js
 engine or runtime dependencies. Linux also needs OpenSSL development
 libraries and `pkg-config`.

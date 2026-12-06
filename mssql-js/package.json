@@ -21,6 +21,7 @@
     "iconv-lite": "^0.6.3"
   },
   "devDependencies": {
+    "@mapbox/node-pre-gyp": "https://github.com/hassoun86/node-pre-gyp/archive/c6f8ef9e491d3ba29a7df445f2e310ac41087afd.tar.gz",
     "@napi-rs/cli": "^2.18.4",
     "@types/benchmark": "^2.1.5",
     "@types/node": "^24.12.0",
@@ -34,7 +35,7 @@
     "eslint-plugin-prettier": "^5.5.5",
     "prettier": "^3.8.1",
     "tap-xunit": "^2.4.1",
-    "tar": "7.5.24",
+    "tar": "git+https://github.com/isaacs/node-tar.git#56b568e6212d3ac8512e306d1069cf7094f83f05",
     "typescript": "^5.9.3"
   },
   "ava": {
@@ -57,17 +58,19 @@
     "format:check": "prettier --check \"lib/**/*.ts\" \"__test__/**/*.{js,mjs,ts}\"",
     "lint": "eslint . --ext .ts,.js --max-warnings=0"
   },
-  "packageManager": "yarn@4.9.2",
+  "packageManager": "yarn@4.12.0",
   "resolutions": {
+    "@mapbox/node-pre-gyp": "https://github.com/hassoun86/node-pre-gyp/archive/c6f8ef9e491d3ba29a7df445f2e310ac41087afd.tar.gz",
     "cross-spawn": "https://github.com/moxystudio/node-cross-spawn/archive/515dc55a97592a3d96745b8ed47d084baff00f1f.tar.gz",
     "js-yaml": "4.3.2",
     "lodash": "4.18.1",
-    "tar": "7.5.24"
+    "tar": "https://github.com/isaacs/node-tar.git#commit=56b568e6212d3ac8512e306d1069cf7094f83f05"
   },
   "overrides": {
+    "@mapbox/node-pre-gyp": "https://github.com/hassoun86/node-pre-gyp/archive/c6f8ef9e491d3ba29a7df445f2e310ac41087afd.tar.gz",
     "cross-spawn": "https://github.com/moxystudio/node-cross-spawn/archive/515dc55a97592a3d96745b8ed47d084baff00f1f.tar.gz",
     "js-yaml": "4.3.2",
     "lodash": "4.18.1",
-    "tar": "7.5.24"
+    "tar": "git+https://github.com/isaacs/node-tar.git#56b568e6212d3ac8512e306d1069cf7094f83f05"
   }
 }
