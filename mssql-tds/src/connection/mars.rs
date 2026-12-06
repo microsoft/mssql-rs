@@ -3006,6 +3006,7 @@ impl MarsSessionLease {
 impl std::ops::Deref for MarsSessionLease {
     type Target = TdsClient;
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
         // Invariant: `self.client` is only taken in `Drop`.
         self.client
@@ -3015,6 +3016,7 @@ impl std::ops::Deref for MarsSessionLease {
 }
 
 impl std::ops::DerefMut for MarsSessionLease {
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         // Invariant: `self.client` is only taken in `Drop`.
         self.client

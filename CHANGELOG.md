@@ -307,6 +307,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   chunk or per value. Bound `nvarchar(max)` columns read as `SQL_C_CHAR` by
   a UTF-8 client no longer allocate per chunk either.
 
+- `mssql-odbc`: on a MARS connection, each `SQLFetch` and `SQLGetData` call
+  finds its statement's session with one lookup and without SipHash, which
+  removed the per-call cost MARS added to single-row fetches and
+  `SQLGetData` probes.
+
 ### Removed
 
 - `mssql-tds`: the public `connection::odbc_authentication_transformer`,

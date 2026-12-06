@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::{Deref, DerefMut};
 
 use mssql_tds::connection::tds_client::{MarsHandle, MarsSessionLease, TdsClient};
@@ -59,6 +60,34 @@ enum MarsStmtSlot {
     Leased(u64),
 }
 
+/// Hashes `HSTMT` addresses for [`ConnectionWire::mars_stmts`]. They are this
+/// driver's own allocations, never keys a caller chooses, so `RandomState`'s
+/// SipHash defends against nothing here, while every MARS fetch and
+/// `SQLGetData` call hashes on claim and again on restore.
+#[derive(Default)]
+struct HandleHasher(u64);
+
+impl Hasher for HandleHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_usize(usize::from(byte) ^ self.0 as usize);
+        }
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        // Fibonacci hashing. Folding the high half down keeps the bucket index,
+        // taken from the low bits, from collapsing on aligned addresses.
+        let mixed = (value as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+}
+
+type MarsStmtMap = HashMap<*mut c_void, MarsStmtSlot, BuildHasherDefault<HandleHasher>>;
+
 /// Invariants:
 /// - Non-MARS: the single `client` is parked exactly when no lease is out; a
 ///   lease always has an owner; a connection-scoped owner never outlives its lease.
@@ -76,7 +105,7 @@ pub(crate) struct ConnectionWire {
     owner: Option<WireOwner>,
     lease: Option<u64>,
     next_lease_id: u64,
-    mars_stmts: HashMap<*mut c_void, MarsStmtSlot>,
+    mars_stmts: MarsStmtMap,
     mars_conn_leases: HashSet<u64>,
 }
 
@@ -184,19 +213,19 @@ impl ConnectionWire {
                 return Err(ClaimError::Busy(self.owner.unwrap_or(owner)));
             }
             return match owner {
-                WireOwner::Statement(stmt) => match self.mars_stmts.get(&stmt) {
+                WireOwner::Statement(stmt) => match self.mars_stmts.get_mut(&stmt) {
                     Some(MarsStmtSlot::Leased(_)) => Err(ClaimError::Busy(owner)),
-                    Some(MarsStmtSlot::Reserved(_)) => {
+                    Some(slot) => {
                         if policy == ClaimPolicy::IdleOnly {
                             return Err(ClaimError::Busy(owner));
                         }
-                        let Some(MarsStmtSlot::Reserved(session)) = self.mars_stmts.remove(&stmt)
+                        self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
+                        let id = self.next_lease_id;
+                        let MarsStmtSlot::Reserved(session) =
+                            std::mem::replace(slot, MarsStmtSlot::Leased(id))
                         else {
                             return Err(ClaimError::NoClient);
                         };
-                        self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
-                        let id = self.next_lease_id;
-                        self.mars_stmts.insert(stmt, MarsStmtSlot::Leased(id));
                         Ok(WireLease {
                             client: LeaseClient::Mars(session),
                             owner_ptr: WireLease::encode_owner(owner),
@@ -368,15 +397,17 @@ impl ConnectionWire {
                 session.sync_post_token_state();
                 match owner {
                     WireOwner::Statement(stmt) => {
-                        if !matches!(self.mars_stmts.get(&stmt), Some(MarsStmtSlot::Leased(cur)) if *cur == id)
-                        {
+                        let Some(slot) = self
+                            .mars_stmts
+                            .get_mut(&stmt)
+                            .filter(|slot| matches!(slot, MarsStmtSlot::Leased(cur) if *cur == id))
+                        else {
                             warn!(?owner, "stale MARS wire lease returned; releasing session");
                             session.release();
                             return false;
-                        }
+                        };
                         if how == LeaseReturn::KeepReservation {
-                            self.mars_stmts
-                                .insert(stmt, MarsStmtSlot::Reserved(session));
+                            *slot = MarsStmtSlot::Reserved(session);
                         } else {
                             self.mars_stmts.remove(&stmt);
                             session.release();
@@ -561,6 +592,23 @@ mod tests {
         let mut wire = ConnectionWire::default();
         wire.install(tds_client_from_tokens(Vec::new()));
         wire
+    }
+
+    /// Statement handles are aligned allocations, but the map takes its bucket
+    /// index from the hash's low bits: those must still spread, or every MARS
+    /// claim and restore would walk one chain. 1,024 keys hashed at random
+    /// into 1,024 buckets fill about 647 of them.
+    #[test]
+    fn handle_hashes_spread_aligned_addresses() {
+        use std::hash::Hash;
+        let buckets: HashSet<u64> = (1..=1024_usize)
+            .map(|index| {
+                let mut hasher = HandleHasher::default();
+                std::ptr::without_provenance_mut::<c_void>(index * 256).hash(&mut hasher);
+                hasher.finish() & 1023
+            })
+            .collect();
+        assert!(buckets.len() > 600, "{} of 1024 buckets", buckets.len());
     }
 
     #[test]
