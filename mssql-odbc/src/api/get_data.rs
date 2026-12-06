@@ -23,8 +23,9 @@ use crate::api::fetch_scroll::{element_stride, typed_plp_chunk_fits};
 use crate::api::odbc_types::SqlWChar;
 use crate::api::type_rules::{canonical_c_type, is_valid_c_type, resolve_default_c_type};
 use crate::api::util::{
-    StackText, copy_cp1252_with_nul, copy_utf16_from_with_nul, copy_utf16le_with_nul,
-    copy_with_nul, is_cp1252, is_high_surrogate, utf16_len, write_if_some,
+    DecodedUnit, StackDecoder, StackText, copy_cp1252_with_nul, copy_narrowed_utf16le_with_nul,
+    copy_utf16_from_with_nul, copy_utf16le_with_nul, copy_with_nul, decode_with_nul, is_cp1252,
+    is_high_surrogate, utf16_len, write_if_some,
 };
 use crate::error::{free_errors, post_sql_error};
 use crate::handles::stmt::{ActivePlpStream, CapturedPlpWire, STMT_STATE_CURSOR_OPEN, StmtState};
@@ -1517,6 +1518,37 @@ fn write_captured_column(
     }
     stmt_state.direct_text_target = None;
 
+    // SAFETY: as for the direct chunk above.
+    if let Some((truncated, consumed, remaining)) = unsafe {
+        try_write_converted_captured_chunk(
+            value,
+            target_type,
+            target_value_ptr,
+            buf_elements,
+            strlen_or_ind_ptr,
+            offset,
+            stmt_state.text_output,
+        )
+    } {
+        let rc = if truncated {
+            post_diag(stmt_state, WARN_STRING_TRUNCATION);
+            SQL_SUCCESS_WITH_INFO
+        } else {
+            SQL_SUCCESS
+        };
+        if truncated && consumed < remaining {
+            stmt_state.partial_text_offset = Some((col_index, offset + consumed));
+            if let Some(wire) = stmt_state.captured_plp_wire.as_mut() {
+                wire.text_target = Some(target_type);
+            }
+        } else {
+            stmt_state.current_row_last_col = col_index;
+            retain_completed_buffered_value(stmt_state, col_index);
+            stmt_state.partial_text_offset = None;
+        }
+        return rc;
+    }
+
     let hex_rendered = matches!(value, ColumnValues::Bytes(_));
     let mut short_text = StackText::new();
     let rendered;
@@ -1632,7 +1664,7 @@ fn write_captured_column(
     } else if rc != SQL_ERROR {
         // Fully delivered: the column is done.
         stmt_state.current_row_last_col = col_index;
-        stmt_state.last_captured = None;
+        retain_completed_buffered_value(stmt_state, col_index);
         stmt_state.partial_text_offset = None;
     }
     rc
@@ -1733,6 +1765,167 @@ unsafe fn try_write_direct_captured_string_chunk(
         }
     };
     Some((truncated, consumed, remaining_units))
+}
+
+/// Delivers one chunk of a captured string or binary value that the direct
+/// path declines -- ASCII UTF-16 narrowed to `SQL_C_CHAR`, code-page text the
+/// client's code page already holds, text decoded into the target's encoding,
+/// and binary as hex -- straight from the captured bytes. Each leaves what the
+/// general path leaves by rendering the whole value to a `String` and copying
+/// it from `offset`; `None` sends the value down that path.
+///
+/// Eligibility is checked on every chunk, because `direct_text_target` only
+/// records that the direct path's own copy precondition held.
+///
+/// # Safety
+/// Same contract as [`try_write_direct_captured_string_chunk`].
+unsafe fn try_write_converted_captured_chunk(
+    value: &ColumnValues,
+    target_type: SqlSmallInt,
+    target_value_ptr: SqlPointer,
+    buf_elements: usize,
+    strlen_or_ind_ptr: *mut SqlLen,
+    offset: usize,
+    text_output: TextOutput,
+) -> Option<(bool, usize, usize)> {
+    let wide = match target_type {
+        SQL_C_WCHAR => true,
+        SQL_C_CHAR => false,
+        _ => return None,
+    };
+    let (truncated, remaining, buf_elements) = match value {
+        ColumnValues::Bytes(bytes) => {
+            // Whole pairs per chunk keep every offset even.
+            if (!wide && !text_output.encoding.is_ascii_compatible()) || !offset.is_multiple_of(2) {
+                return None;
+            }
+            let buf_elements = hex_buffer_elements(buf_elements);
+            let rest = &bytes[(offset / 2).min(bytes.len())..];
+            // SAFETY: forwards the caller's contract; the rounded capacity is
+            // no larger than the caller's.
+            let truncated = unsafe {
+                if wide {
+                    copy_hex_with_nul(target_value_ptr.cast::<SqlWChar>(), buf_elements, rest)
+                } else {
+                    copy_hex_with_nul(target_value_ptr.cast::<u8>(), buf_elements, rest)
+                }
+            };
+            (truncated, rest.len() * 2, buf_elements)
+        }
+        ColumnValues::String(value) => {
+            // SAFETY: forwards the caller's contract.
+            let (truncated, remaining) = unsafe {
+                write_converted_string(
+                    value,
+                    wide,
+                    target_value_ptr,
+                    buf_elements,
+                    offset,
+                    text_output,
+                )
+            }?;
+            (truncated, remaining, buf_elements)
+        }
+        _ => return None,
+    };
+    let unit_bytes = if wide { size_of::<SqlWChar>() } else { 1 };
+    // SAFETY: the caller guarantees `strlen_or_ind_ptr` is null or writable
+    // for one `SqlLen`.
+    unsafe {
+        write_if_some(
+            strlen_or_ind_ptr,
+            SqlLen::try_from(remaining.saturating_mul(unit_bytes)).unwrap_or(SqlLen::MAX),
+        );
+    }
+    Some((
+        truncated,
+        buf_elements.saturating_sub(1).min(remaining),
+        remaining,
+    ))
+}
+
+/// The string half of [`try_write_converted_captured_chunk`]: whether the
+/// window from `offset` was truncated, and how many target units followed
+/// `offset`.
+///
+/// # Safety
+/// Same contract as [`try_write_direct_captured_string_chunk`].
+unsafe fn write_converted_string(
+    value: &SqlString,
+    wide: bool,
+    target_value_ptr: SqlPointer,
+    buf_elements: usize,
+    offset: usize,
+    text_output: TextOutput,
+) -> Option<(bool, usize)> {
+    let bytes = &value.bytes;
+    let encoding = *value.encoding_type();
+    let client = text_output.encoding;
+    if wide {
+        let dst = target_value_ptr.cast::<SqlWChar>();
+        return match encoding {
+            EncodingType::Utf8 => {
+                let text = std::str::from_utf8(bytes).ok()?;
+                let remaining = utf16_len(text).saturating_sub(offset);
+                // SAFETY: forwards the caller's contract.
+                let truncated =
+                    unsafe { copy_utf16_from_with_nul(dst, buf_elements, text, offset) };
+                Some((truncated, remaining))
+            }
+            EncodingType::Utf16 | EncodingType::LcidBased(_) => {
+                // SAFETY: forwards the caller's contract.
+                unsafe { decode_captured_window(dst, buf_elements, bytes, encoding, offset) }
+            }
+            EncodingType::DelayedSet => None,
+        };
+    }
+    let dst = target_value_ptr.cast::<u8>();
+    if client.is_ascii_compatible()
+        && matches!(encoding, EncodingType::Utf16)
+        && is_utf16_ascii(bytes)
+    {
+        let rest = &bytes[offset.min(bytes.len() / 2) * 2..];
+        // SAFETY: forwards the caller's contract; `rest` holds whole units.
+        let truncated = unsafe { copy_narrowed_utf16le_with_nul(dst, buf_elements, rest) };
+        return Some((truncated, rest.len() / 2));
+    }
+    if matches!(encoding, EncodingType::LcidBased(_))
+        && encoding
+            .resolved_encoding()
+            .is_some_and(|column| client.passes_through(column, bytes))
+    {
+        let rest = &bytes[offset.min(bytes.len())..];
+        // SAFETY: forwards the caller's contract.
+        let truncated = unsafe { copy_with_nul(dst, buf_elements, rest) };
+        return Some((truncated, rest.len()));
+    }
+    if client.is_utf8() && matches!(encoding, EncodingType::Utf16 | EncodingType::LcidBased(_)) {
+        // SAFETY: forwards the caller's contract.
+        return unsafe { decode_captured_window(dst, buf_elements, bytes, encoding, offset) };
+    }
+    None
+}
+
+/// Decodes `bytes` and copies the units from `offset` on, as
+/// [`decode_with_nul`] does; `None` when the encoding has no decoder.
+///
+/// # Safety
+/// Same contract as [`decode_with_nul`].
+unsafe fn decode_captured_window<T: DecodedUnit>(
+    dst: *mut T,
+    buf_elements: usize,
+    bytes: &[u8],
+    encoding: EncodingType,
+    offset: usize,
+) -> Option<(bool, usize)> {
+    let mut decoder = StackDecoder::new(encoding.resolved_encoding()?)?;
+    // SAFETY: forwards the caller's contract.
+    let (remaining, truncated, malformed) =
+        unsafe { decode_with_nul(dst, buf_elements, bytes, &mut decoder, offset) };
+    if malformed && matches!(encoding, EncodingType::LcidBased(_)) {
+        trace!("SQLGetData: malformed code-page data replaced with U+FFFD");
+    }
+    Some((truncated, remaining))
 }
 
 /// Returns a fully delivered captured value to its buffered-row slot.
@@ -4096,7 +4289,7 @@ unsafe fn deliver_captured_binary(
     }
 
     stmt_state.current_row_last_col = col_index;
-    stmt_state.last_captured = None;
+    retain_completed_buffered_value(stmt_state, col_index);
     stmt_state.partial_text_offset = None;
     stmt_state.direct_text_target = None;
     SQL_SUCCESS
@@ -7325,6 +7518,509 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// What one `SQLGetData` call left: its return code, the last diagnostic's
+    /// SQLSTATE, the indicator, and the whole buffer, sentinel tail included.
+    type GetDataCall = (SqlReturn, Option<[u8; 5]>, SqlLen, Vec<u8>);
+
+    /// The `SQLGetData` calls that read `output` -- the value's full text in the
+    /// target encoding, `unit` bytes per element -- in chunks of
+    /// `buffer_elements`, written from the ODBC contract: each call reports
+    /// what remains, delivers what fits before a NUL, and a delivered column
+    /// answers `SQL_NO_DATA`. Hex keeps whole pairs per chunk.
+    fn expected_get_data_calls(
+        output: &[u8],
+        unit: usize,
+        buffer_elements: usize,
+        whole_pairs: bool,
+    ) -> Vec<GetDataCall> {
+        let len = output.len() / unit;
+        let elements = if whole_pairs && buffer_elements > 0 {
+            (buffer_elements - 1) / 2 * 2 + 1
+        } else {
+            buffer_elements
+        };
+        let payload = elements.saturating_sub(1);
+        let untouched = vec![0xAA_u8; buffer_elements * unit + 4];
+        let mut calls = Vec::new();
+        let mut offset = 0;
+        loop {
+            let remaining = len - offset;
+            let consumed = payload.min(remaining);
+            let truncated = if elements == 0 {
+                remaining != 0
+            } else {
+                remaining > payload
+            };
+            let mut buffer = untouched.clone();
+            if elements > 0 {
+                buffer[..consumed * unit]
+                    .copy_from_slice(&output[offset * unit..(offset + consumed) * unit]);
+                buffer[consumed * unit..(consumed + 1) * unit].fill(0);
+            }
+            let indicator = (remaining * unit) as SqlLen;
+            if !truncated {
+                calls.push((SQL_SUCCESS, None, indicator, buffer));
+                calls.push((SQL_NO_DATA, None, -99, untouched));
+                return calls;
+            }
+            calls.push((
+                SQL_SUCCESS_WITH_INFO,
+                Some(WARN_STRING_TRUNCATION.state),
+                indicator,
+                buffer,
+            ));
+            if consumed == 0 {
+                return calls;
+            }
+            offset += consumed;
+        }
+    }
+
+    /// Makes `count` calls reading column 1 as `target` into a sentinel-filled
+    /// buffer of `buffer_elements` elements.
+    fn get_data_calls(
+        h: &TestHandles,
+        target: SqlSmallInt,
+        buffer_elements: usize,
+        count: usize,
+    ) -> Vec<GetDataCall> {
+        let unit = if target == SQL_C_WCHAR { 2 } else { 1 };
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        (0..count)
+            .map(|_| {
+                let mut buffer = vec![0xAA_u8; buffer_elements * unit + 4];
+                let mut indicator: SqlLen = -99;
+                let rc = unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        target,
+                        buffer.as_mut_ptr().cast(),
+                        (buffer_elements * unit) as SqlLen,
+                        &mut indicator,
+                    )
+                };
+                let state = stmt
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .diag_records
+                    .last()
+                    .map(|record| record.sql_state);
+                (rc, state, indicator, buffer)
+            })
+            .collect()
+    }
+
+    /// Strings and binary read as characters, from a captured value or a
+    /// buffered row, chunk by chunk at every buffer size: each call must leave
+    /// what the ODBC contract leaves for the whole value's text -- decoded the
+    /// way `SqlString::decode` decodes it, then encoded for the client as a
+    /// whole -- however the driver converts it.
+    #[test]
+    fn get_data_reads_strings_and_binary_in_chunks_as_whole_value_text() {
+        use crate::test_support::collation_encoding;
+
+        let cyrillic = b"\xCF\xF0\xE8\xE2\xE5\xF2 ".repeat(100);
+        let mut odd_utf16 = utf16le("AB");
+        odd_utf16.push(0x43);
+        let values = [
+            ColumnValues::String(SqlString::new(
+                utf16le("Plain ASCII text"),
+                EncodingType::Utf16,
+            )),
+            ColumnValues::String(SqlString::new(
+                utf16le(&"Gr\u{fc}\u{df}e \u{2713} \u{1F600} ".repeat(40)),
+                EncodingType::Utf16,
+            )),
+            ColumnValues::String(SqlString::new(odd_utf16, EncodingType::Utf16)),
+            ColumnValues::String(SqlString::new(
+                b"Caf\xE9 \xD1and\xFA \x80".to_vec(),
+                collation_encoding(0x0409, 0),
+            )),
+            ColumnValues::String(SqlString::new(cyrillic, collation_encoding(0x0419, 0))),
+            // Two DBCS pairs, a half-width katakana and a dangling lead byte.
+            ColumnValues::String(SqlString::new(
+                b"\x82\xA0\x82\xA2\xB1 \x82".to_vec(),
+                collation_encoding(0x0411, 0),
+            )),
+            // SQL sort ID 30 selects OEM code page 437.
+            ColumnValues::String(SqlString::new(
+                b"\x80\x81\xE1 \xFE".to_vec(),
+                collation_encoding(0x0409, 30),
+            )),
+            ColumnValues::String(SqlString::new(
+                "Gr\u{fc}\u{df}e \u{2713} \u{1F600}".as_bytes().to_vec(),
+                EncodingType::Utf8,
+            )),
+            ColumnValues::Bytes(vec![0x00, 0x1F, 0xA0, 0xFF, 0x7E, 0x80, 0x09]),
+        ];
+        for value in &values {
+            for code_page in [65001, 1252, 1251] {
+                let client = ClientEncoding::for_code_page(code_page).unwrap();
+                let text = match value {
+                    ColumnValues::String(s) => SqlString::decode(&s.bytes, *s.encoding_type()),
+                    ColumnValues::Bytes(b) => b.iter().map(|byte| format!("{byte:02X}")).collect(),
+                    _ => unreachable!(),
+                };
+                for (target, unit) in [(SQL_C_CHAR, 1), (SQL_C_WCHAR, 2)] {
+                    let output = if target == SQL_C_WCHAR {
+                        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+                    } else {
+                        client.encode(&text).unwrap().bytes.into_owned()
+                    };
+                    for buffer_elements in [0, 1, 2, 3, 4, 5, 8, 13, 64, 300, 4096] {
+                        let expected = expected_get_data_calls(
+                            &output,
+                            unit,
+                            buffer_elements,
+                            matches!(value, ColumnValues::Bytes(_)),
+                        );
+                        for columns in [0, 2, 8] {
+                            let h = TestHandles::with_env_dbc_stmt();
+                            client_code_page(&h, code_page, false);
+                            if columns > 0 {
+                                let mut row = vec![ColumnValues::Int(0); columns];
+                                row[0] = value.clone();
+                                stmt_with_buffered_values(&h, row);
+                            } else {
+                                stmt_with_captured(&h, value.clone());
+                            }
+                            let actual =
+                                get_data_calls(&h, target, buffer_elements, expected.len());
+                            assert_eq!(
+                                actual, expected,
+                                "{value:?} as {target} into {buffer_elements} on {code_page}, {columns} columns"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The character reads that once rendered a `String` per value must now
+    /// stay off the heap, captured or buffered.
+    #[test]
+    #[cfg_attr(miri, ignore = "the counting allocator is not installed under Miri")]
+    fn get_data_text_reads_do_not_allocate() {
+        use crate::test_support::{collation_encoding, count_allocations};
+
+        let cases = [
+            (
+                65001,
+                SQL_C_CHAR,
+                ColumnValues::String(SqlString::new(
+                    utf16le("Gr\u{fc}\u{df}e"),
+                    EncodingType::Utf16,
+                )),
+            ),
+            (
+                1252,
+                SQL_C_CHAR,
+                ColumnValues::String(SqlString::new(utf16le("Plain"), EncodingType::Utf16)),
+            ),
+            (
+                1252,
+                SQL_C_CHAR,
+                ColumnValues::String(SqlString::new(
+                    b"Caf\xE9".to_vec(),
+                    collation_encoding(0x0409, 0),
+                )),
+            ),
+            (
+                65001,
+                SQL_C_CHAR,
+                ColumnValues::String(SqlString::new(
+                    b"\xCF\xF0\xE8".to_vec(),
+                    collation_encoding(0x0419, 0),
+                )),
+            ),
+            (
+                1252,
+                SQL_C_WCHAR,
+                ColumnValues::String(SqlString::new(
+                    b"\x82\xA0\x82\xA2".to_vec(),
+                    collation_encoding(0x0411, 0),
+                )),
+            ),
+            (
+                1252,
+                SQL_C_WCHAR,
+                ColumnValues::String(SqlString::new(
+                    "Gr\u{fc}\u{df}e".as_bytes().to_vec(),
+                    EncodingType::Utf8,
+                )),
+            ),
+            (1252, SQL_C_CHAR, ColumnValues::Bytes(vec![0xAB; 32])),
+            (1252, SQL_C_WCHAR, ColumnValues::Bytes(vec![0xAB; 32])),
+        ];
+        // Builds the code page's round-trip set, a one-time cost, before counting.
+        assert!(ClientEncoding::for_code_page(1252).unwrap().passes_through(
+            collation_encoding(0x0409, 0).resolved_encoding().unwrap(),
+            b"\xE9"
+        ));
+        for (code_page, target, value) in &cases {
+            for columns in [0, 2] {
+                let h = TestHandles::with_env_dbc_stmt();
+                client_code_page(&h, *code_page, false);
+                if columns > 0 {
+                    let mut row = vec![ColumnValues::Int(0); columns];
+                    row[0] = value.clone();
+                    stmt_with_buffered_values(&h, row);
+                } else {
+                    stmt_with_captured(&h, value.clone());
+                }
+                let mut buffer = [0_u8; 256];
+                let mut indicator: SqlLen = 0;
+                let (rc, allocations) = count_allocations(|| unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        *target,
+                        buffer.as_mut_ptr().cast(),
+                        256,
+                        &mut indicator,
+                    )
+                });
+                assert_eq!(rc, SQL_SUCCESS, "{value:?} as {target}");
+                assert_eq!(allocations, 0, "{value:?} as {target}, {columns} columns");
+            }
+        }
+    }
+
+    /// A value read to the end goes back to its buffered-row slot whichever
+    /// path converted it, so the next fetch refills the same allocation.
+    #[test]
+    fn completed_get_data_values_return_to_the_row() {
+        use crate::test_support::collation_encoding;
+
+        for (target, value) in [
+            (
+                SQL_C_CHAR,
+                ColumnValues::String(SqlString::new(utf16le("narrowed"), EncodingType::Utf16)),
+            ),
+            (
+                SQL_C_WCHAR,
+                ColumnValues::String(SqlString::new(
+                    b"\xCF\xF0".to_vec(),
+                    collation_encoding(0x0419, 0),
+                )),
+            ),
+            (SQL_C_CHAR, ColumnValues::Bytes(vec![1, 2, 3])),
+            (SQL_C_BINARY, ColumnValues::Bytes(vec![1, 2, 3])),
+            // Code page 1251 text for a 1252 client still renders a `String`.
+            (
+                SQL_C_CHAR,
+                ColumnValues::String(SqlString::new(
+                    b"\xCF\xF0".to_vec(),
+                    collation_encoding(0x0419, 0),
+                )),
+            ),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            client_code_page(&h, 1252, false);
+            stmt_with_buffered_values(&h, vec![value.clone(), ColumnValues::Int(7)]);
+            let mut buffer = [0_u8; 64];
+            let mut indicator: SqlLen = 0;
+            let rc = unsafe {
+                sql_get_data(
+                    h.stmt,
+                    1,
+                    target,
+                    buffer.as_mut_ptr().cast(),
+                    64,
+                    &mut indicator,
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS, "{value:?} as {target}");
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let state = stmt.inner.lock().unwrap();
+            let slot = &state.buffered_get_data_row.as_ref().unwrap().values[0];
+            assert_eq!(*slot, Some(value.clone()), "{value:?} as {target}");
+        }
+    }
+
+    /// A row read through `SQLGetData` hands its value storage to the next
+    /// fetch: the next row's strings land in the same allocations, and its
+    /// character reads stay off the heap whichever conversion delivers them.
+    #[test]
+    #[cfg_attr(miri, ignore = "the counting allocator is not installed under Miri")]
+    fn get_data_rows_reuse_the_previous_rows_storage() {
+        use crate::test_support::count_allocations;
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+        let handles =
+            TestHandles::with_env_dbc_stmt_encoding(ClientEncoding::for_code_page(1252).unwrap());
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+        let row = |ascii: &str, text: &str, number: i32| {
+            Row::new(vec![
+                ColumnValue::NVarChar(ascii.into()),
+                ColumnValue::NVarChar(text.into()),
+                ColumnValue::Int(number),
+            ])
+        };
+        let response = QueryResponse::new(
+            vec![
+                ColumnDefinition::new("ascii", SqlDataType::NVarChar),
+                ColumnDefinition::new("text", SqlDataType::NVarChar),
+                ColumnDefinition::new("number", SqlDataType::Int),
+            ],
+            vec![
+                row("first row", "Gr\u{fc}\u{df}e eins", 1),
+                row("row two", "Gr\u{fc}\u{df}e 2", 22),
+                row("row 3", "Gr\u{fc}\u{df}e", 333),
+                row("last", "Gr\u{fc}\u{df}e x", 4),
+            ],
+        );
+        let _server = crate::test_support::connect_mock_server(dbc, "SELECT reuse", response);
+        let query: Vec<u16> = "SELECT reuse\0".encode_utf16().collect();
+        assert_eq!(
+            unsafe {
+                crate::api::exec_direct::sql_exec_direct_w(
+                    handles.stmt,
+                    query.as_ptr(),
+                    SQL_NTS.into(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        let mut ascii = [0_u8; 32];
+        let mut text = [0_u16; 32];
+        let mut number = [0_u8; 32];
+        let mut indicators = [0 as SqlLen; 3];
+        let mut read_row = || unsafe {
+            [
+                sql_get_data(
+                    handles.stmt,
+                    1,
+                    SQL_C_CHAR,
+                    ascii.as_mut_ptr().cast(),
+                    32,
+                    &mut indicators[0],
+                ),
+                sql_get_data(
+                    handles.stmt,
+                    2,
+                    SQL_C_WCHAR,
+                    text.as_mut_ptr().cast(),
+                    64,
+                    &mut indicators[1],
+                ),
+                sql_get_data(
+                    handles.stmt,
+                    3,
+                    SQL_C_CHAR,
+                    number.as_mut_ptr().cast(),
+                    32,
+                    &mut indicators[2],
+                ),
+            ]
+        };
+        let fetch = || unsafe { crate::api::fetch::sql_fetch(handles.stmt) };
+        let string_storage = |row: Option<&BufferedGetDataRow>| -> Vec<*const u8> {
+            row.unwrap().values[..2]
+                .iter()
+                .map(|value| match value {
+                    Some(ColumnValues::String(value)) => value.bytes.as_ptr(),
+                    other => panic!("unexpected value: {other:?}"),
+                })
+                .collect()
+        };
+        for _ in 0..2 {
+            assert_eq!(fetch(), SQL_SUCCESS);
+            assert_eq!(read_row(), [SQL_SUCCESS; 3]);
+        }
+        let previous = string_storage(stmt.inner.lock().unwrap().spare_get_data_row.as_ref());
+        assert_eq!(fetch(), SQL_SUCCESS);
+        assert_eq!(
+            string_storage(stmt.inner.lock().unwrap().buffered_get_data_row.as_ref()),
+            previous
+        );
+        let (rcs, allocations) = count_allocations(&mut read_row);
+        assert_eq!(rcs, [SQL_SUCCESS; 3]);
+        assert_eq!(allocations, 0);
+        assert_eq!(&ascii[..6], b"row 3\0");
+        assert_eq!(String::from_utf16(&text[..5]).unwrap(), "Gr\u{fc}\u{df}e");
+        assert_eq!(&number[..4], b"333\0");
+        assert_eq!(indicators, [5, 10, 3]);
+    }
+
+    /// A partial `SQL_C_BINARY` read leaves a byte offset that a following
+    /// character read applies to the converted text, as the rendering path
+    /// always has: past the end of the shorter text it delivers nothing.
+    #[test]
+    fn character_read_after_partial_binary_read_resumes_at_the_byte_offset() {
+        use crate::test_support::collation_encoding;
+
+        let e_acute = SqlString::new(utf16le("\u{e9}\u{e9}\u{e9}\u{e9}"), EncodingType::Utf16);
+        // "あい" in code page 932: 4 bytes, 2 UTF-16 units.
+        let shift_jis = SqlString::new(b"\x82\xA0\x82\xA2".to_vec(), collation_encoding(0x0411, 0));
+        for (value, binary_read, target, expected, indicator) in [
+            // Decoded to UTF-8 (8 bytes): bytes 6.. are the last "é".
+            (&e_acute, 6, SQL_C_CHAR, &b"\xC3\xA9\0"[..], 2),
+            // UTF-16 (4 units): nothing remains past unit 6.
+            (&e_acute, 6, SQL_C_WCHAR, &b"\0\0"[..], 0),
+            // Decoded to UTF-16 (2 units): nothing remains past unit 3.
+            (&shift_jis, 3, SQL_C_WCHAR, &b"\0\0"[..], 0),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            client_code_page(&h, 65001, false);
+            stmt_with_buffered_values(
+                &h,
+                vec![ColumnValues::String(value.clone()), ColumnValues::Int(1)],
+            );
+            let mut binary = [0_u8; 8];
+            let mut length: SqlLen = -99;
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        SQL_C_BINARY,
+                        binary.as_mut_ptr().cast(),
+                        binary_read,
+                        &mut length,
+                    )
+                },
+                SQL_SUCCESS_WITH_INFO
+            );
+            assert_eq!(length, value.bytes.len() as SqlLen);
+            let mut output = [0xAA_u8; 8];
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        target,
+                        output.as_mut_ptr().cast(),
+                        8,
+                        &mut length,
+                    )
+                },
+                SQL_SUCCESS,
+                "{value:?} as {target}"
+            );
+            assert_eq!(&output[..expected.len()], expected, "{value:?} as {target}");
+            assert!(output[expected.len()..].iter().all(|&byte| byte == 0xAA));
+            assert_eq!(length, indicator);
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        target,
+                        output.as_mut_ptr().cast(),
+                        8,
+                        &mut length,
+                    )
+                },
+                SQL_NO_DATA
+            );
         }
     }
 

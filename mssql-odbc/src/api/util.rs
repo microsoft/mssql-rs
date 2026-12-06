@@ -118,12 +118,13 @@ impl DecodedUnit for u16 {
     }
 }
 
-/// Decodes all of `bytes` into a caller buffer of `buf_len` UTF-8 bytes or
-/// UTF-16 units, leaving what decoding them to a `String` and copying that
-/// with [`copy_with_nul`] or [`copy_utf16_with_nul`] would: malformed input
-/// replaced, the prefix that fits, and a NUL. The text passes through a stack
-/// buffer instead. Returns the decoded length in units, whether it was
-/// truncated, and whether the input was malformed.
+/// Decodes all of `bytes` and copies the decoded UTF-8 bytes or UTF-16 units
+/// from the `skip`-th on into a caller buffer of `buf_len` elements, leaving
+/// what decoding them to a `String` and copying that from the same offset
+/// with [`copy_with_nul`] or [`copy_utf16_from_with_nul`] would: malformed
+/// input replaced, the window that fits, and a NUL. The text passes through a
+/// stack buffer instead. Returns how many units follow `skip`, whether they
+/// were truncated, and whether the input was malformed.
 ///
 /// # Safety
 /// - `dst`, if non-null, must be writable for `buf_len` elements of `T`.
@@ -133,22 +134,26 @@ pub(crate) unsafe fn decode_with_nul<T: DecodedUnit>(
     buf_len: usize,
     mut bytes: &[u8],
     decoder: &mut StackDecoder,
+    skip: usize,
 ) -> (usize, bool, bool) {
     let payload = buf_len.saturating_sub(1);
+    let end = skip.saturating_add(payload);
     let mut scratch = [T::default(); DECODE_SCRATCH_UNITS];
     let (mut decoded, mut malformed) = (0_usize, false);
     loop {
         let (result, read, written, errors) = T::decode_last(decoder, bytes, &mut scratch);
         malformed |= errors;
-        let take = written.min(payload.saturating_sub(decoded));
-        if take > 0 && !dst.is_null() {
-            // SAFETY: `decoded + take <= payload < buf_len`, inside the
-            // caller's buffer. Byte copying permits an unaligned pointer.
+        let from = decoded.max(skip);
+        let to = (decoded + written).min(end);
+        if from < to && !dst.is_null() {
+            // SAFETY: `skip <= from < to <= skip + payload` and `payload <
+            // buf_len`, so the copy lands inside the caller's buffer. Byte
+            // copying permits an unaligned pointer.
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    scratch.as_ptr().cast::<u8>(),
-                    dst.add(decoded).cast::<u8>(),
-                    take * size_of::<T>(),
+                    scratch.as_ptr().add(from - decoded).cast::<u8>(),
+                    dst.add(from - skip).cast::<u8>(),
+                    (to - from) * size_of::<T>(),
                 );
             }
         }
@@ -158,15 +163,19 @@ pub(crate) unsafe fn decode_with_nul<T: DecodedUnit>(
             break;
         }
     }
+    let remaining = decoded.saturating_sub(skip);
     if dst.is_null() {
-        return (decoded, false, malformed);
+        return (remaining, false, malformed);
     }
     if buf_len == 0 {
-        return (decoded, decoded != 0, malformed);
+        return (remaining, remaining != 0, malformed);
     }
-    // SAFETY: `min(decoded, payload) < buf_len`.
-    unsafe { dst.add(decoded.min(payload)).write_unaligned(T::default()) };
-    (decoded, decoded > payload, malformed)
+    // SAFETY: `min(remaining, payload) < buf_len`.
+    unsafe {
+        dst.add(remaining.min(payload))
+            .write_unaligned(T::default())
+    };
+    (remaining, remaining > payload, malformed)
 }
 
 /// Bit 0 of the COLMETADATA flags word marks a column nullable (`fNullable`).

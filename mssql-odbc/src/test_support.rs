@@ -18,6 +18,8 @@ use mssql_tds::datatypes::column_values::{
     SqlSmallDateTime, SqlSmallMoney, SqlTime,
 };
 use mssql_tds::datatypes::decoder::DecimalParts;
+use mssql_tds::datatypes::sql_string::EncodingType;
+use mssql_tds::token::tokens::SqlCollation;
 
 use crate::api::alloc_handle::sql_alloc_handle;
 use crate::api::free_handle::sql_free_handle;
@@ -237,6 +239,16 @@ pub(crate) fn short_text_sample_values() -> Vec<ColumnValues> {
         values.push(ColumnValues::Float(x));
     }
     values
+}
+
+/// The string encoding of a column collated with this LCID and SQL sort ID.
+pub(crate) fn collation_encoding(lcid: u16, sort_id: u8) -> EncodingType {
+    EncodingType::LcidBased(SqlCollation {
+        info: u32::from(lcid),
+        lcid_language_id: i32::from(lcid),
+        col_flags: 0,
+        sort_id,
+    })
 }
 
 /// Rebuild an ODBC connection string from a template, expanding the credential

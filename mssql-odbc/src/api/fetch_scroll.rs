@@ -208,6 +208,11 @@ impl RowWriter for BufferedGetDataRow {
     }
 
     fn write_bytes(&mut self, col: usize, bytes: Cow<'_, [u8]>) {
+        if let Some(Some(ColumnValues::Bytes(existing))) = self.values.get_mut(col) {
+            existing.clear();
+            existing.extend_from_slice(&bytes);
+            return;
+        }
         self.write_value(col, ColumnValues::Bytes(bytes.into_owned()));
     }
 
@@ -2893,9 +2898,9 @@ unsafe fn deliver_encoded_string(
         let buf_elements = char_buf_elements(binding.target_type, stride);
         let (units, truncated, malformed) = unsafe {
             if wide {
-                decode_with_nul(slot.cast::<u16>(), buf_elements, &bytes, decoder)
+                decode_with_nul(slot.cast::<u16>(), buf_elements, &bytes, decoder, 0)
             } else {
-                decode_with_nul(slot, buf_elements, &bytes, decoder)
+                decode_with_nul(slot, buf_elements, &bytes, decoder, 0)
             }
         };
         if malformed && matches!(encoding, EncodingType::LcidBased(_)) {
@@ -3389,7 +3394,7 @@ mod tests {
     use crate::handles::stmt::STMT_STATE_CURSOR_OPEN;
     use crate::test_support::TestHandles;
     use crate::test_support::assert_last_diag;
-    use crate::test_support::{count_allocations, short_text_sample_values};
+    use crate::test_support::{collation_encoding, count_allocations, short_text_sample_values};
     use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
     use mssql_tds::test_client_support::{
         col_metadata_empty, done_no_more, done_select_no_more, int_columns, mixed_lob_columns,
@@ -3484,17 +3489,6 @@ mod tests {
 
     fn utf16le(text: &str) -> Vec<u8> {
         text.encode_utf16().flat_map(u16::to_le_bytes).collect()
-    }
-
-    /// The string encoding a column collated with this LCID and SQL sort ID
-    /// carries.
-    fn collation_encoding(lcid: u16, sort_id: u8) -> EncodingType {
-        EncodingType::LcidBased(mssql_tds::token::tokens::SqlCollation {
-            info: u32::from(lcid),
-            lcid_language_id: i32::from(lcid),
-            col_flags: 0,
-            sort_id,
-        })
     }
 
     fn cp1252_loss_bytes(text: &str) -> Vec<u8> {
@@ -4818,6 +4812,27 @@ mod tests {
         };
         assert_eq!(value.bytes, b"new");
         assert_eq!(value.bytes.as_ptr(), original);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "the counting allocator is not installed under Miri")]
+    fn buffered_row_reuses_binary_storage() {
+        let mut reusable = None;
+        let mut row = BufferedGetDataRow::empty(&mut reusable, 1);
+        let mut bytes = Vec::with_capacity(32);
+        bytes.extend_from_slice(b"existing");
+        let original = bytes.as_ptr();
+        row.values[0] = Some(ColumnValues::Bytes(bytes));
+
+        let ((), allocations) =
+            count_allocations(|| row.write_bytes(0, Cow::Borrowed(b"replaced")));
+
+        assert_eq!(allocations, 0);
+        let Some(ColumnValues::Bytes(value)) = row.values[0].as_ref() else {
+            panic!("unexpected value: {:?}", row.values[0]);
+        };
+        assert_eq!(value, b"replaced");
+        assert_eq!(value.as_ptr(), original);
     }
 
     #[test]
