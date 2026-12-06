@@ -763,14 +763,7 @@ unsafe fn try_write_complete_buffered_decimal(
         _ => return false,
     };
     let mut formatted = [0_u8; DECIMAL_STR_LEN];
-    let rendered = parts.format_into(&mut formatted).as_bytes();
-    let (prefix, rest): (&[u8], &[u8]) = if let Some(rest) = rendered.strip_prefix(b"0.") {
-        (b".", rest)
-    } else if let Some(rest) = rendered.strip_prefix(b"-0.") {
-        (b"-.", rest)
-    } else {
-        (b"", rendered)
-    };
+    let (prefix, rest) = split_sub_one_leading_zero(parts.format_into(&mut formatted).as_bytes());
     let Some(rendered_len) = prefix.len().checked_add(rest.len()) else {
         return false;
     };
@@ -4209,6 +4202,19 @@ fn strip_sub_one_leading_zero(s: String) -> String {
         format!("-.{rest}")
     } else {
         s
+    }
+}
+
+/// [`strip_sub_one_leading_zero`] over rendered bytes, as the prefix to write
+/// before the rest, so a caller rendering into a stack buffer stays
+/// allocation-free.
+pub(crate) fn split_sub_one_leading_zero(rendered: &[u8]) -> (&'static [u8], &[u8]) {
+    if let Some(rest) = rendered.strip_prefix(b"0.") {
+        (b".", rest)
+    } else if let Some(rest) = rendered.strip_prefix(b"-0.") {
+        (b"-.", rest)
+    } else {
+        (b"", rendered)
     }
 }
 
