@@ -10,10 +10,11 @@ use crate::api::odbc_types::{
 };
 use crate::api::sqlstate::{WARN_STRING_TRUNCATION, post_diag};
 use crate::error::HasDiagnostics;
-use mssql_tds::datatypes::sql_string::EncodingType;
-use mssql_tds::encoding_rs::{CoderResult, WINDOWS_1252};
+use mssql_tds::datatypes::sql_string::{EncodingType, ResolvedDecoder, ResolvedEncoding};
+use mssql_tds::encoding_rs::{CoderResult, Decoder, WINDOWS_1252};
 
 const CP1252_SCRATCH_UNITS: usize = 256;
+const DECODE_SCRATCH_UNITS: usize = 256;
 const UTF16_READ_CHUNK_UNITS: usize = 64;
 
 /// Resolve only when delivery can proceed: unknown LCIDs use the shared
@@ -57,6 +58,115 @@ pub(crate) unsafe fn copy_cp1252_with_nul(
     }
     unsafe { dst.add(copied).write_unaligned(0) };
     copied < bytes.len()
+}
+
+/// A streaming decoder for a string's wire encoding that, unlike
+/// [`ResolvedEncoding::try_new_decoder_without_bom_handling`], keeps the
+/// `encoding_rs` state on the stack. The OEM tables carry no state to box.
+pub(crate) enum StackDecoder {
+    EncodingRs(Decoder),
+    Oem(ResolvedDecoder),
+}
+
+impl StackDecoder {
+    pub(crate) fn new(encoding: ResolvedEncoding) -> Option<Self> {
+        match encoding.as_encoding_rs() {
+            Some(encoding) => Some(Self::EncodingRs(
+                encoding.new_decoder_without_bom_handling(),
+            )),
+            None => encoding
+                .try_new_decoder_without_bom_handling()
+                .map(Self::Oem),
+        }
+    }
+}
+
+/// A unit of decoded text: a UTF-8 byte or a UTF-16 code unit.
+pub(crate) trait DecodedUnit: Copy + Default {
+    /// Decodes `src` as the end of the input, with `encoding_rs`'s result
+    /// convention.
+    fn decode_last(
+        decoder: &mut StackDecoder,
+        src: &[u8],
+        dst: &mut [Self],
+    ) -> (CoderResult, usize, usize, bool);
+}
+
+impl DecodedUnit for u8 {
+    fn decode_last(
+        decoder: &mut StackDecoder,
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> (CoderResult, usize, usize, bool) {
+        match decoder {
+            StackDecoder::EncodingRs(decoder) => decoder.decode_to_utf8(src, dst, true),
+            StackDecoder::Oem(decoder) => decoder.decode_to_utf8(src, dst, true),
+        }
+    }
+}
+
+impl DecodedUnit for u16 {
+    fn decode_last(
+        decoder: &mut StackDecoder,
+        src: &[u8],
+        dst: &mut [u16],
+    ) -> (CoderResult, usize, usize, bool) {
+        match decoder {
+            StackDecoder::EncodingRs(decoder) => decoder.decode_to_utf16(src, dst, true),
+            StackDecoder::Oem(decoder) => decoder.decode_to_utf16(src, dst, true),
+        }
+    }
+}
+
+/// Decodes all of `bytes` into a caller buffer of `buf_len` UTF-8 bytes or
+/// UTF-16 units, leaving what decoding them to a `String` and copying that
+/// with [`copy_with_nul`] or [`copy_utf16_with_nul`] would: malformed input
+/// replaced, the prefix that fits, and a NUL. The text passes through a stack
+/// buffer instead. Returns the decoded length in units, whether it was
+/// truncated, and whether the input was malformed.
+///
+/// # Safety
+/// - `dst`, if non-null, must be writable for `buf_len` elements of `T`.
+/// - `dst` and `bytes` must not overlap.
+pub(crate) unsafe fn decode_with_nul<T: DecodedUnit>(
+    dst: *mut T,
+    buf_len: usize,
+    mut bytes: &[u8],
+    decoder: &mut StackDecoder,
+) -> (usize, bool, bool) {
+    let payload = buf_len.saturating_sub(1);
+    let mut scratch = [T::default(); DECODE_SCRATCH_UNITS];
+    let (mut decoded, mut malformed) = (0_usize, false);
+    loop {
+        let (result, read, written, errors) = T::decode_last(decoder, bytes, &mut scratch);
+        malformed |= errors;
+        let take = written.min(payload.saturating_sub(decoded));
+        if take > 0 && !dst.is_null() {
+            // SAFETY: `decoded + take <= payload < buf_len`, inside the
+            // caller's buffer. Byte copying permits an unaligned pointer.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    scratch.as_ptr().cast::<u8>(),
+                    dst.add(decoded).cast::<u8>(),
+                    take * size_of::<T>(),
+                );
+            }
+        }
+        decoded += written;
+        bytes = &bytes[read..];
+        if result == CoderResult::InputEmpty {
+            break;
+        }
+    }
+    if dst.is_null() {
+        return (decoded, false, malformed);
+    }
+    if buf_len == 0 {
+        return (decoded, decoded != 0, malformed);
+    }
+    // SAFETY: `min(decoded, payload) < buf_len`.
+    unsafe { dst.add(decoded.min(payload)).write_unaligned(T::default()) };
+    (decoded, decoded > payload, malformed)
 }
 
 /// Bit 0 of the COLMETADATA flags word marks a column nullable (`fNullable`).
