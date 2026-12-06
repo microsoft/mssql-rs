@@ -3824,6 +3824,75 @@ async fn mock_mars_internal_bulk_transaction_requires_exclusive_use() {
     let _ = server_handle.await;
 }
 
+/// Looks up the destination while another session begins a transaction.
+struct BeginsTransactionDuringLookup;
+
+#[async_trait::async_trait]
+impl mssql_tds::test_client_support::MetadataRetriever for BeginsTransactionDuringLookup {
+    async fn retrieve_metadata(
+        &mut self,
+        client: &mut mssql_tds::connection::tds_client::TdsClient,
+        _table_name: &str,
+        _timeout_sec: u32,
+    ) -> mssql_tds::core::TdsResult<
+        Vec<mssql_tds::datatypes::bulk_copy_metadata::BulkCopyColumnMetadata>,
+    > {
+        client
+            .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+            .await?;
+        Ok(bulk_int_destination())
+    }
+}
+
+/// A transaction another session begins after the bulk copy's up-front check,
+/// while it looks up the destination, still refuses the internal transaction
+/// rather than sending a second BEGIN.
+#[tokio::test]
+async fn mock_mars_internal_bulk_transaction_rejects_a_transaction_begun_during_the_lookup() {
+    let (addr, _registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut bulk = client.create_request().unwrap();
+    let session = bulk.acquire_session_mut(true, None, None).await.unwrap();
+
+    let error = mssql_tds::connection::bulk_copy::BulkCopy::with_retriever(
+        session,
+        "dbo.t",
+        Box::new(BeginsTransactionDuringLookup),
+    )
+    .use_internal_transaction(true)
+    .write_to_server_zerocopy([BulkIntRow {
+        value: 1,
+        gate: None,
+    }])
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, Error::UsageError(message) if message.contains("active transaction")),
+        "{error:?}"
+    );
+
+    let seen = stamped_descriptors(&first_smp_details(&store).await);
+    let types: Vec<u8> = seen.iter().map(|(t, _)| *t).collect();
+    assert_eq!(types, [0x0E], "only the other session's BEGIN was sent");
+
+    // A claim left behind would refuse this with "internal transaction is open".
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        client.commit_transaction_shared(None, ()),
+    )
+    .await
+    .expect("COMMIT did not settle")
+    .expect("the refused bulk copy released its claim");
+
+    drop(bulk);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 /// While a bulk copy's internal transaction is open, requests from other
 /// sessions are refused rather than run inside a transaction the bulk copy
 /// commits or rolls back on its own.

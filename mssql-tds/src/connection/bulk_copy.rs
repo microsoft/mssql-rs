@@ -1282,13 +1282,20 @@ impl<'a> BulkCopy<'a> {
             // On MARS the transaction is connection-wide, so the batch holds the
             // connection's claim until it commits or rolls back.
             let _internal_txn = if use_internal_transaction {
-                match self.client.claim_internal_mars_transaction() {
+                let claim = match self.client.claim_internal_mars_transaction() {
                     Ok(claim) => claim,
                     Err(error) => {
                         self.client.extend_info_messages(accumulated_info);
                         return Err(error);
                     }
+                };
+                // Another session may have begun a transaction since the check
+                // before the awaited metadata lookup; none can once this is claimed.
+                if let Err(error) = self.validate_transaction_state() {
+                    self.client.extend_info_messages(accumulated_info);
+                    return Err(error);
                 }
+                claim
             } else {
                 None
             };
