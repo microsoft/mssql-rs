@@ -1291,7 +1291,10 @@ impl<'a> BulkCopy<'a> {
                 };
                 // Another session may have begun a transaction since the check
                 // before the awaited metadata lookup; none can once this is claimed.
-                if let Err(error) = self.validate_transaction_state() {
+                // A single-session connection has no other session to race with.
+                if claim.is_some()
+                    && let Err(error) = self.validate_transaction_state()
+                {
                     self.client.extend_info_messages(accumulated_info);
                     return Err(error);
                 }
