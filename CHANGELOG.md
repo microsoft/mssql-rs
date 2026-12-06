@@ -286,6 +286,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   are written straight into their buffers, so none of these allocate per
   row.
 
+- `mssql-odbc`: `vector` values read as `SQL_C_CHAR` or `SQL_C_WCHAR`, bound
+  or through `SQLGetData`, are written straight into the application buffer
+  instead of through a `String` per value and one per element.
+
 ### Removed
 
 - `mssql-tds`: the public `connection::odbc_authentication_transformer`,

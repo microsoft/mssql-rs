@@ -1804,13 +1804,14 @@ fn post_conversion_loss(
     }
 }
 
-/// Delivers one chunk of a captured string or binary value that the direct
-/// path declines -- ASCII UTF-16 narrowed to `SQL_C_CHAR`, code-page text the
-/// client's code page already holds, text decoded or encoded into the target's
-/// encoding, and binary as hex -- straight from the captured bytes. Each leaves
-/// what the general path leaves by rendering the whole value to a `String` and
-/// copying it from `offset`; `None` sends the value down that path, and `Err`
-/// means a conversion failed before anything was written.
+/// Delivers one chunk of a captured string, binary or vector value that the
+/// direct path declines -- ASCII UTF-16 narrowed to `SQL_C_CHAR`, code-page
+/// text the client's code page already holds, text decoded or encoded into the
+/// target's encoding, binary as hex, and a vector's text -- straight from the
+/// captured value. Each leaves what the general path leaves by rendering the
+/// whole value to a `String` and copying it from `offset`; `None` sends the
+/// value down that path, and `Err` means a conversion failed before anything
+/// was written.
 ///
 /// Eligibility is checked on every chunk, because `direct_text_target` only
 /// records that the direct path's own copy precondition held.
@@ -1849,6 +1850,31 @@ unsafe fn try_write_converted_captured_chunk(
                 }
             };
             ConvertedChunk::lossless(truncated, rest.len() * 2, buf_elements)
+        }
+        ColumnValues::Vector(vector) => {
+            // ASCII text, which only an ASCII-compatible code page keeps as is.
+            if !wide && !text_output.encoding.is_ascii_compatible() {
+                return None;
+            }
+            // SAFETY: forwards the caller's contract.
+            let (truncated, remaining) = unsafe {
+                if wide {
+                    copy_vector_text_with_nul(
+                        target_value_ptr.cast::<SqlWChar>(),
+                        buf_elements,
+                        vector,
+                        offset,
+                    )
+                } else {
+                    copy_vector_text_with_nul(
+                        target_value_ptr.cast::<u8>(),
+                        buf_elements,
+                        vector,
+                        offset,
+                    )
+                }
+            };
+            ConvertedChunk::lossless(truncated, remaining, buf_elements)
         }
         ColumnValues::String(value) => {
             // SAFETY: forwards the caller's contract.
@@ -4566,19 +4592,100 @@ fn write_money_scaled(out: &mut impl std::fmt::Write, scaled: i64) -> std::fmt::
 
 /// Formats a SQL Server `vector` as a JSON-style array of its float elements.
 fn format_vector(v: &mssql_tds::datatypes::sql_vector::SqlVector) -> String {
+    let mut text = String::new();
+    // Writing into a `String` cannot fail.
+    let _ = write_vector_text(&mut text, v);
+    text
+}
+
+/// The text [`format_vector`] produces, written into `out`.
+fn write_vector_text(
+    out: &mut impl std::fmt::Write,
+    v: &mssql_tds::datatypes::sql_vector::SqlVector,
+) -> std::fmt::Result {
     use mssql_tds::datatypes::sql_vector::VectorData;
     let floats = match &v.data {
         VectorData::Float32(xs) | VectorData::Float16(xs) => xs,
     };
-    let mut s = String::from("[");
+    out.write_char('[')?;
     for (i, f) in floats.iter().enumerate() {
         if i > 0 {
-            s.push(',');
+            out.write_char(',')?;
         }
-        s.push_str(&f.to_string());
+        write!(out, "{f}")?;
     }
-    s.push(']');
-    s
+    out.write_char(']')
+}
+
+/// A [`std::fmt::Write`] sink for ASCII text that counts the characters
+/// written to it and stores those from `skip` up to `end` in `dst`, when
+/// `dst` is not null.
+struct TextWindow<T> {
+    dst: *mut T,
+    skip: usize,
+    end: usize,
+    len: usize,
+}
+
+impl<T: From<u8>> std::fmt::Write for TextWindow<T> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        debug_assert!(s.is_ascii());
+        let start = self.len;
+        self.len = start.saturating_add(s.len());
+        let (from, to) = (start.max(self.skip), self.len.min(self.end));
+        if from < to && !self.dst.is_null() {
+            for (index, &byte) in s.as_bytes()[from - start..to - start].iter().enumerate() {
+                // SAFETY: `skip <= from + index < to <= end`, and whoever built
+                // the window made `dst` writable for `end - skip` elements.
+                unsafe {
+                    self.dst
+                        .add(from - self.skip + index)
+                        .write_unaligned(T::from(byte));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// [`copy_with_nul`] over the [`format_vector`] text of `vector` from its
+/// `skip`-th character, rendered straight into `dst` as `u8` or UTF-16 units
+/// instead of through a `String`. Returns whether the window was truncated
+/// and how many characters followed `skip`.
+///
+/// `f32`'s `Display` writes only ASCII, so each character of the text is one
+/// UTF-16 unit, and one byte in UTF-8 and in every ASCII-compatible client
+/// code page.
+///
+/// # Safety
+/// `dst`, if non-null, must be writable for `buf_len` `T`s.
+pub(crate) unsafe fn copy_vector_text_with_nul<T: Copy + Default + From<u8>>(
+    dst: *mut T,
+    buf_len: usize,
+    vector: &mssql_tds::datatypes::sql_vector::SqlVector,
+    skip: usize,
+) -> (bool, usize) {
+    let payload = buf_len.saturating_sub(1);
+    let mut window = TextWindow {
+        dst,
+        skip,
+        end: skip.saturating_add(payload),
+        len: 0,
+    };
+    // Writing into a `TextWindow` cannot fail.
+    let _ = write_vector_text(&mut window, vector);
+    let remaining = window.len.saturating_sub(skip);
+    if dst.is_null() {
+        return (false, remaining);
+    }
+    if buf_len == 0 {
+        return (remaining != 0, remaining);
+    }
+    let copied = remaining.min(payload);
+    // SAFETY: `copied <= payload < buf_len`; application buffers need not be
+    // aligned.
+    unsafe { dst.add(copied).write_unaligned(T::default()) };
+    (copied < remaining, remaining)
 }
 
 /// Decodes UTF-16LE `xml` bytes without the panicking indexing/unwrap in
@@ -8129,6 +8236,215 @@ mod tests {
                         "{context}"
                     );
                     assert_eq!(buffer[whole.bytes.len()], 0, "{context}");
+                }
+            }
+        }
+    }
+
+    /// The text of a vector with these elements, independently of the
+    /// driver: each element's `f32` `Display` form, comma-separated inside
+    /// brackets.
+    fn vector_text(elements: &[f32]) -> String {
+        let elements: Vec<String> = elements.iter().map(f32::to_string).collect();
+        format!("[{}]", elements.join(","))
+    }
+
+    /// Vectors read as characters, from a captured value or a buffered row,
+    /// chunk by chunk at every buffer size: each call must leave what the ODBC
+    /// contract leaves for the whole value's text, in every client code page,
+    /// and a read into no buffer must still report its length. The text is
+    /// rendered straight into the buffer, except as `SQL_C_CHAR` for the one
+    /// client code page that is not ASCII-compatible.
+    #[test]
+    fn get_data_reads_vectors_in_chunks_as_whole_value_text() {
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+
+        let sizes = [0, 1, 2, 3, 4, 5, 8, 13, 64, 300, 4096].as_slice();
+        let vectors = [
+            (
+                SqlVector::try_from_f32(vec![1.0, -2.5, 3.25]).unwrap(),
+                sizes,
+            ),
+            (
+                SqlVector::try_from_f32(vec![
+                    f32::NAN,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    -0.0,
+                    f32::MAX,
+                    f32::MIN,
+                    f32::MIN_POSITIVE,
+                    f32::from_bits(1),
+                    0.1,
+                ])
+                .unwrap(),
+                sizes,
+            ),
+            (
+                SqlVector::try_from_f16(vec![0.5, -65504.0, 0.25]).unwrap(),
+                sizes,
+            ),
+            (
+                SqlVector::try_from_f32((0..150).map(|i| (i - 75) as f32 * 1.37).collect())
+                    .unwrap(),
+                sizes,
+            ),
+            // The most dimensions, over 16,000 characters: several reads of
+            // the largest buffer.
+            (
+                SqlVector::try_from_f32((0..1998).map(|i| i as f32 / 3.0 - 333.0).collect())
+                    .unwrap(),
+                [300, 4096].as_slice(),
+            ),
+        ];
+        assert_eq!(vector_text(&[1.0, -2.5, 3.25]), "[1,-2.5,3.25]");
+        assert_eq!(
+            vector_text(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0]),
+            "[NaN,inf,-inf,-0]"
+        );
+        let mut code_pages = vec![65001, 1252, 1251, 932];
+        if cfg!(unix) {
+            code_pages.push(12000);
+        }
+        for (vector, buffer_sizes) in &vectors {
+            let text = vector_text(vector.as_f32().unwrap());
+            let value = ColumnValues::Vector(vector.clone());
+            assert_eq!(column_value_to_text(&value).ok(), Some(text.clone()));
+            for &code_page in &code_pages {
+                let client = ClientEncoding::for_code_page(code_page).unwrap();
+                for (target, unit) in [(SQL_C_CHAR, 1), (SQL_C_WCHAR, 2)] {
+                    let output: Vec<u8> = if target == SQL_C_WCHAR {
+                        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+                    } else {
+                        client.encode(&text).unwrap().bytes.into_owned()
+                    };
+                    for &buffer_elements in *buffer_sizes {
+                        let expected =
+                            expected_get_data_calls(&output, unit, buffer_elements, false, &[]);
+                        for columns in [0, 2, 8] {
+                            let h = TestHandles::with_env_dbc_stmt();
+                            client_code_page(&h, code_page, false);
+                            if columns > 0 {
+                                let mut row = vec![ColumnValues::Int(0); columns];
+                                row[0] = value.clone();
+                                stmt_with_buffered_values(&h, row);
+                            } else {
+                                stmt_with_captured(&h, value.clone());
+                            }
+                            let actual =
+                                get_data_calls(&h, target, buffer_elements, expected.len());
+                            assert_eq!(
+                                actual, expected,
+                                "{text:.40} as {target} into {buffer_elements} on {code_page}, {columns} columns"
+                            );
+                        }
+                    }
+                    // Without a buffer, the read reports the length and
+                    // delivers the column.
+                    let h = TestHandles::with_env_dbc_stmt();
+                    client_code_page(&h, code_page, false);
+                    stmt_with_captured(&h, value.clone());
+                    let mut indicator: SqlLen = -99;
+                    let mut read = || unsafe {
+                        sql_get_data(h.stmt, 1, target, std::ptr::null_mut(), 64, &mut indicator)
+                    };
+                    assert_eq!(read(), SQL_SUCCESS, "{text:.40} as {target} on {code_page}");
+                    assert_eq!(read(), SQL_NO_DATA, "{text:.40} as {target} on {code_page}");
+                    assert_eq!(indicator, output.len() as SqlLen);
+                }
+            }
+        }
+    }
+
+    /// A vector read as characters, captured or buffered, renders its text
+    /// into the application buffer without a `String` in between.
+    #[test]
+    #[cfg_attr(miri, ignore = "the counting allocator is not installed under Miri")]
+    fn get_data_vector_reads_do_not_allocate() {
+        use crate::test_support::count_allocations;
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+
+        let elements: Vec<f32> = (0..64).map(|i| i as f32 * -0.75).collect();
+        let text = vector_text(&elements);
+        let value = ColumnValues::Vector(SqlVector::try_from_f32(elements).unwrap());
+        for (code_page, target, unit) in [
+            (65001, SQL_C_CHAR, 1),
+            (1252, SQL_C_CHAR, 1),
+            (932, SQL_C_CHAR, 1),
+            (1252, SQL_C_WCHAR, 2),
+        ] {
+            for columns in [0, 2] {
+                let h = TestHandles::with_env_dbc_stmt();
+                client_code_page(&h, code_page, false);
+                if columns > 0 {
+                    let mut row = vec![ColumnValues::Int(0); columns];
+                    row[0] = value.clone();
+                    stmt_with_buffered_values(&h, row);
+                } else {
+                    stmt_with_captured(&h, value.clone());
+                }
+                let mut buffer = vec![0xAA_u8; 4096];
+                let mut indicator: SqlLen = 0;
+                let (rc, allocations) = count_allocations(|| unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        target,
+                        buffer.as_mut_ptr().cast(),
+                        4096,
+                        &mut indicator,
+                    )
+                });
+                let context = format!("{target} on {code_page}, {columns} columns");
+                assert_eq!(rc, SQL_SUCCESS, "{context}");
+                assert_eq!(allocations, 0, "{context}");
+                assert_eq!(indicator, (text.len() * unit) as SqlLen, "{context}");
+            }
+        }
+    }
+
+    mod memory_safety {
+        use super::*;
+        use crate::test_support::AlignedBuffer;
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+
+        /// A vector's text window lands inside the declared capacity of an
+        /// unaligned buffer, wide or narrow, from any offset, and nothing is
+        /// written past its terminator.
+        #[test]
+        fn vector_text_window_stays_inside_an_unaligned_buffer() {
+            let vector = SqlVector::try_from_f32(vec![1.5, -2.0]).unwrap();
+            let text = "[1.5,-2]";
+            for skip in 0..=text.len() + 1 {
+                let rest = text.get(skip..).unwrap_or_default();
+                for capacity in 0..=text.len() + 1 {
+                    let copied = rest.len().min(capacity.saturating_sub(1));
+                    let mut wide = AlignedBuffer([0xA5_u8; 21]);
+                    let mut narrow = AlignedBuffer([0xA5_u8; 11]);
+                    let (wide_dst, narrow_dst) = (
+                        wide.0.as_mut_ptr().wrapping_add(1).cast::<u16>(),
+                        narrow.0.as_mut_ptr().wrapping_add(1),
+                    );
+                    assert!(!wide_dst.is_aligned());
+                    // Both destinations have room for `capacity` elements.
+                    let delivered = unsafe {
+                        [
+                            copy_vector_text_with_nul(wide_dst, capacity, &vector, skip),
+                            copy_vector_text_with_nul(narrow_dst, capacity, &vector, skip),
+                        ]
+                    };
+                    assert_eq!(delivered, [(copied < rest.len(), rest.len()); 2]);
+                    let mut expected_wide = [0xA5_u8; 21];
+                    let mut expected_narrow = [0xA5_u8; 11];
+                    if capacity > 0 {
+                        for (i, byte) in rest.bytes().take(copied).chain([0]).enumerate() {
+                            expected_wide[1 + i * 2..3 + i * 2]
+                                .copy_from_slice(&u16::from(byte).to_ne_bytes());
+                            expected_narrow[1 + i] = byte;
+                        }
+                    }
+                    assert_eq!(wide.0, expected_wide, "from {skip} into {capacity}");
+                    assert_eq!(narrow.0, expected_narrow, "from {skip} into {capacity}");
                 }
             }
         }

@@ -3372,6 +3372,21 @@ unsafe fn deliver_bound(
         };
     }
 
+    if let ColumnValues::Vector(vector) = value
+        && (binding.target_type == SQL_C_WCHAR || text_output.encoding.is_ascii_compatible())
+    {
+        return unsafe {
+            write_vector_slot(
+                slot,
+                stride,
+                indicator,
+                octet_length,
+                binding.target_type,
+                vector,
+            )
+        };
+    }
+
     let mut short_text = StackText::new();
     let rendered;
     let text = match render_short_text(value, &mut short_text) {
@@ -3579,6 +3594,48 @@ unsafe fn write_hex_slot(
         unsafe { copy_hex_with_nul(slot.cast::<SqlWChar>(), buf_elements, bytes) }
     } else {
         unsafe { copy_hex_with_nul(slot, buf_elements, bytes) }
+    };
+    if truncated || (slot.is_null() && chars != 0) {
+        RowOutcome::Info(RowIssue::StringTruncated)
+    } else {
+        RowOutcome::Success
+    }
+}
+
+/// Writes a vector's text into a `SQL_C_CHAR` or `SQL_C_WCHAR` slot straight
+/// from its elements instead of rendering it to a `String`. The text is
+/// ASCII, so its narrow form is the same in every ASCII-compatible client
+/// code page.
+///
+/// # Safety
+/// `slot` must be null or writable for `stride` bytes; `indicator` and
+/// `octet_length` must each be null or writable for one `SqlLen`.
+unsafe fn write_vector_slot(
+    slot: *mut u8,
+    stride: usize,
+    indicator: *mut SqlLen,
+    octet_length: *mut SqlLen,
+    target_type: SqlSmallInt,
+    vector: &SqlVector,
+) -> RowOutcome {
+    use crate::api::get_data::copy_vector_text_with_nul;
+
+    unsafe { clear_stale_null_indicator(indicator, octet_length) };
+    let buf_elements = char_buf_elements(target_type, stride);
+    let wide = target_type == SQL_C_WCHAR;
+    let (truncated, chars) = unsafe {
+        if wide {
+            copy_vector_text_with_nul(slot.cast::<SqlWChar>(), buf_elements, vector, 0)
+        } else {
+            copy_vector_text_with_nul(slot, buf_elements, vector, 0)
+        }
+    };
+    let octets = if wide { chars.saturating_mul(2) } else { chars };
+    unsafe {
+        write_if_some(
+            octet_length,
+            SqlLen::try_from(octets).unwrap_or(SqlLen::MAX),
+        )
     };
     if truncated || (slot.is_null() && chars != 0) {
         RowOutcome::Info(RowIssue::StringTruncated)
@@ -9141,6 +9198,137 @@ mod tests {
                     expected,
                     "materialized as {target} into {capacity}"
                 );
+            }
+        }
+    }
+
+    /// Vectors bound as character data are rendered straight into the slot,
+    /// through the row writer or from a materialized value. Every byte, length
+    /// and outcome must be what copying the vector's text leaves, narrow or
+    /// wide, at every slot size and client code page, and a binding without a
+    /// data buffer must still get the length -- except as `SQL_C_CHAR` for the
+    /// client code page that is not ASCII-compatible, which must leave what
+    /// the same text bound as a string leaves.
+    #[test]
+    fn bound_vectors_match_their_text() {
+        let vectors = [
+            SqlVector::try_from_f32(vec![1.0, -2.5, 3.25]).unwrap(),
+            SqlVector::try_from_f32(vec![
+                f32::NAN,
+                f32::NEG_INFINITY,
+                -0.0,
+                f32::MIN,
+                f32::from_bits(1),
+            ])
+            .unwrap(),
+            SqlVector::try_from_f16(vec![0.5, -65504.0]).unwrap(),
+        ];
+        let mut code_pages = vec![65001, 1252, 1251, 932];
+        if cfg!(unix) {
+            code_pages.push(12000);
+        }
+        for vector in &vectors {
+            let elements: Vec<String> = vector
+                .as_f32()
+                .unwrap()
+                .iter()
+                .map(f32::to_string)
+                .collect();
+            let text = format!("[{}]", elements.join(","));
+            let value = ColumnValues::Vector(vector.clone());
+            let as_string = ColumnValues::String(SqlString::new(
+                text.clone().into_bytes(),
+                EncodingType::Utf8,
+            ));
+            for &code_page in &code_pages {
+                let text_output = client_output(code_page, false);
+                for target in [SQL_C_CHAR, SQL_C_WCHAR] {
+                    let unit = if target == SQL_C_WCHAR { 2 } else { 1 };
+                    for capacity in 0..=text.len() + 2 {
+                        let buffer_length = capacity * unit;
+                        let context = format!("{text} as {target} into {capacity} on {code_page}");
+                        let written = deliver_into(target, buffer_length, |b| {
+                            let bindings = [b];
+                            let mut writer =
+                                BoundRowWriter::new(&bindings, ROW, OFFSET, text_output);
+                            writer.write_vector(0, vector.clone());
+                            writer.outcome
+                        });
+                        let materialized = deliver_into(target, buffer_length, |b| unsafe {
+                            deliver_bound(&b, ROW, OFFSET, &value, text_output)
+                        });
+                        assert_eq!(written, materialized, "{context}");
+                        let expected = if target == SQL_C_WCHAR
+                            || text_output.encoding.is_ascii_compatible()
+                        {
+                            expected_text_delivery(target, buffer_length, capacity, &text)
+                        } else {
+                            deliver_into(target, buffer_length, |b| unsafe {
+                                deliver_bound(&b, ROW, OFFSET, &as_string, text_output)
+                            })
+                        };
+                        assert_eq!(written, expected, "{context}");
+                    }
+                    let length_only = |value: &ColumnValues| {
+                        let (mut indicator, mut length) = (-99, -99);
+                        let bound = ColumnBinding {
+                            octet_length_ptr: &mut length,
+                            ..binding(1, target, ptr::null_mut(), 64, &mut indicator)
+                        };
+                        let outcome = unsafe { deliver_bound(&bound, 0, 0, value, text_output) };
+                        (outcome, indicator, length)
+                    };
+                    let expected =
+                        if target == SQL_C_WCHAR || text_output.encoding.is_ascii_compatible() {
+                            (
+                                RowOutcome::Info(RowIssue::StringTruncated),
+                                0,
+                                (text.len() * unit) as SqlLen,
+                            )
+                        } else {
+                            length_only(&as_string)
+                        };
+                    assert_eq!(
+                        length_only(&value),
+                        expected,
+                        "{text} as {target} without a buffer on {code_page}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Bound vector text goes straight into the slot, so delivering a row's
+    /// vector stays off the heap, whole or truncated.
+    #[test]
+    #[cfg_attr(miri, ignore = "the counting allocator is not installed under Miri")]
+    fn bound_vector_text_does_not_allocate() {
+        let elements: Vec<f32> = (0..64).map(|i| i as f32 * -0.75).collect();
+        for (target, text_output) in [
+            (SQL_C_CHAR, TextOutput::UTF8),
+            (SQL_C_CHAR, client_output(1252, true)),
+            (SQL_C_CHAR, client_output(932, false)),
+            (SQL_C_WCHAR, client_output(1252, false)),
+        ] {
+            for (buffer_length, outcome) in [
+                (16, RowOutcome::Info(RowIssue::StringTruncated)),
+                (4096, RowOutcome::Success),
+            ] {
+                let mut buf = vec![0_u8; buffer_length];
+                let mut indicator: SqlLen = 0;
+                let bindings = [binding(
+                    1,
+                    target,
+                    buf.as_mut_ptr().cast(),
+                    buffer_length as SqlLen,
+                    &mut indicator,
+                )];
+                let mut writer = BoundRowWriter::new(&bindings, 0, 0, text_output);
+                let vector = SqlVector::try_from_f32(elements.clone()).unwrap();
+                let ((), allocations) = count_allocations(|| writer.write_vector(0, vector));
+                let context = format!("{target} in {buffer_length}, {text_output:?}");
+                assert_eq!(allocations, 0, "{context}");
+                assert_eq!(writer.outcome, outcome, "{context}");
             }
         }
     }
