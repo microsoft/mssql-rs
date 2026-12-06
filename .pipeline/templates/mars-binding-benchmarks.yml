@@ -27,15 +27,15 @@ jobs:
           buildTarget: Linux
       - bash: |
           set -euo pipefail
+          cargo fetch
           python3 -m venv "$AGENT_TEMPDIRECTORY/mars-bindings"
           source "$AGENT_TEMPDIRECTORY/mars-bindings/bin/activate"
           python -m pip install 'maturin>=1.4,<2' pytest pytest-asyncio python-dotenv
-          (cd mssql-py-core && maturin develop --release --locked)
+          (cd mssql-py-core && maturin develop --release)
           export PATH="$HOME/.local/share/fnm:$PATH"
           eval "$(fnm env --shell bash)"
           fnm use 20
           (cd mssql-js && yarn install --immutable && yarn build && yarn buildapi)
-          cargo fetch --locked
         displayName: Build release binding benchmarks
       - bash: |
           set -euo pipefail
