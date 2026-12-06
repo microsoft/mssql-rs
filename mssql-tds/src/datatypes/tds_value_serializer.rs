@@ -182,6 +182,19 @@ impl TdsValueSerializer {
         Self::serialize_value_inner(writer, value, ctx, narrow_string_byte_limit, true).await
     }
 
+    pub(crate) fn validate_narrow_sql_string(
+        value: &SqlString,
+        collation: Option<SqlCollation>,
+        maximum: Option<usize>,
+    ) -> TdsResult<()> {
+        let Some(maximum) = maximum else {
+            return Ok(());
+        };
+        Self::narrow_sql_string_bytes(value, collation, Some(maximum))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn validate_narrow_string_length(
         value: &ColumnValues,
         ctx: &TdsTypeContext,
@@ -190,18 +203,13 @@ impl TdsValueSerializer {
         if !matches!(ctx.tds_type, VARCHAR | CHAR | TEXT) {
             return Ok(());
         }
-
-        let narrow_string_byte_limit = match value {
-            ColumnValues::String(value) => {
-                Self::effective_narrow_string_byte_limit(value, narrow_string_byte_limit)
-            }
-            _ => narrow_string_byte_limit,
-        };
-        let Some(maximum) = Self::narrow_string_maximum(ctx, narrow_string_byte_limit) else {
+        let ColumnValues::String(value) = value else {
             return Ok(());
         };
-        Self::narrow_string_bytes(value, ctx, Some(maximum))?;
-        Ok(())
+        let narrow_string_byte_limit =
+            Self::effective_narrow_string_byte_limit(value, narrow_string_byte_limit);
+        let maximum = Self::narrow_string_maximum(ctx, narrow_string_byte_limit);
+        Self::validate_narrow_sql_string(value, ctx.collation, maximum)
     }
 
     pub(crate) fn narrow_string_bytes<'a>(
@@ -219,21 +227,39 @@ impl TdsValueSerializer {
         let narrow_string_byte_limit =
             Self::effective_narrow_string_byte_limit(value, narrow_string_byte_limit);
         let maximum = Self::narrow_string_maximum(ctx, narrow_string_byte_limit);
+        Self::narrow_sql_string_bytes(value, ctx.collation, maximum).map(Some)
+    }
+
+    fn narrow_sql_string_bytes<'a>(
+        value: &'a SqlString,
+        collation: Option<SqlCollation>,
+        maximum: Option<usize>,
+    ) -> TdsResult<(Cow<'a, [u8]>, bool)> {
         if let Some(bytes) = value.as_raw_wire_bytes() {
             let bytes = match maximum {
                 Some(maximum) => Self::fit_narrow_bytes(bytes, maximum)?,
                 None => bytes,
             };
-            return Ok(Some((Cow::Borrowed(bytes), false)));
+            return Ok((Cow::Borrowed(bytes), false));
+        }
+
+        // ASCII encodes to itself in every narrow encoding
+        // `encode_narrow_for_wire` can resolve to, matching `SqlType::rpc_inline`.
+        if matches!(value.encoding_type(), EncodingType::Utf8) && value.bytes.is_ascii() {
+            let bytes = match maximum {
+                Some(maximum) => Self::fit_narrow_bytes(&value.bytes, maximum)?,
+                None => &value.bytes,
+            };
+            return Ok((Cow::Borrowed(bytes), false));
         }
 
         let text = value.to_utf8_string();
-        let mut encoded = Self::encode_narrow_for_wire(&text, ctx.collation);
+        let mut encoded = Self::encode_narrow_for_wire(&text, collation);
         if let Some(maximum) = maximum {
             let fitted_len = Self::fit_narrow_bytes(&encoded.bytes, maximum)?.len();
             encoded.bytes.truncate(fitted_len);
         }
-        Ok(Some((Cow::Owned(encoded.bytes), encoded.had_loss)))
+        Ok((Cow::Owned(encoded.bytes), encoded.had_loss))
     }
 
     /// Shared by the async string serializer and the batched RPC fast path so

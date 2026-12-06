@@ -1481,18 +1481,51 @@ impl SqlType {
             SqlType::Vector(vector, dimensions, base_type) => {
                 Self::validate_vector(vector.as_ref(), *dimensions, *base_type)
             }
-            SqlType::Char(_, _)
-            | SqlType::Varchar(_, _)
-            | SqlType::VarcharMax(_)
-            | SqlType::Text(_) => {
-                let (value, ctx) = self.to_column_value_and_context(db_collation);
-                TdsValueSerializer::validate_narrow_string_length(
-                    &value,
-                    &ctx,
+            SqlType::Char(Some(value), length) => {
+                let col_max = if *length > VAR_TDS_MAX_LENGTH {
+                    usize::from(MAX_U16_LENGTH)
+                } else {
+                    usize::from(*length)
+                };
+                let maximum = match narrow_string_byte_limit {
+                    Some(limit) => limit.min(col_max),
+                    None => col_max,
+                };
+                TdsValueSerializer::validate_narrow_sql_string(
+                    value,
+                    Some(*db_collation),
+                    Some(maximum),
+                )
+            }
+            SqlType::Varchar(Some(value), length) => {
+                let maximum = if *length > VAR_TDS_MAX_LENGTH {
+                    narrow_string_byte_limit
+                } else {
+                    let col_max = usize::from(*length);
+                    Some(match narrow_string_byte_limit {
+                        Some(limit) => limit.min(col_max),
+                        None => col_max,
+                    })
+                };
+                TdsValueSerializer::validate_narrow_sql_string(value, Some(*db_collation), maximum)
+            }
+            SqlType::VarcharMax(Some(value)) => TdsValueSerializer::validate_narrow_sql_string(
+                value,
+                Some(*db_collation),
+                narrow_string_byte_limit,
+            ),
+            SqlType::Text(Some(value)) => {
+                TdsValueSerializer::validate_narrow_sql_string(
+                    value,
+                    Some(*db_collation),
                     narrow_string_byte_limit,
                 )?;
                 self.validate_legacy_lob_length(db_collation, narrow_string_byte_limit)
             }
+            SqlType::Char(None, _)
+            | SqlType::Varchar(None, _)
+            | SqlType::VarcharMax(None)
+            | SqlType::Text(None) => Ok(()),
             _ => Ok(()),
         }
     }
@@ -3101,5 +3134,106 @@ mod coverage_tests {
         let val = SqlString::from_utf8_string("hello".to_string());
         let (cv, _) = SqlType::NChar(Some(val.clone()), 50).to_column_value_and_context(col);
         assert_eq!(cv, ColumnValues::String(val));
+    }
+
+    #[test]
+    fn validate_for_send_narrow_strings_enforce_limits_for_ascii_and_non_ascii() {
+        use crate::datatypes::sql_string::{EncodingType, SqlString};
+
+        let utf8 = |s: &str| SqlString::new(s.as_bytes().to_vec(), EncodingType::Utf8);
+        let utf8_col = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0x0409,
+            col_flags: 0x40,
+            sort_id: 0,
+        };
+        assert!(utf8_col.utf8());
+        let cp1252_col = default_collation();
+
+        // ASCII UTF-8 fast path: fits, trailing-space fits, over-length rejects.
+        assert!(
+            SqlType::Varchar(Some(utf8("abc")), 3)
+                .validate_for_send(&cp1252_col, None)
+                .is_ok()
+        );
+        assert!(
+            SqlType::Varchar(Some(utf8("abc  ")), 3)
+                .validate_for_send(&cp1252_col, None)
+                .is_ok()
+        );
+        assert!(matches!(
+            SqlType::Varchar(Some(utf8("abcd")), 3).validate_for_send(&cp1252_col, None),
+            Err(Error::EncodedValueTooLong {
+                actual: 4,
+                maximum: 3
+            })
+        ));
+
+        // Explicit column or value byte limit tighter than declared length.
+        assert!(matches!(
+            SqlType::Varchar(Some(utf8("abc")), 10).validate_for_send(&cp1252_col, Some(2)),
+            Err(Error::EncodedValueTooLong {
+                actual: 3,
+                maximum: 2
+            })
+        ));
+        let mut limited = utf8("abc");
+        limited.set_narrow_string_byte_limit(2);
+        assert!(matches!(
+            SqlType::Varchar(Some(limited), 10).validate_for_send(&cp1252_col, None),
+            Err(Error::EncodedValueTooLong {
+                actual: 3,
+                maximum: 2
+            })
+        ));
+
+        // Non-ASCII UTF-8: 2-byte UTF-8 under UTF-8 collation exceeds 3-byte limit.
+        assert!(matches!(
+            SqlType::Varchar(Some(utf8("éé")), 3).validate_for_send(&utf8_col, None),
+            Err(Error::EncodedValueTooLong {
+                actual: 4,
+                maximum: 3
+            })
+        ));
+        // Same value fits under CP1252 (2 bytes <= 3).
+        assert!(
+            SqlType::Varchar(Some(utf8("éé")), 3)
+                .validate_for_send(&cp1252_col, None)
+                .is_ok()
+        );
+
+        // Unbounded VarcharMax / Varchar(>8000) / Text accept without byte limit,
+        // and enforce an explicit narrow_string_byte_limit when present.
+        assert!(
+            SqlType::VarcharMax(Some(utf8("éé")))
+                .validate_for_send(&utf8_col, None)
+                .is_ok()
+        );
+        assert!(matches!(
+            SqlType::VarcharMax(Some(utf8("abcd"))).validate_for_send(&utf8_col, Some(3)),
+            Err(Error::EncodedValueTooLong {
+                actual: 4,
+                maximum: 3
+            })
+        ));
+        assert!(matches!(
+            SqlType::Text(Some(utf8("abcd"))).validate_for_send(&cp1252_col, Some(3)),
+            Err(Error::EncodedValueTooLong {
+                actual: 4,
+                maximum: 3
+            })
+        ));
+        assert!(matches!(
+            SqlType::Char(Some(utf8("abcd")), 3).validate_for_send(&cp1252_col, None),
+            Err(Error::EncodedValueTooLong {
+                actual: 4,
+                maximum: 3
+            })
+        ));
+        assert!(
+            SqlType::Varchar(None, 3)
+                .validate_for_send(&cp1252_col, Some(0))
+                .is_ok()
+        );
     }
 }

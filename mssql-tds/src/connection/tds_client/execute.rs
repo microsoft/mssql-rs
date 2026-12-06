@@ -411,16 +411,22 @@ impl TdsClient {
                 }
                 let handle_parameter =
                     RpcParameter::new(None, StatusFlags::NONE, SqlType::Int(Some(handle)));
-                positional_params.insert(0, handle_parameter);
-                let rpc = SqlRpc::new_batch_command(
-                    RpcType::ProcId(RpcProcs::Execute),
-                    Some(positional_params),
-                    None,
+                if !SqlRpc::try_write_sp_execute_batch_within_packet(
+                    &handle_parameter,
+                    &positional_params,
                     &database_collation,
-                    &self.execution_context,
+                    &mut packet_writer,
                     first,
-                );
-                if !rpc.try_write_batch_command_within_packet(&mut packet_writer, first)? {
+                ) {
+                    positional_params.insert(0, handle_parameter);
+                    let rpc = SqlRpc::new_batch_command(
+                        RpcType::ProcId(RpcProcs::Execute),
+                        Some(positional_params),
+                        None,
+                        &database_collation,
+                        &self.execution_context,
+                        first,
+                    );
                     rpc.serialize_batch_command(&mut packet_writer, first)
                         .await?;
                 }
