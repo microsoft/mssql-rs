@@ -201,6 +201,19 @@ def test_rust_coverage_publishes_only_cobertura():
         assert "--cobertura" in content, path
 
 
+def test_container_coverage_merges_profraw_instead_of_one_file_per_process():
+    script = (_ROOT / ".pipeline" / "scripts" / "containerized-test.sh").read_text(
+        encoding="utf-8"
+    )
+    match = re.search(r"^export LLVM_PROFILE_FILE_NAME='([^']+)'$", script, re.MULTILINE)
+    assert match, "per-process .profraw files exhaust the Linux agent disk"
+    name = match.group(1)
+    assert "%p" not in name
+    assert re.search(r"%[1-9]m", name)
+    assert name.endswith(".profraw")
+    assert match.start() < script.index("cargo llvm-cov nextest")
+
+
 @pytest.mark.skipif(_BASH is None, reason="needs Bash")
 @pytest.mark.parametrize("fetch_exit", [0, 1])
 def test_container_tests_fetch_locked_dependencies_before_frozen_run(tmp_path, fetch_exit):
