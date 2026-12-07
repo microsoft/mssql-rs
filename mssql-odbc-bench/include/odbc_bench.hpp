@@ -291,10 +291,11 @@ private:
 struct ServerCpu {
     /// Used by the workers of its schedulers, to the millisecond.
     double worker_seconds = 0;
-    /// Used by every thread of its process, in user and kernel mode. It includes
-    /// the socket I/O the schedulers do not count, but advances in clock ticks
-    /// (15.6 ms on Windows), so it describes only samples far longer than that.
-    double process_seconds = 0;
+    /// Used by every thread of its process, in user and kernel mode, when SQL
+    /// Server reports it. It includes the socket I/O the schedulers do not count,
+    /// but advances in clock ticks (15.6 ms on Windows), so it describes only
+    /// samples far longer than that.
+    std::optional<double> process_seconds;
 };
 
 /// SQL Server's CPU, read before and after each sample from a second connection

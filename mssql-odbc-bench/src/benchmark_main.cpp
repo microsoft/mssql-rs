@@ -67,8 +67,10 @@ void measure(benchmark::State& state, ServerCpuProbe& probe, Sample&& sample) {
     set_counters(state, metrics);
     if (cpu_before && cpu_after) {
         state.counters["server_cpu_seconds"] = cpu_after->worker_seconds - cpu_before->worker_seconds;
-        state.counters["server_process_cpu_seconds"] =
-            cpu_after->process_seconds - cpu_before->process_seconds;
+        if (cpu_before->process_seconds && cpu_after->process_seconds) {
+            state.counters["server_process_cpu_seconds"] =
+                *cpu_after->process_seconds - *cpu_before->process_seconds;
+        }
     }
 }
 

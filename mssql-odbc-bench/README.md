@@ -466,7 +466,8 @@ outside the timed region. They count all of SQL Server, so they
 describe the benchmark only on a server nothing else uses, as on the perf
 hosts. They need `VIEW SERVER STATE` and SQL Server 2016 or later; without
 them, or after a failed read, the counters are absent and a message on stderr
-says why. The counters are evidence for the
+says why. `server_process_cpu_seconds` is also absent where SQL Server reports
+no process CPU. The counters are evidence for the
 [MARS gate policy](perf-lab/mars-gate-policy.md), not timings.
 
 Preflight checks all indicators, row identity/coverage, an order-independent

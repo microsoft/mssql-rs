@@ -1337,10 +1337,13 @@ ServerCpuProbe::ServerCpuProbe(const Config& config) {
         }
         monitor_ = std::make_unique<OdbcSession>(monitor_config);
         const auto milliseconds = query_bigints<2>(monitor_->admin_statement(), kServerCpuQuery);
-        if (!milliseconds || (*milliseconds)[0] <= 0 || (*milliseconds)[1] <= 0) {
+        if (!milliseconds || (*milliseconds)[0] <= 0) {
             throw std::runtime_error(
-                "sys.dm_os_schedulers or sys.dm_os_sys_info reports no CPU; SQL Server 2016 or "
-                "later is required");
+                "sys.dm_os_schedulers reports no CPU; SQL Server 2016 or later is required");
+        }
+        if ((*milliseconds)[1] <= 0) {
+            std::cerr << "server_process_cpu_seconds not measured: sys.dm_os_sys_info reports "
+                         "no SQL Server process CPU\n";
         }
     } catch (const std::exception& error) {
         monitor_.reset();
@@ -1357,8 +1360,12 @@ std::optional<ServerCpu> ServerCpuProbe::read() {
     try {
         if (const auto milliseconds =
                 query_bigints<2>(monitor_->admin_statement(), kServerCpuQuery)) {
-            return ServerCpu{static_cast<double>((*milliseconds)[0]) / 1000.0,
-                             static_cast<double>((*milliseconds)[1]) / 1000.0};
+            ServerCpu cpu;
+            cpu.worker_seconds = static_cast<double>((*milliseconds)[0]) / 1000.0;
+            if ((*milliseconds)[1] > 0) {
+                cpu.process_seconds = static_cast<double>((*milliseconds)[1]) / 1000.0;
+            }
+            return cpu;
         }
     } catch (const std::exception& error) {
         std::cerr << "server_cpu_seconds no longer measured: " << error.what() << '\n';
