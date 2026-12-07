@@ -110,21 +110,7 @@ the Windows Driver Manager rejects null target pointers.
 
 `json_parameter_test` uses the same native-metadata probe for the reference
 driver. A downlevel retail leg is skipped, not counted as native parameter
-parity; the dedicated native comparison rejects that skip.
-
-For private manual validation, queue **GH-CI Build and Test** in the `mssql-rs`
-Azure DevOps project on the desired Rust branch with `nativeJsonParity: true`.
-This runs Windows, Linux x64, and macOS JSON parity against development driver build **196395**
-(`feature/JsonFeature`, commit `f112bcf703ff64cd2e46c9bee606e50289980ea5`),
-using the matching package for the macOS agent architecture. It includes the
-concurrent variants (all modes on Windows; the existing unixODBC exclusion of
-`SharedStmt` on Linux/macOS) and rejects skipped CTest entries. It runs
-native JSON result, catalog, and scalar-parameter/input-streaming scenarios;
-the catalog and parameter GoogleTest cases must also execute without skips.
-It records the Rust revision, reference file version, and `SQL_DRIVER_VER`. The private
-reference binaries are not published; ordinary CI and retail **18.6.2.1**
-comparisons are unchanged. Link this separate run as evidence, not as a
-replacement for required PR validation.
+parity.
 
 `run_e2e.sh` can rerun the same gtest suite against the Microsoft C++ driver
 and print a parity table — useful for spotting behavioral divergence between

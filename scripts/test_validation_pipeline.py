@@ -35,115 +35,18 @@ def load_template(name):
     return yaml.safe_load((_TEMPLATES / name).read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize(
-    "catalog_output,expected_exit",
-    [
-        ("[  PASSED  ] 3 tests.", 0),
-        ("[  PASSED  ] 2 tests.\n[  SKIPPED ] 1 test.", 1),
-        ("[==========] 0 tests from 0 test suites ran.", 1),
-    ],
-)
-@pytest.mark.parametrize("suite", ["catalog", "parameter"])
-def test_native_json_comparison_requires_executed_unskipped_cases(
-    tmp_path, catalog_output, expected_exit, suite
-):
-    script = (_ROOT / ".pipeline" / "scripts" / "run-native-json-parity-unix.sh").read_text(
-        encoding="utf-8"
-    )
-    validator = script.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-    for leg in ("mssql-odbc", "msodbcsql"):
-        root = ET.Element("testsuite")
-        for name in (
-            "json_result_test",
-            "json_result_test_mt",
-            "json_catalog_test",
-            "json_catalog_test_mt",
-            "json_parameter_test",
-            "json_parameter_test_mt",
-        ):
-            case = ET.SubElement(root, "testcase", name=name)
-            # Retain the Unix result suite's existing SharedStmt exclusion.
-            output = "[  PASSED  ] 3 tests."
-            if suite in name:
-                output = catalog_output
-            elif "result" in name:
-                output = "[  PASSED  ] 7 tests.\n[  SKIPPED ] SharedStmt"
-            ET.SubElement(case, "system-out").text = output
-        ET.ElementTree(root).write(tmp_path / f"junit-{leg}.xml", encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, "-c", validator, str(tmp_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == expected_exit, result.stdout + result.stderr
-
-
-@pytest.mark.skipif(shutil.which("pwsh") is None, reason="PowerShell is required")
-@pytest.mark.parametrize(
-    "fault",
-    [None, "missing-entry", "duplicate-entry", "failed-entry", "skipped-entry",
-     "inner-skip", "zero-tests", "missing-summary", "missing-output"],
-)
-def test_windows_json_gate_rejects_incomplete_execution(tmp_path, fault):
-    root = ET.Element("testsuite")
-    for name in (
-        "json_result_test", "json_result_test_mt",
-        "json_catalog_test", "json_catalog_test_mt",
-        "json_parameter_test", "json_parameter_test_mt",
-    ):
-        case = ET.SubElement(root, "testcase", name=name)
-        ET.SubElement(case, "system-out").text = "[  PASSED  ] 3 tests."
-    case = root[-1]
-    if fault == "missing-entry":
-        root.remove(case)
-    elif fault == "duplicate-entry":
-        case.set("name", root[0].get("name"))
-    elif fault in ("failed-entry", "skipped-entry"):
-        ET.SubElement(case, "failure" if fault == "failed-entry" else "skipped")
-    elif fault == "inner-skip":
-        case.find("system-out").text += "\n[  SKIPPED ] 1 test."
-    elif fault == "zero-tests":
-        case.find("system-out").text = "[  PASSED  ] 0 tests."
-    elif fault == "missing-summary":
-        case.find("system-out").text = "[==========] Running 3 tests."
-    elif fault == "missing-output":
-        case.remove(case.find("system-out"))
-    path = tmp_path / "junit.xml"
-    ET.ElementTree(root).write(path, encoding="utf-8")
-    result = subprocess.run(
-        ["pwsh", "-NoProfile", "-File",
-         str(_ROOT / ".pipeline" / "scripts" / "assert-json-test-results.ps1"),
-         "-Path", str(path)],
-        capture_output=True, text=True, timeout=30,
-    )
-    assert (result.returncode == 0) == (fault is None), result.stdout + result.stderr
-
-
-def test_temporary_json_stage_keeps_private_references_out_of_pr_validation():
+def test_shared_validation_has_no_branch_specific_jobs():
     pipeline = yaml.safe_load(
         (_ROOT / ".pipeline" / "validation-pipeline.yml").read_text(encoding="utf-8")
     )
-    stage = next(s for s in pipeline["stages"] if s.get("stage") == "Json_Parameters_PR_Validation")
-    for scope in (
-        "eq(variables['System.TeamProject'], 'public')",
-        "eq(variables['Build.Reason'], 'PullRequest')",
-        "eq(variables['Build.Repository.Name'], 'microsoft/mssql-rs')",
-        "eq(variables['System.PullRequest.PullRequestNumber'], '921')",
-        "eq(variables['System.PullRequest.SourceBranch'], 'dev/parulmahajan/json-native-parameters')",
-    ):
-        assert scope in stage["condition"]
-    job = stage["jobs"][0]
-    assert job["pool"]["name"] == "RUST-PUBLIC-X64-WUS3"
-    assert not any(step.get("task") == "DownloadPipelineArtifact@2" for step in job["steps"])
-    run = next(s for s in job["steps"] if "pwsh" in s)
-    assert "-CompareWithMsodbcsql" not in run["pwsh"]
-    assert "-MsodbcsqlDll" not in run["pwsh"]
-    assert "-FilterTests '^json_(result|catalog|parameter)_test(_mt)?$'" in run["pwsh"]
-    assert "assert-json-test-results.ps1" in run["pwsh"]
-    assert run["env"]["ODBC_E2E_FULL_TEST_OUTPUT"] == "1"
-    assert run["env"]["MSSQL_ODBC_MT_SKIP_MODES"] == "none"
-    assert all("native-json-parity" not in s.get("template", "") for s in job["steps"])
+    assert len(pipeline["stages"]) == 1
+    assert pipeline["stages"][0]["template"] == "templates/validation-stages.yml"
+    fuzz = yaml.safe_load(
+        (_ROOT / ".pipeline" / "fuzz-pipeline.yml").read_text(encoding="utf-8")
+    )
+    assert fuzz["extends"]["template"] == "validation-pipeline.yml"
+    assert fuzz["extends"]["parameters"]["RunFuzz"] is True
+    assert pipeline["stages"][0]["parameters"]["RunFuzz"] == "${{ parameters.RunFuzz }}"
 
 
 @pytest.fixture
@@ -2479,13 +2382,12 @@ def test_non_windows_format_installs_rustfmt_first():
 
 
 def test_macos_builds_set_a_supported_deployment_target():
-    for template in ("build-template.yml", "native-json-parity-unix-template.yml"):
-        steps = load_template(template)["steps"]
-        group = next(step for step in steps if "${{ if eq(parameters.osType, 'MacOS') }}" in step)
-        setup = group["${{ if eq(parameters.osType, 'MacOS') }}"][0]
-        assert setup["displayName"] == "Set macOS deployment target"
-        assert "${MACOSX_DEPLOYMENT_TARGET:-10.15}" in setup["bash"]
-        assert "task.setvariable variable=MACOSX_DEPLOYMENT_TARGET" in setup["bash"]
+    steps = load_template("build-template.yml")["steps"]
+    group = next(step for step in steps if "${{ if eq(parameters.osType, 'MacOS') }}" in step)
+    setup = group["${{ if eq(parameters.osType, 'MacOS') }}"][0]
+    assert setup["displayName"] == "Set macOS deployment target"
+    assert "${MACOSX_DEPLOYMENT_TARGET:-10.15}" in setup["bash"]
+    assert "task.setvariable variable=MACOSX_DEPLOYMENT_TARGET" in setup["bash"]
     odbc = load_template("build-odbc-macos-template.yml")["steps"]
     build = next(step for step in odbc if "cargo build" in step.get("script", ""))
     assert build["script"].index("export MACOSX_DEPLOYMENT_TARGET") < build["script"].index("cargo build")
