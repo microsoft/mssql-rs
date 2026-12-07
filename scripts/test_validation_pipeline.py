@@ -405,6 +405,10 @@ def test_container_pool_validation_receives_sql_and_preserves_unit_results():
         encoding="utf-8"
     )
     assert "set -e\n" in script
+    # mssql-py-core is outside the workspace the build fetched: its crates are
+    # fetched before any offline (--frozen) run.
+    assert "\ncargo fetch\n" in script
+    assert script.index("\ncargo fetch\n") < script.index("nextest --frozen")
     assert "--test pool_sql -E 'test(live_)'" in script
     assert "--run-ignored only --profile pool-sql" in script
     assert script.index("--profile ci") < script.index("--profile pool-sql")
