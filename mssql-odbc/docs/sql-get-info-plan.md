@@ -44,9 +44,12 @@ verified reason:
   [Other SQLGetInfo differences](#other-sqlgetinfo-differences). The rest of
   the range, 1151..1198, returns `HYC00` rather than `HY096`
   (`sqlcinfo.cpp:699-709`). Measured against retail msodbcsql18 18.7.1.1
-  (`SQL_DRIVER_VER=18.07.0001`): 1151..1198 answer `HYC00`; 1150 and 1201 and
-  above answer `HY096`. No in-scope information type falls in 1151..1198, so
-  this driver's `HY096` fallthrough stays.
+  (`SQL_DRIVER_VER=18.07.0001`): 1151..1198 answer `HYC00`; 1150 and
+  1201..1300 answer `HY096`. The source returns `HY096` for the whole gap below
+  the ODBC extended range, 1201 up to `SQL_INFO_EX_FIRST` (10000), from where
+  the extended information types are answered again (`sqlcinfo.cpp:710-713`).
+  No in-scope information type falls in 1151..1198, so this driver's `HY096`
+  fallthrough stays.
 
 AB#49811 swept identifiers 0..220, 1150..1300 and 10000..10050 through
 `SQLGetInfoW` on both drivers, skipping the five handle types the Driver
