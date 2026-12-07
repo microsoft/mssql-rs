@@ -108,6 +108,10 @@ still asserts native metadata and conversions. Such a skip is not native parity
 evidence. Its length probes use non-null, terminator-only text buffers because
 the Windows Driver Manager rejects null target pointers.
 
+`json_parameter_test` uses the same native-metadata probe for the reference
+driver. A downlevel retail leg is skipped, not counted as native parameter
+parity; the dedicated native comparison rejects that skip.
+
 For private manual validation, queue **GH-CI Build and Test** in the `mssql-rs`
 Azure DevOps project on the desired Rust branch with `nativeJsonParity: true`.
 This runs Windows, Linux x64, and macOS JSON parity against development driver build **196395**

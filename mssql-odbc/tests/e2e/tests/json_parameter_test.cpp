@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #ifndef SQL_SS_JSON
@@ -64,7 +65,9 @@ protected:
         SQLTCHAR version[64] = {};
         ASSERT_SQL_OK(SQLGetInfo(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
             SQL_HANDLE_DBC, dbc_);
-        RecordProperty("SQL_DRIVER_VER", ODBCTestUtils::ToNarrow(version));
+        const auto driverVersion = ODBCTestUtils::ToNarrow(version);
+        RecordProperty("SQL_DRIVER_VER", driverVersion);
+        Log("SQL_DRIVER_VER=" + driverVersion);
         SQLRETURN rc = ExecText(stmt_, "CREATE TABLE #json_support_probe (j json)");
         if (!SQL_SUCCEEDED(rc)) {
             SQLCHAR state[6] = {};
@@ -78,6 +81,20 @@ protected:
             FAIL() << "JSON capability probe failed: " << message;
         }
         ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        const char* target = std::getenv("ODBC_TEST_TARGET");
+        if (target && std::strcmp(target, "msodbcsql") == 0) {
+            ASSERT_SQL_OK(ExecText(stmt_, "SELECT CAST(NULL AS json) AS j"),
+                SQL_HANDLE_STMT, stmt_);
+            SQLSMALLINT type = 0;
+            ASSERT_SQL_OK(SQLDescribeCol(stmt_, 1, nullptr, 0, nullptr, &type,
+                nullptr, nullptr, nullptr), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+            if (type != SQL_SS_JSON) {
+                GTEST_SKIP() << "Reference SQL_DRIVER_VER=" << driverVersion
+                    << " exposes JSON as SQL type " << type
+                    << "; native parameter parity needs a JSON-enabled reference build (ADO 50720/50721)";
+            }
+        }
         for (const char* sql : {
             "CREATE PROCEDURE #jv_out @j json OUTPUT AS SET @j = CAST(N'{\"a\":1}' AS json)",
             "CREATE PROCEDURE #jv_null @j json OUTPUT AS SET @j = NULL",
