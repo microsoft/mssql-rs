@@ -77,6 +77,9 @@ UTF-8 to SQL Server. Output lengths count bytes in the selected C encoding;
 outputs become available after all procedure results have been consumed.
 An incomplete terminal code-page character in a bound non-UTF-8 `SQL_C_CHAR`
 input reports `22018` instead of substituting a replacement character.
+Truncated UTF-8 `SQL_C_CHAR` outputs preserve the native driver's byte-oriented
+prefix, which can end inside a character; wide outputs avoid splitting surrogate
+pairs. Both report `01004`.
 
 JSON input data-at-execution supports `SQLParamData`/`SQLPutData`, including
 UTF-8 and UTF-16 characters split across chunks. An unfinished UTF-16 character
@@ -96,8 +99,8 @@ they are never sent with native JSON TVP metadata.
 Unsupported numeric and temporal C-type bindings retain the existing `HYC00`
 conversion policy.
 Selected reference scenarios are ported from msodbcsql `feature/JsonFeature`
-at `88c4dd572852d225448b61173fe56fd59ab22e4c`; they have not yet been measured
-against a JSON-enabled native driver and SQL Server. No retail parity is claimed.
+at `88c4dd572852d225448b61173fe56fd59ab22e4c`. Native comparison requires a
+JSON-enabled reference driver and SQL Server. No retail parity is claimed.
 
 ### Catalog discovery
 
