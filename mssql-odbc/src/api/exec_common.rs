@@ -1135,7 +1135,10 @@ pub(super) fn record_sent_vector_dimensions(
     Ok(client)
 }
 
-fn write_vector_dimensions(stmt: &StmtHandle, dimensions: &[(usize, u16)]) -> Result<(), ()> {
+pub(super) fn write_vector_dimensions(
+    stmt: &StmtHandle,
+    dimensions: &[(usize, u16)],
+) -> Result<(), ()> {
     let ipd = unsafe { handle_from_raw::<DescHandle>(stmt.ipd) };
     let Ok(mut ipd_state) = ipd.inner.lock() else {
         error!("recording vector dimensions: ipd mutex poisoned");

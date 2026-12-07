@@ -951,6 +951,11 @@ fn buffered_dae_binding(binding: &BoundParam, buffer: &[u8], indicator: &mut Sql
     // reject the value as unstaged.
     synthetic.parameter_value_ptr = buffer.as_ptr().cast_mut().cast();
     synthetic.buffer_length = (*indicator).max(0);
+    if *indicator == SQL_NULL_DATA {
+        // A NULL put collected nothing to point at. msodbcsql declares a DAE
+        // vector from `ColumnSize` (`sqlccmd.cpp:7700-7725`), not a struct.
+        synthetic.parameter_value_ptr = std::ptr::null_mut();
+    }
     synthetic.strlen_or_ind_ptr = &raw mut *indicator;
     synthetic.octet_length_ptr = &raw mut *indicator;
     synthetic
@@ -8283,6 +8288,41 @@ mod tests {
                 SqlType::Vector(None, 3, actual_base) if actual_base == base
             ));
             assert_eq!(indicator, SQL_NULL_DATA);
+        }
+    }
+
+    #[test]
+    fn a_null_data_at_execution_vector_is_declared_from_column_size() {
+        use crate::conversion::vector::buffer_size;
+        use mssql_tds::test_client_support::rpc_parameter_declaration;
+        for (c_type, base, declared) in [
+            (SQL_C_SS_VECTOR, 0, "vector(3)"),
+            (SQL_C_BINARY, 1, "vector(3, float16)"),
+        ] {
+            let mut token = [0u8; 4];
+            let mut indicator: SqlLen = SQL_DATA_AT_EXEC;
+            let binding = BoundParam {
+                input_output_type: SQL_PARAM_INPUT,
+                c_type,
+                sql_type: SQL_SS_VECTOR,
+                column_size: buffer_size(3),
+                decimal_digits: base,
+                app_datetime_interval_code: None,
+                sql_datetime_interval_code: None,
+                app_precision: 0,
+                app_scale: 0,
+                parameter_value_ptr: token.as_mut_ptr().cast(),
+                buffer_length: 0,
+                strlen_or_ind_ptr: &raw mut indicator,
+                octet_length_ptr: &raw mut indicator,
+            };
+            let (rpc, _) =
+                buffered_dae_to_rpc("@P1".into(), &binding, None, &[], true, false).unwrap();
+            assert_eq!(
+                rpc_parameter_declaration(&rpc).unwrap(),
+                declared,
+                "{c_type}"
+            );
         }
     }
 

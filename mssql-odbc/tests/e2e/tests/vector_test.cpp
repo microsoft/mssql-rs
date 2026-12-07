@@ -536,14 +536,6 @@ TEST_F(VectorTest, IpdVectorSizeFieldsAliasAndAreValidated) {
     SQLHDESC ipd = SQL_NULL_HDESC;
     ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_IMP_PARAM_DESC, &ipd, 0, nullptr),
                   SQL_HANDLE_STMT, stmt_);
-    std::array<float, 3> input = {1, 2, 3};
-    SQL_SS_VECTOR_STRUCT source = {};
-    source.dimension = 3;
-    source.data.f32 = input.data();
-    SQLLEN size = sizeof(source) + sizeof(input);
-    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SS_VECTOR, SQL_SS_VECTOR,
-                                   size, 0, &source, size, &size),
-                  SQL_HANDLE_STMT, stmt_);
     auto expect_sizes = [&](SQLLEN expected, SQLSMALLINT expected_precision) {
         SQLLEN length = -1;
         SQLLEN octet_length = -1;
@@ -558,21 +550,40 @@ TEST_F(VectorTest, IpdVectorSizeFieldsAliasAndAreValidated) {
         EXPECT_EQ(expected, octet_length);
         EXPECT_EQ(expected_precision, precision);
     };
-    for (SQLSMALLINT field : {SQL_DESC_LENGTH, SQL_DESC_PRECISION, SQL_DESC_OCTET_LENGTH}) {
-        SCOPED_TRACE(field);
-        ASSERT_SQL_OK(SQLSetDescField(ipd, 1, field, reinterpret_cast<SQLPOINTER>(40),
-                                      SQL_IS_INTEGER),
-                      SQL_HANDLE_DESC, ipd);
-        expect_sizes(40, 40);
-        EXPECT_EQ(SQL_ERROR, SQLSetDescField(ipd, 1, field, reinterpret_cast<SQLPOINTER>(15),
-                                             SQL_IS_INTEGER));
-        EXPECT_SQLSTATE(SQL_HANDLE_DESC, ipd, "22027");
-        expect_sizes(40, 40);
-        const SQLLEN largest = 16 + 4 * 1998;
-        EXPECT_EQ(SQL_ERROR, SQLSetDescField(ipd, 1, field,
-                                             reinterpret_cast<SQLPOINTER>(largest),
-                                             SQL_IS_INTEGER));
-        EXPECT_SQLSTATE(SQL_HANDLE_DESC, ipd, "22027");
-        expect_sizes(largest, static_cast<SQLSMALLINT>(largest));
+    auto set = [&](SQLSMALLINT field, SQLLEN value) {
+        return SQLSetDescField(ipd, 1, field, reinterpret_cast<SQLPOINTER>(value),
+                               SQL_IS_INTEGER);
+    };
+    // Only descriptor fields are set, so FLOAT16 needs no v2 session here.
+    for (SQLSMALLINT base : {0, 1}) {
+        SCOPED_TRACE(base);
+        std::array<float, 3> input = {1, 2, 3};
+        SQL_SS_VECTOR_STRUCT source = {};
+        source.dimension = 3;
+        source.type = base;
+        source.data.f32 = input.data();
+        SQLLEN size = sizeof(source) + sizeof(input);
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SS_VECTOR,
+                                       SQL_SS_VECTOR, size, base, &source, size, &size),
+                      SQL_HANDLE_STMT, stmt_);
+        // The limit is on the wire size: FLOAT16 sends two bytes per element.
+        const SQLLEN float32_largest = 16 + 4 * 1998;
+        const SQLLEN largest = 16 + 4 * (base == 1 ? 3996 : 1998);
+        for (SQLSMALLINT field : {SQL_DESC_LENGTH, SQL_DESC_PRECISION, SQL_DESC_OCTET_LENGTH}) {
+            SCOPED_TRACE(field);
+            ASSERT_SQL_OK(set(field, 40), SQL_HANDLE_DESC, ipd);
+            expect_sizes(40, 40);
+            EXPECT_EQ(SQL_ERROR, set(field, 15));
+            EXPECT_SQLSTATE(SQL_HANDLE_DESC, ipd, "22027");
+            expect_sizes(40, 40);
+            if (base == 1) {
+                ASSERT_SQL_OK(set(field, float32_largest), SQL_HANDLE_DESC, ipd);
+                expect_sizes(float32_largest, static_cast<SQLSMALLINT>(float32_largest));
+            }
+            EXPECT_EQ(SQL_ERROR, set(field, largest));
+            EXPECT_SQLSTATE(SQL_HANDLE_DESC, ipd, "22027");
+            expect_sizes(largest, static_cast<SQLSMALLINT>(largest));
+        }
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
     }
 }

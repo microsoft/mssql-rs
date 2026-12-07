@@ -3159,7 +3159,9 @@ mod tests {
     }
 
     /// The vector size cases measured against msodbcsql 18.7 (registry entry 48).
-    fn assert_ipd_vector_size_aliases(h: &TestHandles, record: SqlSmallInt) {
+    /// The limit is on the wire size, so FLOAT16 (two bytes per element on the
+    /// wire) accepts twice the client size FLOAT32 does.
+    fn assert_ipd_vector_size_aliases(h: &TestHandles, record: SqlSmallInt, base: SqlSmallInt) {
         use crate::api::sqlstate::SQLSTATE_22027;
         let set = |field: SqlSmallInt, value: usize| unsafe {
             sql_set_desc_field_w(
@@ -3200,20 +3202,31 @@ mod tests {
             );
             assert_eq!(set(field, 40), SQL_SUCCESS, "{field}");
             assert_eq!(read(), (40, 40, 40), "{field}");
-            assert_eq!(set(field, 16 + 4 * 1998), SQL_ERROR, "{field}");
+            let float32_largest = 16 + 4 * 1998;
+            if base == 1 {
+                assert_eq!(set(field, float32_largest), SQL_SUCCESS, "{field}");
+                assert_eq!(read(), (8008, 8008, 8008), "{field}");
+            }
+            let largest = 16 + 4 * if base == 1 { 3996 } else { 1998 };
+            assert_eq!(set(field, largest), SQL_ERROR, "{field}");
             assert_eq!(last_state(), SQLSTATE_22027);
-            assert_eq!(
-                read(),
-                (8008, 8008, 8008),
-                "{field}: an over-limit write is kept"
+            let expected = (
+                largest as SqlULen,
+                largest as SqlULen,
+                largest as SqlSmallInt,
             );
+            assert_eq!(read(), expected, "{field}: an over-limit write is kept");
             assert_eq!(set(field, 1_000_000), SQL_ERROR, "{field}");
             assert_eq!(read(), (1_000_000, 1_000_000, 16960), "{field}");
             assert_eq!(set(field, 28), SQL_SUCCESS, "{field}");
         }
     }
 
-    fn bind_vector_parameter(h: &TestHandles, number: SqlUSmallInt) -> SqlReturn {
+    fn bind_vector_parameter(
+        h: &TestHandles,
+        number: SqlUSmallInt,
+        base: SqlSmallInt,
+    ) -> SqlReturn {
         use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_PARAM_INPUT};
         unsafe {
             crate::api::SQLBindParameter(
@@ -3223,7 +3236,7 @@ mod tests {
                 SQL_C_SS_VECTOR,
                 SQL_SS_VECTOR,
                 28,
-                0,
+                base,
                 0x1000usize as SqlPointer,
                 28,
                 ptr::null_mut(),
@@ -3233,29 +3246,35 @@ mod tests {
 
     #[test]
     fn ipd_vector_size_aliases_match_msodbcsql() {
-        let h = TestHandles::with_env_dbc_stmt();
-        unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }.publish_vector_version(2);
-        assert_eq!(bind_vector_parameter(&h, 1), SQL_SUCCESS);
-        assert_ipd_vector_size_aliases(&h, 1);
-        let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
-        assert_eq!(ipd.inner.lock().unwrap().records[0].length, 28);
+        for base in [0, 1] {
+            let h = TestHandles::with_env_dbc_stmt();
+            unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }
+                .publish_vector_version(2);
+            assert_eq!(bind_vector_parameter(&h, 1, base), SQL_SUCCESS);
+            assert_ipd_vector_size_aliases(&h, 1, base);
+            let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+            assert_eq!(ipd.inner.lock().unwrap().records[0].length, 28);
+        }
     }
 
     #[test]
     fn focused_ipd_vector_size_aliases_match_msodbcsql() {
-        let h = TestHandles::with_env_dbc_stmt();
-        unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }.publish_vector_version(2);
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        stmt.inner.lock().unwrap().vendor_attrs.store_param_focus(1);
-        assert_eq!(bind_vector_parameter(&h, 1), SQL_SUCCESS);
-        assert_ipd_vector_size_aliases(&h, 1);
-        assert_eq!(
-            stmt.inner.lock().unwrap().tvp_column_bindings[&1][0]
-                .as_ref()
-                .unwrap()
-                .column_size,
-            28
-        );
+        for base in [0, 1] {
+            let h = TestHandles::with_env_dbc_stmt();
+            unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }
+                .publish_vector_version(2);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt.inner.lock().unwrap().vendor_attrs.store_param_focus(1);
+            assert_eq!(bind_vector_parameter(&h, 1, base), SQL_SUCCESS);
+            assert_ipd_vector_size_aliases(&h, 1, base);
+            assert_eq!(
+                stmt.inner.lock().unwrap().tvp_column_bindings[&1][0]
+                    .as_ref()
+                    .unwrap()
+                    .column_size,
+                28
+            );
+        }
     }
 
     #[test]

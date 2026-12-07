@@ -518,6 +518,21 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             query_timeout,
         }) => {
             if active_rows.is_empty() {
+                // Nothing is sent, but msodbcsql still declares the parameters.
+                if super::exec_common::write_vector_dimensions(stmt, &sent_dimensions).is_err() {
+                    if let Ok(mut stmt_state) = stmt.inner.lock() {
+                        stmt_state.prepared = Some(prepared);
+                        stmt_state.pending_unprepare = orphaned;
+                        crate::error::diag::post_sql_error(
+                            &mut stmt_state,
+                            SQLSTATE_HY000,
+                            0,
+                            "Internal error recording parameter descriptors",
+                        );
+                    }
+                    super::exec_common::clear_exec_started(stmt);
+                    return SQL_ERROR;
+                }
                 unsafe {
                     write_params_processed(outputs.params_processed_ptr, outputs.paramset_size);
                 }
@@ -3699,6 +3714,86 @@ mod tests {
         assert!(state.pending_fetch_error.is_none());
     }
 
+    /// msodbcsql still declares the parameters of an all-ignored array, so its
+    /// IPD reports the first set's vector dimension even though nothing runs.
+    #[test]
+    fn all_ignored_vector_array_records_the_declared_dimension() {
+        use crate::api::odbc_types::{
+            SQL_C_SS_VECTOR, SQL_CA_SS_VECTOR_DIMENSION, SQL_SS_VECTOR, SqlSsVectorLayout,
+        };
+        use crate::conversion::vector::buffer_size;
+        use crate::handles::DescHandle;
+        for poison in [false, true] {
+            let h = TestHandles::with_env_dbc_stmt();
+            unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }
+                .publish_vector_version(2);
+            set_prepared(h.stmt, "SELECT ?");
+            let mut values = [1.0f32; 8];
+            let mut headers = [SqlSsVectorLayout {
+                dimensions: 4,
+                base_type: 0,
+                data: values.as_mut_ptr(),
+            }; 2];
+            let mut indicators = [buffer_size(4) as SqlLen; 2];
+            let mut operations = [SQL_PARAM_IGNORE; 2];
+            let rc = unsafe {
+                crate::api::SQLBindParameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_INPUT,
+                    SQL_C_SS_VECTOR,
+                    SQL_SS_VECTOR,
+                    buffer_size(4) as SqlULen,
+                    0,
+                    headers.as_mut_ptr().cast(),
+                    buffer_size(4) as SqlLen,
+                    indicators.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS);
+            set_param_attr(
+                h.stmt,
+                SQL_ATTR_PARAM_OPERATION_PTR,
+                operations.as_mut_ptr() as SqlULen,
+            );
+            set_array_size(h.apd(), 2);
+            let rc = unsafe {
+                crate::api::SQLSetDescFieldW(
+                    h.ipd(),
+                    1,
+                    SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                    9usize as SqlPointer,
+                    0,
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS);
+            let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+            if poison {
+                let _ = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            let _guard = ipd.inner.lock().unwrap();
+                            panic!("poison the IPD");
+                        })
+                        .join()
+                });
+            }
+
+            let rc = unsafe { crate::api::SQLExecute(h.stmt) };
+
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            if poison {
+                assert_eq!(rc, SQL_ERROR);
+                let state = stmt.inner.lock().unwrap();
+                assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY000);
+                assert!(!state.has_state(STMT_STATE_EXEC_STARTED));
+                assert!(state.prepared.is_some(), "the plan stays executable");
+            } else {
+                assert_eq!(rc, SQL_SUCCESS);
+                assert_eq!(ipd.inner.lock().unwrap().records[0].vector_dimension, 4);
+            }
+        }
+    }
     /// Stages four good rows, then invalidates some the way an application can
     /// between validation and execution - the only way a row still fails once
     /// the batch is under way.
