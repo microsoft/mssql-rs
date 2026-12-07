@@ -6210,9 +6210,12 @@ impl Diagnosis {
                     Error::Security(security) if kerberos::SecuritySignal::of(security).is_none()
                 );
                 self.checks.push(check);
+                // With sqlcmd's own driver, `note_driver_credentials` decides:
+                // it knows whether the server answered the driver's login.
                 if let Some(missing) = missing_ticket
                     && unexplained
                     && failed_phase == Some(Stage::Login)
+                    && self.request.driver.is_none()
                 {
                     self.finding_once(Certainty::Confirmed, CheckId::ConnectionAttempt, missing);
                 }
@@ -21286,6 +21289,63 @@ pub(crate) mod tests {
                 report.limitations
             );
         }
+    }
+
+    /// SQL Server answered the driver's ActiveDirectoryIntegrated login, which
+    /// it refused: the driver presented credentials. The evidence login
+    /// failing in its own security package without a code that explains it,
+    /// with a cache that holds no ticket-granting ticket, does not make that
+    /// login one without credentials.
+    #[test]
+    fn a_driver_login_the_server_answered_is_not_said_to_lack_credentials() {
+        struct Unexplained;
+        impl mssql_tds::security::SecurityContextProvider for Unexplained {
+            fn create_context(
+                &self,
+                _config: &mssql_tds::security::IntegratedAuthConfig,
+                _server: &str,
+                _port: u16,
+            ) -> Result<
+                Box<dyn mssql_tds::security::SecurityContext>,
+                mssql_tds::security::SecurityError,
+            > {
+                Err(mssql_tds::security::SecurityError::InternalError(
+                    "unexpected".to_string(),
+                ))
+            }
+        }
+        let server = EntraServer::start();
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'CONTOSO\\alice'.",
+        ));
+        let mut request = server.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
+        request.driver = Some(hook);
+        let report = run_with(request, |diagnosis| {
+            diagnosis.security_context_provider = Some(std::sync::Arc::new(Unexplained));
+            diagnosis.credentials_lookup = Some(cache_lookup(|_| {
+                cache_credentials(kerberos::State::NoTicket, false)
+            }));
+        });
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(
+            (
+                attempt.field("diagnosticClient"),
+                attempt.field("failedPhase")
+            ),
+            (Some("failed"), Some("login")),
+            "{report:#?}"
+        );
+        assert_eq!(attempt.field("ticketGrantingTicket"), Some("absent"));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.text.id == Some("diagnose.finding.kerberos_no_tgt")),
+            "{:#?}",
+            report.findings
+        );
     }
 
     /// The diagnostic client logs an ActiveDirectoryIntegrated login in as the
