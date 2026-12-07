@@ -2,7 +2,8 @@
 // Licensed under the MIT License.
 
 import { codepageByLanguageId, codepageBySortId, Encoding } from './codepages';
-import { tdsToJsTransformers, type TdsToJsTransformer } from './datatypes';
+import { tdsToJsTransformers } from './datatypes';
+import { JsSqlDataTypes } from './datatypes/enums';
 import {
   connect,
   Connection,
@@ -220,14 +221,29 @@ export class SqlJsConnection implements QueryExecutor {
       | string
       | NapiF64,
   ): Row {
-    // The native output parameter pairs the type in metadata with its matching value.
-    const transformer = tdsToJsTransformers[metadata.dataType] as
-      | TdsToJsTransformer<typeof row>
-      | undefined;
-    return {
-      metadata,
-      rowVal: transformer ? transformer(metadata, row) : null,
-    };
+    let jsdatatype = metadata.dataType as unknown as JsSqlDataTypes;
+
+    // Use transformer dictionary if available
+    const transformer = tdsToJsTransformers[jsdatatype];
+    if (transformer) {
+      // TDS metadata identifies the corresponding native row variant.
+      const transform = transformer as (
+        metadata: Metadata,
+        value: typeof row,
+      ) => Row['rowVal'];
+      return {
+        metadata,
+        rowVal: transform(metadata, row),
+      };
+    }
+
+    switch (jsdatatype) {
+      default:
+        return {
+          metadata,
+          rowVal: null,
+        };
+    }
   }
 }
 

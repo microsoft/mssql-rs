@@ -58,8 +58,7 @@ import {
 import { moneyTransformer, smallMoneyTransformer } from '../transformers/money';
 import { fromNapiToJsGuidTransformer } from '../transformers/guid';
 import { floatTransformer } from '../transformers/float';
-import type { Row } from '../connection';
-import type { Metadata } from '../generated';
+import { Encoding } from '../codepages.js';
 import { JsSqlDataTypes } from './enums';
 
 export const TYPES = {
@@ -124,17 +123,32 @@ export const TYPES = {
   },
 };
 
-export interface TdsToJsTransformer<Input = unknown> {
-  (metadata: Metadata, row: Input): Row['rowVal'];
+export type TdsToJsTransformer =
+  | typeof fromNapiToJsDecimalTransformer
+  | typeof fromNapiToJsSmallDateTimeTransformer
+  | typeof fromNapiToJsDateTimeTransformer
+  | typeof fromNapiToJsDateTransformer
+  | typeof fromNapiToJsDatetime2Transformer
+  | typeof fromNapiToJsDateTimeOffsetTransformer
+  | typeof fromNapiToJsTimeTransformer
+  | typeof nCharNVarCharTransformer
+  | typeof varCharTransformer
+  | typeof fromNapiToJsBinaryTransformer
+  | typeof fromNapiToJsBitTransformer
+  | typeof fromNapiToJsIntTransformer
+  | typeof fromNapiToJsBigintTransformer
+  | typeof moneyTransformer
+  | typeof smallMoneyTransformer
+  | typeof fromNapiToJsGuidTransformer
+  | typeof floatTransformer;
+
+export interface JsToTdsTransformer {
+  (row: string | null, encoding?: Encoding): Buffer | null;
 }
 
-export type JsToTdsTransformer = typeof varCharTdsTransformer;
-
-type ReadTransformers = Partial<
-  Record<Metadata['dataType'], TdsToJsTransformer<null>>
->;
-
-const readers = {
+export const tdsToJsTransformers: Partial<
+  Record<JsSqlDataTypes, TdsToJsTransformer>
+> = {
   [JsSqlDataTypes.Decimal]: fromNapiToJsDecimalTransformer,
   [JsSqlDataTypes.Numeric]: fromNapiToJsDecimalTransformer,
   [JsSqlDataTypes.SmallDateTime]: fromNapiToJsSmallDateTimeTransformer,
@@ -163,9 +177,7 @@ const readers = {
   [JsSqlDataTypes.Real]: floatTransformer,
   [JsSqlDataTypes.Float]: floatTransformer,
   [JsSqlDataTypes.FltN]: floatTransformer,
-} satisfies ReadTransformers;
-
-export const tdsToJsTransformers: typeof readers & ReadTransformers = readers;
+};
 
 export const jsToTdstransformers: Partial<
   Record<JsSqlDataTypes, JsToTdsTransformer>

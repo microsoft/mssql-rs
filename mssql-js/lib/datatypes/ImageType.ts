@@ -9,13 +9,15 @@ export class ImageType extends DataType {
   constructor() {
     super(JsSqlDataTypes.Image);
   }
-  validate(_value: bigint | number | string | Date | boolean | null): boolean {
+  validate(value: bigint | number | string | Date | boolean | null): boolean {
+    void value;
     return true;
   }
   transformForNapiWrites(
     value: bigint | number | string | Date | boolean | null,
-    _encoding?: Encoding,
+    encoding?: Encoding,
   ): unknown {
+    void encoding;
     return value;
   }
 }

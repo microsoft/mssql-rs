@@ -11,8 +11,9 @@ export class RealType extends DataType {
   }
   transformForNapiWrites(
     value: bigint | number | string | Date | boolean | null,
-    _encoding?: Encoding,
+    encoding?: Encoding,
   ): unknown {
+    void encoding;
     if (value === null) return null;
     if (typeof value === 'number') {
       const buffer = Buffer.alloc(4);

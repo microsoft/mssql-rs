@@ -35,8 +35,9 @@ export class DecimalType extends DataType {
   }
   transformForNapiWrites(
     value: bigint | number | string | Date | boolean | null,
-    _encoding?: Encoding,
+    encoding?: Encoding,
   ): unknown {
+    void encoding;
     this.validate(value);
     return fromJsToNapiDecimalPartTransformer(
       value as number | null,

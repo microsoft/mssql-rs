@@ -8,7 +8,8 @@ export class BitType extends DataType {
   constructor() {
     super(JsSqlDataTypes.Bit);
   }
-  validate(_value: bigint | number | string | Date | boolean | null): boolean {
+  validate(value: bigint | number | string | Date | boolean | null): boolean {
+    void value;
     throw new Error('BitType does not support validation.');
   }
   transformForNapiWrites(

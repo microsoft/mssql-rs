@@ -20,6 +20,7 @@ use tokio::sync::{Mutex, oneshot};
 
 /// Load test TLS identity from certificate files
 /// Looks for certificates in mssql-tds/tests/test_certificates/ relative to the workspace
+/// Windows requires PKCS#12; PEM identity construction uses OpenSSL on Unix.
 fn load_test_identity() -> Result<native_tls::Identity, Box<dyn std::error::Error>> {
     // Try multiple possible paths for the certificates
     let possible_paths = [
@@ -37,7 +38,7 @@ fn load_test_identity() -> Result<native_tls::Identity, Box<dyn std::error::Erro
         let cert_path = format!("{}/valid_cert.pem", base_path);
         let key_path = format!("{}/key.pem", base_path);
 
-        if Path::new(&cert_path).exists() && Path::new(&key_path).exists() {
+        if cfg!(not(windows)) && Path::new(&cert_path).exists() && Path::new(&key_path).exists() {
             let cert_pem = std::fs::read(&cert_path)?;
             let key_pem = std::fs::read(&key_path)?;
             return mssql_mock_tds::create_test_identity(&cert_pem, &key_pem);
@@ -139,7 +140,7 @@ impl PyMockTdsServer {
             PyRuntimeError::new_err(format!("Failed to create Tokio runtime: {}", e))
         })?;
 
-        let addr = format!("127.0.0.1:{}", port);
+        let addr = format!("127.0.0.1:{}", port); // DevSkim: ignore DS162092 -- Mock servers intentionally bind only to loopback.
 
         // Create the server - FedAuth and user/pass are always supported
         let mut server = runtime
@@ -239,7 +240,7 @@ impl PyMockTdsServer {
     /// Get the server address in SQL Server format (host,port)
     #[getter]
     pub fn sql_address(&self) -> String {
-        format!("127.0.0.1,{}", self.port)
+        format!("127.0.0.1,{}", self.port) // DevSkim: ignore DS162092 -- Return the mock server's loopback endpoint.
     }
 
     /// Get the port the server is listening on

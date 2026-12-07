@@ -15,8 +15,9 @@ export class UniqueIdentifierType extends DataType {
 
   transformForNapiWrites(
     value: bigint | number | string | Date | boolean | null,
-    _encoding?: Encoding,
+    encoding?: Encoding,
   ): unknown {
+    void encoding;
     if (typeof value === 'string' || value === null) return value;
     throw new TypeError('Expected a string for UniqueIdentifier');
   }

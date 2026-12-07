@@ -151,6 +151,10 @@ VM and:
    greater than 5% is confirmed only when it recurs in at least 3 of 4 new
    confirmation pairs by default; the screen does not vote.
 
+Windows images must provide Git or an installed `winget`/Chocolatey package
+manager. The runner can install Git through either manager, but does not bootstrap
+Chocolatey by evaluating downloaded scripts or bypassing execution policy.
+
 The harness is always built from the candidate tree (it does not exist at the
 baseline commit). `SQL_SERVER` and `SQL_PASSWORD` are injected
 by the lab template. The baseline commit is advanced via a pull request that edits

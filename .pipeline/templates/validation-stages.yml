@@ -156,7 +156,7 @@ stages:
       # Packaging and artifact gates must be tested even when PR runs skip them.
       - pwsh: |
           python -m pip install --quiet pytest pyyaml packaging
-          python -m pytest scripts/test_inject_odbc.py scripts/test_verify_python_wheels.py scripts/test_release_pipeline.py scripts/test_validation_pipeline.py scripts/test_macos_deployment_target.py scripts/test_shared_sql_credentials.py scripts/test_repair_glibc_wheels.py scripts/test_bump_released_versions.py scripts/test_bump_mssql_python_release.py scripts/test_python_wheel_install.py scripts/test_coverage_report.py scripts/test_ghcr_parameters.py scripts/test_sync_pipeline.py scripts/test_benchmark_pipeline.py scripts/test_docker_cargo_run.py scripts/test_sql_pool_keys_runner.py -q
+          python -m pytest scripts/test_inject_odbc.py scripts/test_verify_python_wheels.py scripts/test_release_pipeline.py scripts/test_validation_pipeline.py scripts/test_macos_deployment_target.py scripts/test_shared_sql_credentials.py scripts/test_repair_glibc_wheels.py scripts/test_bump_released_versions.py scripts/test_bump_mssql_python_release.py scripts/test_python_wheel_install.py scripts/test_coverage_report.py scripts/test_ghcr_parameters.py scripts/test_sync_pipeline.py scripts/test_benchmark_pipeline.py scripts/test_docker_cargo_run.py scripts/test_sql_pool_keys_runner.py scripts/test_perf_lab_runner.py -q
         displayName: 'Unit test packaging scripts and pipeline configuration'
       - template: build-template.yml
         parameters:
@@ -561,9 +561,8 @@ stages:
           osType: MacOS
           buildType: ${{ parameters.buildType }}
           testFilter: -E 'not (test(connectivity))'
-          # JS build and macOS wheels dominate this job's runtime and nothing in a
-          # PR run consumes their output, so they only run on CI (non-PR) builds.
-          enableJsBuild: ${{ ne(variables['Build.Reason'], 'PullRequest') }}
+          # Git-prepared JS security dependencies need actual macOS qualification.
+          enableJsBuild: true
           enableTests: false
       - ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
         - template: build-python-wheels-template.yml
@@ -1006,6 +1005,48 @@ stages:
         displayName: Install latest supported Python consumer
       - script: python .pipeline/scripts/run-sql-pool-keys.py
         displayName: Verify native and real-parser key contracts
+      - pwsh: ./scripts/generate_mock_tds_server_certs.ps1
+        condition: and(succeeded(), eq(variables['Agent.OS'], 'Windows_NT'))
+        displayName: Generate Windows mock TLS identity
+      - script: bash scripts/generate_mock_tds_server_certs.sh
+        condition: and(succeeded(), ne(variables['Agent.OS'], 'Windows_NT'))
+        displayName: Generate Unix mock TLS identity
+      - pwsh: |
+          $ErrorActionPreference = 'Stop'
+          $venv = Join-Path '$(Agent.TempDirectory)' 'recovery-auth-venv'
+          python -m venv $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = if ($IsWindows) {
+            Join-Path $venv 'Scripts/python.exe'
+          } else {
+            Join-Path $venv 'bin/python'
+          }
+          $env:PYO3_PYTHON = $python
+          if ($IsMacOS) {
+            $env:MACOSX_DEPLOYMENT_TARGET = '10.15'
+            $env:OPENSSL_DIR = & brew --prefix openssl@3
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $python -m pip install 'maturin>=1.0,<2.0' 'pytest>=7.0' 'pytest-asyncio>=0.21.0' 'python-dotenv>=1.0.0' 'azure-identity>=1.25.3' 'aiohttp>=3.12'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $wheels = Join-Path '$(Agent.TempDirectory)' 'recovery-auth-wheels'
+          foreach ($manifest in @('mssql-py-core/Cargo.toml', 'mssql-mock-tds-py/Cargo.toml')) {
+            & $python -m maturin build --manifest-path $manifest --interpreter $python --auditwheel skip --out $wheels
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          foreach ($wheel in Get-ChildItem $wheels -Filter '*.whl') {
+            & $python -m pip install --no-deps $wheel.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $junit = '$(Agent.TempDirectory)/recovery-auth-junit.xml'
+          & $python -m pytest mssql-py-core/tests/test_async_entra_id_token_factory.py mssql-py-core/tests/test_async_entra_id_connect.py mssql-py-core/tests/test_async_entra_builtin_credentials.py mssql-py-core/tests/test_async_entra_recovery.py -q --tb=short -ra --junitxml=$junit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $suites = @(([xml](Get-Content $junit -Raw)).SelectNodes('//testsuite'))
+          $testCount = ($suites | Measure-Object -Property tests -Sum).Sum
+          if ($testCount -lt 1 -or ($suites | Where-Object { [int]$_.skipped -gt 0 })) {
+            throw 'Recovery authentication contracts must execute without skipped tests.'
+          }
+        displayName: Build fresh extensions and verify Python recovery authentication
       - task: PublishTestResults@2
         condition: succeededOrFailed()
         inputs:
@@ -1015,6 +1056,15 @@ stages:
           failTaskOnFailedTests: true
           failTaskOnMissingResultsFile: true
         displayName: Publish key-contract test results
+      - task: PublishTestResults@2
+        condition: succeededOrFailed()
+        inputs:
+          testResultsFormat: JUnit
+          testResultsFiles: '$(Agent.TempDirectory)/recovery-auth-junit.xml'
+          testRunTitle: Python recovery authentication $(Agent.OS)
+          failTaskOnFailedTests: true
+          failTaskOnMissingResultsFile: true
+        displayName: Publish Python recovery-authentication results
 
   - job: Build_mssql_python_MacOS
     displayName: Build mssql-python macOS (cross-repo)

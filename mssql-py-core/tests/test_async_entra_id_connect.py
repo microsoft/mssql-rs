@@ -24,11 +24,13 @@ def provider_context(context):
     return {key: value for key, value in context.items() if key != "access_token"}
 
 
+@pytest.mark.parametrize("encryption", ["Optional", "Mandatory"])
 def test_custom_credential_fedauth_login_and_query(
-    mock_client_context, mock_tds_server, monkeypatch
+    mock_client_context, mock_tds_server, monkeypatch, encryption
 ):
     async def run():
         context = provider_context(mock_client_context)
+        context["encryption"] = encryption
         original = dict(context)
         loop = asyncio.get_running_loop()
         thread = threading.get_ident()

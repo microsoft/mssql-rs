@@ -36,18 +36,4 @@ export default [
       'prettier/prettier': 'error',
     },
   },
-  {
-    // DataType overrides keep their public parameters even when a type ignores them.
-    files: ['lib/datatypes/*Type.ts'],
-    rules: {
-      '@typescript-eslint/no-unused-vars': [
-        'error',
-        {
-          args: 'all',
-          argsIgnorePattern: '^_(value|encoding)$',
-          reportUsedIgnorePattern: true,
-        },
-      ],
-    },
-  },
 ];
