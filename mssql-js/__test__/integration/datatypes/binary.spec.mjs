@@ -67,7 +67,7 @@ test('test varbinary size with request class.', async (t) => {
 
     let request = new Request(connection);
 
-    const buffer = Buffer.from("48656C6C6F", "hex");
+    const buffer = Buffer.from('48656C6C6F', 'hex');
 
     request.input('@bin', TYPES.VarBinary(5), buffer);
 
@@ -75,7 +75,11 @@ test('test varbinary size with request class.', async (t) => {
 
     t.assert(result.rowCount === 1, 'Expected to fetch exactly 1 row');
     let firstRowDictionary = Object.values(result.IRecordSet)[0];
-    t.deepEqual(firstRowDictionary.binary, Buffer.from("48656C6C6F", "hex"), `Expected the same buffer`);
+    t.deepEqual(
+      firstRowDictionary.binary,
+      Buffer.from('48656C6C6F', 'hex'),
+      `Expected the same buffer`,
+    );
     await connection.close();
     t.pass('Query executed successfully');
   } catch (error) {
@@ -92,7 +96,7 @@ test('test varbinary size and smaller data with request class.', async (t) => {
 
     let request = new Request(connection);
 
-    const buffer = Buffer.from("4865", "hex");
+    const buffer = Buffer.from('4865', 'hex');
 
     request.input('@bin', TYPES.VarBinary(5), buffer);
 
@@ -100,7 +104,11 @@ test('test varbinary size and smaller data with request class.', async (t) => {
 
     t.assert(result.rowCount === 1, 'Expected to fetch exactly 1 row');
     let firstRowDictionary = Object.values(result.IRecordSet)[0];
-    t.deepEqual(firstRowDictionary.binary, Buffer.from("4865", "hex"), `Expected the same buffer`);
+    t.deepEqual(
+      firstRowDictionary.binary,
+      Buffer.from('4865', 'hex'),
+      `Expected the same buffer`,
+    );
     await connection.close();
     t.pass('Query executed successfully');
   } catch (error) {
@@ -148,12 +156,12 @@ test('test failing varbinary size with request class.', async (t) => {
 
     let request = new Request(connection);
 
-    const buffer = Buffer.from("48656C6C6F20", "hex");
+    const buffer = Buffer.from('48656C6C6F20', 'hex');
 
     request.input('@bin', TYPES.VarBinary(5), buffer);
 
     //expect the query to throw an error if the data is larger than the length
-    await t.throwsAsync(request.query(query)); 
+    await t.throwsAsync(request.query(query));
     await connection.close();
     t.pass('Query correctly fails');
   } catch (error) {

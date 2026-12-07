@@ -195,9 +195,12 @@ def test_recovery_cancellation_cancels_task_and_ignores_late_token(recovery_auth
         with pytest.raises(asyncio.CancelledError):
             await future
         await asyncio.wait_for(settled.wait(), 2)
-        for _ in range(5):
+        deadline = time.monotonic() + 2
+        while credential_ref() is not None:
+            retained.collect_python_references()
+            gc.collect()
+            assert time.monotonic() < deadline, "Cancelled credential did not settle"
             await asyncio.sleep(0)
-        gc.collect()
         assert credential_ref() is None
         with pytest.raises(RuntimeError, match="No active"):
             await retained.invoke_inactive()
