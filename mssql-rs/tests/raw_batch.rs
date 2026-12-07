@@ -8,9 +8,11 @@
 mod wire {
     use mssql_mock_tds::protocol::{
         PACKET_HEADER_SIZE, PacketHeader, PacketType, build_done_token, build_login_ack,
-        build_prelogin_response, build_query_result, parse_sql_batch,
+        build_prelogin_response, build_query_result, build_terminal_error_tokens, parse_sql_batch,
     };
-    use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+    use mssql_mock_tds::{
+        ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType, TerminalError,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -92,6 +94,14 @@ mod wire {
         );
         build_query_result(&response)[PACKET_HEADER_SIZE..].to_vec()
     }
+
+    pub fn continuable_error(message: &str) -> Vec<u8> {
+        let error = TerminalError::new(50000, 16, message);
+        let mut tokens = build_terminal_error_tokens(&error).to_vec();
+        let done = tokens.len() - build_done_token(0).len();
+        tokens[done + 1] = 0x03; // DONE_MORE | DONE_ERROR
+        tokens
+    }
 }
 
 use std::time::Duration;
@@ -109,6 +119,7 @@ use tokio::net::TcpListener;
 
 const BATCH: &str = "UPDATE t SET n = 42; SELECT n AS empty FROM t WHERE 1 = 0; SELECT 42 AS n";
 const FOLLOW_UP: &str = "SELECT 9 AS n";
+const ERROR_BATCH: &str = "RAISERROR('batch error', 16, 1); SELECT 8";
 
 #[derive(Clone, Copy)]
 enum Tail {
@@ -253,6 +264,94 @@ async fn exercise_batch(tail: Tail) {
     .expect("scripted batch exchange did not complete");
 }
 
+async fn exercise_continue_after_error(error_ends_rowset: bool) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock server");
+    let mut config = Config::new();
+    config
+        .host("127.0.0.1")
+        .port(listener.local_addr().expect("mock server address").port())
+        .authentication(AuthMethod::sql_server("mock", String::new()))
+        .encryption(EncryptionLevel::Off);
+
+    let server = async {
+        let (mut socket, _) = listener.accept().await.expect("accept client");
+        wire::login(&mut socket).await;
+        wire::expect_batch(&mut socket, ERROR_BATCH).await;
+
+        let mut tokens = if error_ends_rowset {
+            let mut rowset = wire::rowset("first", &[1]);
+            rowset.truncate(rowset.len() - build_done_token(0).len());
+            rowset
+        } else {
+            Vec::new()
+        };
+        tokens.extend_from_slice(&wire::continuable_error("batch error"));
+        tokens.extend_from_slice(&wire::rowset("next", &[8]));
+        wire::send(&mut socket, &tokens, 1, true).await;
+
+        wire::expect_batch(&mut socket, FOLLOW_UP).await;
+        wire::send(&mut socket, &wire::rowset("n", &[9]), 2, true).await;
+    };
+
+    let consumer = async {
+        let mut client = Client::connect(&config)
+            .await
+            .expect("connect to mock server");
+        let options = ExecuteOptions::new().on_error(BatchErrorMode::Continue);
+        let mut batch = client.simple_query_batch(ERROR_BATCH, options);
+
+        if error_ends_rowset {
+            assert!(matches!(
+                batch.next_item().await.expect("read first metadata"),
+                Some(BatchItem::ResultSetStart(metadata))
+                    if metadata.columns().first().map(|column| column.name()) == Some("first")
+            ));
+            assert!(matches!(
+                batch.next_item().await.expect("read first row"),
+                Some(BatchItem::Row(row)) if row.get::<i32, _>("first") == Some(1)
+            ));
+        }
+
+        assert!(matches!(
+            batch.next_item().await,
+            Err(Error::Tds(TdsError::SqlServerError { .. }))
+        ));
+        assert!(matches!(
+            batch.next_item().await.expect("read next metadata"),
+            Some(BatchItem::ResultSetStart(metadata))
+                if metadata.columns().first().map(|column| column.name()) == Some("next")
+        ));
+        assert!(matches!(
+            batch.next_item().await.expect("read next row"),
+            Some(BatchItem::Row(row)) if row.get::<i32, _>("next") == Some(8)
+        ));
+        assert!(matches!(
+            batch.next_item().await.expect("finish next rowset"),
+            Some(BatchItem::ResultSetEnd { row_count: None })
+        ));
+        assert!(batch.next_item().await.expect("finish batch").is_none());
+        drop(batch);
+
+        let result = client
+            .simple_query(FOLLOW_UP)
+            .await
+            .expect("query after continued statement error")
+            .into_first_result();
+        assert_eq!(
+            result.first().expect("follow-up row").get::<i32, _>("n"),
+            Some(9)
+        );
+    };
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(server, consumer)
+    })
+    .await
+    .expect("continued batch exchange did not complete");
+}
+
 #[tokio::test]
 async fn streams_statement_counts_and_rowset_boundaries() {
     exercise_batch(Tail::Complete).await;
@@ -276,4 +375,14 @@ async fn missing_attention_ack_retires_connection() {
 #[tokio::test]
 async fn native_request_timeout_applies_while_reading_rows() {
     exercise_batch(Tail::RequestTimeout).await;
+}
+
+#[tokio::test]
+async fn continue_reads_results_after_statement_error() {
+    exercise_continue_after_error(false).await;
+}
+
+#[tokio::test]
+async fn continue_replaces_rowset_end_with_statement_error() {
+    exercise_continue_after_error(true).await;
 }
