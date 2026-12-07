@@ -1345,8 +1345,8 @@ impl RpcParameter {
         Ok(())
     }
 
-    /// Access to the value field for fuzzing
-    #[cfg(fuzzing)]
+    /// Inspect the owned value in fuzzing and cross-crate binding tests.
+    #[cfg(any(fuzzing, feature = "test-util"))]
     pub fn get_value(&self) -> TdsResult<&SqlType> {
         self.value()
     }

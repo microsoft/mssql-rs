@@ -38,6 +38,14 @@ do not require OpenSSL.
 
 For SDK authors integrating the native runtime:
 
+- `_ASYNC_JSON_SNAPSHOT_VERSION = 1` identifies the private `_JsonSnapshot(text)`
+  bridge for async scalar `execute` and eager `executemany` inputs. It owns strict
+  UTF-8 text and binds native JSON without parsing or serializing it again.
+  Only an absent hint or native `SQL_JSON` (`244`) with omitted/zero size and
+  scale is accepted. Existing hinted dict/list conversion is unchanged; bare
+  `None` retains its existing SQL NULL inference. Results remain text.
+  This does not enable public Python APIs, TVPs, output parameters or bulk copy,
+  or establish compatibility with older installed runtimes.
 - Synchronous and asynchronous native cursor fetches share strict UTF-8
   decoding for strings and native JSON. Malformed UTF-8 raises
   `mssql_py_core.DataError` identifying the
