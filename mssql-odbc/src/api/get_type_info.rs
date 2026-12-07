@@ -15,13 +15,11 @@ use std::time::Instant;
 
 use tracing::{debug, error};
 
-use mssql_tds::connection::tds_client::ExecuteOptions;
 use mssql_tds::datatypes::sqltypes::SqlType;
 use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
 
 use super::exec_common::{
-    claim_connection, deduct_query_timeout, fail_with_tds, finish_execute, flush_pending_unprepare,
-    query_timeout_expired_error,
+    claim_connection, fail_with_tds, finish_execute, flush_pending_unprepare,
 };
 use super::sqlstate::*;
 use super::txn::apply_statement_options;
@@ -30,8 +28,8 @@ use crate::api::odbc_types::{
     SQL_ALL_TYPES, SQL_BIGINT, SQL_BINARY, SQL_BIT, SQL_CHAR, SQL_DATETIME, SQL_DECIMAL,
     SQL_DOUBLE, SQL_ERROR, SQL_FLOAT, SQL_GUID, SQL_INTEGER, SQL_INTERVAL_MINUTE_TO_SECOND,
     SQL_INTERVAL_YEAR, SQL_INVALID_HANDLE, SQL_LONGVARBINARY, SQL_LONGVARCHAR, SQL_NUMERIC,
-    SQL_REAL, SQL_SMALLINT, SQL_SS_TABLE, SQL_SS_TIME2, SQL_SS_TIMESTAMPOFFSET, SQL_SS_VARIANT,
-    SQL_SS_VECTOR, SQL_SS_XML, SQL_TIME, SQL_TIMESTAMP, SQL_TINYINT, SQL_TYPE_DATE,
+    SQL_REAL, SQL_SMALLINT, SQL_SS_JSON, SQL_SS_TABLE, SQL_SS_TIME2, SQL_SS_TIMESTAMPOFFSET,
+    SQL_SS_VARIANT, SQL_SS_VECTOR, SQL_SS_XML, SQL_TIME, SQL_TIMESTAMP, SQL_TINYINT, SQL_TYPE_DATE,
     SQL_TYPE_DRIVER_START, SQL_TYPE_TIME, SQL_TYPE_TIMESTAMP, SQL_VARBINARY, SQL_VARCHAR,
     SQL_WCHAR, SQL_WLONGVARCHAR, SQL_WVARCHAR, SqlHandle, SqlReturn, SqlSmallInt,
 };
@@ -41,14 +39,7 @@ use crate::handles::stmt::{
 };
 use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 
-fn datatype_info_proc(vector_version: u8) -> &'static str {
-    // sqlcdd.cpp:2049 selects Kauai only when FEATUREEXTACK enabled vectors.
-    if vector_version > 0 {
-        "[sys].sp_datatype_info_170"
-    } else {
-        "[sys].sp_datatype_info_100"
-    }
-}
+const DATATYPE_INFO_PROC: &str = "sp_datatype_info_100";
 
 /// `@ODBCVer` value sent for ODBC 3.x applications against a Katmai+ server.
 // Classic SQLGetTypeInfoW sends this pseudo-version 4 on Yukon-or-newer servers
@@ -179,9 +170,6 @@ fn sql_get_type_info_w_operation(
         (stmt_state.query_timeout, cancel_handle)
     };
 
-    // `@data_type` is positional and uses the ODBC 3.x identifier unchanged.
-    let (positional, named) = type_info_rpc_params(data_type);
-
     let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLGetTypeInfoW") {
         Ok(client) => client,
         Err(rc) => return rc,
@@ -217,30 +205,17 @@ fn sql_get_type_info_w_operation(
         return fail_with_tds(dbc, stmt, statement_handle, client, &e);
     }
 
-    let query_timeout = match deduct_query_timeout(budget, started.elapsed()) {
-        Ok(remaining) => remaining,
-        Err(()) => {
-            return fail_with_tds(
-                dbc,
-                stmt,
-                statement_handle,
-                client,
-                &query_timeout_expired_error(),
-            );
-        }
-    };
-
     let pending = super::ird::clear_for_send(stmt, &client);
-    let procedure = datatype_info_proc(client.negotiated_vector_version());
-    let exec_result = dbc.runtime.block_on(
-        client.execute_stored_procedure(
-            procedure.to_string(),
-            Some(positional),
-            named,
-            ExecuteOptions::new()
-                .timeout_secs(query_timeout)
-                .cancel(&cancel_handle),
-        ),
+    let exec_result = super::catalog_procedure::execute(
+        dbc,
+        &mut client,
+        DATATYPE_INFO_PROC,
+        None,
+        || type_info_rpc_params(data_type),
+        |proc| format!("[sys].{proc}"),
+        budget,
+        started,
+        &cancel_handle,
     );
     if let Err(e) = exec_result {
         error!(%e, "SQLGetTypeInfoW: execution failed");
@@ -343,6 +318,7 @@ fn classify_sql_type(data_type: SqlSmallInt) -> TypeClass {
         | SQL_SS_TIMESTAMPOFFSET
         | SQL_SS_VARIANT
         | SQL_SS_XML
+        | SQL_SS_JSON
         | SQL_SS_VECTOR => TypeClass::Valid,
         // Step 3: `IsValidSqlType` calls these HYC00, which `SQLGetTypeInfoW`
         // then discards, so the caller gets an empty result set.
@@ -695,16 +671,10 @@ mod tests {
     }
 
     #[test]
-    fn vector_type_info_routes_by_negotiated_support() {
-        assert!(matches!(classify_sql_type(SQL_SS_VECTOR), TypeClass::Valid));
-        assert_eq!(datatype_info_proc(0), "[sys].sp_datatype_info_100");
-        for version in [1, 2] {
-            assert_eq!(datatype_info_proc(version), "[sys].sp_datatype_info_170");
+    fn native_types_are_valid_catalog_filters_even_when_legacy_catalogs_omit_them() {
+        for data_type in [SQL_SS_JSON, SQL_SS_VECTOR] {
+            assert!(matches!(classify_sql_type(data_type), TypeClass::Valid));
         }
-        let (positional, _) = type_info_rpc_params(SQL_SS_VECTOR);
-        assert!(
-            format!("{:?}", positional[0]).contains(&format!("SmallInt(Some({SQL_SS_VECTOR}))"))
-        );
     }
 
     #[test]

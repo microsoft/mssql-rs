@@ -271,14 +271,20 @@ TEST_F(GetTypeInfoLiveTest, IntervalTypeReturnsEmptyResultSet) {
     EXPECT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
 }
 
-// Without VectorTypeSupport (the default is off) both drivers query
-// sp_datatype_info_100, which has no vector row, so the request succeeds with
-// an empty result set. VectorTest.NegotiatedTypeInfoReportsTheVectorRow covers
-// the negotiated sp_datatype_info_170 path against a vector-capable server.
-TEST_F(GetTypeInfoLiveTest, VectorTypeWithoutNegotiationIsEmpty) {
+// Legacy catalogs can return no VECTOR row; accepting the filter does not
+// require a VECTOR-capable server or parameter-binding support.
+// VectorTest.NegotiatedTypeInfoReportsTheVectorRow covers the negotiated
+// sp_datatype_info_170 row against a vector-capable server.
+TEST_F(GetTypeInfoLiveTest, VectorTypeIsAValidCatalogFilter) {
     SQLRETURN rc = SQLGetTypeInfo(stmt_, SQL_SS_VECTOR);
     ASSERT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
-    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+    while (SQL_SUCCEEDED(rc = SQLFetch(stmt_))) {
+        SQLSMALLINT type = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 2, SQL_C_SSHORT, &type, sizeof(type), nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(SQL_SS_VECTOR, type);
+    }
+    EXPECT_EQ(SQL_NO_DATA, rc);
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 

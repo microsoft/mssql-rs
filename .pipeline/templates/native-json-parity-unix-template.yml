@@ -64,7 +64,7 @@ steps:
     timeoutInMinutes: 60
 
 - bash: bash .pipeline/scripts/run-native-json-parity-unix.sh
-  displayName: Compare native JSON results (${{ parameters.osType }}, no skips)
+  displayName: Compare native JSON results and catalogs (${{ parameters.osType }}, no catalog skips)
   env:
     NATIVE_JSON_REFERENCE_DIR: $(Agent.TempDirectory)/native-json-reference
     ODBC_TEST_SERVER: '127.0.0.1,1433'
@@ -72,6 +72,7 @@ steps:
     ODBC_TEST_PWD: $(SQL_PASSWORD)
     ODBC_TEST_TRUST_CERT: 'Yes'
     ODBC_E2E_CONCURRENT: 'ON'
+    ODBC_E2E_FULL_TEST_OUTPUT: '1'
     RUST_BACKTRACE: full
 
 - task: PublishTestResults@2
