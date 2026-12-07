@@ -120,11 +120,11 @@ with the shipped allowances:
 | Build 197344 | Windows | 18 | 1 | 10 | 3 |
 | Build 197359 | Windows | 19 | 3 | 7 | 7 |
 | Build 197459 | Windows | 25 | 0 | 4 | 1 |
-| Build 197460 | Linux | 17 | 1 | 11 | 2 |
+| Build 197460 | Linux | 16 | 1 | 12 | 2 |
 | Lab P4 | Windows | 23 | 2 | 4 | 3 |
 | Lab P5 | Windows | 20 | 1 | 7 | 3 |
 | Lab P6 | Windows | 24 | 0 | 4 | 1 |
-| Lab P7 | Windows | 25 | 0 | 3 | 0 |
+| Lab P7 | Windows | 26 | 0 | 2 | 0 |
 | Lab P8 | Windows | 21 | 0 | 7 | 0 |
 | Lab P9 | Windows | 21 | 0 | 7 | 1 |
 | Lab P9, Microsoft ODBC | Windows | 10 | 0 | 4 | 1 |
@@ -218,9 +218,15 @@ would at most triple that.
   milliseconds and averaging the samples averages out the rounding. Where SQL
   Server waits rather than computes (a protocol limit), the workload's section
   explains how the share was measured instead.
-- **Allowance.** `allowed_percent` = 5 + the largest share among the 4 pairs of
-  the derivation run, rounded up to a whole percent, and at most 25%. A share
-  below 2 points gets no allowance.
+- **Need.** A workload has an allowance on a host only while SQL Server's cost
+  alone exceeds the budget there: its SQL Server share, the median of a run's
+  pair shares as the report shows it, is above 5 points in a derivation run or
+  in the latest official run on that host. Within the budget SQL Server leaves
+  the driver room, and a larger margin would only hide a driver regression.
+- **Allowance.** `allowed_percent` = 5 + the largest pair share of the
+  derivation run, rounded up to a whole percent, and at most 25%. A basis that
+  pools several runs on one host is the largest pair share across all of their
+  pairs. A share below 2 points gets no allowance.
 - **Evidence.** Each measured allowance cites its derivation run (lab log or
   pipeline build) and the commit it measured. The workload's section below
   explains the mechanism.
@@ -239,8 +245,8 @@ would at most triple that.
   allowance's basis.
 
 A re-derivation can only lower an allowance or remove it unless a section
-explains the new cost. An allowance whose share falls below 2 points is
-removed.
+explains the new cost. An allowance is removed when its share falls below 2
+points or it no longer meets the need.
 
 ## File format
 
@@ -292,15 +298,34 @@ Driver 18. The extra time is in SQL Server's query modules (`sqllang`,
 processes barely change (ETW). A sample takes 13–22 ms, too short for
 `server_process_cpu_seconds`, so the share is from `server_cpu_seconds`.
 
-| Workload | ON/OFF median | Pair shares | Allowed | Microsoft ODBC ON/OFF |
-|---|---:|---|---:|---:|
-| `executemany` | +6.0% | 10.9, 8.9, 6.4, 4.6 | 16% | +6.4%, 3 of 4 pairs over 5% |
-| `prepare_bind_execute`, 33 KB | +4.8% | 0.0, 0.0, 4.7, 4.6 | 10% | +6.7%, 3 of 4 |
-| `prepare_bind_execute`, 128 KB | +3.7% | 3.8, −1.2, 3.8, 9.0 | 14% | +5.4%, 2 of 4 |
+| Workload | Run | ON/OFF median | Pair shares | SQL Server share | Allowed |
+|---|---|---:|---|---:|---:|
+| `executemany` | Windows, P9 | +6.0% | 10.9, 8.9, 6.4, 4.6 | 7.7 | 16% |
+| | Windows, 197459 | +4.9% | 11.8, −10.1, 4.6, 3.7 | 4.1 | |
+| | Linux, 197460 | +3.2% | 4.0, 0.0, 5.9, 3.0 | 3.5 | none |
+| `prepare_bind_execute`, 33 KB | Windows, P9 | +4.8% | 0.0, 0.0, 4.7, 4.6 | 2.3 | 15% |
+| | Windows, 197459 | +5.2% | 4.7, 6.4, 9.6, 7.9 | 7.1 | |
+| | Linux, 197460 | +4.3% | 1.6, 3.2, 4.9, 3.2 | 3.2 | none |
+| `prepare_bind_execute`, 128 KB | Windows, P9 | +3.7% | 3.8, −1.2, 3.8, 9.0 | 3.8 | 14% |
+| | Windows, 197459 | +4.4% | 5.1, 1.3, 5.2, 5.2 | 5.1 | |
+| | Linux, 197460 | +2.0% | −31.8, 1.3, 2.7, 2.7 | 2.0 | none |
 
-Windows: NE perf lab gate emulation P9 on 2026-12-07, commit `1f804a84`,
-SQL Server 2025 on the benchmark's VM over loopback, 4 pairs of 5 samples.
-Linux uses these values, provisional, until a Linux derivation run.
+Microsoft ODBC Driver 18, for context, in lab run P9: +6.4%, +6.7% and +5.4%.
+
+Windows: the derivation run is NE perf lab gate emulation P9 on 2026-12-07,
+commit `1f804a84`, SQL Server 2025 on the benchmark's VM over loopback, 4 pairs
+of 5 samples. Official run 197459 (2026-12-07, commit `2db6557d`, SQL Server
+2025 17.0.1000.7) measured more statement CPU for the 33 KB workload, by the
+same mechanism, and its report warned that the share had drifted from the
+basis. That allowance pools both runs: its basis is 9.6, the largest pair share
+of either. Pooled the same way, the other two bases would be 11.8 and 9.0,
+within 2 points of theirs.
+
+Linux: official run 197460 (2026-12-07, commit `2db6557d`, SQL Server 2022
+16.0.4315.2) measured SQL Server shares of 2.0–3.5 points, within the budget,
+so these workloads have no Linux allowance ([need](#allowance-rules)). Against
+5%, the 33 KB workload's 4 pairs there leave bounds of 1.038–1.053, so the gate
+measures it further.
 
 ### SMP flow control on streamed parameters
 
@@ -321,12 +346,22 @@ which `server_cpu_seconds` does not count (+3.6% there at most), so the share
 is from `server_process_cpu_seconds`; a sample takes 0.77 s, about 50 clock
 ticks.
 
-| Driver | ON/OFF median | Pair shares | Allowed |
+| Driver, run | ON/OFF median | Pair shares | Allowed |
 |---|---:|---|---:|
-| This driver | +11.6% | 20.4, 13.0, 15.4, 10.7 | 25% (cap) |
-| Microsoft ODBC, context | +9.3%, 4 of 4 pairs over 5% | 12.4, 15.2, 19.4, 12.3 | — |
+| This driver, Windows P9 | +11.6% | 20.4, 13.0, 15.4, 10.7 | 25% (cap) |
+| This driver, Windows 197459 | +11.4% | 18.6, 6.0, 9.2, 14.2 | |
+| This driver, Linux 197460 | +16.6% | 41.7, 51.8, 36.7, 36.4 | 25% (cap) |
+| Microsoft ODBC, Windows P9, context | +9.3%, 4 of 4 pairs over 5% | 12.4, 15.2, 19.4, 12.3 | — |
 
 With MARS on, the two drivers take the same time: 820 and 815 ms a sample in
 lab run P8. `write/stream_nvarchar_1mb/insert_putdata`, whose client-side
 conversion overlaps the waits, takes 5.7% less time with MARS and needs no
-allowance. Evidence and Linux as in the section above.
+allowance. Windows evidence as in the section above.
+
+On Linux the protocol costs more. In official run 197460 (2026-12-07, commit
+`2db6557d`, SQL Server 2022 16.0.4315.2) the workload took 16.6% longer with
+MARS, and SQL Server's process used 36% more CPU per sample, a median share of
+39.2 points; on Windows it took 11.4–11.6% longer, with 11–14% more CPU (P9,
+197459). Linux's basis is that run's largest pair share, 51.8, so its allowance
+also stops at the 25% cap. The cap still covers the measured cost there: the
+median pair took 16.6% longer, and the upper bound of the 4 pairs is +23.0%.
