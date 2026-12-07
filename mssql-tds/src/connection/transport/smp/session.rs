@@ -55,6 +55,23 @@ const RECV_ARENA_FRAMES: usize = 8;
 /// an arena costs a second allocation, which a short response never repays.
 const RECV_ARENA_MIN_PAYLOAD: usize = 1024;
 
+/// The bytes of an inbound `DATA` payload.
+enum RecvPayload<'a> {
+    /// Still in the read buffer; copied into the session's arena once valid.
+    Copy(&'a [u8]),
+    /// Already split off the read buffer by the session's own reader.
+    Taken(Bytes),
+}
+
+impl RecvPayload<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Copy(bytes) => bytes.len(),
+            Self::Taken(bytes) => bytes.len(),
+        }
+    }
+}
+
 /// Receive-window bounds, in packets, of every session on one connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SmpRecvWindow {
@@ -461,6 +478,25 @@ impl SmpSessionCore {
         header: &SmpHeader,
         payload: &[u8],
     ) -> TdsResult<RecvOutcome> {
+        self.on_recv_payload(header, RecvPayload::Copy(payload))
+    }
+
+    /// As [`Self::on_recv_data`], for a payload the session's own reader split off
+    /// the connection's read buffer instead of copying it into an arena. The reader
+    /// consumes it before reading the stream again, so the buffer can be reused.
+    pub(crate) fn on_recv_taken_data(
+        &mut self,
+        header: &SmpHeader,
+        payload: Bytes,
+    ) -> TdsResult<RecvOutcome> {
+        self.on_recv_payload(header, RecvPayload::Taken(payload))
+    }
+
+    fn on_recv_payload(
+        &mut self,
+        header: &SmpHeader,
+        payload: RecvPayload<'_>,
+    ) -> TdsResult<RecvOutcome> {
         match self.state {
             // MC-SMP 3.1.5.1.1 Note: DATA received in FIN_SENT is ignored until peer FIN.
             SmpSessionState::FinSent => {
@@ -514,7 +550,10 @@ impl SmpSessionCore {
         let wake_senders = header.wndw != self.high_water_for_send;
         self.high_water_for_send = header.wndw;
         self.recv_buffered_bytes = next_buffered;
-        let payload = self.copy_out(payload);
+        let payload = match payload {
+            RecvPayload::Copy(bytes) => self.copy_out(bytes),
+            RecvPayload::Taken(bytes) => bytes,
+        };
         self.recv_queue.push_back(payload);
 
         Ok(RecvOutcome {
@@ -1381,6 +1420,31 @@ mod tests {
         assert!(first.iter().all(|&b| b == b'a') && first.len() == 2000);
         assert!(second.iter().all(|&b| b == b'b') && second.len() == 50);
         assert_eq!(second.as_ptr(), first.as_ptr().wrapping_add(2000));
+    }
+
+    #[test]
+    fn a_payload_its_reader_took_is_queued_without_an_arena_copy() {
+        let mut s = SmpSessionCore::fixed(0, 8);
+        let taken = Bytes::from(vec![b't'; 2000]);
+        let at = taken.as_ptr();
+        let seq = s.seq_num_for_recv.wrapping_add(1);
+        let header = SmpHeader::data(s.sid, taken.len(), seq, INITIAL_SMP_WINDOW).unwrap();
+        s.on_recv_taken_data(&header, taken).unwrap();
+        assert_eq!((s.recv_arenas_allocated, s.recv_arena_capacity()), (0, 0));
+        let queued = consume(&mut s);
+        assert_eq!((queued.as_ptr(), queued.len()), (at, 2000));
+    }
+
+    #[test]
+    fn a_taken_payload_is_validated_like_a_copied_one() {
+        let mut s = SmpSessionCore::fixed(0, 8);
+        let skipped = s.seq_num_for_recv.wrapping_add(2);
+        let header = SmpHeader::data(s.sid, 3, skipped, INITIAL_SMP_WINDOW).unwrap();
+        assert!(matches!(
+            s.on_recv_taken_data(&header, Bytes::from_static(b"abc")),
+            Err(Error::ProtocolError(message)) if message.contains("out of order")
+        ));
+        assert!(s.recv_queue.is_empty());
     }
 
     #[test]

@@ -6603,6 +6603,62 @@ pub(crate) mod tests {
         }
     }
 
+    /// While a response streams, the reader frames its packets straight from the
+    /// connection's read buffer and lets go of each payload once it has copied all
+    /// of it out, even one holding more packets than its own buffer takes at once,
+    /// so its next read reuses that buffer.
+    #[tokio::test]
+    async fn a_streaming_smp_reader_reads_into_the_same_buffer_again() {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpHeader};
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session().unwrap().multiplexer();
+        frame_unended_packets(&mut transport, &mut server, STREAMED_RESPONSE_PACKETS).await;
+        assert!(mux.shared.demand_mode());
+        let unread_at = || mux.read_cell().unwrap().unread_at();
+
+        let payload = tabular_packet(&[0xAB; 504], false).repeat(3);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, payload.len(), STREAMED_RESPONSE_PACKETS + 1, 4).unwrap(),
+            &payload,
+        )
+        .await;
+        timeout(Duration::from_secs(5), transport.get_new_tds_packet())
+            .await
+            .expect("the packet is read")
+            .unwrap();
+        transport.tds_read_buffer.reset_to_length(0);
+        let start = unread_at().wrapping_sub(SMP_HEADER_SIZE + payload.len());
+        let Some(TransportIo::Smp(smp)) = transport.stream.as_ref() else {
+            unreachable!("an SMP transport")
+        };
+        assert_eq!(smp.pending.as_ptr(), start.wrapping_add(SMP_HEADER_SIZE));
+        assert!(smp.pending_offset < payload.len(), "copied out in parts");
+        for _ in 0..2 {
+            timeout(Duration::from_secs(5), transport.get_new_tds_packet())
+                .await
+                .expect("the packet is read")
+                .unwrap();
+            transport.tds_read_buffer.reset_to_length(0);
+        }
+
+        let packet = tabular_packet(&[0xCD; 8], false);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, packet.len(), STREAMED_RESPONSE_PACKETS + 2, 4).unwrap(),
+            &packet,
+        )
+        .await;
+        timeout(Duration::from_secs(5), transport.get_new_tds_packet())
+            .await
+            .expect("the packet is read")
+            .unwrap();
+        assert_eq!(
+            unread_at(),
+            start.wrapping_add(SMP_HEADER_SIZE + packet.len())
+        );
+    }
+
     /// While another session's response streams, nobody may have read a FIN the
     /// server sent for an idle session. A request on it then reaches a session the
     /// server closed, which ignores it (MC-SMP 3.1.5.1.1, FIN SENT), and fails as

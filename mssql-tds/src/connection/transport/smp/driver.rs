@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::task::{Context, Poll, Waker};
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, Sleep};
 use tracing::{debug, trace, warn};
@@ -127,6 +127,17 @@ impl SmpReadCell {
         let io = try_lock_io(&self.io)?;
         self.task_wanted.store(false, Ordering::Relaxed);
         Some(io)
+    }
+
+    /// Where the next inbound byte is or will be read to, for tests of how the
+    /// read buffer is reused.
+    #[cfg(test)]
+    pub(crate) fn unread_at(&self) -> *const u8 {
+        self.io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rx
+            .as_ptr()
     }
 }
 
@@ -248,9 +259,27 @@ fn read_held(
                     }
                     *budget -= 1;
                     let frame_len = SMP_HEADER_SIZE + header.payload_len();
-                    let dispatched =
-                        dispatch_frame(shared, header, &io.rx[SMP_HEADER_SIZE..frame_len], own);
-                    io.rx.advance(frame_len);
+                    // A DATA payload for this reader's own session is split off `rx`
+                    // instead of copied into the session's arena: the reader takes
+                    // every queued payload, and drops each once copied out, before it
+                    // reads the stream again, so `rx` is normally free for reuse by
+                    // then. Until the last payload cut from it is dropped, `rx`'s whole
+                    // allocation (64 KiB, more after a larger frame) stays pinned, and
+                    // the next read allocates afresh. Other sessions' payloads, which
+                    // may wait longer, get the arena.
+                    let dispatched = if own == Some(header.sid)
+                        && header.flags == SmpFlags::Data
+                        && header.payload_len() > 0
+                    {
+                        io.rx.advance(SMP_HEADER_SIZE);
+                        let payload = io.rx.split_to(header.payload_len()).freeze();
+                        dispatch_frame(shared, header, FramePayload::Taken(payload), own)
+                    } else {
+                        let payload = FramePayload::Buffered(&io.rx[SMP_HEADER_SIZE..frame_len]);
+                        let dispatched = dispatch_frame(shared, header, payload, own);
+                        io.rx.advance(frame_len);
+                        dispatched
+                    };
                     match dispatched {
                         Ok(for_own) => own_ready |= for_own,
                         Err(err) => {
@@ -547,13 +576,30 @@ fn next_buffered_frame(rx: &BytesMut) -> TdsResult<BufferedFrame> {
     })
 }
 
+/// The bytes of an inbound frame's payload.
+enum FramePayload<'a> {
+    /// Still in the read buffer.
+    Buffered(&'a [u8]),
+    /// A `DATA` payload split off the read buffer by its session's own reader.
+    Taken(Bytes),
+}
+
+impl FramePayload<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Buffered(bytes) => bytes.len(),
+            Self::Taken(bytes) => bytes.len(),
+        }
+    }
+}
+
 /// Hands one inbound frame to its session. Returns whether it was a `DATA`
 /// payload or `FIN` for session `reader`, the inline reader dispatching it, whose
 /// waker is then not woken: that reader is running.
 fn dispatch_frame(
     shared: &SmpShared,
     header: SmpHeader,
-    payload: &[u8],
+    payload: FramePayload<'_>,
     reader: Option<u16>,
 ) -> TdsResult<bool> {
     trace!(
@@ -584,7 +630,10 @@ fn dispatch_frame(
     let outcome = {
         let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
         let outcome = match header.flags {
-            SmpFlags::Data => core.on_recv_data(&header, payload)?,
+            SmpFlags::Data => match payload {
+                FramePayload::Buffered(bytes) => core.on_recv_data(&header, bytes)?,
+                FramePayload::Taken(bytes) => core.on_recv_taken_data(&header, bytes)?,
+            },
             SmpFlags::Ack => core.on_recv_ack(&header)?,
             SmpFlags::Fin => core.on_recv_fin(&header)?,
             SmpFlags::Syn => unreachable!("handled above"),
@@ -1182,7 +1231,7 @@ impl SmpDriver {
                     let dispatched = dispatch_frame(
                         &self.shared,
                         header,
-                        &io.rx[SMP_HEADER_SIZE..frame_len],
+                        FramePayload::Buffered(&io.rx[SMP_HEADER_SIZE..frame_len]),
                         None,
                     );
                     io.rx.advance(frame_len);
@@ -3213,6 +3262,54 @@ mod tests {
         assert_eq!(a.recv_data().await.unwrap().unwrap().as_ref(), b"for a");
         assert_eq!(b.recv_queue_len(), 1);
         assert_eq!(b.try_recv_data().unwrap().unwrap().as_ref(), b"for b");
+    }
+
+    /// A reader takes its own payloads straight out of the read buffer, where the
+    /// wire put them, rather than through its arena, and reads into the same
+    /// allocation again once it has dropped them; another session's payload, which
+    /// may wait, still goes through that session's arena.
+    #[tokio::test]
+    async fn an_inline_reader_takes_its_own_payloads_out_of_the_read_buffer() {
+        const LEN: usize = 4000;
+        let frame = |sid: u16, seq: u32, fill: u8| {
+            let mut header = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(sid, LEN, seq, 4)
+                .unwrap()
+                .encode(&mut header);
+            let mut frame = header.to_vec();
+            frame.resize(SMP_HEADER_SIZE + LEN, fill);
+            frame
+        };
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let a = mux.open_session().unwrap();
+        let b = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN 0
+        let _ = read_smp_frame(&mut server_io).await; // SYN 1
+        a.set_streaming(true);
+        let start = mux.read_cell().unwrap().unread_at();
+        // One write, so one stream read returns every frame.
+        let frames = [frame(0, 1, b'a'), frame(1, 1, b'b'), frame(0, 2, b'c')].concat();
+        server_io.write_all(&frames).await.unwrap();
+
+        let first = a.recv_data().await.unwrap().unwrap();
+        let second = a.recv_data().await.unwrap().unwrap();
+        assert_eq!(first.as_ref(), &[b'a'; LEN]);
+        assert_eq!(second.as_ref(), &[b'c'; LEN]);
+        assert_eq!(first.as_ptr(), start.wrapping_add(SMP_HEADER_SIZE));
+        assert_eq!(
+            second.as_ptr(),
+            start.wrapping_add(3 * SMP_HEADER_SIZE + 2 * LEN)
+        );
+        assert_eq!(a.recv_arena_capacity(), 0);
+        assert!(b.recv_arena_capacity() >= LEN);
+        assert_eq!(b.try_recv_data().unwrap().unwrap().as_ref(), &[b'b'; LEN]);
+
+        drop((first, second));
+        server_io.write_all(&frame(0, 3, b'd')).await.unwrap();
+        let third = a.recv_data().await.unwrap().unwrap();
+        assert_eq!(third.as_ref(), &[b'd'; LEN]);
+        assert_eq!(third.as_ptr(), start.wrapping_add(SMP_HEADER_SIZE));
     }
 
     /// A sender waiting for send credit counts as a reader, so the ACK granting it
