@@ -932,6 +932,7 @@ mod tests {
     #[test]
     fn json_snapshot_binding_preserves_text_and_owns_bytes_after_python_release() {
         let texts = [
+            String::new(),
             " {\"a\":1,\"a\":2,\"n\":null,\"s\":\"\u{1f600}\\u0000\"} \n".to_string(),
             "null".to_string(),
             "not valid JSON".to_string(),

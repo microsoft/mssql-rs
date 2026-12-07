@@ -41,6 +41,7 @@ For SDK authors integrating the native runtime:
 - `_ASYNC_JSON_SNAPSHOT_VERSION = 1` identifies the private `_JsonSnapshot(text)`
   bridge for async scalar `execute` and eager `executemany` inputs. It owns strict
   UTF-8 text and binds native JSON without parsing or serializing it again.
+  Empty text retains non-NULL JSON framing; JSON validity is checked by the server.
   Only an absent hint or native `SQL_JSON` (`244`) with omitted/zero size and
   scale is accepted. Existing hinted dict/list conversion is unchanged; bare
   `None` retains its existing SQL NULL inference. Results remain text.

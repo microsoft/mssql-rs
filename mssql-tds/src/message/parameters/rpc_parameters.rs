@@ -1772,6 +1772,40 @@ mod tests {
     }
 
     #[test]
+    fn json_rpc_framing_preserves_the_following_parameter() {
+        use crate::datatypes::sql_json::SqlJson;
+        use crate::datatypes::tds_value_serializer::{PLP_NULL, PLP_TERMINATOR, PLP_UNKNOWN_LEN};
+
+        for text in [Some(""), Some(" {\"n\":null,\"s\":\"\u{1f600}\"} "), None] {
+            let mut mock = MockNetworkWriter::new(4096);
+            let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+            let collation = SqlCollation::default();
+            let value = SqlType::Json(text.map(|text| SqlJson::from(text.to_string())));
+            let parameter = RpcParameter::new(None, StatusFlags::NONE, value);
+            let next = RpcParameter::new(None, StatusFlags::NONE, SqlType::Int(Some(7)));
+            block_on(parameter.serialize(&mut writer, &collation, true, &GenericEncoder::new()))
+                .unwrap();
+            block_on(next.serialize(&mut writer, &collation, true, &GenericEncoder::new()))
+                .unwrap();
+
+            let mut expected = vec![0, 0, 0xf4];
+            match text {
+                Some(text) => {
+                    expected.extend_from_slice(&PLP_UNKNOWN_LEN.to_le_bytes());
+                    if !text.is_empty() {
+                        expected.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                        expected.extend_from_slice(text.as_bytes());
+                    }
+                    expected.extend_from_slice(&PLP_TERMINATOR.to_le_bytes());
+                }
+                None => expected.extend_from_slice(&PLP_NULL.to_le_bytes()),
+            }
+            expected.extend_from_slice(&[0, 0, 0x26, 4, 4, 7, 0, 0, 0]);
+            assert_eq!(payload(&writer), expected, "{text:?}");
+        }
+    }
+
+    #[test]
     fn legacy_lob_rpc_framing_preserves_the_following_parameter() {
         use crate::datatypes::sql_string::{EncodingType, SqlString};
 
