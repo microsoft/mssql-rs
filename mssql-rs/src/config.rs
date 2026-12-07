@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 /// The credential flow requested by the server token challenge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TokenAuthenticationMethod {
     /// The caller owns the credential implementation and token acquisition flow.
     Custom,
@@ -75,6 +76,7 @@ pub struct TokenChallenge {
 
 /// How token acquisition failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum TokenProviderError {
     /// The challenge or token configuration is invalid; login must not retry.
     #[error("{0}")]
