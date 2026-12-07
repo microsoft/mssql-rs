@@ -4771,12 +4771,6 @@
       "placeholders": []
     },
     {
-      "id": "diagnose.limitation.kerberos_tickets_not_listed",
-      "message": "On this platform only the default Kerberos credentials' principal and lifetime are read, not the cache's tickets: a ticket-granting ticket is not told apart from a service ticket, and encryption types are not read.",
-      "translation": "On this platform only the default Kerberos credentials' principal and lifetime are read, not the cache's tickets: a ticket-granting ticket is not told apart from a service ticket, and encryption types are not read.",
-      "placeholders": []
-    },
-    {
       "id": "diagnose.limitation.kerberos_tickets_on_demand",
       "message": "Windows requests Kerberos tickets when they are needed, with the logon session's credentials: a logon session without a valid ticket-granting ticket cached can still get one.",
       "translation": "Windows requests Kerberos tickets when they are needed, with the logon session's credentials: a logon session without a valid ticket-granting ticket cached can still get one.",
@@ -4798,12 +4792,6 @@
       "id": "diagnose.limitation.kerberos_etypes_of_tickets",
       "message": "The encryption types shown are those of the tickets found; they do not show every type the account, the service or the KDC allows.",
       "translation": "The encryption types shown are those of the tickets found; they do not show every type the account, the service or the KDC allows.",
-      "placeholders": []
-    },
-    {
-      "id": "diagnose.error.kerberos_credentials_unreadable",
-      "message": "The default Kerberos credentials could not be read.",
-      "translation": "The default Kerberos credentials could not be read.",
       "placeholders": []
     },
     {
@@ -5103,6 +5091,18 @@
           "expr": "session"
         }
       ]
+    },
+    {
+      "id": "diagnose.limitation.kerberos_cache_not_read",
+      "message": "The Kerberos credentials cache is not read on this platform, so whether a valid ticket was available is not known.",
+      "translation": "The Kerberos credentials cache is not read on this platform, so whether a valid ticket was available is not known.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.kerberos_cache_collection",
+      "message": "The Kerberos credentials shown are those of the primary cache of a collection that holds other caches: the Kerberos library can choose one of those for the server, so which credentials the login used is not known.",
+      "translation": "The Kerberos credentials shown are those of the primary cache of a collection that holds other caches: the Kerberos library can choose one of those for the server, so which credentials the login used is not known.",
+      "placeholders": []
     }
   ]
 }

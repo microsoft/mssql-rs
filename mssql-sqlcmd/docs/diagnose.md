@@ -343,26 +343,37 @@ Windows does not say why unless that retry explains it; until it completed,
 After the attempt, diagnose reads the client's own Kerberos credentials, where
 its Kerberos library or Windows keeps them, without asking a KDC for anything
 or reading a key: `kerberosCredentialsSource` says where (`KRB5CCNAME`,
-`defaultCache`, or Windows' `logonSession`). Off Windows, MIT krb5's own
+`defaultCache`, or Windows' `logonSession`). On Linux, MIT krb5's own
 library (`libkrb5.so.3`, loaded at run time) gives the cache's
 `kerberosCacheType` (`FILE`, `DIR`, `KCM`, `KEYRING`...), its file
-(`kerberosCache`, a label) and its tickets; on macOS, whose library is another
-implementation, and wherever MIT's cannot be loaded, GSSAPI gives the default
-credentials' principal and lifetime only, and a limitation says so. On Windows,
+(`kerberosCache`, a label) and its tickets. That cache is the default one, the
+primary cache of a `DIR`, `KCM` or `KEYRING` collection; when the collection
+holds other caches, which the Kerberos library can choose for the server
+instead, a limitation says so. On macOS, whose library is another
+implementation, the cache is not read, and a limitation says so: GSSAPI, the
+interface the two share, finds the default credentials only by acquiring them,
+which can get tickets with a keytab. On Windows,
 the LSA gives the logon session's `logonType`, `logonPackage` and
 `logonAccount` (a label) and lists its tickets as `klist` does, without a
 privilege. `ticketGrantingTicket` is `valid`, `expired`, `absent`, `unreadable`
 (its read's own code follows the attempt's errors in the error chain),
-`unavailable` (no Kerberos library) or `notChecked` (no time left), with
-`kerberosPrincipal` (a label), `tgtEndTime` and the ticket's encryption types;
-`serviceTicket` is `found` or `notFound` for the SPN, with its encryption types
-and key version (`serviceTicketKeyVersion`, off Windows). `kerberosTicketCache`
+`unavailable` (no Kerberos library) or `notChecked` (no time left, or macOS),
+with `kerberosPrincipal` (a label), `tgtEndTime` and the ticket's encryption
+types; `serviceTicket` is `found` or `notFound` for the SPN, with its
+encryption types and key version (`serviceTicketKeyVersion`, off Windows).
+They are read for the SPN shown: when the diagnostic client's evidence login
+requests another SPN than the one sqlcmd's own driver check read them for
+(after a routing redirect, say), what that login read replaces them, with its
+records and limitations. `kerberosTicketCache`
 keeps its meaning: `found`, `notFound`, `unverified` when the cache could not
 be read, `notChecked`, and `notApplicable` on Windows. When the client's own
 security package failed at the login without a code that explains it, and the
 cache held no valid ticket-granting ticket and no valid service ticket for the
-SPN, the login had no Kerberos credentials to present: a confirmed finding
-(suspected where tickets are not listed). A code says more, and a server that
+SPN, the login had no Kerberos credentials to present: a confirmed finding. It
+is not drawn when the login may have used other credentials: a valid ticket for
+a host-based SPN's service on another host name, which the Kerberos library can
+canonicalize the SPN's host name to, or another cache in the collection. A code
+says more, and a server that
 answered the login was presented credentials, so neither gets it. sqlcmd's own
 driver runs in the same process with the same credentials: its failed login
 gets the finding when the server answered none of it and the diagnostic

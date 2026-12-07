@@ -4511,9 +4511,18 @@ impl Diagnosis {
             Skip::BlockedBy(CheckId::ConnectionAttempt)
         };
         self.skip_rest(CheckId::ConnectionAttempt, &skip);
+        // With `-E` the driver's check reads the credentials of its own, for
+        // the SPN it shows: what that read gave, and its records, which a read
+        // for another SPN replaces below.
+        let own_records = self.errors.len();
         self.enrich_driver_check(driver_check, endpoint.as_ref(), self.request.timeout())
             .await;
+        let own_records = own_records..self.errors.len();
         check = self.checks[driver_check].clone();
+        let own_read = check
+            .field("kerberosTicketCache")
+            .is_some()
+            .then(|| (self.kerberos_credentials.clone(), own_records));
 
         // A refused login or database is not repeated, unless an
         // ActiveDirectoryIntegrated login's choice between Microsoft Entra and
@@ -4537,14 +4546,21 @@ impl Diagnosis {
             let (transport, spn, spn_source) = (self.transport, self.spn.take(), self.spn_source);
             let client = Box::pin(self.evidence_attempt(target)).await;
             self.transport = transport;
-            match self.spn.take() {
+            // Whether the SPN shown is now one the driver's own read was not
+            // for.
+            let spn_replaced = match self.spn.take() {
                 Some(recorded) if self.request.server_spn.is_none() => {
+                    let replaced = spn.as_deref() != Some(recorded.as_str());
                     diagnostic_client_spn(&mut check, &recorded);
                     self.spn = Some(recorded);
                     self.spn_source = SPN_DIAGNOSTIC_CLIENT;
+                    replaced
                 }
-                _ => (self.spn, self.spn_source) = (spn, spn_source),
-            }
+                _ => {
+                    (self.spn, self.spn_source) = (spn, spn_source);
+                    false
+                }
+            };
             let tds = self.checks.drain(checks..).next();
             for error in &mut self.errors[errors..] {
                 error.superseded = true;
@@ -4557,23 +4573,14 @@ impl Diagnosis {
                 evidence_left = evidence_left
                     .saturating_sub(Duration::from_millis(tds.duration_ms.unwrap_or_default()));
                 // The client's SSPI login read the Kerberos credentials, which
-                // can be slow, within what was left of its time limit: the
-                // driver's check shows what it read, unless it has its own
-                // (`-E`), and they are not read again. A failed read's records
-                // are then the driver check's too.
-                if check.field("kerberosTicketCache").is_none()
-                    && tds.field("kerberosTicketCache").is_some()
+                // can be slow, within what was left of its time limit, for the
+                // SPN it requested: the driver's check shows what it read,
+                // unless it has its own (`-E`) for the SPN it still shows, and
+                // they are not read again.
+                if tds.field("kerberosTicketCache").is_some()
+                    && (check.field("kerberosTicketCache").is_none() || spn_replaced)
                 {
-                    check.fields.extend(
-                        tds.fields
-                            .iter()
-                            .filter(|f| kerberos::FIELD_KEYS.contains(&f.key))
-                            .cloned(),
-                    );
-                    if let Some(credentials) = &self.kerberos_credentials {
-                        self.errors
-                            .extend(credentials.records(CheckId::ConnectionAttempt));
-                    }
+                    self.take_client_credentials(&mut check, &tds, own_read);
                 }
                 check.subphases = tds.subphases;
                 let mut fields = tds.fields;
@@ -4730,12 +4737,58 @@ impl Diagnosis {
         if server_answered || check.field("failedPhase") != Some(Stage::Login.name()) {
             return;
         }
-        if let Some((certainty, text)) = self
+        if let Some(text) = self
             .kerberos_credentials
             .as_ref()
             .and_then(kerberos::Credentials::missing_ticket_finding)
         {
-            self.finding_once(certainty, CheckId::ConnectionAttempt, text);
+            self.finding_once(Certainty::Confirmed, CheckId::ConnectionAttempt, text);
+        }
+    }
+
+    /// Shows on the driver's check the Kerberos credentials the diagnostic
+    /// client's login read, for the SPN the check now shows, with that read's
+    /// records. `own` is the check's own read, for another SPN, and the range
+    /// of its records: those records go, and so do the limitations and the
+    /// finding only that read gave.
+    fn take_client_credentials(
+        &mut self,
+        check: &mut Check,
+        tds: &Check,
+        own: Option<(Option<kerberos::Credentials>, std::ops::Range<usize>)>,
+    ) {
+        check
+            .fields
+            .retain(|f| !kerberos::FIELD_KEYS.contains(&f.key));
+        check.fields.extend(
+            tds.fields
+                .iter()
+                .filter(|f| kerberos::FIELD_KEYS.contains(&f.key))
+                .cloned(),
+        );
+        let read = self.kerberos_credentials.clone();
+        if let Some((own, records)) = own {
+            self.errors.drain(records);
+            // A read that was not done within its time limit has only that
+            // limitation.
+            let said = |read: &Option<kerberos::Credentials>| match read {
+                Some(read) => (read.limitations(), read.deprecated_encryption_finding()),
+                None => (vec![kerberos::not_checked_limitation()], None),
+            };
+            let (own_limitations, own_finding) = said(&own);
+            let (limitations, finding) = said(&read);
+            self.limitations
+                .retain(|l| !own_limitations.contains(l) || limitations.contains(l));
+            if let Some(stale) = own_finding.filter(|f| finding.as_ref() != Some(f)) {
+                self.findings.retain(|f| {
+                    !(f.certainty == Certainty::Informational
+                        && f.check == CheckId::ConnectionAttempt
+                        && f.text == stale)
+                });
+            }
+        }
+        if let Some(read) = &read {
+            self.errors.extend(read.records(CheckId::ConnectionAttempt));
         }
     }
 
@@ -6140,11 +6193,11 @@ impl Diagnosis {
                     Error::Security(security) if kerberos::SecuritySignal::of(security).is_none()
                 );
                 self.checks.push(check);
-                if let Some((certainty, text)) = missing_ticket
+                if let Some(missing) = missing_ticket
                     && unexplained
                     && failed_phase == Some(Stage::Login)
                 {
-                    self.finding_once(certainty, CheckId::ConnectionAttempt, text);
+                    self.finding_once(Certainty::Confirmed, CheckId::ConnectionAttempt, missing);
                 }
                 self.authentication = Some(classified.auth);
                 self.finding_quoting(
@@ -12487,16 +12540,14 @@ pub(crate) mod tests {
     /// A FILE credentials cache as MIT krb5's library reads it, in `state`;
     /// `named` by `KRB5CCNAME` or the default.
     fn cache_credentials(state: kerberos::State, named: bool) -> kerberos::Credentials {
-        let mut credentials = kerberos::Credentials::new(
+        kerberos::Credentials::new(
             kerberos::Store::Cache {
                 kind: Some("FILE".to_string()),
                 path: Some("/tmp/krb5cc_1000".to_string()),
                 named,
             },
             state,
-        );
-        credentials.lists_tickets = true;
-        credentials
+        )
     }
 
     /// Credentials read as a cache's, with `read`.
@@ -14846,14 +14897,15 @@ pub(crate) mod tests {
     /// the login (it was presented credentials), it is not said.
     #[test]
     fn a_client_login_failure_without_kerberos_credentials_is_a_finding() {
-        let (certainty, text) = cache_credentials(kerberos::State::NoCache, true)
+        let text = cache_credentials(kerberos::State::NoCache, true)
             .missing_ticket_finding()
             .unwrap();
-        assert_eq!(certainty, Certainty::Confirmed);
         assert!(text.contains("KRB5CCNAME names does not exist"), "{text:?}");
         let claims = |report: &Report| {
             report.findings.iter().any(|f| {
-                f.check == CheckId::ConnectionAttempt && f.certainty == certainty && f.text == text
+                f.check == CheckId::ConnectionAttempt
+                    && f.certainty == Certainty::Confirmed
+                    && f.text == text
             })
         };
         let generic = || {
@@ -17745,13 +17797,13 @@ pub(crate) mod tests {
     fn a_missing_ticket_cache_is_claimed_only_where_it_was_looked_for() {
         let default = cache_credentials(kerberos::State::NoCache, false);
         assert_eq!(
-            default.missing_ticket_finding().unwrap().1.render("en-US"),
+            default.missing_ticket_finding().unwrap().render("en-US"),
             "This user has no Kerberos credentials cache, so the integrated login had no \
              Kerberos credentials to present."
         );
         let named = cache_credentials(kerberos::State::NoCache, true);
         assert_eq!(
-            named.missing_ticket_finding().unwrap().1.render("en-US"),
+            named.missing_ticket_finding().unwrap().render("en-US"),
             "The Kerberos credentials cache KRB5CCNAME names does not exist, so the integrated \
              login had no Kerberos credentials to present."
         );
@@ -21031,6 +21083,101 @@ pub(crate) mod tests {
                     .field("spn")
                     .is_some_and(|spn| spn.starts_with("MSSQLSvc")),
                 "{attempt:#?}"
+            );
+        }
+    }
+
+    /// With `-E`, the driver's check reads the Kerberos credentials for the SPN
+    /// made for the endpoint. When the diagnostic client's login then follows
+    /// a routing redirect and requests another SPN, which the check shows, the
+    /// credentials it shows are the ones read for that SPN, with that read's
+    /// records, limitations and findings only.
+    #[test]
+    fn the_driver_check_shows_the_credentials_read_for_the_spn_it_shows() {
+        // The SPN the mock security context requests, where it was sent.
+        const REQUESTED: &str = "MSSQLSvc/mock:1433";
+        // A valid ticket-granting ticket, and a service ticket encrypted with
+        // `etype`.
+        fn valid(etype: i32, key_version: u32) -> kerberos::Credentials {
+            let mut credentials = cache_credentials(kerberos::State::Valid, false);
+            credentials.service_ticket = Some(Some(kerberos::Ticket {
+                encryption: Some(etype),
+                session_key: Some(18),
+                key_version: Some(key_version),
+                ..kerberos::Ticket::default()
+            }));
+            credentials
+        }
+        // Credentials whose principal names the SPN they were read for: for
+        // the SPN requested, an AES service ticket; for any other, `other`.
+        fn read(
+            spn: Option<String>,
+            other: fn() -> kerberos::Credentials,
+        ) -> kerberos::Credentials {
+            let mut credentials = if spn.as_deref() == Some(REQUESTED) {
+                valid(18, 7)
+            } else {
+                other()
+            };
+            credentials.principal = spn;
+            credentials
+        }
+        fn unreadable_elsewhere(spn: Option<String>) -> kerberos::Credentials {
+            read(spn, || unreadable_credentials(None))
+        }
+        fn rc4_elsewhere(spn: Option<String>) -> kerberos::Credentials {
+            read(spn, || valid(23, 3))
+        }
+        // How each read for the gateway's SPN, which no longer counts, shows.
+        type Case = (fn(Option<String>) -> kerberos::Credentials, &'static str);
+        let cases: [Case; 2] = [
+            (unreadable_elsewhere, "credentials could not be read"),
+            (rc4_elsewhere, "encrypted with rc4-hmac"),
+        ];
+        for (lookup, stale) in cases {
+            let destination = EntraServer::start();
+            let gateway = EntraServer::start_routing(Some(destination.port));
+            let (hook, _) = fake_driver(driver_failure(
+                "08S01",
+                0,
+                "TCP Provider: An existing connection was forcibly closed by the remote host.",
+            ));
+            let mut request = gateway.request(Depth::ConnectionAttempt, Authentication::Integrated);
+            request.driver = Some(hook);
+            let report = run_with(request, |diagnosis| {
+                diagnosis.security_context_provider = Some(std::sync::Arc::new(MockCredentials));
+                diagnosis.credentials_lookup = Some(cache_lookup(lookup));
+            });
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            assert_eq!(
+                (
+                    attempt.field("diagnosticClient"),
+                    attempt.field("redirected")
+                ),
+                (Some("connected"), Some("true")),
+                "{report:#?}"
+            );
+            assert_eq!(attempt.field("spn"), Some(REQUESTED), "{attempt:#?}");
+            assert_eq!(attempt.field("kerberosPrincipal"), Some(REQUESTED));
+            assert_eq!(attempt.field("ticketGrantingTicket"), Some("valid"));
+            assert_eq!(attempt.field("serviceTicketKeyVersion"), Some("7"));
+            assert!(
+                !report
+                    .errors
+                    .iter()
+                    .any(|r| r.source == "kerberos" && !r.superseded),
+                "{:#?}",
+                report.errors
+            );
+            assert!(
+                !report.limitations.iter().any(|l| l.contains(stale)),
+                "{stale}: {:#?}",
+                report.limitations
+            );
+            assert!(
+                !report.findings.iter().any(|f| f.text.contains(stale)),
+                "{stale}: {:#?}",
+                report.findings
             );
         }
     }

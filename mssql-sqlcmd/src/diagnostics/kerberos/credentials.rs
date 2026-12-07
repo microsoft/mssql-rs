@@ -15,8 +15,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::super::redact::Category;
-use super::super::{Certainty, CheckId, ErrorRecord, Field, LocalizedText};
-use super::{gss_major_name, hex, krb5_error_name};
+use super::super::{CheckId, ErrorRecord, Field, LocalizedText};
+use super::{hex, krb5_error_name};
 
 /// Where the credentials are kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,13 +63,17 @@ pub(crate) enum State {
     /// The cache, or the logon session, held none.
     NoTicket,
     /// There was no cache.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     NoCache,
     /// The cache, or the logon session's tickets, could not be read.
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     Unreadable,
     /// No Kerberos library to read the cache with.
     #[cfg_attr(not(unix), allow(dead_code))]
     Unavailable,
+    /// The cache is not read on this platform (macOS).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    NotRead,
 }
 
 impl State {
@@ -80,6 +84,7 @@ impl State {
             Self::NoTicket | Self::NoCache => "absent",
             Self::Unreadable => "unreadable",
             Self::Unavailable => "unavailable",
+            Self::NotRead => "notChecked",
         }
     }
 }
@@ -117,13 +122,6 @@ pub(crate) enum Failure {
     /// The Kerberos library's error code.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Krb5 { code: i32, message: Option<String> },
-    /// GSSAPI's major status and the Kerberos library's error, its minor.
-    #[cfg_attr(not(unix), allow(dead_code))]
-    Gssapi {
-        major: u32,
-        minor: i32,
-        message: Option<String>,
-    },
     /// The NTSTATUS of the Windows LSA call that failed.
     #[cfg_attr(not(windows), allow(dead_code))]
     Lsa { status: i32, call: &'static str },
@@ -137,12 +135,6 @@ impl Failure {
             Self::Krb5 { code, .. } if system_error(*code) => format!("errno {code}"),
             Self::Krb5 { code, .. } => {
                 krb5_error_name(*code).map_or_else(|| hex(*code), str::to_string)
-            }
-            Self::Gssapi { minor, .. } if *minor != 0 => {
-                krb5_error_name(*minor).map_or_else(|| hex(*minor), str::to_string)
-            }
-            Self::Gssapi { major, .. } => {
-                gss_major_name(*major).map_or_else(|| hex(*major as i32), str::to_string)
             }
             Self::Lsa { status, .. } => {
                 ntstatus_name(*status).map_or_else(|| hex(*status), str::to_string)
@@ -176,16 +168,22 @@ pub(crate) struct Credentials {
     /// ticket-granting ticket's client.
     pub(crate) principal: Option<String>,
     pub(crate) tgt: Option<Ticket>,
-    /// Whether the reader lists the tickets, rather than reading only the
-    /// default credentials' principal and lifetime.
-    pub(crate) lists_tickets: bool,
-    /// The service ticket for the SPN, when the tickets were listed and an
-    /// SPN was known: `Some(None)` when none was found.
+    /// The service ticket for the SPN, when an SPN was known: `Some(None)`
+    /// when none was found.
     pub(crate) service_ticket: Option<Option<Ticket>>,
     /// Whether, with none found for a host-based SPN (`service@host`), a
     /// ticket for the same service on another host name was: the Kerberos
     /// library can canonicalize such an SPN's host name before asking.
     pub(crate) service_ticket_for_another_host: bool,
+    /// Whether, with no valid one for the SPN itself, a valid ticket for its
+    /// service on another host name was cached, which the login may have used
+    /// after canonicalizing the host name.
+    pub(crate) valid_ticket_for_another_host: bool,
+    /// The other caches with a principal in the collection this cache is the
+    /// primary one of (`DIR`, `KCM`, `KEYRING`): for a login that does not
+    /// name its credentials, the Kerberos library can choose one of those
+    /// for the server instead.
+    pub(crate) other_caches: usize,
     pub(crate) failure: Option<Failure>,
 }
 
@@ -197,9 +195,10 @@ impl Credentials {
             state,
             principal: None,
             tgt: None,
-            lists_tickets: false,
             service_ticket: None,
             service_ticket_for_another_host: false,
+            valid_ticket_for_another_host: false,
+            other_caches: 0,
             failure: None,
         }
     }
@@ -238,25 +237,20 @@ impl Credentials {
         }
         if let Some(spn) = spn {
             let found = last(tickets, |t| names_spn(&t.server, spn)).map(|t| t.ticket);
-            self.service_ticket_for_another_host = found.is_none()
-                && spn.split_once('@').is_some_and(|(service, host)| {
-                    !service.contains('/')
-                        && tickets.iter().any(|t| {
-                            let name = t.server.rsplit_once('@').map_or(&*t.server, |(n, _)| n);
-                            name.split_once('/').is_some_and(|(other, other_host)| {
-                                other.eq_ignore_ascii_case(service)
-                                    && !other_host.eq_ignore_ascii_case(host)
-                            })
-                        })
-                });
+            let elsewhere: Vec<&Listed> = tickets
+                .iter()
+                .filter(|t| for_another_host(&t.server, spn))
+                .collect();
+            self.service_ticket_for_another_host = found.is_none() && !elsewhere.is_empty();
+            self.valid_ticket_for_another_host = elsewhere.iter().any(|t| !t.ticket.expired);
             self.service_ticket = Some(found);
         }
     }
 
     /// The check's fields. `kerberosTicketCache` keeps what it reported
     /// before the credentials were read: whether a cache was `found` or
-    /// `notFound`, `unverified` when it could not be read, and
-    /// `notApplicable` on Windows.
+    /// `notFound`, `unverified` when it could not be read, `notChecked` where
+    /// it is not read, and `notApplicable` on Windows.
     pub(crate) fn fields(&self) -> Vec<Field> {
         let mut fields = Vec::new();
         match &self.store {
@@ -266,6 +260,7 @@ impl Credentials {
                     match self.state {
                         State::NoCache => "notFound",
                         State::Unreadable | State::Unavailable => "unverified",
+                        State::NotRead => "notChecked",
                         State::Valid | State::Expired | State::NoTicket => "found",
                     },
                 ));
@@ -362,17 +357,22 @@ impl Credentials {
                 "The Kerberos library could not be loaded, so the credentials cache was not read.",
                 vec![],
             )),
-            State::Valid | State::Expired | State::NoTicket | State::NoCache => {
-                if !self.lists_tickets && !logon_session {
-                    limitations.push(LocalizedText::new(
-                        "diagnose.limitation.kerberos_tickets_not_listed",
-                        "On this platform only the default Kerberos credentials' principal and \
-                         lifetime are read, not the cache's tickets: a ticket-granting ticket is \
-                         not told apart from a service ticket, and encryption types are not read.",
-                        vec![],
-                    ));
-                }
-            }
+            State::NotRead => limitations.push(LocalizedText::new(
+                "diagnose.limitation.kerberos_cache_not_read",
+                "The Kerberos credentials cache is not read on this platform, so whether a valid \
+                 ticket was available is not known.",
+                vec![],
+            )),
+            State::Valid | State::Expired | State::NoTicket | State::NoCache => {}
+        }
+        if self.other_caches > 0 {
+            limitations.push(LocalizedText::new(
+                "diagnose.limitation.kerberos_cache_collection",
+                "The Kerberos credentials shown are those of the primary cache of a collection \
+                 that holds other caches: the Kerberos library can choose one of those for the \
+                 server, so which credentials the login used is not known.",
+                vec![],
+            ));
         }
         if logon_session && matches!(self.state, State::NoTicket | State::Expired) {
             limitations.push(LocalizedText::new(
@@ -421,33 +421,13 @@ impl Credentials {
     }
 
     /// The error-chain records of a read that failed, in the words of what
-    /// failed: the Kerberos library's, or GSSAPI's then the Kerberos
-    /// library's, or the Windows LSA call's.
+    /// failed: the Kerberos library's, or the Windows LSA call's.
     pub(crate) fn records(&self, check: CheckId) -> Vec<ErrorRecord> {
         let Some(failure) = &self.failure else {
             return Vec::new();
         };
         match failure {
             Failure::Krb5 { code, message } => vec![kerberos_record(check, *code, message)],
-            Failure::Gssapi {
-                major,
-                minor,
-                message,
-            } => {
-                let mut outer = ErrorRecord::new("gssapi", check, String::new());
-                outer.message = LocalizedText::new(
-                    "diagnose.error.kerberos_credentials_unreadable",
-                    "The default Kerberos credentials could not be read.",
-                    vec![],
-                );
-                outer.code = gss_major_name(*major).map(str::to_string);
-                outer.native_error = Some(*major as i32);
-                let mut records = vec![outer];
-                if *minor != 0 {
-                    records.push(kerberos_record(check, *minor, message));
-                }
-                records
-            }
             Failure::Lsa { status, call } => {
                 let mut record = ErrorRecord::new("lsa", check, String::new());
                 record.message = LocalizedText::new(
@@ -462,17 +442,21 @@ impl Credentials {
         }
     }
 
-    /// The finding when a credentials cache held no valid ticket-granting
-    /// ticket, so a login had no Kerberos credentials to present; `None` for
-    /// a logon session, whose tickets Windows gets when needed, or when a
-    /// valid service ticket for the SPN was cached. Confirmed where the
-    /// tickets are listed or there was no cache; suspected where only the
-    /// default credentials were read, which cannot show a service ticket.
-    pub(crate) fn missing_ticket_finding(&self) -> Option<(Certainty, LocalizedText)> {
+    /// The finding, confirmed, when a credentials cache held no valid
+    /// ticket-granting ticket, so a login had no Kerberos credentials to
+    /// present; `None` for a logon session, whose tickets Windows gets when
+    /// needed, or when a ticket the login may have used instead was cached: a
+    /// valid service ticket for the SPN, or for its service on another host
+    /// name the SPN's may have been canonicalized to, or the collection holds
+    /// other caches the library can choose for the server.
+    pub(crate) fn missing_ticket_finding(&self) -> Option<LocalizedText> {
         let Store::Cache { named, .. } = &self.store else {
             return None;
         };
-        if matches!(self.service_ticket, Some(Some(ticket)) if !ticket.expired) {
+        if matches!(self.service_ticket, Some(Some(ticket)) if !ticket.expired)
+            || self.valid_ticket_for_another_host
+            || self.other_caches > 0
+        {
             return None;
         }
         let text = match self.state {
@@ -515,14 +499,9 @@ impl Credentials {
                     vec![],
                 ),
             },
-            State::Valid | State::Unreadable | State::Unavailable => return None,
+            State::Valid | State::Unreadable | State::Unavailable | State::NotRead => return None,
         };
-        let certainty = if self.lists_tickets || self.state == State::NoCache {
-            Certainty::Confirmed
-        } else {
-            Certainty::Suspected
-        };
-        Some((certainty, text))
+        Some(text)
     }
 
     /// The finding when the service ticket for the SPN is encrypted with a
@@ -646,7 +625,7 @@ fn system_error(code: i32) -> bool {
 
 /// Whether a Kerberos library code from reading a cache's principal means
 /// there is no cache.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn no_cache(code: i32) -> bool {
     matches!(code, super::KRB5_FCC_NOFILE | super::KRB5_CC_NOTFOUND)
 }
@@ -678,6 +657,22 @@ pub(crate) fn names_spn(server: &str, spn: &str) -> bool {
         }
     };
     server.eq_ignore_ascii_case(&spn)
+}
+
+/// Whether `server`, a ticket's service principal, is for the service a
+/// host-based `spn` (`service@host`) names, on another host name.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn for_another_host(server: &str, spn: &str) -> bool {
+    let Some((service, host)) = spn
+        .split_once('@')
+        .filter(|(service, _)| !service.contains('/'))
+    else {
+        return false;
+    };
+    let name = server.rsplit_once('@').map_or(server, |(name, _)| name);
+    name.split_once('/').is_some_and(|(other, other_host)| {
+        other.eq_ignore_ascii_case(service) && !other_host.eq_ignore_ascii_case(host)
+    })
 }
 
 /// A Kerberos encryption type as IANA names it, else its number.
@@ -721,6 +716,7 @@ fn logon_type_name(kind: u32) -> String {
 }
 
 /// The time now, in seconds since the Unix epoch.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -941,16 +937,14 @@ mod tests {
 
     /// A FILE cache as MIT krb5's library reads it, listing its tickets.
     fn cache(named: bool) -> Credentials {
-        let mut credentials = Credentials::new(
+        Credentials::new(
             Store::Cache {
                 kind: Some("FILE".to_string()),
                 path: Some("/tmp/krb5cc_1000".to_string()),
                 named,
             },
             State::NoTicket,
-        );
-        credentials.lists_tickets = true;
-        credentials
+        )
     }
 
     #[test]
@@ -1011,6 +1005,7 @@ mod tests {
             (State::NoCache, "notFound", "absent"),
             (State::Unreadable, "unverified", "unreadable"),
             (State::Unavailable, "unverified", "unavailable"),
+            (State::NotRead, "notChecked", "notChecked"),
         ] {
             let mut read = cache(false);
             read.state = state;
@@ -1113,15 +1108,14 @@ mod tests {
             ["diagnose.limitation.kerberos_library_unavailable"]
         );
 
-        let mut unlisted = cache(false);
-        unlisted.state = State::Valid;
-        unlisted.lists_tickets = false;
+        let mut not_read = cache(false);
+        not_read.state = State::NotRead;
         assert_eq!(
-            ids(&unlisted.limitations()),
-            ["diagnose.limitation.kerberos_tickets_not_listed"]
+            ids(&not_read.limitations()),
+            ["diagnose.limitation.kerberos_cache_not_read"]
         );
 
-        let mut windows = Credentials::new(
+        let windows = Credentials::new(
             Store::LogonSession(Some(Logon {
                 kind: NEW_CREDENTIALS_LOGON,
                 package: "Negotiate".to_string(),
@@ -1129,7 +1123,6 @@ mod tests {
             })),
             State::NoTicket,
         );
-        windows.lists_tickets = true;
         assert_eq!(
             ids(&windows.limitations()),
             [
@@ -1168,49 +1161,34 @@ mod tests {
 
     #[test]
     fn a_cache_without_a_valid_tgt_is_a_finding_a_logon_session_is_not() {
-        let finding = |state: State, named: bool, listed: bool| {
+        let finding = |state: State, named: bool| {
             let mut read = cache(named);
             read.state = state;
-            read.lists_tickets = listed;
-            read.missing_ticket_finding()
-                .map(|(certainty, text)| (certainty, text.id.unwrap()))
+            read.missing_ticket_finding().and_then(|text| text.id)
         };
         assert_eq!(
-            finding(State::NoCache, true, true),
-            Some((
-                Certainty::Confirmed,
-                "diagnose.finding.kerberos_named_cache_not_found"
-            ))
+            finding(State::NoCache, true),
+            Some("diagnose.finding.kerberos_named_cache_not_found")
         );
         assert_eq!(
-            finding(State::NoCache, false, true),
-            Some((
-                Certainty::Confirmed,
-                "diagnose.finding.kerberos_cache_not_found"
-            ))
+            finding(State::NoCache, false),
+            Some("diagnose.finding.kerberos_cache_not_found")
         );
         assert_eq!(
-            finding(State::NoTicket, false, false),
-            Some((Certainty::Suspected, "diagnose.finding.kerberos_no_tgt")),
-            "a service ticket cannot be ruled out where none were listed"
+            finding(State::NoTicket, false),
+            Some("diagnose.finding.kerberos_no_tgt")
         );
         assert_eq!(
-            finding(State::NoCache, false, false),
-            Some((
-                Certainty::Confirmed,
-                "diagnose.finding.kerberos_cache_not_found"
-            )),
-            "no cache holds no service ticket either"
+            finding(State::Expired, false),
+            Some("diagnose.finding.kerberos_tgt_expired")
         );
-        assert_eq!(
-            finding(State::Expired, false, true),
-            Some((
-                Certainty::Confirmed,
-                "diagnose.finding.kerberos_tgt_expired"
-            ))
-        );
-        for state in [State::Valid, State::Unreadable, State::Unavailable] {
-            assert_eq!(finding(state, false, true), None, "{state:?}");
+        for state in [
+            State::Valid,
+            State::Unreadable,
+            State::Unavailable,
+            State::NotRead,
+        ] {
+            assert_eq!(finding(state, false), None, "{state:?}");
         }
 
         let mut expired = cache(false);
@@ -1223,7 +1201,7 @@ mod tests {
             )],
             None,
         );
-        let (_, text) = expired.missing_ticket_finding().unwrap();
+        let text = expired.missing_ticket_finding().unwrap();
         assert!(text.contains("expired at 2023-11-14T22:13:20Z"), "{text:?}");
 
         // A valid service ticket for the SPN serves without a TGT.
@@ -1236,6 +1214,65 @@ mod tests {
 
         let windows = Credentials::new(Store::LogonSession(None), State::NoTicket);
         assert_eq!(windows.missing_ticket_finding(), None);
+    }
+
+    /// A cache without a valid ticket-granting ticket does not show that a
+    /// login had no credentials when it may have used others: a valid ticket
+    /// for a host-based SPN's service on the host name the library can
+    /// canonicalize the SPN's to, or another cache's in the collection.
+    #[test]
+    fn credentials_the_login_may_have_used_instead_rule_out_the_finding() {
+        let tgt = listed("krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL", 100, true, 18);
+        let canonical =
+            |expired| listed("MSSQLSvc/sql.example.local@EXAMPLE.LOCAL", 200, expired, 18);
+        for (tickets, finding) in [
+            (vec![canonical(false)], None),
+            (vec![tgt.clone(), canonical(false)], None),
+            (
+                vec![canonical(true)],
+                Some("diagnose.finding.kerberos_no_tgt"),
+            ),
+            (
+                vec![tgt.clone(), canonical(true)],
+                Some("diagnose.finding.kerberos_tgt_expired_at"),
+            ),
+        ] {
+            let mut read = cache(false);
+            read.read_tickets(&tickets, Some("MSSQLSvc@sql"));
+            assert_eq!(
+                read.missing_ticket_finding().and_then(|text| text.id),
+                finding,
+                "{tickets:#?}"
+            );
+        }
+        // A service principal with a port is asked for as it is.
+        let mut ported = cache(false);
+        ported.read_tickets(
+            &[listed(
+                "MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL",
+                200,
+                false,
+                18,
+            )],
+            Some("MSSQLSvc/sql:1433"),
+        );
+        assert_eq!(
+            ported.missing_ticket_finding().and_then(|text| text.id),
+            Some("diagnose.finding.kerberos_no_tgt")
+        );
+
+        let mut primary = cache(false);
+        primary.read_tickets(&[tgt], None);
+        assert!(primary.missing_ticket_finding().is_some());
+        primary.other_caches = 1;
+        assert_eq!(primary.missing_ticket_finding(), None);
+        assert_eq!(
+            ids(&primary.limitations()),
+            [
+                "diagnose.limitation.kerberos_cache_collection",
+                "diagnose.limitation.kerberos_etypes_of_tickets",
+            ]
+        );
     }
 
     #[test]
@@ -1287,24 +1324,6 @@ mod tests {
             (Some(1), None, None)
         );
         assert!(read.limitations()[0].contains("(errno 1)"));
-
-        read.failure = Some(Failure::Gssapi {
-            major: 7 << 16,
-            minor: super::super::KRB5_FCC_NOFILE,
-            message: None,
-        });
-        let codes: Vec<_> = read
-            .records(CheckId::ConnectionAttempt)
-            .iter()
-            .map(|r| (r.source, r.code.clone()))
-            .collect();
-        assert_eq!(
-            codes,
-            [
-                ("gssapi", Some("GSS_S_NO_CRED".to_string())),
-                ("kerberos", Some("KRB5_FCC_NOFILE".to_string()))
-            ]
-        );
 
         read.failure = Some(Failure::Lsa {
             status: 0xC000_005F_u32 as i32,
