@@ -9,7 +9,9 @@ import contextvars
 import gc
 import sys
 import threading
+import time
 import warnings
+import weakref
 from types import SimpleNamespace
 
 import mssql_py_core
@@ -424,8 +426,16 @@ def test_cancel_connect_does_not_abandon_owned_cleanup(
 @pytest.mark.parametrize("owned", [False, True])
 @pytest.mark.parametrize("completion_queued", [False, True])
 def test_cancelled_connect_cannot_send_token_before_tokio_processes_cancellation(
-    builtin_context, builtin_sdk, mock_tds_server, monkeypatch, owned, completion_queued
+    builtin_context, builtin_sdk, mock_tds_server, monkeypatch, capfd, owned, completion_queued
 ):
+    harness = getattr(mssql_py_core, "_EntraRecoveryAuth", None)
+    if harness is None:
+        pytest.skip("requires a debug build with recovery authentication test hooks")
+    collector = harness()
+    release_native = threading.Event()
+    references = []
+    releases = []
+
     async def run():
         loop = asyncio.get_running_loop()
         closing = asyncio.Event()
@@ -445,6 +455,8 @@ def test_cancelled_connect_cannot_send_token_before_tokio_processes_cancellation
                 ):
                     native_settled_sync.set()
                     loop.call_soon_threadsafe(native_settled.set)
+                    # Force native publication to occur after observer-loop shutdown.
+                    releases.append(release_native.wait(10))
 
         async def close(instance):
             closing.set()
@@ -467,6 +479,7 @@ def test_cancelled_connect_cannot_send_token_before_tokio_processes_cancellation
 
             options["token_provider"] = DefaultAzureCredential()
         future = connect(context, **options)
+        references.append(weakref.ref(future))
         await asyncio.wait_for(closing.wait(), 2)
         # Withhold the runtime bridge's cancellation callback to model a busy
         # Tokio executor; the caller-loop authentication callback must suffice.
@@ -493,7 +506,7 @@ def test_cancelled_connect_cannot_send_token_before_tokio_processes_cancellation
                     return call_soon(complete_before_observer, context=context)
                 return call_soon(callback, *args, context=context)
 
-            monkeypatch.setattr(loop, "call_soon", queue_completion)
+            patch.setattr(loop, "call_soon", queue_completion)
         else:
             future.cancel()
         release.set()
@@ -505,8 +518,24 @@ def test_cancelled_connect_cannot_send_token_before_tokio_processes_cancellation
         assert builtin_sdk.instances[0].close_calls == (1 if owned else 0)
         assert not mock_tds_server.has_received_token(builtin_sdk.instances[0].token)
         assert any("token acquisition cancelled" in message for message in messages)
+        # Resume withheld delivery cancellation before closing the observer loop.
+        for callback in callbacks:
+            callback(future)
 
-    asyncio.run(run())
+    try:
+        with monkeypatch.context() as patch:
+            asyncio.run(run())
+    finally:
+        release_native.set()
+    deadline = time.monotonic() + 2
+    while references[0]() is not None:
+        collector.collect_python_references()
+        gc.collect()
+        assert time.monotonic() < deadline, "Native connect delivery did not settle"
+        time.sleep(0)
+    assert releases == [True]
+    assert not mock_tds_server.has_received_token(builtin_sdk.instances[0].token)
+    assert "Event loop is closed" not in capfd.readouterr().err
 
 
 def test_login_timeout_still_closes_owned_credential(builtin_context, builtin_sdk):
