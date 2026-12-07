@@ -558,19 +558,26 @@ records the checks, **not** a performance verdict; the lab comparator rejects
 smoke artifacts.
 
 **Scheduled runs** leave the scenario and operation overrides unset and collect
-four adjacent pairs for **every** ordinary workload. ON runs first twice and
-OFF first twice. A workload regresses only if the ON median exceeds the OFF
-median by **strictly more than its allowed margin in at least 3 of 4 pairs**.
+four adjacent pairs for **every** ordinary workload, ON first in every other
+pair. A pair's ratio is its ON median over its OFF median. A workload **fails**
+when the lower one-sided 90% bound on its geometric-mean pair ratio is above its
+allowed margin, and **passes** when the upper bound is below it. Otherwise its
+whole scenario runs 4 more pairs, up to 12, where the median pair ratio decides
+([sequential decision](perf-lab/mars-gate-policy.md#sequential-decision)). A
+run stopped earlier with `run-mars-pairs.py --max-pairs` reports such a
+workload **inconclusive**, which fails.
 The margin is 5%, unless
 [`perf-lab/mars-gate-policy.md`](perf-lab/mars-gate-policy.md) allows that
 workload more on that host for SQL Server's own, measured MARS cost
 (`perf-lab/mars-gate-allowances.json`). The report shows each workload's
-margin and its SQL Server share: the extra SQL Server CPU with MARS ON, from
-`server_cpu_seconds`, as a share of the OFF time. No historical or
+pairs, bounds, margin and SQL Server share: the extra SQL Server CPU with MARS
+ON, from `server_cpu_seconds`, as a share of the OFF time. No historical or
 Microsoft sample votes. The combined `results/comparison.json` retains the
 historical `benchmarks` and adds `mars.benchmarks` and `mars.overlap`. Native
-JSON is retained separately in `results/mars/round{1..4}/<scenario>-{off,on}.json`
-and `results/mars/overlap-on.json`. Each host has its own verdict.
+JSON is retained separately in `results/mars/round<N>/<scenario>-{off,on}.json`,
+rounds 1–4 and up to 12 for an extended scenario, and in
+`results/mars/overlap-on.json`. `results/mars/run.json` records the stage plans,
+which the comparator recomputes and checks. Each host has its own verdict.
 
 ### Historical baseline gate and confirmation
 

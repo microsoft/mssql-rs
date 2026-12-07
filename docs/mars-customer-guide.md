@@ -60,12 +60,12 @@ Negative means faster with MARS.
 
 Measured with `mssql-odbc-bench` on one Windows VM (32 vCPUs) running SQL
 Server 2025 and the benchmark, over TLS with 16 KB packets: four alternating
-pairs of five samples per workload, as the CI performance gate runs them. This
-driver is built from commit `1f804a84`; Microsoft ODBC Driver 18 is 18.6.2.1.
-This driver's parameter row comes from two further runs, because one round of
-the first was disturbed. Over a network every request also pays the round
-trip, with MARS or without it, so small requests lose less, relatively, than
-here; uploads and, on older servers, large reads lose more.
+pairs of five samples per workload, the CI performance gate's first stage.
+This driver is built from commit `1f804a84`; Microsoft ODBC Driver 18 is
+18.6.2.1. This driver's parameter row comes from two further runs, because one
+round of the first was disturbed. Over a network every request also pays the
+round trip, with MARS or without it, so small requests lose less, relatively,
+than here; uploads and, on older servers, large reads lose more.
 
 ## Why
 
