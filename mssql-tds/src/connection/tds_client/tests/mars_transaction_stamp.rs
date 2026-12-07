@@ -5,34 +5,6 @@
 //! behind a transaction manager request within the stamping request's bounds.
 
 use super::*;
-use crate::connection::transport::network_transport::SmpTransportTemplate;
-use crate::connection::transport::smp::INITIAL_SMP_WINDOW;
-use crate::core::EncryptionSetting;
-
-/// A primary client of a MARS connection, as `activate_mars` leaves it; the
-/// returned duplex end keeps the connection open.
-fn mars_primary() -> (TdsClient, Arc<MarsConnection>, tokio::io::DuplexStream) {
-    let mut primary = create_test_client_with_tokens(Vec::new());
-    let (stream, peer) = tokio::io::duplex(64 * 1024);
-    let template = SmpTransportTemplate {
-        encryption: None,
-        packet_size: 4096,
-        encryption_setting: EncryptionSetting::PreferOff,
-        use_tds74_tls_wrapping: false,
-        column_encryption_supported: false,
-        data_classification_version: None,
-    };
-    let recovery = std::mem::replace(&mut *primary.recovery_context, RecoveryContext::new());
-    let mars = MarsConnection::new(
-        SmpMultiplexer::start(Box::new(stream), INITIAL_SMP_WINDOW),
-        template,
-        &primary.negotiated_settings,
-        recovery,
-    );
-    primary.mars = Some(Arc::clone(&mars));
-    primary.mars_state = Some(Box::new(MarsClientState::new_primary()));
-    (primary, mars, peer)
-}
 
 /// The wait for a transaction request holding the barrier ends at the stamping
 /// request's budget or cancellation, and what it took is charged, in whole
