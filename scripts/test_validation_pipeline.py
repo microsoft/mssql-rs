@@ -2231,9 +2231,14 @@ def test_miri_is_limited_to_windows_and_linux_x64_pr_jobs():
         command = run[shell]
         assert "rustup toolchain install $(miriToolchain)" in command
         assert "--component miri,rust-src" in command
-        assert f"cargo +$(miriToolchain) miri setup --target {target}" in command
-        assert "cargo +$(miriToolchain) miri nextest run" in command
-        assert command.count("$(miriToolchain)") == 3
+        setup = f"cargo +$(miriToolchain) miri setup --target {target}"
+        fetch = "cargo +$(miriToolchain) fetch"
+        test = "cargo +$(miriToolchain) miri nextest run"
+        assert setup in command
+        assert fetch in command
+        assert test in command
+        assert command.index(setup) < command.index(fetch) < command.index(test)
+        assert command.count("$(miriToolchain)") == 4
         assert "nightly-" not in command
         assert f"--target {target}" in command
         for argument in (
@@ -2242,7 +2247,7 @@ def test_miri_is_limited_to_windows_and_linux_x64_pr_jobs():
         ):
             assert argument in command
         if shell == "pwsh":
-            assert command.count("if ($LASTEXITCODE -ne 0) { throw ") == 3
+            assert command.count("if ($LASTEXITCODE -ne 0) { throw ") == 4
             assert run["env"]["MIRIFLAGS"] == "-Zmiri-seed=0"
         else:
             assert command.count("set -euo pipefail") == 2
