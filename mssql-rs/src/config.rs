@@ -32,7 +32,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// The credential flow requested by the server token challenge.
+/// The credential flow configured for challenge-time token acquisition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TokenAuthenticationMethod {
@@ -309,8 +309,8 @@ impl AuthMethod {
     /// always stops login without retrying. Return the JWT as a Rust string.
     ///
     /// Clones share the provider, which can be called again on a new login,
-    /// including after routing or session recovery. No credential SDK is required
-    /// by the driver. Keep TLS certificate validation enabled in production.
+    /// including after routing or session recovery. Keep TLS certificate
+    /// validation enabled in production.
     pub fn token_provider(provider: impl TokenProvider + 'static) -> Self {
         Self::token_provider_for(TokenAuthenticationMethod::Custom, provider)
     }
