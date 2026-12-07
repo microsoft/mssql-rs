@@ -1118,9 +1118,6 @@ pub(super) fn record_sent_vector_dimensions(
     client: WireLease,
     dimensions: &[(usize, u16)],
 ) -> Result<WireLease, SqlReturn> {
-    if dimensions.is_empty() {
-        return Ok(client);
-    }
     if write_vector_dimensions(stmt, dimensions).is_err() {
         return_client_idle(dbc, statement_handle, client);
         if let Ok(mut stmt_state) = stmt.inner.lock() {
@@ -1137,10 +1134,16 @@ pub(super) fn record_sent_vector_dimensions(
     Ok(client)
 }
 
+/// Writes without a wire claim. Only an all-ignored parameter array calls it
+/// directly: nothing is sent, but msodbcsql still declares the parameters.
+/// An empty `dimensions` never touches the IPD lock.
 pub(super) fn write_vector_dimensions(
     stmt: &StmtHandle,
     dimensions: &[(usize, u16)],
 ) -> Result<(), ()> {
+    if dimensions.is_empty() {
+        return Ok(());
+    }
     let ipd = unsafe { handle_from_raw::<DescHandle>(stmt.ipd) };
     let Ok(mut ipd_state) = ipd.inner.lock() else {
         error!("recording vector dimensions: ipd mutex poisoned");
@@ -3781,6 +3784,11 @@ mod tests {
                 .join()
         });
 
+        assert_eq!(
+            write_vector_dimensions(stmt, &[]),
+            Ok(()),
+            "no vector parameters never takes the IPD lock"
+        );
         let result = record_sent_vector_dimensions(dbc, stmt, handles.stmt, client, &[(0, 3)]);
         assert!(matches!(result, Err(SQL_ERROR)));
         assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
