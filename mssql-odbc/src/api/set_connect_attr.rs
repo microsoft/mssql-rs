@@ -215,8 +215,7 @@ unsafe fn sql_set_connect_attr_w_impl(
         SQL_ATTR_CURRENT_CATALOG => {
             return unsafe { set_current_catalog(dbc, value_ptr, string_length) };
         }
-        // Fans out to every statement on the connection, so it takes statement
-        // locks and must not hold the DBC mutex while doing so.
+        // Manages its own DBC-to-STMT locking; call before taking the outer DBC guard.
         SQL_ATTR_QUERY_TIMEOUT => return set_query_timeout(dbc, value_ptr as usize as u64),
         _ => {}
     }
