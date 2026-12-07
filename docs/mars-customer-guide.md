@@ -7,7 +7,7 @@ repository leaves MARS off by default.
 
 Turn MARS on when the application needs more than one active statement on a
 connection. It is a capability, not a speed-up: most workloads take about as
-long with MARS as without it, a few take longer, and two are faster.
+long with MARS as without it, a few take longer, and a few are faster.
 
 ## When to turn MARS on
 
@@ -131,7 +131,7 @@ reads overlaps the application's own.
   that ends later. The driver reads the settings again before the next request
   that runs alone. ODBC's `SQL_ATTR_CURRENT_CATALOG` then reports the database
   the server uses, which can differ from what Microsoft ODBC Driver 18 reports
-  ([parity deviation 48](../mssql-odbc/docs/parity-deviations.md)).
+  ([parity deviation 49](../mssql-odbc/docs/parity-deviations.md)).
 - **Expect long statements to hold up the others.** SQL Server switches between
   the requests of a connection only while a statement returns rows (for example
   `SELECT`, `FETCH`, `RECEIVE`). Other statements, such as a long `UPDATE`, run
