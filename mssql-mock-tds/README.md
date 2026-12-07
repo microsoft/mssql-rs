@@ -15,7 +15,9 @@ not as a database or authentication service.
 
 - **Connection setup:** PreLogin and Login7, with database, collation, and
   4096-byte packet-size ENVCHANGE responses.
-- **TLS:** optional TLS for TDS 7.4 and strict TLS for TDS 8.0.
+- **TLS:** TLS 1.2 for PreLogin-wrapped TDS 7.4; strict TDS 8.0 uses the
+  host's supported TLS versions. SQL Server requires
+  [TDS 8.0 for TLS 1.3](https://learn.microsoft.com/en-us/sql/relational-databases/security/networking/tls-1-3).
 - **Authentication testing:** username/password and FedAuth login flows,
   including received-token inspection; credentials are not validated.
 - **Custom results:** register query responses with column metadata and rows.
@@ -130,6 +132,11 @@ than validating their schema. PLP chunks must be nonempty; an empty chunk list
 represents an empty value.
 
 ### Testing with TdsClient and controlled shutdown
+
+`QueryRegistry::set_json_ack(Some(vec![1]))` enables the JSON login
+acknowledgement for subsequent connections. `None` (the default) omits it;
+`Some(vec![0])` declines support. Other payloads can exercise invalid
+acknowledgements. The mock sends this only when LOGIN7 requested JSON.
 
 For this example, also add `mssql-tds = "0.4"` under `[dev-dependencies]` and
 place the test in your project's `tests/` directory. It uses the default
@@ -246,7 +253,7 @@ recovery.
 | SQL execution | No SQL engine or persistent data. Batch matching is case-insensitive and exact after parsing; no regex or wildcard matching. |
 | Unregistered requests | Unmatched SQL batches and RPCs return an empty DONE response, not an unknown-query error. Register expected responses explicitly. |
 | RPC | Matches registered text as uppercase UTF-16LE bytes within the raw request; send uppercase SQL on this path. No general parameter decoder, stored-procedure execution, or cursor engine. |
-| Transactions | Begin/commit/rollback messages are acknowledged; isolation and data changes are not enforced. |
+| Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Isolation and data changes are not enforced. |
 | Types and metadata | Only the types above are exposed; metadata is simplified, not a full SQL Server schema model. |
 | Packet sizes | Responses are not fragmented. Keep each complete response within the advertised 4096-byte packet size, including the 8-byte header and all tokens; clients such as `TdsClient` reject larger packets. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
 | Authentication | Login flows and token inspection are test aids, not credential verification. |

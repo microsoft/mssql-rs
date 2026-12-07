@@ -11,8 +11,11 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
-use crate::async_errors::{OperationalError, map_connection_claim, map_tds_error};
+use crate::async_errors::{OperationalError, map_connection_claim, map_pool_error, map_tds_error};
 use crate::async_handle::{CloseMode, CloseResult, check_cleanup_deadline};
+use crate::pool::error::PoolResult;
+
+pub(crate) const SETTLEMENT_TIMEOUT_SECONDS: u32 = 5;
 
 pub(crate) type CursorId = u64;
 pub(crate) type FetchId = u64;
@@ -83,6 +86,13 @@ pub(crate) struct ActiveOperation {
     pub(crate) cancel_handle: Option<CancelHandle>,
     /// Prevents a detached fetch from publishing results after its Python awaitable was cancelled.
     cancel_requested: bool,
+    delivery_pending: bool,
+}
+
+impl ActiveOperation {
+    fn matches_query(&self, operation_id: OperationId, fetch_id: Option<FetchId>) -> bool {
+        self.operation_id == operation_id && self.fetch_id == fetch_id
+    }
 }
 
 /// Mutex-protected connection lifecycle and operation ownership state.
@@ -165,10 +175,11 @@ impl SessionOperationGuard {
         }
     }
 
-    pub(crate) fn finish_execute(&mut self, has_open_batch: bool) {
-        self.session_state
+    pub(crate) fn finish_execute(&mut self, has_open_batch: bool) -> bool {
+        self.completed = self
+            .session_state
             .finish_execute(self.operation_id, has_open_batch);
-        self.completed = true;
+        self.completed
     }
 
     pub(crate) fn settle(&mut self, has_open_batch: bool) {
@@ -384,7 +395,16 @@ impl AsyncConnectionState {
         };
 
         let operation_id = self.allocate_operation_id();
-        let cancel_handle = CancelHandle::new();
+        let mut cancel_handle = if drain_previous {
+            state
+                .active_operation
+                .as_mut()
+                .and_then(|active| active.cancel_handle.take())
+                .unwrap_or_default()
+        } else {
+            CancelHandle::new()
+        };
+        cancel_handle.set_cancel_timeout_secs(SETTLEMENT_TIMEOUT_SECONDS);
         state.active_operation = Some(ActiveOperation {
             cursor_id: Some(cursor_id),
             operation_id,
@@ -392,6 +412,7 @@ impl AsyncConnectionState {
             phase: OperationPhase::Executing,
             cancel_handle: Some(cancel_handle),
             cancel_requested: false,
+            delivery_pending: false,
         });
 
         let child_handle = state
@@ -433,6 +454,7 @@ impl AsyncConnectionState {
             phase: OperationPhase::Executing,
             cancel_handle: None,
             cancel_requested: false,
+            delivery_pending: false,
         });
         Ok((operation_id, previous))
     }
@@ -507,6 +529,7 @@ impl AsyncConnectionState {
             phase: OperationPhase::Closing,
             cancel_handle: None,
             cancel_requested: false,
+            delivery_pending: false,
         });
         Ok(CursorCloseClaim {
             operation_id,
@@ -514,20 +537,44 @@ impl AsyncConnectionState {
         })
     }
 
-    pub(crate) fn finish_execute(&self, operation_id: OperationId, has_open_batch: bool) {
+    pub(crate) fn finish_execute(&self, operation_id: OperationId, has_open_batch: bool) -> bool {
         let mut state = self.lock();
         let Some(active) = state.active_operation.as_mut() else {
-            return;
+            return true;
         };
         if active.operation_id != operation_id {
-            return;
+            return true;
+        }
+        if active.cancel_requested {
+            return false;
         }
 
-        if has_open_batch {
+        if has_open_batch && !active.delivery_pending {
             active.phase = OperationPhase::Fetching;
-        } else {
+        } else if !has_open_batch {
             state.active_operation = None;
         }
+        true
+    }
+
+    pub(crate) fn cancel_execute(&self, operation_id: OperationId) -> bool {
+        let cancel_handle = {
+            let mut state = self.lock();
+            let Some(active) = state.active_operation.as_mut() else {
+                return false;
+            };
+            if active.operation_id != operation_id || active.phase != OperationPhase::Executing {
+                return false;
+            }
+            let Some(cancel_handle) = active.cancel_handle.take() else {
+                return false;
+            };
+            active.cancel_requested = true;
+            self.mark_for_discard();
+            cancel_handle
+        };
+        cancel_handle.cancel();
+        true
     }
 
     /// Publishes a completed fetch only while it still owns an uncancelled read.
@@ -556,13 +603,62 @@ impl AsyncConnectionState {
             return FetchCompletion::CancellationRequested;
         }
 
-        active.fetch_id = None;
         if !result_set_exhausted || has_open_batch {
-            active.phase = OperationPhase::Fetching;
+            if !active.delivery_pending {
+                active.fetch_id = None;
+                active.phase = OperationPhase::Fetching;
+            }
         } else {
             state.active_operation = None;
         }
         FetchCompletion::Published
+    }
+
+    pub(crate) fn defer_query_delivery(
+        &self,
+        operation_id: OperationId,
+        fetch_id: Option<FetchId>,
+    ) {
+        let mut state = self.lock();
+        if let Some(active) = state.active_operation.as_mut()
+            && active.matches_query(operation_id, fetch_id)
+        {
+            active.delivery_pending = true;
+        }
+    }
+
+    pub(crate) fn query_delivery_pending(
+        &self,
+        operation_id: OperationId,
+        fetch_id: Option<FetchId>,
+    ) -> bool {
+        self.lock().active_operation.as_ref().is_some_and(|active| {
+            active.matches_query(operation_id, fetch_id) && active.delivery_pending
+        })
+    }
+
+    pub(crate) fn owns_query(&self, operation_id: OperationId, fetch_id: Option<FetchId>) -> bool {
+        self.lock()
+            .active_operation
+            .as_ref()
+            .is_some_and(|active| active.matches_query(operation_id, fetch_id))
+    }
+
+    pub(crate) fn publish_query_delivery(
+        &self,
+        operation_id: OperationId,
+        fetch_id: Option<FetchId>,
+    ) {
+        let mut state = self.lock();
+        if let Some(active) = state.active_operation.as_mut()
+            && active.matches_query(operation_id, fetch_id)
+            && active.delivery_pending
+            && !active.cancel_requested
+        {
+            active.delivery_pending = false;
+            active.fetch_id = None;
+            active.phase = OperationPhase::Fetching;
+        }
     }
 
     pub(crate) fn restore_fetch(&self, operation_id: OperationId, fetch_id: FetchId) {
@@ -680,15 +776,16 @@ impl AsyncConnectionState {
         state.active_operation = None;
     }
 
-    pub(crate) fn complete_close(
+    pub(crate) fn complete_close<T>(
         &self,
         mode: CloseMode,
         deadline: Instant,
-        result: PyResult<()>,
+        result: PyResult<T>,
+        finish: impl FnOnce(T, bool) -> PoolResult<()>,
         sender: &watch::Sender<Option<CloseResult>>,
     ) {
         let mut state = self.lock();
-        let result = result.and_then(|()| {
+        let result = result.and_then(|value| {
             check_cleanup_deadline(deadline)
                 .map_err(|error| map_tds_error("Connection cleanup failed", error, Vec::new()))?;
             if matches!(mode, CloseMode::Commit) && state.broken {
@@ -696,21 +793,45 @@ impl AsyncConnectionState {
                     "Connection was interrupted during commit cleanup; outcome may be unknown; connection discarded",
                 ));
             }
-            Ok(())
+            Ok(finish(value, self.must_discard()))
         });
-        if result.is_err() {
+        if !matches!(&result, Ok(Ok(()))) {
             self.mark_for_discard();
             state.broken = true;
         }
         state.lifecycle = ConnectionLifecycle::Closed;
         state.active_operation = None;
-        // Publish under the cancellation lock so late poisoning cannot race success.
+        // Python error normalization can re-enter the logical connection.
+        drop(state);
+        let result = result.and_then(|returned| returned.map_err(map_pool_error));
         sender.send_replace(Some(result.map_err(Arc::new)));
     }
 
     pub(crate) fn mark_broken(&self) {
-        self.mark_for_discard();
         let mut state = self.lock();
+        self.mark_for_discard();
+        Self::mark_broken_locked(&mut state);
+    }
+
+    pub(crate) fn mark_broken_if_owned(
+        &self,
+        operation_id: OperationId,
+        fetch_id: Option<FetchId>,
+    ) -> bool {
+        let mut state = self.lock();
+        if !state
+            .active_operation
+            .as_ref()
+            .is_some_and(|active| active.matches_query(operation_id, fetch_id))
+        {
+            return false;
+        }
+        self.mark_for_discard();
+        Self::mark_broken_locked(&mut state);
+        true
+    }
+
+    fn mark_broken_locked(state: &mut AsyncSessionState) {
         state.broken = true;
         if state.lifecycle == ConnectionLifecycle::Open {
             state.lifecycle = ConnectionLifecycle::Broken;
@@ -740,6 +861,47 @@ mod tests {
         AsyncConnectionState, ClaimError, ConnectionLifecycle, FetchCompletion, OperationPhase,
         PreflightTask, SessionOperationGuard,
     };
+
+    #[test]
+    fn close_error_normalization_allows_session_reentry() {
+        use pyo3::prelude::*;
+        use pyo3::types::PyCFunction;
+
+        use crate::async_errors::OperationalError;
+        use crate::async_handle::CloseMode;
+        use crate::pool::error::PoolError;
+
+        let state = Arc::new(AsyncConnectionState::new());
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let original = Python::attach(|py| {
+            let error_type = py.get_type::<OperationalError>();
+            let original = error_type.getattr("__init__").unwrap().unbind();
+            let state = state.clone();
+            let unlocked = unlocked.clone();
+            let initialize = PyCFunction::new_closure(py, None, None, move |_, _| {
+                unlocked.store(state.inner.try_lock().is_ok(), Ordering::SeqCst);
+                Ok::<(), PyErr>(())
+            })
+            .unwrap();
+            error_type.setattr("__init__", initialize).unwrap();
+            original
+        });
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        state.complete_close(
+            CloseMode::Rollback,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            Ok(()),
+            |(), _| Err(PoolError::CleanupTimeout),
+            &sender,
+        );
+        Python::attach(|py| {
+            py.get_type::<OperationalError>()
+                .setattr("__init__", original.bind(py))
+                .unwrap();
+        });
+        assert!(receiver.borrow().as_ref().unwrap().is_err());
+        assert!(unlocked.load(Ordering::SeqCst));
+    }
 
     #[tokio::test(start_paused = true)]
     #[allow(clippy::await_holding_lock)] // Expire the mock deadline while authorization is blocked.
@@ -943,6 +1105,58 @@ mod tests {
         assert!(second.drain_previous);
         state.finish_execute(second.operation_id, false);
         assert!(state.lock().active_operation.is_none());
+    }
+
+    #[test]
+    fn undelivered_results_retain_cancellable_execute_and_fetch_generations() {
+        for fetching in [false, true] {
+            for cancelled in [false, true] {
+                let state = AsyncConnectionState::new();
+                let execute = state.claim_execute(1).unwrap();
+                let fetch_id = if fetching {
+                    assert!(state.finish_execute(execute.operation_id, true));
+                    Some(state.claim_fetch(1).unwrap().fetch_id)
+                } else {
+                    None
+                };
+                state.defer_query_delivery(execute.operation_id, fetch_id);
+                if let Some(fetch_id) = fetch_id {
+                    assert_eq!(
+                        state.finish_fetch(execute.operation_id, fetch_id, false, true),
+                        FetchCompletion::Published
+                    );
+                } else {
+                    assert!(state.finish_execute(execute.operation_id, true));
+                }
+                assert_eq!(state.claim_fetch(1).unwrap_err(), ClaimError::Busy);
+                assert_eq!(state.claim_execute(1).unwrap_err(), ClaimError::Busy);
+                assert_eq!(state.claim_execute(2).unwrap_err(), ClaimError::Busy);
+                assert!(state.query_delivery_pending(execute.operation_id, fetch_id));
+                if cancelled {
+                    assert!(match fetch_id {
+                        Some(fetch_id) => state.cancel_fetch(execute.operation_id, fetch_id),
+                        None => state.cancel_execute(execute.operation_id),
+                    });
+                }
+                state.publish_query_delivery(execute.operation_id, fetch_id);
+                if cancelled {
+                    assert!(state.query_delivery_pending(execute.operation_id, fetch_id));
+                    assert_eq!(state.claim_fetch(1).unwrap_err(), ClaimError::Busy);
+                } else {
+                    assert!(!state.query_delivery_pending(execute.operation_id, fetch_id));
+                    let next = state.claim_fetch(1).unwrap();
+                    assert!(!match fetch_id {
+                        Some(fetch_id) => state.cancel_fetch(execute.operation_id, fetch_id),
+                        None => state.cancel_execute(execute.operation_id),
+                    });
+                    assert_eq!(
+                        state.finish_fetch(next.operation_id, next.fetch_id, true, false),
+                        FetchCompletion::Published
+                    );
+                }
+                assert_eq!(state.must_discard(), cancelled);
+            }
+        }
     }
 
     #[test]

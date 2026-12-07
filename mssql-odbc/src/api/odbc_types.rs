@@ -84,6 +84,7 @@ pub const DATACLASSIFICATION_VERSION_DEFAULT: u8 = 1;
 /// msodbcsql `DATACLASSIFICATION_VERSION_MAX`: version 2 adds sensitivity rank.
 pub const DATACLASSIFICATION_VERSION_MAX: u8 = 2;
 
+pub const SQL_COPT_SS_AUTOBEGINTXN: SqlInteger = 1402;
 pub const SQL_COPT_SS_LONGASMAX: SqlInteger = 1403;
 pub const SQL_XL_OFF: usize = 0;
 pub const SQL_XL_ON: usize = 1;
@@ -265,6 +266,7 @@ pub const SQL_DRIVER_VER: SqlUSmallInt = 7;
 pub const SQL_FETCH_DIRECTION: SqlUSmallInt = 8;
 pub const SQL_ODBC_API_CONFORMANCE: SqlUSmallInt = 9;
 pub const SQL_ODBC_VER: SqlUSmallInt = 10;
+pub const SQL_ODBC_SAG_CLI_CONFORMANCE: SqlUSmallInt = 12;
 pub const SQL_SERVER_NAME: SqlUSmallInt = 13;
 pub const SQL_SEARCH_PATTERN_ESCAPE: SqlUSmallInt = 14;
 pub const SQL_ODBC_SQL_CONFORMANCE: SqlUSmallInt = 15;
@@ -499,6 +501,7 @@ pub const SQL_U_UNION_ALL: u32 = 0x0000_0002;
 pub const SQL_FD_FETCH_NEXT: u32 = 0x0000_0001;
 pub const SQL_SCCO_READ_ONLY: u32 = 0x0000_0001;
 pub const SQL_OAC_LEVEL2: u16 = 0x0002;
+pub const SQL_OSCC_NOT_COMPLIANT: u16 = 0x0000;
 pub const SQL_OSC_CORE: u16 = 0x0001;
 pub const SQL_CB_CLOSE: u16 = 1;
 /// `SQL_SQL_CONFORMANCE`: entry-level SQL-92, matching msodbcsql18.
@@ -690,6 +693,9 @@ pub const SQL_SS_UDT: SqlSmallInt = -151;
 pub const SQL_SS_XML: SqlSmallInt = -152;
 pub const SQL_SS_TABLE: SqlSmallInt = -153;
 pub const SQL_SS_VECTOR: SqlSmallInt = -156;
+pub const SQL_SS_JSON: SqlSmallInt = -157;
+pub const SQL_DESC_LITERAL_PREFIX: SqlUSmallInt = 27;
+pub const SQL_DESC_LITERAL_SUFFIX: SqlUSmallInt = 28;
 
 /// Start of the driver-specific SQL type id range (`odbc/sqlsrv.h`). It is -80,
 /// not -150: the SS ids above sit well below it, so msodbcsql maps the ones it
@@ -896,10 +902,8 @@ pub const SQL_INSENSITIVE: SqlULen = 1;
 pub const SQL_SC_UNIQUE: SqlULen = 2;
 /// `SQL_ATTR_RETRIEVE_DATA` default: data is retrieved on fetch.
 pub const SQL_RD_ON: SqlULen = 1;
-/// Value msodbcsql substitutes for any non-zero `SQL_ATTR_MAX_LENGTH` request,
-/// reporting `01S02`. The cap is cosmetic on both drivers: a value longer than
-/// this is still returned whole.
-pub const MSODBCSQL_MAX_LENGTH: SqlULen = 8000;
+/// Smallest nonzero `SQL_ATTR_MAX_LENGTH` accepted by msodbcsql.
+pub const MIN_TEXT_SIZE: SqlULen = 8000;
 /// Largest `SQL_ATTR_QUERY_TIMEOUT` msodbcsql accepts; larger requests are
 /// clamped to it and reported with `01S02` (`MAX_QUERY_TIMEOUT`,
 /// msodbcsql `sqlcmisc.cpp:3988`).

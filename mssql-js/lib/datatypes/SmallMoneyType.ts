@@ -19,6 +19,7 @@ export class SmallMoneyType extends DataType {
     value: bigint | number | string | Date | boolean | null,
     _encoding?: Encoding,
   ): unknown {
+    void _encoding;
     this.validate(value);
     return fromJsToSmallMoneyTransformer(value as number | null);
   }

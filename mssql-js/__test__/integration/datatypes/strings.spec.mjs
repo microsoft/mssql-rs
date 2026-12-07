@@ -41,7 +41,10 @@ test('test varchar size with request class.', async (t) => {
     let result = await request.query(query);
 
     t.assert(result.rowCount === 1, 'Expected to fetch exactly 1 row');
-    t.assert(result.IRecordSet[0].string === 'tests', "Expected to get the input string");
+    t.assert(
+      result.IRecordSet[0].string === 'tests',
+      'Expected to get the input string',
+    );
     await connection.close();
     t.pass('Query executed successfully');
   } catch (error) {
@@ -63,7 +66,10 @@ test('test varchar size with smaller data with request class.', async (t) => {
     let result = await request.query(query);
 
     t.assert(result.rowCount === 1, 'Expected to fetch exactly 1 row');
-    t.assert(result.IRecordSet[0].string === 'hi', "Expected to get the input string");
+    t.assert(
+      result.IRecordSet[0].string === 'hi',
+      'Expected to get the input string',
+    );
     await connection.close();
     t.pass('Query executed successfully');
   } catch (error) {
@@ -82,7 +88,7 @@ test('test varchar size with larger data with request class.', async (t) => {
 
     request.input('@str', TYPES.VarChar(5), 'hello world');
 
-    //expect the query to throw an error 
+    //expect the query to throw an error
     await t.throwsAsync(request.query(query));
     await connection.close();
     t.pass('Query correctly failed');

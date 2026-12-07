@@ -7,6 +7,11 @@ trigger:
 pr: none
 
 parameters:
+- name: nativeJsonParity
+  displayName: Run only native JSON parity against development driver build 196395
+  type: boolean
+  default: false
+
 - name: linuxImage
   displayName: Agent image for x64 Linux jobs
   type: string
@@ -57,19 +62,119 @@ variables:
   msodbcsqlVersion: '18.6.2.1'
 
 stages:
-- template: templates/validation-stages.yml
-  parameters:
-    linuxImage: ${{ parameters.linuxImage }}
-    linuxArmImage: ${{ parameters.linuxArmImage }}
-    buildType: ${{ parameters.buildType }}
-    RunFuzz: ${{ parameters.RunFuzz }}
-    RunLongHaul: ${{ parameters.RunLongHaul }}
-    sqlInstanceMode: ${{ parameters.sqlInstanceMode }}
-    sqlImageTag: ${{ parameters.sqlImageTag }}
-    # This pipeline only ever runs in the mssql-rs project, so it names the
-    # trusted pools outright rather than deriving them from System.TeamProject.
-    poolName: RUST-X64-WUS3
-    armPoolName: RUST-ARM64-WUS3
-    utilPoolName: RUST-UTIL-WUS3
-    # Runs with internal resource access, so keep the infra stages.
-    includeInfraStages: true
+- ${{ if eq(parameters.nativeJsonParity, false) }}:
+  - template: templates/validation-stages.yml
+    parameters:
+      linuxImage: ${{ parameters.linuxImage }}
+      linuxArmImage: ${{ parameters.linuxArmImage }}
+      buildType: ${{ parameters.buildType }}
+      RunFuzz: ${{ parameters.RunFuzz }}
+      RunLongHaul: ${{ parameters.RunLongHaul }}
+      sqlInstanceMode: ${{ parameters.sqlInstanceMode }}
+      sqlImageTag: ${{ parameters.sqlImageTag }}
+      # This pipeline only ever runs in the mssql-rs project, so it names the
+      # trusted pools outright rather than deriving them from System.TeamProject.
+      poolName: RUST-X64-WUS3
+      armPoolName: RUST-ARM64-WUS3
+      utilPoolName: RUST-UTIL-WUS3
+      # Runs with internal resource access, so keep the infra stages.
+      includeInfraStages: true
+
+# Private manual validation only: never download this development driver into
+# the public GitHub PR pipeline or publish its binaries as test artifacts.
+- ${{ if eq(parameters.nativeJsonParity, true) }}:
+  - stage: Native_Json_Parity
+    displayName: Native JSON parity (development reference)
+    condition: and(eq(variables['Build.Reason'], 'Manual'), eq(variables['System.TeamProject'], 'mssql-rs'))
+    jobs:
+    - job: Native_Json_Parity_Windows
+      timeoutInMinutes: 120
+      pool:
+        name: RUST-X64-WUS3
+        demands:
+        - imageOverride -equals RUST-W22-SQL25
+      variables:
+        CARGO_TARGET_DIR: C:\cargo_target_dir
+      steps:
+      - template: templates/cargo-authenticate-template.yml
+        parameters:
+          osType: Windows
+      - template: templates/install-dependencies.yml
+        parameters:
+          osType: Windows
+          enableJsDeps: false
+      - template: templates/sql-setup-template.yml
+        parameters:
+          buildTarget: Windows
+      - task: PowerShell@2
+        displayName: Install retail ODBC SDK (unchanged header reference)
+        inputs:
+          pwsh: true
+          filePath: $(Build.SourcesDirectory)/.pipeline/scripts/install-msodbcsql.ps1
+          arguments: -Version '$(msodbcsqlVersion)'
+      # feature/JsonFeature at f112bcf703ff64cd2e46c9bee606e50289980ea5.
+      - task: DownloadPipelineArtifact@2
+        displayName: Download native JSON reference build 196395 (Windows x64)
+        inputs:
+          buildType: specific
+          project: '0ae1f703-2946-46a7-b17a-51983a7ab6ba'
+          definition: 1669
+          buildVersionToDownload: specific
+          buildId: 196395
+          artifactName: drop_Windows_BuildSignedOutput
+          itemPattern: retail/amd64/**
+          targetPath: '$(Agent.TempDirectory)/native-json-reference'
+      - pwsh: |
+          $ErrorActionPreference = 'Stop'
+          $reference = "$(Agent.TempDirectory)\native-json-reference\retail\amd64\msodbcsql18.dll"
+          if (-not (Test-Path $reference -PathType Leaf)) {
+            throw "Pinned reference driver not found: $reference"
+          }
+          Write-Host "Rust revision: $(Build.SourceVersion)"
+          Write-Host "Reference: build 196395, commit f112bcf703ff64cd2e46c9bee606e50289980ea5"
+          Write-Host "Reference file version: $((Get-Item $reference).VersionInfo.FileVersion)"
+          $env:ODBC_TEST_SERVER = 'localhost'
+          $env:ODBC_TEST_UID = 'sa'
+          $env:ODBC_TEST_PWD = $env:SQL_PASSWORD
+          $env:ODBC_TEST_TRUST_CERT = 'Yes'
+          $buildJobs = [Math]::Min(4, [Environment]::ProcessorCount)
+          ./mssql-odbc/tests/e2e/run_e2e.ps1 -CompareWithMsodbcsql `
+            -MsodbcsqlDll $reference -FilterTests '^json_(result|catalog)_test(_mt)?$' `
+            -BuildJobs $buildJobs
+          ./.pipeline/scripts/assert-json-test-results.ps1 -Path @(
+            'mssql-odbc/tests/e2e/build/junit-mssql-odbc.xml',
+            'mssql-odbc/tests/e2e/build/junit-msodbcsql.xml'
+          )
+        displayName: Compare JSON results and catalogs against pinned development driver (no skips)
+        env:
+          SQL_PASSWORD: $(SQL_PASSWORD)
+          RUST_BACKTRACE: full
+          MSSQL_ODBC_MT_SKIP_MODES: none
+          ODBC_E2E_FULL_TEST_OUTPUT: '1'
+      - task: PublishTestResults@2
+        displayName: Publish native JSON parity results
+        condition: succeededOrFailed()
+        inputs:
+          testResultsFormat: JUnit
+          testResultsFiles: $(Build.SourcesDirectory)/mssql-odbc/tests/e2e/build/junit-*.xml
+          testRunTitle: Native JSON parity (reference build 196395)
+          failTaskOnFailedTests: true
+          failTaskOnMissingResultsFile: true
+    - job: Native_Json_Parity_Linux
+      timeoutInMinutes: 120
+      pool:
+        name: Azure Pipelines
+        vmImage: ubuntu-24.04
+      steps:
+      - template: templates/native-json-parity-unix-template.yml
+        parameters:
+          osType: Linux
+    - job: Native_Json_Parity_MacOS
+      timeoutInMinutes: 120
+      pool:
+        name: Azure Pipelines
+        vmImage: macOS-latest
+      steps:
+      - template: templates/native-json-parity-unix-template.yml
+        parameters:
+          osType: MacOS

@@ -297,6 +297,29 @@ pub(crate) unsafe fn bound_param_to_rpc(
     Ok((parameter, outcome))
 }
 
+/// Builds the declaration template for a buffered data-at-execution parameter.
+///
+/// The application value is not read: the typed NULL supplies the target SQL
+/// type and metadata, while the actual value is converted after `SQLPutData`.
+///
+/// # Safety
+/// The binding's metadata must be valid; its value buffer is never accessed.
+pub(crate) unsafe fn buffered_dae_template(
+    name: impl Into<Option<String>>,
+    param: &BoundParam,
+    udt_names: Option<&UdtNames>,
+    long_as_max: bool,
+) -> Result<RpcParameter, ParamBuildError> {
+    let mut null_indicator = SQL_NULL_DATA;
+    let mut template = *param;
+    template.strlen_or_ind_ptr = &mut null_indicator;
+    template.octet_length_ptr = std::ptr::null_mut();
+    let (parameter, _) = unsafe { bound_param_to_rpc(name, &template, udt_names, long_as_max) }?;
+    parameter
+        .into_deferred_data_at_exec()
+        .map_err(|_| ParamBuildError::Value(ConvError::Internal))
+}
+
 /// Reads the application's value buffer and produces the corresponding
 /// [`SqlType`].
 ///
@@ -1049,12 +1072,11 @@ impl DaeTranscode {
     /// completed, so they decode lossily, as the materialized path would.
     ///
     /// Reports loss as [`Self::push`] does.
-    pub(crate) fn finish(&self, carry: &mut Vec<u8>) -> DaeChunk {
+    pub(crate) fn finish(&self, carry: &[u8]) -> DaeChunk {
         if carry.is_empty() {
             return DaeChunk::exact(Vec::new());
         }
-        let tail = std::mem::take(carry);
-        self.encode(&self.decode(&tail))
+        self.encode(&self.decode(carry))
     }
 
     /// How many trailing bytes begin a character that is not finished yet.
@@ -2370,20 +2392,17 @@ pub(crate) fn build_tvp_param_from_dae(
             let column = column
                 .as_ref()
                 .ok_or(ParamBuildError::TvpColumnUnbound(column_index))?;
-            let value = (|| {
-                let value = match cell.value.take() {
-                    Some(value) => value,
-                    None => buffered_dae_to_value(column, &cell.bytes, cell.is_null)?.0,
-                };
-                normalize_tvp_cell(column, value)
-            })()
-            .map_err(|error: ParamBuildError| {
-                ParamBuildError::TvpCellConversion {
+            let value = match cell.value.take() {
+                Some(value) => normalize_tvp_cell(column, value),
+                None => buffered_tvp_cell_to_value(column, &cell.bytes, cell.is_null),
+            }
+            .map_err(
+                |error: ParamBuildError| ParamBuildError::TvpCellConversion {
                     row: row_index,
                     column: column_index,
                     diagnostic: error.diag(),
-                }
-            })?;
+                },
+            )?;
             row.push(value);
         }
         rows.push(row);
@@ -2394,6 +2413,61 @@ pub(crate) fn build_tvp_param_from_dae(
         StatusFlags::NONE,
         SqlType::Table(type_name, Some(TvpTableData::new(column_defs, rows))),
     ))
+}
+
+/// Converts a TVP cell `SQLPutData` collected, exactly as the materialized
+/// table converts it.
+pub(crate) fn buffered_tvp_cell_to_value(
+    column: &BoundParam,
+    bytes: &[u8],
+    is_null: bool,
+) -> Result<SqlType, ParamBuildError> {
+    normalize_tvp_cell(column, buffered_dae_to_value(column, bytes, is_null)?.0)
+}
+
+/// The type name and column definitions a data-at-execution TVP streams with:
+/// its header goes out when the RPC opens and its rows follow as the
+/// application supplies them.
+///
+/// `None` when the type name or a column's metadata cannot be resolved up
+/// front. Such a table is collected instead, and the problem is reported when
+/// it is materialized.
+pub(crate) fn streamed_tvp_definition(
+    udt_names: Option<&UdtNames>,
+    columns: &[Option<BoundParam>],
+) -> Option<(TvpTypeName, Vec<TvpColumnDef>)> {
+    let type_name = tvp_type_name(udt_names).ok()?;
+    if columns.is_empty() {
+        return None;
+    }
+    let mut definitions = Vec::new();
+    definitions.try_reserve_exact(columns.len()).ok()?;
+    for column in columns {
+        definitions.push(tvp_column_def(column.as_ref()?).ok()?);
+    }
+    Some((type_name, definitions))
+}
+
+/// Whether a TVP cell supplied at execution can go to the wire chunk by chunk.
+///
+/// Only an unbounded MAX column with a C type of the same family qualifies:
+/// there the materialized conversion applies no length bound and the
+/// per-chunk [`DaeTranscode`] produces the bytes it would. Every other cell is
+/// collected and converted whole, so its truncation and conversion rules are
+/// unchanged; it is bounded by one cell, not the table.
+pub(crate) fn tvp_cell_streams(column: &BoundParam) -> bool {
+    let same_family = match column.sql_type {
+        SQL_VARCHAR | SQL_WVARCHAR => matches!(column.c_type, SQL_C_CHAR | SQL_C_WCHAR),
+        SQL_VARBINARY => column.c_type == SQL_C_BINARY,
+        _ => false,
+    };
+    same_family
+        && tvp_column_def(column).is_ok_and(|definition| {
+            matches!(
+                definition.column_type,
+                SqlType::VarcharMax(_) | SqlType::NVarcharMax(_) | SqlType::VarBinaryMax(_)
+            )
+        })
 }
 
 /// # Safety
@@ -5547,7 +5621,7 @@ mod tests {
         );
         let second = transcode.push(&mut carry, &[0xA9]).bytes;
         assert_eq!(second, vec![0xE9, 0x00], "the completed sequence follows");
-        assert!(transcode.finish(&mut carry).bytes.is_empty());
+        assert!(transcode.finish(&carry).bytes.is_empty());
     }
 
     /// Drives a whole streamed value through `transcode`, chunk by chunk, and
@@ -5561,7 +5635,7 @@ mod tests {
             had_loss |= pushed.had_loss;
             out.extend(pushed.bytes);
         }
-        let tail = transcode.finish(&mut carry);
+        let tail = transcode.finish(&carry);
         had_loss |= tail.had_loss;
         out.extend(tail.bytes);
         (out, had_loss)
@@ -5609,7 +5683,7 @@ mod tests {
         // U+00E9 as UTF-16LE, split between its two bytes.
         assert!(transcode.push(&mut carry, &[0xE9]).bytes.is_empty());
         assert_eq!(transcode.push(&mut carry, &[0x00]).bytes, vec![0xE9]);
-        assert!(transcode.finish(&mut carry).bytes.is_empty());
+        assert!(transcode.finish(&carry).bytes.is_empty());
 
         // A surrogate pair, whole and then split at every offset. U+1F600 has
         // no representation in this collation's code page, so every split must
@@ -5633,11 +5707,7 @@ mod tests {
         let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_WVARCHAR, SqlCollation::default());
         let mut carry = Vec::new();
         assert!(transcode.push(&mut carry, &[0xC3]).bytes.is_empty());
-        assert_eq!(
-            transcode.finish(&mut carry).bytes,
-            vec![0xFD, 0xFF],
-            "U+FFFD"
-        );
+        assert_eq!(transcode.finish(&carry).bytes, vec![0xFD, 0xFF], "U+FFFD");
     }
 
     /// The same truncated tail against a *narrow* target is the one
@@ -5656,7 +5726,7 @@ mod tests {
         let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_VARCHAR, windows_1252_collation());
         let mut carry = Vec::new();
         assert!(transcode.push(&mut carry, &[0xC3]).bytes.is_empty());
-        let tail = transcode.finish(&mut carry);
+        let tail = transcode.finish(&carry);
         assert_eq!(tail.bytes, b"?", "U+FFFD has no CP1252 representation");
         assert!(tail.had_loss);
     }

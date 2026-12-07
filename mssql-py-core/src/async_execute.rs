@@ -30,6 +30,7 @@ use crate::async_handle::LogicalConnection;
 use crate::async_parameters::{
     ParameterBindingPlan, ParameterMetadata, bind_parameters, parse_input_sizes,
 };
+use crate::async_query_recovery::{QueryControl, query_future_into_py};
 use crate::async_session::{
     AsyncConnectionState, CursorId, ExecuteClaim, OperationId, PreflightTask, SessionOperationGuard,
 };
@@ -40,6 +41,28 @@ use crate::types::ParameterHint;
 const EXECUTEMANY_PREFLIGHT_CHUNK_SIZE: usize = 256;
 const EXECUTEMANY_EXECUTION_YIELD_INTERVAL: usize = 256;
 const EXECUTEMANY_BUFFER_YIELD_INTERVAL: usize = 256;
+
+#[cfg(debug_assertions)]
+// Process-global test seam: no unrelated execute may publish while it is armed.
+static EXECUTE_PUBLICATION_HOOK: crate::async_fetch::PublicationHook =
+    crate::async_fetch::PublicationHook::new();
+
+#[cfg(debug_assertions)]
+#[pyfunction]
+pub(crate) fn _arm_execute_publication_pause<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    EXECUTE_PUBLICATION_HOOK.arm_python(py)
+}
+
+#[cfg(debug_assertions)]
+#[pyfunction]
+pub(crate) fn _release_execute_publication_pause() {
+    release_execute_publication_pause();
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn release_execute_publication_pause() {
+    EXECUTE_PUBLICATION_HOOK.release();
+}
 
 async fn yield_at_interval(completed: usize, interval: usize, phase: &'static str) {
     if completed.is_multiple_of(interval) {
@@ -254,6 +277,17 @@ impl ExecuteFailure {
             break_connection: true,
         }
     }
+
+    fn after_request(client: &TdsClient, error: Error, request_admitted: bool) -> Self {
+        Self {
+            error,
+            break_connection: request_admitted && client.is_connection_dead(),
+        }
+    }
+
+    fn breaks_session(&self, has_open_batch: bool) -> bool {
+        has_open_batch || self.break_connection
+    }
 }
 
 impl From<Error> for ExecuteFailure {
@@ -262,6 +296,22 @@ impl From<Error> for ExecuteFailure {
             error,
             break_connection: false,
         }
+    }
+}
+
+fn control_command_failure(
+    client: &TdsClient,
+    error: Error,
+    request_admitted: bool,
+) -> ExecuteFailure {
+    if !request_admitted
+        || (matches!(error, Error::OperationCancelledError(_))
+            && !client.has_open_batch()
+            && !client.is_connection_dead())
+    {
+        error.into()
+    } else {
+        ExecuteFailure::broken(error)
     }
 }
 
@@ -283,7 +333,10 @@ async fn execute_on_client(
     } = request;
 
     if drain_previous {
-        client.close_query().await?;
+        client
+            .close_query()
+            .await
+            .map_err(|error| ExecuteFailure::after_request(client, error, true))?;
     }
     let options = ExecuteOptions {
         timeout: if timeout == 0 { None } else { Some(timeout) },
@@ -291,16 +344,24 @@ async fn execute_on_client(
         ..Default::default()
     };
     if !autocommit && !client.has_active_transaction() {
+        let requests_admitted = client.requests_admitted();
         client
             .begin_transaction_with_options(
-                TransactionIsolationLevel::ReadCommitted,
+                TransactionIsolationLevel::NoChange,
                 None,
                 options.clone(),
             )
             .await
-            .map_err(ExecuteFailure::broken)?;
+            .map_err(|error| {
+                control_command_failure(
+                    client,
+                    error,
+                    client.requests_admitted() != requests_admitted,
+                )
+            })?;
     }
 
+    let requests_admitted = client.requests_admitted();
     let first = if use_prepare {
         // TODO(performance): Benchmark prepared-statement reuse independently
         // from placeholder scanning and scalar conversion.
@@ -334,14 +395,21 @@ async fn execute_on_client(
                 orphaned,
                 options,
             )
-            .await?
+            .await
     } else if rpc_parameters.is_empty() {
-        client.execute(operation.into_owned(), options).await?
+        client.execute(operation.into_owned(), options).await
     } else {
         client
             .execute_sp_executesql(operation.into_owned(), rpc_parameters, options)
-            .await?
-    };
+            .await
+    }
+    .map_err(|error| {
+        ExecuteFailure::after_request(
+            client,
+            error,
+            client.requests_admitted() != requests_admitted,
+        )
+    })?;
     Ok(match first {
         StatementResult::Rows => ExecuteOutcome::Rows(client.get_metadata().clone()),
         StatementResult::NoRows { rows_affected } if client.has_open_batch() => {
@@ -480,7 +548,7 @@ async fn execute_many_on_client(
         client
             .close_query()
             .await
-            .map_err(ExecuteFailure::broken)
+            .map_err(|error| control_command_failure(client, error, true))
             .map_err(|failure| ExecuteManyFailure {
                 failure,
                 row_index: 0,
@@ -523,7 +591,7 @@ async fn execute_many_on_client(
             let next = client
                 .advance()
                 .await
-                .map_err(ExecuteFailure::from)
+                .map_err(|error| ExecuteFailure::after_request(client, error, true))
                 .map_err(|failure| ExecuteManyFailure { failure, row_index })?;
             match next {
                 StatementResult::Rows => {
@@ -567,7 +635,11 @@ async fn read_buffered_row_set(
     let mut rows = VecDeque::new();
     loop {
         let mut writer = PyRowWriter::new(metadata.len());
-        if !client.next_row_into(&mut writer).await? {
+        if !client
+            .next_row_into(&mut writer)
+            .await
+            .map_err(|error| ExecuteFailure::after_request(client, error, true))?
+        {
             break;
         }
         rows.push_back(writer);
@@ -679,6 +751,34 @@ fn map_execute_error(error: Error, info_messages: Vec<SqlInfoMessage>) -> PyErr 
     )
 }
 
+async fn settle_cancelled_execute(
+    connection: &LogicalConnection,
+    operation_id: OperationId,
+    guard: &mut SessionOperationGuard,
+    control: &QueryControl,
+) -> PyResult<()> {
+    let mut client = connection
+        .lock_operation(operation_id)
+        .await
+        .map_err(|error| {
+            guard.settle(false);
+            control.complete_if_released();
+            map_claim_error(error)
+        })?;
+    let result = control.settle_open_batch(&mut client).await;
+    drop(client);
+    guard.settle(result.is_err());
+    control.complete_if_released();
+    result
+}
+
+fn cancelled_execute_error() -> PyErr {
+    map_execute_error(
+        Error::OperationCancelledError("Async query was cancelled".to_string()),
+        Vec::new(),
+    )
+}
+
 pub(crate) fn set_input_sizes(
     cursor: &mut PyAsyncCursor,
     sizes: &Bound<'_, PyAny>,
@@ -745,6 +845,17 @@ pub(crate) fn execute<'py>(
     let previous_rowcount = rowcount.swap(-1, Ordering::AcqRel);
     let previous_buffered_results = buffered_results.replace(VecDeque::new());
     let future_rowcount = rowcount.clone();
+    let query_control = QueryControl::for_delivery(
+        session_state.clone(),
+        "execute",
+        client.clone(),
+        fetch_state.clone(),
+        description_state.clone(),
+        buffered_results.clone(),
+        cursor.clone_ref(py).into_any(),
+    );
+    query_control.register_execute(operation_id);
+    let worker_control = query_control.clone();
 
     let future = async move {
         let mut operation_guard = SessionOperationGuard::new(future_state, operation_id);
@@ -779,12 +890,11 @@ pub(crate) fn execute<'py>(
 
         match result {
             Ok(outcome) => {
-                future_rowcount.store(outcome.rowcount(), Ordering::Release);
+                let next_rowcount = outcome.rowcount();
                 let has_open_batch = outcome.has_open_batch();
                 let has_result_set = outcome.has_rows();
                 let fetch_status = outcome.fetch_status();
                 record_result_set_status(outcome.result_set_status());
-                operation_guard.finish_execute(has_open_batch);
                 let metadata = match outcome {
                     ExecuteOutcome::Rows(metadata) => Some(metadata),
                     ExecuteOutcome::NoRows(_) | ExecuteOutcome::TerminalNoRows(_) => None,
@@ -792,18 +902,53 @@ pub(crate) fn execute<'py>(
                 let column_count = metadata.as_ref().map_or(0, Vec::len);
                 consume_input_sizes(&cursor, input_sizes_generation);
                 let description_started = Instant::now();
-                let description = materialize(metadata).await.map_err(|error| {
-                    tracing::error!(
-                        "PyAsyncCursor::execute: cursor description materialization failed; column_count={column_count}; elapsed_ms={}; error={error}",
-                        description_started.elapsed().as_millis()
-                    );
-                    InternalError::new_err(format!(
-                        "Query executed but cursor description materialization failed: {error}"
-                    ))
-                })?;
+                let description = tokio::select! {
+                    result = materialize(metadata) => result,
+                    () = worker_control.cancelled() => {
+                        settle_cancelled_execute(&client, operation_id, &mut operation_guard, &worker_control).await?;
+                        return Err(cancelled_execute_error());
+                    }
+                };
+                #[cfg(debug_assertions)]
+                EXECUTE_PUBLICATION_HOOK.pause_if_armed().await;
+                let description = match description {
+                    Ok(description) => description,
+                    Err(error) => {
+                        if !operation_guard.finish_execute(has_open_batch) {
+                            settle_cancelled_execute(
+                                &client,
+                                operation_id,
+                                &mut operation_guard,
+                                &worker_control,
+                            )
+                            .await?;
+                            return Err(cancelled_execute_error());
+                        }
+                        worker_control.complete_if_released();
+                        tracing::error!(
+                            "PyAsyncCursor::execute: cursor description materialization failed; column_count={column_count}; elapsed_ms={}; error={error}",
+                            description_started.elapsed().as_millis()
+                        );
+                        return Err(InternalError::new_err(format!(
+                            "Query executed but cursor description materialization failed: {error}"
+                        )));
+                    }
+                };
+                if !operation_guard.finish_execute(has_open_batch) {
+                    settle_cancelled_execute(
+                        &client,
+                        operation_id,
+                        &mut operation_guard,
+                        &worker_control,
+                    )
+                    .await?;
+                    return Err(cancelled_execute_error());
+                }
                 let description_materialization_ms = description_started.elapsed().as_millis();
+                future_rowcount.store(next_rowcount, Ordering::Release);
                 future_description_state.replace(description);
                 future_fetch_state.set(fetch_status);
+                worker_control.complete_if_released();
                 tracing::info!(
                     "PyAsyncCursor::execute: query executed successfully; has_result_set={has_result_set}; column_count={column_count}; description_materialization_ms={description_materialization_ms}; has_open_batch={has_open_batch}"
                 );
@@ -811,7 +956,9 @@ pub(crate) fn execute<'py>(
             }
             Err(error) => {
                 record_result_set_status("error");
-                operation_guard.settle(error.break_connection || has_open_batch);
+                client.discard_on_error(&error.error);
+                operation_guard.settle(error.breaks_session(has_open_batch));
+                worker_control.complete_if_released();
                 Err(map_execute_error(error.error, info_messages))
             }
         }
@@ -824,8 +971,7 @@ pub(crate) fn execute<'py>(
         }
     };
 
-    match pyo3_async_runtimes::tokio::future_into_py(py, session_state.clone().run_tracked(future))
-    {
+    match query_future_into_py(py, future, query_control) {
         Ok(awaitable) => Ok(awaitable),
         Err(error) => {
             session_state.release_operation(operation_id);
@@ -866,6 +1012,16 @@ pub(crate) fn executemany<'py>(
     let seq_of_parameters = seq_of_parameters.clone().unbind();
     let trace_dispatch = dispatch.clone();
     let task_state = session_state.clone();
+    let query_control = QueryControl::for_delivery(
+        session_state.clone(),
+        "executemany",
+        client.clone(),
+        fetch_state.clone(),
+        description_state.clone(),
+        buffered_results.clone(),
+        cursor.clone_ref(py).into_any(),
+    );
+    let worker_control = Arc::clone(&query_control);
 
     let future = move |preflight_task: Arc<PreflightTask>| async move {
         let started = Instant::now();
@@ -875,7 +1031,13 @@ pub(crate) fn executemany<'py>(
             cursor_id,
             "PyAsyncCursor::executemany: parameter preflight started; cursor_id={cursor_id}"
         );
-        let preflight = bind_parameter_sets(operation, seq_of_parameters, input_sizes).await;
+        let preflight = tokio::select! {
+            result = bind_parameter_sets(operation, seq_of_parameters, input_sizes) => result,
+            () = worker_control.cancelled() => {
+                worker_control.complete();
+                return Err(cancelled_execute_error());
+            }
+        };
         let preflight_ms = preflight_started.elapsed().as_millis();
         let (operation, parameter_sets) = match preflight {
             Ok(bound) => {
@@ -916,6 +1078,7 @@ pub(crate) fn executemany<'py>(
             .claim_execute(cursor_id)
             .map_err(map_claim_error)?;
         let operation_id = claim.operation_id;
+        worker_control.register_execute(operation_id);
         let execution = async move {
             fetch_state.set(FetchStatus::NoResultSet);
             description_state.replace(None);
@@ -939,6 +1102,7 @@ pub(crate) fn executemany<'py>(
                 let mut client = client.lock_operation(operation_id).await.map_err(|error| {
                     operation_guard.settle(false);
                     interruption_guard.complete();
+                    worker_control.complete_if_released();
                     map_claim_error(error)
                 })?;
                 let result =
@@ -969,12 +1133,25 @@ pub(crate) fn executemany<'py>(
                     let metadata = results.front().map(|result| result.metadata.clone());
                     interruption_guard.set_phase("description_materialization");
                     let description_started = Instant::now();
-                    let description = match materialize(metadata).await {
+                    let materialized = tokio::select! {
+                        result = materialize(metadata) => result,
+                        () = worker_control.cancelled() => {
+                            settle_cancelled_execute(&client, operation_id, &mut operation_guard, &worker_control).await?;
+                            interruption_guard.complete();
+                            return Err(cancelled_execute_error());
+                        }
+                    };
+                    #[cfg(debug_assertions)]
+                    EXECUTE_PUBLICATION_HOOK.pause_if_armed().await;
+                    let description = match materialized {
                         Ok(description) => description,
                         Err(error) => {
                             let description_materialization_ms =
                                 description_started.elapsed().as_millis();
                             record_result_set_status("error");
+                            operation_guard.settle(false);
+                            interruption_guard.complete();
+                            worker_control.complete_if_released();
                             tracing::error!(
                                 batch_count,
                                 result_set_count,
@@ -985,14 +1162,23 @@ pub(crate) fn executemany<'py>(
                                 error = %error,
                                 "PyAsyncCursor::executemany: cursor description materialization failed; batch_count={batch_count}; result_set_count={result_set_count}; buffered_row_count={buffered_row_count}; preflight_ms={preflight_ms}; execution_ms={execution_ms}; description_materialization_ms={description_materialization_ms}; error={error}"
                             );
-                            operation_guard.settle(false);
-                            interruption_guard.complete();
                             return Err(InternalError::new_err(format!(
                                 "ExecuteMany completed but cursor description materialization failed: {error}"
                             )));
                         }
                     };
                     let description_materialization_ms = description_started.elapsed().as_millis();
+                    if !operation_guard.finish_execute(produced_rows) {
+                        settle_cancelled_execute(
+                            &client,
+                            operation_id,
+                            &mut operation_guard,
+                            &worker_control,
+                        )
+                        .await?;
+                        interruption_guard.complete();
+                        return Err(cancelled_execute_error());
+                    }
                     buffered_results.replace(results);
                     description_state.replace(description);
                     fetch_state.set(if produced_rows {
@@ -1003,12 +1189,12 @@ pub(crate) fn executemany<'py>(
                         FetchStatus::NoResultSet
                     });
                     rowcount.store(total_rows_affected, Ordering::Release);
-                    operation_guard.finish_execute(produced_rows);
                     interruption_guard.complete();
                     // Empty input dispatches no operation, so preserve hints for the next execution.
                     if batch_count > 0 {
                         consume_input_sizes(&cursor, input_sizes_generation);
                     }
+                    worker_control.complete_if_released();
                     record_result_set_status(if produced_rows {
                         "rows_drained"
                     } else {
@@ -1031,9 +1217,15 @@ pub(crate) fn executemany<'py>(
                 }
                 Err(error) => {
                     record_result_set_status("error");
-                    let connection_marked_broken = error.failure.break_connection || has_open_batch;
+                    client.discard_on_error(&error.failure.error);
+                    let connection_marked_broken = error.failure.breaks_session(has_open_batch);
                     operation_guard.settle(connection_marked_broken);
                     interruption_guard.complete();
+                    fetch_state.set(FetchStatus::NoResultSet);
+                    description_state.replace(None);
+                    rowcount.store(-1, Ordering::Release);
+                    buffered_results.replace(VecDeque::new());
+                    worker_control.complete_if_released();
                     let elapsed_ms = started.elapsed().as_millis();
                     tracing::error!(
                         failed_row_index = error.row_index,
@@ -1054,10 +1246,6 @@ pub(crate) fn executemany<'py>(
                         error.failure.error,
                         info_messages,
                     );
-                    fetch_state.set(FetchStatus::NoResultSet);
-                    description_state.replace(None);
-                    rowcount.store(-1, Ordering::Release);
-                    buffered_results.replace(VecDeque::new());
                     Err(error)
                 }
             }
@@ -1072,7 +1260,7 @@ pub(crate) fn executemany<'py>(
         }
     };
 
-    pyo3_async_runtimes::tokio::future_into_py(py, task_state.run_tracked_preflight(future))
+    query_future_into_py(py, task_state.run_tracked_preflight(future), query_control)
 }
 
 #[cfg(test)]
@@ -1082,15 +1270,480 @@ mod tests {
 
     use mssql_tds::connection::tds_client::PreparedStatement;
     use mssql_tds::error::Error;
+    use mssql_tds::test_client_support::tds_client_from_tokens_capturing;
 
     use super::{
         EXECUTEMANY_BUFFER_YIELD_INTERVAL, EXECUTEMANY_EXECUTION_YIELD_INTERVAL, ExecuteFailure,
-        ParameterMetadata, PreparedState, accumulate_rowcount, get_or_create_binding_plan,
-        rowcount_from_rows_affected, should_replace_prepared_statement, yield_at_interval,
+        ParameterMetadata, PreparedState, accumulate_rowcount, control_command_failure,
+        get_or_create_binding_plan, rowcount_from_rows_affected, settle_cancelled_execute,
+        should_replace_prepared_statement, yield_at_interval,
     };
+    use crate::async_handle::LogicalConnection;
+    use crate::async_query_recovery::QueryControl;
     use crate::async_session::{
         AsyncConnectionState, ClaimError, ConnectionLifecycle, SessionOperationGuard,
     };
+
+    #[test]
+    fn pre_submission_failures_preserve_idle_recovery_but_not_an_open_batch() {
+        let (mut client, _) = tds_client_from_tokens_capturing(Vec::new());
+        client.mark_connection_dead();
+        for error in [
+            Error::TokenAcquisitionCancelled,
+            Error::OperationCancelledError("cancelled".into()),
+            Error::SessionRecoveryFailed {
+                attempts: 3,
+                message: "retries exhausted".into(),
+            },
+            Error::ConnectionError("provider failed".into()),
+        ] {
+            let failure = ExecuteFailure::after_request(&client, error, false);
+            assert!(!failure.breaks_session(false));
+            assert!(failure.breaks_session(true));
+        }
+        assert!(ExecuteFailure::broken(Error::TokenAcquisitionCancelled).breaks_session(false));
+    }
+
+    #[test]
+    fn control_failure_only_retires_dead_transport_after_request_admission() {
+        let (mut client, _) = tds_client_from_tokens_capturing(Vec::new());
+        client.mark_connection_dead();
+        assert!(client.is_connection_dead());
+        for admitted in [false, true] {
+            for error in [
+                Error::OperationCancelledError("cancelled".into()),
+                Error::SessionRecoveryFailed {
+                    attempts: 3,
+                    message: "retries exhausted".into(),
+                },
+                Error::ConnectionError("provider failed".into()),
+            ] {
+                assert_eq!(
+                    control_command_failure(&client, error, admitted).breaks_session(false),
+                    admitted
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failed_request_recovery_retires_a_closed_batch_before_releasing_ownership() {
+        for error in [
+            Error::OperationCancelledError("ATTENTION failed".into()),
+            Error::TimeoutError(mssql_tds::error::TimeoutErrorType::String(
+                "ATTENTION timed out".into(),
+            )),
+        ] {
+            let state = Arc::new(AsyncConnectionState::new());
+            let claim = state.claim_execute(1).unwrap();
+            let mut guard = SessionOperationGuard::new(Arc::clone(&state), claim.operation_id);
+            let (mut client, _) = tds_client_from_tokens_capturing(Vec::new());
+            client.mark_connection_dead();
+            let failure = ExecuteFailure::after_request(&client, error, true);
+            guard.settle(failure.breaks_session(false));
+
+            assert_eq!(state.ensure_open(), Err(ClaimError::Broken));
+            assert_eq!(state.claim_execute(2).unwrap_err(), ClaimError::Broken);
+            assert!(state.must_discard());
+        }
+        let (client, _) = tds_client_from_tokens_capturing(Vec::new());
+        let failure = ExecuteFailure::after_request(
+            &client,
+            Error::OperationCancelledError("ATTENTION acknowledged".into()),
+            true,
+        );
+        assert!(!failure.breaks_session(false));
+    }
+
+    #[tokio::test]
+    async fn implicit_begin_recovery_failure_preserves_retryability() {
+        use async_trait::async_trait;
+        use mssql_mock_tds::MockTdsServer;
+        use mssql_tds::connection::client_context::{
+            ClientContext, EntraIdTokenFactory, TdsAuthenticationMethod,
+        };
+        use mssql_tds::connection::tds_client::ResultSet;
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::{EncryptionSetting, TdsResult};
+        use mssql_tds::security::SecurityError;
+
+        use super::{
+            ExecuteManyRequest, ExecuteRequest, execute_many_on_client, execute_on_client,
+        };
+
+        #[derive(Clone)]
+        struct Credential {
+            calls: Arc<AtomicUsize>,
+            transient: bool,
+        }
+
+        #[async_trait]
+        impl EntraIdTokenFactory for Credential {
+            async fn create_token(
+                &self,
+                _spn: String,
+                _sts_url: String,
+                _auth_method: TdsAuthenticationMethod,
+            ) -> TdsResult<Vec<u8>> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    return Err(if self.transient {
+                        Error::ConnectionError("controlled transient login failure".into())
+                    } else {
+                        Error::Security(SecurityError::AuthenticationDenied(
+                            "controlled provider failure".into(),
+                        ))
+                    });
+                }
+                Ok("begin-recovery-token"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect())
+            }
+        }
+
+        for executemany in [false, true] {
+            for transient in [false, true] {
+                let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+                let address = server.local_addr();
+                server
+                    .query_registry()
+                    .lock()
+                    .await
+                    .set_session_recovery(true);
+                let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+                let server_task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+                let calls = Arc::new(AtomicUsize::new(0));
+                let mut context = ClientContext::default();
+                context.database = "master".into();
+                context.connect_retry_count = 1;
+                context.connect_retry_interval = 0;
+                context.encryption_options.mode = EncryptionSetting::PreferOff;
+                context.tds_authentication_method =
+                    TdsAuthenticationMethod::ActiveDirectoryTokenCredential;
+                context.auth_method_map.insert(
+                    TdsAuthenticationMethod::ActiveDirectoryTokenCredential,
+                    Box::new(Credential {
+                        calls: Arc::clone(&calls),
+                        transient,
+                    }),
+                );
+                let mut client = TdsConnectionProvider {}
+                    .create_client(
+                        context,
+                        &format!("tcp:{},{}", address.ip(), address.port()),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let state = Arc::new(AsyncConnectionState::new());
+                let prepared = tokio::sync::Mutex::new(PreparedState::default());
+                let request = || ExecuteRequest {
+                    operation: std::borrow::Cow::Borrowed("SELECT 1"),
+                    rpc_parameters: Vec::new(),
+                    parameter_signature: Vec::new(),
+                    use_prepare: false,
+                    reset_cursor: true,
+                    timeout: 5,
+                    autocommit: false,
+                    drain_previous: false,
+                };
+                let initial = state.claim_execute(1).unwrap();
+                assert!(
+                    execute_on_client(&mut client, &prepared, &initial, request())
+                        .await
+                        .is_ok()
+                );
+                client.close_query().await.unwrap();
+                assert!(client.has_active_transaction());
+                client.commit_transaction(None, None).await.unwrap();
+                assert!(!client.has_active_transaction());
+                state.release_operation(initial.operation_id);
+                client.mark_connection_dead();
+                let admitted = client.requests_admitted();
+
+                let claim = state.claim_execute(1).unwrap();
+                let failure = if executemany {
+                    execute_many_on_client(
+                        &mut client,
+                        &prepared,
+                        &claim,
+                        ExecuteManyRequest {
+                            operation: "SELECT 1".into(),
+                            parameter_sets: vec![(Vec::new(), Vec::new())],
+                            use_prepare: false,
+                            timeout: 5,
+                            autocommit: false,
+                        },
+                    )
+                    .await
+                    .err()
+                    .expect("implicit BEGIN recovery must fail")
+                    .failure
+                } else {
+                    execute_on_client(&mut client, &prepared, &claim, request())
+                        .await
+                        .err()
+                        .expect("implicit BEGIN recovery must fail")
+                };
+                assert_eq!(
+                    matches!(failure.error, Error::SessionRecoveryFailed { .. }),
+                    transient
+                );
+                if !transient {
+                    assert!(matches!(failure.error, Error::Security(_)));
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+                assert_eq!(client.requests_admitted(), admitted);
+                assert!(client.is_connection_dead());
+                assert!(!client.has_open_batch());
+                let mut guard = SessionOperationGuard::new(Arc::clone(&state), claim.operation_id);
+                guard.settle(failure.breaks_session(client.has_open_batch()));
+                assert_eq!(state.ensure_open(), Ok(()));
+
+                let retry = state.claim_execute(2).unwrap();
+                assert!(
+                    execute_on_client(&mut client, &prepared, &retry, request())
+                        .await
+                        .is_ok()
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), 3);
+                assert!(!client.is_connection_dead());
+                assert!(client.has_active_transaction());
+                assert!(client.requests_admitted() > admitted);
+                client.close_query().await.unwrap();
+                client.commit_transaction(None, None).await.unwrap();
+                state.release_operation(retry.operation_id);
+                client.close().await.unwrap();
+                shutdown.send(()).unwrap();
+                server_task.await.unwrap().unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_read_and_previous_batch_drain_retire_a_dead_closed_batch() {
+        use mssql_tds::connection::tds_client::ResultSet;
+        use mssql_tds::test_client_support::{
+            col_metadata_empty, done_select_no_more, tds_client_pausing_before,
+        };
+
+        use super::{ExecuteRequest, execute_on_client, read_buffered_row_set};
+
+        for drain_previous in [false, true] {
+            let mut client = tds_client_pausing_before(
+                vec![col_metadata_empty(), done_select_no_more()],
+                Vec::new(),
+                1,
+            );
+            let state = Arc::new(AsyncConnectionState::new());
+            let mut claim = state.claim_execute(1).unwrap();
+            client.execute("SELECT 1".into(), ()).await.unwrap();
+            let requests_admitted = client.requests_admitted();
+            client.mark_connection_dead();
+            let metadata = client.get_metadata().clone();
+            let failure = if drain_previous {
+                assert!(state.finish_execute(claim.operation_id, true));
+                claim = state.claim_execute(1).unwrap();
+                assert!(claim.drain_previous);
+                execute_on_client(
+                    &mut client,
+                    &tokio::sync::Mutex::new(PreparedState::default()),
+                    &claim,
+                    ExecuteRequest {
+                        operation: std::borrow::Cow::Borrowed("SELECT 2"),
+                        rpc_parameters: Vec::new(),
+                        parameter_signature: Vec::new(),
+                        use_prepare: false,
+                        reset_cursor: true,
+                        timeout: 0,
+                        autocommit: true,
+                        drain_previous: true,
+                    },
+                )
+                .await
+                .err()
+                .expect("previous batch drain must time out")
+            } else {
+                read_buffered_row_set(&mut client, metadata)
+                    .await
+                    .err()
+                    .expect("buffered read must time out")
+            };
+            assert!(matches!(failure.error, Error::TimeoutError(_)));
+            assert!(!client.has_open_batch());
+            assert_eq!(client.requests_admitted(), requests_admitted);
+            let mut guard = SessionOperationGuard::new(Arc::clone(&state), claim.operation_id);
+            guard.settle(failure.breaks_session(client.has_open_batch()));
+            assert_eq!(state.ensure_open(), Err(ClaimError::Broken));
+            assert_eq!(state.claim_execute(2).unwrap_err(), ClaimError::Broken);
+        }
+    }
+
+    #[test]
+    fn failed_attention_recovery_rejects_settlement_and_sibling_reuse() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        use mssql_mock_tds::query_response::ATTENTION_DELAY_KEY;
+        use mssql_mock_tds::{MockTdsServer, QueryResponse};
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::EncryptionSetting;
+        use pyo3::prelude::*;
+        use pyo3::types::{PyCFunction, PyDict};
+
+        use crate::async_cursor::PyAsyncCursor;
+        use crate::async_errors::{InterfaceError, OperationalError};
+
+        let runtime = pyo3_async_runtimes::tokio::get_runtime();
+        for operation in ["execute", "executemany"] {
+            let (connection, connections, shutdown, server_task) = runtime.block_on(async {
+                let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+                let address = server.local_addr();
+                let connections = server.connection_store();
+                {
+                    let registry = server.query_registry();
+                    let mut registry = registry.lock().await;
+                    let delayed = QueryResponse::select_one().with_delay(Duration::from_secs(8));
+                    registry.register(ATTENTION_DELAY_KEY, delayed.clone());
+                    registry.register("SELECT recovery_test", delayed);
+                }
+                let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+                let server_task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+                let mut context = ClientContext::default();
+                context.user_name = "mock-user".into();
+                context.password = "mock-password".into();
+                context.encryption_options.mode = EncryptionSetting::PreferOff;
+                let client = TdsConnectionProvider {}
+                    .create_client(
+                        context,
+                        &format!("tcp:{},{}", address.ip(), address.port()),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                (
+                    Arc::new(LogicalConnection::new(client)),
+                    connections,
+                    shutdown,
+                    server_task,
+                )
+            });
+            let state = Arc::clone(&connection.state);
+            let result = Python::attach(|py| {
+                let globals = PyDict::new(py);
+                for (name, cursor_id) in [("cursor", 1), ("sibling", 2)] {
+                    let cursor = PyAsyncCursor::new(
+                        Arc::clone(&connection),
+                        None,
+                        Arc::new(AtomicBool::new(true)),
+                        Arc::clone(&state),
+                        cursor_id,
+                        1,
+                    );
+                    globals
+                        .set_item(name, Py::new(py, cursor).unwrap())
+                        .unwrap();
+                }
+                globals.set_item("operation", operation).unwrap();
+                let has_request = PyCFunction::new_closure(py, None, None, move |_, _| {
+                    let received = runtime.block_on(async {
+                        connections
+                            .lock()
+                            .await
+                            .all()
+                            .values()
+                            .any(|info| !info.transaction_descriptor_headers.is_empty())
+                    });
+                    Ok::<bool, PyErr>(received)
+                })
+                .unwrap();
+                globals.set_item("has_request", has_request).unwrap();
+                globals
+                    .set_item("OperationalError", py.get_type::<OperationalError>())
+                    .unwrap();
+                globals
+                    .set_item("InterfaceError", py.get_type::<InterfaceError>())
+                    .unwrap();
+                py.run(
+                    cr"import asyncio
+async def run():
+    if operation == 'executemany':
+        pending = cursor.executemany('SELECT recovery_test', [()], use_prepare=False)
+    else:
+        pending = cursor.execute('SELECT recovery_test', use_prepare=False)
+    async def wait_for_request():
+        while not has_request():
+            await asyncio.sleep(0.01)
+    await asyncio.wait_for(wait_for_request(), 2)
+    cancelled_join = pending._cancel_and_settle()
+    cancelled_join.cancel()
+    try:
+        await cancelled_join
+    except asyncio.CancelledError:
+        pass
+    try:
+        await asyncio.wait_for(pending, 12)
+    except OperationalError as error:
+        assert 'cancel' in str(error).lower(), str(error)
+    else:
+        raise AssertionError('The request must fail after unacknowledged ATTENTION')
+    try:
+        await asyncio.wait_for(asyncio.shield(pending._cancel_and_settle()), 2)
+    except InterfaceError as error:
+        assert 'broken' in str(error).lower(), str(error)
+    else:
+        raise AssertionError('Failed ATTENTION must not report successful settlement')
+    try:
+        await sibling.execute('SELECT 1', use_prepare=False)
+    except InterfaceError as error:
+        assert 'broken' in str(error).lower(), str(error)
+    else:
+        raise AssertionError('Failed ATTENTION must reject sibling reuse')
+asyncio.run(run())",
+                    Some(&globals),
+                    None,
+                )
+            });
+            shutdown.send(()).unwrap();
+            runtime.block_on(server_task).unwrap().unwrap();
+            result.unwrap_or_else(|error| panic!("{operation}: {error}"));
+            assert!(state.must_discard());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_execute_settlement_rejects_stale_claim_without_breaking_replacement() {
+        let (client, _) = tds_client_from_tokens_capturing(Vec::new());
+        let connection = LogicalConnection::new(client);
+        let state = Arc::clone(&connection.state);
+        let original = state.claim_execute(1).unwrap();
+        let mut guard = SessionOperationGuard::new(Arc::clone(&state), original.operation_id);
+        let control = QueryControl::new(Arc::clone(&state), "execute");
+        control.register_execute(original.operation_id);
+        state.release_operation(original.operation_id);
+        let replacement = state.claim_execute(2).unwrap();
+
+        let error =
+            settle_cancelled_execute(&connection, original.operation_id, &mut guard, &control)
+                .await
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Connection is busy with another cursor operation")
+        );
+        drop(guard);
+        control.cancel();
+        assert!(!state.is_broken());
+        assert!(
+            connection
+                .lock_operation(replacement.operation_id)
+                .await
+                .is_ok()
+        );
+        assert!(state.finish_execute(replacement.operation_id, false));
+    }
 
     fn prepared_state(sql: &str, signature: Vec<ParameterMetadata>) -> PreparedState {
         PreparedState {
@@ -1119,6 +1772,73 @@ mod tests {
     async fn executemany_yields_at_execution_and_buffer_boundaries() {
         assert_yields_at_boundary(EXECUTEMANY_EXECUTION_YIELD_INTERVAL).await;
         assert_yields_at_boundary(EXECUTEMANY_BUFFER_YIELD_INTERVAL).await;
+    }
+
+    #[tokio::test]
+    async fn implicit_transactions_inherit_session_isolation_after_commit_and_rollback() {
+        use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+        use mssql_tds::test_client_support::{
+            done_no_more, env_change_begin_transaction, env_change_commit_transaction,
+            env_change_rollback_transaction, tds_client_from_tokens_capturing,
+        };
+
+        let (mut client, sent) = tds_client_from_tokens_capturing(vec![
+            done_no_more(),
+            env_change_begin_transaction(7),
+            done_no_more(),
+            done_no_more(),
+            env_change_commit_transaction(),
+            done_no_more(),
+            env_change_begin_transaction(8),
+            done_no_more(),
+            done_no_more(),
+            env_change_rollback_transaction(),
+            done_no_more(),
+            env_change_begin_transaction(9),
+            done_no_more(),
+            done_no_more(),
+        ]);
+        client
+            .initialize_session(TransactionIsolationLevel::Serializable, ())
+            .await
+            .unwrap();
+        let state = AsyncConnectionState::new();
+        let claim = state.claim_execute(1).unwrap();
+        let prepared = tokio::sync::Mutex::new(PreparedState::default());
+        for iteration in 0..3 {
+            sent.lock().unwrap().clear();
+            let result = super::execute_on_client(
+                &mut client,
+                &prepared,
+                &claim,
+                super::ExecuteRequest {
+                    operation: "SELECT 1".into(),
+                    rpc_parameters: Vec::new(),
+                    parameter_signature: Vec::new(),
+                    use_prepare: false,
+                    reset_cursor: false,
+                    timeout: 0,
+                    autocommit: false,
+                    drain_previous: false,
+                },
+            )
+            .await;
+            assert!(result.is_ok());
+            assert!(client.has_active_transaction());
+            {
+                let sent = sent.lock().unwrap();
+                assert_eq!(sent[0], 0x0e, "Expected a transaction-manager request");
+                let headers = u32::from_le_bytes(sent[8..12].try_into().unwrap()) as usize;
+                let begin = 8 + headers;
+                assert_eq!(&sent[begin..begin + 2], &5_u16.to_le_bytes());
+                assert_eq!(sent[begin + 2], 0, "BEGIN must preserve session isolation");
+            }
+            match iteration {
+                0 => client.commit_transaction(None, None).await.unwrap(),
+                1 => client.rollback_transaction(None, None).await.unwrap(),
+                _ => (),
+            }
+        }
     }
 
     #[test]

@@ -165,7 +165,7 @@ pub fn fuzz_transcode_dae_bytes(input: &[u8], mode: u8) {
     let (head, tail) = input.split_at(input.len() / 2);
     let _ = transcode.push(&mut carry, head);
     let _ = transcode.push(&mut carry, tail);
-    let _ = transcode.finish(&mut carry);
+    let _ = transcode.finish(&carry);
 }
 
 /// Drive the unsafe UTF-16 buffer readers over a real, bounded slice.

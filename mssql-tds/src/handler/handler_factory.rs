@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 use crate::connection::blocking::off_runtime_thread;
-use crate::connection::client_context::{ClientContext, TransportContext};
+use crate::connection::client_context::{ClientContext, TdsAuthenticationMethod, TransportContext};
 use crate::connection::connect_stage;
 use crate::connection::dns_cache::Resolution;
 use crate::connection::session_recovery::SessionRecoveryData;
@@ -25,6 +25,7 @@ use crate::message::prelogin::{
 use crate::token::data_classification::DataClassificationVersion;
 use crate::token::login_ack::LoginAckToken;
 use crate::token::tokens::{SessionStateToken, SqlCollation};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -36,9 +37,19 @@ pub(crate) struct HandlerFactory {
     /// What the transport resolved a TCP host to; the login's DNS caching
     /// verdict publishes or removes it.
     pub(crate) dns_resolution: Option<Resolution>,
+    /// Set for a diagnostic attempt that stops before login: the login
+    /// handler sets it to `true` when it stops there.
+    pub(crate) stop_before_login: Option<AtomicBool>,
 }
 
 impl HandlerFactory {
+    /// Whether the login handler took the diagnostic stop before login.
+    pub(crate) fn stopped_before_login(&self) -> bool {
+        self.stop_before_login
+            .as_ref()
+            .is_some_and(|stopped| stopped.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn prelogin_handler(&self) -> PreloginHandler<'_> {
         PreloginHandler { factory: self }
     }
@@ -47,11 +58,13 @@ impl HandlerFactory {
         &'a self,
         prelogin_fedauth_supported: bool,
         login_stage: &'a tracing::Span,
+        integrated: Option<IntegratedLogin>,
     ) -> LoginHandler<'a> {
         LoginHandler {
             factory: self,
             prelogin_fedauth_supported,
             login_stage,
+            integrated,
         }
     }
 
@@ -230,6 +243,14 @@ pub(crate) struct SessionSettings {
 }
 
 impl SessionSettings {
+    pub(crate) fn json_version(&self) -> Option<u8> {
+        self.supported_features
+            .iter()
+            .find(|feature| feature.feature_identifier() == FeatureExtension::Json)
+            .map(|feature| feature.negotiated_version())
+            .filter(|version| *version != 0)
+    }
+
     /// Data Classification version the server enabled at login, which fixes
     /// the `0xA3` token layout for the connection. `None` when the feature was
     /// not requested, not acknowledged, or acknowledged as disabled.
@@ -323,6 +344,7 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
             target: connect_stage::TARGET,
             connect_stage::PRELOGIN,
             encryption = tracing::field::Empty,
+            fed_auth_required = tracing::field::Empty,
             os_error = tracing::field::Empty,
             io_kind = tracing::field::Empty,
             error = tracing::field::Empty,
@@ -337,6 +359,10 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
             connect_stage::ENCRYPTION,
             tracing::field::debug(pre_login_result.encryption_setting),
         );
+        prelogin_stage.record(
+            connect_stage::FED_AUTH_REQUIRED,
+            pre_login_result.is_fed_auth_supported,
+        );
         prelogin_stage.record(connect_stage::OK, true);
         drop(prelogin_stage);
 
@@ -349,23 +375,38 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
             target: connect_stage::TARGET,
             connect_stage::LOGIN,
             spn = tracing::field::Empty,
+            package = tracing::field::Empty,
+            negotiated_package = tracing::field::Empty,
+            negotiation_complete = tracing::field::Empty,
+            spn_retry = tracing::field::Empty,
+            authentication = tracing::field::Empty,
             os_error = tracing::field::Empty,
             io_kind = tracing::field::Empty,
             error = tracing::field::Empty,
             ok = tracing::field::Empty,
-            redirected = tracing::field::Empty
+            redirected = tracing::field::Empty,
+            host = tracing::field::Empty,
+            port = tracing::field::Empty
         );
+        let integrated = self.integrated_choice(&pre_login_result);
         let mut login_result = self
             .factory
-            .login_handler(pre_login_result.is_fed_auth_supported, &login_stage)
+            .login_handler(
+                pre_login_result.is_fed_auth_supported,
+                &login_stage,
+                integrated,
+            )
             .execute(reader_writer, self.transport_context)
             .await
             .inspect_err(|error| {
                 // A routing redirect is not a failed login: the provider
-                // follows it and logs in again there.
-                if matches!(error, Error::Redirection { .. }) {
+                // follows it and logs in again there. The stage names where.
+                // Nor is a diagnostic stop before login: LOGIN7 was never sent.
+                if let Error::Redirection { host, port, .. } = error {
                     login_stage.record(connect_stage::REDIRECTED, true);
-                } else {
+                    login_stage.record(connect_stage::HOST, host.as_str());
+                    login_stage.record(connect_stage::PORT, *port);
+                } else if !self.factory.stopped_before_login() {
                     connect_stage::record_error(&login_stage, error);
                 }
             })?;
@@ -394,6 +435,32 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
             .execute(reader_writer)
             .await?;
         Ok(result)
+    }
+
+    /// With [`ClientContext::entra_integrated_sspi_fallback`], how an
+    /// `ActiveDirectoryIntegrated` login authenticates, as the ODBC driver
+    /// decides it (`TdsSend.cpp`, `prelogin.cpp`): with Microsoft Entra only
+    /// when the server's pre-login answer requires it and the connection is
+    /// encrypted, otherwise with SSPI, with the context to log in with
+    /// instead. The login records the choice once TLS is up.
+    fn integrated_choice(&self, prelogin: &PreloginResult) -> Option<IntegratedLogin> {
+        let context = &self.factory.context;
+        if !context.entra_integrated_sspi_fallback
+            || context.tds_authentication_method
+                != TdsAuthenticationMethod::ActiveDirectoryIntegrated
+        {
+            return None;
+        }
+        let encrypted = matches!(
+            prelogin.encryption_setting,
+            NegotiatedEncryptionSetting::Strict | NegotiatedEncryptionSetting::Mandatory
+        );
+        if prelogin.is_fed_auth_supported && encrypted {
+            return Some(IntegratedLogin::Entra);
+        }
+        let mut sspi = Box::new(context.clone());
+        sspi.tds_authentication_method = TdsAuthenticationMethod::SSPI;
+        Some(IntegratedLogin::Sspi(sspi))
     }
 
     fn validate_prelogin_result(&self, _result: &PreloginResult) -> TdsResult<()> {
@@ -595,14 +662,46 @@ struct LoginResult {
     session_state_tokens: Vec<SessionStateToken>,
 }
 
+/// How an `ActiveDirectoryIntegrated` login that falls back as the ODBC driver
+/// does authenticates, chosen from the server's pre-login answer.
+pub(crate) enum IntegratedLogin {
+    /// With Microsoft Entra, as the factory's context does.
+    Entra,
+    /// With SSPI: the factory's context switched to it. Boxed: the handler
+    /// lives in the connection's future.
+    Sspi(Box<ClientContext>),
+}
+
+impl IntegratedLogin {
+    /// As the login's connect stage records it.
+    fn name(&self) -> &'static str {
+        match self {
+            IntegratedLogin::Entra => connect_stage::AUTHENTICATION_ENTRA,
+            IntegratedLogin::Sspi(_) => connect_stage::AUTHENTICATION_SSPI,
+        }
+    }
+}
+
 pub struct LoginHandler<'a> {
     factory: &'a HandlerFactory,
     prelogin_fedauth_supported: bool,
-    /// The login's connect stage, which records the SPN requested.
+    /// The login's connect stage, which records how an
+    /// `ActiveDirectoryIntegrated` login authenticates and the SPN requested.
     login_stage: &'a tracing::Span,
+    /// How an `ActiveDirectoryIntegrated` login authenticates, when it falls
+    /// back as the ODBC driver does.
+    integrated: Option<IntegratedLogin>,
 }
 
 impl LoginHandler<'_> {
+    /// The context the login is made with.
+    fn context(&self) -> &ClientContext {
+        match &self.integrated {
+            Some(IntegratedLogin::Sspi(context)) => context,
+            _ => &self.factory.context,
+        }
+    }
+
     async fn execute<T: TdsTokenStreamReader + NetworkReaderWriter>(
         &self,
         reader_writer: &mut T,
@@ -631,6 +730,21 @@ impl LoginHandler<'_> {
             drop(tls_stage);
         }
 
+        // A diagnostic attempt that stops before login has what it came for:
+        // the handshake, and so the certificate. No credentials are sent.
+        if let Some(stopped) = &self.factory.stop_before_login {
+            stopped.store(true, Ordering::Relaxed);
+            return Err(
+                crate::connection_provider::tds_connection_provider::Diagnosis::stop_error(),
+            );
+        }
+
+        // Recorded only now: a login whose TLS handshake failed sent nothing
+        // to authenticate with.
+        if let Some(integrated) = &self.integrated {
+            self.login_stage
+                .record(connect_stage::AUTHENTICATION, integrated.name());
+        }
         let (request_model, mut sspi_handler) = self
             .send_login7_request(reader_writer, transport_context)
             .await?;
@@ -711,7 +825,7 @@ impl LoginHandler<'_> {
                     ));
                 }
             };
-            let context = &self.factory.context;
+            let context = self.context();
             let entra_id_token_factory = context.entra_id_token_factory()?;
 
             let token = entra_id_token_factory
@@ -773,7 +887,7 @@ impl LoginHandler<'_> {
     where
         'b: 'a,
     {
-        let context = &self.factory.context;
+        let context = self.context();
         let is_integrated_security = context.integrated_security();
 
         // If using integrated security, create SSPI handler and get initial token
@@ -802,12 +916,31 @@ impl LoginHandler<'_> {
             );
 
             let provider = context.security_context_provider.clone();
+            // The handler records what its security context negotiates on the
+            // login's stage itself: a failed round consumes it.
+            let stage = self.login_stage.clone();
             let handler = off_runtime_thread(move || {
-                SspiAuthHandler::new(&config, &server, port, provider.as_deref())
+                // The package asked for, before the security context is made:
+                // a context that cannot be made (no credentials, for one), or
+                // is not made in time, still shows it. A custom provider's is
+                // the one it names, if any; it need not be the built-in
+                // context's. A provider may block naming it, as making its
+                // context may, so neither runs on the runtime's thread. A
+                // context that is made names its own below.
+                let requested = match provider.as_deref() {
+                    None => Some(config.requested_package().to_string()),
+                    Some(provider) => provider.requested_package(&config),
+                };
+                if let Some(package) = requested {
+                    stage.record(connect_stage::PACKAGE, package.as_str());
+                }
+                SspiAuthHandler::new(&config, &server, port, provider.as_deref(), stage)
             })
             .await?;
             self.login_stage
                 .record(connect_stage::SPN, handler.target_spn());
+            self.login_stage
+                .record(connect_stage::PACKAGE, handler.package_name());
             let (handler, initial_token) = off_runtime_thread(move || {
                 let mut handler = handler;
                 let token = handler.get_initial_token()?;
@@ -924,6 +1057,75 @@ mod tests {
         assert_eq!(
             server_name_from_login_messages(&messages).as_deref(),
             Some("SQLPROD01")
+        );
+    }
+
+    /// With the fallback, an `ActiveDirectoryIntegrated` login uses Microsoft
+    /// Entra only when the server requires it on an encrypted connection, as
+    /// the ODBC driver does, and SSPI otherwise. Without the fallback, and for
+    /// other methods, the login is left as it is.
+    #[test]
+    fn active_directory_integrated_uses_entra_only_when_required_and_encrypted() {
+        use super::{HandlerFactory, IntegratedLogin, PreloginResult};
+        use crate::connection::client_context::{
+            ClientContext, TdsAuthenticationMethod, TransportContext,
+        };
+        use crate::connection::connect_stage::{AUTHENTICATION_ENTRA, AUTHENTICATION_SSPI};
+        use crate::core::NegotiatedEncryptionSetting::{
+            self, LoginOnly, Mandatory, NoEncryption, Strict,
+        };
+
+        let choice = |method: &TdsAuthenticationMethod,
+                      fallback: bool,
+                      required: bool,
+                      encryption: NegotiatedEncryptionSetting| {
+            let factory = HandlerFactory {
+                context: ClientContext {
+                    tds_authentication_method: method.clone(),
+                    entra_integrated_sspi_fallback: fallback,
+                    ..Default::default()
+                },
+                recovery_data: None,
+                dns_resolution: None,
+                stop_before_login: None,
+            };
+            let transport = TransportContext::Tcp {
+                host: "localhost".to_string(),
+                port: 1433,
+                instance_name: None,
+            };
+            let prelogin = PreloginResult {
+                client_connection_id: uuid::Uuid::nil(),
+                encryption_setting: encryption,
+                is_fed_auth_supported: required,
+            };
+            let choice = factory
+                .session_handler(&transport)
+                .integrated_choice(&prelogin)?;
+            if let IntegratedLogin::Sspi(context) = &choice {
+                assert_eq!(
+                    context.tds_authentication_method,
+                    TdsAuthenticationMethod::SSPI
+                );
+            }
+            Some(choice.name())
+        };
+        let integrated = TdsAuthenticationMethod::ActiveDirectoryIntegrated;
+        let (entra, sspi) = (Some(AUTHENTICATION_ENTRA), Some(AUTHENTICATION_SSPI));
+        assert_eq!(choice(&integrated, true, true, Mandatory), entra);
+        assert_eq!(choice(&integrated, true, true, Strict), entra);
+        assert_eq!(choice(&integrated, true, true, LoginOnly), sspi);
+        assert_eq!(choice(&integrated, true, true, NoEncryption), sspi);
+        assert_eq!(choice(&integrated, true, false, Mandatory), sspi);
+        assert_eq!(choice(&integrated, false, false, NoEncryption), None);
+        assert_eq!(
+            choice(
+                &TdsAuthenticationMethod::ActiveDirectoryPassword,
+                true,
+                false,
+                NoEncryption
+            ),
+            None
         );
     }
 
