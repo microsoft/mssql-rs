@@ -342,6 +342,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `&#9749;` (U+2615) an "eight-byte numeric character reference" and totalled three of
   them as 24 bytes offered to a `varchar(3)`; it is seven bytes, so 21. The 8 belonged
   to the five-digit `&#26085;` (U+65E5) example nearby.
+- **Scaffolding meant for this PR only must not merge.** Read every changed file
+  under `.pipeline/` and other CI config, not only the code. Flag as blocking any
+  addition that names this PR or its branch — "temporary", "for #N", "remove before
+  merge", or conditions on `System.PullRequest.PullRequestNumber` or a source
+  branch. Such a stage is dead config on `main`. One merged a
+  `Json_Catalog_PR_Validation` stage gated on its own PR number after five reviews
+  passed over it.
 
 ## Reviewing Alongside Other Reviewers
 
