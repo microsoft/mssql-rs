@@ -2207,7 +2207,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             param.ensure_vector_version_supported(1),
-            Err(Error::UsageError(_))
+            Err(Error::VectorVersionUnsupported {
+                version: 1,
+                operation: crate::error::VectorOperation::Parameters
+            })
         ));
         param.ensure_vector_version_supported(2).unwrap();
         let mut mock = MockNetworkWriter::new(4096);

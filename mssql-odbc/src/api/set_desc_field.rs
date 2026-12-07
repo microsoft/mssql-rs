@@ -43,7 +43,7 @@ use crate::api::sqlstate::{
     ERR_INVALID_DESCRIPTOR_FIELD, ERR_INVALID_DESCRIPTOR_INDEX, ERR_INVALID_NULL_POINTER,
     ERR_INVALID_PARAMETER_TYPE, ERR_INVALID_PRECISION_OR_SCALE, ERR_INVALID_SQL_DATA_TYPE,
     ERR_INVALID_STRING_OR_BUFFER_LENGTH, ERR_OPTIONAL_FEATURE_NOT_IMPLEMENTED,
-    ERR_PARAM_STRING_TRUNCATION, WARN_ARRAY_SIZE_CHANGED, post_diag,
+    ERR_PARAM_STRING_TRUNCATION, ERR_VECTOR_BUFFER_SIZE, WARN_ARRAY_SIZE_CHANGED, post_diag,
 };
 use crate::api::type_rules::{
     SqlTypeSupport, canonical_c_type, classify_parameter_sql_type, is_valid_c_type,
@@ -261,14 +261,26 @@ fn sql_set_desc_field_w_safe(
                 .then(|| super::set_desc_rec::current_odbc_version(desc));
             let focused_type = std::cell::Cell::new(None);
             let validation_diagnostic = std::cell::Cell::new(None);
+            let vector_size_over_limit = std::cell::Cell::new(false);
+            let ipd_precision = desc.kind == DescKind::ImpParam && field == SQL_DESC_PRECISION;
             let focused_value = match field {
                 SQL_DESC_PRECISION | SQL_DESC_SCALE => {
-                    let Ok(value) = SqlSmallInt::try_from(value_ptr as SqlLen) else {
+                    let value = SqlSmallInt::try_from(value_ptr as SqlLen).ok();
+                    // An IPD precision may be a vector size, checked per binding below.
+                    if value.is_none() && !ipd_precision {
                         return post_focused_tvp_diag(desc, ERR_INVALID_ATTRIBUTE_VALUE);
-                    };
-                    Some(value)
+                    }
+                    value
                 }
                 _ => None,
+            };
+            let is_vector_size = |binding: &crate::params::BoundParam| {
+                desc.kind == DescKind::ImpParam
+                    && binding.sql_type == SQL_SS_VECTOR
+                    && matches!(
+                        field,
+                        SQL_DESC_LENGTH | SQL_DESC_PRECISION | SQL_DESC_OCTET_LENGTH
+                    )
             };
             let focused_length = (field == SQL_DESC_OCTET_LENGTH).then_some(value_ptr as SqlLen);
             let focused_lengths = match (field, desc.kind.is_application()) {
@@ -305,6 +317,21 @@ fn sql_set_desc_field_w_safe(
                 Some(super::set_desc_rec::focused_tvp_initial_binding()),
                 focused_lengths,
                 |binding| {
+                    if is_vector_size(binding) {
+                        match ipd_vector_size_check(value_ptr as SqlULen, binding.decimal_digits) {
+                            IpdVectorSize::TooSmall => {
+                                validation_diagnostic.set(Some(ERR_VECTOR_BUFFER_SIZE));
+                                return false;
+                            }
+                            IpdVectorSize::OverLimit => vector_size_over_limit.set(true),
+                            IpdVectorSize::Valid => {}
+                        }
+                        return true;
+                    }
+                    if ipd_precision && focused_value.is_none() {
+                        validation_diagnostic.set(Some(ERR_INVALID_ATTRIBUTE_VALUE));
+                        return false;
+                    }
                     if field == SQL_CA_SS_VECTOR_DIMENSION {
                         if !desc.kind.is_application() && binding.sql_type != SQL_SS_VECTOR {
                             validation_diagnostic.set(Some(ERR_INVALID_DESCRIPTOR_FIELD));
@@ -413,6 +440,10 @@ fn sql_set_desc_field_w_safe(
                     }
                 },
                 |binding| {
+                    if is_vector_size(binding) {
+                        binding.column_size = value_ptr as SqlULen;
+                        return;
+                    }
                     if desc.kind == DescKind::ImpParam {
                         match field {
                             SQL_DESC_PARAMETER_TYPE => {
@@ -516,6 +547,9 @@ fn sql_set_desc_field_w_safe(
                 },
             );
             match updated {
+                Ok(Some(true)) if vector_size_over_limit.get() => {
+                    return post_focused_tvp_diag(desc, ERR_VECTOR_BUFFER_SIZE);
+                }
                 Ok(Some(true)) => {
                     let Ok(mut state) = desc.inner.lock() else {
                         error!("SQLSetDescFieldW: desc mutex poisoned clearing diagnostics");
@@ -950,6 +984,34 @@ fn set_header_field(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IpdVectorSize {
+    TooSmall,
+    OverLimit,
+    Valid,
+}
+
+/// msodbcsql's IPD vector size check (`sqlcdesc.cpp:1783-1860`), shared by
+/// `SQL_DESC_LENGTH`, `SQL_DESC_PRECISION` and `SQL_DESC_OCTET_LENGTH`. A size
+/// below the struct is refused unchanged. A size whose wire form reaches
+/// `SQL_PREC_VECTOR` (8000, so this also refuses the largest real vector) is
+/// stored and then reported, which is what msodbcsql 18.7 does.
+pub(crate) fn ipd_vector_size_check(size: SqlULen, base_type: SqlSmallInt) -> IpdVectorSize {
+    const SQL_PREC_VECTOR: SqlULen = 8000;
+    const VECTOR_HEADER_SIZE: SqlULen = 8;
+    let header = size_of::<crate::api::odbc_types::SqlSsVectorLayout>() as SqlULen;
+    if size < header {
+        return IpdVectorSize::TooSmall;
+    }
+    let wire_element = if base_type == 1 { 2 } else { 4 };
+    let wire_size = (size - header) / 4 * wire_element + VECTOR_HEADER_SIZE;
+    if wire_size >= SQL_PREC_VECTOR {
+        IpdVectorSize::OverLimit
+    } else {
+        IpdVectorSize::Valid
+    }
+}
+
 /// Record fields. The record at `record_number` already exists — the caller
 /// grows the plex before dispatching here.
 fn set_record_field(
@@ -987,6 +1049,29 @@ fn set_record_field(
         }
         SQL_DESC_CONCISE_TYPE | SQL_DESC_TYPE => {
             set_type(state, kind, record_number, field, value_ptr)
+        }
+        SQL_DESC_LENGTH | SQL_DESC_PRECISION | SQL_DESC_OCTET_LENGTH
+            if kind == DescKind::ImpParam
+                && state.record(record_number).is_some_and(|record| {
+                    record.concise_type == crate::api::odbc_types::SQL_SS_VECTOR
+                }) =>
+        {
+            let size = value_ptr as SqlULen;
+            let base_type = state.record(record_number).map_or(0, |record| record.scale);
+            let check = ipd_vector_size_check(size, base_type);
+            if check == IpdVectorSize::TooSmall {
+                post_diag(state, ERR_VECTOR_BUFFER_SIZE);
+                return SQL_ERROR;
+            }
+            let rc = write_record_field(state, record_number, |record| {
+                record.set_ipd_vector_size(size);
+                record.explicitly_bound = true;
+            });
+            if rc == SQL_SUCCESS && check == IpdVectorSize::OverLimit {
+                post_diag(state, ERR_VECTOR_BUFFER_SIZE);
+                return SQL_ERROR;
+            }
+            rc
         }
         SQL_DESC_DATETIME_INTERVAL_CODE => {
             let Ok(code) = SqlSmallInt::try_from(value_ptr as SqlLen) else {
@@ -3070,6 +3155,106 @@ mod tests {
         assert!(
             stmt.inner.lock().is_ok(),
             "the statement lock must not be poisoned"
+        );
+    }
+
+    /// The vector size cases measured against msodbcsql 18.7 (registry entry 48).
+    fn assert_ipd_vector_size_aliases(h: &TestHandles, record: SqlSmallInt) {
+        use crate::api::sqlstate::SQLSTATE_22027;
+        let set = |field: SqlSmallInt, value: usize| unsafe {
+            sql_set_desc_field_w(
+                h.ipd(),
+                record,
+                field as SqlSmallInt,
+                value as SqlPointer,
+                0,
+            )
+        };
+        let read = || {
+            (
+                get_ulen(h.ipd(), record, SQL_DESC_LENGTH),
+                get_ulen(h.ipd(), record, SQL_DESC_OCTET_LENGTH as SqlSmallInt),
+                get_small_int(h.ipd(), record, SQL_DESC_PRECISION),
+            )
+        };
+        let last_state = || {
+            unsafe { handle_from_raw::<DescHandle>(h.ipd()) }
+                .inner
+                .lock()
+                .unwrap()
+                .diag_records[0]
+                .sql_state
+        };
+        assert_eq!(read(), (28, 28, 28), "bound records alias the three fields");
+        for field in [
+            SQL_DESC_LENGTH,
+            SQL_DESC_PRECISION,
+            SQL_DESC_OCTET_LENGTH as SqlSmallInt,
+        ] {
+            assert_eq!(set(field, 15), SQL_ERROR, "{field}");
+            assert_eq!(last_state(), SQLSTATE_22027);
+            assert_eq!(
+                read(),
+                (28, 28, 28),
+                "{field}: an undersized write changes nothing"
+            );
+            assert_eq!(set(field, 40), SQL_SUCCESS, "{field}");
+            assert_eq!(read(), (40, 40, 40), "{field}");
+            assert_eq!(set(field, 16 + 4 * 1998), SQL_ERROR, "{field}");
+            assert_eq!(last_state(), SQLSTATE_22027);
+            assert_eq!(
+                read(),
+                (8008, 8008, 8008),
+                "{field}: an over-limit write is kept"
+            );
+            assert_eq!(set(field, 1_000_000), SQL_ERROR, "{field}");
+            assert_eq!(read(), (1_000_000, 1_000_000, 16960), "{field}");
+            assert_eq!(set(field, 28), SQL_SUCCESS, "{field}");
+        }
+    }
+
+    fn bind_vector_parameter(h: &TestHandles, number: SqlUSmallInt) -> SqlReturn {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_PARAM_INPUT};
+        unsafe {
+            crate::api::SQLBindParameter(
+                h.stmt,
+                number,
+                SQL_PARAM_INPUT,
+                SQL_C_SS_VECTOR,
+                SQL_SS_VECTOR,
+                28,
+                0,
+                0x1000usize as SqlPointer,
+                28,
+                ptr::null_mut(),
+            )
+        }
+    }
+
+    #[test]
+    fn ipd_vector_size_aliases_match_msodbcsql() {
+        let h = TestHandles::with_env_dbc_stmt();
+        unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }.publish_vector_version(2);
+        assert_eq!(bind_vector_parameter(&h, 1), SQL_SUCCESS);
+        assert_ipd_vector_size_aliases(&h, 1);
+        let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+        assert_eq!(ipd.inner.lock().unwrap().records[0].length, 28);
+    }
+
+    #[test]
+    fn focused_ipd_vector_size_aliases_match_msodbcsql() {
+        let h = TestHandles::with_env_dbc_stmt();
+        unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }.publish_vector_version(2);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.inner.lock().unwrap().vendor_attrs.store_param_focus(1);
+        assert_eq!(bind_vector_parameter(&h, 1), SQL_SUCCESS);
+        assert_ipd_vector_size_aliases(&h, 1);
+        assert_eq!(
+            stmt.inner.lock().unwrap().tvp_column_bindings[&1][0]
+                .as_ref()
+                .unwrap()
+                .column_size,
+            28
         );
     }
 

@@ -192,6 +192,27 @@ TEST_F(VectorTest, ConnectedModeGetterAndSetterDiagnostics) {
     EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc_, "HY011");
 }
 
+TEST_F(VectorTest, NegotiatedTypeInfoReportsTheVectorRow) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    ASSERT_SQL_OK(SQLGetTypeInfo(stmt_, SQL_SS_VECTOR), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    SQLCHAR name[32] = {};
+    SQLSMALLINT data_type = 0;
+    SQLINTEGER column_size = 0;
+    ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_CHAR, name, sizeof(name), nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLGetData(stmt_, 2, SQL_C_SSHORT, &data_type, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLGetData(stmt_, 3, SQL_C_SLONG, &column_size, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_STREQ("vector", reinterpret_cast<const char*>(name));
+    EXPECT_EQ(SQL_SS_VECTOR, data_type);
+    EXPECT_EQ(8000, column_size);
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+    EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+}
+
 TEST_F(VectorTest, MaximumDimensionsRoundTripAndOneMoreIsRejected) {
     RequireVectorType();
     if (IsSkipped()) return;
@@ -504,4 +525,54 @@ TEST_F(VectorTest, FocusedTableValuedParameterApdDimensionWrite) {
     Exec("DROP PROCEDURE dbo." + proc_name);
     SQLFreeStmt(stmt_, SQL_CLOSE);
     Exec("DROP TYPE dbo." + type_name);
+}
+
+// The three size fields of an IPD vector record are one value. Reads right
+// after the bind are skipped: msodbcsql reports that size in wire units there
+// (parity-deviations.md, entry 48).
+TEST_F(VectorTest, IpdVectorSizeFieldsAliasAndAreValidated) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    SQLHDESC ipd = SQL_NULL_HDESC;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_IMP_PARAM_DESC, &ipd, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    std::array<float, 3> input = {1, 2, 3};
+    SQL_SS_VECTOR_STRUCT source = {};
+    source.dimension = 3;
+    source.data.f32 = input.data();
+    SQLLEN size = sizeof(source) + sizeof(input);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SS_VECTOR, SQL_SS_VECTOR,
+                                   size, 0, &source, size, &size),
+                  SQL_HANDLE_STMT, stmt_);
+    auto expect_sizes = [&](SQLLEN expected, SQLSMALLINT expected_precision) {
+        SQLLEN length = -1;
+        SQLLEN octet_length = -1;
+        SQLSMALLINT precision = -1;
+        ASSERT_SQL_OK(SQLGetDescField(ipd, 1, SQL_DESC_LENGTH, &length, 0, nullptr),
+                      SQL_HANDLE_DESC, ipd);
+        ASSERT_SQL_OK(SQLGetDescField(ipd, 1, SQL_DESC_OCTET_LENGTH, &octet_length, 0, nullptr),
+                      SQL_HANDLE_DESC, ipd);
+        ASSERT_SQL_OK(SQLGetDescField(ipd, 1, SQL_DESC_PRECISION, &precision, 0, nullptr),
+                      SQL_HANDLE_DESC, ipd);
+        EXPECT_EQ(expected, length);
+        EXPECT_EQ(expected, octet_length);
+        EXPECT_EQ(expected_precision, precision);
+    };
+    for (SQLSMALLINT field : {SQL_DESC_LENGTH, SQL_DESC_PRECISION, SQL_DESC_OCTET_LENGTH}) {
+        SCOPED_TRACE(field);
+        ASSERT_SQL_OK(SQLSetDescField(ipd, 1, field, reinterpret_cast<SQLPOINTER>(40),
+                                      SQL_IS_INTEGER),
+                      SQL_HANDLE_DESC, ipd);
+        expect_sizes(40, 40);
+        EXPECT_EQ(SQL_ERROR, SQLSetDescField(ipd, 1, field, reinterpret_cast<SQLPOINTER>(15),
+                                             SQL_IS_INTEGER));
+        EXPECT_SQLSTATE(SQL_HANDLE_DESC, ipd, "22027");
+        expect_sizes(40, 40);
+        const SQLLEN largest = 16 + 4 * 1998;
+        EXPECT_EQ(SQL_ERROR, SQLSetDescField(ipd, 1, field,
+                                             reinterpret_cast<SQLPOINTER>(largest),
+                                             SQL_IS_INTEGER));
+        EXPECT_SQLSTATE(SQL_HANDLE_DESC, ipd, "22027");
+        expect_sizes(largest, static_cast<SQLSMALLINT>(largest));
+    }
 }

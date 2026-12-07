@@ -1636,3 +1636,64 @@ msodbcsql build is measured.
     pre-existing behaviour by the change author for
     [AB#50903](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50903);
     maintainer sign-off is pending review.
+48. **An IPD vector record's size is the client buffer size in both
+    directions.** msodbcsql keeps one size for an IPD vector record, read and
+    written through `SQL_DESC_LENGTH`, `SQL_DESC_OCTET_LENGTH` and
+    `SQL_DESC_PRECISION`, but mixes two units in it. `SQLBindParameter`
+    stores the client size `ColumnSize`, and `SendParamList` reads the field
+    as a client size (`odbc/sqlccmd.cpp:7683`). The descriptor setters,
+    however, store the wire size (`ConvertVectorUserSizeToTdsSize`,
+    `odbc/sqlcdesc.cpp:1783-1860`), and the getter converts back as if the
+    stored value were always a wire size. So after a bind with `ColumnSize` 28
+    (three dimensions), the IPD reads 36 (56 for FLOAT16). And an output
+    vector sized through `SQL_DESC_LENGTH` 32 (four dimensions) is declared
+    `vector(2)`, which the server rejects with `42204`. This driver always
+    stores and reads the client size: the bound record reads 28, and the
+    output parameter is declared `vector(4)` and returns its value. The setter
+    checks match msodbcsql exactly: a size below
+    `sizeof(SQL_SS_VECTOR_STRUCT)` is refused with `22027` and nothing
+    changes. A size whose wire form reaches `SQL_PREC_VECTOR` is stored and
+    then reported as `22027`, which also refuses the largest valid vector on
+    this path. The three fields alias, and `SQL_DESC_PRECISION` reads the
+    size truncated to an `SQLSMALLINT`. The same rules apply to a focused
+    table-valued parameter column's IPD.
+
+    **Evidence level: measured.** Windows msodbcsql 18.07.0001 against Azure
+    SQL Database with `VectorTypeSupport=v2`: 60 setter scenarios (three
+    fields, FLOAT32 and FLOAT16, sizes 8 through 1,000,000, plus focused TVP
+    columns) agree on return code, SQLSTATE, stored value and execution. They
+    differ only in the post-bind read-back above. Pinned by
+    `ipd_vector_size_aliases_match_msodbcsql` and
+    `focused_ipd_vector_size_aliases_match_msodbcsql`
+    (`mssql-odbc/src/api/set_desc_field.rs`). Decided by the change author for
+    [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
+    maintainer sign-off is pending review.
+49. **A NULL vector input with a null value pointer is sent as a typed vector
+    NULL.** With `StrLen_or_IndPtr` at `SQL_NULL_DATA` and `ParameterValuePtr`
+    null, msodbcsql has no struct to take a shape from. It declares the
+    parameter `varchar` instead (`odbc/sqlccmd.cpp:7289-7300`), and the IPD
+    record stops answering `SQL_CA_SS_VECTOR_DIMENSION`. This driver declares
+    `vector` with the `ColumnSize`/`DecimalDigits` shape, so `SELECT ?`
+    describes as a vector and the IPD keeps reporting 0. A NULL with a struct
+    is declared from the struct in both drivers. Inserting the NULL into a
+    vector column works in both. mssql-python always binds a struct, so it
+    never takes this path.
+
+    **Evidence level: measured.** Same environment as entry 48:
+    `SQLDescribeCol` on `SELECT ?` reports column size 0 there and 28 here.
+    Decided by the change author for
+    [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
+    maintainer sign-off is pending review.
+50. **Vector parameters honour `SQL_ATTR_PARAM_BIND_OFFSET_PTR` when choosing
+    their declared shape.** msodbcsql reads the struct for the declaration
+    from the un-offset bound address (`lpbindinfo->rgbValue`,
+    `odbc/sqlccmd.cpp:7743-7755`), then sends the offset data. So a bind
+    offset that moves to a vector of a different dimension fails at the
+    server with `42204` ("The vector dimensions 3 and 4 do not match"). This
+    driver applies the offset to both, so the execute succeeds, and the IPD's
+    `SQL_CA_SS_VECTOR_DIMENSION` reports the shape that was sent.
+
+    **Evidence level: measured.** Same environment as entry 48, prepared and
+    direct execution. Decided by the change author for
+    [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
+    maintainer sign-off is pending review.

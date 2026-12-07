@@ -543,6 +543,15 @@ impl DescRecord {
         self.apply_app_type_defaults(c_type);
     }
 
+    /// msodbcsql keeps one size for an IPD vector record, read and written
+    /// through `SQL_DESC_LENGTH`, `SQL_DESC_OCTET_LENGTH` and (truncated to a
+    /// SWORD) `SQL_DESC_PRECISION`.
+    pub(crate) fn set_ipd_vector_size(&mut self, size: SqlULen) {
+        self.length = size;
+        self.octet_length = size as SqlLen;
+        self.precision = size as SqlSmallInt;
+    }
+
     /// `SQL_DESC_TYPE`, the verbose form of `concise_type`: `SQL_TYPE_TIME`/
     /// `SQL_TYPE_TIMESTAMP` collapse to `SQL_DATETIME`, with the member
     /// identified by `datetime_interval_code`; every other type — including
@@ -1147,7 +1156,10 @@ impl DescHandle {
                 .flatten();
             if let Some(lengths) = lengths {
                 if self.kind == DescKind::ImpParam {
-                    if let Some(length) = lengths.ipd_octet_length {
+                    // A vector record's octet length aliases its column size.
+                    if let Some(length) = lengths.ipd_octet_length
+                        && record.concise_type != crate::api::odbc_types::SQL_SS_VECTOR
+                    {
                         record.octet_length = length;
                     }
                     if let Some(name) = lengths.ipd_name {

@@ -236,6 +236,8 @@ impl BoundParam {
             // same logical type.
             ipd_record.precision = self.decimal_digits;
             ipd_record.length = self.column_size;
+        } else if self.sql_type == crate::api::odbc_types::SQL_SS_VECTOR {
+            ipd_record.set_ipd_vector_size(self.column_size);
         } else {
             ipd_record.length = self.column_size;
             ipd_record.precision = 0;

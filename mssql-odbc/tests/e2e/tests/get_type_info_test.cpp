@@ -273,8 +273,8 @@ TEST_F(GetTypeInfoLiveTest, IntervalTypeReturnsEmptyResultSet) {
 
 // Without VectorTypeSupport (the default is off) both drivers query
 // sp_datatype_info_100, which has no vector row, so the request succeeds with
-// an empty result set. Negotiated sessions switch to _170; vector_test covers
-// that path because it needs a vector-capable server.
+// an empty result set. VectorTest.NegotiatedTypeInfoReportsTheVectorRow covers
+// the negotiated sp_datatype_info_170 path against a vector-capable server.
 TEST_F(GetTypeInfoLiveTest, VectorTypeWithoutNegotiationIsEmpty) {
     SQLRETURN rc = SQLGetTypeInfo(stmt_, SQL_SS_VECTOR);
     ASSERT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);

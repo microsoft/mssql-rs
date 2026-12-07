@@ -136,7 +136,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Changed
 
 - `mssql-tds`: sending a FLOAT16 vector when the server acknowledged only
-  vector v1 returns the new `Error::VectorVersionUnsupported` instead of
+  vector v1, as a parameter or by bulk copy, returns the new
+  `Error::VectorVersionUnsupported { version, operation }` instead of
   `Error::UsageError`. Its display text is unchanged, and `mssql-py-core`
   raises the same Python exceptions as before. Code that exhaustively matches
   `Error` needs a new arm; this is a breaking public API change.
