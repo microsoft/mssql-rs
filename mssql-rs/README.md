@@ -198,8 +198,7 @@ your credential implementation uses it, before acquiring a token. Return a
 token. `Transient` errors are retried according to `connect_retry_count`, and
 `Cancelled` stops without retrying. Retries apply before a server redirect;
 after routing, a failure on the target endpoint is terminal. Return the JWT as
-a string; the driver encodes it as UTF-16LE. The driver does not require a
-credential SDK. Keep TLS certificate validation enabled in production.
+a Rust string. Keep TLS certificate validation enabled in production.
 
 ### Connection timeouts and retries
 

@@ -150,8 +150,7 @@ async fn example() -> mssql_rs::Result<()> {
 ### `authentication(AuthMethod::token_provider(...))`
 
 Use a challenge-time factory when the token audience must be validated before
-acquisition. The callback returns a JWT string; encoding and TDS-specific error
-mapping stay inside `mssql-rs`.
+acquisition. The callback returns a Rust string in JWT format.
 
 ```rust,no_run
 use async_trait::async_trait;

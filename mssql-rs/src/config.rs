@@ -306,8 +306,7 @@ impl AuthMethod {
     /// [`Config::connect_retry_count`] while connecting to the initial endpoint.
     /// Once the server redirects the client, a failure on the routed endpoint is
     /// terminal and does not restart the initial connection. [`TokenProviderError::Cancelled`]
-    /// always stops login without retrying. Return the JWT as a string; the
-    /// driver performs the required UTF-16LE encoding.
+    /// always stops login without retrying. Return the JWT as a Rust string.
     ///
     /// Clones share the provider, which can be called again on a new login,
     /// including after routing or session recovery. No credential SDK is required
