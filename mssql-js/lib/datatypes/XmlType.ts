@@ -11,6 +11,7 @@ export class XmlType extends DataType {
   transformForNapiWrites(
     _value: bigint | number | string | Date | boolean | null,
   ): unknown {
+    void _value;
     throw new Error('not implemented');
   }
 }

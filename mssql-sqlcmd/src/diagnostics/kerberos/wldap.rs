@@ -448,6 +448,7 @@ mod tests {
         let looked_up = lookup(Query {
             spn: "MSSQLSvc/sql.example.local:1433".to_string(),
             realm: None,
+            credentials_unread: false,
             deadline: Instant::now() + std::time::Duration::from_secs(10),
         });
         assert!(matches!(looked_up, Lookup::NoDirectory(_)), "{looked_up:?}");

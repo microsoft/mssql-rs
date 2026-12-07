@@ -6,6 +6,7 @@ export class UdtType extends DataType {
     super(JsSqlDataTypes.Udt);
   }
   validate(value: bigint | number | string | Date | boolean | null): boolean {
+    void value;
     return true;
   }
   transformForNapiWrites(

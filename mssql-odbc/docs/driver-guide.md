@@ -7,6 +7,11 @@ Server are recorded in the [parity registry](parity-deviations.md).
 
 ## Connection defaults
 
+Use `SQLDriverConnectW` with an explicit connection string; stored DSN resolution
+through `SQLConnectW` is not implemented. `SQLConnectW` quotes ODBC metacharacters
+in its DSN, user, and password arguments so they remain literal values, not
+additional connection attributes.
+
 Eligible TCP connections use MultiSubnetFailover (MSF) by default. Set
 `MultiSubnetFailover=No` in a connection string or
 `SQL_COPT_SS_MULTISUBNET_FAILOVER=SQL_IS_OFF` before connecting to opt out.
@@ -50,9 +55,62 @@ not an independently cached ODBC flag. A new login after routing, reconnect,
 or session recovery supplies a fresh value. A connection-pool reset does not
 renegotiate it. Connection tracing includes `json_version`.
 
-Negotiation does not yet expose the native `SQL_SS_JSON` ODBC type or enable
-JSON-specific parameter bindings. Existing JSON result columns retain their
-character metadata and retrieval paths.
+Native JSON result columns report `SQL_SS_JSON` (`-157`) with type name `json`,
+unlimited length (`0`), quoted literals, and `SQL_PRED_NONE` searchability.
+`SQLGetDescFieldW` returns `SQL_DESC_CASE_SENSITIVE` as false in a four-byte
+`SQLINTEGER`, with an output length of `4`.
+`SQL_C_DEFAULT` resolves to `SQL_C_WCHAR` at both supported ODBC versions.
+`SQLGetData` and bound fetch accept narrow text, wide text, and raw UTF-8 binary
+delivery, including PLP chunking and NULL indicators; other C targets report
+`07006` without consuming the row or value, including before fetch, after the
+value is consumed, or after advancing to a later column. A native JSON result
+without a current-session JSON acknowledgement reports `08S01` and retires the
+physical connection, so its unread response cannot contaminate another request.
+`SQL_ATTR_CONNECTION_DEAD` then reports `SQL_CD_TRUE`, and subsequent execution
+also reports `08S01`.
+
+JSON-specific parameter bindings are separate from result support. Native
+parity testing requires a JSON-enabled msodbcsql build and a JSON-capable server;
+the installed retail ODBC18 driver is not a substitute for that build.
+
+### Catalog discovery
+
+`SQLColumns` and `SQLGetTypeInfo` select `sp_columns_170` and
+`sp_datatype_info_170` only when the current session negotiated VECTOR support.
+JSON acknowledgement alone does not select these procedures. Otherwise they
+use the existing `_100` procedures. The ODBC connection inherits the TDS client's
+VECTOR-on default; unlike msodbcsql's VECTOR-off default, a default Rust
+connection can therefore expose native JSON/VECTOR catalog rows. This preserves
+the existing Rust request and does not implement the `VectorTypeSupport`
+keyword; see [parity deviation 48](parity-deviations.md#deliberate-deviations).
+
+A missing modern procedure (server error 2812) retries its `_100` counterpart.
+The negative cache is independent for columns and type information, keyed by
+the exact effective database name and physical session. Switching databases
+selects that database's entry; reconnect and recovery discard old-session
+entries. Empty catalog arguments use the current database, and escaped catalog
+names use the same unescaping as procedure qualification. Recovery login
+warnings survive connection-change reselection and missing-procedure fallback;
+the existing qualified-to-unqualified retry discards the failed attempt's
+warnings.
+Permission errors, transport failures, timeouts, and empty results
+are not cached as missing procedures. Both the missing-procedure fallback and
+the qualified-to-unqualified retry share the original query timeout budget.
+Exhaustion before the `_100` fallback reports `HYT00` without sending it;
+exhaustion before the unqualified retry retains the qualified server error.
+See [parity deviation 20](parity-deviations.md#deliberate-deviations).
+
+Catalog rows are returned unchanged: an older procedure may omit native JSON
+even on a JSON-capable connection. `SQLGetTypeInfo(SQL_SS_JSON)` is a valid
+filter, including when the server returns no rows. Table-type and linked-server
+catalog dispatch remain outside the implemented catalog surface.
+
+This follows the procedure selection and 2812 fallback in msodbcsql's
+`sqlcdd.cpp` (`DoDD`, `SQLGetTypeInfoW`, `CatalogProcedureIsMissing`) on
+`feature/JsonFeature`, read at commit
+`f112bcf703ff64cd2e46c9bee606e50289980ea5`. Source evidence is not a measured
+retail-driver parity claim. Native JSON comparison requires a JSON-enabled
+reference build; retail Driver 18 is not a substitute.
 
 ## Connection-operation timeouts
 
@@ -85,12 +143,14 @@ Character input is transcoded incrementally when its application and wire
 encodings differ. XML uses UTF-16LE on the wire and is normalized to exactly one
 leading byte-order mark; CLR UDT chunks remain their opaque serialized bytes.
 
-Streaming keeps peak memory bounded by the active conversion and packet buffers
-when every remaining DAE parameter is streamable. Bind order is observable in a
-mixed sequence: a streamable parameter before a fixed-width or otherwise
-buffered parameter is collected whole until that later parameter is available,
-because `SQLParamData` tokens must remain in bind order. Once no buffered
-parameters remain, subsequent PLP values stream normally. Validation that
+Streamable parameters are sent in `SQLParamData` token order. If a streamable
+parameter precedes a buffered scalar DAE parameter, the earlier value streams
+before the later value is collected; the RPC pauses at the buffered parameter
+until its value has been converted and can be written. Memory therefore follows
+the active conversion and packet buffers plus the values that require whole-value
+conversion, rather than retaining earlier streamable LOBs. If the first DAE
+parameter is buffered, or a later buffered TVP requires deferred execution, the
+driver still collects the sequence before opening the RPC. Validation that
 depends on the completed value can occur during `SQLPutData` or when
 `SQLParamData` closes the parameter rather than at bind time.
 
@@ -234,6 +294,15 @@ unpadded month/day/time fields, and times without seconds. See
 for grammar and reference-driver measurements.
 
 ## Fetch buffering
+
+`SQL_ATTR_MAX_LENGTH` limits the bytes SQL Server sends for large character
+and binary values, before conversion to the requested C type. Zero (the
+default) means unlimited; nonzero values outside 8000–2147483647 are clamped
+with `01S02`. On a connection handle, the setter updates existing statements
+and the default for new ones. Before execution, the driver sends `SET TEXTSIZE`
+only if the executing statement's limit differs from the last one it applied.
+Reaching that server limit does not post `01004`; truncating the resulting
+value to fit an application buffer still does. XML is not limited by TEXTSIZE.
 
 Fetch reuses binding storage between calls while honoring descriptor changes on
 the next fetch. The connection retains one heap-allocated protocol client to

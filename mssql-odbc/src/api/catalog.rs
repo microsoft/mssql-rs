@@ -60,7 +60,6 @@ use std::time::Instant;
 
 use tracing::{debug, error};
 
-use mssql_tds::connection::tds_client::ExecuteOptions;
 use mssql_tds::datatypes::sql_string::SqlString;
 use mssql_tds::datatypes::sqltypes::SqlType;
 use mssql_tds::error::Error as TdsError;
@@ -68,14 +67,13 @@ use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
 
 use super::exec_common::{
     claim_connection, deduct_query_timeout, fail_with_tds, finish_execute, flush_pending_unprepare,
-    query_timeout_expired_error,
 };
 use super::odbc_types::{
     SQL_ERROR, SQL_INVALID_HANDLE, SQL_NTS, SqlHandle, SqlReturn, SqlSmallInt, SqlUSmallInt,
     SqlWChar,
 };
 use super::sqlstate::{ERR_INVALID_CURSOR_STATE, ERR_INVALID_STRING_OR_BUFFER_LENGTH, post_diag};
-use super::txn::begin_transaction_if_manual;
+use super::txn::apply_statement_options;
 use super::util::{COLMETA_NULLABLE_FLAG, read_utf16};
 use crate::error::free_errors;
 use crate::handles::stmt::{
@@ -596,49 +594,33 @@ fn run_catalog_operation(
         return fail_with_tds(dbc, stmt, statement_handle, client, &e);
     }
 
-    let query_timeout = match deduct_query_timeout(budget, started.elapsed()) {
-        Ok(remaining) => remaining,
-        Err(()) => {
-            return fail_with_tds(
-                dbc,
-                stmt,
-                statement_handle,
-                client,
-                &query_timeout_expired_error(),
-            );
-        }
-    };
-
-    if let Err(e) =
-        begin_transaction_if_manual(dbc, &mut client, name, query_timeout, &cancel_handle)
-    {
+    if let Err(e) = apply_statement_options(
+        dbc,
+        stmt,
+        &mut client,
+        name,
+        budget,
+        started,
+        &cancel_handle,
+    ) {
         return fail_with_tds(dbc, stmt, statement_handle, client, &e);
     }
 
-    let query_timeout = match deduct_query_timeout(budget, started.elapsed()) {
-        Ok(remaining) => remaining,
-        Err(()) => {
-            return fail_with_tds(
-                dbc,
-                stmt,
-                statement_handle,
-                client,
-                &query_timeout_expired_error(),
-            );
-        }
-    };
-
-    let (positional, named) = build_params(false);
     let pending = super::ird::clear_for_send(stmt, &client);
-    let mut exec_result = dbc.runtime.block_on(
-        client.execute_stored_procedure(
-            qualified_proc_name(catalog, proc),
-            Some(positional),
-            named,
-            ExecuteOptions::new()
-                .timeout_secs(query_timeout)
-                .cancel(&cancel_handle),
-        ),
+    let cache_database = catalog
+        .as_deref()
+        .filter(|database| !database.is_empty())
+        .map(unescape_search_pattern);
+    let mut exec_result = super::catalog_procedure::execute(
+        dbc,
+        &mut client,
+        proc,
+        cache_database.as_deref(),
+        || build_params(false),
+        |proc| qualified_proc_name(catalog, proc),
+        budget,
+        started,
+        &cancel_handle,
     );
 
     if retry_on_error && matches!(exec_result, Err(TdsError::SqlServerError { .. })) {
@@ -669,8 +651,8 @@ fn run_catalog_operation(
         // The gate above, by contrast, MATCHES msodbcsql: only a server error
         // retries, never a timeout or transport failure, mirroring its
         // `wStdErr != IDS_S1_T00_1` check (`sqlcdd.cpp:1883`).
-        let retry_timeout = match deduct_query_timeout(budget, started.elapsed()) {
-            Ok(remaining) => remaining,
+        match deduct_query_timeout(budget, started.elapsed()) {
+            Ok(_) => {}
             Err(()) => {
                 // The budget ran out before the fallback could run. Report the
                 // qualified attempt's own server error rather than `HYT00`:
@@ -679,21 +661,22 @@ fn run_catalog_operation(
                 // error is otherwise dropped here along with the info messages
                 // discarded above. (msodbcsql cannot reach this state, since
                 // its retry never re-checks the budget — see mssql-rs#547.)
-                let original = exec_result.expect_err("matches! above proved this is an Err");
-                error!(%original, "{name}: query timeout expired before the unqualified retry");
-                return fail_with_tds(dbc, stmt, statement_handle, client, &original);
+                if let Err(original) = exec_result {
+                    error!(%original, "{name}: query timeout expired before the unqualified retry");
+                    return fail_with_tds(dbc, stmt, statement_handle, client, &original);
+                }
             }
-        };
-        let (retry_positional, retry_named) = build_params(true);
-        exec_result = dbc.runtime.block_on(
-            client.execute_stored_procedure(
-                qualified_proc_name(&None, proc),
-                Some(retry_positional),
-                retry_named,
-                ExecuteOptions::new()
-                    .timeout_secs(retry_timeout)
-                    .cancel(&cancel_handle),
-            ),
+        }
+        exec_result = super::catalog_procedure::execute(
+            dbc,
+            &mut client,
+            proc,
+            None,
+            || build_params(true),
+            |proc| qualified_proc_name(&None, proc),
+            budget,
+            started,
+            &cancel_handle,
         );
     }
 
@@ -1950,7 +1933,7 @@ mod tests {
     }
 
     /// `SQL_ATTR_QUERY_TIMEOUT` must also bound the implicit transaction begin
-    /// `begin_transaction_if_manual` sends before a catalog RPC when the
+    /// `apply_statement_options` sends before a catalog RPC when the
     /// connection is in manual-commit mode — AB#46385's AC2 makes the
     /// pre-execute steps a first-class requirement, and AC5 requires each
     /// covered entry point to be mutation-resistant.
@@ -1959,7 +1942,7 @@ mod tests {
     /// `ExecuteOptions` half and nothing else: reverting the pre-execute
     /// arguments back to `0` left the whole suite green. This delays only the
     /// server's answer to the Begin request, so it fails if the wiring into
-    /// `flush_pending_unprepare` / `begin_transaction_if_manual` regresses even
+    /// `flush_pending_unprepare` / `apply_statement_options` regresses even
     /// though the RPC step itself is untouched — mirroring
     /// `exec_direct_query_timeout_bounds_a_delayed_implicit_transaction_begin`.
     #[test]
@@ -1981,7 +1964,7 @@ mod tests {
             crate::test_support::connect_mock_server(dbc, "SELECT 1", QueryResponse::select_one());
         mock_server.set_tm_begin_delay(BEGIN_DELAY);
         // Manual-commit mode with no transaction open yet is what makes
-        // `begin_transaction_if_manual` send a real Begin request instead of
+        // `apply_statement_options` send a real Begin request instead of
         // returning immediately.
         dbc.inner.lock().unwrap().autocommit = false;
 

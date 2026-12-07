@@ -22,7 +22,7 @@ use crate::api::attributes::{AttrOp, AttrScope, unimplemented_attr_diag};
 use crate::api::odbc_types::{
     DATACLASSIFICATION_VERSION_MAX, SQL_ATTR_ACCESS_MODE, SQL_ATTR_ANSI_APP, SQL_ATTR_AUTOCOMMIT,
     SQL_ATTR_CONNECTION_TIMEOUT, SQL_ATTR_CURRENT_CATALOG, SQL_ATTR_LOGIN_TIMEOUT,
-    SQL_ATTR_PACKET_SIZE, SQL_ATTR_QUERY_TIMEOUT, SQL_ATTR_RESET_CONNECTION,
+    SQL_ATTR_MAX_LENGTH, SQL_ATTR_PACKET_SIZE, SQL_ATTR_QUERY_TIMEOUT, SQL_ATTR_RESET_CONNECTION,
     SQL_ATTR_TXN_ISOLATION, SQL_COPT_SS_ACCESS_TOKEN, SQL_COPT_SS_AUTOBEGINTXN,
     SQL_COPT_SS_DATACLASSIFICATION_VERSION, SQL_COPT_SS_ENCRYPT, SQL_COPT_SS_INTEGRATED_SECURITY,
     SQL_COPT_SS_LONGASMAX, SQL_COPT_SS_MULTISUBNET_FAILOVER, SQL_COPT_SS_RESET_CONNECTION,
@@ -215,8 +215,7 @@ unsafe fn sql_set_connect_attr_w_impl(
         SQL_ATTR_CURRENT_CATALOG => {
             return unsafe { set_current_catalog(dbc, value_ptr, string_length) };
         }
-        // Fans out to every statement on the connection, so it takes statement
-        // locks and must not hold the DBC mutex while doing so.
+        // Manages its own DBC-to-STMT locking; call before taking the outer DBC guard.
         SQL_ATTR_QUERY_TIMEOUT => return set_query_timeout(dbc, value_ptr as usize as u64),
         _ => {}
     }
@@ -226,8 +225,23 @@ unsafe fn sql_set_connect_attr_w_impl(
         return SQL_ERROR;
     };
     free_errors(&mut state);
-
     match attribute {
+        SQL_ATTR_MAX_LENGTH => {
+            let requested = value_ptr as usize;
+            let effective = super::set_stmt_attr::clamp_max_length(requested);
+            state.stmt_max_length = effective;
+            for &raw in &state.statements {
+                // SAFETY: the held DBC lock prevents child handle removal.
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(raw) };
+                stmt.max_length
+                    .store(effective, std::sync::atomic::Ordering::Relaxed);
+            }
+            if effective != requested {
+                post_diag(&mut state, WARN_OPTION_VALUE_CHANGED);
+                return SQL_SUCCESS_WITH_INFO;
+            }
+            SQL_SUCCESS
+        }
         SQL_COPT_SS_ACCESS_TOKEN => {
             // The access token is a pre-connect attribute; reject it once a
             // connection attempt has started. msodbcsql posts HY011 ("attribute
@@ -563,26 +577,17 @@ fn normalize_encrypt(value: u64) -> u32 {
 fn set_query_timeout(dbc: &DbcHandle, requested: u64) -> SqlReturn {
     let (seconds, clamped) = clamp_query_timeout(requested as usize);
 
-    let statements = {
-        let Ok(mut state) = dbc.inner.lock() else {
-            error!("SQLSetConnectAttrW: dbc mutex poisoned");
-            return SQL_ERROR;
-        };
-        free_errors(&mut state);
-        state.stmt_query_timeout = seconds;
-        // Clone so the statement locks below are taken with the DBC mutex
-        // released, matching `close_all_cursors`.
-        state.statements.clone()
+    let Ok(mut state) = dbc.inner.lock() else {
+        error!("SQLSetConnectAttrW: dbc mutex poisoned");
+        return SQL_ERROR;
     };
+    free_errors(&mut state);
+    state.stmt_query_timeout = seconds;
 
     let mut poisoned = false;
-    for stmt_ptr in statements {
-        // SAFETY: every pointer in `statements` came from
-        // `handle_to_raw::<StmtHandle>` and is owned by this DBC.
-        // A concurrent `SQLFreeHandle(SQL_HANDLE_STMT)` could still free it
-        // between the clone above and this call — the same handle-lifetime gap
-        // `close_all_cursors` and `SQLDisconnect` document (see the TODO in
-        // `disconnect.rs`), which refcounted handles will close driver-wide.
+    for &stmt_ptr in &state.statements {
+        // SAFETY: the DBC lock prevents child unregistration and deallocation.
+        // This non-I/O fan-out takes locks in parent-before-child order.
         let stmt = unsafe { handle_from_raw::<StmtHandle>(stmt_ptr) };
         match stmt.inner.lock() {
             Ok(mut stmt_state) => stmt_state.query_timeout = seconds,
@@ -606,10 +611,6 @@ fn set_query_timeout(dbc: &DbcHandle, requested: u64) -> SqlReturn {
         return SQL_SUCCESS;
     };
 
-    let Ok(mut state) = dbc.inner.lock() else {
-        error!("SQLSetConnectAttrW: dbc mutex poisoned");
-        return SQL_ERROR;
-    };
     post_diag(&mut state, outcome.0);
     outcome.1
 }
@@ -869,7 +870,7 @@ mod tests {
     /// A statement attribute aimed at a connection is `HYC00`, not `HY092`:
     /// msodbcsql accepts the ODBC 2.x statement options here and fans them out
     /// to every statement (`SQL_ATTR_MAX_ROWS` = 1). This driver implements the
-    /// fan-out only for `SQL_ATTR_QUERY_TIMEOUT`.
+    /// fan-out for `SQL_ATTR_QUERY_TIMEOUT` and `SQL_ATTR_MAX_LENGTH`.
     #[test]
     fn statement_option_on_a_connection_reports_not_implemented() {
         let h = TestHandles::with_env_dbc();
@@ -913,6 +914,105 @@ mod tests {
         let later = h.alloc_extra_stmt();
         let stmt = unsafe { handle_from_raw::<StmtHandle>(later) };
         assert_eq!(stmt.inner.lock().unwrap().query_timeout, 17);
+    }
+
+    #[test]
+    fn query_timeout_fan_out_excludes_statement_allocation_and_free() {
+        use std::sync::{TryLockError, mpsc};
+        use std::time::{Duration, Instant};
+
+        struct WaitForRelease(mpsc::Receiver<()>);
+        impl Drop for WaitForRelease {
+            fn drop(&mut self) {
+                let _ = self.0.recv();
+            }
+        }
+
+        for freeing in [false, true] {
+            std::thread::scope(|scope| {
+                let (handles_tx, handles_rx) = mpsc::channel();
+                let (start_tx, start_rx) = mpsc::channel();
+                let (started_tx, started_rx) = mpsc::channel();
+                let (done_tx, done_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let churn = scope.spawn(move || {
+                    let mut h = TestHandles::with_env_dbc();
+                    // On panic too, wait until the nested setter scope has joined
+                    // before TestHandles can release any statement or its DBC.
+                    let _release = WaitForRelease(release_rx);
+                    h.mark_dbc_connected();
+                    let first = h.alloc_extra_stmt();
+                    let blocked = h.alloc_extra_stmt();
+                    handles_tx
+                        .send((h.dbc as usize, first as usize, blocked as usize))
+                        .unwrap();
+                    if start_rx.recv().is_err() {
+                        return;
+                    }
+                    started_tx.send(()).unwrap();
+                    let result = if freeing {
+                        (h.free_extra_stmt(first), None)
+                    } else {
+                        let new = h.alloc_extra_stmt();
+                        let stmt = unsafe { handle_from_raw::<StmtHandle>(new) };
+                        (SQL_SUCCESS, Some(stmt.inner.lock().unwrap().query_timeout))
+                    };
+                    done_tx.send(result).unwrap();
+                });
+                let (dbc_raw, first_raw, blocked_raw) =
+                    handles_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let dbc = unsafe { handle_from_raw::<DbcHandle>(dbc_raw as SqlHandle) };
+                let blocked = unsafe { handle_from_raw::<StmtHandle>(blocked_raw as SqlHandle) };
+                let (protected, early, setter_result, propagated) = std::thread::scope(|scope| {
+                    // This guard drops before the nested scope joins on unwind.
+                    let guard = blocked.inner.lock().unwrap();
+                    let setter = scope.spawn(move || unsafe {
+                        sql_set_connect_attr_w(
+                            dbc_raw as SqlHandle,
+                            SQL_ATTR_QUERY_TIMEOUT,
+                            17usize as SqlPointer,
+                            0,
+                        )
+                    });
+
+                    // The first update proves fan-out entered; the second lock keeps
+                    // it parked. Free only the already-visited child, safe on baseline too.
+                    {
+                        let first =
+                            unsafe { handle_from_raw::<StmtHandle>(first_raw as SqlHandle) };
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while first.inner.lock().unwrap().query_timeout != 17 {
+                            assert!(
+                                Instant::now() < deadline,
+                                "setter did not enter fan-out before the setup deadline"
+                            );
+                            std::thread::yield_now();
+                        }
+                    }
+                    let protected = matches!(dbc.inner.try_lock(), Err(TryLockError::WouldBlock));
+                    start_tx.send(()).unwrap();
+                    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let early = done_rx.recv_timeout(Duration::from_millis(50));
+                    drop(guard);
+                    let setter_result = setter.join().unwrap();
+                    let propagated = blocked.inner.lock().unwrap().query_timeout;
+                    (protected, early, setter_result, propagated)
+                });
+                let churn_result = early
+                    .as_ref()
+                    .copied()
+                    .unwrap_or_else(|_| done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+                release_tx.send(()).unwrap();
+                churn.join().unwrap();
+
+                assert!(protected, "fan-out released its child-lifetime guard");
+                assert!(early.is_err(), "child allocation/free escaped fan-out");
+                assert_eq!(setter_result, SQL_SUCCESS);
+                assert_eq!(propagated, 17);
+                assert_eq!(churn_result.0, SQL_SUCCESS);
+                assert_eq!(churn_result.1, if freeing { None } else { Some(17) });
+            });
+        }
     }
 
     #[test]

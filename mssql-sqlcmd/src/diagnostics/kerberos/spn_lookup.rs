@@ -124,6 +124,10 @@ pub(crate) struct Query {
     pub(crate) spn: String,
     /// The client's Kerberos realm, whose directory is searched off Windows.
     pub(crate) realm: Option<String>,
+    /// Whether the client's credentials cache is not read on this platform
+    /// (macOS): off Windows, the realm is then that of the default
+    /// credentials the bind itself uses.
+    pub(crate) credentials_unread: bool,
     /// When the lookup must be done by.
     pub(crate) deadline: std::time::Instant,
 }

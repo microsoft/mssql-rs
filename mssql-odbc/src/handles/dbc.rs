@@ -250,6 +250,9 @@ pub(crate) struct DbcState {
     /// to the connection's existing statements and records it here for future
     /// ones (msodbcsql `sqlcmisc.cpp:2879-2922`, `sqlcfunc.cpp:173`).
     pub(crate) stmt_query_timeout: u32,
+    pub(crate) stmt_max_length: usize,
+    /// Last driver-issued TEXTSIZE (ODBC 0 = server -1); unknown after a failed SET.
+    pub(crate) applied_max_length: Option<usize>,
     /// Non-secret identity of the current session, answering `SQLGetInfo`'s
     /// `SQL_DATA_SOURCE_NAME` and `SQL_SERVER_NAME` without a round trip.
     /// Populated on a successful connect, cleared on disconnect.
@@ -263,6 +266,7 @@ pub(crate) struct DbcState {
     /// finishing lookup overwrite the new client with the old one and attach the
     /// old session's answer to it.
     pub(crate) session_generation: u64,
+    pub(crate) catalog_procedures: crate::api::catalog_procedure::CatalogProcedureCache,
     /// `SQL_USER_NAME`: the database principal `USER_NAME()` reported, keyed to
     /// the session state it was read in — see [`CachedDatabaseUserName`].
     /// Populated lazily on the first `SQLGetInfo(SQL_USER_NAME)` rather than at
@@ -299,6 +303,14 @@ pub(crate) struct DbcState {
     /// only when the code page needs it to name `SQL_COLLATION_SEQ` (so modern
     /// collation connections never allocate here). Cleared on disconnect.
     pub(crate) last_char_set: Option<String>,
+    /// Server version from the login acknowledgement, recorded when the
+    /// session's client is installed and refreshed whenever a lease returns,
+    /// since transparent recovery may log in to a different minor or build.
+    /// Answers `SQL_DBMS_VER` while a statement holds the client, as msodbcsql's
+    /// DBC-owned `SrvMajor`/`SrvMinor`/`SrvBuild` do (`sqlcinfo.cpp:985-1002`),
+    /// which its `OnLoginAck` also rewrites on a recovery login
+    /// (`sqlctokn.cpp:3296-3298`). Cleared on disconnect.
+    pub(crate) server_version: Option<mssql_tds::core::Version>,
 }
 
 impl DbcState {
@@ -501,13 +513,17 @@ impl DbcHandle {
                 reset_generation: 0,
                 current_catalog: None,
                 stmt_query_timeout: 0,
+                stmt_max_length: 0,
+                applied_max_length: Some(0),
                 identity: ConnectionIdentity::default(),
                 session_generation: 0,
+                catalog_procedures: Default::default(),
                 database_user_name: None,
                 database_read_only: None,
                 alias_types: None,
                 last_collation_code_page: None,
                 last_char_set: None,
+                server_version: None,
             }),
         }
     }
@@ -548,8 +564,9 @@ impl DbcHandle {
     }
 
     /// Returns `lease` to the wire. Every hand-back goes through here so the
-    /// Data Classification version the IRD reports follows a session that
-    /// recovery replaced while the lease was out.
+    /// Data Classification version the IRD reports, and the server version
+    /// `SQL_DBMS_VER` falls back to, follow a session that recovery replaced
+    /// while the lease was out.
     pub(crate) fn restore_lease(
         &self,
         state: &mut DbcState,
@@ -557,10 +574,33 @@ impl DbcHandle {
         how: LeaseReturn,
     ) -> bool {
         let version = lease.negotiated_data_classification_version();
+        let server_version = lease.server_version();
         if !state.wire.restore(lease, how) {
             return false;
         }
         self.publish_data_classification_version(version);
+        state.server_version = server_version;
+        true
+    }
+
+    /// Publishes a lease's session as [`restore_lease`](Self::restore_lease)
+    /// does, for a lease that stays out on a statement instead of returning:
+    /// recovery inside the call that parks a data-at-execution sequence may
+    /// have replaced the session, and the DBC answers for it until the
+    /// sequence ends. A lease this connection no longer has out (the session
+    /// was torn down meanwhile) publishes nothing. Returns `false` only on a
+    /// poisoned mutex.
+    pub(crate) fn publish_parked_lease(&self, lease: &WireLease) -> bool {
+        let Ok(mut state) = self.inner.lock() else {
+            error!(owner = ?lease.owner(), "dbc mutex poisoned publishing a parked lease");
+            return false;
+        };
+        if state.wire.is_current(lease) {
+            self.publish_data_classification_version(
+                lease.negotiated_data_classification_version(),
+            );
+            state.server_version = lease.server_version();
+        }
         true
     }
 }
@@ -631,6 +671,35 @@ mod tests {
         assert!(!dbc.return_lease(lease, LeaseReturn::Release));
         // Only so `TestHandles` can tear the DBC down.
         dbc.inner.clear_poison();
+    }
+
+    #[test]
+    fn publish_parked_lease_reports_a_poisoned_mutex() {
+        use super::super::wire::{ClaimPolicy, WireOwner};
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+
+        let h = TestHandles::with_env_dbc();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let lease = {
+            let mut state = dbc.inner.lock().unwrap();
+            state
+                .wire
+                .put_client_for_test(tds_client_from_tokens(Vec::new()));
+            state
+                .wire
+                .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+                .unwrap()
+        };
+        assert!(dbc.publish_parked_lease(&lease));
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = dbc.inner.lock().unwrap();
+            panic!("poison the dbc lock");
+        });
+
+        assert!(!dbc.publish_parked_lease(&lease));
+        dbc.inner.clear_poison();
+        assert!(dbc.return_lease(lease, LeaseReturn::Release));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # sqlcmd diagnose
 
-`sqlcmd diagnose [-S <server> | -D -S <dsn>] [-U <login> -P <password> | -E | -G [-U <login> -P <password> | -P <token-file> | -E]] [-d <database>] [-N[s|m|o]] [-C] [-F <certificate-name>] [-l <seconds>] [-K ReadOnly] [-M] [-a <packet-size>] [-A] [-H <workstation>] [--depth <depth>] [--local-detail] [--format json]`
+`sqlcmd diagnose [-S <server> | -D -S <dsn>] [-U <login> -P <password> | -E | -G [-U <login> -P <password> | -P <token-file> | -E]] [-d <database>] [-N[s|m|o]] [-C] [-F <certificate-name>] [-l <seconds>] [-K ReadOnly] [-M] [-a <packet-size>] [-A] [-H <workstation>] [-J <file>] [--depth <depth>] [--local-detail] [--format json]`
 checks, from the bottom up, that a connection can be made, and when it cannot,
 where and why. It follows the diagnostic depths of the sqlcmd specification;
 each includes the ones before it, and the deepest is the default:
@@ -85,10 +85,9 @@ The caller must supply those resolved settings; the library does not read
 `odbc.ini` itself. On Linux and macOS, native sqlcmd resolves the DSN given
 with `diagnose -D -S <dsn>` and passes its settings to the library.
 DSN connections outside `diagnose` are unaffected. On Windows, native
-sqlcmd treats `-D` as obsolete. Native diagnosis also refuses `-J`, and,
-until it passes `MSSQL_SQLCMD_AUTH_ENTRA_INTEGRATED`, `-G` without `-U` or
-`-P`. Command-line `-K` and `-M` are supported through the request fields
-below.
+sqlcmd treats `-D` as obsolete. Native diagnosis also refuses, until it passes
+`MSSQL_SQLCMD_AUTH_ENTRA_INTEGRATED`, `-G` without `-U` or `-P`. Command-line `-K`,
+`-M` and `-J` are supported through the request fields below.
 
 Native diagnosis rejects password-change switches `-z` and `-Z` before
 connecting. Password changes remain available outside `diagnose`.
@@ -121,6 +120,69 @@ reported as given to `-S`.
 
 An explicitly empty `-H` remains empty, distinct from an omitted workstation
 name; callers preserve that distinction with `workstation_name_source`.
+
+A data source (`-D`, Linux and macOS) can also supply `ServerSPN`,
+`AttachDBFileName`, `ServerCertificate` (sqlcmd's `-J` is the same setting),
+`Failover_Partner`, `IpAddressPreference` and `TransparentNetworkIPResolution`.
+They are part of the request (`server_spn`, `attach_db_file`,
+`server_certificate`, `failover_partner`, `ip_address_preference` and
+`transparent_network_ip_resolution`, each with its `*_source`), appended to the
+C request struct like the options above. The diagnostic client applies the
+first three and `ip_address_preference` as the driver does (its SPN for
+Kerberos, as given and not derived from the endpoint; the database file in its
+login; the certificate file it must match; the order it tries addresses in,
+IPv4 first when the data source gives none, as the driver does); without the
+others it keeps its own defaults.
+`Failover_Partner` and `TransparentNetworkIPResolution` are reported but not
+modeled: `mssql-tds` does not fail over to a partner, and omits
+TransparentNetworkIPResolution on purpose (`mssql-odbc` parity decision 35), so
+a limitation says the diagnostic client's evidence differs from the driver's when
+the data source enables the setting. Unset, the driver uses it by default and the
+diagnostic client does not; no limitation is stated then, since the data source
+did not ask for it. Disabled, both connect without it.
+The native ODBC driver on Linux and macOS, where a data source is read, does
+not support `Failover_Partner` (database mirroring), so the limitation does not
+claim the driver fails over. File paths (`AttachDBFileName`,
+`ServerCertificate`) are shown as `file-1`, `file-2` unless `--local-detail` is
+given. The certificate file is read first, off the attempt's thread and within
+the time limit, where the client makes a TLS handshake (`connectionAttempt` and
+deeper, or `networkReachability` with Strict encryption); one that is larger
+than 1 MiB, is not a regular file or a directory (a pipe, say), or does not
+answer in time is not given to the diagnostic client, and a limitation says so.
+A directory or a missing file is given to it, which reports it at once. The
+text report's depth line names each (`; SPN <spn>`,
+`; database file <file>`, `; server certificate file <file>`,
+`; failover partner <name>`, `; IP address preference <value>`,
+`; transparent network IP resolution enabled|disabled`); the JSON `target`
+carries `serverSpn`, `attachDbFile`, `serverCertificate`, `failoverPartner`,
+`ipAddressPreference` and `transparentNetworkIpResolution`, left out when not
+given, and connection input's `sources` their origins.
+`RegPrecedence` and `ClientCertificate` remain refused by native diagnosis.
+These are unresolved limitations, tracked under work item 50978, not approved
+exceptions: `RegPrecedence=Yes` lets data source keywords
+override sqlcmd's own connection settings, which diagnose does not reproduce;
+`mssql-tds` has no client-certificate (mutual TLS) support.
+Certificate and redirect evidence comes from the diagnostic client (`mssql-tds`),
+never from the ODBC driver, which reports only its result. When the driver
+fails after its transport opened, the client's own attempt provides it. When
+the driver connects over TCP, the certificate is the one the client's
+preliminary attempt saw (with Strict encryption its transport includes the
+handshake) or, when it saw none, the one from one more connection that goes
+only as far as the TLS handshake (`DiagnosticStop::Tls`) and never logs in, so
+no credentials are sent. It is reported on the connection attempt. It is that
+handshake's, not necessarily sqlcmd's connection's: a server that routes logins
+elsewhere, as an Azure SQL gateway does, may have ended sqlcmd's connection on
+a server with another certificate, and redirect evidence needs a login, so a
+driver success has none. A server that does not encrypt has no certificate to report, and on macOS a
+Strict connection over TCP reports the certificate only when it is pinned
+(`ServerCertificate`),
+and when the driver connects over a named pipe or shared memory none is
+reported, since the TCP path is not its path. The same extra connection supplies
+the connection attempt's pre-login and TLS times (as a limitation says, the
+client's measurement, not the driver's);
+they are omitted when the handshake did not complete and with
+Strict encryption, where no extra connection is made. The extra connection is evidence
+beyond the driver's own attempt (spec FR-065, pending approval under 49434).
 ODBC error-chain entries retain nonzero signed native codes as `nativeError`;
 `number` remains the unsigned SQL Server number when available. The clock
 offset uses the minimal query's midpoint derived from callback entry and its
@@ -160,7 +222,15 @@ depth, the `instanceResolution` check reports the Browser's `result`, carries
 `-S <host>,<port>`. The checks that need the port (`tcpConnect` and the ones
 after it) are skipped with `"reason": "explicitPortRequired"` and
 `"blockedBy": "instanceResolution"`. A pipe instance (`np:`) has no port to
-give: the checks after it are `blockedByPrerequisite`. When the Browser gave
+give: the checks after it are `blockedByPrerequisite`. That includes an answer
+that lists no pipe (`"result": "noTcpPort"`, no usable endpoint): as SNI does,
+the client opens only the pipe the Browser listed, on the server as given (or
+`.` for this computer) rather than the machine name in the answer, and never
+falls back to the instance's standard pipe. A listed value that is not a pipe
+path (`\\machine\...`, with backslashes), such as one with forward slashes,
+which Windows would open on the machine it names, fails the lookup as an
+answer that could not be parsed (`invalidResponse`), as SNI fails it,
+whenever the client would open that pipe (`np:`, or without a prefix). When the Browser gave
 the port but the time limit was spent before the client tried it, `tcpConnect`
 is `inconclusive`, with `"result": "notAttempted"` and the time-limit error;
 likewise for the pipe the Browser's answer pointed to (`np:`, or without a
@@ -219,9 +289,10 @@ resolved, the operating system's result for every TCP connect (`refused`,
 `failed`, or `abandoned` when the attempt ended elsewhere before it answered;
 a phase that ran out of time is the `failedPhase`, and failed), and with `-E` the
 Kerberos/SSPI evidence described below. Session validation reports how far the server's clock is from the
-client's, that the login completed (`loginCompleted`), the last operation that
-succeeded (`lastSuccessfulOperation`: `login`, or `query` once the query
-passed) and, for the diagnostic client, `retries: 0`: its
+client's (`clockOffsetMs`, only beyond the 5 minutes Kerberos tolerates, in
+text and JSON alike) and, for a failed query, that the login completed
+(`loginCompleted`) and the last operation that succeeded
+(`lastSuccessfulOperation`: `login`); for the diagnostic client it reports `retries: 0`: its
 `connect_retry_count` is 0, which also turns off its session recovery, so it
 never reconnects during the query and the first error is the one reported.
 When the session's connection is lost during the query, `transportLoss` says
@@ -252,12 +323,16 @@ authentication (as described for `-G` above), the connection attempt reports
 `spn` with `spnSource`: `requested`,
 as the client recorded requesting it at login (after a routing redirect, at
 the login where the client was sent); `derived` from the endpoint
-when sqlcmd's own driver made the attempt; or `diagnosticClient` when the
+when sqlcmd's own driver made the attempt; `diagnosticClient` when the
 driver failed and the diagnostic client then logged in for evidence and
-requested it. The driver forms its own SPN and reports neither it nor the
-package it negotiated, and a limitation says so.
+requested it; or `serverSpn`, the given `ServerSPN`, which sqlcmd's own driver
+is given too, also after the diagnostic client logged in for evidence. The
+driver forms its own SPN and reports neither it nor the package it negotiated,
+and a limitation says so; with a `ServerSPN`, the limitation says only that the
+driver does not report the package it negotiated.
 For the diagnostic client's own attempt it reports `securityPackage`, the
-package asked for (`Negotiate` on Windows, `Kerberos` elsewhere), and, once the
+package asked for (`Negotiate` on Windows, `Kerberos` elsewhere), also when its
+security context could not be made, and, once the
 security context reports them, `negotiatedPackage` (Negotiate's choice of
 `Kerberos` or `NTLM`), `negotiationComplete`, and `retriedWithoutSpn` when it
 retried a connection to this computer without an SPN. Negotiate choosing NTLM
@@ -268,26 +343,37 @@ Windows does not say why unless that retry explains it; until it completed,
 After the attempt, diagnose reads the client's own Kerberos credentials, where
 its Kerberos library or Windows keeps them, without asking a KDC for anything
 or reading a key: `kerberosCredentialsSource` says where (`KRB5CCNAME`,
-`defaultCache`, or Windows' `logonSession`). Off Windows, MIT krb5's own
+`defaultCache`, or Windows' `logonSession`). On Linux, MIT krb5's own
 library (`libkrb5.so.3`, loaded at run time) gives the cache's
 `kerberosCacheType` (`FILE`, `DIR`, `KCM`, `KEYRING`...), its file
-(`kerberosCache`, a label) and its tickets; on macOS, whose library is another
-implementation, and wherever MIT's cannot be loaded, GSSAPI gives the default
-credentials' principal and lifetime only, and a limitation says so. On Windows,
+(`kerberosCache`, a label) and its tickets. That cache is the default one, the
+primary cache of a `DIR`, `KCM` or `KEYRING` collection; when the collection
+holds other caches, which the Kerberos library can choose for the server
+instead, a limitation says so. On macOS, whose library is another
+implementation, the cache is not read, and a limitation says so: GSSAPI, the
+interface the two share, finds the default credentials only by acquiring them,
+which can get tickets with a keytab. On Windows,
 the LSA gives the logon session's `logonType`, `logonPackage` and
 `logonAccount` (a label) and lists its tickets as `klist` does, without a
 privilege. `ticketGrantingTicket` is `valid`, `expired`, `absent`, `unreadable`
 (its read's own code follows the attempt's errors in the error chain),
-`unavailable` (no Kerberos library) or `notChecked` (no time left), with
-`kerberosPrincipal` (a label), `tgtEndTime` and the ticket's encryption types;
-`serviceTicket` is `found` or `notFound` for the SPN, with its encryption types
-and key version (`serviceTicketKeyVersion`, off Windows). `kerberosTicketCache`
+`unavailable` (no Kerberos library) or `notChecked` (no time left, or macOS),
+with `kerberosPrincipal` (a label), `tgtEndTime` and the ticket's encryption
+types; `serviceTicket` is `found` or `notFound` for the SPN, with its
+encryption types and key version (`serviceTicketKeyVersion`, off Windows).
+They are read for the SPN shown: when the diagnostic client's evidence login
+requests another SPN than the one sqlcmd's own driver check read them for
+(after a routing redirect, say), what that login read replaces them, with its
+records and limitations. `kerberosTicketCache`
 keeps its meaning: `found`, `notFound`, `unverified` when the cache could not
 be read, `notChecked`, and `notApplicable` on Windows. When the client's own
 security package failed at the login without a code that explains it, and the
 cache held no valid ticket-granting ticket and no valid service ticket for the
-SPN, the login had no Kerberos credentials to present: a confirmed finding
-(suspected where tickets are not listed). A code says more, and a server that
+SPN, the login had no Kerberos credentials to present: a confirmed finding. It
+is not drawn when the login may have used other credentials: a valid ticket for
+a host-based SPN's service on another host name, which the Kerberos library can
+canonicalize the SPN's host name to, or another cache in the collection. A code
+says more, and a server that
 answered the login was presented credentials, so neither gets it. sqlcmd's own
 driver runs in the same process with the same credentials: its failed login
 gets the finding when the server answered none of it and the diagnostic
@@ -309,7 +395,10 @@ find for the realm (`KRB5_REALM_UNKNOWN`, which does not establish that the
 configuration names no realm; both area `undetermined` between Kerberos and
 the network), or a configuration that names no default realm
 (`KRB5_CONFIG_NODEFREALM`) are `diagnosed`; a key mismatch, whose causes
-the client cannot tell apart, a service key that was not available
+the client cannot tell apart, an integrity check that failed
+(`KRB5KRB_AP_ERR_BAD_INTEGRITY`, which a KDC reports for a referral ticket it
+cannot decrypt with the secret two trusting domains share, so it is not read
+as SQL Server's key), a service key that was not available
 (`KRB5KRB_AP_ERR_NOKEY`, which does not establish a key mismatch), the client's
 own Kerberos library lacking
 support for an encryption type (`KRB5_PROG_ETYPE_NOSUPP`: not the KDC's
@@ -335,7 +424,9 @@ never for this computer's own name. A host-based SPN (`MSSQLSvc@host`) is
 searched as the directory holds it (`MSSQLSvc/host`, shown as `spnSearched`).
 On Windows, Windows LDAP (`wldap32.dll`, loaded at run time) binds to the
 forest's global catalog as Windows finds it, signed and sealed; elsewhere, a
-global catalog of the client's realm, else one of its domain controllers, is
+global catalog of the client's realm (on macOS, whose cache is not read, the
+realm of the default credentials GSSAPI finds for the bind), else one of its
+domain controllers, is
 found through Active Directory's DNS records (`_gc._tcp`, then
 `_ldap._tcp.dc._msdcs`), which no other directory has, and bound to with the
 user's Kerberos ticket (SASL GSSAPI), which needs a valid ticket-granting
@@ -358,8 +449,9 @@ Server authenticated the login with (`CONNECTIONPROPERTY('auth_scheme')`:
 `KERBEROS`, `NTLM`), in the same query, so it costs no round trip; NTLM is a
 confirmed finding unless the client already reported that Negotiate chose it.
 sqlcmd's own driver connection runs native's fixed three-column query, so it
-reports no scheme. The clock offset compares SQL Server's clock with this
-computer's: a limitation says it is not the KDC's time. The report adds:
+reports no scheme. Session validation compares SQL Server's clock with this
+computer's, also when it reports no offset: a limitation says it is not the
+KDC's time. The report adds:
 
 - `executionStatus` (`completed`, `partial`, `canceled`, `failed`,
   `invalidInvocation`) and `diagnosticOutcome` (`passed`, `issueDetected`,
@@ -405,13 +497,14 @@ computer's: a limitation says it is not the KDC's time. The report adds:
 - the client's operating system and version;
 - `tracingGuide`, a stable link to the driver-tracing documentation, when the
   connection attempt or session validation ends where the client's evidence
-  does not reach;
-- `coverageMatrixVersion`, the version of
-  [the diagnostic coverage matrix](diagnose-coverage.md) the checks follow.
+  does not reach.
+
+The diagnostic coverage matrix the checks follow is
+[documented separately](diagnose-coverage.md).
 
 Both reports follow sqlcmd's locale (see [localization](localization.md)). In
 JSON only sqlcmd's own prose is translated: `sharingWarning`,
-`exitCategory.meaning`, `checks[].detail`, `findings[].text`, `limitations`,
+`exitCategory.meaning`, `checks[].detail`, `findings[].text`, `limitations`, `reviewBeforeSharing`,
 `specialistDomain.note`, `client.osVersion`'s wording and sqlcmd's own
 `errors[].message`. Keys, ids, names, codes, statuses, exit codes and
 `contractVersion` are the same in every locale, as are texts sqlcmd does not
@@ -441,9 +534,12 @@ credentials cache's) are replaced with labels (`database-1`, `user-1`,
 alike, and in error text where they appear as whole words. `--local-detail`
 shows them as they are (JSON `localDetail: true`). Text sqlcmd cannot
 classify, such as error messages, is flagged for review before sharing
-(`errors[].message` and `errors[].text` in `reviewBeforeSharing`), with or
-without local detail. No check reports certificate subject or SAN names; they
-would be labelled the same way. The password is never part of the report, and
+(the text report's note, and `reviewBeforeSharing` in JSON, in the text
+report's words: the errors note when the JSON has errors, and the findings
+note when a finding quotes a message), with or without local detail.
+Certificate subject and SAN names and connection-option file paths
+(`AttachDBFileName`, `ServerCertificate`) are labelled the same way
+(`certificate-1`, `file-1`). The password is never part of the report, and
 neither is a Kerberos key or ticket.
 
 For transport evidence, `mssql-tds` makes one diagnostic connection attempt,
@@ -481,7 +577,9 @@ errors of a transport the order moved past stay in the JSON report, marked
 connect and the named pipe the order then tries opens, the TCP checks that
 failed do not apply either (`notApplicable`: sqlcmd's connection did not use
 TCP), and neither the outcome, the execution status nor the specialist area
-counts them. With a port, or
+counts them. An informational finding names the pipe the order moved on to
+after TCP: for a named instance the one SQL Server Browser listed (as
+`pipeSource: sqlBrowser` says), otherwise the server's standard pipe. With a port, or
 elsewhere, it is TCP alone, and `lpc:` (on Windows, to this computer only)
 or `np:` diagnoses a transport directly. At `endpointResolution`, which opens
 no connection, a local named instance given this way is not looked up, as
@@ -517,8 +615,9 @@ unavailable unless the caller already knows and supplies them. A successful
 native connection supersedes preliminary diagnostic-client failures even when
 its transport is unavailable; the report does not infer a transport from that
 success.
-JSON `client.connectionClient` is `odbc` when this callback is supplied,
-otherwise `mssql-tds`. The callback applies its supplied login time limit and
+The `Client:` line also names sqlcmd's version. The report's limitations say
+when the evidence comes from the diagnostic client rather than the ODBC driver.
+The callback applies its supplied login time limit and
 sets the minimal query's ODBC statement timeout. Minimal-probe result-shape
 and column-read failures fail session validation rather than becoming SQL
 NULL values. On Ctrl+C, native sqlcmd stops waiting for a pending ODBC

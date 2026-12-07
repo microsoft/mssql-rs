@@ -1,0 +1,369 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+use super::*;
+
+impl TdsClient {
+    /// Takes completion records accumulated while fetching or advancing a
+    /// row-preserving prepared batch. `complete` is final only once the batch
+    /// is closed; an open batch may still have parameter sets in flight.
+    pub fn take_prepared_batch_results(&mut self) -> Option<PreparedBatchResult> {
+        let batch = self.prepared_batch.as_mut()?;
+        Some(PreparedBatchResult {
+            rows: std::mem::take(&mut batch.completed),
+            complete: batch.current.is_none() && batch.remaining.len() == 0,
+        })
+    }
+
+    /// Index of the parameter set currently producing results, if any.
+    pub fn current_parameter_set(&self) -> Option<usize> {
+        self.prepared_batch
+            .as_ref()?
+            .current
+            .as_ref()
+            .map(|row| row.row_index)
+    }
+
+    /// The set the last [`advance`](Self::advance) navigated away from when all
+    /// of its pending errors were read while discarding its unread rows.
+    /// msodbcsql's `SQLMoreResults` posts those without failing the call, but
+    /// fails on an error read after the discarded result ends. Call before
+    /// [`take_prepared_batch_results`](Self::take_prepared_batch_results).
+    pub fn quietly_discarded_parameter_set(&self) -> Option<usize> {
+        let batch = self.prepared_batch.as_ref()?;
+        let (set, errors) = batch.discarded?;
+        batch
+            .current
+            .iter()
+            .chain(batch.completed.iter())
+            .any(|row| row.row_index == set && !row.errors.is_empty() && row.errors.len() == errors)
+            .then_some(set)
+    }
+
+    /// Whether the current response is a row-preserving prepared batch whose
+    /// completion records [`take_prepared_batch_results`](Self::take_prepared_batch_results)
+    /// can report.
+    pub fn has_prepared_batch(&self) -> bool {
+        self.prepared_batch.is_some()
+    }
+
+    /// Returns whether statement errors leave the current language batch open
+    /// so the caller can continue with the next statement.
+    pub fn continues_batch_on_error(&self) -> bool {
+        self.batch_error_mode == BatchErrorMode::Continue
+    }
+
+    pub(super) fn observe_prepared_batch_done(&mut self, token: &Tokens) -> TdsResult<()> {
+        let Some(batch) = self.prepared_batch.as_mut() else {
+            return Ok(());
+        };
+        let (done, in_proc) = match token {
+            Tokens::DoneInProc(done) => (done, true),
+            Tokens::Done(done) | Tokens::DoneProc(done) => (done, false),
+            _ => return Ok(()),
+        };
+        let row = batch.current.as_mut().ok_or_else(|| {
+            crate::error::Error::ProtocolError("Unexpected prepared batch completion".to_string())
+        })?;
+        if done.has_error() && row.errors.is_empty() {
+            self.transport.mark_known_dead();
+            return Err(crate::error::Error::ProtocolError(
+                "Server reported an error for a batched RPC without an ERROR token".to_string(),
+            ));
+        }
+        if done.status.contains(DoneStatus::COUNT) && done.cur_cmd != CurrentCommand::Select {
+            row.rows_affected = Some(
+                row.rows_affected
+                    .unwrap_or(0)
+                    .saturating_add(done.row_count),
+            );
+        }
+        if in_proc {
+            return Ok(());
+        }
+        if let Some(row) = batch.current.take() {
+            batch.completed.push(row);
+        }
+        if done.status.contains(DoneStatus::RPC_IN_BATCH) {
+            batch.current = batch.remaining.next().map(PreparedBatchReadState::next_row);
+            if batch.current.is_none() {
+                self.transport.mark_known_dead();
+                return Err(crate::error::Error::ProtocolError(
+                    "Batched RPC continuation does not match the submitted parameter sets"
+                        .to_string(),
+                ));
+            }
+        } else if done.has_more() {
+            self.transport.mark_known_dead();
+            return Err(crate::error::Error::ProtocolError(
+                "Batched RPC results ended without a final DONE".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn advance_prepared_batch(&mut self) -> TdsResult<StatementResult> {
+        let result = self.read_prepared_batch_result().await;
+        if let Err(error) = &result {
+            self.abandon_prepared_batch(error);
+        }
+        result
+    }
+
+    /// Ends a prepared batch whose read failed. Shares the RPC terminator's
+    /// failure rule: an interruption whose ATTENTION went unacknowledged
+    /// disables session recovery so the retired connection is not reopened, an
+    /// acknowledged one keeps the connection, and any other error retires it.
+    pub(super) fn abandon_prepared_batch(&mut self, error: &crate::error::Error) {
+        self.current_metadata = None;
+        self.current_result_set_has_been_read_till_end = true;
+        self.prepared_batch = None;
+        self.fail_rpc_terminator_look_ahead(error);
+    }
+
+    /// Reads a batched RPC's trailer after its row set, stopping at that RPC's
+    /// DONE so the next parameter set's results stay unread. msodbcsql's
+    /// `OnDone` records the set's status at the same token. Anything other than
+    /// one RETURNSTATUS and that DONE is parked for the next advance.
+    pub(super) async fn settle_prepared_batch_terminator(
+        &mut self,
+        parser_context: &ParserContext,
+    ) -> TdsResult<()> {
+        self.current_result_ended_with_done_in_proc = false;
+        let result = async {
+            let mut token = self.next_response_token(parser_context).await?;
+            if let Tokens::ReturnStatus(return_status) = &token {
+                self.last_return_status = ReturnStatus::Received(return_status.value);
+                token = self.next_response_token(parser_context).await?;
+            }
+            match token {
+                Tokens::Done(_) | Tokens::DoneProc(_) => {
+                    if self
+                        .prepared_batch
+                        .as_ref()
+                        .is_some_and(|batch| batch.current.is_none())
+                    {
+                        self.apply_result_boundary(ResultBoundaryKind::End);
+                    }
+                }
+                other => self.parked_token = Some(Box::new(other)),
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = &result {
+            self.abandon_prepared_batch(error);
+        }
+        result
+    }
+
+    pub(super) async fn read_prepared_batch_result(&mut self) -> TdsResult<StatementResult> {
+        let leaving = self.current_parameter_set();
+        if self.maybe_has_unread_rows() {
+            self.drain_rows().await?;
+        }
+        if let Some(batch) = self.prepared_batch.as_mut() {
+            batch.discarded = leaving.map(|set| {
+                let errors = batch
+                    .current
+                    .iter()
+                    .chain(batch.completed.iter())
+                    .find(|row| row.row_index == set)
+                    .map_or(0, |row| row.errors.len());
+                (set, errors)
+            });
+        }
+        let parser_context = ParserContext::ColumnEncryption(
+            self.negotiated_settings.is_column_encryption_supported(),
+        );
+        while self
+            .prepared_batch
+            .as_ref()
+            .is_some_and(|batch| batch.current.is_some())
+        {
+            let token = self.next_response_token(&parser_context).await?;
+            match token {
+                Tokens::ColMetadata(metadata) => {
+                    let metadata = Arc::new(metadata);
+                    self.read_result_set_classification(&metadata).await?;
+                    if let Some(batch) = self.prepared_batch.as_mut()
+                        && let Some(row) = batch.current.as_mut()
+                    {
+                        row.has_result_set = true;
+                    }
+                    self.last_rows_affected = -1;
+                    return Ok(self.apply_result_boundary(ResultBoundaryKind::RowSet(metadata)));
+                }
+                Tokens::Done(_) | Tokens::DoneProc(_) | Tokens::DoneInProc(_) => {}
+                Tokens::Error(error) => {
+                    self.record_error_token(&error);
+                }
+                other => self.apply_drain_side_effect(other, &mut Vec::new())?,
+            }
+        }
+        Ok(self.apply_result_boundary(ResultBoundaryKind::End))
+    }
+
+    pub(super) async fn drain_prepared_batch(
+        &mut self,
+        row_indices: Vec<usize>,
+    ) -> TdsResult<PreparedBatchResult> {
+        let expected_rows = row_indices.len();
+        let parser_context = ParserContext::ColumnEncryption(
+            self.negotiated_settings.is_column_encryption_supported(),
+        );
+        let mut results = Vec::with_capacity(row_indices.len());
+        let mut row_indices = row_indices.into_iter();
+        let mut current_index = row_indices.next().ok_or_else(|| {
+            UsageError("Prepared RPC batch contains no executable rows".to_string())
+        })?;
+        let mut errors = Vec::new();
+        let mut rows_affected = None;
+        let mut has_result_set = false;
+        let mut info_count = self.info_messages.len();
+
+        loop {
+            let token = self.next_response_token(&parser_context).await?;
+            match token {
+                Tokens::ColMetadata(metadata) => {
+                    has_result_set = true;
+                    if self
+                        .drain_result_set_rows(Arc::new(metadata), &mut errors)
+                        .await?
+                    {
+                        self.file_under_parameter_set(&mut errors, info_count, current_index);
+                        results.push(PreparedBatchRowResult {
+                            row_index: current_index,
+                            rows_affected,
+                            errors,
+                            has_result_set,
+                            has_info: self.info_messages.len() != info_count,
+                        });
+                        // The DONE that ended this result set carried no MORE.
+                        // If sets are still outstanding it ended the stream
+                        // early, so there are unread tokens and the connection
+                        // cannot be reused.
+                        //
+                        // This arm keys off MORE while the DONE arm below keys
+                        // off RPC_IN_BATCH, on the assumption that the server
+                        // moves the two together for a batched RPC. A DONE
+                        // carrying RPC_IN_BATCH with MORE clear would fail here
+                        // rather than continue - loudly, but on a healthy
+                        // connection. No server has been observed doing it.
+                        if row_indices.next().is_some() {
+                            self.transport.mark_known_dead();
+                            return Err(crate::error::Error::ProtocolError(
+                                "Batched RPC result set ended before every set reported"
+                                    .to_string(),
+                            ));
+                        }
+                        break;
+                    }
+                }
+                Tokens::DoneInProc(done) => {
+                    if done.status.contains(DoneStatus::COUNT)
+                        && done.cur_cmd != CurrentCommand::Select
+                    {
+                        rows_affected =
+                            Some(rows_affected.unwrap_or(0u64).saturating_add(done.row_count));
+                    }
+                }
+                Tokens::DoneProc(done) | Tokens::Done(done) => {
+                    if done.status.contains(DoneStatus::COUNT)
+                        && done.cur_cmd != CurrentCommand::Select
+                    {
+                        rows_affected =
+                            Some(rows_affected.unwrap_or(0u64).saturating_add(done.row_count));
+                    }
+                    if done.has_error() && errors.is_empty() {
+                        // Tokens for the rest of the batch are still unread, so
+                        // this connection cannot be handed back to the pool.
+                        self.transport.mark_known_dead();
+                        return Err(crate::error::Error::ProtocolError(
+                            "Server reported an error for a batched RPC without an ERROR token"
+                                .to_string(),
+                        ));
+                    }
+
+                    // msodbcsql treats any non-DONEINPROC DONE as the parameter
+                    // set boundary (sqlctokn.cpp:2329) and uses DONE_RPCINBATCH
+                    // only to say another command follows (:2413). So every DONE
+                    // reaching here reports its set; the flag decides whether to
+                    // expect another, never whether this one counts.
+                    self.file_under_parameter_set(&mut errors, info_count, current_index);
+                    results.push(PreparedBatchRowResult {
+                        row_index: current_index,
+                        rows_affected,
+                        errors,
+                        has_result_set,
+                        has_info: self.info_messages.len() != info_count,
+                    });
+
+                    if !done.status.contains(DoneStatus::RPC_IN_BATCH) {
+                        if done.has_more() {
+                            // No further RPC, yet the server says more tokens
+                            // follow: the batch never reached a final DONE, so
+                            // this connection cannot go back to the pool.
+                            self.transport.mark_known_dead();
+                            return Err(crate::error::Error::ProtocolError(
+                                "Batched RPC results ended without a final DONE".to_string(),
+                            ));
+                        }
+                        break;
+                    }
+                    match row_indices.next() {
+                        Some(next_index) => current_index = next_index,
+                        None => {
+                            self.transport.mark_known_dead();
+                            return Err(crate::error::Error::ProtocolError(
+                                "Server returned more batched RPC results than were sent"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                    errors = Vec::new();
+                    rows_affected = None;
+                    has_result_set = false;
+                    info_count = self.info_messages.len();
+                }
+                Tokens::Error(error_token) => {
+                    errors.push(self.record_error_token(&error_token));
+                }
+                other => self.apply_drain_side_effect(other, &mut errors)?,
+            }
+        }
+
+        // A short batch means the stream ended at a final DONE before every
+        // command reported - an accounting mismatch, not a desynchronised
+        // socket, so the connection stays usable and `complete` carries it.
+        let complete = results.len() == expected_rows;
+
+        self.execution_context.set_has_open_batch(false);
+        self.current_result_set_has_been_read_till_end = true;
+        self.current_metadata = None;
+
+        let result = PreparedBatchResult {
+            rows: results,
+            complete,
+        };
+        self.last_rows_affected = result.total_rows_affected().unwrap_or(-1);
+        Ok(result)
+    }
+
+    /// Stamps the diagnostics a drained batch read for one parameter set with
+    /// that set, as the row-preserving reader does when each token arrives:
+    /// `errors`, and the messages captured from `first_message_index` on.
+    pub(super) fn file_under_parameter_set(
+        &mut self,
+        errors: &mut [SqlErrorInfo],
+        first_message_index: usize,
+        parameter_set: usize,
+    ) {
+        for error in errors {
+            error.parameter_set = Some(parameter_set);
+        }
+        for message in self.info_messages.iter_mut().skip(first_message_index) {
+            message.parameter_set = Some(parameter_set);
+        }
+    }
+}

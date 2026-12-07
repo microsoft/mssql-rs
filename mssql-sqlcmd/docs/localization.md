@@ -168,7 +168,7 @@ Localized, in the effective locale:
   message);
 - the prose of the **JSON report** (`--format json`) that sqlcmd owns: the
   top-level `sharingWarning`, `exitCategory.meaning`, `checks[].detail`,
-  `findings[].text`, `limitations`, `specialistDomain.note`, the wording of
+  `findings[].text`, `limitations`, `reviewBeforeSharing`, `specialistDomain.note`, the wording of
   `client.osVersion`, and sqlcmd's own `errors[].message`.
 
 Not localized:

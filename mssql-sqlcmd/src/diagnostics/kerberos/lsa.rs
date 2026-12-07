@@ -26,7 +26,6 @@ use super::credentials::{Credentials, Failure, Listed, Logon, State, Store, Tick
 /// The logon session's credentials, and the service ticket for `spn`.
 pub(super) fn read(spn: Option<String>) -> Credentials {
     let mut credentials = Credentials::new(Store::LogonSession(logon_session()), State::Unreadable);
-    credentials.lists_tickets = true;
     match tickets() {
         Ok(tickets) => credentials.read_tickets(&tickets, spn.as_deref()),
         Err(failure) => credentials.failure = Some(failure),
@@ -314,7 +313,6 @@ mod tests {
             .as_ref()
             .expect("Windows describes the process's logon session");
         assert!(!logon.package.is_empty(), "no authentication package");
-        assert!(credentials.lists_tickets);
         // A failure holds an NTSTATUS and the call's name, nothing else.
         assert_eq!(credentials.failure, None);
     }

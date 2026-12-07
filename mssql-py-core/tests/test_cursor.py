@@ -2,6 +2,8 @@
 # Licensed under the MIT License.
 
 """Tests for PyCoreCursor functionality."""
+import uuid
+
 import pytest
 import mssql_py_core
 
@@ -89,6 +91,61 @@ def test_cursor_fetchmany(client_context):
     assert len(results) == 0
 
     conn.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("operation", ["fetchone", "fetchmany", "fetchall"])
+def test_malformed_utf8_returns_data_error_and_keeps_session_reusable(
+    client_context, operation
+):
+    admin = mssql_py_core.PyCoreConnection({**client_context, "database": "master"})
+    database = f"pycore_sync_utf8_{uuid.uuid4().hex}"
+    admin_cursor = admin.cursor()
+    created = False
+    conn = None
+    try:
+        admin_cursor.execute(
+            f"CREATE DATABASE [{database}] COLLATE Latin1_General_100_BIN2_UTF8"
+        )
+        created = True
+        conn = mssql_py_core.PyCoreConnection({**client_context, "database": database})
+        cursor = conn.cursor()
+        cursor.execute("SELECT @@SPID")
+        [(session_id,)] = cursor.fetchall()
+        fetch = {
+            "fetchone": cursor.fetchone,
+            "fetchmany": lambda: cursor.fetchmany(2),
+            "fetchall": cursor.fetchall,
+        }[operation]
+        for payload in ("80", "c0af", "e282", "f0288cbc"):
+            cursor.execute(
+                f"SELECT CONVERT(varbinary(max), CONVERT(varchar(max), 0x{payload}))"
+            )
+            assert cursor.fetchall() == [(bytes.fromhex(payload),)]
+            cursor.execute(
+                "SELECT 1, CAST('valid' AS varchar(max)), 2 UNION ALL "
+                f"SELECT 2, CONVERT(varchar(max), 0x{payload}), 2 ORDER BY 1"
+            )
+            if operation == "fetchone":
+                assert fetch() == (1, "valid", 2)
+            with pytest.raises(mssql_py_core.DataError, match="Invalid UTF-8") as error:
+                fetch()
+            assert "Failed to decode string column 1" in str(error.value)
+
+            cursor.execute(
+                "SELECT @@SPID, CAST('valid' AS varchar(32)), N'\u6f22\U0001f600e\u0301'"
+            )
+            assert cursor.fetchall() == [(session_id, "valid", "\u6f22\U0001f600e\u0301")]
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        finally:
+            try:
+                if created:
+                    admin_cursor.execute(f"DROP DATABASE [{database}]")
+            finally:
+                admin.close()
 
 
 def test_cursor_close():

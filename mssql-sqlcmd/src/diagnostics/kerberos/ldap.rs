@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use mssql_tds::security::{GssapiContext, SecurityContext, SecurityError};
 
 use super::ber;
+use super::credentials::principal_realm;
 use super::spn_lookup::{Account, AccountKind, Failure, Lookup, Query, Scope, refusal};
 
 /// The most a message, or a protected buffer, may take: far more than one
@@ -45,7 +46,13 @@ struct Server {
 
 /// Looks the SPN up in the directory of the client's realm.
 pub(super) fn lookup(query: Query) -> Lookup {
-    let Some(realm) = query.realm.as_deref() else {
+    let realm = query.realm.clone().or_else(|| {
+        query
+            .credentials_unread
+            .then(default_credentials_realm)
+            .flatten()
+    });
+    let Some(realm) = realm.as_deref() else {
         return Lookup::NoCredentials;
     };
     let servers = directory_servers(realm);
@@ -60,6 +67,14 @@ pub(super) fn lookup(query: Query) -> Lookup {
         }
     }
     Lookup::NoDirectory(unreachable)
+}
+
+/// The realm of the default credentials as GSSAPI finds them for the bind,
+/// which uses them: where the cache is not read (macOS). Finding them is
+/// part of the lookup, which asks a KDC for the directory's ticket anyway.
+fn default_credentials_realm() -> Option<String> {
+    let principal = mssql_tds::security::unix::default_principal_name().ok()?;
+    principal_realm(&principal).map(str::to_string)
 }
 
 /// The realm's global catalogs, then its domain controllers, as DNS lists
@@ -955,6 +970,7 @@ mod tests {
         let query = |spn: &str| Query {
             spn: spn.to_string(),
             realm: Some("EXAMPLE.LOCAL".to_string()),
+            credentials_unread: false,
             deadline: Instant::now() + Duration::from_secs(10),
         };
         match lookup(query("MSSQLSvc/sql.example.local:1433")) {

@@ -13,6 +13,7 @@ export class NTextType extends DataType {
     value: bigint | number | string | Date | boolean | null,
     encoding?: Encoding,
   ): unknown {
+    void encoding;
     return value;
   }
 }

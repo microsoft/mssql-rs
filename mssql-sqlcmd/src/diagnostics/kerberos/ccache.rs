@@ -1,28 +1,20 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! The caller's Kerberos credentials cache (Linux, macOS): the one its
-//! Kerberos library uses, `KRB5CCNAME` or else the configured default.
+//! The caller's Kerberos credentials cache (Linux): the one its Kerberos
+//! library uses, `KRB5CCNAME` or else the configured default.
 //!
-//! On Linux, MIT krb5's own library (`libkrb5.so.3`, loaded at run time)
-//! gives the cache's type, name and principal and lists its tickets. A
-//! ticket entry is MIT's `krb5_creds`, read as MIT lays it out on Linux;
-//! its session key is never read. Elsewhere (macOS, whose Kerberos library
-//! is another implementation), and where MIT's library cannot be loaded,
-//! GSSAPI gives the default credentials' principal and lifetime only.
+//! MIT krb5's own library (`libkrb5.so.3`, loaded at run time) gives the
+//! cache's type, name and principal and lists its tickets, without asking a
+//! KDC for anything. A ticket entry is MIT's `krb5_creds`, read as MIT lays
+//! it out on Linux; its session key is never read. Elsewhere (macOS, whose
+//! Kerberos library is another implementation) the cache is not read:
+//! GSSAPI, the interface the two share, finds the default credentials only
+//! by acquiring them, which can get tickets with a keytab.
 
-use mssql_tds::security::SecurityError;
+use super::credentials::{Credentials, State, Store};
 
-use super::credentials::{Credentials, Failure, State, Store, Ticket, no_cache, unix_now};
-use super::{GSS_S_CREDENTIALS_EXPIRED, GSS_S_NO_CRED, KRB5KRB_AP_ERR_TKT_EXPIRED, minor_text};
-
-/// GSSAPI's Kerberos errors for a cache without a ticket-granting ticket
-/// (MIT's `k5g` table: `KG_TGT_MISSING`, `KG_EMPTY_CCACHE`).
-const KG_TGT_MISSING: i32 = 39_756_034;
-const KG_EMPTY_CCACHE: i32 = 39_756_044;
-
-/// The caller's credentials, and the service ticket for `spn` where the
-/// tickets are listed.
+/// The caller's credentials, and the service ticket for `spn`.
 pub(super) fn read(spn: Option<String>) -> Credentials {
     let named = std::env::var("KRB5CCNAME")
         .ok()
@@ -31,10 +23,13 @@ pub(super) fn read(spn: Option<String>) -> Credentials {
     if let Some(credentials) = mit::read(spn.as_deref(), named.as_deref()) {
         return credentials;
     }
-    // Without MIT's library the tickets are not listed: no service ticket
-    // to find.
     let _ = spn;
-    read_default(named.as_deref())
+    let state = if cfg!(target_os = "linux") {
+        State::Unavailable
+    } else {
+        State::NotRead
+    };
+    Credentials::new(named_store(named.as_deref()), state)
 }
 
 /// The cache `KRB5CCNAME` names, as its name alone shows it, or the
@@ -50,59 +45,6 @@ fn named_store(named: Option<&str>) -> Store {
         path,
         named: named.is_some(),
     }
-}
-
-/// The default credentials as GSSAPI finds them: their principal and
-/// lifetime. The cache's type and file are known only from `KRB5CCNAME`.
-fn read_default(named: Option<&str>) -> Credentials {
-    let mut credentials = Credentials::new(named_store(named), State::Unreadable);
-    match mssql_tds::security::unix::default_credential() {
-        Ok(credential) => {
-            let lifetime = credential.lifetime_seconds;
-            let expired = lifetime == 0;
-            credentials.principal = Some(credential.principal);
-            credentials.tgt = Some(Ticket {
-                ends: (!expired && lifetime != u32::MAX)
-                    .then(|| unix_now().saturating_add(i64::from(lifetime))),
-                expired,
-                ..Ticket::default()
-            });
-            credentials.state = if expired {
-                State::Expired
-            } else {
-                State::Valid
-            };
-        }
-        Err(SecurityError::LoadLibraryFailed(_)) => credentials.state = State::Unavailable,
-        Err(SecurityError::GssapiError {
-            major,
-            minor,
-            message,
-        }) => {
-            let minor = minor as i32;
-            let routine = (major >> 16) & 0xFF;
-            if no_cache(minor) {
-                credentials.state = State::NoCache;
-            } else if routine == GSS_S_NO_CRED || matches!(minor, KG_TGT_MISSING | KG_EMPTY_CCACHE)
-            {
-                credentials.state = State::NoTicket;
-            } else if routine == GSS_S_CREDENTIALS_EXPIRED || minor == KRB5KRB_AP_ERR_TKT_EXPIRED {
-                credentials.state = State::Expired;
-                credentials.tgt = Some(Ticket {
-                    expired: true,
-                    ..Ticket::default()
-                });
-            } else {
-                credentials.failure = Some(Failure::Gssapi {
-                    major,
-                    minor,
-                    message: minor_text(&message),
-                });
-            }
-        }
-        Err(_) => {}
-    }
-    credentials
 }
 
 /// A cache name's type and residual: `TYPE:residual`, or a path, which is a
@@ -137,6 +79,7 @@ mod mit {
     type Ccache = *mut c_void;
     type Principal = *mut c_void;
     type Cursor = *mut c_void;
+    type CollectionCursor = *mut c_void;
 
     /// `KRB5_CC_END`: the cache has no more entries.
     const KRB5_CC_END: Code = -1_765_328_242;
@@ -232,6 +175,9 @@ mod mit {
         free_principal: c"krb5_free_principal" => fn(Context, Principal);
         unparse_name: c"krb5_unparse_name" => fn(Context, Principal, *mut *mut c_char) -> Code;
         free_unparsed_name: c"krb5_free_unparsed_name" => fn(Context, *mut c_char);
+        cccol_cursor_new: c"krb5_cccol_cursor_new" => fn(Context, *mut CollectionCursor) -> Code;
+        cccol_cursor_next: c"krb5_cccol_cursor_next" => fn(Context, CollectionCursor, *mut Ccache) -> Code;
+        cccol_cursor_free: c"krb5_cccol_cursor_free" => fn(Context, *mut CollectionCursor) -> Code;
     }
 
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
@@ -265,7 +211,6 @@ mod mit {
         let library = library()?;
         // Until the library resolves the cache, its name says what it is.
         let mut credentials = Credentials::new(named_store(named), State::Unreadable);
-        credentials.lists_tickets = true;
         let mut context: Context = null_mut();
         // SAFETY: `context` receives a new context or stays null.
         let code = unsafe { (library.init_context)(&mut context) };
@@ -300,6 +245,7 @@ mod mit {
             path,
             named: named.is_some(),
         };
+        credentials.other_caches = krb5.other_caches(&cache);
         let mut principal: Principal = null_mut();
         // SAFETY: a live context and cache; `principal` receives a new one.
         let code = unsafe { (library.cc_get_principal)(context, raw, &mut principal) };
@@ -360,6 +306,43 @@ mod mit {
             unsafe { (self.library.free_unparsed_name)(self.context, name) };
             Some(text)
         }
+
+        /// How many caches besides `primary`, the default cache, have a
+        /// principal in the collection the library's cache selection chooses
+        /// from for a server: the default cache's own (a `DIR`, `KCM` or
+        /// `KEYRING` collection), or that cache alone.
+        fn other_caches(&self, primary: &Cache) -> usize {
+            let name = |cache: &Cache| {
+                (
+                    cache.text(self.library.cc_get_type),
+                    cache.text(self.library.cc_get_name),
+                )
+            };
+            let primary = name(primary);
+            let mut cursor: CollectionCursor = null_mut();
+            // SAFETY: a live context; `cursor` receives a new cursor.
+            if unsafe { (self.library.cccol_cursor_new)(self.context, &mut cursor) } != 0 {
+                return 0;
+            }
+            let mut others = 0;
+            loop {
+                let mut raw: Ccache = null_mut();
+                // SAFETY: a live cursor; `raw` receives the next cache, or
+                // stays null after the last.
+                let code =
+                    unsafe { (self.library.cccol_cursor_next)(self.context, cursor, &mut raw) };
+                if code != 0 || raw.is_null() {
+                    break;
+                }
+                let cache = Cache { krb5: self, raw };
+                if name(&cache) != primary && cache.has_principal() {
+                    others += 1;
+                }
+            }
+            // SAFETY: the cursor came from krb5_cccol_cursor_new.
+            unsafe { (self.library.cccol_cursor_free)(self.context, &mut cursor) };
+            others
+        }
     }
 
     impl Drop for Krb5 {
@@ -389,6 +372,21 @@ mod mit {
                     .to_string_lossy()
                     .into_owned()
             })
+        }
+
+        /// Whether the cache has a principal: it was initialized, and the
+        /// library's cache selection can choose it.
+        fn has_principal(&self) -> bool {
+            let Krb5 { library, context } = *self.krb5;
+            let mut principal: Principal = null_mut();
+            // SAFETY: a live context and cache; `principal` receives a new
+            // one.
+            let code = unsafe { (library.cc_get_principal)(context, self.raw, &mut principal) };
+            if code == 0 && !principal.is_null() {
+                // SAFETY: `principal` came from krb5_cc_get_principal.
+                unsafe { (library.free_principal)(context, principal) };
+            }
+            code == 0
         }
 
         /// The tickets in the cache, without its configuration entries, or
@@ -470,31 +468,6 @@ mod mit {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// GSSAPI, which macOS reads with, finds the same default credentials
-    /// that MIT krb5's own library lists, whatever state they are in.
-    #[test]
-    #[cfg(target_os = "linux")]
-    #[ignore = "Requires Kerberos environment - set KERBEROS_TEST=1 to run"]
-    fn kerberos_gssapi_finds_the_credentials_mit_lists() {
-        if std::env::var("KERBEROS_TEST").is_err() {
-            return;
-        }
-        let named = std::env::var("KRB5CCNAME").ok();
-        let listed = mit::read(None, named.as_deref()).expect("MIT krb5 is installed");
-        let found = read_default(named.as_deref());
-        // Without a ticket-granting ticket, GSSAPI still finds another
-        // ticket (`kinit -S`) valid: it does not tell them apart.
-        if listed.state == State::NoTicket && found.state == State::Valid {
-            return;
-        }
-        assert_eq!(found.state, listed.state, "{found:#?}\n{listed:#?}");
-        if listed.state == State::Valid {
-            assert_eq!(found.principal, listed.principal);
-            let ends = |c: &Credentials| c.tgt.and_then(|t| t.ends).unwrap();
-            assert!((ends(&found) - ends(&listed)).abs() <= 2, "{found:#?}");
-        }
-    }
 
     #[test]
     fn a_cache_name_gives_its_type_and_file() {
