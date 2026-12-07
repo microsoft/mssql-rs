@@ -1,10 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Single-task full-duplex `[MC-SMP]` I/O driver (`SmpDriver`).
+//! Full-duplex `[MC-SMP]` I/O driver (`SmpDriver`).
 //!
-//! Owns `Box<dyn Stream>` exclusively and progresses inbound reads and outbound
-//! writes in one `poll_fn` loop with:
+//! Holds the stream in an [`SmpReadCell`], which session readers and writers
+//! borrow under a try-lock, and progresses inbound reads and outbound writes in
+//! one `poll_fn` loop with:
 //! - Strict 3-state write machine (`Idle -> Writing -> Flushing`) so `poll_flush`
 //!   never interrupts a pending `poll_write` (required by `SchannelTlsStream`),
 //! - Bounded per-poll work budget (`MAX_FRAMES_PER_POLL`) for `current_thread` fairness,
@@ -15,8 +16,11 @@
 //!   header in place before reserving room for its payload,
 //! - Write-stall watchdog aborting wedged physical streams past active deadlines,
 //! - Demand-driven reads while a response streams: session readers read the stream
-//!   themselves ([`read_inline`]) and the task reads only for waiting readers, so
-//!   on Windows SQL Server's sends do not each wake a parked thread.
+//!   themselves ([`read_inline`]), keeping their own payloads in the read buffer,
+//!   and the task reads only for waiting readers, so on Windows SQL Server's sends
+//!   do not each wake a parked thread,
+//! - Inline writes: a sender waiting for its frame's write, and a reader's `ACK`,
+//!   are written on its own thread when nothing else writes ([`write_inline`]).
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
