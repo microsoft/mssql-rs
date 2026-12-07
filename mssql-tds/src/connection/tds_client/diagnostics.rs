@@ -323,7 +323,9 @@ impl TdsClient {
         std::mem::take(&mut self.info_messages)
     }
 
-    pub(crate) fn extend_info_messages(&mut self, messages: Vec<SqlInfoMessage>) {
+    /// Appends messages retained across internal commands that make up one
+    /// caller-visible operation. Drain earlier messages before starting a command.
+    pub fn extend_info_messages(&mut self, messages: Vec<SqlInfoMessage>) {
         self.info_messages.extend(messages);
     }
 

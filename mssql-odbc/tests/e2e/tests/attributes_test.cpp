@@ -36,7 +36,7 @@
 //   20b.SetCurrentCatalogLeavesExhaustedCursorOpen - next fetch SQL_NO_DATA
 //   20c.SetCurrentCatalogUnderMarsKeepsPendingRows - rows still fetch; the
 //                                            attribute after the batch's
-//                                            copy-back is parity-deviations 48
+//                                            copy-back is parity-deviations 49
 //   21. SetCurrentCatalogKeepsTransaction  - @@TRANCOUNT survives the switch
 //   22. SetCurrentCatalogQuotesIdentifier  - injection attempt stays one name
 //   23. PreConnectDefaultCatalogIsNotASentinel - "(Default)" only means
@@ -930,7 +930,7 @@ ODBC_TEST_F(AttributesTest, SetCurrentCatalogLeavesExhaustedCursorOpen) {
 // pending rows, and that statement keeps fetching them. Measured on msodbcsql
 // 18.07.0001 against SQL Server 2025. The pending batch copies its own
 // database back when it ends, so the server is on the old database again;
-// msodbcsql keeps reporting the new one (parity-deviations entry 48).
+// msodbcsql keeps reporting the new one (parity-deviations entry 49).
 // -------------------------------------------------------------------
 ODBC_TEST_F(AttributesTest, SetCurrentCatalogUnderMarsKeepsPendingRows) {
     const std::string before = DbName();

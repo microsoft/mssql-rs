@@ -272,6 +272,7 @@ pub const SQL_DRIVER_VER: SqlUSmallInt = 7;
 pub const SQL_FETCH_DIRECTION: SqlUSmallInt = 8;
 pub const SQL_ODBC_API_CONFORMANCE: SqlUSmallInt = 9;
 pub const SQL_ODBC_VER: SqlUSmallInt = 10;
+pub const SQL_ODBC_SAG_CLI_CONFORMANCE: SqlUSmallInt = 12;
 pub const SQL_SERVER_NAME: SqlUSmallInt = 13;
 pub const SQL_SEARCH_PATTERN_ESCAPE: SqlUSmallInt = 14;
 pub const SQL_ODBC_SQL_CONFORMANCE: SqlUSmallInt = 15;
@@ -506,6 +507,7 @@ pub const SQL_U_UNION_ALL: u32 = 0x0000_0002;
 pub const SQL_FD_FETCH_NEXT: u32 = 0x0000_0001;
 pub const SQL_SCCO_READ_ONLY: u32 = 0x0000_0001;
 pub const SQL_OAC_LEVEL2: u16 = 0x0002;
+pub const SQL_OSCC_NOT_COMPLIANT: u16 = 0x0000;
 pub const SQL_OSC_CORE: u16 = 0x0001;
 pub const SQL_CB_CLOSE: u16 = 1;
 /// `SQL_SQL_CONFORMANCE`: entry-level SQL-92, matching msodbcsql18.

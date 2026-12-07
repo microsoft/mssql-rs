@@ -676,7 +676,7 @@ mod tests {
     /// A batch still running under MARS when the catalog changed copies its own
     /// database back when it ends, without telling the client. The next
     /// statement admitted alone asks the server, and the attribute reports its
-    /// answer where msodbcsql keeps the stale one (parity-deviations.md, 48).
+    /// answer where msodbcsql keeps the stale one (parity-deviations.md, 49).
     #[test]
     fn a_mars_switch_beside_a_running_batch_gives_way_to_the_server_once_it_ends() {
         use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};

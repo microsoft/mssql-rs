@@ -376,6 +376,12 @@ impl ConnectionWire {
         self.client.as_deref_mut().ok_or(ClaimError::NoClient)
     }
 
+    /// Whether `lease` is the one this wire has out, so its session is still
+    /// this connection's.
+    pub(crate) fn is_current(&self, lease: &WireLease) -> bool {
+        self.lease == Some(lease.id)
+    }
+
     /// Only after `parked_client_mut` succeeded for `statement` under the same
     /// lock.
     pub(crate) fn reserve(&mut self, statement: *mut c_void) {

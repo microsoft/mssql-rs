@@ -483,6 +483,12 @@ const STATIC_INFO: &[InfoEntry] = &[
         info_type: odbc::SQL_INTEGRITY,
         value: InfoValue::String("Y"),
     },
+    // Deprecated ODBC 2.x identifier; msodbcsql's static table answers
+    // `SQL_OSCC_NOT_COMPLIANT` (`sqlcinfo.cpp:289`).
+    InfoEntry {
+        info_type: odbc::SQL_ODBC_SAG_CLI_CONFORMANCE,
+        value: InfoValue::U16(odbc::SQL_OSCC_NOT_COMPLIANT),
+    },
     InfoEntry {
         info_type: odbc::SQL_ACTIVE_ENVIRONMENTS,
         value: InfoValue::U16(NO_STATED_U16_LIMIT),
@@ -1043,12 +1049,14 @@ fn sql_get_info_w_safe(
         ),
         SQL_DBMS_VER => {
             // ODBC reports SQL_DBMS_VER as "##.##.####" (major.minor.build).
-            // Use the version negotiated at login; fall back to a neutral
-            // placeholder when the connection has no reported version yet.
+            // Read the live client first, then the version recorded at login,
+            // which stays answerable while a statement holds the client
+            // (data-at-execution). The placeholder is for a DBC with no session.
             let version = state
                 .wire
                 .client()
                 .and_then(|c| c.server_version())
+                .or(state.server_version)
                 .map(|v| format!("{:02}.{:02}.{:04}", v.major, v.minor, v.build))
                 .unwrap_or_else(|| "00.00.0000".to_string());
             write_wide_str(
@@ -1782,6 +1790,7 @@ mod tests {
     /// against `entry.value`'s own variant would validate `table == table`
     /// and miss it; this independent list is what actually pins the width.
     const SPEC_U16_INFO_TYPES: &[SqlUSmallInt] = &[
+        odbc::SQL_ODBC_SAG_CLI_CONFORMANCE,
         odbc::SQL_CONCAT_NULL_BEHAVIOR,
         odbc::SQL_NULL_COLLATION,
         odbc::SQL_CORRELATION_NAME,
@@ -1810,7 +1819,7 @@ mod tests {
         let h = TestHandles::with_env_dbc();
         let mut seen = HashSet::new();
 
-        assert_eq!(STATIC_INFO.len(), 122);
+        assert_eq!(STATIC_INFO.len(), 123);
         for entry in STATIC_INFO {
             assert!(
                 seen.insert(entry.info_type),
@@ -2408,6 +2417,30 @@ mod tests {
         }
     }
 
+    // AB#49811: the deprecated ODBC 2.x identifier is answered, not HY096, matching
+    // msodbcsql's static `SQL_OSCC_NOT_COMPLIANT` (`sqlcinfo.cpp:289`). The DBC is
+    // unconnected, as msodbcsql answers it before login too.
+    #[test]
+    fn sag_cli_conformance_is_not_compliant_through_export() {
+        let h = TestHandles::with_env_dbc();
+        let mut value = 0xAAAAu16;
+        let mut len = -1;
+        let rc = unsafe {
+            crate::api::exports::SQLGetInfoW(
+                h.dbc,
+                odbc::SQL_ODBC_SAG_CLI_CONFORMANCE,
+                ptr::from_mut(&mut value).cast(),
+                2,
+                &mut len,
+            )
+        };
+        assert_eq!(
+            (rc, value, len),
+            (SQL_SUCCESS, odbc::SQL_OSCC_NOT_COMPLIANT, 2)
+        );
+        assert_eq!(odbc::SQL_OSCC_NOT_COMPLIANT, 0);
+    }
+
     #[test]
     fn collation_seq_is_empty_without_a_connection() {
         let h = TestHandles::with_env_dbc();
@@ -2432,6 +2465,113 @@ mod tests {
         assert_eq!(rc, SQL_SUCCESS);
         assert_eq!(value, "ISO 8859-1");
         assert_eq!(len, 20);
+    }
+
+    /// AB#49809: while a data-at-execution sequence holds the client, the
+    /// version recorded at login answers, not the "no session" placeholder.
+    #[test]
+    fn dbms_ver_uses_the_recorded_version_while_the_client_is_parked() {
+        let h = TestHandles::with_env_dbc();
+        let dbc_ref = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        {
+            let mut state = dbc_ref.inner.lock().unwrap();
+            assert!(state.wire.client().is_none());
+            state.server_version = Some(mssql_tds::core::Version::new(16, 0, 1210, 1));
+        }
+        let (rc, value, _) = get_wide_str(h.dbc, SQL_DBMS_VER);
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(value, "16.00.1210");
+    }
+
+    /// The recorded version belongs to one session: a login replaces it,
+    /// leasing the client away keeps it answering, returning a lease refreshes
+    /// it, and `SQLDisconnect` clears it. The mock server always acknowledges
+    /// 16.0.0, so a stale 15.0.4000 seeded before login stands in for "a
+    /// previous session on another server", and a 16.0.1000 seeded while the
+    /// lease is out for "recovery logged in to a different build".
+    #[test]
+    fn dbms_ver_follows_the_session_across_connect_lease_recovery_and_disconnect() {
+        use crate::api::exports::{SQLDisconnect, SQLDriverConnectW};
+        use crate::api::odbc_types::{SQL_DRIVER_NOPROMPT, SQL_NTS, SQL_SUCCESS_WITH_INFO};
+        use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
+        use mssql_mock_tds::MockTdsServer;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (address, shutdown, server_task) = runtime.block_on(async {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            let (shutdown, receiver) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move { server.run_with_shutdown(receiver).await });
+            (address, shutdown, task)
+        });
+
+        let h = TestHandles::with_env_dbc();
+        let dbc_ref = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        dbc_ref.inner.lock().unwrap().server_version =
+            Some(mssql_tds::core::Version::new(15, 0, 4000, 0));
+
+        let input: Vec<u16> = crate::test_support::cs(&format!(
+            "Server=tcp:{},{};UID=sa;<PW>=unused;Encrypt=no;TrustServerCertificate=yes;",
+            address.ip(),
+            address.port()
+        ))
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+        let rc = unsafe {
+            SQLDriverConnectW(
+                h.dbc,
+                ptr::null_mut(),
+                input.as_ptr(),
+                SQL_NTS as SqlSmallInt,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                SQL_DRIVER_NOPROMPT,
+            )
+        };
+        assert!(
+            matches!(rc, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO),
+            "connect: {rc}"
+        );
+        assert_eq!(get_wide_str(h.dbc, SQL_DBMS_VER).1, "16.00.0000");
+
+        let lease = dbc_ref
+            .inner
+            .lock()
+            .unwrap()
+            .wire
+            .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+            .expect("connect installs an idle client");
+        assert_eq!(
+            get_wide_str(h.dbc, SQL_DBMS_VER).1,
+            "16.00.0000",
+            "answered while the client is leased away"
+        );
+        dbc_ref.inner.lock().unwrap().server_version =
+            Some(mssql_tds::core::Version::new(16, 0, 1000, 0));
+        assert!(dbc_ref.return_lease(lease, LeaseReturn::Release));
+
+        let lease = dbc_ref
+            .inner
+            .lock()
+            .unwrap()
+            .wire
+            .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+            .expect("the returned lease leaves the client idle");
+        assert_eq!(
+            get_wide_str(h.dbc, SQL_DBMS_VER).1,
+            "16.00.0000",
+            "a returned lease refreshes the recorded version"
+        );
+        assert!(dbc_ref.return_lease(lease, LeaseReturn::Release));
+
+        assert_eq!(unsafe { SQLDisconnect(h.dbc) }, SQL_SUCCESS);
+        assert_eq!(get_wide_str(h.dbc, SQL_DBMS_VER).1, "00.00.0000");
+        assert!(dbc_ref.inner.lock().unwrap().server_version.is_none());
+
+        shutdown.send(()).unwrap();
+        runtime.block_on(server_task).unwrap().unwrap();
     }
 
     #[test]
