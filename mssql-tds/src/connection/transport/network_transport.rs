@@ -724,7 +724,7 @@ where
 
     // No address was reached, so we need to return the last error.
     if let Some(outcome) = outcome {
-        if let Some(diagnosis) = diagnosis {
+        if let Some(diagnosis) = diagnosis.filter(|d| d.tries_the_other_addresses()) {
             spawn_extra_connects(
                 remaining,
                 keep_alive_in_ms,
@@ -8222,6 +8222,7 @@ mod extra_connect_tests {
     fn connect_to_all(
         addresses: Vec<SocketAddr>,
         connect_timeout_ms: u64,
+        stop_after: Option<DiagnosticStop>,
     ) -> (Vec<Recorded>, Duration) {
         let log = StageLog::default();
         let waited = tracing::subscriber::with_default(log.clone(), || {
@@ -8230,7 +8231,7 @@ mod extra_connect_tests {
                 .build()
                 .unwrap()
                 .block_on(async {
-                    let diagnosis = Diagnosis::new(None);
+                    let diagnosis = Diagnosis::new(stop_after);
                     let stream = connect_in_order(
                         addresses,
                         "test",
@@ -8276,6 +8277,7 @@ mod extra_connect_tests {
         let (tcp, waited) = connect_to_all(
             vec![closed_port(), used, closed_port(), listening],
             TIMEOUT_MS,
+            None,
         );
 
         assert_eq!(tcp.len(), 4, "{tcp:#?}");
@@ -8291,6 +8293,18 @@ mod extra_connect_tests {
         }
     }
 
+    /// A diagnostic connection that stops after the handshake does not
+    /// connect to the addresses after the one used.
+    #[test]
+    fn a_tls_stop_makes_no_extra_connects() {
+        let (_used, used) = listener();
+        let (_extra, extra) = listener();
+        let (tcp, _) = connect_to_all(vec![used, extra], 5_000, Some(DiagnosticStop::Tls));
+        assert_eq!(tcp.len(), 1, "{tcp:#?}");
+        let (tcp, _) = connect_to_all(vec![used, extra], 5_000, None);
+        assert_eq!(tcp.len(), 2, "{tcp:#?}");
+    }
+
     /// However many addresses the resolver gives, at most `MAX_PARALLEL_IPS`
     /// after the one used are tried.
     #[test]
@@ -8300,7 +8314,7 @@ mod extra_connect_tests {
         let mut addresses = vec![used];
         addresses.extend(std::iter::repeat_n(extra, MAX_PARALLEL_IPS + 6));
 
-        let (tcp, _) = connect_to_all(addresses, 5_000);
+        let (tcp, _) = connect_to_all(addresses, 5_000, None);
 
         assert_eq!(tcp.len(), 1 + MAX_PARALLEL_IPS, "{tcp:#?}");
         assert!(tcp.iter().all(|attempt| attempt.closed), "{tcp:#?}");
@@ -8836,7 +8850,16 @@ mod network_framework_stage_tests {
             } else {
                 vec![connect_stage::DNS, connect_stage::TCP, connect_stage::TLS]
             };
-            assert_eq!(names(&log), expected);
+            // The pinned certificate is read for the diagnostic report: one
+            // `certificate` stage, which is not part of the handshake's order.
+            let stages: Vec<_> = names(&log)
+                .into_iter()
+                .filter(|name| *name != connect_stage::CERTIFICATE)
+                .collect();
+            assert_eq!(stages, expected);
+            let certificate = log.named(connect_stage::CERTIFICATE);
+            assert_eq!(certificate.len(), 1, "{certificate:#?}");
+            assert_eq!(certificate[0].field(connect_stage::PINNED), Some("true"));
             let tcp = &log.named(connect_stage::TCP)[0];
             assert_eq!(tcp.field(connect_stage::ADDRESS), Some("127.0.0.1"));
             assert_eq!(tcp.field(connect_stage::OK), Some("true"));

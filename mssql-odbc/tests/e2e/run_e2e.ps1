@@ -454,6 +454,9 @@ function Invoke-CtestRun([string]$Label, [string]$JunitName, [string]$DriverName
     try {
         $ctestArgs = @('--output-on-failure', '-C', 'Debug', '--parallel', "$TestJobs",
                        '--output-junit', $JunitName)
+        if ($env:ODBC_E2E_FULL_TEST_OUTPUT -eq '1') {
+            $ctestArgs += @('--test-output-size-passed', '0')
+        }
         if ($script:MtStress) {
             # The watchdog ends a hung phase after MSSQL_ODBC_MT_TIMEOUT_SECONDS;
             # this only bounds an entry whose many phases all progress slowly.

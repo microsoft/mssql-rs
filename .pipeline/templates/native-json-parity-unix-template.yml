@@ -121,6 +121,7 @@ steps:
         -e ODBC_TEST_PWD \
         -e ODBC_TEST_TRUST_CERT=Yes \
         -e ODBC_E2E_CONCURRENT=ON \
+        -e ODBC_E2E_FULL_TEST_OUTPUT=1 \
         -e RUST_BACKTRACE=full \
         -w /workspace \
         ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04 \
@@ -130,7 +131,7 @@ steps:
           apt-get install -y --no-install-recommends cmake unixodbc-dev file
           source ~/.cargo/env
           bash .pipeline/scripts/run-native-json-parity-unix.sh'
-    displayName: Compare native JSON results (Linux, no skips)
+    displayName: Compare native JSON results and catalogs (Linux, no catalog skips)
     env:
       ODBC_TEST_PWD: $(SQL_PASSWORD)
       ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
@@ -139,7 +140,7 @@ steps:
 
 - ${{ if eq(parameters.osType, 'MacOS') }}:
   - bash: bash .pipeline/scripts/run-native-json-parity-unix.sh
-    displayName: Compare native JSON results (MacOS, no skips)
+    displayName: Compare native JSON results and catalogs (MacOS, no catalog skips)
     env:
       NATIVE_JSON_REFERENCE_DIR: $(Agent.TempDirectory)/native-json-reference
       ODBC_TEST_SERVER: '127.0.0.1,1433'
@@ -147,6 +148,7 @@ steps:
       ODBC_TEST_PWD: $(SQL_PASSWORD)
       ODBC_TEST_TRUST_CERT: 'Yes'
       ODBC_E2E_CONCURRENT: 'ON'
+      ODBC_E2E_FULL_TEST_OUTPUT: '1'
       RUST_BACKTRACE: full
 
 - task: PublishTestResults@2

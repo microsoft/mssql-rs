@@ -197,7 +197,7 @@ def wrapper_steps(value):
         ("validation-stages.yml", 1, set(), set()),
         (
             "native-json-parity-unix-template.yml", 1, set(),
-            {"Compare native JSON results (Linux, no skips)"},
+            {"Compare native JSON results and catalogs (Linux, no catalog skips)"},
         ),
     ],
 )

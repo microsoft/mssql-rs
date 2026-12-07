@@ -25,6 +25,7 @@ use crate::message::prelogin::{
 use crate::token::data_classification::DataClassificationVersion;
 use crate::token::login_ack::LoginAckToken;
 use crate::token::tokens::{SessionStateToken, SqlCollation};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -36,9 +37,19 @@ pub(crate) struct HandlerFactory {
     /// What the transport resolved a TCP host to; the login's DNS caching
     /// verdict publishes or removes it.
     pub(crate) dns_resolution: Option<Resolution>,
+    /// Set for a diagnostic attempt that stops before login: the login
+    /// handler sets it to `true` when it stops there.
+    pub(crate) stop_before_login: Option<AtomicBool>,
 }
 
 impl HandlerFactory {
+    /// Whether the login handler took the diagnostic stop before login.
+    pub(crate) fn stopped_before_login(&self) -> bool {
+        self.stop_before_login
+            .as_ref()
+            .is_some_and(|stopped| stopped.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn prelogin_handler(&self) -> PreloginHandler<'_> {
         PreloginHandler { factory: self }
     }
@@ -364,12 +375,18 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
             target: connect_stage::TARGET,
             connect_stage::LOGIN,
             spn = tracing::field::Empty,
+            package = tracing::field::Empty,
+            negotiated_package = tracing::field::Empty,
+            negotiation_complete = tracing::field::Empty,
+            spn_retry = tracing::field::Empty,
             authentication = tracing::field::Empty,
             os_error = tracing::field::Empty,
             io_kind = tracing::field::Empty,
             error = tracing::field::Empty,
             ok = tracing::field::Empty,
-            redirected = tracing::field::Empty
+            redirected = tracing::field::Empty,
+            host = tracing::field::Empty,
+            port = tracing::field::Empty
         );
         let integrated = self.integrated_choice(&pre_login_result);
         let mut login_result = self
@@ -383,10 +400,13 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
             .await
             .inspect_err(|error| {
                 // A routing redirect is not a failed login: the provider
-                // follows it and logs in again there.
-                if matches!(error, Error::Redirection { .. }) {
+                // follows it and logs in again there. The stage names where.
+                // Nor is a diagnostic stop before login: LOGIN7 was never sent.
+                if let Error::Redirection { host, port, .. } = error {
                     login_stage.record(connect_stage::REDIRECTED, true);
-                } else {
+                    login_stage.record(connect_stage::HOST, host.as_str());
+                    login_stage.record(connect_stage::PORT, *port);
+                } else if !self.factory.stopped_before_login() {
                     connect_stage::record_error(&login_stage, error);
                 }
             })?;
@@ -710,6 +730,15 @@ impl LoginHandler<'_> {
             drop(tls_stage);
         }
 
+        // A diagnostic attempt that stops before login has what it came for:
+        // the handshake, and so the certificate. No credentials are sent.
+        if let Some(stopped) = &self.factory.stop_before_login {
+            stopped.store(true, Ordering::Relaxed);
+            return Err(
+                crate::connection_provider::tds_connection_provider::Diagnosis::stop_error(),
+            );
+        }
+
         // Recorded only now: a login whose TLS handshake failed sent nothing
         // to authenticate with.
         if let Some(integrated) = &self.integrated {
@@ -887,12 +916,31 @@ impl LoginHandler<'_> {
             );
 
             let provider = context.security_context_provider.clone();
+            // The handler records what its security context negotiates on the
+            // login's stage itself: a failed round consumes it.
+            let stage = self.login_stage.clone();
             let handler = off_runtime_thread(move || {
-                SspiAuthHandler::new(&config, &server, port, provider.as_deref())
+                // The package asked for, before the security context is made:
+                // a context that cannot be made (no credentials, for one), or
+                // is not made in time, still shows it. A custom provider's is
+                // the one it names, if any; it need not be the built-in
+                // context's. A provider may block naming it, as making its
+                // context may, so neither runs on the runtime's thread. A
+                // context that is made names its own below.
+                let requested = match provider.as_deref() {
+                    None => Some(config.requested_package().to_string()),
+                    Some(provider) => provider.requested_package(&config),
+                };
+                if let Some(package) = requested {
+                    stage.record(connect_stage::PACKAGE, package.as_str());
+                }
+                SspiAuthHandler::new(&config, &server, port, provider.as_deref(), stage)
             })
             .await?;
             self.login_stage
                 .record(connect_stage::SPN, handler.target_spn());
+            self.login_stage
+                .record(connect_stage::PACKAGE, handler.package_name());
             let (handler, initial_token) = off_runtime_thread(move || {
                 let mut handler = handler;
                 let token = handler.get_initial_token()?;
@@ -1039,6 +1087,7 @@ mod tests {
                 },
                 recovery_data: None,
                 dns_resolution: None,
+                stop_before_login: None,
             };
             let transport = TransportContext::Tcp {
                 host: "localhost".to_string(),
