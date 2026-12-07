@@ -1587,9 +1587,11 @@ struct SmpRequestFacts {
 /// ([`SmpSession::send_data_with_hook`]). They fit the session's initial send
 /// credit (`MC-SMP 3.1.3.1`), so handing them to the driver task only adds thread
 /// handoffs: on Windows, a completion-port post per packet and a second wake of
-/// the sender for each 16 KiB statement. Later packets of a long message go to the
-/// task, so its sender prepares the next one meanwhile: all written inline, a
-/// streamed 1 MiB `nvarchar` insert lost its 4-7% gain over MARS off.
+/// the sender, which cost a 16 KiB statement 3.4% (lab P13). Later packets of a
+/// long message go to the task, so its sender prepares the next one meanwhile:
+/// all written inline, a streamed 1 MiB `nvarchar` insert lost its 4-7% gain over
+/// MARS off. Even the first four cost a sender whose own thread is busy encoding
+/// about 1% (P13: that insert +1.4%, a 2,000-row parameter array +0.8%).
 const SMP_INLINE_PACKETS: u32 = crate::connection::transport::smp::INITIAL_SMP_WINDOW;
 
 /// How an `[MC-SMP]` session that a request used is settled before it is cached
