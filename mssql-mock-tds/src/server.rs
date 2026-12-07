@@ -1156,6 +1156,9 @@ impl MockTdsServer {
                 let mut builder = native_tls::TlsAcceptor::builder(id);
                 if strict_mode {
                     builder.accept_alpn(&[mssql_tds::core::TDS_8_ALPN_PROTOCOL]);
+                } else {
+                    // SQL Server requires TDS 8.0 for TLS 1.3.
+                    builder.max_protocol_version(Some(native_tls::Protocol::Tlsv12));
                 }
                 builder.build().map(TlsAcceptor::from).map_err(|error| {
                     std::io::Error::other(format!("Failed to build TLS acceptor: {}", error))

@@ -7,6 +7,11 @@ Server are recorded in the [parity registry](parity-deviations.md).
 
 ## Connection defaults
 
+Use `SQLDriverConnectW` with an explicit connection string; stored DSN resolution
+through `SQLConnectW` is not implemented. `SQLConnectW` quotes ODBC metacharacters
+in its DSN, user, and password arguments so they remain literal values, not
+additional connection attributes.
+
 Eligible TCP connections use MultiSubnetFailover (MSF) by default. Set
 `MultiSubnetFailover=No` in a connection string or
 `SQL_COPT_SS_MULTISUBNET_FAILOVER=SQL_IS_OFF` before connecting to opt out.

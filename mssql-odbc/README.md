@@ -93,6 +93,9 @@ workspace Cargo target directory.
 
 ## Configuration and compatibility
 
+Use an explicit connection string through `SQLDriverConnectW`; stored DSN
+resolution through `SQLConnectW` is not implemented.
+
 The [driver guide](https://github.com/microsoft/mssql-rs/blob/main/mssql-odbc/docs/driver-guide.md)
 covers connection defaults, timeouts, parameter streaming, descriptors, data
 classification, character encoding, migration notes, and tracing. Its
