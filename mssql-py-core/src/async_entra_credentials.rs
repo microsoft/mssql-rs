@@ -209,7 +209,7 @@ mod tests {
     fn untrusted_or_ambiguous_sts_urls_are_rejected() {
         Python::attach(|py| {
             for url in [
-                "http://login.microsoftonline.com/tenant/",
+                "http://login.microsoftonline.com/tenant/", // DevSkim: ignore DS137138 -- Verifies HTTP authority rejection.
                 "https://login.microsoftonline.us/tenant/",
                 "https://login.microsoftonline.com.evil.example/tenant/",
                 "https://login.microsoftonline.com@evil.example/tenant/",

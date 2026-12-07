@@ -389,6 +389,9 @@ on; these guarantees were verified against msodbcsql's behavior.
 
 - **Alloc path**: Lock the parent's mutex to register the new child in its list.
 - **Free path**: Lock the parent's mutex to unregister from its child list.
+- **Non-I/O statement-option fan-out**: Retain DBC protection through child
+  updates and final diagnostics; a copied child-pointer list does not keep
+  independently freed statements alive.
 - **Lock ordering**: Always lock parent before child (ENV before DBC, DBC before
   STMT) to prevent deadlocks. Always acquire the parent lock before the child lock.
 - **DESC is a sibling of STMT, not a child**: a descriptor's parent is the DBC

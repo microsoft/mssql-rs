@@ -1226,6 +1226,7 @@ printf "concurrent:%s\\n" "${{ODBC_E2E_CONCURRENT:-}}"
         "scripts/test_bump_released_versions.py",
         "scripts/test_bump_mssql_python_release.py",
         "scripts/test_validation_pipeline.py",
+        "scripts/test_perf_lab_runner.py",
     ],
 )
 def test_pipeline_tests_run_in_shared_validation(selector):
@@ -2466,6 +2467,30 @@ def test_non_windows_format_installs_rustfmt_first():
     assert install["script"] == "rustup component add rustfmt"
     assert install["condition"] == fmt["condition"]
     assert install["retryCountOnTaskFailure"] == 3
+
+
+def test_macos_pr_validation_builds_and_exercises_native_js_tooling():
+    stages = load_template("validation-stages.yml")["stages"]
+    build = next(stage for stage in stages if stage["stage"] == "Build")
+    macos = next(job for job in build["jobs"] if job.get("job") == "Build_MacOS")
+    template = next(
+        step for step in macos["steps"]
+        if step.get("template") == "build-template.yml"
+    )
+    assert template["parameters"]["enableJsBuild"] is True
+    group = next(
+        step["${{ if eq(parameters.enableJsBuild, true) }}"]
+        for step in load_template("build-template.yml")["steps"]
+        if "${{ if eq(parameters.enableJsBuild, true) }}" in step
+    )
+    step = next(step for step in group if step.get("displayName") == "Build JS Integration")
+    command = step["bash"]
+    assert command.startswith("set -e\n")
+    assert command.index("corepack yarn install --immutable") < command.index("corepack yarn build\n")
+    test = "corepack yarn exec ava __test__/unittests/dependency_tooling.spec.mjs"
+    assert command.index("corepack yarn buildapi") < command.index(test)
+    assert not step.get("continueOnError", False)
+    assert step.get("condition", "succeeded()") == "succeeded()"
 
 
 def test_macos_builds_set_a_supported_deployment_target():
