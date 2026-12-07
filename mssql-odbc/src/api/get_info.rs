@@ -483,6 +483,12 @@ const STATIC_INFO: &[InfoEntry] = &[
         info_type: odbc::SQL_INTEGRITY,
         value: InfoValue::String("Y"),
     },
+    // Deprecated ODBC 2.x identifier; msodbcsql's static table answers
+    // `SQL_OSCC_NOT_COMPLIANT` (`sqlcinfo.cpp:289`).
+    InfoEntry {
+        info_type: odbc::SQL_ODBC_SAG_CLI_CONFORMANCE,
+        value: InfoValue::U16(odbc::SQL_OSCC_NOT_COMPLIANT),
+    },
     InfoEntry {
         info_type: odbc::SQL_ACTIVE_ENVIRONMENTS,
         value: InfoValue::U16(NO_STATED_U16_LIMIT),
@@ -1779,6 +1785,7 @@ mod tests {
     /// against `entry.value`'s own variant would validate `table == table`
     /// and miss it; this independent list is what actually pins the width.
     const SPEC_U16_INFO_TYPES: &[SqlUSmallInt] = &[
+        odbc::SQL_ODBC_SAG_CLI_CONFORMANCE,
         odbc::SQL_CONCAT_NULL_BEHAVIOR,
         odbc::SQL_NULL_COLLATION,
         odbc::SQL_CORRELATION_NAME,
@@ -1807,7 +1814,7 @@ mod tests {
         let h = TestHandles::with_env_dbc();
         let mut seen = HashSet::new();
 
-        assert_eq!(STATIC_INFO.len(), 122);
+        assert_eq!(STATIC_INFO.len(), 123);
         for entry in STATIC_INFO {
             assert!(
                 seen.insert(entry.info_type),
@@ -2403,6 +2410,30 @@ mod tests {
                 "info_type {info_type}"
             );
         }
+    }
+
+    // AB#49811: the deprecated ODBC 2.x identifier is answered, not HY096, matching
+    // msodbcsql's static `SQL_OSCC_NOT_COMPLIANT` (`sqlcinfo.cpp:289`). The DBC is
+    // unconnected, as msodbcsql answers it before login too.
+    #[test]
+    fn sag_cli_conformance_is_not_compliant_through_export() {
+        let h = TestHandles::with_env_dbc();
+        let mut value = 0xAAAAu16;
+        let mut len = -1;
+        let rc = unsafe {
+            crate::api::exports::SQLGetInfoW(
+                h.dbc,
+                odbc::SQL_ODBC_SAG_CLI_CONFORMANCE,
+                ptr::from_mut(&mut value).cast(),
+                2,
+                &mut len,
+            )
+        };
+        assert_eq!(
+            (rc, value, len),
+            (SQL_SUCCESS, odbc::SQL_OSCC_NOT_COMPLIANT, 2)
+        );
+        assert_eq!(odbc::SQL_OSCC_NOT_COMPLIANT, 0);
     }
 
     #[test]

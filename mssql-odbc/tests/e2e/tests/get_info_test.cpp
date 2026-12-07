@@ -1097,6 +1097,8 @@ TEST_F(GetInfoLiveTest, WorkItem47996U16ValuesMatchMsodbcsql) {
         {SQL_NON_NULLABLE_COLUMNS, SQL_NNC_NON_NULL, "SQL_NON_NULLABLE_COLUMNS"},
         {SQL_MAX_CURSOR_NAME_LEN, 128, "SQL_MAX_CURSOR_NAME_LEN"},
         {SQL_MAX_PROCEDURE_NAME_LEN, 134, "SQL_MAX_PROCEDURE_NAME_LEN"},
+        // AB#49811: deprecated ODBC 2.x identifier, a static entry in msodbcsql.
+        {SQL_ODBC_SAG_CLI_CONFORMANCE, SQL_OSCC_NOT_COMPLIANT, "SQL_ODBC_SAG_CLI_CONFORMANCE"},
     };
 
     for (const Case& c : cases) {
