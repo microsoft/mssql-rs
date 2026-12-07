@@ -4270,23 +4270,22 @@ impl NetworkTransport {
 
         let decoder = GenericDecoder::default();
         let mut consumed = 0usize;
+        // The index lives in a local and is stored back once: kept in the state,
+        // each column's increment went through a pointer reloaded from the stack
+        // (about 1% of a 600-column fetch's instructions).
+        let mut next_column = pause_state.next_column_index;
         let outcome = {
             let buffered = self.tds_read_buffer.get_buffered_slice();
+            let columns = &pause_state.metadata.columns;
+            let null_bitmap = pause_state.nbc_null_bitmap.as_ref();
             let mut outcome = Ok(true);
-            while pause_state.next_column_index < end_column
-                && let Some(metadata) = pause_state
-                    .metadata
-                    .columns
-                    .get(pause_state.next_column_index)
+            while next_column < end_column
+                && let Some(metadata) = columns.get(next_column)
             {
-                let col = pause_state.next_column_index;
-                if pause_state
-                    .nbc_null_bitmap
-                    .as_ref()
-                    .is_some_and(|bitmap| bitmap[col / 8] & (1 << (col % 8)) != 0)
-                {
+                let col = next_column;
+                if null_bitmap.is_some_and(|bitmap| bitmap[col / 8] & (1 << (col % 8)) != 0) {
                     writer.write_null(col);
-                    pause_state.next_column_index += 1;
+                    next_column += 1;
                     continue;
                 }
 
@@ -4298,14 +4297,14 @@ impl NetworkTransport {
                 };
                 match decoder.try_decode_buffered_into(remaining, metadata, col, writer) {
                     Ok(Some(used)) => {
-                        let Some(next) = consumed.checked_add(used) else {
+                        let Some(total) = consumed.checked_add(used) else {
                             outcome = Err(crate::error::Error::ProtocolError(
                                 "Buffered row decoder byte count overflowed".to_string(),
                             ));
                             break;
                         };
-                        consumed = next;
-                        pause_state.next_column_index += 1;
+                        consumed = total;
+                        next_column += 1;
                     }
                     Ok(None) => {
                         outcome = Ok(false);
@@ -4319,11 +4318,11 @@ impl NetworkTransport {
             }
             outcome
         };
+        pause_state.next_column_index = next_column;
         self.tds_read_buffer.consume_bytes(consumed)?;
         outcome.map(|complete| {
             complete
-                && (pause_state.next_column_index >= end_column
-                    || pause_state.next_column_index >= pause_state.metadata.columns.len())
+                && (next_column >= end_column || next_column >= pause_state.metadata.columns.len())
         })
     }
 
