@@ -1246,7 +1246,7 @@ fn stage_execution_claimed(
     tests::after_parameter_snapshot();
 
     // SAFETY: execution requires the bound buffers to be readable.
-    let sent_dimensions =
+    let mut sent_dimensions =
         unsafe { super::exec_common::sent_vector_dimensions(&bound_params, &header) };
 
     let Ok(mut stmt_state) = stmt.inner.lock() else {
@@ -1310,6 +1310,8 @@ fn stage_execution_claimed(
         post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
         return Err(SQL_ERROR);
     };
+    // Only parameters the statement's markers declare reach the request.
+    sent_dimensions.retain(|&(index, _)| index < marker_count);
 
     let paramset_size = header.array_size;
     if paramset_size > 1 {

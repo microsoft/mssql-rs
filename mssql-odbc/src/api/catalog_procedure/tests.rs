@@ -488,6 +488,68 @@ fn session_recovery_reselects_catalogs_before_sending_on_the_new_session() {
     }
 }
 
+/// `SQLBindParameter`'s vector check reads the version the DBC stores, while
+/// msodbcsql asks the live connection (`ISVECTORSUPPORTED`, `sqlcprot.h:1555`).
+/// Returning a lease republishes it, so a recovered session without the
+/// acknowledgement refuses the next vector bind with `07006`.
+#[test]
+fn session_recovery_republishes_the_vector_version_for_binding() {
+    use crate::api::SQLBindParameter;
+    use crate::api::sqlstate::SQLSTATE_07006;
+    use crate::conversion::vector::buffer_size;
+    for recovered_vector in [true, false] {
+        let server = Server::start_recoverable(true, false, recovered_vector);
+        let h = TestHandles::with_env_dbc_stmt();
+        server.connect(&h);
+        let dbc = unsafe { crate::handles::handle_from_raw::<DbcHandle>(h.dbc) };
+        assert_eq!(dbc.negotiated_vector_version(), 1);
+        dbc.inner
+            .lock()
+            .unwrap()
+            .wire
+            .client_mut_for_test()
+            .unwrap()
+            .mark_connection_dead();
+        server.queue(empty(19));
+        assert_eq!(unsafe { SQLGetTypeInfoW(h.stmt, SQL_SS_JSON) }, SQL_SUCCESS);
+        assert_eq!(unsafe { SQLFetch(h.stmt) }, SQL_NO_DATA);
+        close(&h);
+        assert_eq!(
+            dbc.negotiated_vector_version(),
+            u8::from(recovered_vector),
+            "recovered_vector={recovered_vector}"
+        );
+
+        let mut struct_bytes = [0u8; 32];
+        let mut indicator = buffer_size(3) as SqlLen;
+        let rc = unsafe {
+            SQLBindParameter(
+                h.stmt,
+                1,
+                SQL_PARAM_INPUT,
+                SQL_C_SS_VECTOR,
+                SQL_SS_VECTOR,
+                buffer_size(3) as SqlULen,
+                0,
+                struct_bytes.as_mut_ptr().cast(),
+                buffer_size(3) as SqlLen,
+                &mut indicator,
+            )
+        };
+        if recovered_vector {
+            assert_eq!(rc, SQL_SUCCESS);
+        } else {
+            assert_eq!(rc, SQL_ERROR);
+            let stmt =
+                unsafe { crate::handles::handle_from_raw::<crate::handles::StmtHandle>(h.stmt) };
+            assert_eq!(
+                stmt.inner.lock().unwrap().diag_records[0].sql_state,
+                SQLSTATE_07006
+            );
+        }
+    }
+}
+
 #[test]
 fn reconnecting_the_same_odbc_handle_forgets_missing_catalog_procedures() {
     let server = Server::start(true, true);

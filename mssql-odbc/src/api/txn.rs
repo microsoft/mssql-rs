@@ -3537,6 +3537,99 @@ mod tests {
         }
     }
 
+    /// msodbcsql declares only the statement's markers, so a vector bound past
+    /// them keeps its IPD dimension (measured with `SELECT 1` and `SELECT ?`).
+    #[test]
+    fn only_vectors_under_a_marker_record_their_dimension() {
+        use crate::api::odbc_types::{
+            SQL_C_SLONG, SQL_C_SS_VECTOR, SQL_CA_SS_VECTOR_DIMENSION, SQL_INTEGER, SQL_NTS,
+            SQL_PARAM_INPUT, SQL_SS_VECTOR, SqlLen, SqlPointer, SqlSmallInt, SqlSsVectorLayout,
+            SqlULen,
+        };
+        use crate::conversion::vector::buffer_size;
+        use crate::handles::DescHandle;
+        use crate::test_support::TestHandles;
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+
+        for prepared in [false, true] {
+            for (sql, expected) in [("SELECT 1", 9), ("SELECT ?", 9), ("SELECT ?, ?", 4)] {
+                let h = TestHandles::with_env_dbc_stmt();
+                h.mark_dbc_connected();
+                let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+                dbc.inner
+                    .lock()
+                    .unwrap()
+                    .wire
+                    .put_client_for_test(tds_client_from_tokens(Vec::new()));
+                dbc.publish_vector_version(2);
+                let mut int_value = 7i32;
+                let rc = unsafe {
+                    crate::api::SQLBindParameter(
+                        h.stmt,
+                        1,
+                        SQL_PARAM_INPUT,
+                        SQL_C_SLONG,
+                        SQL_INTEGER,
+                        0,
+                        0,
+                        (&raw mut int_value).cast(),
+                        4,
+                        std::ptr::null_mut(),
+                    )
+                };
+                assert_eq!(rc, SQL_SUCCESS);
+                let mut values = [1.0f32; 4];
+                let mut header = SqlSsVectorLayout {
+                    dimensions: 4,
+                    base_type: 0,
+                    data: values.as_mut_ptr(),
+                };
+                let mut indicator = buffer_size(4) as SqlLen;
+                let rc = unsafe {
+                    crate::api::SQLBindParameter(
+                        h.stmt,
+                        2,
+                        SQL_PARAM_INPUT,
+                        SQL_C_SS_VECTOR,
+                        SQL_SS_VECTOR,
+                        buffer_size(4) as SqlULen,
+                        0,
+                        (&raw mut header).cast(),
+                        buffer_size(4) as SqlLen,
+                        &mut indicator,
+                    )
+                };
+                assert_eq!(rc, SQL_SUCCESS);
+                let rc = unsafe {
+                    crate::api::SQLSetDescFieldW(
+                        h.ipd(),
+                        2,
+                        SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                        9usize as SqlPointer,
+                        0,
+                    )
+                };
+                assert_eq!(rc, SQL_SUCCESS);
+                let text: Vec<u16> = sql.encode_utf16().chain(std::iter::once(0)).collect();
+                // The empty mock fails the reply; recording happens before that.
+                if prepared {
+                    let rc =
+                        unsafe { crate::api::SQLPrepareW(h.stmt, text.as_ptr(), SQL_NTS.into()) };
+                    assert_eq!(rc, SQL_SUCCESS);
+                    unsafe { crate::api::SQLExecute(h.stmt) };
+                } else {
+                    unsafe { crate::api::SQLExecDirectW(h.stmt, text.as_ptr(), SQL_NTS.into()) };
+                }
+                let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+                assert_eq!(
+                    ipd.inner.lock().unwrap().records[1].vector_dimension,
+                    expected,
+                    "{sql} prepared={prepared}"
+                );
+            }
+        }
+    }
+
     mod auto_begin {
         use super::*;
         use crate::api::odbc_types::{SQL_CLOSE, SQL_COPT_SS_AUTOBEGINTXN, SQL_HANDLE_ENV};

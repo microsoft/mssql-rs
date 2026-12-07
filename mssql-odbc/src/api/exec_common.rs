@@ -1102,10 +1102,12 @@ pub(super) fn snapshot_bound_params(stmt: &StmtHandle) -> Result<BoundParamSet, 
 /// Vector dimensions an execution declares, keyed by IPD record index.
 pub(super) type SentVectorDimensions = Vec<(usize, u16)>;
 
-/// Writes `dimensions` to the IPD. Call only once an execution holds the wire
-/// and has passed every pre-send check: msodbcsql records them while building
-/// the request, so a rejected execute, or another snapshot reader such as
-/// `SQLMoreResults`, leaves the IPD unchanged.
+/// Writes `dimensions` to the IPD. Call only once an execution holds the wire:
+/// msodbcsql records them while building the request, so an execute refused
+/// before that (a busy connection), or another snapshot reader such as
+/// `SQLMoreResults`, leaves the IPD unchanged. A later refusal while the
+/// request is built (`22031` for FLOAT16 on a v1 session) keeps them, as
+/// msodbcsql's `SendParamList` does (`sqlccmd.cpp:7755`, `:7779`).
 ///
 /// A poisoned IPD fails the execute before anything is sent: `client` goes
 /// back idle, the claim is cleared, and `HY000` is posted.

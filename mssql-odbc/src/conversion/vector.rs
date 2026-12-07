@@ -2,13 +2,16 @@
 // Licensed under the MIT License.
 
 use mssql_tds::datatypes::sql_vector::{SqlVector, VectorData};
-use mssql_tds::datatypes::sqldatatypes::{VECTOR_HEADER_SIZE, VectorBaseType};
+use mssql_tds::datatypes::sqldatatypes::{TdsDataType, VECTOR_HEADER_SIZE, VectorBaseType};
 use mssql_tds::query::metadata::ColumnMetadata;
 
-use crate::api::odbc_types::{SQL_C_BINARY, SqlLen, SqlPointer, SqlSsVectorLayout};
+use crate::api::odbc_types::{
+    SQL_C_BINARY, SQL_C_CHAR, SQL_C_SS_VECTOR, SQL_C_WCHAR, SqlLen, SqlPointer, SqlSmallInt,
+    SqlSsVectorLayout,
+};
 use crate::api::sqlstate::{
-    DiagMsg, ERR_MEMORY_ALLOCATION, ERR_VECTOR_BASE_TYPE, ERR_VECTOR_BUFFER_SIZE,
-    ERR_VECTOR_DATA_NULL, ERR_VECTOR_DIMENSION,
+    DiagMsg, ERR_MEMORY_ALLOCATION, ERR_RESTRICTED_DATA_TYPE, ERR_VECTOR_BASE_TYPE,
+    ERR_VECTOR_BUFFER_SIZE, ERR_VECTOR_DATA_NULL, ERR_VECTOR_DIMENSION,
 };
 use crate::api::util::write_if_some;
 
@@ -64,6 +67,31 @@ pub(crate) fn metadata_dimensions(meta: &ColumnMetadata) -> Option<usize> {
     payload
         .is_multiple_of(base.element_size_bytes())
         .then_some(payload / base.element_size_bytes())
+}
+
+/// msodbcsql's checks for reading `meta` into `target_type`, made from the
+/// column's metadata before any value is read, so a NULL row fails them too:
+/// `IsValidColumnConversion` (`sqlcresl.cpp:401-404`, `:513-521`) and
+/// `VerifyUserVectorBufferSize` (`sqlcdata.cpp:520-528`, `sqlccurs.cpp:1643`).
+/// The size check compares against the column's wire size, which for FLOAT16
+/// is smaller than the buffer the value needs; the value path checks that.
+pub(crate) fn column_target_error(
+    meta: &ColumnMetadata,
+    target_type: SqlSmallInt,
+    buffer_length: SqlLen,
+) -> Option<DiagMsg> {
+    let is_vector = meta.data_type == TdsDataType::Vector;
+    match target_type {
+        SQL_C_CHAR | SQL_C_WCHAR if is_vector => Some(ERR_RESTRICTED_DATA_TYPE),
+        SQL_C_SS_VECTOR if !is_vector => Some(ERR_RESTRICTED_DATA_TYPE),
+        SQL_C_SS_VECTOR | SQL_C_BINARY if is_vector => {
+            let payload = meta.type_info.length.saturating_sub(VECTOR_HEADER_SIZE);
+            let required = size_of::<SqlSsVectorLayout>() + payload;
+            (usize::try_from(buffer_length).unwrap_or(0) < required)
+                .then_some(ERR_VECTOR_BUFFER_SIZE)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

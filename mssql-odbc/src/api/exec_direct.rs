@@ -214,7 +214,7 @@ fn sql_exec_direct_w_operation(
                 return Err(SQL_ERROR);
             };
             // SAFETY: execution requires the bound buffers to be readable.
-            let sent_dimensions = unsafe {
+            let mut sent_dimensions = unsafe {
                 super::exec_common::sent_vector_dimensions(&bound_params, &header)
             };
 
@@ -246,6 +246,8 @@ fn sql_exec_direct_w_operation(
                         return Err(SQL_ERROR);
                     }
                 };
+            // Only parameters the statement's markers declare reach the request.
+            sent_dimensions.retain(|&(index, _)| index < marker_count);
             // msodbcsql batches one sp_executesql per set here (sqlccmd.cpp:3310).
             // Refused until AB#47939 wires that up: no shipped consumer drives it -
             // mssql-python's executemany always uses the prepare + execute path

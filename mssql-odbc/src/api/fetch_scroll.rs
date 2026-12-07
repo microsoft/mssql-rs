@@ -1086,7 +1086,7 @@ fn fill_rowset(
     // open and the connection stays busy on this statement: the rest of the
     // result set is still on the wire and SQLMoreResults / SQLCloseCursor
     // drain it as usual.
-    let row_budget = {
+    let (row_budget, first_undersized_vector) = {
         let Ok(mut stmt_state) = stmt.inner.lock() else {
             error!("SQLFetchScroll: stmt mutex poisoned checking SQL_ATTR_MAX_ROWS");
             return SQL_ERROR;
@@ -1113,11 +1113,51 @@ fn fill_rowset(
             post_diag(&mut stmt_state, ERR_RESTRICTED_DATA_TYPE);
             return SQL_ERROR;
         }
-        row_budget(
-            stmt_state.max_rows,
-            stmt_state.rows_returned,
-            row_array_size,
+        // msodbcsql validates every binding's conversion before reading a row
+        // (`sqlccurs.cpp:1453`), so even a NULL row cannot get past it. It
+        // checks a vector buffer's size per row before reading the column and
+        // stops delivering that row there (`:1643-1653`).
+        let mut first_undersized_vector = None;
+        for binding in bindings.iter() {
+            let column = usize::from(binding.column_number);
+            let Some(meta) = stmt_state.column_metadata.get(column.saturating_sub(1)) else {
+                continue;
+            };
+            match crate::conversion::vector::column_target_error(
+                meta,
+                binding.target_type,
+                binding.buffer_length,
+            ) {
+                Some(diagnostic) if diagnostic == ERR_RESTRICTED_DATA_TYPE => {
+                    post_diag(&mut stmt_state, diagnostic);
+                    return SQL_ERROR;
+                }
+                Some(_) => {
+                    first_undersized_vector = Some(
+                        first_undersized_vector.map_or(column, |first: usize| first.min(column)),
+                    );
+                }
+                None => {}
+            }
+        }
+        (
+            row_budget(
+                stmt_state.max_rows,
+                stmt_state.rows_returned,
+                row_array_size,
+            ),
+            first_undersized_vector,
         )
+    };
+    let bindings = match first_undersized_vector {
+        Some(column) => {
+            let delivered = bindings
+                .iter()
+                .take_while(|binding| usize::from(binding.column_number) < column)
+                .count();
+            &bindings[..delivered]
+        }
+        None => bindings,
     };
 
     let dbc = stmt.parent_dbc();
@@ -1451,6 +1491,11 @@ fn fill_rowset(
             }
         }
         last_column_read = columns_read;
+        if first_undersized_vector.is_some() {
+            outcome = outcome.merge(RowOutcome::Error(RowIssue::Vector(
+                crate::conversion::vector::VectorError::BufferSize,
+            )));
+        }
 
         unsafe { write_row_status(row_status_ptr, rows_filled, outcome.status()) };
         worst = worst.merge(outcome);
@@ -4876,6 +4921,85 @@ mod tests {
         // before this, so the budget only has to stay total, not underflow.
         assert_eq!(row_budget(5, 5, 4), 0);
         assert_eq!(row_budget(5, 9, 4), 0);
+    }
+
+    /// msodbcsql validates every binding's conversion before reading a row, so
+    /// an `int` column bound as `SQL_C_SS_VECTOR` fails each call without
+    /// advancing (`sqlccurs.cpp:1453`). An undersized vector buffer is checked
+    /// per row before the read: that row fails, nothing is written, and the
+    /// cursor moves on (`:1643`). Both hold for NULL rows, which carry no value
+    /// to check.
+    #[test]
+    fn vector_bindings_are_checked_from_column_metadata_before_each_row() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_ROW_ERROR};
+        use crate::conversion::vector::vector_column;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        for undersized_vector in [false, true] {
+            let h = TestHandles::with_env_dbc_stmt();
+            h.mark_dbc_connected();
+            let mut value = [0xcc_u8; 16];
+            let mut indicator: SqlLen = -7;
+            let mut status = SQL_ROW_NOROW;
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let columns = if undersized_vector {
+                vec![vector_column(3, VectorBaseType::Float32)]
+            } else {
+                int_columns(1)
+            };
+            {
+                let mut state = stmt.inner.lock().unwrap();
+                state.set_state(STMT_STATE_CURSOR_OPEN);
+                state.begin_result_set(columns);
+                set_row_status_ptr(&h, &mut status);
+            }
+            assert_eq!(
+                unsafe {
+                    sql_bind_col(
+                        h.stmt,
+                        1,
+                        SQL_C_SS_VECTOR,
+                        value.as_mut_ptr().cast(),
+                        value.len() as SqlLen,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let mut client = tds_client_from_int_rows(vec![vec![10], vec![20]]);
+            dbc.runtime
+                .block_on(client.execute("SELECT rows".to_string(), ()))
+                .unwrap();
+            {
+                let mut state = dbc.inner.lock().unwrap();
+                state.wire.put_client_for_test(client);
+                state.wire.set_owner_for_test(Some(h.stmt));
+            }
+
+            let expected_state = if undersized_vector {
+                *b"22027"
+            } else {
+                *b"07006"
+            };
+            for call in 0..3 {
+                let rc = unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) };
+                if undersized_vector && call == 2 {
+                    assert_eq!(rc, SQL_NO_DATA, "two rows were consumed");
+                    break;
+                }
+                assert_eq!(rc, SQL_ERROR, "call {call}");
+                assert_eq!(
+                    stmt.inner.lock().unwrap().diag_records[0].sql_state,
+                    expected_state,
+                    "call {call}"
+                );
+                assert_eq!(indicator, -7, "call {call}: nothing is written");
+                assert_eq!(value, [0xcc; 16], "call {call}");
+                if undersized_vector {
+                    assert_eq!(status, SQL_ROW_ERROR, "call {call}");
+                }
+            }
+        }
     }
 
     #[test]

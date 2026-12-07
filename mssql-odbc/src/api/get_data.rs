@@ -258,6 +258,16 @@ fn sql_get_data_operation(
         );
         return SQL_ERROR;
     }
+    if let Some(diagnostic) = stmt_state
+        .column_metadata
+        .get(col_index - 1)
+        .and_then(|meta| {
+            crate::conversion::vector::column_target_error(meta, target_type, buffer_length)
+        })
+    {
+        post_diag(&mut stmt_state, diagnostic);
+        return SQL_ERROR;
+    }
 
     // Continuation: app is calling SQLGetData again on the same PLP column to
     // get the next chunk from the active wire stream.
@@ -5798,10 +5808,18 @@ mod tests {
     /// for column 1, which is the state `SQLGetData` sees after the row decoder
     /// has resumed to that column.
     fn stmt_with_captured(h: &TestHandles, value: ColumnValues) {
+        stmt_with_captured_columns(h, int_columns(2), value);
+    }
+
+    fn stmt_with_captured_columns(
+        h: &TestHandles,
+        columns: Vec<mssql_tds::query::metadata::ColumnMetadata>,
+        value: ColumnValues,
+    ) {
         let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         let mut s = stmt_handle.inner.lock().unwrap();
         s.set_state(STMT_STATE_CURSOR_OPEN);
-        s.column_metadata = int_columns(2);
+        s.column_metadata = columns;
         s.row_positioned = true;
         s.last_captured = Some((1, value));
         s.captured_narrow_copy = None;
@@ -5817,7 +5835,14 @@ mod tests {
             SqlVector::try_from_f16(vec![1.0, -2.0, 3.5]).unwrap(),
         ] {
             let h = TestHandles::with_env_dbc_stmt();
-            stmt_with_captured(&h, ColumnValues::Vector(value.clone()));
+            stmt_with_captured_columns(
+                &h,
+                vec![crate::conversion::vector::vector_column(
+                    3,
+                    value.base_type(),
+                )],
+                ColumnValues::Vector(value.clone()),
+            );
             let mut elements = [99.0f32; 3];
             let mut header = SqlSsVectorLayout {
                 dimensions: 0,
@@ -5886,9 +5911,17 @@ mod tests {
     #[test]
     fn vector_get_data_rejects_text_and_delivers_null_without_touching_struct() {
         use mssql_tds::datatypes::sql_vector::SqlVector;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
         let h = TestHandles::with_env_dbc_stmt();
-        stmt_with_captured(
+        let vector_column = || {
+            vec![crate::conversion::vector::vector_column(
+                1,
+                VectorBaseType::Float32,
+            )]
+        };
+        stmt_with_captured_columns(
             &h,
+            vector_column(),
             ColumnValues::Vector(SqlVector::try_from_f32(vec![1.0]).unwrap()),
         );
         let mut buffer = [0xcc_u8; 32];
@@ -5911,7 +5944,7 @@ mod tests {
             &stmt.inner.lock().unwrap().diag_records,
             ERR_RESTRICTED_DATA_TYPE,
         );
-        stmt_with_captured(&h, ColumnValues::Null);
+        stmt_with_captured_columns(&h, vector_column(), ColumnValues::Null);
         assert_eq!(
             unsafe {
                 crate::api::exports::SQLGetData(
@@ -5927,6 +5960,76 @@ mod tests {
         );
         assert_eq!(indicator, SQL_NULL_DATA);
         assert_eq!(buffer, [0xcc; 32]);
+    }
+
+    /// msodbcsql checks the conversion and the vector buffer size from the
+    /// column's metadata before reading the value (`sqlcdata.cpp:269`, `:520`),
+    /// so a NULL row fails exactly as a value would.
+    #[test]
+    fn vector_get_data_checks_a_null_row_from_column_metadata() {
+        use crate::api::sqlstate::SQLSTATE_07006;
+        use crate::conversion::vector::{buffer_size, vector_column};
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let cases: [(_, SqlUSmallInt, SqlSmallInt, usize, Option<[u8; 5]>); 6] = [
+            ("vector as char", 1, SQL_C_CHAR, 64, Some(SQLSTATE_07006)),
+            ("undersized vector", 1, SQL_C_SS_VECTOR, 4, Some(*b"22027")),
+            ("binary probe", 1, SQL_C_BINARY, 0, Some(*b"22027")),
+            (
+                "int as vector",
+                2,
+                SQL_C_SS_VECTOR,
+                64,
+                Some(SQLSTATE_07006),
+            ),
+            ("vector", 1, SQL_C_SS_VECTOR, buffer_size(3), None),
+            (
+                "float16 sized by its wire length",
+                1,
+                SQL_C_SS_VECTOR,
+                22,
+                None,
+            ),
+        ];
+        for (name, column, target, length, expected) in cases {
+            let h = TestHandles::with_env_dbc_stmt();
+            let base = if length == 22 {
+                VectorBaseType::Float16
+            } else {
+                VectorBaseType::Float32
+            };
+            let mut columns = vec![vector_column(3, base)];
+            columns.extend(int_columns(1));
+            stmt_with_captured_columns(&h, columns, ColumnValues::Null);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt.inner.lock().unwrap().last_captured = Some((column.into(), ColumnValues::Null));
+            let mut buffer = [0u8; 64];
+            let mut indicator: SqlLen = -7;
+            let rc = unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    column,
+                    target,
+                    buffer.as_mut_ptr().cast(),
+                    length as SqlLen,
+                    &mut indicator,
+                )
+            };
+            match expected {
+                Some(state) => {
+                    assert_eq!(rc, SQL_ERROR, "{name}");
+                    assert_eq!(
+                        stmt.inner.lock().unwrap().diag_records[0].sql_state,
+                        state,
+                        "{name}"
+                    );
+                    assert_eq!(indicator, -7, "{name}: nothing is written");
+                }
+                None => {
+                    assert_eq!(rc, SQL_SUCCESS, "{name}");
+                    assert_eq!(indicator, SQL_NULL_DATA, "{name}");
+                }
+            }
+        }
     }
 
     fn client_code_page(h: &TestHandles, code_page: u32, warn: bool) {
