@@ -118,7 +118,9 @@ The `&mut self` methods of `TdsClient` keep working and run over a cached
 session. A request dropped while it may still run is cancelled and settled, or
 the connection is retired; it never leaves a session running unseen. See the
 [MARS design](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-design.md)
-for the session lifecycle, flow control and transaction rules.
+for the session lifecycle, flow control and transaction rules, and the
+[MARS customer guide](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-customer-guide.md)
+for when to turn MARS on and what it costs.
 
 ## Feature flags
 

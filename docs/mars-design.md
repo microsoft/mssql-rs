@@ -4,6 +4,8 @@ Design specification for implementing SQL Server Multiple Active Result Sets (MA
 
 Protocol references: [`docs/protocols/README.md`](./protocols/README.md) (`[MC-SMP]`, `[MS-TDS]`) and [`docs/protocols/spec-ambiguities.md`](./protocols/spec-ambiguities.md).
 
+When applications should turn MARS on, and what it costs them: [`docs/mars-customer-guide.md`](./mars-customer-guide.md).
+
 ---
 
 ## 1. Goals, Scope & Non-Goals
