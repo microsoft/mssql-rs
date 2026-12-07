@@ -70,7 +70,8 @@ mod mit {
     use std::sync::OnceLock;
 
     use super::super::credentials::{
-        Credentials, Failure, Listed, State, Store, Ticket, no_cache, ticket_encryption, unix_now,
+        Credentials, Failure, Listed, State, Store, TICKET_FLAG_INVALID, Ticket, no_cache,
+        ticket_encryption, unix_now,
     };
     use super::{cache_path, named_store};
 
@@ -449,6 +450,8 @@ mod mit {
                 ticket: Ticket {
                     ends,
                     expired: ends.is_some_and(|ends| ends <= now),
+                    // MIT's flags are the RFC's, as a signed integer.
+                    invalid: creds.ticket_flags as u32 & TICKET_FLAG_INVALID != 0,
                     encryption,
                     session_key: Some(creds.keyblock.enctype),
                     key_version,

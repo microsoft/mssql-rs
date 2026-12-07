@@ -61,6 +61,9 @@ pub(crate) enum State {
     Valid,
     /// One that had.
     Expired,
+    /// One flagged invalid: postdated, and not validated yet.
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    NotYetValid,
     /// The cache, or the logon session, held none.
     NoTicket,
     /// There was no cache.
@@ -82,6 +85,7 @@ impl State {
         match self {
             Self::Valid => "valid",
             Self::Expired => "expired",
+            Self::NotYetValid => "notYetValid",
             Self::NoTicket | Self::NoCache => "absent",
             Self::Unreadable => "unreadable",
             Self::Unavailable => "unavailable",
@@ -90,6 +94,12 @@ impl State {
     }
 }
 
+/// The ticket flag (RFC 4120) a KDC sets on a postdated ticket until it is
+/// validated: a service rejects the ticket while it is set. MIT krb5's
+/// `TKT_FLG_INVALID` and Windows' `KERB_TICKET_FLAGS_invalid` alike.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+pub(crate) const TICKET_FLAG_INVALID: u32 = 0x0100_0000;
+
 /// A ticket, without its key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Ticket {
@@ -97,12 +107,21 @@ pub(crate) struct Ticket {
     pub(crate) ends: Option<i64>,
     /// Whether it had ended when it was read.
     pub(crate) expired: bool,
+    /// Whether it is flagged invalid ([`TICKET_FLAG_INVALID`]).
+    pub(crate) invalid: bool,
     /// Its own encryption type: the type of its service's key.
     pub(crate) encryption: Option<i32>,
     /// Its session key's encryption type.
     pub(crate) session_key: Option<i32>,
     /// The version of the service key it is encrypted with.
     pub(crate) key_version: Option<u32>,
+}
+
+impl Ticket {
+    /// Whether a login can present it: neither ended nor flagged invalid.
+    pub(crate) fn usable(&self) -> bool {
+        !self.expired && !self.invalid
+    }
 }
 
 /// A ticket as a cache or logon session lists it.
@@ -220,7 +239,7 @@ impl Credentials {
 
     /// From the tickets listed: the ticket-granting ticket for the client's
     /// own realm, else any, and the service ticket for `spn`. Where several
-    /// match, the one that ends last.
+    /// match, a usable one before others, and the one that ends last.
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     pub(crate) fn read_tickets(&mut self, tickets: &[Listed], spn: Option<&str>) {
         let realm = self
@@ -234,8 +253,9 @@ impl Credentials {
                 .zip(realm.as_deref())
                 .is_some_and(|(granted, own)| granted.eq_ignore_ascii_case(own))
         };
-        let tgt =
-            last(tickets, own_realm).or_else(|| last(tickets, |t| tgs_realm(&t.server).is_some()));
+        let tgt = last(tickets, |t| own_realm(t) && t.ticket.usable())
+            .or_else(|| last(tickets, own_realm))
+            .or_else(|| last(tickets, |t| tgs_realm(&t.server).is_some()));
         match tgt {
             Some(tgt) => {
                 if self.principal.is_none() {
@@ -244,6 +264,8 @@ impl Credentials {
                 self.tgt = Some(tgt.ticket);
                 self.state = if tgt.ticket.expired {
                     State::Expired
+                } else if tgt.ticket.invalid {
+                    State::NotYetValid
                 } else {
                     State::Valid
                 };
@@ -251,13 +273,15 @@ impl Credentials {
             None => self.state = State::NoTicket,
         }
         if let Some(spn) = spn {
-            let found = last(tickets, |t| names_spn(&t.server, spn)).map(|t| t.ticket);
+            let found = last(tickets, |t| names_spn(&t.server, spn) && t.ticket.usable())
+                .or_else(|| last(tickets, |t| names_spn(&t.server, spn)))
+                .map(|t| t.ticket);
             let elsewhere: Vec<&Listed> = tickets
                 .iter()
                 .filter(|t| for_another_host(&t.server, spn))
                 .collect();
             self.service_ticket_for_another_host = found.is_none() && !elsewhere.is_empty();
-            self.valid_ticket_for_another_host = elsewhere.iter().any(|t| !t.ticket.expired);
+            self.valid_ticket_for_another_host = elsewhere.iter().any(|t| t.ticket.usable());
             self.service_ticket = Some(found);
         }
     }
@@ -276,7 +300,9 @@ impl Credentials {
                         State::NoCache => "notFound",
                         State::Unreadable | State::Unavailable => "unverified",
                         State::NotRead => "notChecked",
-                        State::Valid | State::Expired | State::NoTicket => "found",
+                        State::Valid | State::Expired | State::NotYetValid | State::NoTicket => {
+                            "found"
+                        }
                     },
                 ));
                 fields.push(Field::plain(
@@ -378,7 +404,11 @@ impl Credentials {
                  ticket was available is not known.",
                 vec![],
             )),
-            State::Valid | State::Expired | State::NoTicket | State::NoCache => {}
+            State::Valid
+            | State::Expired
+            | State::NotYetValid
+            | State::NoTicket
+            | State::NoCache => {}
         }
         if self.other_caches > 0 {
             limitations.push(LocalizedText::new(
@@ -468,7 +498,7 @@ impl Credentials {
         let Store::Cache { named, .. } = &self.store else {
             return None;
         };
-        if matches!(self.service_ticket, Some(Some(ticket)) if !ticket.expired)
+        if matches!(self.service_ticket, Some(Some(ticket)) if ticket.usable())
             || self.valid_ticket_for_another_host
             || self.other_caches > 0
         {
@@ -514,6 +544,13 @@ impl Credentials {
                     vec![],
                 ),
             },
+            State::NotYetValid => LocalizedText::new(
+                "diagnose.finding.kerberos_tgt_not_yet_valid",
+                "The ticket-granting ticket in this user's Kerberos credentials cache is \
+                 postdated and not yet validated (kinit -v), so the integrated login had no \
+                 valid Kerberos credentials to present.",
+                vec![],
+            ),
             State::Valid | State::Unreadable | State::Unavailable | State::NotRead => return None,
         };
         Some(text)
@@ -664,22 +701,23 @@ fn tgs_realm(server: &str) -> Option<&str> {
 
 /// Whether `server`, a ticket's service principal, is the one `spn` names:
 /// `service/host[:port]` as it is, or a host-based `service@host` as the
-/// Kerberos library turns it into a principal, `service/host`. Realms are
-/// ignored, and case.
+/// Kerberos library turns it into a principal, `service/host`. A realm the
+/// SPN names must be the ticket's; without one, any realm matches. Case is
+/// ignored.
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) fn names_spn(server: &str, spn: &str) -> bool {
-    let server = server.rsplit_once('@').map_or(server, |(name, _)| name);
-    let spn = if spn.contains('/') {
-        spn.rsplit_once('@')
-            .map_or(spn, |(name, _)| name)
-            .to_string()
+    let (server, server_realm) = server.rsplit_once('@').unwrap_or((server, ""));
+    let (spn, realm) = if spn.contains('/') {
+        let (name, realm) = spn.rsplit_once('@').unwrap_or((spn, ""));
+        (name.to_string(), realm)
     } else {
         match spn.split_once('@') {
-            Some((service, host)) => format!("{service}/{host}"),
-            None => spn.to_string(),
+            Some((service, host)) => (format!("{service}/{host}"), ""),
+            None => (spn.to_string(), ""),
         }
     };
     server.eq_ignore_ascii_case(&spn)
+        && (realm.is_empty() || server_realm.eq_ignore_ascii_case(realm))
 }
 
 /// Whether `server`, a ticket's service principal, is for the service a
@@ -868,6 +906,11 @@ mod tests {
         ));
         assert!(!names_spn(server, "MSSQLSvc/sql.example.local:1434"));
         assert!(!names_spn(server, "MSSQLSvc@sql.example.local"));
+        // A realm the SPN names is the ticket's own.
+        assert!(!names_spn(
+            server,
+            "MSSQLSvc/sql.example.local:1433@OTHER.LOCAL"
+        ));
         // A host-based name becomes `service/host`, without a port.
         let host_based = "MSSQLSvc/sql.example.local@EXAMPLE.LOCAL";
         assert!(names_spn(host_based, "MSSQLSvc@sql.example.local"));
@@ -881,6 +924,7 @@ mod tests {
             ticket: Ticket {
                 ends: Some(ends),
                 expired,
+                invalid: false,
                 encryption: Some(etype),
                 session_key: Some(etype),
                 key_version: None,
@@ -998,6 +1042,7 @@ mod tests {
         read.tgt = Some(Ticket {
             ends: Some(1_700_000_000),
             expired: false,
+            invalid: false,
             encryption: Some(18),
             session_key: Some(18),
             key_version: None,
@@ -1225,6 +1270,40 @@ mod tests {
                 "diagnose.limitation.kerberos_cache_collection",
                 "diagnose.limitation.kerberos_etypes_of_tickets",
             ]
+        );
+    }
+
+    /// A postdated ticket-granting ticket that is not validated yet cannot be
+    /// presented: its state says so, and it is the finding, unless a usable
+    /// one is cached too. Nor does such a service ticket serve.
+    #[test]
+    fn a_postdated_tgt_is_not_yet_valid() {
+        let mut postdated = listed("krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL", 300, false, 18);
+        postdated.ticket.invalid = true;
+        let mut read = cache(false);
+        read.read_tickets(std::slice::from_ref(&postdated), None);
+        assert_eq!(read.state, State::NotYetValid);
+        assert_eq!(
+            value(&read.fields(), "ticketGrantingTicket"),
+            Some("notYetValid")
+        );
+        assert_eq!(
+            read.missing_ticket_finding().and_then(|text| text.id),
+            Some("diagnose.finding.kerberos_tgt_not_yet_valid")
+        );
+        // A usable one comes first, though it ends sooner.
+        let current = listed("krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL", 200, false, 17);
+        read.read_tickets(&[postdated, current], None);
+        assert_eq!(read.state, State::Valid);
+        assert_eq!(read.tgt.and_then(|t| t.encryption), Some(17));
+
+        let mut service = listed("MSSQLSvc/sql:1433@EXAMPLE.LOCAL", 200, false, 18);
+        service.ticket.invalid = true;
+        let mut served = cache(false);
+        served.read_tickets(&[service], Some("MSSQLSvc/sql:1433"));
+        assert_eq!(
+            served.missing_ticket_finding().and_then(|text| text.id),
+            Some("diagnose.finding.kerberos_no_tgt")
         );
     }
 

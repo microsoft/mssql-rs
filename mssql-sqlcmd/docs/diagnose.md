@@ -355,16 +355,20 @@ interface the two share, finds the default credentials only by acquiring them,
 which can get tickets with a keytab. On Windows,
 the LSA gives the logon session's `logonType`, `logonPackage` and
 `logonAccount` (a label) and lists its tickets as `klist` does, without a
-privilege. `ticketGrantingTicket` is `valid`, `expired`, `absent`, `unreadable`
+privilege. `ticketGrantingTicket` is `valid`, `expired`, `notYetValid` (a
+postdated ticket not validated yet, flagged invalid), `absent`, `unreadable`
 (its read's own code follows the attempt's errors in the error chain),
 `unavailable` (no Kerberos library) or `notChecked` (no time left, or macOS),
 with `kerberosPrincipal` (a label), `tgtEndTime` and the ticket's encryption
-types; `serviceTicket` is `found` or `notFound` for the SPN, with its
-encryption types and key version (`serviceTicketKeyVersion`, off Windows).
-They are read for the SPN shown: when the diagnostic client's evidence login
-requests another SPN than the one sqlcmd's own driver check read them for
-(after a routing redirect, say), what that login read replaces them, with its
-records and limitations. `kerberosTicketCache`
+types; `serviceTicket` is `found` or `notFound` for the SPN, in its realm when
+it names one, with its encryption types and key version
+(`serviceTicketKeyVersion`, off Windows). A usable ticket is shown before one
+that has ended or is flagged invalid.
+They are read for the SPN shown: sqlcmd's own driver check shows one read, the
+diagnostic client's evidence login's when that login requested the SPN the
+check shows (after a routing redirect, say, another than the check's own read
+was for), else the check's own, each with its own records and limitations.
+`kerberosTicketCache`
 keeps its meaning: `found`, `notFound`, `unverified` when the cache could not
 be read, `notChecked`, and `notApplicable` on Windows. When the client's own
 security package failed at the login without a code that explains it, and the
