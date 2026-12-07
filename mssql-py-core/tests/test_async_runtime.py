@@ -31,7 +31,7 @@ def test_async_types_registered_on_module():
     "null",
     "not valid JSON",
     '["' + "\U0001f600" * 20_000 + '"]',
-])
+], ids=["object", "null", "invalid", "large-unicode"])
 def test_json_snapshot_attributes_are_read_only(text):
     assert mssql_py_core._ASYNC_JSON_SNAPSHOT_VERSION == 1
     snapshot = mssql_py_core._JsonSnapshot(text)
