@@ -215,10 +215,10 @@ independently to 15 seconds. `login_timeout(Some(0))` disables only the login
 deadline.
 
 The retry count applies both to transient login failures and to idle connection
-recovery. Use a finite count and a nonzero delay, especially if you disable the
-login deadline. A count must be in 0–255, and `0` disables both kinds of
-retries. The interval must be in 1–60 seconds. Invalid values fail before the
-driver accesses the network.
+recovery. A count must be in 0–255, and `0` disables both kinds of retries. The
+interval must be in 1–60 seconds. With the login deadline disabled, retry
+delays alone can reach the count times the interval. Invalid values fail
+before the driver accesses the network.
 
 ## Encryption / TLS
 
