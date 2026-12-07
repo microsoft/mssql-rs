@@ -719,7 +719,7 @@ fn rpc_parameter(
     // sp_describe_undeclared_parameters. The existing private path is specific
     // to Always Encrypted, so an unhinted Python None falls back to NVARCHAR(1).
     // TODO(performance): Benchmark representative scalar binding conversions.
-    let (value, status) = if let Ok(snapshot) = value.extract::<PyRef<'_, JsonSnapshot>>() {
+    let (value, status) = if let Ok(snapshot) = value.cast::<JsonSnapshot>() {
         if hint.is_some_and(|hint| !hint.supports_json_snapshot()) {
             return Err(PyTypeError::new_err(
                 "_JsonSnapshot requires no input hint or SQL_JSON (244) with zero size and scale",
@@ -727,7 +727,7 @@ fn rpc_parameter(
         }
         // Each request owns its bytes independently of the reusable Python carrier.
         (
-            SqlType::Json(Some(SqlJson::new(snapshot.text.as_bytes().to_vec()))),
+            SqlType::Json(Some(SqlJson::new(snapshot.get().text.as_bytes().to_vec()))),
             StatusFlags::NONE,
         )
     } else if let Ok(tvp) = value.extract::<PyRef<'_, PyTableValuedParameter>>() {

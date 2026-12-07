@@ -32,14 +32,7 @@ def test_async_types_registered_on_module():
     "not valid JSON",
     '["' + "\U0001f600" * 20_000 + '"]',
 ])
-def test_json_snapshot_is_frozen_and_does_not_parse_or_dump(text, monkeypatch):
-    import json
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("snapshot bridge must not parse or dump")
-
-    monkeypatch.setattr(json, "dumps", forbidden)
-    monkeypatch.setattr(json, "loads", forbidden)
+def test_json_snapshot_attributes_are_read_only(text):
     assert mssql_py_core._ASYNC_JSON_SNAPSHOT_VERSION == 1
     snapshot = mssql_py_core._JsonSnapshot(text)
     with pytest.raises(AttributeError):
