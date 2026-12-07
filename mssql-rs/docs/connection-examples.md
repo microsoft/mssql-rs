@@ -147,7 +147,7 @@ async fn example() -> mssql_rs::Result<()> {
 }
 ```
 
-### `authentication(AuthMethod::entra_token_factory(...))`
+### `authentication(AuthMethod::token_provider(...))`
 
 Use a challenge-time factory when the token audience must be validated before
 acquisition. The callback returns a JWT string; encoding and TDS-specific error
@@ -156,20 +156,19 @@ mapping stay inside `mssql-rs`.
 ```rust,no_run
 use async_trait::async_trait;
 use mssql_rs::{
-    AuthMethod, Client, Config, EntraIdTokenFactory, EntraTokenChallenge,
-    EntraTokenError,
+    AuthMethod, Client, Config, TokenChallenge, TokenProvider, TokenProviderError,
 };
 
 struct TokenFactory;
 
 #[async_trait]
-impl EntraIdTokenFactory for TokenFactory {
-    async fn create_token(
+impl TokenProvider for TokenFactory {
+    async fn acquire_token(
         &self,
-        challenge: EntraTokenChallenge,
-    ) -> Result<String, EntraTokenError> {
+        challenge: TokenChallenge,
+    ) -> Result<String, TokenProviderError> {
         if challenge.spn != "https://database.windows.net/" {
-            return Err(EntraTokenError::Rejected(format!(
+            return Err(TokenProviderError::Rejected(format!(
                 "unexpected audience: {}",
                 challenge.spn
             )));
@@ -177,18 +176,18 @@ impl EntraIdTokenFactory for TokenFactory {
 
         acquire_token(&challenge)
             .await
-            .map_err(|error| EntraTokenError::Transient(error.to_string()))
+            .map_err(|error| TokenProviderError::Transient(error.to_string()))
     }
 }
 
-async fn acquire_token(_: &EntraTokenChallenge) -> Result<String, std::io::Error> {
+async fn acquire_token(_: &TokenChallenge) -> Result<String, std::io::Error> {
     todo!()
 }
 
 async fn example() -> mssql_rs::Result<()> {
     let mut cfg = Config::new();
     cfg.host("myserver.database.windows.net")
-        .authentication(AuthMethod::entra_token_factory(TokenFactory));
+        .authentication(AuthMethod::token_provider(TokenFactory));
     Client::connect(&cfg).await?;
     Ok(())
 }

@@ -186,15 +186,15 @@ Requires the platform TLS dependencies and a working TCP stack.
 Requires the platform TLS dependencies. Supply the JWT yourself, typically via
 `azure_identity` or MSAL.
 
-### Challenge-time Entra authentication (`AuthMethod::entra_token_factory`)
+### Challenge-time token authentication (`AuthMethod::token_provider`)
 
-Implement `mssql_rs::EntraIdTokenFactory` with `#[async_trait::async_trait]`
-and pass your factory to `cfg.authentication(AuthMethod::entra_token_factory(factory))`.
-`Client::connect` calls `create_token` only after receiving a FedAuthInfo
+Implement `mssql_rs::TokenProvider` with `#[async_trait::async_trait]`
+and pass your provider to `cfg.authentication(AuthMethod::token_provider(provider))`.
+`Client::connect` calls `acquire_token` only after receiving a FedAuthInfo
 challenge, passing the server's SPN and STS URL plus the configured credential
 flow. Check the SPN against your expected audience, and validate the STS URL if
 your credential implementation uses it, before acquiring a token. Return a
-`EntraTokenError::Rejected` error to abort login without retrying or sending a
+`TokenProviderError::Rejected` error to abort login without retrying or sending a
 token. `Transient` errors are retried according to `connect_retry_count`, and
 `Cancelled` stops without retrying. Retries apply before a server redirect;
 after routing, a failure on the target endpoint is terminal. Return the JWT as

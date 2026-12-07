@@ -3,8 +3,8 @@
 
 use mssql_mock_tds::MockTdsServer;
 use mssql_rs::{
-    AuthMethod, Client, Config, EncryptionLevel, EntraAuthenticationMethod, EntraIdTokenFactory,
-    EntraTokenChallenge, EntraTokenError, Error,
+    AuthMethod, Client, Config, EncryptionLevel, Error, TokenAuthenticationMethod, TokenChallenge,
+    TokenProvider, TokenProviderError,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,9 +15,9 @@ const CHALLENGED_SPN: &str = "https://database.windows.net/";
 const FAKE_TOKEN: &str = "mock-fedauth-token";
 const REJECTED_SPN: &str = "unexpected FedAuth SPN";
 
-struct TestFactory {
+struct TestProvider {
     expected_spn: &'static str,
-    expected_auth_method: EntraAuthenticationMethod,
+    expected_auth_method: TokenAuthenticationMethod,
     call_count: Arc<AtomicUsize>,
     failure: Option<Failure>,
 }
@@ -29,11 +29,8 @@ enum Failure {
 }
 
 #[async_trait::async_trait]
-impl EntraIdTokenFactory for TestFactory {
-    async fn create_token(
-        &self,
-        challenge: EntraTokenChallenge,
-    ) -> Result<String, EntraTokenError> {
+impl TokenProvider for TestProvider {
+    async fn acquire_token(&self, challenge: TokenChallenge) -> Result<String, TokenProviderError> {
         self.call_count.fetch_add(1, Ordering::Relaxed);
         assert_eq!(challenge.spn, CHALLENGED_SPN);
         assert_eq!(
@@ -42,11 +39,11 @@ impl EntraIdTokenFactory for TestFactory {
         );
         assert_eq!(challenge.auth_method, self.expected_auth_method);
         if challenge.spn != self.expected_spn {
-            return Err(EntraTokenError::Rejected(REJECTED_SPN.to_string()));
+            return Err(TokenProviderError::Rejected(REJECTED_SPN.to_string()));
         }
         match self.failure {
-            Some(Failure::Cancelled) => Err(EntraTokenError::Cancelled),
-            Some(Failure::Transient) => Err(EntraTokenError::Transient(
+            Some(Failure::Cancelled) => Err(TokenProviderError::Cancelled),
+            Some(Failure::Transient) => Err(TokenProviderError::Transient(
                 "temporary identity outage".into(),
             )),
             None => Ok(FAKE_TOKEN.to_string()),
@@ -54,9 +51,9 @@ impl EntraIdTokenFactory for TestFactory {
     }
 }
 
-async fn connect_with_factory(
+async fn connect_with_provider(
     expected_spn: &'static str,
-    auth_method: EntraAuthenticationMethod,
+    auth_method: TokenAuthenticationMethod,
     failure: Option<Failure>,
     retry_count: u32,
     expected_connections: usize,
@@ -77,9 +74,9 @@ async fn connect_with_factory(
         .connect_retry_count(retry_count)
         .connect_retry_interval(0)
         .login_timeout(Some(5))
-        .authentication(AuthMethod::entra_token_factory_for(
+        .authentication(AuthMethod::token_provider_for(
             auth_method,
-            TestFactory {
+            TestProvider {
                 expected_spn,
                 expected_auth_method: auth_method,
                 call_count: Arc::clone(&call_count),
@@ -154,10 +151,10 @@ async fn connect_with_factory(
 }
 
 #[tokio::test]
-async fn factory_can_supply_token_for_expected_spn() {
-    let (calls, error) = connect_with_factory(
+async fn provider_can_supply_token_for_expected_spn() {
+    let (calls, error) = connect_with_provider(
         CHALLENGED_SPN,
-        EntraAuthenticationMethod::TokenCredential,
+        TokenAuthenticationMethod::Custom,
         None,
         0,
         1,
@@ -168,10 +165,10 @@ async fn factory_can_supply_token_for_expected_spn() {
 }
 
 #[tokio::test]
-async fn factory_can_reject_spn_without_sending_token() {
-    let (calls, error) = connect_with_factory(
+async fn provider_can_reject_spn_without_sending_token() {
+    let (calls, error) = connect_with_provider(
         "https://different-audience.invalid/",
-        EntraAuthenticationMethod::TokenCredential,
+        TokenAuthenticationMethod::Custom,
         None,
         0,
         1,
@@ -183,9 +180,9 @@ async fn factory_can_reject_spn_without_sending_token() {
 
 #[tokio::test]
 async fn transient_token_error_retries_the_login() {
-    let (calls, error) = connect_with_factory(
+    let (calls, error) = connect_with_provider(
         CHALLENGED_SPN,
-        EntraAuthenticationMethod::TokenCredential,
+        TokenAuthenticationMethod::Custom,
         Some(Failure::Transient),
         1,
         2,
@@ -201,10 +198,10 @@ async fn transient_token_error_retries_the_login() {
 }
 
 #[tokio::test]
-async fn factory_receives_the_configured_auth_method() {
-    let (calls, error) = connect_with_factory(
+async fn provider_receives_the_configured_auth_method() {
+    let (calls, error) = connect_with_provider(
         CHALLENGED_SPN,
-        EntraAuthenticationMethod::ManagedIdentity,
+        TokenAuthenticationMethod::ManagedIdentity,
         None,
         0,
         1,
@@ -216,9 +213,9 @@ async fn factory_receives_the_configured_auth_method() {
 
 #[tokio::test]
 async fn cancelled_token_acquisition_does_not_retry() {
-    let (calls, error) = connect_with_factory(
+    let (calls, error) = connect_with_provider(
         CHALLENGED_SPN,
-        EntraAuthenticationMethod::TokenCredential,
+        TokenAuthenticationMethod::Custom,
         Some(Failure::Cancelled),
         1,
         1,

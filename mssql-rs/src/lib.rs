@@ -108,8 +108,8 @@ pub use compat::{
     ColumnData, FromSqlOwned, IntoSql, Query, QueryItem, QueryStream, ResultMetadata,
 };
 pub use config::{
-    AuthMethod, Config, EncryptionLevel, EntraAuthenticationMethod, EntraIdTokenFactory,
-    EntraTokenChallenge, EntraTokenError, Transport,
+    AuthMethod, Config, EncryptionLevel, TokenAuthenticationMethod, TokenChallenge, TokenProvider,
+    TokenProviderError, Transport,
 };
 pub use error::{Error, Result};
 pub use pool::{Pool, PooledConnection, RecyclingMethod, TdsManager};
