@@ -2239,7 +2239,10 @@ def test_miri_is_limited_to_windows_and_linux_x64_pr_jobs():
         assert "--component miri,rust-src" in command
         assert f"cargo +$(miriToolchain) miri setup --target {target}" in command
         assert "cargo +$(miriToolchain) miri nextest run" in command
-        assert command.count("$(miriToolchain)") == 3
+        fetch = "cargo +$(miriToolchain) fetch --locked"
+        assert fetch in command
+        assert command.index(fetch) < command.index("cargo +$(miriToolchain) miri nextest run")
+        assert command.count("$(miriToolchain)") == 4
         assert "nightly-" not in command
         assert f"--target {target}" in command
         for argument in (
@@ -2248,7 +2251,7 @@ def test_miri_is_limited_to_windows_and_linux_x64_pr_jobs():
         ):
             assert argument in command
         if shell == "pwsh":
-            assert command.count("if ($LASTEXITCODE -ne 0) { throw ") == 3
+            assert command.count("if ($LASTEXITCODE -ne 0) { throw ") == 4
             assert run["env"]["MIRIFLAGS"] == "-Zmiri-seed=0"
         else:
             assert command.count("set -euo pipefail") == 2
