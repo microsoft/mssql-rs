@@ -19,8 +19,9 @@
 //!   themselves ([`read_inline`]), keeping their own payloads in the read buffer,
 //!   and the task reads only for waiting readers, so on Windows SQL Server's sends
 //!   do not each wake a parked thread,
-//! - Inline writes: a sender waiting for its frame's write, and a reader's `ACK`,
-//!   are written on its own thread when nothing else writes ([`write_inline`]).
+//! - Inline writes: a request's `EOM` packet and the first packets of a message,
+//!   and a reader's `ACK`, are written on the sender's thread when nothing else
+//!   writes ([`write_inline`]).
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -415,9 +416,11 @@ pub(crate) enum InlineWrite {
 }
 
 /// Writes one `DATA` frame of `entry` on the sender's thread, as a connection
-/// without MARS does, instead of handing it to the driver task. For a sender
-/// that waits for the write: one with more to send gains by leaving the write to
-/// the task meanwhile. Only from an idle writer with nothing queued for the task,
+/// without MARS does, instead of handing it to the driver task. The transport
+/// asks for it for a request's `EOM` packet and the first packets of a message;
+/// a long message's later packets gain by leaving the write to the task while
+/// the sender prepares the next. Only from an idle writer with nothing queued for
+/// the task,
 /// while the task does not want the stream, and when nothing of the session is
 /// queued before it, so its frames reach the wire in the order sent: a queued
 /// `DATA` holds a send reservation until the task stamps it, a queued `FIN`
@@ -2146,9 +2149,9 @@ mod tests {
         assert_eq!(&frame[SMP_HEADER_SIZE..], b"request");
     }
 
-    /// A packet with more of its message to follow is left to the driver task even
-    /// when the writer is idle: the sender builds the next packet meanwhile, which
-    /// an inline write would make wait for the encryption and send.
+    /// A packet its sender does not ask to write inline is left to the driver task
+    /// even when the writer is idle: a long message's sender builds the next packet
+    /// meanwhile, which an inline write would make wait for the encryption and send.
     #[tokio::test]
     async fn a_packet_with_more_to_follow_is_left_to_the_driver_task() {
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
@@ -2157,7 +2160,7 @@ mod tests {
         let _ = read_smp_frame(&mut server_io).await; // SYN
 
         let sent = session
-            .send_data_with_hook(b"more", None, None, false, || {})
+            .send_data_with_hook(b"more", None, None, false, false, || {})
             .now_or_never();
         assert!(matches!(sent, Some(Ok(()))), "{sent:?}");
         assert!(mux.shared.has_queued_cmds(), "queued, not written");
@@ -2200,7 +2203,7 @@ mod tests {
         let _ = read_smp_frame(&mut server_io).await; // SYN 0
         let _ = read_smp_frame(&mut server_io).await; // SYN 1
         let first = queued
-            .send_data_with_hook(b"queued", None, None, false, || {})
+            .send_data_with_hook(b"queued", None, None, false, false, || {})
             .now_or_never();
         assert!(matches!(first, Some(Ok(()))), "queued without waiting");
 
@@ -2276,6 +2279,48 @@ mod tests {
         let (hdr, body) = read_smp_frame(&mut server_io).await;
         assert_eq!(hdr, SmpHeader::data(0, payload.len(), 1, 4).unwrap());
         assert_eq!(body, payload);
+        assert!(!violation.load(Ordering::SeqCst));
+    }
+
+    /// A frame written inline for a sender that does not wait for the write,
+    /// which the stream takes only in part, is left to the driver task: the send
+    /// returns at once, and the task finishes the frame from the same bytes before
+    /// the session's next frame.
+    #[tokio::test]
+    async fn an_unawaited_inline_write_taken_in_part_returns_and_is_finished_by_the_driver() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let violation = Arc::new(AtomicBool::new(false));
+        let mock = StrictSchannelMockStream {
+            inner: client_io,
+            max_chunk: 7,
+            pending_every: 3,
+            write_calls: 0,
+            write_in_progress: false,
+            flush_during_pending_write: Arc::clone(&violation),
+        };
+        let mux = SmpMultiplexer::start(Box::new(mock), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+        let sent = session
+            .send_data_with_hook(payload, None, None, false, true, || {})
+            .now_or_never();
+        assert!(matches!(sent, Some(Ok(()))), "{sent:?}");
+        let cell = mux.read_cell().unwrap();
+        let cursor = match &cell.io.lock().unwrap().write {
+            WriteState::Writing { cursor, .. } => *cursor,
+            _ => panic!("the write is not left to the task mid-frame"),
+        };
+        assert_eq!(cursor, 7);
+        drop(cell);
+
+        session.send_data(b"next", None, None).await.unwrap();
+        let (hdr, body) = read_smp_frame(&mut server_io).await;
+        assert_eq!(hdr, SmpHeader::data(0, payload.len(), 1, 4).unwrap());
+        assert_eq!(body, payload);
+        let (hdr, body) = read_smp_frame(&mut server_io).await;
+        assert_eq!((hdr.seqnum, body.as_slice()), (2, &b"next"[..]));
         assert!(!violation.load(Ordering::SeqCst));
     }
 

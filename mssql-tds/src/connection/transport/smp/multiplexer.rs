@@ -854,23 +854,25 @@ impl SmpSession {
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        self.send_data_with_hook(payload, deadline, cancel, true, || {})
+        self.send_data_with_hook(payload, deadline, cancel, true, true, || {})
             .await
     }
 
     /// Enqueues one SMP `DATA` packet after reserving send-window credit, and
     /// invokes `on_enqueued` immediately after the packet is committed to
     /// `SmpDriver` (conservative dispatch boundary for `RESETCONNECTION`
-    /// verification). With `await_write` it then awaits the physical wire flush
-    /// (`MC-SMP 3.1.4.3`, `3.1.5.2.1`); without, it returns once the
-    /// frame is committed; a failed write then fails the whole transport, which
-    /// every later send and read reports.
+    /// verification). With `inline`, it is written on this thread instead when
+    /// nothing else writes ([`write_inline`]). With `await_write` it then awaits
+    /// the physical wire flush (`MC-SMP 3.1.4.3`, `3.1.5.2.1`); without, it
+    /// returns once the frame is committed; a failed write then fails the whole
+    /// transport, which every later send and read reports.
     pub(crate) async fn send_data_with_hook(
         &self,
         payload: &[u8],
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
         await_write: bool,
+        inline: bool,
         mut on_enqueued: impl FnMut(),
     ) -> TdsResult<()> {
         // Phase 1: wait for send credit and atomically enqueue under entry.core lock.
@@ -888,14 +890,13 @@ impl SmpSession {
                 )));
             }
 
-            // Written on this thread when nothing else writes, if it waits for the
-            // write anyway ([`write_inline`]).
-            if await_write {
+            // Written on this thread when nothing else writes ([`write_inline`]).
+            if inline {
                 match self.mux.write_inline(&self.entry, payload, deadline) {
                     InlineWrite::Written => {
                         on_enqueued();
                         // As for a queued frame found written, cancellation wins.
-                        if cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
+                        if await_write && cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
                             return Err(Error::OperationCancelledError(
                                 "SMP send cancelled while flushing frame".to_string(),
                             ));
@@ -904,6 +905,9 @@ impl SmpSession {
                     }
                     InlineWrite::HandedOver(done_rx) => {
                         on_enqueued();
+                        if !await_write {
+                            return Ok(());
+                        }
                         break Some(done_rx);
                     }
                     InlineWrite::NotNow => {}

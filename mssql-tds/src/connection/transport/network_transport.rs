@@ -1442,7 +1442,7 @@ async fn send_attention_packet(sender: AttentionSender, deadline: Instant) -> Td
         }
         AttentionSender::Smp(session) => {
             session
-                .send_data_with_hook(&packet, Some(deadline), None, true, || {
+                .send_data_with_hook(&packet, Some(deadline), None, true, true, || {
                     session.set_attention_outstanding(true);
                 })
                 .await
@@ -1578,7 +1578,19 @@ struct SmpRequestFacts {
     partial_type: u8,
     /// PacketID for that message's next packet (MS-TDS 2.2.3.1.5).
     partial_next_id: u8,
+    /// Packets of that message sent so far.
+    sent_packets: u32,
 }
+
+/// The packets at the start of a message that are written on the sender's thread
+/// when the multiplexer's writer is idle, as without MARS; its EOM packet is too
+/// ([`SmpSession::send_data_with_hook`]). They fit the session's initial send
+/// credit (`MC-SMP 3.1.3.1`), so handing them to the driver task only adds thread
+/// handoffs: on Windows, a completion-port post per packet and a second wake of
+/// the sender for each 16 KiB statement. Later packets of a long message go to the
+/// task, so its sender prepares the next one meanwhile: all written inline, a
+/// streamed 1 MiB `nvarchar` insert lost its 4-7% gain over MARS off.
+const SMP_INLINE_PACKETS: u32 = crate::connection::transport::smp::INITIAL_SMP_WINDOW;
 
 /// How an `[MC-SMP]` session that a request used is settled before it is cached
 /// again, decided from transport facts alone, so it also works once the parser
@@ -1788,6 +1800,7 @@ impl NetworkWriter for NetworkTransport {
                 // for the wire; a failed earlier write kills the transport, which this
                 // EOM send or the next read reports.
                 let is_eom = data.len() >= 2 && data[1] & PacketStatusFlags::Eom as u8 != 0;
+                let inline = is_eom || self.smp_request.sent_packets < SMP_INLINE_PACKETS;
                 let is_ignored = data.len() >= 2 && data[1] & PacketStatusFlags::Ignore as u8 != 0;
                 let packet_type = data.first().copied().unwrap_or_default();
                 let packet_id = data.get(6).copied().unwrap_or_default();
@@ -1803,7 +1816,7 @@ impl NetworkWriter for NetworkTransport {
                 let response_owed = &mut self.smp_response_owed;
                 let request = &mut self.smp_request;
                 let res = session
-                    .send_data_with_hook(data, None, None, is_eom, || {
+                    .send_data_with_hook(data, None, None, is_eom, inline, || {
                         *committed = true;
                         if !*mid_message {
                             request.response_done = false;
@@ -1814,9 +1827,11 @@ impl NetworkWriter for NetworkTransport {
                             // a DONE_ERROR (MS-TDS 2.2.1.7).
                             *response_owed = true;
                             request.withdrawal_owed = is_ignored;
+                            request.sent_packets = 0;
                         } else {
                             request.partial_type = packet_type;
                             request.partial_next_id = packet_id.wrapping_add(1);
+                            request.sent_packets = request.sent_packets.saturating_add(1);
                         }
                         if packet_type == PacketType::BulkLoad as u8 {
                             request.awaiting_bulk_load = false;
@@ -6526,7 +6541,7 @@ pub(crate) mod tests {
         // Larger than the pipe, which the peer no longer drains.
         let payload = vec![0xAB; 16 * SMP_HEADER_SIZE];
         sibling
-            .send_data_with_hook(&payload, None, None, false, || {})
+            .send_data_with_hook(&payload, None, None, false, false, || {})
             .await
             .unwrap();
         let template = SmpTransportTemplate {
@@ -6955,6 +6970,56 @@ pub(crate) mod tests {
         assert!(!transport.smp_response_owed());
         transport.tds_read_buffer.consume_bytes(13).unwrap();
         assert!(transport.is_smp_clean());
+    }
+
+    /// A message's first `SMP_INLINE_PACKETS` packets and its EOM packet are
+    /// written on the sender's thread while the writer is idle, on the wire before
+    /// the driver task runs; a long message's later packets go to the task, and
+    /// the next message counts from its start again.
+    #[tokio::test]
+    async fn a_smp_message_writes_its_first_packets_and_its_eom_inline() {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpHeader};
+        use futures::FutureExt;
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        // Credit for every packet below, so none waits for it.
+        write_smp_frame(&mut server, SmpHeader::ack(0, 0, 100), &[]).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let messages: [&[bool]; 2] = [&[false, false, false, false, false, true], &[false, true]];
+        let mut inline = Vec::new();
+        let mut seqnum = 0u32;
+        for (response_seqnum, eoms) in (1..).zip(messages) {
+            for &eom in eoms {
+                seqnum += 1;
+                let packet = tabular_packet(&[seqnum as u8], eom);
+                let sent = transport.send(&packet).now_or_never();
+                assert!(matches!(sent, Some(Ok(()))), "packet {seqnum}: {sent:?}");
+                let mut frame = vec![0u8; SMP_HEADER_SIZE + packet.len()];
+                let on_wire = server.read_exact(&mut frame).now_or_never().is_some();
+                if !on_wire {
+                    server.read_exact(&mut frame).await.unwrap();
+                }
+                inline.push(on_wire);
+                let header =
+                    SmpHeader::decode(frame[..SMP_HEADER_SIZE].try_into().unwrap()).unwrap();
+                assert_eq!(header.seqnum, seqnum);
+                assert_eq!(&frame[SMP_HEADER_SIZE..], &packet[..]);
+            }
+            // The response's final packet, read so the session takes the next message.
+            let response = tabular_packet(&done_token(0), true);
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, response.len(), response_seqnum, 100).unwrap(),
+                &response,
+            )
+            .await;
+            transport.tds_read_buffer.reset_to_length(0);
+            while !transport.try_read_tds_packet().unwrap() {
+                tokio::task::yield_now().await;
+            }
+            assert!(!transport.smp_response_owed());
+        }
+        assert_eq!(inline, [true, true, true, true, false, true, true, true]);
     }
 
     /// A DONE-family token of the given type and status (MS-TDS 2.2.7.6).
