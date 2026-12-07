@@ -25,12 +25,14 @@
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io::ErrorKind;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use tokio::io::ReadBuf;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, Sleep};
 use tracing::{debug, trace, warn};
@@ -78,6 +80,10 @@ pub(crate) struct SmpIo {
     stream: Box<dyn Stream>,
     /// Inbound bytes read from the stream but not yet dispatched as frames.
     rx: BytesMut,
+    /// Addresses of the part of `rx`'s allocation that a read has initialized,
+    /// passed to the next read as initialized ([`poll_read_rx`]) until a
+    /// reservation that may allocate ([`reserve_rx`]).
+    rx_initialized: Option<Range<usize>>,
     /// A failure a session reader or writer found, for the driver task to publish.
     fatal: Option<FatalSmpError>,
     /// The transport failed or is shutting down: nobody reads the stream again.
@@ -105,6 +111,7 @@ impl SmpReadCell {
             io: Mutex::new(SmpIo {
                 stream,
                 rx: BytesMut::with_capacity(SMP_READ_CHUNK_SIZE),
+                rx_initialized: None,
                 fatal: None,
                 stopped: false,
                 write: WriteState::Idle,
@@ -305,8 +312,8 @@ fn read_held(
         if *budget == 0 {
             return InlineRead::Budget;
         }
-        io.rx.reserve(needed.max(SMP_READ_CHUNK_SIZE));
-        match tokio_util::io::poll_read_buf(Pin::new(&mut *io.stream), &mut cx, &mut io.rx) {
+        reserve_rx(io, needed);
+        match poll_read_rx(io, &mut cx) {
             Poll::Ready(Ok(0)) => {
                 io.fatal = Some(closed_while_reading(&io.rx));
                 return InlineRead::Stopped;
@@ -338,6 +345,62 @@ fn read_would_block(shared: &SmpShared, epoch: u64) -> bool {
         shared.note_caught_up(epoch);
     }
     found_empty
+}
+
+/// Makes room in `rx` for the next read: `needed` bytes and at least
+/// `SMP_READ_CHUNK_SIZE`. Room found in its allocation keeps what earlier reads
+/// initialized there ([`poll_read_rx`]); a reservation that may allocate forgets
+/// it first, since a reallocation may return memory spanning the old addresses
+/// without their contents.
+fn reserve_rx(io: &mut SmpIo, needed: usize) {
+    let additional = needed.max(SMP_READ_CHUNK_SIZE);
+    if !io.rx.try_reclaim(additional) {
+        io.rx_initialized = None;
+        io.rx.reserve(additional);
+    }
+}
+
+/// Reads from the stream into `rx`'s spare capacity, as
+/// `tokio_util::io::poll_read_buf` does, but passes the part of it that an
+/// earlier read already initialized as initialized. `tokio-native-tls` (Linux,
+/// and macOS outside Strict encryption) reads through OpenSSL's or Secure
+/// Transport's `&mut [u8]` API, so it zeroes every byte of the buffer it is not
+/// told is initialized (`ReadBuf::initialize_unfilled`) before each read: each
+/// read would otherwise zero `SMP_READ_CHUNK_SIZE` bytes that the previous read
+/// had zeroed, which a connection without MARS, reading into an initialized
+/// buffer, never does.
+fn poll_read_rx(io: &mut SmpIo, cx: &mut Context<'_>) -> Poll<std::io::Result<usize>> {
+    let spare = io.rx.spare_capacity_mut();
+    let range = spare.as_ptr_range();
+    let region = range.start as usize..range.end as usize;
+    let mut buf = ReadBuf::uninit(spare);
+    match &io.rx_initialized {
+        Some(known) if known.start <= region.start && region.end <= known.end => {
+            // SAFETY: a read initialized every byte of `known` in the allocation
+            // `rx` still has: `reserve_rx` forgets `known` before any reservation
+            // that may allocate, and the ones that keep it (`try_reclaim`) stay in
+            // the allocation and copy only initialized bytes within it. Initialized
+            // bytes stay initialized, and `region` lies inside `known`.
+            unsafe { buf.assume_init(region.len()) };
+        }
+        _ => io.rx_initialized = None,
+    }
+    let filled = buf.filled().as_ptr();
+    let polled = Pin::new(&mut *io.stream).poll_read(cx, &mut buf);
+    assert_eq!(
+        filled,
+        buf.filled().as_ptr(),
+        "the stream replaced the read buffer"
+    );
+    // A TLS stream initializes the whole buffer even when the read would block.
+    if io.rx_initialized.is_none() && buf.initialized().len() == region.len() {
+        io.rx_initialized = Some(region);
+    }
+    let read = buf.filled().len();
+    ready!(polled)?;
+    // SAFETY: the stream filled the first `read` bytes of the spare capacity.
+    unsafe { io.rx.advance_mut(read) };
+    Poll::Ready(Ok(read))
 }
 
 /// How a sender's own write of a `DATA` frame went ([`write_inline`]).
@@ -1262,8 +1325,8 @@ impl SmpDriver {
             }
 
             // `needed` is bounded by MAX_SMP_FRAME_LENGTH once a header validated.
-            io.rx.reserve(needed.max(SMP_READ_CHUNK_SIZE));
-            match tokio_util::io::poll_read_buf(Pin::new(&mut *io.stream), cx, &mut io.rx) {
+            reserve_rx(io, needed);
+            match poll_read_rx(io, cx) {
                 Poll::Ready(Ok(0)) => {
                     self.fail_and_abort(closed_while_reading(&io.rx));
                     return LoopStep::Done;
@@ -2597,6 +2660,209 @@ mod tests {
     impl Stream for ChunkedReads {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
+    }
+
+    /// Delegates to a duplex stream, recording for each read how many bytes of
+    /// the buffer it was passed as initialized and how big the buffer was. With
+    /// `zeroes`, it first zeroes the rest (`ReadBuf::initialize_unfilled`), as
+    /// `tokio-native-tls` does to read through OpenSSL; without, it initializes
+    /// only what it fills, as a socket does.
+    struct InitReads {
+        inner: DuplexStream,
+        zeroes: bool,
+        reads: ReadLog,
+    }
+
+    type ReadLog = Arc<Mutex<Vec<(usize, usize)>>>;
+
+    impl AsyncRead for InitReads {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let seen = (buf.initialized().len(), buf.capacity());
+            self.reads.lock().unwrap().push(seen);
+            if !self.zeroes {
+                return Pin::new(&mut self.inner).poll_read(cx, buf);
+            }
+            let (polled, read) = {
+                let mut unfilled = ReadBuf::new(buf.initialize_unfilled());
+                let polled = Pin::new(&mut self.inner).poll_read(cx, &mut unfilled);
+                (polled, unfilled.filled().len())
+            };
+            if let Poll::Ready(Ok(())) = polled {
+                buf.advance(read);
+            }
+            polled
+        }
+    }
+
+    impl AsyncWrite for InitReads {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    impl Stream for InitReads {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+    }
+
+    fn init_reads_mux(zeroes: bool) -> (Arc<SmpMultiplexer>, DuplexStream, ReadLog) {
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let reads = ReadLog::default();
+        let stream = InitReads {
+            inner: client_io,
+            zeroes,
+            reads: Arc::clone(&reads),
+        };
+        (
+            SmpMultiplexer::start(Box::new(stream), 64),
+            server_io,
+            reads,
+        )
+    }
+
+    /// Bytes a zeroing stream zeroed at each read.
+    fn zeroed(reads: &ReadLog) -> Vec<usize> {
+        let reads = reads.lock().unwrap();
+        reads
+            .iter()
+            .map(|&(initialized, capacity)| capacity - initialized)
+            .collect()
+    }
+
+    fn data_frame(seq: u32, fill: u8) -> Vec<u8> {
+        let mut header = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(0, 100, seq, 4).unwrap().encode(&mut header);
+        let mut frame = header.to_vec();
+        frame.resize(SMP_HEADER_SIZE + 100, fill);
+        frame
+    }
+
+    /// The driver task's reads and a session reader's own both pass on the
+    /// capacity an earlier read zeroed, so a stream that zeroes what it is not
+    /// told is initialized zeroes the read buffer once, not on every read.
+    #[tokio::test]
+    async fn a_tls_stream_zeroes_the_read_buffer_once() {
+        let (mux, mut server_io, reads) = init_reads_mux(true);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        for seq in 1..=16u32 {
+            // The driver task reads while no response streams, the reader after.
+            session.set_streaming(seq > 8);
+            server_io
+                .write_all(&data_frame(seq, seq as u8))
+                .await
+                .unwrap();
+            assert_eq!(
+                session.recv_data().await.unwrap().unwrap().as_ref(),
+                &[seq as u8; 100]
+            );
+        }
+
+        let zeroed = zeroed(&reads);
+        assert!(
+            zeroed.len() >= 16,
+            "one read per frame at least: {zeroed:?}"
+        );
+        assert_eq!(
+            zeroed.iter().filter(|&&bytes| bytes > 0).count(),
+            1,
+            "{zeroed:?}"
+        );
+        assert_eq!(zeroed.iter().sum::<usize>(), SMP_READ_CHUNK_SIZE);
+    }
+
+    /// What a read zeroed is trusted only in the allocation it was read into: a
+    /// payload its reader still holds pins the read buffer, so the next read goes
+    /// into a new allocation, which is zeroed in full.
+    #[tokio::test]
+    async fn a_new_read_buffer_allocation_is_zeroed_again() {
+        let (mux, mut server_io, reads) = init_reads_mux(true);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        session.set_streaming(true);
+        server_io.write_all(&data_frame(1, b'a')).await.unwrap();
+        let held = session.recv_data().await.unwrap().unwrap();
+        let before = reads.lock().unwrap().len();
+
+        server_io.write_all(&data_frame(2, b'b')).await.unwrap();
+        assert_eq!(
+            session.recv_data().await.unwrap().unwrap().as_ref(),
+            &[b'b'; 100]
+        );
+
+        assert_eq!(held.as_ref(), &[b'a'; 100]);
+        let zeroed = zeroed(&reads);
+        assert_eq!(
+            zeroed.get(before),
+            Some(&SMP_READ_CHUNK_SIZE),
+            "the first read into the new allocation: {zeroed:?}"
+        );
+        assert_eq!(zeroed[before + 1..].iter().sum::<usize>(), 0, "{zeroed:?}");
+    }
+
+    /// A stream that initializes only what it fills, as a socket does, leaves the
+    /// rest of the read buffer uninitialized, so no read is told more of it is
+    /// initialized.
+    #[tokio::test]
+    async fn a_stream_initializing_only_what_it_fills_is_not_told_more() {
+        let (mux, mut server_io, reads) = init_reads_mux(false);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        for seq in 1..=8u32 {
+            session.set_streaming(seq > 4);
+            server_io
+                .write_all(&data_frame(seq, seq as u8))
+                .await
+                .unwrap();
+            assert_eq!(
+                session.recv_data().await.unwrap().unwrap().as_ref(),
+                &[seq as u8; 100]
+            );
+        }
+
+        let reads = reads.lock().unwrap();
+        assert!(reads.len() >= 8, "{reads:?}");
+        assert!(
+            reads.iter().all(|&(initialized, _)| initialized == 0),
+            "{reads:?}"
+        );
+    }
+
+    /// What reads initialized survives only room found in the read buffer's
+    /// allocation: a reservation that may allocate forgets it first, since a
+    /// reallocation may return memory spanning the old addresses uninitialized.
+    #[test]
+    fn a_reservation_that_may_allocate_forgets_what_reads_initialized() {
+        let (client_io, _server_io) = tokio::io::duplex(64);
+        let cell = SmpReadCell::new(Box::new(client_io));
+        let mut io = cell.io.lock().unwrap();
+        let spare = io.rx.spare_capacity_mut().as_ptr_range();
+        let whole = spare.start as usize..spare.end as usize;
+        io.rx_initialized = Some(whole.clone());
+
+        reserve_rx(&mut io, 1);
+        assert_eq!(io.rx_initialized, Some(whole), "room within the allocation");
+
+        // A partial frame stays at the front, so only a larger allocation holds
+        // more than the whole buffer.
+        io.rx.extend_from_slice(&[0; 100]);
+        reserve_rx(&mut io, SMP_READ_CHUNK_SIZE + 1);
+        assert_eq!(io.rx_initialized, None);
+        assert!(io.rx.capacity() > 100 + SMP_READ_CHUNK_SIZE);
     }
 
     fn chunked_mux(
