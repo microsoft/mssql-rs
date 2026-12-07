@@ -223,6 +223,9 @@ pub enum Transport {
     SharedMemory,
 }
 
+const MAX_CONNECT_RETRY_COUNT: u32 = 255;
+const MAX_CONNECT_RETRY_INTERVAL_SECS: u32 = 60;
+
 /// Authentication method for SQL Server connections.
 ///
 /// # Variants
@@ -445,17 +448,44 @@ impl Config {
     /// Set the number of retries after a transient connection failure and the
     /// number of reconnection attempts after an idle connection failure.
     ///
-    /// `0` disables both login retries and idle connection recovery.
-    /// Login retries are subject to the login deadline.
+    /// Valid values are `0..=255`. `0` disables both login retries and idle
+    /// connection recovery. Login retries are subject to the login deadline.
+    /// Invalid values are rejected by [`Client::connect`](crate::Client::connect).
     pub fn connect_retry_count(&mut self, count: u32) -> &mut Self {
         self.connect_retry_count = Some(count);
         self
     }
 
     /// Set the delay between connection retries, in seconds.
+    ///
+    /// Valid values are `1..=60`. Invalid values are rejected by
+    /// [`Client::connect`](crate::Client::connect).
     pub fn connect_retry_interval(&mut self, seconds: u32) -> &mut Self {
         self.connect_retry_interval = Some(seconds);
         self
+    }
+
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        if let Some(count) = self.connect_retry_count
+            && count > MAX_CONNECT_RETRY_COUNT
+        {
+            return Err(TdsError::UsageError(format!(
+                "connect retry count must be between 0 and {MAX_CONNECT_RETRY_COUNT}"
+            ))
+            .into());
+        }
+
+        if let Some(interval) = self.connect_retry_interval
+            && !(1..=MAX_CONNECT_RETRY_INTERVAL_SECS).contains(&interval)
+        {
+            return Err(TdsError::UsageError(format!(
+                "connect retry interval must be between 1 and \
+                 {MAX_CONNECT_RETRY_INTERVAL_SECS} seconds"
+            ))
+            .into());
+        }
+
+        Ok(())
     }
 
     /// Trust the server's TLS certificate without validation.
@@ -857,6 +887,29 @@ mod tests {
         cfg.login_timeout(Some(60)).connect_timeout(0);
         let ctx = cfg.to_client_context();
         assert_eq!((ctx.connect_timeout, ctx.login_timeout), (15, Some(60)));
+    }
+
+    #[test]
+    fn connection_retry_settings_validate_ranges() {
+        let mut cfg = Config::new();
+        cfg.connect_retry_count(MAX_CONNECT_RETRY_COUNT)
+            .connect_retry_interval(MAX_CONNECT_RETRY_INTERVAL_SECS);
+        cfg.validate().expect("upper bounds should be valid");
+
+        cfg.connect_retry_count(MAX_CONNECT_RETRY_COUNT + 1);
+        assert!(matches!(
+            cfg.validate(),
+            Err(crate::Error::Tds(TdsError::UsageError(_)))
+        ));
+
+        cfg.connect_retry_count(0).connect_retry_interval(0);
+        assert!(matches!(
+            cfg.validate(),
+            Err(crate::Error::Tds(TdsError::UsageError(_)))
+        ));
+
+        cfg.connect_retry_interval(1);
+        cfg.validate().expect("lower bounds should be valid");
     }
 
     #[test]

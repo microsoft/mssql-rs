@@ -211,9 +211,10 @@ instance discovery or LocalDB startup. Both timeouts default to 15 seconds.
 `connect_timeout(0)` restores the
 per-attempt default without changing the login deadline. `login_timeout(None)`
 restores the default login deadline; `login_timeout(Some(0))` disables only
-that deadline. `connect_retry_interval` sets the delay in seconds between
-retries. `connect_retry_count` controls both initial login retries and recovery
-after an idle connection failure; setting it to `0` disables both.
+that deadline. `connect_retry_interval` sets a delay of 1–60 seconds between
+retries. `connect_retry_count` accepts 0–255 and controls both initial login
+retries and recovery after an idle connection failure; setting it to `0`
+disables both. Invalid retry values fail before network access begins.
 
 ### Integrated authentication (`AuthMethod::Integrated`) — Linux / macOS
 

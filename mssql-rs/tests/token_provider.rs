@@ -72,7 +72,7 @@ async fn connect_with_provider(
         .port(addr.port())
         .encryption(EncryptionLevel::Off)
         .connect_retry_count(retry_count)
-        .connect_retry_interval(0)
+        .connect_retry_interval(1)
         .login_timeout(Some(5))
         .authentication(AuthMethod::token_provider_for(
             auth_method,
@@ -227,5 +227,21 @@ async fn cancelled_token_acquisition_does_not_retry() {
         Some(Error::Tds(
             mssql_tds::error::Error::TokenAcquisitionCancelled
         ))
+    ));
+}
+
+#[tokio::test]
+async fn invalid_retry_interval_fails_before_connecting() {
+    let mut cfg = Config::new();
+    cfg.host("invalid.invalid").connect_retry_interval(0);
+
+    let error = Client::connect(&cfg)
+        .await
+        .err()
+        .expect("invalid retry interval must be rejected before a network connection is attempted");
+    assert!(matches!(
+        error,
+        Error::Tds(mssql_tds::error::Error::UsageError(ref message))
+            if message.contains("connect retry interval")
     ));
 }
