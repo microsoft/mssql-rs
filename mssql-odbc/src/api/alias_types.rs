@@ -311,7 +311,10 @@ mod tests {
     use crate::api::txn::release_dbc_client;
     use crate::handles::handle_from_raw;
     use crate::handles::stmt::STMT_STATE_EXEC_CONTEXT;
-    use crate::test_support::{TestHandles, connect_mock_server, mars_dbc_awaiting_env_resync};
+    use crate::test_support::{
+        MockServer, TestHandles, connect_mock_server, connect_to_mock_with,
+        mars_dbc_awaiting_env_resync,
+    };
 
     /// `ALIAS_TYPE_QUERY`'s result: one `(usertype, name)` row per alias type.
     fn lookup_response(alias_types: &[(i16, &str)]) -> QueryResponse {
@@ -678,6 +681,109 @@ mod tests {
         let state = dbc.inner.lock().unwrap();
         assert_eq!(state.alias_types, None);
         assert!(state.wire.client().is_some());
+    }
+
+    /// Delays `ALIAS_TYPE_QUERY` itself on a MARS connection, so the lookup
+    /// times out after sending it: it settles its session with an acknowledged
+    /// `ATTENTION`, keeps the connection, and the next lookup on it returns the
+    /// server's new answer rather than a cached one.
+    #[test]
+    fn mars_lookup_timeout_acknowledges_attention_and_reuses_the_connection() {
+        const SQL_BATCH: u8 = 0x01;
+        const ATTENTION: u8 = 0x06;
+        let server = MockServer::start();
+        server.register_query(
+            ALIAS_TYPE_QUERY,
+            lookup_response(&[(257, "phone_number")]).with_delay(Duration::from_secs(8)),
+        );
+        let h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let dbc = dbc(&h);
+        dbc.set_connection_timeout(1);
+        describe_columns(&h, &[257]);
+
+        let started = Instant::now();
+        assert_eq!(type_name(&h, 1, SQL_DESC_TYPE_NAME), "int");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the lookup is bounded by the connection timeout: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(server.connection_count(), 1);
+        {
+            let state = dbc.inner.lock().unwrap();
+            assert_eq!(state.alias_types, None);
+            assert!(state.wire.owner().is_none());
+            assert_eq!(
+                state.wire.client().unwrap().active_mars_request_count(),
+                0,
+                "the timed-out lookup settles with an acknowledged ATTENTION before returning"
+            );
+        }
+        let smp = server.smp_details();
+        assert_eq!(smp.len(), 1);
+        let packets = &smp[0].tds_packets;
+        let batches: Vec<usize> = packets
+            .iter()
+            .enumerate()
+            .filter_map(|(at, pkt)| (pkt.packet_type == SQL_BATCH).then_some(at))
+            .collect();
+        let attentions: Vec<usize> = packets
+            .iter()
+            .enumerate()
+            .filter_map(|(at, pkt)| (pkt.packet_type == ATTENTION).then_some(at))
+            .collect();
+        assert_eq!(batches.len(), 1, "only the lookup was sent: {packets:?}");
+        assert_eq!(attentions.len(), 1, "one ATTENTION: {packets:?}");
+        assert!(attentions[0] > batches[0], "ATTENTION follows the lookup");
+        assert_eq!(
+            packets[attentions[0]].sid, packets[batches[0]].sid,
+            "ATTENTION targets the lookup's SMP session"
+        );
+        assert!(
+            smp[0].fins_on_active_requests.is_empty(),
+            "no FIN while the lookup is active: {:?}",
+            smp[0].fins_on_active_requests
+        );
+        assert!(
+            smp[0].protocol_violations.is_empty(),
+            "{:?}",
+            smp[0].protocol_violations
+        );
+
+        server.register_query(
+            ALIAS_TYPE_QUERY,
+            lookup_response(&[(257, "account_number")]),
+        );
+        assert_eq!(type_name(&h, 1, SQL_DESC_TYPE_NAME), "account_number");
+
+        assert_eq!(server.connection_count(), 1);
+        let smp = server.smp_details();
+        let packets = &smp[0].tds_packets;
+        assert_eq!(
+            packets
+                .iter()
+                .filter(|pkt| pkt.packet_type == SQL_BATCH)
+                .count(),
+            2,
+            "the second lookup asked the server again"
+        );
+        assert_eq!(
+            packets
+                .iter()
+                .filter(|pkt| pkt.packet_type == ATTENTION)
+                .count(),
+            1
+        );
+        let expected = current_cache(dbc, &[(257, "account_number")]);
+        let state = dbc.inner.lock().unwrap();
+        assert_eq!(state.alias_types, Some(expected));
+        assert!(state.wire.owner().is_none());
+        assert_eq!(state.wire.client().unwrap().active_mars_request_count(), 0);
     }
 
     #[test]
