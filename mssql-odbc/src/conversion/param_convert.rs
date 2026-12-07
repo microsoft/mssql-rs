@@ -255,6 +255,7 @@ pub(crate) unsafe fn bound_param_to_rpc(
 ) -> Result<(RpcParameter, ConvOk), ParamBuildError> {
     let ((value, type_metadata), outcome) =
         unsafe { bound_param_to_value_with_outcome(param, udt_names) }?;
+    let value = unsafe { declare_null_vector_from_struct(param, value) }?;
     // BY_REF_VALUE is what makes the server send a RETURNVALUE token back for
     // this parameter; without it an OUTPUT binding would be sent as a plain
     // input and silently produce nothing.
@@ -316,10 +317,43 @@ pub(crate) unsafe fn buffered_dae_template(
     let mut template = *param;
     template.strlen_or_ind_ptr = &mut null_indicator;
     template.octet_length_ptr = std::ptr::null_mut();
+    // The value pointer is an application token here, not a vector struct.
+    template.parameter_value_ptr = std::ptr::null_mut();
     let (parameter, _) = unsafe { bound_param_to_rpc(name, &template, udt_names, long_as_max) }?;
     parameter
         .into_deferred_data_at_exec()
         .map_err(|_| ParamBuildError::Value(ConvError::Internal))
+}
+
+/// msodbcsql declares a NULL input vector from its bound struct whenever the
+/// value pointer is set (`sqlccmd.cpp:7740-7842`), so the declaration matches
+/// the dimension `SQL_CA_SS_VECTOR_DIMENSION` reports. A NULL value pointer
+/// keeps the `ColumnSize` shape. TVP cells are left alone: their column
+/// definitions fix the shape.
+///
+/// # Safety
+/// A non-null value pointer must address a readable vector struct.
+unsafe fn declare_null_vector_from_struct(
+    param: &BoundParam,
+    value: SqlType,
+) -> Result<SqlType, ParamBuildError> {
+    let SqlType::Vector(None, ..) = value else {
+        return Ok(value);
+    };
+    let null_with_struct = param.sql_type == SQL_SS_VECTOR
+        && !is_output_only(param.input_output_type)
+        && matches!(param.c_type, SQL_C_SS_VECTOR | SQL_C_BINARY)
+        && !param.parameter_value_ptr.is_null()
+        && !param.strlen_or_ind_ptr.is_null()
+        && unsafe { param.strlen_or_ind_ptr.read_unaligned() } == SQL_NULL_DATA;
+    if !null_with_struct {
+        return Ok(value);
+    }
+    let (dimensions, base_type) = unsafe {
+        crate::conversion::vector::read_null_shape(param.parameter_value_ptr, param.buffer_length)
+    }
+    .map_err(ParamBuildError::Vector)?;
+    Ok(SqlType::Vector(None, dimensions, base_type))
 }
 
 /// Reads the application's value buffer and produces the corresponding
@@ -8250,5 +8284,102 @@ mod tests {
             ));
             assert_eq!(indicator, SQL_NULL_DATA);
         }
+    }
+
+    #[test]
+    fn a_buffered_vector_template_never_reads_the_data_at_execution_token() {
+        use crate::conversion::vector::buffer_size;
+        let mut token = [0xFFu8; 32];
+        let mut indicator: SqlLen = SQL_DATA_AT_EXEC;
+        let param = BoundParam {
+            input_output_type: SQL_PARAM_INPUT,
+            c_type: SQL_C_SS_VECTOR,
+            sql_type: SQL_SS_VECTOR,
+            column_size: buffer_size(3),
+            decimal_digits: 0,
+            app_datetime_interval_code: None,
+            sql_datetime_interval_code: None,
+            app_precision: 0,
+            app_scale: 0,
+            parameter_value_ptr: token.as_mut_ptr().cast(),
+            buffer_length: 0,
+            strlen_or_ind_ptr: &raw mut indicator,
+            octet_length_ptr: &raw mut indicator,
+        };
+        assert!(unsafe { buffered_dae_template("@P1".to_string(), &param, None, false) }.is_ok());
+    }
+
+    #[test]
+    fn a_null_vector_with_a_struct_is_declared_from_the_struct() {
+        use crate::conversion::vector::{VectorError, buffer_size};
+        let mut values = [0.0f32; 4];
+        let mut header = SqlSsVectorLayout {
+            dimensions: 4,
+            base_type: 1,
+            data: values.as_mut_ptr(),
+        };
+        let mut indicator: SqlLen = SQL_NULL_DATA;
+        let header_ptr = &raw mut header;
+        let indicator_ptr = &raw mut indicator;
+        let param = move |buffer_length: usize| BoundParam {
+            input_output_type: SQL_PARAM_INPUT,
+            c_type: SQL_C_SS_VECTOR,
+            sql_type: SQL_SS_VECTOR,
+            column_size: buffer_size(3),
+            decimal_digits: 0,
+            app_datetime_interval_code: None,
+            sql_datetime_interval_code: None,
+            app_precision: 0,
+            app_scale: 0,
+            parameter_value_ptr: header_ptr.cast(),
+            buffer_length: buffer_length as SqlLen,
+            strlen_or_ind_ptr: indicator_ptr,
+            octet_length_ptr: indicator_ptr,
+        };
+        let declare = |param: &BoundParam| unsafe {
+            let (value, _) = typed_null(param.sql_type, param.column_size, 0, None).unwrap();
+            declare_null_vector_from_struct(param, value)
+        };
+        let shape = |result: Result<SqlType, ParamBuildError>| match result {
+            Ok(SqlType::Vector(None, dimensions, base)) => Ok((dimensions, base)),
+            Ok(other) => panic!("unexpected {other:?}"),
+            Err(ParamBuildError::Vector(error)) => Err(error),
+            Err(other) => panic!("unexpected {other:?}"),
+        };
+
+        assert_eq!(
+            shape(declare(&param(buffer_size(4)))),
+            Ok((4, VectorBaseType::Float16))
+        );
+        assert_eq!(
+            shape(declare(&param(buffer_size(3)))),
+            Err(VectorError::BufferSize)
+        );
+        let mut null_pointer = param(buffer_size(4));
+        null_pointer.parameter_value_ptr = std::ptr::null_mut();
+        assert_eq!(
+            shape(declare(&null_pointer)),
+            Ok((3, VectorBaseType::Float32)),
+            "a NULL value pointer keeps the ColumnSize shape"
+        );
+
+        unsafe { (*header_ptr).data = std::ptr::null_mut() };
+        assert_eq!(
+            shape(declare(&param(size_of::<SqlSsVectorLayout>()))),
+            Ok((4, VectorBaseType::Float16))
+        );
+        unsafe { (*header_ptr).dimensions = 0 };
+        assert_eq!(
+            shape(declare(&param(size_of::<SqlSsVectorLayout>()))),
+            Err(VectorError::Dimension)
+        );
+        unsafe {
+            (*header_ptr).dimensions = 4;
+            (*header_ptr).base_type = 7;
+        }
+        assert_eq!(
+            shape(declare(&param(size_of::<SqlSsVectorLayout>()))),
+            Err(VectorError::BaseType)
+        );
     }
 }

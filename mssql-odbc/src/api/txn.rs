@@ -3458,6 +3458,85 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_busy_wire_rejects_an_execute_without_recording_vector_dimensions() {
+        use crate::api::odbc_types::{
+            SQL_C_SS_VECTOR, SQL_CA_SS_VECTOR_DIMENSION, SQL_NTS, SQL_PARAM_INPUT, SQL_SS_VECTOR,
+            SqlLen, SqlPointer, SqlSmallInt, SqlSsVectorLayout, SqlULen,
+        };
+        use crate::conversion::vector::buffer_size;
+        use crate::handles::DescHandle;
+        use crate::test_support::TestHandles;
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+
+        for prepared in [false, true] {
+            let h = TestHandles::with_env_dbc_stmt();
+            h.mark_dbc_connected();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            dbc.inner
+                .lock()
+                .unwrap()
+                .wire
+                .put_client_for_test(tds_client_from_tokens(Vec::new()));
+            dbc.publish_vector_version(2);
+            let mut values = [1.0f32; 4];
+            let mut header = SqlSsVectorLayout {
+                dimensions: 4,
+                base_type: 0,
+                data: values.as_mut_ptr(),
+            };
+            let mut indicator = buffer_size(4) as SqlLen;
+            let rc = unsafe {
+                crate::api::SQLBindParameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_INPUT,
+                    SQL_C_SS_VECTOR,
+                    SQL_SS_VECTOR,
+                    buffer_size(4) as SqlULen,
+                    0,
+                    (&raw mut header).cast(),
+                    buffer_size(4) as SqlLen,
+                    &mut indicator,
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS);
+            let rc = unsafe {
+                crate::api::SQLSetDescFieldW(
+                    h.ipd(),
+                    1,
+                    SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                    9usize as SqlPointer,
+                    0,
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS);
+            let sql: Vec<u16> = "SELECT ?"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            if prepared {
+                let rc = unsafe { crate::api::SQLPrepareW(h.stmt, sql.as_ptr(), SQL_NTS.into()) };
+                assert_eq!(rc, SQL_SUCCESS);
+            }
+
+            let lease = claim_dbc_client(dbc, "SQLEndTran").unwrap();
+            let rc = if prepared {
+                unsafe { crate::api::SQLExecute(h.stmt) }
+            } else {
+                unsafe { crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) }
+            };
+            assert_eq!(rc, SQL_ERROR, "prepared={prepared}");
+            let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+            assert_eq!(
+                ipd.inner.lock().unwrap().records[0].vector_dimension,
+                9,
+                "prepared={prepared}"
+            );
+            assert!(release_dbc_client(dbc, lease));
+        }
+    }
+
     mod auto_begin {
         use super::*;
         use crate::api::odbc_types::{SQL_CLOSE, SQL_COPT_SS_AUTOBEGINTXN, SQL_HANDLE_ENV};

@@ -115,6 +115,42 @@ pub(crate) unsafe fn read_header(
     Ok(header)
 }
 
+/// The shape msodbcsql declares for a NULL bound with a vector struct
+/// (`sqlccmd.cpp:7740-7790`): the struct's own dimension and base type, with
+/// the same `BufferLength` agreement it requires of a value. A struct without
+/// an element array needs only the struct's size.
+///
+/// # Safety
+/// `ptr` must address a readable vector struct when `buffer_length` covers one.
+pub(crate) unsafe fn read_null_shape(
+    ptr: SqlPointer,
+    buffer_length: SqlLen,
+) -> Result<(u16, VectorBaseType), VectorError> {
+    if !usize::try_from(buffer_length).is_ok_and(|length| length >= size_of::<SqlSsVectorLayout>())
+    {
+        return Err(VectorError::BufferSize);
+    }
+    // SAFETY: the caller supplies a readable struct; the length check precedes the read.
+    let header = unsafe { ptr.cast::<SqlSsVectorLayout>().read_unaligned() };
+    let dimensions = usize::try_from(header.dimensions).map_err(|_| VectorError::BufferSize)?;
+    let expected = if header.data.is_null() {
+        size_of::<SqlSsVectorLayout>()
+    } else {
+        buffer_size(dimensions)
+    };
+    if usize::try_from(buffer_length) != Ok(expected) {
+        return Err(VectorError::BufferSize);
+    }
+    if dimensions == 0 {
+        return Err(VectorError::Dimension);
+    }
+    let base = base_type(header.base_type)?;
+    if dimensions > usize::from(base.max_dimensions()) {
+        return Err(VectorError::Dimension);
+    }
+    Ok((header.dimensions as u16, base))
+}
+
 /// # Safety
 /// The struct and its external element array must be readable through this call.
 pub(crate) unsafe fn read(ptr: SqlPointer, length: SqlLen) -> Result<SqlVector, VectorError> {

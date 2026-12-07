@@ -228,9 +228,19 @@ fn sql_execute_safe(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn
 fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn {
     let dbc = stmt.parent_dbc();
 
-    let (staging, cancel_handle) = match stage_execution(stmt) {
+    let (staging, cancel_handle, sent_dimensions) = match stage_execution_with_dimensions(stmt) {
         Ok(s) => s,
         Err(rc) => return rc,
+    };
+    // Recorded once the wire is claimed: a busy connection rejects the execute unsent.
+    let record_dimensions = |client| {
+        super::exec_common::record_sent_vector_dimensions(
+            dbc,
+            stmt,
+            statement_handle,
+            client,
+            &sent_dimensions,
+        )
     };
 
     #[cfg(test)]
@@ -244,7 +254,9 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             mut orphaned,
             query_timeout,
         }) => {
-            let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute") {
+            let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute")
+                .and_then(record_dimensions)
+            {
                 Ok(client) => client,
                 Err(rc) => {
                     // Staging moved the prepared statement (and any pending orphan) out;
@@ -359,7 +371,9 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             mut orphaned,
             query_timeout,
         }) => {
-            let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute") {
+            let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute")
+                .and_then(record_dimensions)
+            {
                 Ok(client) => client,
                 Err(rc) => {
                     // Same restore-on-failure contract as the non-streaming arm:
@@ -519,7 +533,9 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                 return SQL_SUCCESS;
             }
 
-            let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute") {
+            let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute")
+                .and_then(record_dimensions)
+            {
                 Ok(client) => client,
                 Err(rc) => {
                     if let Ok(mut stmt_state) = stmt.inner.lock() {
@@ -1086,7 +1102,24 @@ fn parameter_array_return_code(
 /// Before AB#48943 the size lived on `StmtState` and was read in the same lock
 /// acquisition as the controls, so the pair could not drift and no claim was
 /// needed this early.
+#[cfg(test)]
 fn stage_execution(stmt: &StmtHandle) -> Result<(ExecutionStaging, CancelHandle), SqlReturn> {
+    stage_execution_with_dimensions(stmt)
+        .map(|(staging, cancel_handle, _)| (staging, cancel_handle))
+}
+
+/// Stages an execute and returns the vector dimensions it will declare, for the
+/// caller to record once it holds the wire.
+fn stage_execution_with_dimensions(
+    stmt: &StmtHandle,
+) -> Result<
+    (
+        ExecutionStaging,
+        CancelHandle,
+        super::exec_common::SentVectorDimensions,
+    ),
+    SqlReturn,
+> {
     let cancel_handle = {
         let Ok(mut stmt_state) = stmt.inner.lock() else {
             error!("SQLExecute: stmt mutex poisoned");
@@ -1140,10 +1173,7 @@ fn stage_execution(stmt: &StmtHandle) -> Result<(ExecutionStaging, CancelHandle)
 
     let staged = stage_execution_claimed(stmt);
     match staged {
-        Ok((staging, sent_dimensions)) => {
-            super::exec_common::record_sent_vector_dimensions(stmt, &sent_dimensions);
-            Ok((staging, cancel_handle))
-        }
+        Ok((staging, sent_dimensions)) => Ok((staging, cancel_handle, sent_dimensions)),
         Err(rc) => {
             // Released on every staging failure, in one place rather than at
             // each of the early returns below: a statement left claimed would
@@ -1157,8 +1187,8 @@ fn stage_execution(stmt: &StmtHandle) -> Result<(ExecutionStaging, CancelHandle)
 }
 
 /// The staging body, run with `EXEC_STARTED` already claimed by
-/// [`stage_execution`], which also releases it if this returns `Err` and
-/// otherwise records the returned vector dimensions.
+/// [`stage_execution_with_dimensions`], which also releases it if this returns
+/// `Err`.
 fn stage_execution_claimed(
     stmt: &StmtHandle,
 ) -> Result<(ExecutionStaging, super::exec_common::SentVectorDimensions), SqlReturn> {

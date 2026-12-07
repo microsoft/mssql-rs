@@ -1096,24 +1096,51 @@ pub(super) fn snapshot_bound_params(stmt: &StmtHandle) -> Result<BoundParamSet, 
 /// Vector dimensions an execution declares, keyed by IPD record index.
 pub(super) type SentVectorDimensions = Vec<(usize, u16)>;
 
-/// Writes `dimensions` to the IPD. Call only once an execution has passed
-/// every pre-send check: msodbcsql records them while building the request,
-/// so a rejected execute, or another snapshot reader such as
+/// Writes `dimensions` to the IPD. Call only once an execution holds the wire
+/// and has passed every pre-send check: msodbcsql records them while building
+/// the request, so a rejected execute, or another snapshot reader such as
 /// `SQLMoreResults`, leaves the IPD unchanged.
-pub(super) fn record_sent_vector_dimensions(stmt: &StmtHandle, dimensions: &[(usize, u16)]) {
+///
+/// A poisoned IPD fails the execute before anything is sent: `client` goes
+/// back idle, the claim is cleared, and `HY000` is posted.
+pub(super) fn record_sent_vector_dimensions(
+    dbc: &DbcHandle,
+    stmt: &StmtHandle,
+    statement_handle: SqlHandle,
+    client: WireLease,
+    dimensions: &[(usize, u16)],
+) -> Result<WireLease, SqlReturn> {
     if dimensions.is_empty() {
-        return;
+        return Ok(client);
     }
+    if write_vector_dimensions(stmt, dimensions).is_err() {
+        return_client_idle(dbc, statement_handle, client);
+        if let Ok(mut stmt_state) = stmt.inner.lock() {
+            post_sql_error(
+                &mut stmt_state,
+                SQLSTATE_HY000,
+                0,
+                "Internal error recording parameter descriptors",
+            );
+        }
+        clear_exec_started(stmt);
+        return Err(SQL_ERROR);
+    }
+    Ok(client)
+}
+
+fn write_vector_dimensions(stmt: &StmtHandle, dimensions: &[(usize, u16)]) -> Result<(), ()> {
     let ipd = unsafe { handle_from_raw::<DescHandle>(stmt.ipd) };
     let Ok(mut ipd_state) = ipd.inner.lock() else {
         error!("recording vector dimensions: ipd mutex poisoned");
-        return;
+        return Err(());
     };
     for &(index, dimension) in dimensions {
         if let Some(record) = ipd_state.records.get_mut(index) {
             record.vector_dimension = dimension;
         }
     }
+    Ok(())
 }
 
 /// The dimensions msodbcsql declares for each vector parameter
@@ -3709,7 +3736,7 @@ mod tests {
                 "snapshots are read-only"
             );
             let sent = unsafe { sent_vector_dimensions(&set.params, &set.header) };
-            record_sent_vector_dimensions(stmt, &sent);
+            write_vector_dimensions(stmt, &sent).unwrap();
             assert_eq!(read(&h, SQL_CA_SS_VECTOR_DIMENSION), expected_after_execute);
 
             // msodbcsql reads the bound struct even for a NULL value.
@@ -3720,6 +3747,35 @@ mod tests {
                 [(0, expected_after_execute as u16)]
             );
         }
+    }
+
+    #[test]
+    fn a_poisoned_ipd_fails_the_execute_and_releases_the_wire() {
+        let handles = TestHandles::with_env_dbc_stmt();
+        handles.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+        stmt.inner
+            .lock()
+            .unwrap()
+            .set_state(STMT_STATE_EXEC_STARTED);
+        let client = lease_for_test(dbc, handles.stmt, tds_client_from_tokens(Vec::new()));
+        let ipd = unsafe { handle_from_raw::<DescHandle>(handles.ipd()) };
+        let _ = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = ipd.inner.lock().unwrap();
+                    panic!("poison the IPD");
+                })
+                .join()
+        });
+
+        let result = record_sent_vector_dimensions(dbc, stmt, handles.stmt, client, &[(0, 3)]);
+        assert!(matches!(result, Err(SQL_ERROR)));
+        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
+        let stmt_state = stmt.inner.lock().unwrap();
+        assert!(!stmt_state.has_state(STMT_STATE_EXEC_STARTED));
+        assert_eq!(stmt_state.diag_records[0].sql_state, SQLSTATE_HY000);
     }
 
     #[test]

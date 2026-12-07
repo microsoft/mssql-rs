@@ -393,7 +393,6 @@ fn sql_exec_direct_w_operation(
                 return rc;
             }
         };
-    super::exec_common::record_sent_vector_dimensions(stmt, &sent_dimensions);
 
     let ParamsWithDae {
         params,
@@ -402,7 +401,18 @@ fn sql_exec_direct_w_operation(
         fractional_truncated,
     } = named_params;
 
-    let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecDirectW") {
+    let client = match claim_connection(dbc, stmt, statement_handle, "SQLExecDirectW") {
+        Ok(client) => client,
+        Err(rc) => return rc,
+    };
+    // Recorded once the wire is ours: a busy connection rejects the execute unsent.
+    let mut client = match super::exec_common::record_sent_vector_dimensions(
+        dbc,
+        stmt,
+        statement_handle,
+        client,
+        &sent_dimensions,
+    ) {
         Ok(client) => client,
         Err(rc) => return rc,
     };
