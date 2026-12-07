@@ -21,7 +21,9 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use super::credentials::{Credentials, Failure, Listed, Logon, State, Store, Ticket, unix_now};
+use super::credentials::{
+    Credentials, Failure, Listed, Logon, State, Store, TICKET_FLAG_INVALID, Ticket, unix_now,
+};
 
 /// The logon session's credentials, and the service ticket for `spn`.
 pub(super) fn read(spn: Option<String>) -> Credentials {
@@ -200,6 +202,7 @@ unsafe fn listed(
                 ticket: Ticket {
                     ends,
                     expired: ends.is_some_and(|ends| ends <= now),
+                    invalid: info.TicketFlags & TICKET_FLAG_INVALID != 0,
                     encryption: Some(info.EncryptionType),
                     session_key: Some(info.SessionKeyType as i32),
                     key_version: None,
@@ -258,7 +261,8 @@ mod tests {
             EndTime: (1_700_000_000 + 11_644_473_600) * 10_000_000,
             RenewTime: 0,
             EncryptionType: 18,
-            TicketFlags: 0,
+            // Postdated and not yet validated.
+            TicketFlags: TICKET_FLAG_INVALID,
             SessionKeyType: 17,
             BranchId: 0,
         };
@@ -279,6 +283,7 @@ mod tests {
                 ticket: Ticket {
                     ends: Some(1_700_000_000),
                     expired: true,
+                    invalid: true,
                     encryption: Some(18),
                     session_key: Some(17),
                     key_version: None,

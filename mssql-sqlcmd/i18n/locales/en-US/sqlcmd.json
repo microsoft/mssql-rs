@@ -5103,6 +5103,12 @@
       "message": "The Kerberos credentials shown are those of the primary cache of a collection that holds other caches: the Kerberos library can choose one of those for the server, so which credentials the login used is not known.",
       "translation": "The Kerberos credentials shown are those of the primary cache of a collection that holds other caches: the Kerberos library can choose one of those for the server, so which credentials the login used is not known.",
       "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.kerberos_tgt_not_yet_valid",
+      "message": "The ticket-granting ticket in this user's Kerberos credentials cache is postdated and not yet validated (kinit -v), so the integrated login had no valid Kerberos credentials to present.",
+      "translation": "The ticket-granting ticket in this user's Kerberos credentials cache is postdated and not yet validated (kinit -v), so the integrated login had no valid Kerberos credentials to present.",
+      "placeholders": []
     }
   ]
 }
