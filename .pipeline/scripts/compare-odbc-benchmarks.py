@@ -44,9 +44,13 @@ GEOMEAN_ENTRY = "OVERALL_GEOMEAN"
 MARS_OVERLAP = "mars_overlap"
 MANUAL_TIME = "/iterations:1/manual_time"
 WORK_FIELDS = ("rows", "cells", "logical_bytes", "calls", "execute_calls", "connect_packet_size")
-# SQL Server CPU (all schedulers) during one sample. Evidence only: it explains
-# a MARS ON cost and never decides a verdict.
+# SQL Server CPU during one sample: what its schedulers' workers used, to the
+# millisecond, and what every thread of its process used, which includes the
+# socket I/O the schedulers do not count but advances in clock ticks. Evidence
+# only: it explains a MARS ON cost and never decides a verdict.
 SERVER_CPU_FIELD = "server_cpu_seconds"
+SERVER_PROCESS_CPU_FIELD = "server_process_cpu_seconds"
+SHARE_COUNTERS = (SERVER_CPU_FIELD, SERVER_PROCESS_CPU_FIELD)
 MARS_BUDGET_PERCENT = 5
 MARS_MIN_SHARE_PERCENT = 2
 MARS_ALLOWED_PERCENT_CAP = 25
@@ -91,9 +95,10 @@ def read_samples(path, document=None, exact_time=False):
             value = record.get(field)
             if isinstance(value, (int, float)) and math.isfinite(value):
                 sample[field] = float(value)
-        cpu = record.get(SERVER_CPU_FIELD)
-        if type(cpu) in (int, float) and math.isfinite(cpu) and cpu >= 0:
-            sample[SERVER_CPU_FIELD] = float(cpu)
+        for counter in SHARE_COUNTERS:
+            cpu = record.get(counter)
+            if type(cpu) in (int, float) and math.isfinite(cpu) and cpu >= 0:
+                sample[counter] = float(cpu)
         grouped.setdefault(name, []).append(sample)
     if not grouped:
         raise ValueError(f"{path}: no raw benchmark iteration samples found")
@@ -381,14 +386,12 @@ def parse_host_allowance(where, value):
         raise ValueError(
             f"{where}: a SQL Server share below {MARS_MIN_SHARE_PERCENT}% needs no allowance"
         )
-    expected = math.ceil(Decimal(str(share)) + MARS_BUDGET_PERCENT)
+    expected = min(math.ceil(Decimal(str(share)) + MARS_BUDGET_PERCENT), MARS_ALLOWED_PERCENT_CAP)
     if type(allowed) is not int or allowed != expected:
         raise ValueError(
             f"{where}: 'allowed_percent' must be {MARS_BUDGET_PERCENT}% plus the {share}% "
-            f"SQL Server share, rounded up: {expected}"
+            f"SQL Server share, rounded up, at most {MARS_ALLOWED_PERCENT_CAP}%: {expected}"
         )
-    if allowed > MARS_ALLOWED_PERCENT_CAP:
-        raise ValueError(f"{where}: {allowed}% exceeds the {MARS_ALLOWED_PERCENT_CAP}% cap")
     if type(provisional) is not bool:
         raise ValueError(f"{where}: 'provisional' must be true or false")
     if not provisional and not (isinstance(evidence, str) and evidence.strip()):
@@ -419,27 +422,32 @@ def load_mars_allowances(path):
             raise ValueError(f"{where} needs a 'policy_section'")
         if entry["policy_section"] not in anchors:
             raise ValueError(f"{where} names no section of {policy.name}: #{entry['policy_section']}")
-        hosts = {key: value for key, value in entry.items() if key != "policy_section"}
+        counter = entry.get("share_counter", SERVER_CPU_FIELD)
+        if counter not in SHARE_COUNTERS:
+            raise ValueError(f"{where}: 'share_counter' must be one of {list(SHARE_COUNTERS)}")
+        hosts = {key: value for key, value in entry.items()
+                 if key not in ("policy_section", "share_counter")}
         if not hosts or set(hosts) - set(MARS_HOSTS):
             raise ValueError(f"{where} needs entries keyed by host, from {list(MARS_HOSTS)}")
         parsed[benchmark] = {
             "policy_section": entry["policy_section"],
+            "share_counter": counter,
             "hosts": {host: parse_host_allowance(f"{where} on {host}", value)
                       for host, value in hosts.items()},
         }
     return {"policy": str(policy), "allowances": parsed}
 
 
-def server_share(off_samples, on_samples):
+def server_share(off_samples, on_samples, counter=SERVER_CPU_FIELD):
     """SQL Server's extra CPU under MARS ON, as a percent of the OFF wall time.
 
     Means, not medians: SQL Server reports CPU in whole milliseconds, and
     averaging a leg's samples averages out the rounding.
     """
-    if any(SERVER_CPU_FIELD not in sample for sample in off_samples + on_samples):
+    if any(counter not in sample for sample in off_samples + on_samples):
         return None
-    off_cpu = statistics.fmean(sample[SERVER_CPU_FIELD] for sample in off_samples)
-    on_cpu = statistics.fmean(sample[SERVER_CPU_FIELD] for sample in on_samples)
+    off_cpu = statistics.fmean(sample[counter] for sample in off_samples)
+    on_cpu = statistics.fmean(sample[counter] for sample in on_samples)
     off_time = statistics.fmean(float(sample["real_seconds"]) for sample in off_samples)
     return (on_cpu - off_cpu) / off_time * 100
 
@@ -505,8 +513,10 @@ def compare_mars(directory, selected, repetitions, *, smoke=False, allowances=No
                 benchmark = name[: -len(MANUAL_TIME)] if name.endswith(MANUAL_TIME) else name
                 allowance = allowances.get(benchmark, {}).get("hosts", {}).get(host)
                 allowed = allowance["allowed_percent"] if allowance else MARS_BUDGET_PERCENT
+                counter = allowances.get(benchmark, {}).get("share_counter", SERVER_CPU_FIELD)
                 row = rows.setdefault(name, {
                     "name": name, "scenario": scenario, "pairs": [], "allowed_percent": allowed,
+                    "share_counter": counter,
                     "allowance": allowance and {
                         "policy_section": allowances[benchmark]["policy_section"],
                         "sql_server_share_percent": allowance["sql_server_share_percent"],
@@ -520,7 +530,9 @@ def compare_mars(directory, selected, repetitions, *, smoke=False, allowances=No
                     # Exact decimals: binary unit conversions can move an exact 5%
                     # change above the threshold.
                     "above_threshold": on > off * (1 + Decimal(allowed) / 100),
-                    "sql_server_share_percent": server_share(samples["off"][name], samples["on"][name]),
+                    "sql_server_share_percent": server_share(
+                        samples["off"][name], samples["on"][name], counter
+                    ),
                 })
     overlap, observed, _ = read_mars_leg(directory / "overlap-on.json", run, MARS_OVERLAP, "on", 0, 1)
     if observed != config:
@@ -568,7 +580,8 @@ def mars_summary(report):
         "`mssql-odbc-bench/perf-lab/mars-gate-policy.md` allows a workload more for measured "
         "SQL Server cost. Each mode runs first twice. Neither the pinned baseline nor Microsoft "
         "votes. SQL Server share is the extra CPU SQL Server spent with MARS ON, as a share of "
-        "the OFF time.", "",
+        "the OFF time: its schedulers' workers, or every thread of its process where marked "
+        "(process), for a workload whose MARS cost the policy finds in SQL Server's socket I/O.", "",
         "| Workload | Pair 1 ON/OFF | Pair 2 | Pair 3 | Pair 4 | Median change | Allowed "
         "| SQL Server share | Hits |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -580,8 +593,9 @@ def mars_summary(report):
         if row["allowance"] and row["allowance"]["provisional"]:
             allowed += " (provisional)"
         share = row["sql_server_share_percent"]
+        process = " (process)" if row["share_counter"] == SERVER_PROCESS_CPU_FIELD else ""
         lines.append(f"| `{row['name']}` | {ratios} | {(row['median_ratio']-1)*100:+.2f}% "
-                     f"| {allowed} | {'not measured' if share is None else f'{share:+.1f}%'} "
+                     f"| {allowed} | {'not measured' if share is None else f'{share:+.1f}%{process}'} "
                      f"| {row['regression_hits']}/4 |")
         if row["share_drift"]:
             drift.append(f"- `{row['name']}`: measured {share:+.1f}%, allowance basis "

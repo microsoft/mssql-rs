@@ -24,15 +24,23 @@ file that breaks any rule below.
   eligible: it is fixed instead.
 - **SQL Server share.** For each of the 4 pairs:
   (mean ON SQL Server CPU − mean OFF SQL Server CPU) ÷ mean OFF wall time. The
-  harness records SQL Server's CPU for every sample as the `server_cpu_seconds`
-  counter; it counts the whole instance, which on the perf hosts runs only the
+  harness records SQL Server's CPU for every sample in two counters.
+  `server_cpu_seconds` counts what the workers of its schedulers used, to the
+  millisecond: statement execution, where SQL Server's per-request MARS cost
+  shows. `server_process_cpu_seconds` counts every thread of its process, user
+  and kernel time, which includes the socket I/O the schedulers do not count,
+  where `[MC-SMP]` framing and flow control cost SQL Server most; it advances in
+  clock ticks (15.6 ms on Windows), so it describes only samples of half a second
+  or more. An allowance uses `server_cpu_seconds` unless its entry names
+  `server_process_cpu_seconds` as its `share_counter`, which its section
+  explains. Both count all of SQL Server, which on the perf hosts runs only the
   benchmark. Means, not medians, because SQL Server reports that CPU in whole
   milliseconds and averaging the samples averages out the rounding. Where SQL
   Server waits rather than computes (a protocol limit), the workload's section
   explains how the share was measured instead.
 - **Allowance.** `allowed_percent` = 5 + the largest share among the 4 pairs of
-  the derivation run, rounded up to a whole percent. A share below 2 points gets
-  no allowance; no allowance may exceed 25%.
+  the derivation run, rounded up to a whole percent, and at most 25%. A share
+  below 2 points gets no allowance.
 - **Evidence.** Each measured allowance cites its derivation run (lab log or
   pipeline build) and the commit it measured. The workload's section below
   explains the mechanism.
@@ -62,6 +70,7 @@ removed.
   "allowances": {
     "<benchmark id>": {
       "policy_section": "<anchor of this workload's section below>",
+      "share_counter": "server_process_cpu_seconds",
       "windows": {
         "sql_server_share_percent": 8.1,
         "allowed_percent": 14,
@@ -73,12 +82,15 @@ removed.
 }
 ```
 
+`share_counter` is optional; without it the share is from `server_cpu_seconds`.
+
 The comparator rejects:
 
 - a workload the run's catalog does not pair;
-- an `allowed_percent` that is not 5 plus the share, rounded up;
-- an allowance above 25%;
+- an `allowed_percent` that is not 5 plus the share, rounded up, or 25 when
+  that is more;
 - a share below 2 points;
+- a `share_counter` other than the two counters above;
 - a `policy_section` with no heading in this file;
 - a measured entry with no `evidence`;
 - a host other than `windows`, `linux` or `macos`.

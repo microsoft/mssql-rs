@@ -454,15 +454,20 @@ payload regardless of representation. `latency/*`, `param/*`, `write/stream_*`,
 `fetch/mixed_*_rows_*`, and the `orm` and `connect` workloads emit
 `calls` and `us_per_call` (per operation) instead of the phase counters.
 
-Every workload also emits `server_cpu_seconds`: the CPU SQL Server's
-schedulers used during the sample (`sys.dm_os_schedulers.total_cpu_usage_ms`).
-A second connection, with MARS off, reads it before and after each sample,
-outside the timed region. It counts every session on the instance, so it
-describes the benchmark only on a server nothing else uses, as on the perf
-hosts. It needs `VIEW SERVER STATE` and SQL Server 2016 or later; without
-them, or after a failed read, the counter is absent and a message on stderr
-says why. The counter is evidence for the
-[MARS gate policy](perf-lab/mars-gate-policy.md), not a timing.
+Every workload also emits SQL Server's CPU during the sample as two counters:
+`server_cpu_seconds`, what the workers of its schedulers used
+(`sys.dm_os_schedulers.total_cpu_usage_ms`), to the millisecond; and
+`server_process_cpu_seconds`, what every thread of its process used in user and
+kernel mode (`sys.dm_os_sys_info`). The second includes the socket I/O the
+schedulers do not count, but advances in clock ticks (15.6 ms on Windows), so it
+describes only samples far longer than that.
+A second connection, with MARS off, reads them before and after each sample,
+outside the timed region. They count all of SQL Server, so they
+describe the benchmark only on a server nothing else uses, as on the perf
+hosts. They need `VIEW SERVER STATE` and SQL Server 2016 or later; without
+them, or after a failed read, the counters are absent and a message on stderr
+says why. The counters are evidence for the
+[MARS gate policy](perf-lab/mars-gate-policy.md), not timings.
 
 Preflight checks all indicators, row identity/coverage, an order-independent
 checksum, representative values for every generated type, the exact generated

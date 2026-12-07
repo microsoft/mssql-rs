@@ -509,10 +509,12 @@ class LegacyTwoWayTests(ComparatorTestCase):
 class SameCandidateMarsTests(ComparatorTestCase):
     POLICY = "# MARS gate policy\n\n## Allowances\n\n### executemany\n\n### prepare-bind-execute\n"
 
-    def write_matrix(self, catalog=None, on_times=None, server_cpu=None, allowances=None):
+    def write_matrix(self, catalog=None, on_times=None, server_cpu=None, allowances=None,
+                     process_cpu=None):
         """Write four balanced pairs; ``allowances`` is the file's map, or "shipped"
-        to use the repository's file. ``server_cpu`` maps an id to its per-sample
-        SQL Server milliseconds by mode."""
+        to use the repository's file. ``server_cpu`` and ``process_cpu`` map an id to
+        its per-sample SQL Server milliseconds by mode, from its schedulers' workers
+        and from its whole process."""
         catalog = catalog or NATIVE_CATALOG
         directory = self.root / "mars"
         directory.mkdir(exist_ok=True)
@@ -536,6 +538,9 @@ class SameCandidateMarsTests(ComparatorTestCase):
                 cpu = (server_cpu or {}).get(record["run_name"][: -len(NAME_SUFFIX)])
                 if cpu is not None and record["run_type"] == "iteration":
                     record["server_cpu_seconds"] = cpu[mode] / 1000
+                process = (process_cpu or {}).get(record["run_name"][: -len(NAME_SUFFIX)])
+                if process is not None and record["run_type"] == "iteration":
+                    record["server_process_cpu_seconds"] = process[mode] / 1000
             path.write_text(json.dumps(doc), encoding="utf-8")
 
         for i, scenario in enumerate(catalog):
@@ -597,6 +602,17 @@ class SameCandidateMarsTests(ComparatorTestCase):
                 self.assertEqual(code, 2 if hits else 0, message)
                 self.assertEqual(self.mars_rows(out)[run_name(allowed)]["regression_hits"], hits)
 
+    def test_an_allowance_stops_at_the_cap(self):
+        allowed = NATIVE_CATALOG["write"][0]
+        arguments = self.write_matrix(
+            {"write": NATIVE_CATALOG["write"]}, on_times={allowed: [126, 126, 126, 124]},
+            allowances={allowed: self.allowance(30.2, 25)},
+        )
+        code, message, out = self.compare(arguments + ["--mars-host-os", "windows"])
+        self.assertEqual(code, 2, message)
+        row = self.mars_rows(out)[run_name(allowed)]
+        self.assertEqual((row["allowed_percent"], row["regression_hits"]), (25, 3))
+
     def test_each_host_uses_its_own_allowance(self):
         allowed = NATIVE_CATALOG["write"][0]
         entry = self.allowance(4.5, 10)
@@ -624,11 +640,13 @@ class SameCandidateMarsTests(ComparatorTestCase):
         allowed = NATIVE_CATALOG["write"][0]
         for entries, error in [
             ({"write/insert_9999_c3/executemany": self.allowance(4.5, 10)}, "does not pair"),
-            ({allowed: self.allowance(4.5, 9)}, "rounded up: 10"),
-            ({allowed: self.allowance(20.5, 26)}, "exceeds the 25% cap"),
+            ({allowed: self.allowance(4.5, 9)}, "rounded up, at most 25%: 10"),
+            ({allowed: self.allowance(20.5, 26)}, "rounded up, at most 25%: 25"),
             ({allowed: self.allowance(1.5, 7)}, "needs no allowance"),
             ({allowed: self.allowance(4.5, 10, section="bulk-insert")}, "names no section"),
             ({allowed: self.allowance(4.5, 10, evidence="")}, "must cite its 'evidence'"),
+            ({allowed: dict(self.allowance(4.5, 10), share_counter="real_seconds")},
+             "'share_counter' must be one of"),
             ({allowed: dict(self.allowance(4.5, 10), solaris={})}, "keyed by host"),
             ({allowed: {"windows": self.allowance(4.5, 10)["windows"]}}, "needs a 'policy_section'"),
         ]:
@@ -665,6 +683,27 @@ class SameCandidateMarsTests(ComparatorTestCase):
         self.assertEqual(code, 0, message)
         row = self.mars_rows(out)[run_name(allowed)]
         self.assertEqual((row["sql_server_share_percent"], row["share_drift"]), (None, False))
+
+    def test_an_allowance_can_take_its_share_from_sql_servers_process_cpu(self):
+        allowed, plain = NATIVE_CATALOG["pywrite"]
+        entry = dict(self.allowance(9.5, 15, section="prepare-bind-execute"),
+                     share_counter="server_process_cpu_seconds")
+        cpu = {"off": 50, "on": 50}
+        arguments = self.write_matrix(
+            {"pywrite": NATIVE_CATALOG["pywrite"]}, on_times={allowed: [104] * 4},
+            server_cpu={allowed: cpu, plain: cpu},
+            process_cpu={allowed: {"off": 60, "on": 72}, plain: {"off": 60, "on": 72}},
+            allowances={allowed: entry},
+        )
+        code, message, out = self.compare(arguments + ["--mars-host-os", "windows"])
+        self.assertEqual(code, 0, message)
+        rows = self.mars_rows(out)
+        self.assertAlmostEqual(rows[run_name(allowed)]["sql_server_share_percent"], 12.0)
+        self.assertTrue(rows[run_name(allowed)]["share_drift"])
+        self.assertAlmostEqual(rows[run_name(plain)]["sql_server_share_percent"], 0.0)
+        summary = (out / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("| +12.0% (process) |", summary)
+        self.assertIn("| +0.0% |", summary)
 
     def test_shipped_allowances_are_valid_for_the_catalog_and_policy(self):
         shipped = json.loads((REPO_ROOT / "mssql-odbc-bench" / "perf-lab" / "mars-gate-allowances.json")

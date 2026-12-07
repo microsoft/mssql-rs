@@ -1272,21 +1272,33 @@ std::uint64_t OdbcSession::query_count(const std::string& table) {
 
 namespace {
 
-// One BIGINT from a one-row query on `stmt`, or nothing when it returns no row.
-std::optional<std::int64_t> query_bigint(SQLHSTMT stmt, const std::string& sql) {
+// The BIGINT columns of a one-row query on `stmt`, or nothing when it returns no
+// row or a NULL.
+template <std::size_t N>
+std::optional<std::array<std::int64_t, N>> query_bigints(SQLHSTMT stmt, const std::string& sql) {
     auto text = to_sql_string(sql);
-    SQLBIGINT value = 0;
-    SQLLEN indicator = kIndicatorSentinel;
-    std::optional<std::int64_t> result;
+    std::array<SQLBIGINT, N> values{};
+    std::array<SQLLEN, N> indicators{};
+    indicators.fill(kIndicatorSentinel);
+    std::optional<std::array<std::int64_t, N>> result;
     try {
         require_exact_success(SQLExecDirect(stmt, text.data(), SQL_NTS), "SQLExecDirect",
                               SQL_HANDLE_STMT, stmt);
-        require_exact_success(SQLBindCol(stmt, 1, SQL_C_SBIGINT, &value, sizeof(value), &indicator),
-                              "SQLBindCol", SQL_HANDLE_STMT, stmt);
+        for (std::size_t column = 0; column < N; ++column) {
+            require_exact_success(
+                SQLBindCol(stmt, static_cast<SQLUSMALLINT>(column + 1), SQL_C_SBIGINT,
+                           &values[column], sizeof(SQLBIGINT), &indicators[column]),
+                "SQLBindCol", SQL_HANDLE_STMT, stmt);
+        }
         const SQLRETURN rc = SQLFetch(stmt);
-        if (rc == SQL_SUCCESS && indicator == static_cast<SQLLEN>(sizeof(value))) {
-            result = static_cast<std::int64_t>(value);
-        } else if (rc != SQL_NO_DATA) {
+        if (rc == SQL_SUCCESS &&
+            std::all_of(indicators.begin(), indicators.end(), [](SQLLEN indicator) {
+                return indicator == static_cast<SQLLEN>(sizeof(SQLBIGINT));
+            })) {
+            std::array<std::int64_t, N> row{};
+            std::copy(values.begin(), values.end(), row.begin());
+            result = row;
+        } else if (rc != SQL_NO_DATA && rc != SQL_SUCCESS) {
             throw_odbc_error("SQLFetch", rc, SQL_HANDLE_STMT, stmt);
         }
         require_exact_success(SQLFreeStmt(stmt, SQL_CLOSE), "SQLFreeStmt(SQL_CLOSE)",
@@ -1301,12 +1313,17 @@ std::optional<std::int64_t> query_bigint(SQLHSTMT stmt, const std::string& sql) 
     return result;
 }
 
-// Whole milliseconds of CPU SQL Server's schedulers have reported since startup.
-// `sys.dm_exec_sessions.cpu_time` was tried first: it advances in 15.6 ms clock
-// ticks and read 8-35% low against `sys.dm_exec_query_stats` in the perf lab.
+// Whole milliseconds of CPU since SQL Server started: its schedulers' workers'
+// (`sys.dm_os_schedulers`), and every thread's of its process, user and kernel
+// (`sys.dm_os_sys_info`). The schedulers do not count preemptive work, which
+// includes the socket I/O where MARS costs SQL Server most: in the perf lab they
+// saw less than a fifth of the extra CPU SQL Server spent on a streamed LOB
+// insert with MARS on. `sys.dm_exec_sessions.cpu_time` advances in 15.6 ms clock
+// ticks and read 8-35% low against `sys.dm_exec_query_stats` there.
 constexpr const char* kServerCpuQuery =
-    "SELECT CAST(COALESCE(SUM(CAST(total_cpu_usage_ms AS bigint)), 0) AS bigint) "
-    "FROM sys.dm_os_schedulers WHERE status = N'VISIBLE ONLINE'";
+    "SELECT (SELECT CAST(COALESCE(SUM(CAST(total_cpu_usage_ms AS bigint)), 0) AS bigint) "
+    "FROM sys.dm_os_schedulers WHERE status = N'VISIBLE ONLINE'), "
+    "CAST(process_user_time_ms + process_kernel_time_ms AS bigint) FROM sys.dm_os_sys_info";
 
 }  // namespace
 
@@ -1319,10 +1336,11 @@ ServerCpuProbe::ServerCpuProbe(const Config& config) {
             monitor_config.mars_mode = "off";
         }
         monitor_ = std::make_unique<OdbcSession>(monitor_config);
-        const auto milliseconds = query_bigint(monitor_->admin_statement(), kServerCpuQuery);
-        if (!milliseconds || *milliseconds <= 0) {
+        const auto milliseconds = query_bigints<2>(monitor_->admin_statement(), kServerCpuQuery);
+        if (!milliseconds || (*milliseconds)[0] <= 0 || (*milliseconds)[1] <= 0) {
             throw std::runtime_error(
-                "sys.dm_os_schedulers reports no CPU; SQL Server 2016 or later is required");
+                "sys.dm_os_schedulers or sys.dm_os_sys_info reports no CPU; SQL Server 2016 or "
+                "later is required");
         }
     } catch (const std::exception& error) {
         monitor_.reset();
@@ -1332,13 +1350,15 @@ ServerCpuProbe::ServerCpuProbe(const Config& config) {
 
 ServerCpuProbe::~ServerCpuProbe() = default;
 
-std::optional<double> ServerCpuProbe::read() {
+std::optional<ServerCpu> ServerCpuProbe::read() {
     if (!monitor_) {
         return std::nullopt;
     }
     try {
-        if (const auto milliseconds = query_bigint(monitor_->admin_statement(), kServerCpuQuery)) {
-            return static_cast<double>(*milliseconds) / 1000.0;
+        if (const auto milliseconds =
+                query_bigints<2>(monitor_->admin_statement(), kServerCpuQuery)) {
+            return ServerCpu{static_cast<double>((*milliseconds)[0]) / 1000.0,
+                             static_cast<double>((*milliseconds)[1]) / 1000.0};
         }
     } catch (const std::exception& error) {
         std::cerr << "server_cpu_seconds no longer measured: " << error.what() << '\n';

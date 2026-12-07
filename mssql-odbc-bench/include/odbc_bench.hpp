@@ -287,10 +287,20 @@ private:
     SQLHSTMT admin_stmt_ = SQL_NULL_HSTMT;
 };
 
-/// SQL Server's CPU across all of its online schedulers, read before and after
-/// each sample from a second connection so the measured one runs nothing extra.
-/// It counts every session on the instance, so it describes the benchmark only
-/// where nothing else runs there, as on the perf hosts.
+/// SQL Server's CPU since it started.
+struct ServerCpu {
+    /// Used by the workers of its schedulers, to the millisecond.
+    double worker_seconds = 0;
+    /// Used by every thread of its process, in user and kernel mode. It includes
+    /// the socket I/O the schedulers do not count, but advances in clock ticks
+    /// (15.6 ms on Windows), so it describes only samples far longer than that.
+    double process_seconds = 0;
+};
+
+/// SQL Server's CPU, read before and after each sample from a second connection
+/// so the measured one runs nothing extra. It counts all of SQL Server, so it
+/// describes the benchmark only where nothing else runs there, as on the perf
+/// hosts.
 ///
 /// Evidence for the MARS gate policy (`perf-lab/mars-gate-policy.md`); no verdict
 /// depends on it. It measures nothing without `VIEW SERVER STATE`, and stops
@@ -303,8 +313,7 @@ public:
     ServerCpuProbe(const ServerCpuProbe&) = delete;
     ServerCpuProbe& operator=(const ServerCpuProbe&) = delete;
 
-    /// SQL Server's CPU so far, in seconds.
-    std::optional<double> read();
+    std::optional<ServerCpu> read();
 
 private:
     std::unique_ptr<OdbcSession> monitor_;
