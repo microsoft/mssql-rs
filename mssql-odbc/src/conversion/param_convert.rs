@@ -297,6 +297,29 @@ pub(crate) unsafe fn bound_param_to_rpc(
     Ok((parameter, outcome))
 }
 
+/// Builds the declaration template for a buffered data-at-execution parameter.
+///
+/// The application value is not read: the typed NULL supplies the target SQL
+/// type and metadata, while the actual value is converted after `SQLPutData`.
+///
+/// # Safety
+/// The binding's metadata must be valid; its value buffer is never accessed.
+pub(crate) unsafe fn buffered_dae_template(
+    name: impl Into<Option<String>>,
+    param: &BoundParam,
+    udt_names: Option<&UdtNames>,
+    long_as_max: bool,
+) -> Result<RpcParameter, ParamBuildError> {
+    let mut null_indicator = SQL_NULL_DATA;
+    let mut template = *param;
+    template.strlen_or_ind_ptr = &mut null_indicator;
+    template.octet_length_ptr = std::ptr::null_mut();
+    let (parameter, _) = unsafe { bound_param_to_rpc(name, &template, udt_names, long_as_max) }?;
+    parameter
+        .into_deferred_data_at_exec()
+        .map_err(|_| ParamBuildError::Value(ConvError::Internal))
+}
+
 /// Reads the application's value buffer and produces the corresponding
 /// [`SqlType`].
 ///
@@ -1049,12 +1072,11 @@ impl DaeTranscode {
     /// completed, so they decode lossily, as the materialized path would.
     ///
     /// Reports loss as [`Self::push`] does.
-    pub(crate) fn finish(&self, carry: &mut Vec<u8>) -> DaeChunk {
+    pub(crate) fn finish(&self, carry: &[u8]) -> DaeChunk {
         if carry.is_empty() {
             return DaeChunk::exact(Vec::new());
         }
-        let tail = std::mem::take(carry);
-        self.encode(&self.decode(&tail))
+        self.encode(&self.decode(carry))
     }
 
     /// How many trailing bytes begin a character that is not finished yet.
@@ -5599,7 +5621,7 @@ mod tests {
         );
         let second = transcode.push(&mut carry, &[0xA9]).bytes;
         assert_eq!(second, vec![0xE9, 0x00], "the completed sequence follows");
-        assert!(transcode.finish(&mut carry).bytes.is_empty());
+        assert!(transcode.finish(&carry).bytes.is_empty());
     }
 
     /// Drives a whole streamed value through `transcode`, chunk by chunk, and
@@ -5613,7 +5635,7 @@ mod tests {
             had_loss |= pushed.had_loss;
             out.extend(pushed.bytes);
         }
-        let tail = transcode.finish(&mut carry);
+        let tail = transcode.finish(&carry);
         had_loss |= tail.had_loss;
         out.extend(tail.bytes);
         (out, had_loss)
@@ -5661,7 +5683,7 @@ mod tests {
         // U+00E9 as UTF-16LE, split between its two bytes.
         assert!(transcode.push(&mut carry, &[0xE9]).bytes.is_empty());
         assert_eq!(transcode.push(&mut carry, &[0x00]).bytes, vec![0xE9]);
-        assert!(transcode.finish(&mut carry).bytes.is_empty());
+        assert!(transcode.finish(&carry).bytes.is_empty());
 
         // A surrogate pair, whole and then split at every offset. U+1F600 has
         // no representation in this collation's code page, so every split must
@@ -5685,11 +5707,7 @@ mod tests {
         let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_WVARCHAR, SqlCollation::default());
         let mut carry = Vec::new();
         assert!(transcode.push(&mut carry, &[0xC3]).bytes.is_empty());
-        assert_eq!(
-            transcode.finish(&mut carry).bytes,
-            vec![0xFD, 0xFF],
-            "U+FFFD"
-        );
+        assert_eq!(transcode.finish(&carry).bytes, vec![0xFD, 0xFF], "U+FFFD");
     }
 
     /// The same truncated tail against a *narrow* target is the one
@@ -5708,7 +5726,7 @@ mod tests {
         let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_VARCHAR, windows_1252_collation());
         let mut carry = Vec::new();
         assert!(transcode.push(&mut carry, &[0xC3]).bytes.is_empty());
-        let tail = transcode.finish(&mut carry);
+        let tail = transcode.finish(&carry);
         assert_eq!(tail.bytes, b"?", "U+FFFD has no CP1252 representation");
         assert!(tail.had_loss);
     }

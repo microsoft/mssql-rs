@@ -38,9 +38,12 @@ retains incomplete encoded units between chunks.
 streaming strategy or `ColumnSize` bounds. The option is captured when execution
 starts so deferred, buffered parameters use the same policy. Fixed-width SQL
 types such as `SQL_CHAR`, `SQL_WCHAR`, and `SQL_BINARY` are buffered for ordinary
-conversion rather than sent with an incompatible PLP header. A mixed sequence
-can also buffer an earlier PLP-capable parameter until a later buffered value
-becomes available.
+conversion rather than sent with an incompatible PLP header. When a streamable
+DAE parameter comes before a buffered scalar DAE parameter, it streams in place;
+the RPC pauses at the later parameter until its chunks have been collected and
+converted. If the first DAE parameter is buffered, or a later buffered TVP
+requires deferred execution, the sequence is still collected before the RPC
+opens.
 
 Bounded variable declarations are narrowed only where their length can be
 enforced; legacy type selection does not depend on that narrowing guard.
@@ -235,7 +238,9 @@ msodbcsql's `AddRPCUserParameters` does: a bound parameter after a DAE one is
 written when that DAE value closes. Values are unnamed and bind by ordinal, so
 a later `sp_execute` or parameter array against the plan binds correctly
 (AB#50084). The `SQLParamData` token sequence follows ascending parameter
-number.
+number. A buffered scalar DAE value following a streamed value has its target
+SQL declaration written from the execute-time binding metadata; its converted
+value is inserted only when its token closes.
 
 ### State Lifecycle
 
