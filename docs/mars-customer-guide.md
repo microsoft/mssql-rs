@@ -21,11 +21,15 @@ long with MARS as without it, a few take longer, and two are faster.
   transaction belongs to its connection, so separate connections cannot share
   it.
 
+Before turning it on, check that the application does not begin a transaction
+with T-SQL in one batch and end it in another; see
+[Using MARS well](#using-mars-well).
+
 ## When to leave it off
 
 - **Write-heavy workloads.** SQL Server does more work for each statement that
-  arrives on a MARS session. Parameter-array and prepared inserts take 4–6%
-  longer, and 5–7% longer with Microsoft ODBC Driver 18.
+  arrives on a MARS session. Parameter-array inserts take 4–6% longer (5–7%
+  with Microsoft ODBC Driver 18).
 - **Uploading large values.** SQL Server lets a MARS client have only four
   packets in flight, so a 1 MiB `varbinary` parameter streamed with
   `SQLPutData` takes 12% longer (9% with Microsoft ODBC Driver 18).
@@ -42,13 +46,14 @@ Negative means faster with MARS.
 
 | Workload | This driver | Microsoft ODBC Driver 18 |
 |---|---:|---:|
-| Fetch 64 or 1,000 rows per call (7 workloads, up to 2 million rows or 600 columns) | −1.2% to +1.4% | — |
+| Fetch 64 to 1,000 rows per call (8 workloads, up to 2 million rows or 600 columns) | −1.2% to +1.4% | — |
 | Fetch one row per call (100,000 and 200,000 rows) | +3.7%, +1.5% | — |
+| Fetch one row per call and read its columns with `SQLGetData` (3 workloads) | +1.0% to +2.5% | — |
 | Small queries: `SELECT 1`, 16 KB of text | +0.6%, +4.0% | +2.3%, +2.4% |
-| One-row queries with 1 to 1,000 parameters | 0% to +5% | +0.7% to +5.3% |
+| One-row queries with 1 to 1,000 parameters | −0.2% to +5.2% | +0.7% to +5.3% |
 | SQLAlchemy checkout, Django `get` | +4.3%, +0.6% | +4.1%, +4.2% |
-| `executemany` insert of 2,000 rows | +6.0% | +6.4% |
-| Prepared inserts of 1,000 rows, 33 KB and 128 KB | +4.8%, +3.7% | +6.7%, +5.4% |
+| Parameter-array insert of 2,000 rows | +6.0% | +6.4% |
+| `mssql-python` `executemany` of 1,000 rows, 33 KB and 128 KB | +4.8%, +3.7% | +6.7%, +5.4% |
 | 1 MiB `varbinary` streamed with `SQLPutData` | +11.6% | +9.3% |
 | 1 MiB `nvarchar` streamed with `SQLPutData` | −5.7% | +2.2% |
 | LOB reads with `SQLGetData` in 8 KB chunks | −9.8% | — |
@@ -56,18 +61,20 @@ Negative means faster with MARS.
 Measured with `mssql-odbc-bench` on one Windows VM (32 vCPUs) running SQL
 Server 2025 and the benchmark, over TLS with 16 KB packets: four alternating
 pairs of five samples per workload, as the CI performance gate runs them. This
-driver is at commit `2db6557d`; Microsoft ODBC Driver 18 is 18.6.2.1. Over a
-network every request also pays the round trip, with MARS or without it, so
-small requests lose less, relatively, than here; uploads and, on older servers,
-large reads lose more.
+driver is built from commit `1f804a84`; Microsoft ODBC Driver 18 is 18.6.2.1.
+This driver's parameter row comes from two further runs, because one round of
+the first was disturbed. Over a network every request also pays the round
+trip, with MARS or without it, so small requests lose less, relatively, than
+here; uploads and, on older servers, large reads lose more.
 
 ## Why
 
 ### SQL Server's cost per request
 
 Every request and response passes through SQL Server's MARS session layer. For
-inserts, SQL Server's CPU per statement rose 12–14% with MARS, with this driver
-and with Microsoft ODBC Driver 18 alike, so neither driver can avoid it. The
+the 2,000-row parameter-array insert, SQL Server's CPU per statement rose
+12–13% with MARS with this driver and 14% with Microsoft ODBC Driver 18, so
+neither driver can avoid it. The
 [MARS gate policy](../mssql-odbc-bench/perf-lab/mars-gate-policy.md#sql-server-statement-cpu)
 records the measurements.
 
@@ -84,11 +91,13 @@ Through `mssql-tds`, a 1 MiB batch takes 2.5 times as long as without MARS
 ### Large reads depend on the server
 
 For downloads the client grants the credit. With SQL Server 2017 or later this
-driver starts each session at 512 KiB of credit and grows it to 8 MiB for a
-reader that keeps up, so a 4 MiB result reads at 354 MiB/s with TLS against
-403 MiB/s without MARS (SQL Server 2025). Servers older than SQL Server 2017,
-and Azure SQL Database, which reports version 12.0, keep the protocol's default
-of four packets per session. With that window, a 4 MiB result read at
+driver starts each session at about 512 KiB of credit and grows it to about
+8 MiB for a reader that keeps up (less with packets smaller than the default
+8,000 bytes), so a 4 MiB result reads at 354 MiB/s with TLS against
+403 MiB/s without MARS (SQL Server 2025). With servers older than SQL Server
+2017, and with Azure SQL Database, which reports version 12.0, the driver keeps
+the protocol's default of four packets per session, because those servers are
+not verified to honor a wider window. With that window, a 4 MiB result read at
 57 MiB/s, against 747 MiB/s without MARS on the same path, and the gap widens
 as round trips get longer.
 
@@ -101,17 +110,21 @@ reads overlaps the application's own.
 
 ## Using MARS well
 
+- **Manage transactions through the API.** SQL Server rolls back a transaction
+  that a MARS batch begins with T-SQL `BEGIN TRAN` and leaves open when the
+  batch ends (error 3997), so a `BEGIN TRAN` sent in one batch and a `COMMIT`
+  sent in another stop working when MARS is turned on. Begin and end
+  transactions through the library instead, as Microsoft's MARS guidance also
+  recommends; in ODBC, turn `SQL_ATTR_AUTOCOMMIT` off and call `SQLEndTran`.
+  One transaction spans every session of the connection, and SQL Server refuses
+  to commit or roll back while another request in it is active (error 3981).
+  `SQLEndTran` closes the connection's open cursors first; with the other
+  libraries, finish or close other requests before ending a transaction.
 - **Read results to the end, or close them.** A request keeps its session busy
   until its results are read. A statement closed with rows still unread is
   cancelled, usually at the cost of a round trip, before its session is reused.
   If the driver cannot confirm that a request has stopped, it closes the
   connection rather than reuse a session whose request may still run.
-- **End transactions through the API.** One transaction spans every session of
-  the connection, and SQL Server refuses to commit or roll back while another
-  request in it is active (error 3981). `SQLEndTran` closes the connection's
-  open cursors first; with the other libraries, finish or close other requests
-  before ending a transaction. Prefer API calls to T-SQL `BEGIN`, `COMMIT` and
-  `ROLLBACK`, as Microsoft's MARS guidance also does.
 - **Do not change the database or language in overlapping batches.** SQL
   Server gives each MARS batch a copy of the connection's settings and copies it
   back when the batch ends, so a `USE` in one batch can be undone by another
@@ -120,9 +133,9 @@ reads overlaps the application's own.
   the server uses, which can differ from what Microsoft ODBC Driver 18 reports
   ([parity deviation 48](../mssql-odbc/docs/parity-deviations.md)).
 - **Expect long statements to hold up the others.** SQL Server switches between
-  the requests of a connection only while a statement returns rows (`SELECT`,
-  `FETCH`, `RECEIVE`). Other statements, such as a long `UPDATE`, run to
-  completion first.
+  the requests of a connection only while a statement returns rows (for example
+  `SELECT`, `FETCH`, `RECEIVE`). Other statements, such as a long `UPDATE`, run
+  to completion first.
 - **Each active statement uses a session of its own.** The connection keeps up
   to 10 idle sessions for reuse and closes the rest.
 - **Pools keep MARS and non-MARS connections apart.** `mssql-rs` pools each
