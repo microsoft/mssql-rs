@@ -87,8 +87,8 @@ fn sql_disconnect_safe(dbc: &DbcHandle) -> SqlReturn {
     }
 
     // Manual-commit mode leaves a driver-begun transaction open between
-    // statements. It holds no user work, so roll it back explicitly instead of
-    // relying on the server's cleanup when the socket closes.
+    // statements. Like msodbcsql, leave it to the server's rollback at socket
+    // close; only user work another thread started since is rolled back here.
     rollback_before_disconnect(dbc);
 
     let Ok(mut state) = dbc.inner.lock() else {
@@ -166,8 +166,10 @@ pub(super) fn clear_session(dbc: &DbcHandle, state: &mut DbcState) {
     state.database_user_name = None;
     state.database_read_only = None;
     state.alias_types = None;
+    state.catalog_procedures = Default::default();
     state.last_collation_code_page = None;
     state.last_char_set = None;
+    state.server_version = None;
     state.connection_state = ConnectionState::Disconnected;
 }
 

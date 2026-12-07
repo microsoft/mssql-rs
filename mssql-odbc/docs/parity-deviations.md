@@ -550,6 +550,19 @@ msodbcsql build is measured.
     not a measured retail claim. A comparison that records `SQL_DRIVER_VER`
     and the tested msodbcsql build would close that evidence gap. Decision
     recorded in #547. Human parity sign-off has not been recorded.
+
+    The same budget also covers the `_170`-to-`_100` missing-procedure fallback
+    in `SQLColumns` and `SQLGetTypeInfo`. If server error 2812 arrives after
+    earlier work exhausted the original budget, this fallback reports `HYT00`
+    without sending `_100`; it does not retain the 2812 as an object-resolution
+    error. `missing_procedure_fallback_does_not_restart_an_exhausted_budget`
+    exercises both exported APIs after a delayed SET and delayed 2812, and
+    asserts that no legacy RPC is sent. The JSON-enabled native reference
+    (`feature/JsonFeature`, `f112bcf703ff64cd2e46c9bee606e50289980ea5`) re-enters
+    `DoDD` (`sqlcdd.cpp:1998`) or `SQLGetTypeInfoW` (`:2409`), then
+    `SQLExecDirectW` (`:1973`, `:2389`), with a fresh timeout. That timeout
+    difference remains source-verified, not a live native timing measurement.
+    This extends the existing budget policy rather than changing it.
 21. **An oversized `sql_variant` payload with a non-zero overflow is refused by
     the driver, not the server.** `sql_variant` cannot hold a `max` type
     (server error 529), so a payload past the 8000-byte ceiling has to be
@@ -1596,4 +1609,65 @@ msodbcsql build is measured.
     unmeasured; running the same values against Linux msodbcsql under a UTF-8
     and a CP932 locale would close it. Chosen by the change author for
     [AB#49106](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/49106);
+    maintainer sign-off is pending review.
+
+46. **Setting isolation while a driver-begun transaction is open reopens it
+    under the new level.** In manual-commit mode that empty transaction is open
+    after the autocommit OFF switch and, with `SQL_COPT_SS_AUTOBEGINTXN`, after
+    every `SQLEndTran`. msodbcsql (`sqlcmisc.cpp`, `SQL_ATTR_TXN_ISOLATION`)
+    sends only the SET inside it; for SNAPSHOT, SQL Server accepts the SET and
+    then fails the next data access with 3951 (`42000`). This driver's
+    `set_txn_isolation` rolls the empty transaction back, sends the SET, and
+    begins again, so the next statement succeeds. The four ODBC-standard levels
+    behave the same on both drivers. The deviation predates the `SQLEndTran`
+    fold, via the autocommit switch; the fold makes it reachable after every
+    `SQLEndTran`.
+
+    **Evidence level: measured.** msodbcsql 18.07.0001 against SQL Server 2022
+    with `ALLOW_SNAPSHOT_ISOLATION ON`: autocommit OFF, SNAPSHOT, then `SELECT`
+    returns `42000`/3951 there and succeeds here; the same after an insert and
+    `SQLEndTran(SQL_COMMIT)`. Not in e2e, which cannot assume a
+    snapshot-enabled database. Recorded by user decision for
+    [AB#50902](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50902);
+    maintainer sign-off is pending review.
+
+47. **A commit or rollback that loses the connection reports `08007`;
+    msodbcsql reports `08S01`.** This covers `SQLEndTran`, and enabling
+    `SQL_ATTR_AUTOCOMMIT` while the application's transaction is open.
+    msodbcsql has no `08007` resource. Its request fails in the network
+    layer, which posts `IDS_08_S01` (`tds/TdsSend.cpp:1246`,
+    `tds/Parse.cpp:1449`). ODBC defines `08007` as a connection failure
+    during a transaction, so it tells the application that the transaction's
+    outcome is unknown; `08S01` does not.
+
+    **Evidence level: measured.** Windows msodbcsql 18.07.0001 against SQL
+    Server 2022 (`16.0.1220.3`), `ConnectRetryCount=0`, after the session was
+    `KILL`ed from another connection: commit, rollback, and enabling
+    autocommit each returned `08S01` there and `08007` here.
+    `failed_autocommit_commit_does_not_strand_the_local_transaction_flag`
+    (`mssql-odbc/src/api/txn.rs`) pins this driver's state. Retained
+    pre-existing behaviour by the change author for
+    [AB#50903](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50903);
+    maintainer sign-off is pending review.
+
+48. **Default connections can expose modern JSON/VECTOR catalog metadata.**
+    This driver preserves the TDS client's existing VECTOR-on request.
+    When the server acknowledges VECTOR, `SQLColumns` and `SQLGetTypeInfo`
+    select `sp_columns_170` and `sp_datatype_info_170`, including native-type
+    rows. JSON acknowledgement alone is not sufficient. msodbcsql defaults
+    VECTOR off (`Sql/Ntdbms/sqlncli/odbc/sqlcconn.cpp:3289`) and selects `_170`
+    only after VECTOR acknowledgement (`sqlcdd.cpp:1643`, `:2196`), so its
+    default connection uses `_100` even on a JSON-capable server; that legacy
+    columns procedure omits native JSON columns. Sources:
+    `feature/JsonFeature` at `f112bcf703ff64cd2e46c9bee606e50289980ea5`.
+
+    Preserving the established Rust VECTOR default avoids changing the
+    connection contract as a side effect of catalog discovery. The
+    `VectorTypeSupport` keyword is still ignored by this driver; implementing
+    that option remains [AB#48326](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48326).
+    `DefaultsKeepEachDriversEstablishedVectorPolicy` compares each driver's
+    rows with its expected server procedure rather than skipping the native
+    leg. This is not a claim that the default catalog rows match between
+    drivers. Retained by the change author for
+    [AB#50722](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50722);
     maintainer sign-off is pending review.

@@ -248,12 +248,19 @@ void MSSQL_SQLCMD_CALL mssql_sqlcmd_free_text(const uint16_t* text, size_t len);
 /* Microsoft Entra (-G). With driver_connect, sqlcmd's own driver logs in with
    it. Without it, diagnose does not acquire tokens: with a method that needs
    one it goes as far as the server's request for a token, and the login is not
-   evaluated. -G without -U or -P (integrated) has no value yet: the driver
-   uses it or Windows authentication, depending on the server. */
+   evaluated. */
 #define MSSQL_SQLCMD_AUTH_ENTRA_PASSWORD 2     /* -G -U: user and password */
 #define MSSQL_SQLCMD_AUTH_ENTRA_ACCESS_TOKEN 3 /* -G -P without -U: password is
                                                   the -P value, the file sqlcmd
                                                   reads the access token from */
+#define MSSQL_SQLCMD_AUTH_ENTRA_INTEGRATED 4   /* -G without -U or -P
+                                                  (ActiveDirectoryIntegrated):
+                                                  Microsoft Entra when the
+                                                  server's pre-login answer
+                                                  requires it on an encrypted
+                                                  connection, Windows
+                                                  authentication (Kerberos
+                                                  elsewhere) otherwise */
 
 #define MSSQL_SQLCMD_ENCRYPT_OPTIONAL 0  /* -No */
 #define MSSQL_SQLCMD_ENCRYPT_MANDATORY 1 /* -N, -Nm (sqlcmd's default) */
@@ -300,6 +307,18 @@ void MSSQL_SQLCMD_CALL mssql_sqlcmd_free_text(const uint16_t* text, size_t len);
 #define MSSQL_SQLCMD_INTENT_DEFAULT 0    /* not given: read-write */
 #define MSSQL_SQLCMD_INTENT_READ_WRITE 1
 #define MSSQL_SQLCMD_INTENT_READ_ONLY 2  /* -K ReadOnly */
+
+/* ip_address_preference, as the data source's IpAddressPreference sets it. */
+#define MSSQL_SQLCMD_IP_PREFERENCE_DEFAULT 0          /* not given: IPv4 first */
+#define MSSQL_SQLCMD_IP_PREFERENCE_IPV4_FIRST 1
+#define MSSQL_SQLCMD_IP_PREFERENCE_IPV6_FIRST 2
+#define MSSQL_SQLCMD_IP_PREFERENCE_PLATFORM_DEFAULT 3 /* UsePlatformDefault */
+
+/* transparent_network_ip_resolution, as the data source's
+   TransparentNetworkIPResolution sets it. */
+#define MSSQL_SQLCMD_TNIR_DEFAULT 0 /* not given */
+#define MSSQL_SQLCMD_TNIR_ENABLED 1
+#define MSSQL_SQLCMD_TNIR_DISABLED 2
 /* One diagnostic record of sqlcmd's own driver connection, as sqlcmd reads it. */
 typedef struct MssqlSqlcmdDriverRecord {
     MssqlSqlcmdText sql_state; /* the ODBC SQLSTATE */
@@ -403,6 +422,31 @@ typedef struct MssqlSqlcmdDiagnosticsRequest {
     MssqlSqlcmdText packet_size_source_name;
     MssqlSqlcmdText dedicated_admin_source_name;
     MssqlSqlcmdText workstation_name_source_name;
+    /* Appended in 0.1.x: the data source's connection settings that diagnose
+       reports (and passes server_spn, attach_db_file, server_certificate and
+       ip_address_preference to its own client); a caller
+       that leaves them zeroed gets the defaults. A source is MSSQL_SQLCMD_SOURCE_*. */
+    MssqlSqlcmdText server_spn;         /* ServerSPN; NULL or empty when not given */
+    MssqlSqlcmdText attach_db_file;     /* AttachDBFileName; NULL or empty when not given */
+    MssqlSqlcmdText server_certificate; /* -J or ServerCertificate: a certificate
+                                           file; NULL or empty when not given */
+    MssqlSqlcmdText failover_partner;   /* Failover_Partner; reported only: the
+                                           diagnostic client does not fail over */
+    int32_t ip_address_preference;      /* MSSQL_SQLCMD_IP_PREFERENCE_* */
+    int32_t transparent_network_ip_resolution; /* MSSQL_SQLCMD_TNIR_*; reported only:
+                                                  the diagnostic client does not model it */
+    int32_t server_spn_source;
+    int32_t attach_db_file_source;
+    int32_t server_certificate_source;
+    int32_t failover_partner_source;
+    int32_t ip_address_preference_source;
+    int32_t transparent_network_ip_resolution_source;
+    MssqlSqlcmdText server_spn_source_name;
+    MssqlSqlcmdText attach_db_file_source_name;
+    MssqlSqlcmdText server_certificate_source_name;
+    MssqlSqlcmdText failover_partner_source_name;
+    MssqlSqlcmdText ip_address_preference_source_name;
+    MssqlSqlcmdText transparent_network_ip_resolution_source_name;
 } MssqlSqlcmdDiagnosticsRequest;
 
 /* Diagnoses the connection up to request->depth (name resolution, SQL Server

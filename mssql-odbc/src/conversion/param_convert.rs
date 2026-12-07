@@ -312,6 +312,37 @@ pub(crate) unsafe fn bound_param_to_rpc_encoded(
     Ok((parameter, outcome))
 }
 
+/// Builds the declaration template for a buffered data-at-execution parameter.
+///
+/// The application value is not read: the typed NULL supplies the target SQL
+/// type and metadata, while the actual value is converted after `SQLPutData`.
+///
+/// # Safety
+/// The binding's metadata must be valid; its value buffer is never accessed.
+pub(crate) unsafe fn buffered_dae_template(
+    name: impl Into<Option<String>>,
+    param: &BoundParam,
+    udt_names: Option<&UdtNames>,
+    long_as_max: bool,
+) -> Result<RpcParameter, ParamBuildError> {
+    let mut null_indicator = SQL_NULL_DATA;
+    let mut template = *param;
+    template.strlen_or_ind_ptr = &mut null_indicator;
+    template.octet_length_ptr = std::ptr::null_mut();
+    let (parameter, _) = unsafe {
+        bound_param_to_rpc_encoded(
+            name,
+            &template,
+            udt_names,
+            long_as_max,
+            ClientEncoding::UTF8,
+        )
+    }?;
+    parameter
+        .into_deferred_data_at_exec()
+        .map_err(|_| ParamBuildError::Value(ConvError::Internal))
+}
+
 /// Reads the application's value buffer and produces the corresponding
 /// [`SqlType`].
 ///
@@ -1118,12 +1149,11 @@ impl DaeTranscode {
     /// completed, so they decode lossily, as the materialized path would.
     ///
     /// Reports loss as [`Self::push`] does.
-    pub(crate) fn finish(&self, carry: &mut Vec<u8>) -> DaeChunk {
+    pub(crate) fn finish(&self, carry: &[u8]) -> DaeChunk {
         if carry.is_empty() {
             return DaeChunk::exact(Vec::new());
         }
-        let tail = std::mem::take(carry);
-        self.encode(&self.decode(&tail))
+        self.encode(&self.decode(carry))
     }
 
     /// How many trailing bytes begin a character that is not finished yet.
@@ -1289,7 +1319,7 @@ fn sql_family(sql_type: SqlSmallInt) -> Option<SqlFamily> {
     }
 }
 
-/// Shared native/TVP JSON text conversion. Syntax validation belongs to SQL Server.
+/// Native JSON text conversion. Syntax validation belongs to SQL Server.
 pub(crate) fn json_input_text(
     value: AppValue,
     encoding: ClientEncoding,
@@ -1306,6 +1336,13 @@ pub(crate) fn json_input_text(
             decode_utf16le(&bytes)
         }
         AppValue::NarrowText(bytes) => {
+            if encoding
+                .prefix_len(&bytes, bytes.len())
+                .map_err(ParamBuildError::Value)?
+                != bytes.len()
+            {
+                return Err(ParamBuildError::Value(ConvError::InvalidCharacterValue));
+            }
             let text = encoding.decode(&bytes).map_err(ParamBuildError::Value)?;
             if !wide && encoding.is_utf8() {
                 return Ok(SqlString::new(bytes, EncodingType::Utf8));
@@ -2486,20 +2523,17 @@ pub(crate) fn build_tvp_param_from_dae(
             let column = column
                 .as_ref()
                 .ok_or(ParamBuildError::TvpColumnUnbound(column_index))?;
-            let value = (|| {
-                let value = match cell.value.take() {
-                    Some(value) => value,
-                    None => buffered_dae_to_value(column, &cell.bytes, cell.is_null)?.0,
-                };
-                normalize_tvp_cell(column, value)
-            })()
-            .map_err(|error: ParamBuildError| {
-                ParamBuildError::TvpCellConversion {
+            let value = match cell.value.take() {
+                Some(value) => normalize_tvp_cell(column, value),
+                None => buffered_tvp_cell_to_value(column, &cell.bytes, cell.is_null),
+            }
+            .map_err(
+                |error: ParamBuildError| ParamBuildError::TvpCellConversion {
                     row: row_index,
                     column: column_index,
                     diagnostic: error.diag(),
-                }
-            })?;
+                },
+            )?;
             row.push(value);
         }
         rows.push(row);
@@ -2510,6 +2544,61 @@ pub(crate) fn build_tvp_param_from_dae(
         StatusFlags::NONE,
         SqlType::Table(type_name, Some(TvpTableData::new(column_defs, rows))),
     ))
+}
+
+/// Converts a TVP cell `SQLPutData` collected, exactly as the materialized
+/// table converts it.
+pub(crate) fn buffered_tvp_cell_to_value(
+    column: &BoundParam,
+    bytes: &[u8],
+    is_null: bool,
+) -> Result<SqlType, ParamBuildError> {
+    normalize_tvp_cell(column, buffered_dae_to_value(column, bytes, is_null)?.0)
+}
+
+/// The type name and column definitions a data-at-execution TVP streams with:
+/// its header goes out when the RPC opens and its rows follow as the
+/// application supplies them.
+///
+/// `None` when the type name or a column's metadata cannot be resolved up
+/// front. Such a table is collected instead, and the problem is reported when
+/// it is materialized.
+pub(crate) fn streamed_tvp_definition(
+    udt_names: Option<&UdtNames>,
+    columns: &[Option<BoundParam>],
+) -> Option<(TvpTypeName, Vec<TvpColumnDef>)> {
+    let type_name = tvp_type_name(udt_names).ok()?;
+    if columns.is_empty() {
+        return None;
+    }
+    let mut definitions = Vec::new();
+    definitions.try_reserve_exact(columns.len()).ok()?;
+    for column in columns {
+        definitions.push(tvp_column_def(column.as_ref()?).ok()?);
+    }
+    Some((type_name, definitions))
+}
+
+/// Whether a TVP cell supplied at execution can go to the wire chunk by chunk.
+///
+/// Only an unbounded MAX column with a C type of the same family qualifies:
+/// there the materialized conversion applies no length bound and the
+/// per-chunk [`DaeTranscode`] produces the bytes it would. Every other cell is
+/// collected and converted whole, so its truncation and conversion rules are
+/// unchanged; it is bounded by one cell, not the table.
+pub(crate) fn tvp_cell_streams(column: &BoundParam) -> bool {
+    let same_family = match column.sql_type {
+        SQL_VARCHAR | SQL_WVARCHAR => matches!(column.c_type, SQL_C_CHAR | SQL_C_WCHAR),
+        SQL_VARBINARY => column.c_type == SQL_C_BINARY,
+        _ => false,
+    };
+    same_family
+        && tvp_column_def(column).is_ok_and(|definition| {
+            matches!(
+                definition.column_type,
+                SqlType::VarcharMax(_) | SqlType::NVarcharMax(_) | SqlType::VarBinaryMax(_)
+            )
+        })
 }
 
 /// # Safety
@@ -2636,6 +2725,10 @@ fn tvp_type_name(names: Option<&UdtNames>) -> Result<TvpTypeName, ParamBuildErro
 /// `None`-valued template (`Decimal`/`Numeric`/`Time`/`DateTime2`/
 /// `DateTimeOffset`).
 fn tvp_column_def(column: &BoundParam) -> Result<TvpColumnDef, ParamBuildError> {
+    // AB#50723: JSON TVP columns need text transport, not native JSON metadata.
+    if column.sql_type == SQL_SS_JSON {
+        return Err(ParamBuildError::UnsupportedSqlType(SQL_SS_JSON));
+    }
     let (template, metadata) = typed_null(
         column.sql_type,
         column.column_size,
@@ -2715,6 +2808,7 @@ mod tests {
         SQL_C_TYPE_TIMESTAMP, SQL_C_UBIGINT, SQL_C_WCHAR, SQL_DATA_AT_EXEC, SQL_DEFAULT_PARAM,
         SQL_NO_TOTAL, SQL_NTS, SQL_NULL_DATA, SQL_PARAM_INPUT, SQL_SS_UDT, SqlULen,
     };
+    use crate::api::sqlstate::{SQLSTATE_22018, SQLSTATE_HYC00};
     use std::ffi::c_void;
 
     /// A `ColumnSize` past every non-`max` limit, as an application binding an
@@ -4448,6 +4542,34 @@ mod tests {
     }
 
     #[test]
+    fn json_bound_code_page_tail_is_not_replaced() {
+        let encoding = ClientEncoding::for_code_page(932).unwrap();
+        for mut bytes in [vec![0x82], b"[1]\x82".to_vec()] {
+            let mut length = SqlLen::try_from(bytes.len()).unwrap();
+            let mut binding = param(SQL_C_CHAR, bytes.as_mut_ptr().cast(), &mut length);
+            binding.sql_type = SQL_SS_JSON;
+            let error =
+                unsafe { bound_param_to_value_encoded(&binding, None, encoding) }.unwrap_err();
+            assert_eq!(
+                error,
+                ParamBuildError::Value(ConvError::InvalidCharacterValue)
+            );
+            assert_eq!(error.diag().state, SQLSTATE_22018);
+        }
+        let mut bytes = *b"[\"\x82\xa0\"]";
+        let mut length = SqlLen::try_from(bytes.len()).unwrap();
+        let mut binding = param(SQL_C_CHAR, bytes.as_mut_ptr().cast(), &mut length);
+        binding.sql_type = SQL_SS_JSON;
+        assert_eq!(
+            unsafe { bound_param_to_value_encoded(&binding, None, encoding) }
+                .unwrap()
+                .0
+                .0,
+            SqlType::Json(Some(SqlJson::new("[\"\u{3042}\"]".as_bytes().to_vec())))
+        );
+    }
+
+    #[test]
     fn json_dae_reassembles_every_utf8_and_utf16_split() {
         let text = "[\"\u{e9}\u{1f600}\"]";
         for (c_type, bytes) in [
@@ -4939,6 +5061,33 @@ mod tests {
         }
         .unwrap_err();
         assert!(matches!(err, ParamBuildError::TvpColumnUnbound(0)));
+    }
+
+    #[test]
+    fn json_tvp_columns_are_rejected_until_text_transport_is_supported() {
+        let names = UdtNames {
+            tvp_type_name: "JsonList".into(),
+            ..Default::default()
+        };
+        let mut bytes = [b'[', 0, b'1', 0, b']', 0];
+        let mut length = SqlLen::try_from(bytes.len()).unwrap();
+        let mut column = param(SQL_C_WCHAR, bytes.as_mut_ptr().cast(), &mut length);
+        column.sql_type = SQL_SS_JSON;
+        let columns = [Some(column)];
+        let mut count = 1;
+        let mut tvp = param(SQL_C_BINARY, std::ptr::null_mut(), &mut count);
+        tvp.column_size = 1;
+        let error = unsafe {
+            build_tvp_param(None, &tvp, Some(&names), &columns, 0, 0, SQL_BIND_BY_COLUMN)
+        }
+        .unwrap_err();
+        assert_eq!(error, ParamBuildError::UnsupportedSqlType(SQL_SS_JSON));
+        assert_eq!(error.diag().state, SQLSTATE_HYC00);
+        assert!(streamed_tvp_definition(Some(&names), &columns).is_none());
+        assert_eq!(
+            build_tvp_param_from_dae(None, Some(&names), &columns, 0, 1, &mut []).unwrap_err(),
+            ParamBuildError::UnsupportedSqlType(SQL_SS_JSON)
+        );
     }
 
     #[test]
@@ -5783,7 +5932,7 @@ mod tests {
         );
         let second = transcode.push(&mut carry, &[0xA9]).bytes;
         assert_eq!(second, vec![0xE9, 0x00], "the completed sequence follows");
-        assert!(transcode.finish(&mut carry).bytes.is_empty());
+        assert!(transcode.finish(&carry).bytes.is_empty());
     }
 
     /// Drives a whole streamed value through `transcode`, chunk by chunk, and
@@ -5797,7 +5946,7 @@ mod tests {
             had_loss |= pushed.had_loss;
             out.extend(pushed.bytes);
         }
-        let tail = transcode.finish(&mut carry);
+        let tail = transcode.finish(&carry);
         had_loss |= tail.had_loss;
         out.extend(tail.bytes);
         (out, had_loss)
@@ -5845,7 +5994,7 @@ mod tests {
         // U+00E9 as UTF-16LE, split between its two bytes.
         assert!(transcode.push(&mut carry, &[0xE9]).bytes.is_empty());
         assert_eq!(transcode.push(&mut carry, &[0x00]).bytes, vec![0xE9]);
-        assert!(transcode.finish(&mut carry).bytes.is_empty());
+        assert!(transcode.finish(&carry).bytes.is_empty());
 
         // A surrogate pair, whole and then split at every offset. U+1F600 has
         // no representation in this collation's code page, so every split must
@@ -5869,11 +6018,7 @@ mod tests {
         let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_WVARCHAR, SqlCollation::default());
         let mut carry = Vec::new();
         assert!(transcode.push(&mut carry, &[0xC3]).bytes.is_empty());
-        assert_eq!(
-            transcode.finish(&mut carry).bytes,
-            vec![0xFD, 0xFF],
-            "U+FFFD"
-        );
+        assert_eq!(transcode.finish(&carry).bytes, vec![0xFD, 0xFF], "U+FFFD");
     }
 
     /// The same truncated tail against a *narrow* target is the one
@@ -5892,7 +6037,7 @@ mod tests {
         let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_VARCHAR, windows_1252_collation());
         let mut carry = Vec::new();
         assert!(transcode.push(&mut carry, &[0xC3]).bytes.is_empty());
-        let tail = transcode.finish(&mut carry);
+        let tail = transcode.finish(&carry);
         assert_eq!(tail.bytes, b"?", "U+FFFD has no CP1252 representation");
         assert!(tail.had_loss);
     }

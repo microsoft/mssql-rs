@@ -29,6 +29,7 @@
 use tracing::{debug, error};
 
 use mssql_tds::connection::tds_client::{ExecuteOptions, StreamedParamStatus};
+use mssql_tds::message::parameters::rpc_parameters::RpcParameter;
 
 use super::exec_common::{
     abort_dae_with_diag, clear_exec_started, fail_with_tds, finish_execute_with_param_warning,
@@ -39,10 +40,10 @@ use super::util::write_if_some;
 use crate::api::odbc_types::{
     SQL_ERROR, SQL_INVALID_HANDLE, SQL_NEED_DATA, SqlHandle, SqlPointer, SqlReturn,
 };
-use crate::conversion::error::ConvError;
+use crate::conversion::error::{ConvError, ConvOk};
 use crate::conversion::param_convert::{ParamBuildError, incomplete_utf16_tail};
 use crate::error::free_errors;
-use crate::handles::stmt::{DaeTarget, STMT_STATE_EXEC_STARTED};
+use crate::handles::stmt::{DaeState, DaeTarget, STMT_STATE_EXEC_STARTED};
 use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 /// Advances the data-at-execution parameter protocol.
 ///
@@ -172,6 +173,24 @@ fn collect_bound_tvp_cells(
     }
 }
 
+/// Buffered text is converted from its original bytes at close. Check any
+/// incomplete character against the encoded byte limit without consuming it
+/// before this call has claimed the parameter.
+fn buffered_tail_error(dae: &DaeState) -> Option<DiagMsg> {
+    if dae.progress.carry.is_empty() || !dae.current_collects() {
+        return None;
+    }
+    let param = dae.current_param()?;
+    let limit = param
+        .length_limit
+        .filter(|limit| limit.requires_encoded_input())?;
+    let tail = param.transcode?.finish(&dae.progress.carry);
+    limit
+        .fit(&tail.bytes, dae.progress.retained_units)
+        .err()
+        .map(|error| error.diag())
+}
+
 fn sql_param_data_operation(
     statement_handle: SqlHandle,
     stmt: &StmtHandle,
@@ -183,7 +202,7 @@ fn sql_param_data_operation(
     // The first call has no open parameter to close: it opens parameter 0 and
     // hands the application its token. Every later call closes the parameter
     // the cursor is on before advancing.
-    let (is_first_call, current_ptr, cell_error) = {
+    let (is_first_call, streaming_first, current_ptr, cell_error) = {
         let Ok(mut stmt_state) = stmt.inner.lock() else {
             error!("SQLParamData: stmt mutex poisoned");
             return SQL_ERROR;
@@ -205,7 +224,12 @@ fn sql_param_data_operation(
             return SQL_ERROR;
         };
         let first = dae.cursor.is_none();
-        let cell_error = if first {
+        let streaming_first = first && !dae.deferred;
+        let cell_error = if streaming_first {
+            // The RPC is already open: bound TVP cells are written, not kept.
+            dae.advance();
+            None
+        } else if first {
             let cells = dae
                 .params()
                 .iter()
@@ -230,7 +254,12 @@ fn sql_param_data_operation(
         } else {
             None
         };
-        (first, stmt_state.dae_current_value_ptr(), cell_error)
+        (
+            first,
+            streaming_first,
+            stmt_state.dae_current_value_ptr(),
+            cell_error,
+        )
     };
 
     if let Some(error) = cell_error {
@@ -240,6 +269,16 @@ fn sql_param_data_operation(
             super::exec_common::post_param_row_build_error(&mut state, &error, 0);
         }
         return rc;
+    }
+
+    if streaming_first {
+        return super::dae_tvp::drive_streaming(
+            dbc,
+            stmt,
+            statement_handle,
+            value_ptr_ptr,
+            Vec::new(),
+        );
     }
 
     // Write the current parameter's application token to *value_ptr_ptr.
@@ -297,7 +336,7 @@ fn sql_param_data_operation(
                         Some(expected) if expected != dae.progress.bytes_sent => {
                             Some(ERR_DAE_LENGTH_MISMATCH)
                         }
-                        _ => None,
+                        _ => buffered_tail_error(dae),
                     }
                 })
             }
@@ -308,44 +347,6 @@ fn sql_param_data_operation(
 
     if let Some(diag) = close_error {
         error!("SQLParamData: current DAE parameter failed close-time validation");
-        return abort_dae_with_diag(dbc, stmt, statement_handle, diag);
-    }
-
-    let deferred_tail_error = {
-        let Ok(mut stmt_state) = stmt.inner.lock() else {
-            error!("SQLParamData: stmt mutex poisoned validating buffered transcoder tail");
-            return SQL_ERROR;
-        };
-        let Some(dae) = stmt_state.dae.as_mut() else {
-            error!("SQLParamData: DAE sequence vanished validating buffered transcoder tail");
-            return SQL_ERROR;
-        };
-        if !dae.deferred {
-            None
-        } else if let Some(limit) = dae
-            .current_param()
-            .and_then(|param| param.length_limit)
-            .filter(|limit| limit.requires_encoded_input())
-        {
-            let trailing = match dae.current_param().and_then(|param| param.transcode) {
-                Some(transcode) => transcode.finish(&mut dae.progress.carry).bytes,
-                None => Vec::new(),
-            };
-            let mut no_carry = Vec::new();
-            match limit.fit_chunk(&mut no_carry, &trailing, dae.progress.retained_units) {
-                Ok((_, consumed)) => {
-                    dae.progress.retained_units =
-                        dae.progress.retained_units.saturating_add(consumed);
-                    None
-                }
-                Err(error) => Some(error.diag()),
-            }
-        } else {
-            None
-        }
-    };
-    if let Some(diag) = deferred_tail_error {
-        error!("SQLParamData: buffered transcoder tail exceeds the parameter length");
         return abort_dae_with_diag(dbc, stmt, statement_handle, diag);
     }
 
@@ -403,54 +404,44 @@ fn sql_param_data_operation(
             let bytes = std::mem::take(&mut dae.progress.buffer);
             let is_null = dae.progress.is_null;
             match target {
-                DaeTarget::Parameter => dae.buffered.push((bound_index, bytes, is_null)),
+                DaeTarget::Parameter => {
+                    dae.buffered.push((bound_index, bytes, is_null));
+                    dae.advance();
+                }
                 DaeTarget::TvpCell {
                     tvp_index,
                     row_index,
                     column_index,
-                } => dae.tvp_cells.push(crate::handles::stmt::BufferedTvpCell {
-                    tvp_index,
-                    row_index,
-                    column_index,
-                    bytes,
-                    is_null,
-                    value: None,
-                }),
-                DaeTarget::TvpRowControl {
-                    tvp_index,
-                    row_index,
                 } => {
-                    let Some(batch_count) = dae.progress.tvp_row_batch_count else {
-                        error!("SQLParamData: TVP row-control value was not captured");
+                    dae.tvp_cells.push(crate::handles::stmt::BufferedTvpCell {
+                        tvp_index,
+                        row_index,
+                        column_index,
+                        bytes,
+                        is_null,
+                        value: None,
+                    });
+                    dae.advance();
+                }
+                DaeTarget::TvpRowControl { .. } => {
+                    if let Err(problem) = dae.close_tvp_row_control() {
+                        error!("SQLParamData: {problem}");
                         dae.return_client(client);
                         return SQL_ERROR;
-                    };
-                    if batch_count > 0 {
-                        let Some(batch_end) = row_index.checked_add(batch_count) else {
-                            error!("SQLParamData: TVP row batch count overflowed");
-                            dae.return_client(client);
-                            return SQL_ERROR;
-                        };
-                        let row_count = dae.tvp_row_counts.entry(tvp_index).or_default();
-                        let Some(total) = row_count.checked_add(batch_count) else {
-                            error!("SQLParamData: accumulated TVP row count overflowed");
-                            dae.return_client(client);
-                            return SQL_ERROR;
-                        };
-                        *row_count = total;
-                        dae.tvp_batches.insert(tvp_index, (row_index, batch_end));
-                        dae.advance();
-                    } else {
-                        dae.advance_past_tvp(tvp_index);
                     }
                 }
             }
-            if !matches!(target, DaeTarget::TvpRowControl { .. }) {
-                dae.advance();
-            }
-            let cell_error = collect_bound_tvp_cells(dae).err();
+            // Decided before collecting bound TVP cells: when every remaining
+            // token streams, those cells belong on the wire, not in the buffer.
+            let mut buffered_done = dae.buffered_phase_complete();
+            let cell_error = if buffered_done {
+                None
+            } else {
+                let error = collect_bound_tvp_cells(dae).err();
+                buffered_done = error.is_none() && dae.buffered_phase_complete();
+                error
+            };
             let has_more = dae.current_param().is_some();
-            let buffered_done = dae.buffered_phase_complete();
             dae.return_client(client);
             (
                 has_more,
@@ -472,8 +463,17 @@ fn sql_param_data_operation(
         // complete and the RPC can be opened now. The rest of the sequence goes
         // onto the wire as it arrives instead of being collected whole, which is
         // the whole point of data-at-execution for a LOB.
-        if buffered_phase_done && let Some(rc) = open_deferred_rpc(dbc, stmt, statement_handle) {
-            return rc;
+        if buffered_phase_done {
+            if let Some(rc) = open_deferred_rpc(dbc, stmt, statement_handle) {
+                return rc;
+            }
+            return super::dae_tvp::drive_streaming(
+                dbc,
+                stmt,
+                statement_handle,
+                value_ptr_ptr,
+                Vec::new(),
+            );
         }
 
         // More parameters to collect: hand back the next token.
@@ -484,7 +484,67 @@ fn sql_param_data_operation(
         return run_deferred_execute(dbc, stmt, statement_handle);
     }
 
-    // ── Subsequent calls: close current parameter and advance ───────────────
+    // ── Streaming: the RPC is open ──────────────────────────────────────────
+    // A TVP row count or a collected cell closes without a chunk tail; a
+    // streamed TVP cell closes inside its still-open table.
+    let streamed_cell = {
+        let Ok(mut stmt_state) = stmt.inner.lock() else {
+            error!("SQLParamData: stmt mutex poisoned reading the open parameter");
+            return SQL_ERROR;
+        };
+        if let Some(dae) = stmt_state.dae.as_mut()
+            && dae.streaming_buffered
+            && let Some(param) = dae
+                .current_param()
+                .filter(|param| param.target == DaeTarget::Parameter && param.is_buffered())
+        {
+            let param = param.clone();
+            let Some(client) = dae.checkout_client() else {
+                error!("SQLParamData: DAE client is unavailable at buffered stream boundary");
+                post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
+                return SQL_ERROR;
+            };
+            let data = (!dae.progress.is_null).then(|| std::mem::take(&mut dae.progress.buffer));
+            drop(stmt_state);
+            return close_interleaved_buffered_param(
+                dbc,
+                stmt,
+                statement_handle,
+                value_ptr_ptr,
+                client,
+                &param,
+                data.as_deref(),
+            );
+        }
+        match stmt_state
+            .dae
+            .as_ref()
+            .and_then(|dae| dae.current_param())
+            .map(|param| (param.target, param.collects()))
+        {
+            Some((DaeTarget::TvpRowControl { .. }, _)) => {
+                drop(stmt_state);
+                return super::dae_tvp::close_row_control(
+                    dbc,
+                    stmt,
+                    statement_handle,
+                    value_ptr_ptr,
+                );
+            }
+            Some((DaeTarget::TvpCell { .. }, true)) => {
+                drop(stmt_state);
+                return super::dae_tvp::close_collected_cell(
+                    dbc,
+                    stmt,
+                    statement_handle,
+                    value_ptr_ptr,
+                );
+            }
+            Some((DaeTarget::TvpCell { .. }, false)) => true,
+            _ => false,
+        }
+    };
+
     // Take the TDS client out of stmt_state while we do I/O.
     let (mut client, trailing) = {
         let Ok(mut stmt_state) = stmt.inner.lock() else {
@@ -524,8 +584,7 @@ fn sql_param_data_operation(
                     Some(transcode) => {
                         let mut carry = std::mem::take(&mut dae.progress.carry);
                         carry.extend_from_slice(&pending);
-                        let out = transcode.finish(&mut carry);
-                        dae.progress.carry = carry;
+                        let out = transcode.finish(&carry);
                         (out.bytes, out.had_loss)
                     }
                     None => (std::mem::take(&mut pending), false),
@@ -578,26 +637,130 @@ fn sql_param_data_operation(
         return fail_with_tds(dbc, stmt, statement_handle, client, &e);
     }
 
+    if streamed_cell {
+        return super::dae_tvp::close_streamed_cell(
+            dbc,
+            stmt,
+            statement_handle,
+            value_ptr_ptr,
+            client,
+        );
+    }
+
+    match end_open_param(dbc, stmt, statement_handle, client, true, None) {
+        CloseOutcome::NextOpen => {
+            super::dae_tvp::drive_streaming(dbc, stmt, statement_handle, value_ptr_ptr, Vec::new())
+        }
+        CloseOutcome::Finished(rc) => rc,
+    }
+}
+
+/// What closing the streamed parameter open on the wire left behind.
+pub(super) enum CloseOutcome {
+    /// Another streamed parameter is open and the client is parked back on
+    /// the sequence.
+    NextOpen,
+    /// The call ends with this code: the request completed, or failed and the
+    /// sequence was torn down.
+    Finished(SqlReturn),
+}
+
+fn close_interleaved_buffered_param(
+    dbc: &crate::handles::DbcHandle,
+    stmt: &StmtHandle,
+    statement_handle: SqlHandle,
+    value_ptr_ptr: *mut SqlPointer,
+    mut client: crate::handles::wire::WireLease,
+    param: &crate::handles::stmt::DaeParam,
+    data: Option<&[u8]>,
+) -> SqlReturn {
+    let converted = crate::conversion::param_convert::buffered_dae_to_rpc_encoded(
+        super::exec_common::parameter_name(param.bound_index),
+        &param.binding,
+        param.udt_names.as_deref(),
+        data.unwrap_or_default(),
+        data.is_none(),
+        param.long_as_max,
+        param.client_encoding,
+    );
+    let converted = match converted {
+        Ok(converted) => converted,
+        Err(source) => {
+            let error = super::exec_common::ParamRowBuildError::Conversion {
+                parameter: param.bound_index + 1,
+                source,
+            };
+            dbc.runtime.block_on(client.cancel_streamed_write());
+            if let Ok(mut stmt_state) = stmt.inner.lock() {
+                let parked = stmt_state.take_dae();
+                debug_assert!(parked.is_none(), "the client is checked out by this call");
+                stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
+                free_errors(&mut stmt_state);
+                super::exec_common::post_param_row_build_error(&mut stmt_state, &error, 0);
+            } else {
+                error!("SQLParamData: stmt mutex poisoned reporting buffered conversion failure");
+            }
+            return_client_idle(dbc, statement_handle, client);
+            return SQL_ERROR;
+        }
+    };
+
+    match end_open_param(dbc, stmt, statement_handle, client, true, Some(converted)) {
+        CloseOutcome::NextOpen => {
+            super::dae_tvp::drive_streaming(dbc, stmt, statement_handle, value_ptr_ptr, Vec::new())
+        }
+        CloseOutcome::Finished(rc) => rc,
+    }
+}
+
+/// Closes the streamed parameter the open RPC is writing, using the checked-out
+/// `client`, and writes the values up to the next streamed one. When another
+/// opens, the client goes back on the sequence and `advance` moves the cursor
+/// in the same critical section; otherwise the execution completes or fails.
+pub(super) fn end_open_param(
+    dbc: &crate::handles::DbcHandle,
+    stmt: &StmtHandle,
+    statement_handle: SqlHandle,
+    mut client: crate::handles::wire::WireLease,
+    advance: bool,
+    converted: Option<(RpcParameter, ConvOk)>,
+) -> CloseOutcome {
     let (mut prepared, mut orphaned) = {
         let Ok(mut stmt_state) = stmt.inner.lock() else {
             error!("SQLParamData: stmt mutex poisoned taking the streamed plan");
+            dbc.runtime.block_on(client.cancel_streamed_write());
             return_client_idle(dbc, statement_handle, client);
-            return SQL_ERROR;
+            return CloseOutcome::Finished(SQL_ERROR);
         };
         let Some(dae) = stmt_state.dae.as_mut() else {
             error!("SQLParamData: DAE sequence vanished before closing the parameter");
             drop(stmt_state);
+            dbc.runtime.block_on(client.cancel_streamed_write());
             return_client_idle(dbc, statement_handle, client);
-            return SQL_ERROR;
+            return CloseOutcome::Finished(SQL_ERROR);
         };
+        if let Some((_, outcome)) = &converted {
+            dae.fractional_truncated |= *outcome == ConvOk::Truncated;
+        }
         (dae.take_prepared(), dae.take_orphaned())
     };
     let pending = super::ird::clear_for_send(stmt, &client);
-    let end_result = match prepared.as_mut() {
-        Some(plan) => dbc
+    let end_result = match (prepared.as_mut(), converted) {
+        (Some(plan), None) => dbc
             .runtime
             .block_on(client.end_execute_prepared_param(&mut plan.stmt, &mut orphaned)),
-        None => dbc.runtime.block_on(client.end_streamed_param()),
+        (None, Some((value, _))) => dbc
+            .runtime
+            .block_on(client.end_streamed_param_with_deferred_value(value)),
+        (None, None) => dbc.runtime.block_on(client.end_streamed_param()),
+        (Some(plan), Some((value, _))) => {
+            dbc.runtime
+                .block_on(client.end_execute_prepared_param_with_deferred_value(
+                    &mut plan.stmt,
+                    &mut orphaned,
+                    value,
+                ))
+        }
     };
     // The send may have completed even when its response failed. Restore the
     // updated ownership before either completion or error tears down DAE.
@@ -605,7 +768,7 @@ fn sql_param_data_operation(
         let Ok(mut stmt_state) = stmt.inner.lock() else {
             error!("SQLParamData: stmt mutex poisoned restoring the streamed plan");
             return_client_idle(dbc, statement_handle, client);
-            return SQL_ERROR;
+            return CloseOutcome::Finished(SQL_ERROR);
         };
         let Some(dae) = stmt_state.dae.as_mut() else {
             error!("SQLParamData: DAE sequence vanished after closing the parameter");
@@ -613,7 +776,7 @@ fn sql_param_data_operation(
             stmt_state.pending_unprepare = orphaned;
             drop(stmt_state);
             return_client_idle(dbc, statement_handle, client);
-            return SQL_ERROR;
+            return CloseOutcome::Finished(SQL_ERROR);
         };
         dae.restore_plan(prepared, orphaned);
     }
@@ -622,46 +785,42 @@ fn sql_param_data_operation(
         Ok(StreamedParamStatus::NeedData { param_name: _ }) => {
             // Another parameter follows, so the request is still incomplete.
             pending.restore(stmt);
-            // Advance to the next DAE parameter.
-            let next_ptr = {
-                let mut stmt_state = match stmt.inner.lock() {
-                    Ok(guard) => guard,
-                    Err(_) => {
-                        error!("SQLParamData: stmt mutex poisoned advancing DAE index");
-                        // The RPC is still open on the next parameter and the
-                        // statement can no longer hold the client. Discard the
-                        // half-written request before the client goes back to
-                        // the idle pool, or the next command on it fails as
-                        // already executing.
-                        dbc.runtime.block_on(client.cancel_streamed_write());
-                        return_client_idle(dbc, statement_handle, client);
-                        return SQL_ERROR;
-                    }
-                };
-                match stmt_state.dae.as_mut() {
-                    Some(dae) => {
-                        dae.return_client(client);
-                        dae.advance();
-                        stmt_state.dae_current_value_ptr()
-                    }
-                    None => {
-                        // Drop the STMT guard before touching the DBC lock in
-                        // `return_client_idle`: `SQLFreeHandle(SQL_HANDLE_DESC)`
-                        // locks DBC then STMT (to reset any statement whose
-                        // active ARD/APD is the freed descriptor), so holding
-                        // STMT across a DBC-lock call here would be the
-                        // reverse order and risk an ABBA deadlock against it.
-                        drop(stmt_state);
-                        error!("SQLParamData: DAE sequence vanished while advancing");
-                        dbc.runtime.block_on(client.cancel_streamed_write());
-                        return_client_idle(dbc, statement_handle, client);
-                        return SQL_ERROR;
-                    }
+            let mut stmt_state = match stmt.inner.lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    error!("SQLParamData: stmt mutex poisoned advancing DAE index");
+                    // The RPC is still open on the next parameter and the
+                    // statement can no longer hold the client. Discard the
+                    // half-written request before the client goes back to the
+                    // idle pool, or the next command on it fails as already
+                    // executing.
+                    dbc.runtime.block_on(client.cancel_streamed_write());
+                    return_client_idle(dbc, statement_handle, client);
+                    return CloseOutcome::Finished(SQL_ERROR);
                 }
             };
-
-            unsafe { write_if_some(value_ptr_ptr, next_ptr) };
-            SQL_NEED_DATA
+            match stmt_state.dae.as_mut() {
+                Some(dae) => {
+                    dae.return_client(client);
+                    if advance {
+                        dae.advance();
+                    }
+                    CloseOutcome::NextOpen
+                }
+                None => {
+                    // Drop the STMT guard before touching the DBC lock in
+                    // `return_client_idle`: `SQLFreeHandle(SQL_HANDLE_DESC)`
+                    // locks DBC then STMT (to reset any statement whose active
+                    // ARD/APD is the freed descriptor), so holding STMT across a
+                    // DBC-lock call here would be the reverse order and risk an
+                    // ABBA deadlock against it.
+                    drop(stmt_state);
+                    error!("SQLParamData: DAE sequence vanished while advancing");
+                    dbc.runtime.block_on(client.cancel_streamed_write());
+                    return_client_idle(dbc, statement_handle, client);
+                    CloseOutcome::Finished(SQL_ERROR)
+                }
+            }
         }
 
         Ok(StreamedParamStatus::Complete(_)) => {
@@ -675,7 +834,7 @@ fn sql_param_data_operation(
                 let Ok(mut stmt_state) = stmt.inner.lock() else {
                     error!("SQLParamData: stmt mutex poisoned on completion");
                     return_client_idle(dbc, statement_handle, client);
-                    return SQL_ERROR;
+                    return CloseOutcome::Finished(SQL_ERROR);
                 };
                 debug_assert!(
                     stmt_state.dae.is_some(),
@@ -691,14 +850,14 @@ fn sql_param_data_operation(
                 fractional_truncated
             };
 
-            finish_execute_with_param_warning(
+            CloseOutcome::Finished(finish_execute_with_param_warning(
                 dbc,
                 stmt,
                 statement_handle,
                 client,
                 "SQLParamData",
                 fractional_truncated,
-            )
+            ))
         }
 
         Err(e) => {
@@ -711,7 +870,7 @@ fn sql_param_data_operation(
                 debug_assert!(parked.is_none(), "the client is checked out by this call");
                 stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
             }
-            fail_with_tds(dbc, stmt, statement_handle, client, &e)
+            CloseOutcome::Finished(fail_with_tds(dbc, stmt, statement_handle, client, &e))
         }
     }
 }
@@ -750,6 +909,24 @@ fn open_deferred_rpc(
         let mut tvp_cells = std::mem::take(&mut dae.tvp_cells);
         let tvp_row_counts = std::mem::take(&mut dae.tvp_row_counts);
         let dae_params = dae.params().to_vec();
+        // Tables whose tokens are still ahead stream into the RPC opened here.
+        let streamed_tvps: std::collections::BTreeSet<usize> = dae
+            .cursor
+            .and_then(|cursor| dae_params.get(cursor..))
+            .into_iter()
+            .flatten()
+            .filter_map(|param| match param.target {
+                DaeTarget::TvpRowControl { tvp_index, .. }
+                | DaeTarget::TvpCell { tvp_index, .. } => Some(tvp_index),
+                DaeTarget::Parameter => None,
+            })
+            .collect();
+        debug_assert!(
+            tvp_cells
+                .iter()
+                .all(|cell| !streamed_tvps.contains(&cell.tvp_index)),
+            "a table is either collected or streamed, never split"
+        );
         let prebuilt = std::mem::take(&mut dae.prebuilt);
         let sql = dae.sql.take();
         let timeout_secs = dae.timeout_secs;
@@ -768,6 +945,7 @@ fn open_deferred_rpc(
             &dae_params,
             &mut tvp_cells,
             &tvp_row_counts,
+            &streamed_tvps,
             "SQLParamData",
         ) {
             Ok(params) => params,
@@ -945,6 +1123,7 @@ fn run_deferred_execute(
             &dae_params,
             &mut tvp_cells,
             &tvp_row_counts,
+            &std::collections::BTreeSet::new(),
             "SQLParamData",
         ) {
             Ok(params) => params,
@@ -1232,6 +1411,7 @@ mod tests {
             crate::api::odbc_types::SQL_BIND_BY_COLUMN,
             false,
             None,
+            false,
         )
         .unwrap();
         for param in &mut params {
@@ -1502,6 +1682,7 @@ mod tests {
             SQL_BIND_BY_COLUMN,
             false,
             Some(3),
+            false,
         )
         .unwrap();
         let mut trailing = DaeParam::unbounded(1, 0x1234usize as SqlPointer, None);
@@ -1758,6 +1939,115 @@ mod tests {
             vec![0xC3],
             "the pending partial character must survive a failed checkout"
         );
+    }
+
+    #[test]
+    fn buffered_boundary_preserves_input_when_the_client_is_checked_out() {
+        use crate::api::exports::SQLParamData;
+        use crate::api::odbc_types::SQL_INTEGER;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut param = DaeParam::unbounded(1, std::ptr::null_mut(), None)
+            .with_binding_types(SQL_C_CHAR, SQL_INTEGER);
+        param.set_buffered(true);
+        let mut dae = DaeState::for_test(vec![param], Some(0)).with_streaming_buffered();
+        dae.progress.put_data_called = true;
+        dae.progress.buffer = b"123".to_vec();
+        stmt.inner.lock().unwrap().dae = Some(dae);
+
+        assert_eq!(
+            unsafe { SQLParamData(h.stmt, std::ptr::null_mut()) },
+            SQL_ERROR
+        );
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(state.diag_records[0].sql_state, ERR_FUNCTION_SEQUENCE.state);
+        assert_eq!(state.dae.as_ref().unwrap().progress.buffer, b"123");
+    }
+
+    #[test]
+    fn interleaved_buffered_char_tail_reports_truncation_and_releases_the_connection() {
+        use crate::api::exports::{SQLBindParameter, SQLExecDirectW, SQLParamData, SQLPutData};
+        use crate::api::odbc_types::{
+            SQL_C_BINARY, SQL_CHAR, SQL_DATA_AT_EXEC, SQL_NTS, SQL_PARAM_INPUT, SQL_SUCCESS,
+            SQL_VARBINARY,
+        };
+        use mssql_tds::test_client_support::{done_no_more, tds_client_from_tokens_capturing};
+        use mssql_tds::token::tokens::SqlCollation;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let (mut client, sent) =
+            tds_client_from_tokens_capturing(vec![done_no_more(), done_no_more()]);
+        client.set_database_collation_for_test(SqlCollation {
+            info: 0x0409,
+            col_flags: 0x40,
+            ..SqlCollation::default()
+        });
+        stmt.parent_dbc()
+            .inner
+            .lock()
+            .unwrap()
+            .wire
+            .put_client_for_test(client);
+
+        let mut tokens = [0u8; 2];
+        let mut indicators = [SQL_DATA_AT_EXEC; 2];
+        for (i, (c_type, sql_type, size)) in
+            [(SQL_C_BINARY, SQL_VARBINARY, 0), (SQL_C_CHAR, SQL_CHAR, 1)]
+                .into_iter()
+                .enumerate()
+        {
+            assert_eq!(
+                unsafe {
+                    SQLBindParameter(
+                        h.stmt,
+                        (i + 1) as u16,
+                        SQL_PARAM_INPUT,
+                        c_type,
+                        sql_type,
+                        size,
+                        0,
+                        (&raw mut tokens[i]).cast(),
+                        0,
+                        &mut indicators[i],
+                    )
+                },
+                SQL_SUCCESS
+            );
+        }
+        let execute = |text: &str| {
+            let sql: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            unsafe { SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) }
+        };
+        let mut token = std::ptr::null_mut();
+        assert_eq!(execute("SELECT ?, ?"), SQL_NEED_DATA);
+        assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_NEED_DATA);
+        let mut lob = vec![0xABu8; 16 * 1024];
+        assert_eq!(
+            unsafe { SQLPutData(h.stmt, lob.as_mut_ptr().cast(), lob.len() as SqlLen) },
+            SQL_SUCCESS
+        );
+        assert!(
+            sent.lock()
+                .unwrap()
+                .windows(64)
+                .any(|bytes| bytes == [0xAB; 64])
+        );
+        assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_NEED_DATA);
+        let mut partial = [0xC3u8];
+        assert_eq!(
+            unsafe { SQLPutData(h.stmt, partial.as_mut_ptr().cast(), 1) },
+            SQL_SUCCESS
+        );
+        assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_ERROR);
+        {
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.diag_records.len(), 1);
+            crate::test_support::assert_last_diag(&state.diag_records, ERR_PARAM_STRING_TRUNCATION);
+        }
+        assert_eq!(execute("SET NOCOUNT ON"), SQL_SUCCESS);
     }
 
     #[test]

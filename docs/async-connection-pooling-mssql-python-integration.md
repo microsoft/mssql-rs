@@ -415,6 +415,13 @@ native release passes its remaining budget rather than restarting a full cleanup
 budget. Use Doc 1 section 9.1's `release_with_deadline` with the original close
 deadline; plain `release` uses the configured default.
 
+The native adapter prepares release asynchronously, then performs its synchronous
+return and terminal logical-state transition under the operation-cancellation lock.
+Cancellation after native work finishes but before its waiter receives the result
+must still discard the lease if it wins that terminal close boundary.
+Python error normalization and waiter notification happen after unlocking; error
+construction can execute Python and re-enter the logical connection.
+
 The slot stays checked out through the entire close/return sequence. On reuse,
 update the return timestamp and make the clean client available only after the
 generation/acceptance check. On discard, destroy the client before releasing the
@@ -566,23 +573,46 @@ Do not change the caller's allowed principal/authority under an existing key.
 
 ### 6.3 Bridge shape and lifetime
 
-The bridge owns an async callable and `pyo3_async_runtimes::TaskLocals` captured
+The operation bridge owns an async callable and `pyo3_async_runtimes::TaskLocals` captured
 while executing on the caller's running Python loop, including required
-contextvars. It uses `into_future_with_locals`, not bare `into_future` from an
-arbitrary Tokio worker.
+contextvars. The existing native async credential adapter explicitly schedules
+tracked Python Tasks on that loop with the captured context; it does not call bare
+`into_future` from an arbitrary Tokio worker or introduce a second task dispatcher.
 
 Only short callable construction/result extraction runs under the GIL. Awaiting
 credential/network work runs without it. Require an awaitable result from the
 async adapter and validate token/expiry types before use.
 
-For a TDS-retained callback, store only a weak reference to the per-open bridge.
-The physical-open future holds the strong reference until login and metadata
-extraction finish. The resulting idle client must not retain a strong Python
-callable/credential/loop reference. Pooled transparent recovery is disabled per
-Doc 1, so a later callback would be an invariant failure, not a reason to call
-into a stale loop.
+**Approved recovery revision (AB#50759):** a TDS-retained callback stores only a
+weak reference to the active operation bridge. Each physical open or application
+operation owns a new strong scope built on the current caller's running loop and
+context. Scope drop deactivates the callback; invocation outside a scope fails
+explicitly. An idle client retains no strong Python callable/credential/loop
+reference. Never install a mutable current provider on a per-key manager.
 
-Authentication metadata is per open, not a global mutable "last expiry". If login
+The private native seam is `RecoveryAuth::activate` / `OperationAuth`. Its
+`ConnectionFactory` implementation installs only the weak callback in the cloned
+TDS context. The opened connection retains the Rust callback handle (no Python
+references); `PoolLease::activate_auth` activates that same handle on a cache hit
+or subsequent operation. `run_authenticated` rejects a scope belonging to a
+different physical context and retains the operation scope through
+tracked execution. The scope owns the trusted identity/credential binding reader
+and checks it before/after token acquisition, before each work poll and at result
+publication. Callers must supply a real binding-epoch reader,
+not decoded JWT claims or a constant standing in for account-switch detection.
+The reader runs synchronously on the native polling path and must read cheap,
+nonblocking identity/epoch metadata. Production integration must not invoke
+Python or credential/network I/O from this reader on each poll.
+Authority, concrete tenant and Azure Public SQL resource are validated before
+credential use. Credential-backed results require integer UTC `expires_on`;
+invalid/near-expiry results fail closed. Both UTC and conservative monotonic
+validity are checked before metadata publication.
+Expiry detected after application work completes makes the session ineligible
+for reuse; discard it with a redacted diagnostic without converting an already
+completed write into an apparent failure. Identity/credential-epoch mismatch
+still prevents successful result delivery. Preserve original operation failures.
+
+Authentication metadata is per operation/login attempt, not a global mutable "last expiry". If login
 routes/retries internally, the returned metadata must belong to the successful
 physical login. Provider errors preserve cause for the caller but are redacted
 in telemetry; raw Python exception strings can themselves contain secrets.
@@ -623,13 +653,24 @@ Driver-created credentials are closed by `pool.aclose()` after their tracked aut
 tasks settle. Caller-owned credentials/providers are never closed implicitly.
 Direct opens use scoped driver-owned credentials and close them after login;
 for an explicit disabled pool, its owned cache may be used instead and is closed
-by that pool. **New credential-backed async Entra flows disable transparent
-session recovery in v1 even when direct.** They retain only the same weak per-open
-callback, never a strong bridge to an expired login task. Reject an explicitly
-requested nonzero recovery count for these flows; when omitted, supply zero.
-Already-supported direct SQL/trusted flows keep their existing recovery policy.
-This is a definite v1 restriction, not an unspecified fallback. Raw caller tokens
-have no automatic token-refresh guarantee.
+by that pool. The approved recovery revision replaces the earlier blanket
+nonzero-retry rejection: credential-backed recovery may use the supported async
+adapter under the **same verified binding**, recording the successful login's
+expiry. The active application operation, not the idle client, owns its bridge.
+SQL-password recovery uses the validated retained lease configuration; trusted
+recovery must preserve its bound identity and remains platform-gated until
+nonblocking-login and identity evidence exists. Raw caller tokens are reused
+exactly as supplied under exact-token binding, with no automatic refresh guarantee.
+No recovery path may switch principal or silently acquire a new token under an
+old exact-token key.
+
+AB#50759 provides the private operation bridge, expiry capture and tracked-lease
+seam, not public AQE wiring or canonical key preparation. Native pooled admission
+still explicitly permits SQL-password authentication only. Trusted, raw-token
+and credential-backed Entra pooling stay gated until their preparation, caller
+binding contract, AQE operation activation and relevant live/platform evidence
+exist. Existing direct async authentication behavior is unchanged; it does not
+become proof of pooled recovery support.
 
 There is no general automatic async "event loop teardown" callback that the
 design can rely on. Explicit closure is required. A cancelled/timed-out aclose
@@ -745,3 +786,108 @@ These are areas of responsibility, not independent ownership silos: a release
 requires evidence across all rows. Deadpool supplies generic pooling mechanisms,
 not DB-API behavior, identity isolation, TDS reset correctness or cross-platform
 certification.
+
+### 8.4 Native SQL-password integration (AB#50008)
+
+The internal native seam is `mssql_py_core._AsyncPool`. It is not a public
+`mssql_python.AsyncPool` API. Construct it on its owning running asyncio loop,
+with explicit positive `acquire_timeout`, `cleanup_timeout`, and
+`shutdown_timeout` budgets in seconds. Defaults for these budgets remain
+unapproved. Other settings are `max_size=100`, `max_waiting=None` and
+`idle_timeout=600`; limits are per effective key, not manager-wide.
+It supports `enable()`, `disable()`, `await aclose()` and async context management.
+Wrong-loop and post-fork access is rejected. Shutdown is terminal; checked-out
+application leases must still be closed. An unsuccessful shutdown may be awaited
+again.
+
+Shutdown rejects pending connects with `InterfaceError` and `pool_reason="Closed"`;
+it does not cancel application tasks. Caller cancellation remains cancellation.
+An exceptional pool context exit preserves the block exception and reports
+shutdown failure through a redacted diagnostic (and an exception note on Python
+versions supporting `add_note`). A clean exit propagates shutdown failure.
+Shutdown checks its original deadline before reporting completion, including when
+all work was already settled when the native future was first polled.
+The budget starts before synchronous admission stop. Closed-pool error
+normalization also runs after releasing attempt tracking, so Python exception
+construction cannot re-enter a held pool mutex.
+
+`PyAsyncConnection.connect(context, python_logger=None, autocommit=False, *,
+token_provider=None, pool=None, acquire_timeout=None, isolation_level=None)`
+preserves the original positional slots. Supply the native manager as `pool`.
+Isolation accepts exactly `READ UNCOMMITTED`, `READ COMMITTED`, `REPEATABLE READ`,
+`SERIALIZABLE`, or `SNAPSHOT`; omission selects READ COMMITTED for pooled checkout.
+Direct connect without new options retains its existing initialization policy.
+A direct per-call acquisition override adds a total-connect deadline without
+changing the login timeout. Explicit direct isolation is applied and drained.
+Implicit transactions inherit the session isolation instead of overriding it
+with READ COMMITTED. Requested isolation therefore survives transaction starts
+and subsequent commit/rollback on direct, fresh pooled and reused connections.
+
+Pooled options go through Rust's private key/spec preparation, not a Python key.
+SQL-password authentication is the only enabled pooled mode. Unsupported fields,
+trusted/token/provider authentication, MARS, and Always Encrypted are rejected
+before network I/O, including when a manager is disabled. Omitted pooled recovery
+count is zero; explicit nonzero values are rejected. The adapter resolves omitted
+or zero packet size to the existing async default, 4096, before key preparation.
+Other packet sizes must be in 512–32768; unlike direct legacy adaptation,
+out-of-range values are rejected rather than silently defaulted.
+
+Only disabled-at-admission acquisition opens directly, using the same prepared
+specification, requested isolation and original deadline. Queue saturation,
+closure and failures after admission never bypass the pool. Acquired handles use
+the existing tracked logical ownership barrier; close preserves its original
+cleanup deadline through native release, and last-owner destruction discards.
+Execute, executemany and fetch/result advancement irreversibly mark pooled
+sessions for discard on non-server errors, even before an open batch is recorded.
+A synchronized SQL-server error alone does not force discard.
+Accepted execute/executemany cancellation also marks discard, including during
+description materialization or before result publication. Successful protocol
+settlement preserves direct-session usability but cannot make a cancelled pooled
+session reusable.
+Admitted cursor close leaves its logical-parent reference with cleanup, not the
+Python cursor. Retained cursor objects therefore do not keep the last pooled
+lease borrowed after cleanup succeeds, fails, or is cancelled. Failed admission
+or awaitable construction preserves the cursor's parent for a later close.
+Completed query settlement hooks release their recovery ownership after native
+work and result delivery/cancellation recovery finish. Retaining a completed
+query future does not itself keep the logical parent alive; an open cursor
+returned by that future still does.
+The delivery bridge retains the attempt and lease until publication on the
+owning Python loop; cancelled or failed delivery revokes the undelivered handle.
+Publication owns a discard guard and checks scheduling failures itself, so a
+closed loop rejecting or dropping its queued callback settles the lease and
+attempt even if the application retains the pending public future.
+Native work starts after the delivery callbacks are installed. Publication cancels
+the private bridge bookkeeping future before completing the public future, so
+normal loop teardown need not deliver another bookkeeping result.
+Successful publication removes the connect attempt under the same lock that stops
+admission, before calling Python `Future.set_result`. Shutdown winning that lock
+rejects the pending connect; publication winning it makes the connection
+application-owned. Shutdown waits for pooled leases, not connections opened
+directly while disabled at admission. A custom future re-entering
+`aclose()` from `set_result()` cannot cancel that settled attempt. The discard
+guard stays armed until `set_result()` succeeds, so a publication exception still
+revokes the connection and releases its capacity.
+
+Configuration, lifecycle and closed-pool errors use `InterfaceError`; saturation
+and deadlines use `OperationalError`. Pool errors carry `pool_reason` such as
+`WaitQueueFull`, `AcquireTimeout`, `Closed`, or `ShutdownTimeout`. SQL errors retain
+native diagnostics. Python cancellation remains `asyncio.CancelledError`.
+Callback-capable argument conversion finishes before connect registration, so
+shutdown re-entering from conversion reports `Closed`, not caller cancellation.
+Argument-conversion time still consumes the original acquisition budget.
+
+**AB#50009 handoff:** retain the existing connection-string parser and parent
+cursor reference. Wrap this native manager, forward keyword-only options, and
+translate native DB-API exceptions. Start the total deadline before Python
+parsing/preparation, pass only its remaining acquisition budget to native code,
+and keep the outer deadline active through wrapper/result construction.
+Do not implement another key builder or enable unsupported auth modes.
+
+**AB#50053/release gates:** native/Python-boundary tests are in
+`tests/test_async_pool.py`, with scripted ownership/delivery tests in
+`src/async_pool/tests.rs`. Record live SQL and platform results separately.
+Windows execution does not qualify Linux/macOS, all server topologies, or
+benchmarks. Agree timeout defaults, complete release/license and integration
+checks, publish the native runtime, then update the consumer's dependency pin
+together with its wrapper. This implementation alone is not release sign-off.

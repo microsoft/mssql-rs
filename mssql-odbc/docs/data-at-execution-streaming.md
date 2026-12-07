@@ -38,9 +38,12 @@ retains incomplete encoded units between chunks.
 streaming strategy or `ColumnSize` bounds. The option is captured when execution
 starts so deferred, buffered parameters use the same policy. Fixed-width SQL
 types such as `SQL_CHAR`, `SQL_WCHAR`, and `SQL_BINARY` are buffered for ordinary
-conversion rather than sent with an incompatible PLP header. A mixed sequence
-can also buffer an earlier PLP-capable parameter until a later buffered value
-becomes available.
+conversion rather than sent with an incompatible PLP header. When a streamable
+DAE parameter comes before a buffered scalar DAE parameter, it streams in place;
+the RPC pauses at the later parameter until its chunks have been collected and
+converted. If the first DAE parameter is buffered, or a later buffered TVP
+requires deferred execution, the sequence is still collected before the RPC
+opens.
 
 Bounded variable declarations are narrowed only where their length can be
 enforced; legacy type selection does not depend on that narrowing guard.
@@ -208,6 +211,21 @@ header or finalise and send the packet.
 Prepared ownership is restored to the sequence even on error: a final packet
 may reach the server before a timeout or response error is reported.
 
+### Table-Valued Parameters
+
+A TVP supplied at execution is a streamed table parameter
+(`RpcParameter::data_at_exec_table`) whose header and column metadata go out
+when the request reaches it. `dae_tvp.rs` then walks its tokens: bound cells are
+converted and written in short runs with `write_streamed_tvp_cells`; a DAE cell
+of an unbounded same-family MAX column is opened with `begin_streamed_tvp_cell`,
+receives `SQLPutData` chunks through `write_streamed_chunk`, and closes with
+`end_streamed_tvp_cell`; other DAE cells are collected and converted at close,
+like the materialized table. A zero row-control count, or the cursor leaving a
+fixed-row table, closes it with `end_streamed_param`. Tokens behind the cursor
+are discarded as each refilled batch begins. A table that must wait for a later
+buffered parameter is collected and materialized by `rebuild_deferred_params`
+instead (see [Driver Guide](driver-guide.md)).
+
 ### Parameter Order
 
 Any parameter may be data-at-execution, in any position, freely interleaved
@@ -220,7 +238,9 @@ msodbcsql's `AddRPCUserParameters` does: a bound parameter after a DAE one is
 written when that DAE value closes. Values are unnamed and bind by ordinal, so
 a later `sp_execute` or parameter array against the plan binds correctly
 (AB#50084). The `SQLParamData` token sequence follows ascending parameter
-number.
+number. A buffered scalar DAE value following a streamed value has its target
+SQL declaration written from the execute-time binding metadata; its converted
+value is inserted only when its token closes.
 
 ### State Lifecycle
 
@@ -241,9 +261,11 @@ other statements see the connection as busy.
 
 Write failures end the streamed request. A failure while closing a parameter
 retracts an incomplete message where possible; an unrecoverable write or
-response failure closes the transport. Usage errors leave the stream available
-for correction or cancellation. For errors propagated to the application, the
-ODBC layer:
+response failure closes the transport. A server error answering the completed
+request, such as a TVP that does not match its table type, is read like any
+response and keeps the session, as it does for a materialized execute. Usage
+errors leave the stream available for correction or cancellation. For errors
+propagated to the application, the ODBC layer:
 
 1. Clears all DAE state (`take_dae`).
 2. Restores the prepared plan and any unconsumed orphan so `SQLExecute` can be
