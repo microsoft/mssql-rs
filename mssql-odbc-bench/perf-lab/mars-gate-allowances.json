@@ -1,4 +1,42 @@
 {
   "policy": "mars-gate-policy.md",
-  "allowances": {}
+  "allowances": {
+    "write/insert_2000_c3/executemany": {
+      "policy_section": "sql-server-statement-cpu",
+      "windows": {
+        "sql_server_share_percent": 10.9,
+        "allowed_percent": 16,
+        "evidence": "NE perf lab gate emulation P9, 2026-12-07, commit 1f804a84, SQL Server 2025"
+      },
+      "linux": { "sql_server_share_percent": 10.9, "allowed_percent": 16, "provisional": true }
+    },
+    "write/insert_1000_rows_c3_33kb/prepare_bind_execute": {
+      "policy_section": "sql-server-statement-cpu",
+      "windows": {
+        "sql_server_share_percent": 4.7,
+        "allowed_percent": 10,
+        "evidence": "NE perf lab gate emulation P9, 2026-12-07, commit 1f804a84, SQL Server 2025"
+      },
+      "linux": { "sql_server_share_percent": 4.7, "allowed_percent": 10, "provisional": true }
+    },
+    "write/insert_1000_rows_c10_128kb/prepare_bind_execute": {
+      "policy_section": "sql-server-statement-cpu",
+      "windows": {
+        "sql_server_share_percent": 9.0,
+        "allowed_percent": 14,
+        "evidence": "NE perf lab gate emulation P9, 2026-12-07, commit 1f804a84, SQL Server 2025"
+      },
+      "linux": { "sql_server_share_percent": 9.0, "allowed_percent": 14, "provisional": true }
+    },
+    "write/stream_varbinary_1mb/insert_putdata": {
+      "policy_section": "smp-flow-control-on-streamed-parameters",
+      "share_counter": "server_process_cpu_seconds",
+      "windows": {
+        "sql_server_share_percent": 20.4,
+        "allowed_percent": 25,
+        "evidence": "NE perf lab gate emulation P9, 2026-12-07, commit 1f804a84, SQL Server 2025"
+      },
+      "linux": { "sql_server_share_percent": 20.4, "allowed_percent": 25, "provisional": true }
+    }
+  }
 }
