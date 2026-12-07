@@ -919,7 +919,10 @@ mod tests {
         let mut state = FakeState::default();
         post_tds_error(
             &mut state,
-            &TdsError::VectorVersionUnsupported { version: 1 },
+            &TdsError::VectorVersionUnsupported {
+                version: 1,
+                operation: mssql_tds::error::VectorOperation::Parameters,
+            },
             SQLSTATE_HY000,
         );
         assert_eq!(state.records.len(), 1);
@@ -931,7 +934,10 @@ mod tests {
             parameter: mssql_tds::error::TvpParameterRef::OdbcOrdinal(1),
             row: 2,
             column: 3,
-            source: Box::new(TdsError::VectorVersionUnsupported { version: 1 }),
+            source: Box::new(TdsError::VectorVersionUnsupported {
+                version: 1,
+                operation: mssql_tds::error::VectorOperation::Parameters,
+            }),
         };
         post_tds_error(&mut state, &error, SQLSTATE_HY000);
         assert_eq!(state.records.len(), 1);

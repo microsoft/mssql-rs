@@ -162,6 +162,9 @@ impl StreamedSqlType {
 enum RpcValue {
     Materialized(SqlType),
     Streamed(StreamedSqlType),
+    /// A data-at-execution value that is materialized after an earlier
+    /// streamed parameter has reached the wire.
+    Deferred(Box<SqlType>),
     /// A table-valued parameter whose rows are written after its metadata.
     StreamedTable(Box<StreamedTable>),
     /// Statement or `@params` text of a system procedure. Built only by
@@ -292,7 +295,10 @@ pub(crate) fn contains_float16(value: &SqlType) -> bool {
 }
 
 pub(crate) fn float16_vector_version_error(version: u8) -> Error {
-    Error::VectorVersionUnsupported { version }
+    Error::VectorVersionUnsupported {
+        version,
+        operation: crate::error::VectorOperation::Parameters,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -494,8 +500,12 @@ impl RpcParameter {
     pub(crate) fn is_data_at_exec(&self) -> bool {
         matches!(
             self.value,
-            RpcValue::Streamed(_) | RpcValue::StreamedTable(_)
+            RpcValue::Streamed(_) | RpcValue::Deferred(_) | RpcValue::StreamedTable(_)
         )
+    }
+
+    pub(crate) fn is_deferred_data_at_exec(&self) -> bool {
+        matches!(self.value, RpcValue::Deferred(_))
     }
 
     /// Column metadata and diagnostic identity of a streamed table-valued
@@ -520,6 +530,9 @@ impl RpcParameter {
             RpcValue::Materialized(value) if contains_float16(value) => {
                 Err(float16_vector_version_error(version))
             }
+            RpcValue::Deferred(value) if contains_float16(value) => {
+                Err(float16_vector_version_error(version))
+            }
             RpcValue::StreamedTable(table)
                 if table
                     .columns
@@ -533,7 +546,7 @@ impl RpcParameter {
     }
 
     pub(crate) fn validate_streamed_configuration(&self) -> TdsResult<()> {
-        if self.is_data_at_exec() && self.narrow_string_byte_limit.is_some() {
+        if matches!(self.value, RpcValue::Streamed(_)) && self.narrow_string_byte_limit.is_some() {
             return Err(Error::UsageError(
                 "Encoded-byte limits are not supported on streamed parameters; enforce the \
                  limit while supplying chunks or send a materialized value."
@@ -546,7 +559,10 @@ impl RpcParameter {
     pub(crate) fn streamed_sql_type(&self) -> Option<&StreamedSqlType> {
         match &self.value {
             RpcValue::Streamed(sql_type) => Some(sql_type),
-            RpcValue::Materialized(_) | RpcValue::StreamedTable(_) | RpcValue::Text(_) => None,
+            RpcValue::Materialized(_)
+            | RpcValue::Deferred(_)
+            | RpcValue::StreamedTable(_)
+            | RpcValue::Text(_) => None,
         }
     }
 
@@ -577,6 +593,24 @@ impl RpcParameter {
     pub fn with_type_metadata(mut self, metadata: RpcTypeMetadata) -> Self {
         self.type_metadata = Some(metadata);
         self
+    }
+
+    /// Marks a materialized value template as a data-at-execution parameter
+    /// whose value will be supplied after earlier streamed parameters.
+    ///
+    /// The template determines the declaration, but is not serialized. The
+    /// actual materialized value is written when the streamed RPC resumes.
+    pub fn into_deferred_data_at_exec(mut self) -> TdsResult<Self> {
+        let value = match self.value {
+            RpcValue::Materialized(value) => value,
+            _ => {
+                return Err(Error::UsageError(
+                    "Only a materialized parameter can be deferred.".to_string(),
+                ));
+            }
+        };
+        self.value = RpcValue::Deferred(Box::new(value));
+        Ok(self)
     }
 
     /// Sets the SQL numeric target without changing the value or wire precision
@@ -627,6 +661,17 @@ impl RpcParameter {
         }
         match &self.value {
             RpcValue::Materialized(value) => {
+                let metadata = self
+                    .numeric_declaration
+                    .map_or(self.type_metadata, |declaration| {
+                        Some(RpcTypeMetadata {
+                            precision: Some(declaration.precision),
+                            scale: Some(declaration.scale),
+                        })
+                    });
+                Self::write_sql_name(value, metadata, out)
+            }
+            RpcValue::Deferred(value) => {
                 let metadata = self
                     .numeric_declaration
                     .map_or(self.type_metadata, |declaration| {
@@ -891,6 +936,9 @@ impl RpcParameter {
             RpcValue::Materialized(value) => {
                 value.validate_for_send(db_collation, self.narrow_string_byte_limit)
             }
+            RpcValue::Deferred(value) => {
+                value.validate_for_send(db_collation, self.narrow_string_byte_limit)
+            }
             RpcValue::Streamed(streamed) => streamed.validate(),
             RpcValue::StreamedTable(table) => table.validate(),
             // Measured when built, before any RPC could write.
@@ -1057,6 +1105,12 @@ impl RpcParameter {
         let value = match &self.value {
             RpcValue::Materialized(value) => value,
             RpcValue::Text(text) => return text.write(packet_writer, db_collation).await,
+            RpcValue::Deferred(_) => {
+                return Err(Error::UsageError(
+                    "Deferred data-at-execution parameters must be supplied when their streamed RPC resumes."
+                        .to_string(),
+                ));
+            }
             RpcValue::Streamed(_) | RpcValue::StreamedTable(_) => {
                 unreachable!("streamed value handled above")
             }
@@ -1104,10 +1158,12 @@ impl RpcParameter {
             RpcValue::Text(_) => Err(Error::ImplementationError(
                 "Request text has no SqlType value.".to_string(),
             )),
-            RpcValue::Streamed(_) | RpcValue::StreamedTable(_) => Err(Error::UsageError(
-                "Data-at-execution parameters are only supported via begin_sp_executesql."
-                    .to_string(),
-            )),
+            RpcValue::Streamed(_) | RpcValue::Deferred(_) | RpcValue::StreamedTable(_) => {
+                Err(Error::UsageError(
+                    "Data-at-execution parameters are only supported via begin_sp_executesql."
+                        .to_string(),
+                ))
+            }
         }
     }
 
@@ -2130,7 +2186,45 @@ mod tests {
             build_parameter_list_string(&vec![parameter.clone()], &mut declaration).unwrap();
             assert_eq!(declaration, format!("@P1 {type_name}(12,4)"));
             assert_eq!(serialize_param(&parameter), wire);
+            let deferred = parameter.into_deferred_data_at_exec().unwrap();
+            assert_eq!(
+                deferred.sql_declaration().unwrap(),
+                format!("{type_name}(12,4)")
+            );
         }
+    }
+
+    #[test]
+    fn deferred_vector_template_requires_float16_support_and_cannot_be_sent_as_a_value() {
+        use crate::datatypes::sqldatatypes::VectorBaseType;
+
+        let param = RpcParameter::new(
+            Some("@v".into()),
+            StatusFlags::NONE,
+            SqlType::Vector(None, 3, VectorBaseType::Float16),
+        )
+        .into_deferred_data_at_exec()
+        .unwrap();
+        assert!(matches!(
+            param.ensure_vector_version_supported(1),
+            Err(Error::UsageError(_))
+        ));
+        param.ensure_vector_version_supported(2).unwrap();
+        let mut mock = MockNetworkWriter::new(4096);
+        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+        assert!(matches!(
+            block_on(param.serialize(
+                &mut writer,
+                &SqlCollation::default(),
+                true,
+                &GenericEncoder::new()
+            )),
+            Err(Error::UsageError(_))
+        ));
+        assert!(matches!(
+            param.into_deferred_data_at_exec(),
+            Err(Error::UsageError(_))
+        ));
     }
 
     #[test]

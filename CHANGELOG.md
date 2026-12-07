@@ -14,6 +14,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   `SQL_C_SS_VECTOR`/`SQL_C_BINARY` parameters, arrays, output parameters,
   data-at-execution, fetch, metadata, `SQL_CA_SS_VECTOR_DIMENSION`, and
   SQLSTATEs `22027`–`22031` (AB#50911).
+- `mssql-sqlcmd`/`mssql-tds`: sqlcmd diagnose reports the endpoint a routing
+  redirect sent the client to and the TCP connect there; the server
+  certificate's validity (by the client's clock), name match, validation
+  status and, with local detail, subject and alternative names; and the data
+  source settings `ServerSPN`, `AttachDBFileName`, `ServerCertificate`,
+  `Failover_Partner`, `IpAddressPreference` and `TransparentNetworkIPResolution`
+  with their sources. `mssql-tds` adds a `certificate` connect stage, the
+  redirect's `host` and `port` on the `login` stage, and a
+  `DiagnosticStop::Tls` diagnostic stop (after the TLS handshake, before
+  login), as trace fields and a diagnostic option only; no connection
+  behavior changes. sqlcmd uses that stop for one extra handshake after its
+  own driver connected, to report the certificate and the pre-login and TLS
+  times. The C request struct gains appended fields (AB#49439, AB#49441,
+  AB#50978).
 
 - `mssql-tds`: `SecurityContextProvider` trait and
   `ClientContext::security_context_provider` to replace the built-in
@@ -126,6 +140,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   `Error::UsageError`. Its display text is unchanged, and `mssql-py-core`
   raises the same Python exceptions as before. Code that exhaustively matches
   `Error` needs a new arm; this is a breaking public API change.
+- `mssql-sqlcmd`: sqlcmd diagnose tries a server's IPv4 addresses first when
+  no `IpAddressPreference` is given, as the ODBC driver does, so the address
+  order `tcpConnect` reports changes for every run; the text `Client:` line
+  names sqlcmd's version and the ODBC driver and no longer shows the per-step
+  time limit; a pinned certificate (`ServerCertificate`) that does not match is
+  classified `trustChain` instead of `hostnameMismatch`; and the JSON report
+  follows the text report: `login` holds the authentication method and
+  outcome, unset fields are left out, and `coverageMatrixVersion`,
+  `sqlcmd.platform`, `client.connectionClient` and `target.authentication` are
+  removed.
 
 - `mssql-tds`: `Error::TlsHandshakeError` now covers failures from all TLS
   engines. Its `source` is now boxed and the placeholder `cert_sans` field was

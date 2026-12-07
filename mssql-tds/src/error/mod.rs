@@ -186,6 +186,24 @@ impl std::fmt::Display for TvpParameterRef {
     }
 }
 
+/// The kind of send that needed vector v2 for FLOAT16 data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorOperation {
+    /// RPC parameters, including table-valued parameter cells.
+    Parameters,
+    /// Bulk copy into a FLOAT16 destination column.
+    BulkCopy,
+}
+
+impl std::fmt::Display for VectorOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Parameters => "parameters require",
+            Self::BulkCopy => "bulk copy requires",
+        })
+    }
+}
+
 /// All errors produced by the TDS client.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -257,14 +275,16 @@ pub enum Error {
     #[error("Usage Error: {0}")]
     UsageError(String),
 
-    /// FLOAT16 parameters require the server's vector v2 acknowledgment. Displays
+    /// FLOAT16 vectors require the server's vector v2 acknowledgment. Displays
     /// as the usage error it replaced so caller-visible text is unchanged.
     #[error(
-        "Usage Error: Vector float16 parameters require negotiated vector version 2; current version is {version}."
+        "Usage Error: Vector float16 {operation} negotiated vector version 2; current version is {version}."
     )]
     VectorVersionUnsupported {
         /// Negotiated vector feature version, or zero when disabled.
         version: u8,
+        /// The send that carried FLOAT16 data.
+        operation: VectorOperation,
     },
 
     /// Internal logic error that should not occur.
@@ -694,14 +714,25 @@ mod tests {
 
     #[test]
     fn vector_version_error_keeps_previous_usage_error_text() {
-        assert_eq!(
-            Error::VectorVersionUnsupported { version: 1 }.to_string(),
-            Error::UsageError(
-                "Vector float16 parameters require negotiated vector version 2; current version is 1."
-                    .to_string()
-            )
-            .to_string()
-        );
+        for (operation, text) in [
+            (
+                VectorOperation::Parameters,
+                "Vector float16 parameters require negotiated vector version 2; current version is 1.",
+            ),
+            (
+                VectorOperation::BulkCopy,
+                "Vector float16 bulk copy requires negotiated vector version 2; current version is 1.",
+            ),
+        ] {
+            assert_eq!(
+                Error::VectorVersionUnsupported {
+                    version: 1,
+                    operation
+                }
+                .to_string(),
+                Error::UsageError(text.to_string()).to_string()
+            );
+        }
     }
 
     #[test]
