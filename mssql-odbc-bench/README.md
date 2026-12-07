@@ -454,6 +454,16 @@ payload regardless of representation. `latency/*`, `param/*`, `write/stream_*`,
 `fetch/mixed_*_rows_*`, and the `orm` and `connect` workloads emit
 `calls` and `us_per_call` (per operation) instead of the phase counters.
 
+Every workload also emits `server_cpu_seconds`: the CPU SQL Server's
+schedulers used during the sample (`sys.dm_os_schedulers.total_cpu_usage_ms`).
+A second connection, with MARS off, reads it before and after each sample,
+outside the timed region. It counts every session on the instance, so it
+describes the benchmark only on a server nothing else uses, as on the perf
+hosts. It needs `VIEW SERVER STATE` and SQL Server 2016 or later; without
+them, or after a failed read, the counter is absent and a message on stderr
+says why. The counter is evidence for the
+[MARS gate policy](perf-lab/mars-gate-policy.md), not a timing.
+
 Preflight checks all indicators, row identity/coverage, an order-independent
 checksum, representative values for every generated type, the exact generated
 length of every variable-width and `MAX` value, the LOB continuation count, and
@@ -544,7 +554,13 @@ smoke artifacts.
 **Scheduled runs** leave the scenario and operation overrides unset and collect
 four adjacent pairs for **every** ordinary workload. ON runs first twice and
 OFF first twice. A workload regresses only if the ON median exceeds the OFF
-median by **strictly more than 5% in at least 3 of 4 pairs**. No historical or
+median by **strictly more than its allowed margin in at least 3 of 4 pairs**.
+The margin is 5%, unless
+[`perf-lab/mars-gate-policy.md`](perf-lab/mars-gate-policy.md) allows that
+workload more on that host for SQL Server's own, measured MARS cost
+(`perf-lab/mars-gate-allowances.json`). The report shows each workload's
+margin and its SQL Server share: the extra SQL Server CPU with MARS ON, from
+`server_cpu_seconds`, as a share of the OFF time. No historical or
 Microsoft sample votes. The combined `results/comparison.json` retains the
 historical `benchmarks` and adds `mars.benchmarks` and `mars.overlap`. Native
 JSON is retained separately in `results/mars/round{1..4}/<scenario>-{off,on}.json`

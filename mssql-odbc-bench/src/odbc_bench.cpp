@@ -1270,6 +1270,83 @@ std::uint64_t OdbcSession::query_count(const std::string& table) {
     return static_cast<std::uint64_t>(count);
 }
 
+namespace {
+
+// One BIGINT from a one-row query on `stmt`, or nothing when it returns no row.
+std::optional<std::int64_t> query_bigint(SQLHSTMT stmt, const std::string& sql) {
+    auto text = to_sql_string(sql);
+    SQLBIGINT value = 0;
+    SQLLEN indicator = kIndicatorSentinel;
+    std::optional<std::int64_t> result;
+    try {
+        require_exact_success(SQLExecDirect(stmt, text.data(), SQL_NTS), "SQLExecDirect",
+                              SQL_HANDLE_STMT, stmt);
+        require_exact_success(SQLBindCol(stmt, 1, SQL_C_SBIGINT, &value, sizeof(value), &indicator),
+                              "SQLBindCol", SQL_HANDLE_STMT, stmt);
+        const SQLRETURN rc = SQLFetch(stmt);
+        if (rc == SQL_SUCCESS && indicator == static_cast<SQLLEN>(sizeof(value))) {
+            result = static_cast<std::int64_t>(value);
+        } else if (rc != SQL_NO_DATA) {
+            throw_odbc_error("SQLFetch", rc, SQL_HANDLE_STMT, stmt);
+        }
+        require_exact_success(SQLFreeStmt(stmt, SQL_CLOSE), "SQLFreeStmt(SQL_CLOSE)",
+                              SQL_HANDLE_STMT, stmt);
+        require_exact_success(SQLFreeStmt(stmt, SQL_UNBIND), "SQLFreeStmt(SQL_UNBIND)",
+                              SQL_HANDLE_STMT, stmt);
+    } catch (...) {
+        SQLFreeStmt(stmt, SQL_CLOSE);
+        SQLFreeStmt(stmt, SQL_UNBIND);
+        throw;
+    }
+    return result;
+}
+
+// Whole milliseconds of CPU SQL Server's schedulers have reported since startup.
+// `sys.dm_exec_sessions.cpu_time` was tried first: it advances in 15.6 ms clock
+// ticks and read 8-35% low against `sys.dm_exec_query_stats` in the perf lab.
+constexpr const char* kServerCpuQuery =
+    "SELECT CAST(COALESCE(SUM(CAST(total_cpu_usage_ms AS bigint)), 0) AS bigint) "
+    "FROM sys.dm_os_schedulers WHERE status = N'VISIBLE ONLINE'";
+
+}  // namespace
+
+ServerCpuProbe::ServerCpuProbe(const Config& config) {
+    try {
+        // The monitor needs no MARS, and leaving it off keeps it from sharing the
+        // measured connection's MARS machinery.
+        Config monitor_config = config;
+        if (monitor_config.mars_mode == "on") {
+            monitor_config.mars_mode = "off";
+        }
+        monitor_ = std::make_unique<OdbcSession>(monitor_config);
+        const auto milliseconds = query_bigint(monitor_->admin_statement(), kServerCpuQuery);
+        if (!milliseconds || *milliseconds <= 0) {
+            throw std::runtime_error(
+                "sys.dm_os_schedulers reports no CPU; SQL Server 2016 or later is required");
+        }
+    } catch (const std::exception& error) {
+        monitor_.reset();
+        std::cerr << "server_cpu_seconds not measured: " << error.what() << '\n';
+    }
+}
+
+ServerCpuProbe::~ServerCpuProbe() = default;
+
+std::optional<double> ServerCpuProbe::read() {
+    if (!monitor_) {
+        return std::nullopt;
+    }
+    try {
+        if (const auto milliseconds = query_bigint(monitor_->admin_statement(), kServerCpuQuery)) {
+            return static_cast<double>(*milliseconds) / 1000.0;
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "server_cpu_seconds no longer measured: " << error.what() << '\n';
+    }
+    monitor_.reset();
+    return std::nullopt;
+}
+
 // Drop in reverse catalog order to keep cleanup safe if dependencies are added later.
 void cleanup_benchmark_tables(OdbcSession& session) {
     for (const auto& target : kExecuteManyTargets) {

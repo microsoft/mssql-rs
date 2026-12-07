@@ -507,7 +507,12 @@ class LegacyTwoWayTests(ComparatorTestCase):
 
 
 class SameCandidateMarsTests(ComparatorTestCase):
-    def write_matrix(self, catalog=None, on_times=None):
+    POLICY = "# MARS gate policy\n\n## Allowances\n\n### executemany\n\n### prepare-bind-execute\n"
+
+    def write_matrix(self, catalog=None, on_times=None, server_cpu=None, allowances=None):
+        """Write four balanced pairs; ``allowances`` is the file's map, or "shipped"
+        to use the repository's file. ``server_cpu`` maps an id to its per-sample
+        SQL Server milliseconds by mode."""
         catalog = catalog or NATIVE_CATALOG
         directory = self.root / "mars"
         directory.mkdir(exist_ok=True)
@@ -528,6 +533,9 @@ class SameCandidateMarsTests(ComparatorTestCase):
                     record.update(connect_packet_size=4096, calls=100, rows=0, cells=0, logical_bytes=0)
                 elif scenario == "mars_overlap":
                     record.update(rows=65536, cells=65536, logical_bytes=262144)
+                cpu = (server_cpu or {}).get(record["run_name"][: -len(NAME_SUFFIX)])
+                if cpu is not None and record["run_type"] == "iteration":
+                    record["server_cpu_seconds"] = cpu[mode] / 1000
             path.write_text(json.dumps(doc), encoding="utf-8")
 
         for i, scenario in enumerate(catalog):
@@ -541,7 +549,135 @@ class SameCandidateMarsTests(ComparatorTestCase):
                     raw(group / f"{scenario}-{mode}.json", scenario, mode, number,
                         1 if mode == first else 2, times)
         raw(directory / "overlap-on.json", "mars_overlap", "on", 0, 1, 200.0)
-        return ["--mars-dir", str(directory), "--repetitions", str(REPETITIONS)]
+        arguments = ["--mars-dir", str(directory), "--repetitions", str(REPETITIONS)]
+        if allowances == "shipped":
+            return arguments
+        (self.root / "policy.md").write_text(self.POLICY, encoding="utf-8")
+        path = self.root / "allowances.json"
+        path.write_text(json.dumps({"policy": "policy.md", "allowances": allowances or {}}),
+                        encoding="utf-8")
+        return arguments + ["--mars-allowances", str(path)]
+
+    def mars_rows(self, out):
+        report = json.loads((out / "comparison.json").read_text(encoding="utf-8"))["mars"]
+        return {row["name"]: row for row in report["benchmarks"]}
+
+    @staticmethod
+    def allowance(share, allowed, section="executemany", **extra):
+        host = {"sql_server_share_percent": share, "allowed_percent": allowed,
+                "evidence": "lab run 42 on 0123abcd"}
+        return {"policy_section": section, "windows": dict(host, **extra)}
+
+    def test_an_allowance_raises_only_its_own_workloads_threshold(self):
+        allowed, plain = NATIVE_CATALOG["write"][0], NATIVE_CATALOG["pywrite"][0]
+        arguments = self.write_matrix(
+            {"write": NATIVE_CATALOG["write"], "pywrite": NATIVE_CATALOG["pywrite"]},
+            on_times={allowed: [108] * 4, plain: [108] * 4},
+            allowances={allowed: self.allowance(4.5, 10)},
+        )
+        code, message, out = self.compare(arguments + ["--mars-host-os", "windows"])
+        self.assertEqual(code, 2, message)
+        rows = self.mars_rows(out)
+        self.assertEqual((rows[run_name(allowed)]["regression_hits"], rows[run_name(allowed)]["allowed_percent"]),
+                         (0, 10))
+        self.assertEqual((rows[run_name(plain)]["regression_hits"], rows[run_name(plain)]["allowed_percent"]),
+                         (4, 5))
+        self.assertEqual(rows[run_name(allowed)]["allowance"]["policy_section"], "executemany")
+        self.assertIn("| +10% |", (out / "summary.md").read_text(encoding="utf-8"))
+
+    def test_a_workload_over_its_allowance_still_fails(self):
+        allowed = NATIVE_CATALOG["write"][0]
+        for times, hits in (([111, 112, 109, 111], 3), ([110] * 4, 0)):
+            with self.subTest(times=times):
+                arguments = self.write_matrix(
+                    {"write": NATIVE_CATALOG["write"]}, on_times={allowed: times},
+                    allowances={allowed: self.allowance(4.5, 10)},
+                )
+                code, message, out = self.compare(arguments + ["--mars-host-os", "windows"])
+                self.assertEqual(code, 2 if hits else 0, message)
+                self.assertEqual(self.mars_rows(out)[run_name(allowed)]["regression_hits"], hits)
+
+    def test_each_host_uses_its_own_allowance(self):
+        allowed = NATIVE_CATALOG["write"][0]
+        entry = self.allowance(4.5, 10)
+        entry["linux"] = {"sql_server_share_percent": 6.2, "allowed_percent": 12, "provisional": True}
+        arguments = self.write_matrix({"write": NATIVE_CATALOG["write"]},
+                                      on_times={allowed: [111] * 4}, allowances={allowed: entry})
+        for host, code_expected, percent, provisional in (
+            ("windows", 2, 10, False), ("linux", 0, 12, True), ("macos", 2, 5, None),
+        ):
+            with self.subTest(host=host):
+                code, message, out = self.compare(arguments + ["--mars-host-os", host])
+                self.assertEqual(code, code_expected, message)
+                row = self.mars_rows(out)[run_name(allowed)]
+                self.assertEqual(row["allowed_percent"], percent)
+                self.assertEqual(row["allowance"] and row["allowance"]["provisional"], provisional)
+                summary = (out / "summary.md").read_text(encoding="utf-8")
+                self.assertEqual("+12% (provisional)" in summary, host == "linux")
+        manifest = self.root / "mars" / "run.json"
+        manifest.write_text(json.dumps(dict(json.loads(manifest.read_text(encoding="utf-8")),
+                                            host_os="linux")), encoding="utf-8")
+        code, message, out = self.compare(arguments)
+        self.assertEqual((code, self.mars_rows(out)[run_name(allowed)]["allowed_percent"]), (0, 12), message)
+
+    def test_allowances_that_the_policy_does_not_explain_are_rejected(self):
+        allowed = NATIVE_CATALOG["write"][0]
+        for entries, error in [
+            ({"write/insert_9999_c3/executemany": self.allowance(4.5, 10)}, "does not pair"),
+            ({allowed: self.allowance(4.5, 9)}, "rounded up: 10"),
+            ({allowed: self.allowance(20.5, 26)}, "exceeds the 25% cap"),
+            ({allowed: self.allowance(1.5, 7)}, "needs no allowance"),
+            ({allowed: self.allowance(4.5, 10, section="bulk-insert")}, "names no section"),
+            ({allowed: self.allowance(4.5, 10, evidence="")}, "must cite its 'evidence'"),
+            ({allowed: dict(self.allowance(4.5, 10), solaris={})}, "keyed by host"),
+            ({allowed: {"windows": self.allowance(4.5, 10)["windows"]}}, "needs a 'policy_section'"),
+        ]:
+            with self.subTest(error=error):
+                arguments = self.write_matrix({"write": NATIVE_CATALOG["write"]}, allowances=entries)
+                code, message, _ = self.compare(arguments)
+                self.assertEqual(code, 1, message)
+                self.assertIn(error, message)
+
+    def test_sql_server_share_comes_from_server_cpu_and_drift_is_flagged(self):
+        allowed, unmeasured = NATIVE_CATALOG["pywrite"]
+        arguments = self.write_matrix(
+            {"pywrite": NATIVE_CATALOG["pywrite"]}, on_times={allowed: [104] * 4},
+            server_cpu={allowed: {"off": 50, "on": 58}},
+            allowances={allowed: self.allowance(4.5, 10, section="prepare-bind-execute")},
+        )
+        code, message, out = self.compare(arguments + ["--mars-host-os", "windows"])
+        self.assertEqual(code, 0, message)
+        rows = self.mars_rows(out)
+        self.assertAlmostEqual(rows[run_name(allowed)]["sql_server_share_percent"], 8.0)
+        self.assertTrue(rows[run_name(allowed)]["share_drift"])
+        self.assertIsNone(rows[run_name(unmeasured)]["sql_server_share_percent"])
+        self.assertFalse(rows[run_name(unmeasured)]["share_drift"])
+        summary = (out / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("| +8.0% |", summary)
+        self.assertIn("| not measured |", summary)
+        self.assertIn("measured +8.0%, allowance basis 4.5%", summary)
+
+        path = self.root / "mars" / "round3" / "pywrite-on.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        del next(r for r in doc["benchmarks"] if r["run_name"] == run_name(allowed))["server_cpu_seconds"]
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        code, message, out = self.compare(arguments + ["--mars-host-os", "windows"])
+        self.assertEqual(code, 0, message)
+        row = self.mars_rows(out)[run_name(allowed)]
+        self.assertEqual((row["sql_server_share_percent"], row["share_drift"]), (None, False))
+
+    def test_shipped_allowances_are_valid_for_the_catalog_and_policy(self):
+        shipped = json.loads((REPO_ROOT / "mssql-odbc-bench" / "perf-lab" / "mars-gate-allowances.json")
+                             .read_text(encoding="utf-8"))
+        arguments = self.write_matrix(allowances="shipped")
+        for host in ("windows", "linux"):
+            with self.subTest(host=host):
+                code, message, out = self.compare(arguments + ["--mars-host-os", host])
+                self.assertEqual(code, 0, message)
+                for benchmark in (n for ids in NATIVE_CATALOG.values() for n in ids):
+                    entry = shipped["allowances"].get(benchmark, {}).get(host)
+                    self.assertEqual(self.mars_rows(out)[run_name(benchmark)]["allowed_percent"],
+                                     entry["allowed_percent"] if entry else 5, benchmark)
 
     def test_quorum_is_per_workload_and_strictly_greater_than_five_percent(self):
         hit = NATIVE_CATALOG["pywrite"][1]

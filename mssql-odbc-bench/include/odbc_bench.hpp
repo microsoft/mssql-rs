@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <string>
 
@@ -284,6 +285,29 @@ private:
     SQLHDBC dbc_ = SQL_NULL_HDBC;
     SQLHSTMT stmt_ = SQL_NULL_HSTMT;
     SQLHSTMT admin_stmt_ = SQL_NULL_HSTMT;
+};
+
+/// SQL Server's CPU across all of its online schedulers, read before and after
+/// each sample from a second connection so the measured one runs nothing extra.
+/// It counts every session on the instance, so it describes the benchmark only
+/// where nothing else runs there, as on the perf hosts.
+///
+/// Evidence for the MARS gate policy (`perf-lab/mars-gate-policy.md`); no verdict
+/// depends on it. It measures nothing without `VIEW SERVER STATE`, and stops
+/// measuring after any failed read rather than failing the benchmark.
+class ServerCpuProbe {
+public:
+    explicit ServerCpuProbe(const Config& config);
+    ~ServerCpuProbe();
+
+    ServerCpuProbe(const ServerCpuProbe&) = delete;
+    ServerCpuProbe& operator=(const ServerCpuProbe&) = delete;
+
+    /// SQL Server's CPU so far, in seconds.
+    std::optional<double> read();
+
+private:
+    std::unique_ptr<OdbcSession> monitor_;
 };
 
 /// Recreate deterministic tables and verify their row counts before timing begins.

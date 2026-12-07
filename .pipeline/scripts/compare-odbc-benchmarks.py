@@ -44,6 +44,17 @@ GEOMEAN_ENTRY = "OVERALL_GEOMEAN"
 MARS_OVERLAP = "mars_overlap"
 MANUAL_TIME = "/iterations:1/manual_time"
 WORK_FIELDS = ("rows", "cells", "logical_bytes", "calls", "execute_calls", "connect_packet_size")
+# SQL Server CPU (all schedulers) during one sample. Evidence only: it explains
+# a MARS ON cost and never decides a verdict.
+SERVER_CPU_FIELD = "server_cpu_seconds"
+MARS_BUDGET_PERCENT = 5
+MARS_MIN_SHARE_PERCENT = 2
+MARS_ALLOWED_PERCENT_CAP = 25
+MARS_SHARE_DRIFT_POINTS = 2
+MARS_HOSTS = ("windows", "linux", "macos")
+DEFAULT_MARS_ALLOWANCES = (
+    Path(__file__).resolve().parents[2] / "mssql-odbc-bench" / "perf-lab" / "mars-gate-allowances.json"
+)
 
 
 def read_samples(path, document=None, exact_time=False):
@@ -80,6 +91,9 @@ def read_samples(path, document=None, exact_time=False):
             value = record.get(field)
             if isinstance(value, (int, float)) and math.isfinite(value):
                 sample[field] = float(value)
+        cpu = record.get(SERVER_CPU_FIELD)
+        if type(cpu) in (int, float) and math.isfinite(cpu) and cpu >= 0:
+            sample[SERVER_CPU_FIELD] = float(cpu)
         grouped.setdefault(name, []).append(sample)
     if not grouped:
         raise ValueError(f"{path}: no raw benchmark iteration samples found")
@@ -332,7 +346,105 @@ def read_mars_leg(path, run, scenario, mode, round_no, position):
     return samples, (packet, calls), shape
 
 
-def compare_mars(directory, selected, repetitions, *, smoke=False):
+def current_host_os():
+    """Name this host's OS the way the MARS allowances file keys its entries."""
+    if sys.platform == "win32":
+        return "windows"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    return "macos" if sys.platform == "darwin" else sys.platform
+
+
+def markdown_anchors(text):
+    """GitHub-style heading anchors, so an allowance can name the section explaining it."""
+    anchors = set()
+    fenced = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+            continue
+        heading = None if fenced else re.match(r"#{1,6}\s+(.+?)\s*#*\s*$", line)
+        if heading:
+            anchors.add(re.sub(r"[^\w\- ]", "", heading.group(1).lower()).replace(" ", "-"))
+    return anchors
+
+
+def parse_host_allowance(where, value):
+    fields = {"sql_server_share_percent", "allowed_percent", "provisional", "evidence"}
+    if not isinstance(value, dict) or set(value) - fields:
+        raise ValueError(f"{where}: expected only {sorted(fields)}")
+    share, allowed = value.get("sql_server_share_percent"), value.get("allowed_percent")
+    provisional, evidence = value.get("provisional", False), value.get("evidence")
+    if type(share) not in (int, float) or not math.isfinite(share):
+        raise ValueError(f"{where}: 'sql_server_share_percent' must be a number")
+    if share < MARS_MIN_SHARE_PERCENT:
+        raise ValueError(
+            f"{where}: a SQL Server share below {MARS_MIN_SHARE_PERCENT}% needs no allowance"
+        )
+    expected = math.ceil(Decimal(str(share)) + MARS_BUDGET_PERCENT)
+    if type(allowed) is not int or allowed != expected:
+        raise ValueError(
+            f"{where}: 'allowed_percent' must be {MARS_BUDGET_PERCENT}% plus the {share}% "
+            f"SQL Server share, rounded up: {expected}"
+        )
+    if allowed > MARS_ALLOWED_PERCENT_CAP:
+        raise ValueError(f"{where}: {allowed}% exceeds the {MARS_ALLOWED_PERCENT_CAP}% cap")
+    if type(provisional) is not bool:
+        raise ValueError(f"{where}: 'provisional' must be true or false")
+    if not provisional and not (isinstance(evidence, str) and evidence.strip()):
+        raise ValueError(f"{where}: a measured allowance must cite its 'evidence'")
+    return {"sql_server_share_percent": share, "allowed_percent": allowed,
+            "provisional": provisional, "evidence": evidence}
+
+
+def load_mars_allowances(path):
+    """Read the per-workload MARS allowances, each of which the policy must explain.
+
+    An allowance is the 5% budget plus SQL Server's measured share of the MARS ON
+    cost, rounded up to a whole percent and capped. A margin that is not derived that
+    way, or that no policy section explains, could hide a client regression.
+    """
+    with path.open(encoding="utf-8") as stream:
+        document = json.load(stream)
+    if (not isinstance(document, dict) or set(document) != {"policy", "allowances"}
+            or not isinstance(document["policy"], str) or not isinstance(document["allowances"], dict)):
+        raise ValueError(f"{path}: expected exactly a 'policy' path and an 'allowances' object")
+    entries = document["allowances"]
+    policy = path.parent / document["policy"]
+    anchors = markdown_anchors(policy.read_text(encoding="utf-8")) if entries else set()
+    parsed = {}
+    for benchmark, entry in entries.items():
+        where = f"{path.name}: allowance for '{benchmark}'"
+        if not isinstance(entry, dict) or not isinstance(entry.get("policy_section"), str):
+            raise ValueError(f"{where} needs a 'policy_section'")
+        if entry["policy_section"] not in anchors:
+            raise ValueError(f"{where} names no section of {policy.name}: #{entry['policy_section']}")
+        hosts = {key: value for key, value in entry.items() if key != "policy_section"}
+        if not hosts or set(hosts) - set(MARS_HOSTS):
+            raise ValueError(f"{where} needs entries keyed by host, from {list(MARS_HOSTS)}")
+        parsed[benchmark] = {
+            "policy_section": entry["policy_section"],
+            "hosts": {host: parse_host_allowance(f"{where} on {host}", value)
+                      for host, value in hosts.items()},
+        }
+    return {"policy": str(policy), "allowances": parsed}
+
+
+def server_share(off_samples, on_samples):
+    """SQL Server's extra CPU under MARS ON, as a percent of the OFF wall time.
+
+    Means, not medians: SQL Server reports CPU in whole milliseconds, and
+    averaging a leg's samples averages out the rounding.
+    """
+    if any(SERVER_CPU_FIELD not in sample for sample in off_samples + on_samples):
+        return None
+    off_cpu = statistics.fmean(sample[SERVER_CPU_FIELD] for sample in off_samples)
+    on_cpu = statistics.fmean(sample[SERVER_CPU_FIELD] for sample in on_samples)
+    off_time = statistics.fmean(float(sample["real_seconds"]) for sample in off_samples)
+    return (on_cpu - off_cpu) / off_time * 100
+
+
+def compare_mars(directory, selected, repetitions, *, smoke=False, allowances=None, host_os=None):
     with (directory / "run.json").open(encoding="utf-8") as stream:
         run = json.load(stream)
     catalog = run["catalog"]
@@ -359,6 +471,12 @@ def compare_mars(directory, selected, repetitions, *, smoke=False):
         raise ValueError("MARS measurement requires distinct paired catalog scenarios")
     if smoke and (scenarios != ["latency"] or run["repetitions"] != 1):
         raise ValueError("MARS smoke requires one latency sample per mode")
+    policy = (allowances or {}).get("policy")
+    allowances = (allowances or {}).get("allowances", {})
+    unknown = sorted(set(allowances) - {name for scenario in paired for name in catalog[scenario]})
+    if unknown:
+        raise ValueError(f"MARS allowances name workloads this run does not pair: {unknown}")
+    host = host_os or run.get("host_os") or current_host_os()
 
     rows = {}
     config = None
@@ -384,13 +502,25 @@ def compare_mars(directory, selected, repetitions, *, smoke=False):
                     raise ValueError(f"{path}: MARS workload counters differ across paired legs")
                 config, initial_shape = observed, shape
             for name, pair in medians_from_samples(samples["off"], samples["on"]).items():
-                row = rows.setdefault(name, {"name": name, "scenario": scenario, "pairs": []})
+                benchmark = name[: -len(MANUAL_TIME)] if name.endswith(MANUAL_TIME) else name
+                allowance = allowances.get(benchmark, {}).get("hosts", {}).get(host)
+                allowed = allowance["allowed_percent"] if allowance else MARS_BUDGET_PERCENT
+                row = rows.setdefault(name, {
+                    "name": name, "scenario": scenario, "pairs": [], "allowed_percent": allowed,
+                    "allowance": allowance and {
+                        "policy_section": allowances[benchmark]["policy_section"],
+                        "sql_server_share_percent": allowance["sql_server_share_percent"],
+                        "provisional": allowance["provisional"],
+                    },
+                })
                 off, on = pair["baseline_seconds"], pair["candidate_seconds"]
                 row["pairs"].append({
                     "round": number, "first": first, "ratio": float(pair["ratio"]),
                     "off_seconds": float(off), "on_seconds": float(on),
-                    # Binary unit conversions can move an exact 5% change above the threshold.
-                    "above_threshold": on > off * Decimal(str(DEFAULT_REGRESSION_RATIO)),
+                    # Exact decimals: binary unit conversions can move an exact 5%
+                    # change above the threshold.
+                    "above_threshold": on > off * (1 + Decimal(allowed) / 100),
+                    "sql_server_share_percent": server_share(samples["off"][name], samples["on"][name]),
                 })
     overlap, observed, _ = read_mars_leg(directory / "overlap-on.json", run, MARS_OVERLAP, "on", 0, 1)
     if observed != config:
@@ -409,9 +539,19 @@ def compare_mars(directory, selected, repetitions, *, smoke=False):
         row["median_ratio"] = statistics.median(ratios)
         row["regression_hits"] = sum(pair["above_threshold"] for pair in row["pairs"])
         row["regression"] = row["regression_hits"] >= 3
+        shares = [pair["sql_server_share_percent"] for pair in row["pairs"]]
+        measured = None not in shares
+        row["sql_server_share_percent"] = statistics.median(shares) if measured else None
+        row["sql_server_share_max_percent"] = max(shares) if measured else None
+        basis = (row["allowance"] or {}).get("sql_server_share_percent")
+        row["share_drift"] = bool(
+            measured and basis is not None
+            and row["sql_server_share_percent"] > basis + MARS_SHARE_DRIFT_POINTS
+        )
     return {
-        "driver": run["driver"], "repetitions": run["repetitions"],
-        "regression_ratio": DEFAULT_REGRESSION_RATIO, "confirm_runs": 4, "confirm_quorum": 3,
+        "driver": run["driver"], "repetitions": run["repetitions"], "host_os": host,
+        "regression_ratio": DEFAULT_REGRESSION_RATIO, "budget_percent": MARS_BUDGET_PERCENT,
+        "allowance_policy": policy, "confirm_runs": 4, "confirm_quorum": 3,
         "benchmarks": list(rows.values()),
         "overlap": {"name": name, "median_seconds": float(median_field(records, "real_seconds")),
                     "rows": records[0]["rows"]},
@@ -422,16 +562,35 @@ def mars_summary(report):
     failed = sum(row["regression"] for row in report["benchmarks"])
     lines = [
         "### Same candidate: confirmed MARS ON vs explicit OFF", "",
-        f"**{'FAIL' if failed else 'PASS'}: {failed} regression(s)** on `{report['driver']}`. "
-        "ON must take strictly more than 5% longer in at least 3 of 4 adjacent pairs. "
-        "Each mode runs first twice. Neither the pinned baseline nor Microsoft votes.", "",
-        "| Workload | Pair 1 ON/OFF | Pair 2 | Pair 3 | Pair 4 | Median change | Hits |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        f"**{'FAIL' if failed else 'PASS'}: {failed} regression(s)** on `{report['driver']}` "
+        f"({report['host_os']}). ON must take strictly more than its allowed margin longer in at "
+        f"least 3 of 4 adjacent pairs: {report['budget_percent']}%, unless "
+        "`mssql-odbc-bench/perf-lab/mars-gate-policy.md` allows a workload more for measured "
+        "SQL Server cost. Each mode runs first twice. Neither the pinned baseline nor Microsoft "
+        "votes. SQL Server share is the extra CPU SQL Server spent with MARS ON, as a share of "
+        "the OFF time.", "",
+        "| Workload | Pair 1 ON/OFF | Pair 2 | Pair 3 | Pair 4 | Median change | Allowed "
+        "| SQL Server share | Hits |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
+    drift = []
     for row in report["benchmarks"]:
         ratios = " | ".join(f"{p['ratio']:.4f}" for p in row["pairs"])
+        allowed = f"+{row['allowed_percent']}%"
+        if row["allowance"] and row["allowance"]["provisional"]:
+            allowed += " (provisional)"
+        share = row["sql_server_share_percent"]
         lines.append(f"| `{row['name']}` | {ratios} | {(row['median_ratio']-1)*100:+.2f}% "
+                     f"| {allowed} | {'not measured' if share is None else f'{share:+.1f}%'} "
                      f"| {row['regression_hits']}/4 |")
+        if row["share_drift"]:
+            drift.append(f"- `{row['name']}`: measured {share:+.1f}%, allowance basis "
+                         f"{row['allowance']['sql_server_share_percent']:.1f}% "
+                         f"(`#{row['allowance']['policy_section']}`)")
+    if drift:
+        lines.extend(["", f"**Warning:** SQL Server share is more than {MARS_SHARE_DRIFT_POINTS} "
+                      "points above the basis of these allowances; re-derive them as the policy "
+                      "describes.", "", *drift])
     overlap = report["overlap"]
     lines.extend(["", f"ON only: `{overlap['name']}` — {overlap['median_seconds']*1000:.2f} ms, "
                   f"{int(overlap['rows'])} checked rows on one HDBC; no OFF ratio.",
@@ -1028,6 +1187,10 @@ def parse_args():
     parser.add_argument("--candidate", type=Path, action="append")
     parser.add_argument("--mars-dir", type=Path, help="directory of four balanced raw candidate pairs")
     parser.add_argument("--mars-scenario", action="append", help="focused MARS comparison (default: full catalog)")
+    parser.add_argument("--mars-allowances", type=Path,
+                        help="per-workload MARS allowances (default: the repository's)")
+    parser.add_argument("--mars-host-os", choices=MARS_HOSTS,
+                        help="host whose MARS allowances apply (default: the run's)")
     parser.add_argument("--reference", type=Path, action="append")
     parser.add_argument("--reference-label", default="Reference")
     parser.add_argument("--baseline-commit")
@@ -1097,6 +1260,8 @@ def validate_args(args):
         raise ValueError("--reference requires --baseline and --candidate")
     if args.mars_scenario and not args.mars_dir:
         raise ValueError("--mars-scenario requires --mars-dir")
+    if (args.mars_allowances or args.mars_host_os) and not args.mars_dir:
+        raise ValueError("--mars-allowances and --mars-host-os require --mars-dir")
     if args.fail_on_regression and args.no_fail_on_regression:
         raise ValueError(
             "--fail-on-regression and --no-fail-on-regression are mutually exclusive"
@@ -1251,7 +1416,9 @@ def main():
     output, text, summary = pinned_report(args) if args.baseline else ({}, "", "# ODBC MARS comparison\n")
     regressions = any(row["regression"] for row in output.get("benchmarks", []))
     if args.mars_dir:
-        mars = compare_mars(args.mars_dir, args.mars_scenario, args.repetitions)
+        allowances = load_mars_allowances(args.mars_allowances or DEFAULT_MARS_ALLOWANCES)
+        mars = compare_mars(args.mars_dir, args.mars_scenario, args.repetitions,
+                            allowances=allowances, host_os=args.mars_host_os)
         if args.baseline:
             require_matching_benchmarks(
                 {row["name"] for row in output["benchmarks"]},

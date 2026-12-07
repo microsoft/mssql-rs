@@ -81,6 +81,9 @@ def main():
     manifest.write_text(json.dumps({
         "run": run_id, "driver": args.driver, "repetitions": args.repetitions, "catalog": catalog,
         "profile": "smoke" if args.smoke else "lab",
+        # Selects this host's per-workload MARS allowances when the comparator runs elsewhere.
+        "host_os": {"win32": "windows", "darwin": "macos"}.get(
+            sys.platform, "linux" if sys.platform.startswith("linux") else sys.platform),
     }, indent=2) + "\n", encoding="utf-8")
     if args.collect_only:
         return 0
