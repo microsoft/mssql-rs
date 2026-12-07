@@ -224,6 +224,9 @@ pub(crate) struct SmpSessionCore {
     pub(crate) last_high_water_for_recv: u32,
     /// True once `FIN` has been enqueued (linearizes `FIN` behind committed `DATA`).
     pub(crate) closing: bool,
+    /// The session's `SYN` was stamped for the wire: its `DATA` may be written
+    /// without queueing behind it.
+    pub(crate) syn_stamped: bool,
     /// Bounded queue of received `DATA` payloads (`Session.ReceivePacketQueue`).
     pub(crate) recv_queue: VecDeque<Bytes>,
     /// Cumulative payload bytes currently held in `recv_queue`.
@@ -260,6 +263,10 @@ pub(crate) struct SmpSessionCore {
     block_start: Option<Instant>,
     block_packets: u32,
     block_bytes: usize,
+    /// The session's reader waits for a packet and counts in the connection's
+    /// read demand (`SmpShared::read_waiters`). Changed only under this core's
+    /// lock, and the count only on its transitions.
+    reader_waiting: bool,
 }
 
 impl SmpSessionCore {
@@ -283,6 +290,7 @@ impl SmpSessionCore {
             high_water_for_recv: base,
             last_high_water_for_recv: base,
             closing: false,
+            syn_stamped: false,
             recv_queue: VecDeque::with_capacity(base as usize),
             recv_buffered_bytes: 0,
             recv_arena: BytesMut::new(),
@@ -300,7 +308,18 @@ impl SmpSessionCore {
             block_start: None,
             block_packets: 0,
             block_bytes: 0,
+            reader_waiting: false,
         }
+    }
+
+    /// Marks the session's reader as waiting; `true` if it was not.
+    pub(crate) fn begin_reader_wait(&mut self) -> bool {
+        !std::mem::replace(&mut self.reader_waiting, true)
+    }
+
+    /// Ends the session reader's wait; `true` if it was waiting.
+    pub(crate) fn end_reader_wait(&mut self) -> bool {
+        std::mem::take(&mut self.reader_waiting)
     }
 
     /// A session whose window never grows.
@@ -343,6 +362,7 @@ impl SmpSessionCore {
 
     /// Builds the `SYN` header when opening this session (`MC-SMP 2.2.2`, `3.3.2.2`).
     pub(crate) fn stamp_syn(&mut self) -> SmpHeader {
+        self.syn_stamped = true;
         self.last_high_water_for_recv = self.high_water_for_recv;
         SmpHeader::syn(self.sid, self.high_water_for_recv)
     }

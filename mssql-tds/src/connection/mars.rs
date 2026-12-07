@@ -1281,28 +1281,62 @@ impl MarsConnection {
         }
     }
 
+    /// The multiplexer, while no response streams on it and no read pass caught
+    /// up since its last streamed response ended
+    /// ([`SmpMultiplexer::idle_catch_up_pending`]).
+    fn mux_catching_up(&self) -> Option<Arc<SmpMultiplexer>> {
+        let mux = self
+            .multiplexer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        mux.idle_catch_up_pending().then(|| Arc::clone(&mux))
+    }
+
+    /// `mux` stopped and its failure hook has not run yet: it is still the
+    /// connection's multiplexer and the lifecycle is still `Live`, which the hook
+    /// always leaves before it notifies `reset_notify`.
+    fn failure_unpublished(&self, mux: &Arc<SmpMultiplexer>) -> bool {
+        let current = Arc::ptr_eq(
+            &self
+                .multiplexer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            mux,
+        );
+        current
+            && matches!(
+                *self.lifecycle.lock(),
+                ConnectionLifecycleState::Live { .. }
+            )
+    }
+
     /// Checks out a clean cached [`NetworkTransport`] from the 10-session pool,
     /// or opens a new `[MC-SMP]` session (`SYN`) if the cache is empty.
     pub(crate) fn checkout_session(&self) -> TdsResult<NetworkTransport> {
-        loop {
-            let cached = self
-                .session_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pop();
-            match cached {
-                Some(transport) if transport.is_smp_clean() => return Ok(transport),
-                // A stale cached session (its session or connection failed meanwhile).
-                Some(stale) => drop(stale),
-                None => break,
-            }
-        }
         let mux = Arc::clone(
             &self
                 .multiplexer
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+        // Frames that arrived while a response streamed may be unread, a FIN for a
+        // cached session among them: read them first, and open a fresh session if
+        // that cannot finish now.
+        if mux.saw_arrived() {
+            loop {
+                let cached = self
+                    .session_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop();
+                match cached {
+                    Some(transport) if transport.is_smp_clean() => return Ok(transport),
+                    // A stale cached session (its session or connection failed meanwhile).
+                    Some(stale) => drop(stale),
+                    None => break,
+                }
+            }
+        }
         let session = mux.open_session()?;
         let template = self
             .template
@@ -1478,6 +1512,7 @@ impl MarsConnection {
 
             enum Step {
                 Admitted(AdmittedMarsOp),
+                CatchUp(Arc<SmpMultiplexer>),
                 WaitReset,
                 NeedsRecovery(u64),
                 WaitRecovery,
@@ -1499,9 +1534,17 @@ impl MarsConnection {
                                     .to_string(),
                             ));
                         }
-                        match self.admit_live(active_requests, reset, *generation) {
-                            Some(op) => Step::Admitted(op),
-                            None => Step::WaitReset,
+                        // Checked with the lifecycle held: a stream that ends after
+                        // this ends within a request still admitted.
+                        if *active_requests == 0
+                            && let Some(mux) = self.mux_catching_up()
+                        {
+                            Step::CatchUp(mux)
+                        } else {
+                            match self.admit_live(active_requests, reset, *generation) {
+                                Some(op) => Step::Admitted(op),
+                                None => Step::WaitReset,
+                            }
                         }
                     }
                     ConnectionLifecycleState::BrokenIdle { generation } => {
@@ -1541,6 +1584,28 @@ impl MarsConnection {
 
             match step {
                 Step::Admitted(op) => return Ok(op),
+                Step::CatchUp(mux) => {
+                    // An idle connection's end of stream may be unread since its last
+                    // streamed response ended. It is published before admission, as
+                    // the eager driver task would have published it, so the
+                    // connection stays recoverable.
+                    let seen = bounded_wait(
+                        mux.see_arrived(),
+                        deadline,
+                        cancel_handle,
+                        "reading what arrived on the MARS connection",
+                    )
+                    .await?;
+                    if !seen && self.failure_unpublished(&mux) {
+                        bounded_wait(
+                            notified.as_mut(),
+                            deadline,
+                            cancel_handle,
+                            "awaiting the MARS connection failure",
+                        )
+                        .await?;
+                    }
+                }
                 Step::WaitReset | Step::WaitRecovery => {
                     bounded_wait(
                         notified.as_mut(),
@@ -2880,8 +2945,11 @@ impl MarsHandle {
                     reset,
                     generation,
                 } => {
-                    // Admitted alone, this lease would have to resync first.
-                    if *active_requests == 0 && self.mars.env_awaits_resync() {
+                    // Admitted alone, this lease would have to resync first, or
+                    // first read what arrived since the last streamed response.
+                    if *active_requests == 0
+                        && (self.mars.env_awaits_resync() || self.mars.mux_catching_up().is_some())
+                    {
                         return Ok(None);
                     }
                     match self.mars.admit_live(active_requests, reset, *generation) {
@@ -4172,6 +4240,33 @@ mod tests {
         assert!(handle.try_acquire_session_now().unwrap().is_some());
     }
 
+    /// The synchronous checkout admits no idle lease while what arrived since the
+    /// last streamed response may be unread: the asynchronous one reads it first,
+    /// so an end of stream among it leaves the connection recoverable.
+    #[tokio::test]
+    async fn an_idle_lease_waits_for_the_catch_up_after_a_streamed_response() {
+        let (client_stream, _server_stream) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &ns,
+            RecoveryContext::new(),
+        );
+        let handle = MarsHandle {
+            mars: Arc::clone(&mars),
+        };
+        let streaming = mux.open_session().unwrap();
+        streaming.set_streaming(true);
+        // Dropped mid-stream: the catch-up is left to the driver task.
+        drop(streaming);
+
+        assert!(handle.try_acquire_session_now().unwrap().is_none());
+        drop(handle.acquire_session(true, None, None).await.unwrap());
+        assert!(handle.try_acquire_session_now().unwrap().is_some());
+    }
+
     /// The synchronous checkout admits like the asynchronous one: its lease
     /// carries an armed reset, which a lease dropped before sending arms again,
     /// and while the reset is in flight it defers instead of admitting beneath it.
@@ -4689,6 +4784,240 @@ mod tests {
         assert_eq!(mars.cached_session_count(), 1);
         let cached = mars.checkout_session().unwrap();
         assert_eq!(cached.smp_recv_arena_capacity(), Some(0));
+    }
+
+    /// While a response streams nobody may have read a FIN the server sent for a
+    /// cached session: checkout reads what arrived first, so the closed session
+    /// is dropped and a fresh one carries the next request.
+    #[tokio::test]
+    async fn checkout_sees_a_fin_that_arrived_while_a_response_streams() {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_stream, mut server) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &ns,
+            RecoveryContext::new(),
+        );
+        let streaming = mux.open_session().unwrap();
+        let cached = mux.open_session().unwrap();
+        let cached_sid = cached.sid();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server.read_exact(&mut syns).await.unwrap();
+        mars.checkin_session(NetworkTransport::from_smp_session(cached, &test_template()));
+        assert_eq!(mars.cached_session_count(), 1);
+        streaming.set_streaming(true);
+        let mut fin = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::fin(cached_sid, 0, 4).encode(&mut fin);
+        server.write_all(&fin).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let _fresh = mars.checkout_session().unwrap();
+        assert_eq!(mars.cached_session_count(), 0);
+        let mut frames = Vec::new();
+        for _ in 0..2 {
+            let mut raw = [0u8; SMP_HEADER_SIZE];
+            tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
+                .await
+                .expect("frame in time")
+                .unwrap();
+            let hdr = SmpHeader::decode(&raw).unwrap();
+            frames.push((hdr.flags, hdr.sid));
+        }
+        assert_eq!(
+            frames,
+            [(SmpFlags::Fin, cached_sid), (SmpFlags::Syn, 2)],
+            "the closed session is closed, and a fresh one opened"
+        );
+    }
+
+    /// A checkout that cannot read everything that arrived while a response
+    /// streams cannot trust its cached sessions, and opens a fresh one.
+    #[tokio::test]
+    async fn checkout_bypasses_the_cache_when_it_cannot_read_what_arrived() {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_stream, mut server) = duplex(64 * 1024);
+        let window = SmpRecvWindow { base: 16, max: 16 };
+        let mux = SmpMultiplexer::start(Box::new(client_stream), window);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &ns,
+            RecoveryContext::new(),
+        );
+        let streaming = mux.open_session().unwrap();
+        let cached = mux.open_session().unwrap();
+        let cached_sid = cached.sid();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server.read_exact(&mut syns).await.unwrap();
+        mars.checkin_session(NetworkTransport::from_smp_session(cached, &test_template()));
+        streaming.set_streaming(true);
+        // More frames than one inline read dispatches, then the cached session's FIN.
+        let mut arrived = Vec::new();
+        for seq in 1..=9 {
+            let mut raw = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(streaming.sid(), 1, seq, 4)
+                .unwrap()
+                .encode(&mut raw);
+            arrived.extend_from_slice(&raw);
+            arrived.push(0);
+        }
+        let mut fin = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::fin(cached_sid, 0, 4).encode(&mut fin);
+        arrived.extend_from_slice(&fin);
+        server.write_all(&arrived).await.unwrap();
+
+        let _fresh = mars.checkout_session().unwrap();
+        assert_eq!(mars.cached_session_count(), 1, "the cache is not used");
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
+            .await
+            .expect("SYN in time")
+            .unwrap();
+        let syn = SmpHeader::decode(&raw).unwrap();
+        assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, 2));
+    }
+
+    /// The last streamed response just ended and the driver task has not caught
+    /// up: a FIN that arrived while it streamed is still unread, so checkout reads
+    /// it before reusing the session it closes.
+    #[tokio::test]
+    async fn checkout_sees_a_fin_that_arrived_before_the_last_stream_ended() {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_stream, mut server) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &ns,
+            RecoveryContext::new(),
+        );
+        let streaming = mux.open_session().unwrap();
+        let cached = mux.open_session().unwrap();
+        let cached_sid = cached.sid();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server.read_exact(&mut syns).await.unwrap();
+        mars.checkin_session(NetworkTransport::from_smp_session(cached, &test_template()));
+        streaming.set_streaming(true);
+        let mut fin = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::fin(cached_sid, 0, 4).encode(&mut fin);
+        server.write_all(&fin).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        streaming.set_streaming(false);
+        let _fresh = mars.checkout_session().unwrap();
+        assert_eq!(mars.cached_session_count(), 0);
+        let mut frames = Vec::new();
+        for _ in 0..2 {
+            let mut raw = [0u8; SMP_HEADER_SIZE];
+            tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
+                .await
+                .expect("frame in time")
+                .unwrap();
+            let hdr = SmpHeader::decode(&raw).unwrap();
+            frames.push((hdr.flags, hdr.sid));
+        }
+        assert_eq!(frames, [(SmpFlags::Fin, cached_sid), (SmpFlags::Syn, 2)]);
+    }
+
+    /// Out of cooperative budget tokio answers a read `Pending` without polling
+    /// the stream, which proves nothing about what arrived: checkout then opens a
+    /// fresh session rather than trust a cached one whose FIN may be unread.
+    #[tokio::test]
+    async fn checkout_trusts_no_cached_session_out_of_cooperative_budget() {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
+        use std::task::Poll;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_stream, mut server) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &ns,
+            RecoveryContext::new(),
+        );
+        let streaming = mux.open_session().unwrap();
+        let cached = mux.open_session().unwrap();
+        let cached_sid = cached.sid();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server.read_exact(&mut syns).await.unwrap();
+        mars.checkin_session(NetworkTransport::from_smp_session(cached, &test_template()));
+        streaming.set_streaming(true);
+        let mut fin = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::fin(cached_sid, 0, 4).encode(&mut fin);
+        server.write_all(&fin).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        (0..1000).for_each(|n| tx.send(n).unwrap());
+        std::future::poll_fn(|cx| {
+            while rx.poll_recv(cx).is_ready() {}
+            assert!(!tokio::task::coop::has_budget_remaining());
+            drop(mars.checkout_session().unwrap());
+            Poll::Ready(())
+        })
+        .await;
+
+        assert_eq!(mars.cached_session_count(), 1, "the cache is not used");
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
+            .await
+            .expect("SYN in time")
+            .unwrap();
+        let syn = SmpHeader::decode(&raw).unwrap();
+        assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, 2));
+    }
+
+    /// Until a read pass catches up after the last streamed response, an end of
+    /// stream that arrived while it streamed is unread. Admission reads it first,
+    /// so the idle connection is broken while idle, and recoverable, rather than
+    /// admitting a request onto a closed stream.
+    #[tokio::test]
+    async fn admission_sees_an_end_of_stream_that_arrived_while_a_response_streamed() {
+        use crate::connection::transport::smp::SMP_HEADER_SIZE;
+        use tokio::io::AsyncReadExt;
+
+        let (client_stream, mut server) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mut rec = RecoveryContext::new();
+        rec.session_recovery_negotiated = true;
+        rec.client_context = Some(Box::new(ClientContext {
+            connect_retry_count: 1,
+            ..Default::default()
+        }));
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            rec,
+        );
+        let streaming = mux.open_session().unwrap();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        streaming.set_streaming(true);
+        drop(server);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!mux.is_dead(), "nobody reads while the response streams");
+
+        streaming.set_streaming(false);
+        let admitted = mars.admit_request_until(None, false, None, None).await;
+        assert!(
+            matches!(&admitted, Err(Error::ConnectionClosed(msg)) if msg.contains("does not permit recovery")),
+            "{:?}",
+            admitted.map(|_| ())
+        );
     }
 
     #[tokio::test]

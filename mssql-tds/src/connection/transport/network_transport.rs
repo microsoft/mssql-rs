@@ -1307,15 +1307,43 @@ struct SmpTransportIo {
     /// Optional one-shot hook fired synchronously when a TDS packet carrying
     /// `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`.
     on_reset_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Packets of the current response framed so far without `EOM`.
+    unended_packets: u32,
 }
 
+/// Packets a response runs to before it counts as streamed and the connection
+/// reads it on demand ([`SmpSession::set_streaming`]). A shorter one the driver
+/// task reads eagerly, decrypting and dispatching it in parallel with its reader
+/// at the cost of at most this many wakes; a longer one would wake the task, on
+/// SQL Server's CPU over loopback, for nearly every packet.
+const STREAMED_RESPONSE_PACKETS: u32 = 16;
+
 impl SmpTransportIo {
+    /// Counts the current response's packets as they are framed
+    /// (`MS-TDS 2.2.3.1.2`); see [`STREAMED_RESPONSE_PACKETS`].
+    fn note_packet_framed(&mut self, end_of_message: bool) {
+        if end_of_message {
+            self.unended_packets = 0;
+            self.session.set_streaming(false);
+        } else {
+            self.unended_packets = self.unended_packets.saturating_add(1);
+            if self.unended_packets == STREAMED_RESPONSE_PACKETS {
+                self.session.set_streaming(true);
+            }
+        }
+    }
     /// Copies received payload bytes into `dst`, which is not empty, keeping
     /// the part of a `DATA` payload that does not fit for the next read;
-    /// `Ready(Ok(0))` once the peer's `FIN` ended the session.
-    fn poll_read(&mut self, cx: &mut Context<'_>, dst: &mut [u8]) -> Poll<TdsResult<usize>> {
+    /// `Ready(Ok(0))` once the peer's `FIN` ended the session. Without `wait`
+    /// (a synchronous probe) nothing is registered for `Pending`.
+    fn poll_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        dst: &mut [u8],
+        wait: bool,
+    ) -> Poll<TdsResult<usize>> {
         if self.pending_offset == self.pending.len() {
-            match self.session.poll_recv_data(cx) {
+            match self.session.poll_recv_data(cx, wait) {
                 Poll::Ready(Ok(Some(payload))) => {
                     self.pending = payload;
                     self.pending_offset = 0;
@@ -1333,6 +1361,28 @@ impl SmpTransportIo {
             self.pending_offset = 0;
         }
         Poll::Ready(Ok(take))
+    }
+}
+
+/// Ends a session reader's wait when the read that waited is dropped, so a
+/// cancelled read, or a lookahead past its deadline, leaves no read demand
+/// behind (see `SmpSession::poll_recv_data`). Armed by the first `Pending`.
+#[derive(Default)]
+struct SmpReadWait(Option<Arc<SmpSession>>);
+
+impl SmpReadWait {
+    fn arm(&mut self, session: &Arc<SmpSession>) {
+        if self.0.is_none() {
+            self.0 = Some(Arc::clone(session));
+        }
+    }
+}
+
+impl Drop for SmpReadWait {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take() {
+            session.end_read_wait();
+        }
     }
 }
 
@@ -1702,6 +1752,10 @@ impl NetworkReader for NetworkTransport {
 impl NetworkWriter for NetworkTransport {
     async fn send(&mut self, data: &[u8]) -> TdsResult<()> {
         if matches!(self.stream, Some(TransportIo::Smp(_))) {
+            // A FIN the server sent while another session's response streamed may
+            // still be unread. A request then reaches a session the server closed,
+            // which ignores it (MC-SMP 3.1.5.1.1, FIN SENT), and its response read
+            // finds the FIN: the outcome a FIN in flight has with eager reads.
             self.frame_previous_response(data).await?;
         }
         let io = self.stream.as_mut().ok_or_else(|| {
@@ -1922,6 +1976,7 @@ impl NetworkTransport {
                 pending: bytes::Bytes::new(),
                 pending_offset: 0,
                 on_reset_enqueued: None,
+                unended_packets: 0,
             }))),
             ssl_handler: None,
             packet_size: template.packet_size,
@@ -2172,11 +2227,15 @@ impl NetworkTransport {
         self.smp_session().map(SmpSession::recv_arena_capacity)
     }
 
-    /// The server closed this transport's `[MC-SMP]` session.
+    /// The server closed this transport's `[MC-SMP]` session. While a response
+    /// streams on the connection nobody may be reading its stream, so this first
+    /// dispatches what arrived.
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn smp_closed_by_server(&self) -> bool {
-        self.smp_session()
-            .is_some_and(|session| session.state() == SmpSessionState::FinReceived)
+        self.smp_session().is_some_and(|session| {
+            session.dispatch_received();
+            session.state() == SmpSessionState::FinReceived
+        })
     }
 
     /// Clones the out-of-band attention sender handle (Direct stream or SMP session).
@@ -2801,12 +2860,18 @@ impl NetworkTransport {
                 None => std::future::pending().await,
             }
         };
-        let arrival = poll_fn(|context| match self.poll_new_tds_packet(context) {
+        let mut read_wait = SmpReadWait::default();
+        let arrival = poll_fn(|context| match self.poll_new_tds_packet(context, true) {
             Ok(Some(packet_size)) => {
                 self.tds_read_buffer.remove_header_from_packet(packet_size);
                 Poll::Ready(Ok(true))
             }
-            Ok(None) => Poll::Pending,
+            Ok(None) => {
+                if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
+                    read_wait.arm(&smp.session);
+                }
+                Poll::Pending
+            }
             Err(error) => Poll::Ready(Err(error)),
         });
         tokio::select! {
@@ -2976,6 +3041,9 @@ impl NetworkTransport {
             ));
         }
         self.tds_read_buffer.end_of_message = is_end_of_message;
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.note_packet_framed(is_end_of_message);
+        }
         if is_end_of_message {
             self.smp_response_owed = false;
             self.smp_request.withdrawal_owed = false;
@@ -3024,13 +3092,18 @@ impl NetworkTransport {
     /// `get_new_tds_packet`, which registers a real waker. The `&mut self`
     /// receiver prevents this poll from replacing a parked async reader's waker.
     fn try_get_new_tds_packet(&mut self) -> TdsResult<Option<usize>> {
-        self.poll_new_tds_packet(&mut Context::from_waker(Waker::noop()))
+        self.poll_new_tds_packet(&mut Context::from_waker(Waker::noop()), false)
     }
 
     /// Polls for a complete TDS packet. A packet only partly read is parked on
     /// `Pending`, so the next poll or read resumes it and dropping the poller in
-    /// between loses nothing.
-    fn poll_new_tds_packet(&mut self, context: &mut Context<'_>) -> TdsResult<Option<usize>> {
+    /// between loses nothing. Without `wait` (the synchronous probe) an `[MC-SMP]`
+    /// session registers nothing for `Pending`.
+    fn poll_new_tds_packet(
+        &mut self,
+        context: &mut Context<'_>,
+        wait: bool,
+    ) -> TdsResult<Option<usize>> {
         let base_offset = self.tds_read_buffer.buffer_length;
         let mut bytes_available = self.move_pending_packet_bytes(base_offset)?;
 
@@ -3062,7 +3135,7 @@ impl NetworkTransport {
                         Poll::Ready(Ok(())) => Poll::Ready(read_buffer.filled().len()),
                     }
                 }
-                TransportIo::Smp(smp) => match smp.poll_read(context, dst) {
+                TransportIo::Smp(smp) => match smp.poll_read(context, dst, wait) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Err(error)) => {
                         if smp.session.is_dead() {
@@ -3132,15 +3205,27 @@ impl NetworkTransport {
                         return Err(error.into());
                     }
                 },
-                TransportIo::Smp(smp) => match poll_fn(|cx| smp.poll_read(cx, &mut *dst)).await {
-                    Ok(bytes_read) => bytes_read,
-                    Err(error) => {
-                        if smp.session.is_dead() {
-                            self.set_known_dead();
+                TransportIo::Smp(smp) => {
+                    let mut read_wait = SmpReadWait::default();
+                    let read = poll_fn(|cx| {
+                        let polled = smp.poll_read(cx, &mut *dst, true);
+                        if polled.is_pending() {
+                            read_wait.arm(&smp.session);
                         }
-                        return Err(error);
+                        polled
+                    })
+                    .await;
+                    drop(read_wait);
+                    match read {
+                        Ok(bytes_read) => bytes_read,
+                        Err(error) => {
+                            if smp.session.is_dead() {
+                                self.set_known_dead();
+                            }
+                            return Err(error);
+                        }
                     }
-                },
+                }
             };
             if bytes_read == 0 {
                 return Err(self.closed_mid_packet(bytes_available));
@@ -6468,6 +6553,120 @@ pub(crate) mod tests {
         assert_eq!((fin.flags, fin.sid), (SmpFlags::Fin, 1));
         drop(sibling);
         drop(mux);
+    }
+
+    /// Frames `count` packets of a response without EOM on the first session.
+    async fn frame_unended_packets(
+        transport: &mut NetworkTransport,
+        server: &mut DuplexStream,
+        count: u32,
+    ) {
+        use crate::connection::transport::smp::SmpHeader;
+        for seq in 1..=count {
+            let packet = tabular_packet(&[0xAB; 8], false);
+            write_smp_frame(
+                server,
+                SmpHeader::data(0, packet.len(), seq, 4).unwrap(),
+                &packet,
+            )
+            .await;
+            timeout(Duration::from_secs(5), transport.get_new_tds_packet())
+                .await
+                .expect("the packet is read")
+                .unwrap();
+            transport.tds_read_buffer.reset_to_length(0);
+        }
+    }
+
+    /// A response streams once it runs to 16 packets without EOM, until its EOM
+    /// packet: the connection reads on demand only in between, and a shorter
+    /// response is read eagerly throughout.
+    #[tokio::test]
+    async fn a_smp_response_streams_until_its_eom_packet() {
+        use crate::connection::transport::smp::SmpHeader;
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session().unwrap().multiplexer();
+        for seq in 1..=17u32 {
+            let packet = tabular_packet(&[0xAB; 8], seq == 17);
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, packet.len(), seq, 4).unwrap(),
+                &packet,
+            )
+            .await;
+            timeout(Duration::from_secs(5), transport.get_new_tds_packet())
+                .await
+                .expect("the packet is read")
+                .unwrap();
+            transport.tds_read_buffer.reset_to_length(0);
+            assert_eq!(mux.shared.demand_mode(), seq == 16, "packet {seq}");
+        }
+    }
+
+    /// While another session's response streams, nobody may have read a FIN the
+    /// server sent for an idle session. A request on it then reaches a session the
+    /// server closed, which ignores it (MC-SMP 3.1.5.1.1, FIN SENT), and fails as
+    /// its response read finds the FIN; the connection and the streaming session
+    /// go on.
+    #[tokio::test]
+    async fn a_smp_request_on_a_session_closed_while_another_streams_fails_alone() {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpHeader};
+        let (mut streaming, mut server) = create_smp_network_transport(512).await;
+        let mux = streaming.smp_session().unwrap().multiplexer();
+        let mut idle = NetworkTransport::from_smp_session(
+            mux.open_session().unwrap(),
+            &streaming.smp_transport_template(),
+        );
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        frame_unended_packets(&mut streaming, &mut server, STREAMED_RESPONSE_PACKETS).await;
+        assert!(mux.shared.demand_mode());
+        write_smp_frame(&mut server, SmpHeader::fin(1, 0, 4), &[]).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            idle.smp_session().unwrap().state(),
+            SmpSessionState::Established,
+            "nobody reads while the response streams"
+        );
+
+        idle.send(&tabular_packet(b"request", true)).await.unwrap();
+        let response = timeout(Duration::from_secs(5), idle.get_new_tds_packet())
+            .await
+            .expect("the FIN ends the response read");
+        assert!(
+            matches!(&response, Err(crate::error::Error::ConnectionClosed(_))),
+            "{response:?}"
+        );
+        assert!(!mux.is_dead());
+        let last = tabular_packet(&[0xCD; 8], true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, last.len(), STREAMED_RESPONSE_PACKETS + 1, 4).unwrap(),
+            &last,
+        )
+        .await;
+        timeout(Duration::from_secs(5), streaming.get_new_tds_packet())
+            .await
+            .expect("the streaming session reads on")
+            .unwrap();
+    }
+
+    /// A lookahead that gives up on its deadline, or the synchronous probe, leaves
+    /// no read demand behind: the connection would otherwise keep reading for a
+    /// reader that is gone.
+    #[tokio::test]
+    async fn an_abandoned_smp_read_leaves_no_read_demand() {
+        let (mut transport, _server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session().unwrap().multiplexer();
+        assert!(!transport.try_read_tds_packet().unwrap());
+        assert!(!mux.shared.has_read_waiters());
+
+        let wanted = transport
+            .wanted_token_within(Duration::from_millis(20), None, |_| true)
+            .await
+            .unwrap();
+        assert!(!wanted);
+        assert!(!mux.shared.has_read_waiters());
     }
 
     /// A packet arriving after an SMP-backed wait began ends the wait: the poll

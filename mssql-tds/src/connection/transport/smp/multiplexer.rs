@@ -4,9 +4,9 @@
 //! `[MC-SMP]` connection multiplexer and per-session async handle.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::task::{Context, Poll, Wake, Waker};
 
 use bytes::Bytes;
 use futures::task::AtomicWaker;
@@ -14,7 +14,10 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::connection::transport::network_transport::Stream;
-use crate::connection::transport::smp::driver::{SmpDriver, SmpDriverCmd};
+use crate::connection::transport::smp::driver::{
+    InlineRead, InlineWrite, MAX_INLINE_FRAMES, SmpDriver, SmpDriverCmd, SmpReadCell, read_inline,
+    write_ack_inline, write_inline,
+};
 use crate::connection::transport::smp::header::SMP_HEADER_SIZE;
 use crate::connection::transport::smp::session::{
     SmpRecvGrowthPool, SmpRecvWindow, SmpSessionCore, SmpSessionState,
@@ -101,6 +104,8 @@ pub(crate) struct SmpSessionEntry {
     /// on inbound `DATA`/`FIN` and when the physical transport dies.
     pub(crate) recv_waker: AtomicWaker,
     pub(crate) send_window_notify: Notify,
+    /// A response is being streamed to this session; see [`SmpSession::set_streaming`].
+    streaming: AtomicBool,
 }
 
 impl std::fmt::Debug for SmpSessionEntry {
@@ -122,6 +127,7 @@ impl SmpSessionEntry {
             core: Mutex::new(SmpSessionCore::new(sid, window, growth_pool)),
             recv_waker: AtomicWaker::new(),
             send_window_notify: Notify::new(),
+            streaming: AtomicBool::new(false),
         }
     }
 }
@@ -198,6 +204,42 @@ pub(crate) struct SmpShared {
     retire_requested: AtomicBool,
     /// Waker of the driver task, woken by an abort request.
     driver_waker: AtomicWaker,
+    /// Sessions a response is being streamed to ([`SmpSession::set_streaming`])
+    /// in the low [`STREAMING_BITS`], and the catch-up epoch above them, bumped as
+    /// each streamed response ends. One atomic, so the end of the last stream asks
+    /// for a catch-up in the same step that ends demand mode, and a read pass that
+    /// started before that step can never acknowledge it.
+    stream_state: AtomicU64,
+    /// Session readers waiting on an empty receive queue and senders waiting for
+    /// send credit: the driver task reads for them while a response streams.
+    read_waiters: AtomicUsize,
+    /// The latest catch-up epoch a read pass started at and ended on an empty
+    /// stream, having dispatched everything that arrived before it.
+    caught_up: AtomicU64,
+    /// Notified as `caught_up` advances and as the connection dies.
+    caught_up_notify: Notify,
+    /// Commands queued for the driver task that it has not taken yet: frames are
+    /// written inline only while there are none, so none waits behind them.
+    queued_cmds: AtomicUsize,
+}
+
+/// Bits of [`SmpShared::stream_state`] counting streaming sessions, more than
+/// the 65,536 SIDs a connection can have.
+const STREAMING_BITS: u32 = 20;
+const STREAMING_MASK: u64 = (1 << STREAMING_BITS) - 1;
+/// Ends a stream: one fewer streaming session, the next catch-up epoch.
+const END_STREAM: u64 = (1 << STREAMING_BITS) - 1;
+
+/// The driver task's waker, as session readers poll the stream with it: a read
+/// that would block leaves the task, not the reader's future, registered.
+impl Wake for SmpShared {
+    fn wake(self: Arc<Self>) {
+        self.wake_driver();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wake_driver();
+    }
 }
 
 impl SmpShared {
@@ -210,7 +252,110 @@ impl SmpShared {
             abort_requested: AtomicBool::new(false),
             retire_requested: AtomicBool::new(false),
             driver_waker: AtomicWaker::new(),
+            stream_state: AtomicU64::new(0),
+            read_waiters: AtomicUsize::new(0),
+            caught_up: AtomicU64::new(0),
+            caught_up_notify: Notify::new(),
+            queued_cmds: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn wake_driver(&self) {
+        self.driver_waker.wake();
+    }
+
+    // The demand counters are changed and read `SeqCst`. A reader counts its wait
+    // and then reads the mode (returning without reading inline when no response
+    // streams), while the driver task reads the mode and then the waits: only a
+    // single order over all four accesses ensures one of them sees the other.
+
+    /// A response streams on the connection: the driver task reads only while
+    /// someone waits, and session readers read the stream themselves.
+    ///
+    /// On Windows, polling a socket that has nothing re-arms its AFD poll, and
+    /// each send of the response would then wake a parked thread of this process
+    /// from SQL Server's sending thread, on SQL Server's CPU (over loopback).
+    pub(crate) fn demand_mode(&self) -> bool {
+        self.stream_state.load(Ordering::SeqCst) & STREAMING_MASK > 0
+    }
+
+    pub(crate) fn has_read_waiters(&self) -> bool {
+        self.read_waiters.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) fn add_read_waiter(&self) {
+        self.read_waiters.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn remove_read_waiter(&self) {
+        self.read_waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn add_streaming_session(&self) {
+        self.stream_state.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// `true` when it was the last one: the driver task reads eagerly again. What
+    /// arrived meanwhile may be unread until a read pass catches up, so the same
+    /// step asks for a catch-up: whoever sees the mode change also sees it pending.
+    fn remove_streaming_session(&self) -> bool {
+        // Never borrows from the epoch: this session was counted.
+        self.stream_state.fetch_add(END_STREAM, Ordering::SeqCst) & STREAMING_MASK == 1
+    }
+
+    pub(crate) fn catch_up_epoch(&self) -> u64 {
+        self.stream_state.load(Ordering::SeqCst) >> STREAMING_BITS
+    }
+
+    pub(crate) fn note_caught_up(&self, epoch: u64) {
+        if self.caught_up.fetch_max(epoch, Ordering::SeqCst) < epoch {
+            self.caught_up_notify.notify_waiters();
+        }
+    }
+
+    fn caught_up_to(&self, epoch: u64) -> bool {
+        self.caught_up.load(Ordering::SeqCst) >= epoch
+    }
+
+    /// Ends a streamed response with no session, as one dropped mid-stream does.
+    #[cfg(test)]
+    pub(crate) fn end_stream(&self) {
+        self.add_streaming_session();
+        self.remove_streaming_session();
+    }
+
+    fn cmd_queued(&self) {
+        self.queued_cmds.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The driver task took a queued command.
+    pub(crate) fn cmd_taken(&self) {
+        self.queued_cmds.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Only a hint for fairness: a frame of one session written inline just as
+    /// another session queues one overtakes it, which `[MC-SMP]` allows. Each
+    /// session's own order is kept by its fences ([`write_inline`]).
+    pub(crate) fn has_queued_cmds(&self) -> bool {
+        self.queued_cmds.load(Ordering::Relaxed) > 0
+    }
+
+    /// Frames that arrived while a response streamed may still be unread: a
+    /// response streams, or the last one ended and no read pass caught up since.
+    /// A `FIN` among them is not yet known to its session.
+    pub(crate) fn arrivals_unseen(&self) -> bool {
+        let state = self.stream_state.load(Ordering::SeqCst);
+        state & STREAMING_MASK > 0
+            || self.caught_up.load(Ordering::SeqCst) < state >> STREAMING_BITS
+    }
+
+    /// No response streams, but the last one ended and no read pass caught up
+    /// since: an end of stream that arrived meanwhile may be unread while the
+    /// connection is idle.
+    pub(crate) fn idle_catch_up_pending(&self) -> bool {
+        let state = self.stream_state.load(Ordering::SeqCst);
+        state & STREAMING_MASK == 0
+            && self.caught_up.load(Ordering::SeqCst) < state >> STREAMING_BITS
     }
 
     /// Asks the driver to abort the physical stream at its next poll.
@@ -295,6 +440,7 @@ impl SmpShared {
             entry.recv_waker.wake();
             entry.send_window_notify.notify_waiters();
         }
+        self.caught_up_notify.notify_waiters();
     }
 
     pub(crate) fn remove_sid(&self, sid: u16) {
@@ -322,6 +468,10 @@ pub(crate) struct SmpMultiplexer {
     recv_window: SmpRecvWindow,
     /// Window growth shared by those sessions.
     growth_pool: Arc<SmpRecvGrowthPool>,
+    /// The stream, for session readers; gone once the driver task ended.
+    io: Weak<SmpReadCell>,
+    /// Wakes the driver task (see [`SmpShared`]'s `Wake`).
+    driver_waker: Waker,
 }
 
 impl std::fmt::Debug for SmpMultiplexer {
@@ -356,15 +506,127 @@ impl SmpMultiplexer {
         let shared = Arc::new(SmpShared::new());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let driver = SmpDriver::new(stream, Arc::clone(&shared), cmd_rx);
+        let io = driver.read_cell();
         runtime_handle.spawn(driver.run());
 
         Arc::new(Self {
+            driver_waker: Waker::from(Arc::clone(&shared)),
             shared,
             cmd_tx,
             runtime_handle,
             recv_window,
             growth_pool: Arc::new(SmpRecvGrowthPool::new(recv_window.growth_pool_size())),
+            io,
         })
+    }
+
+    /// Reads the stream on the caller's thread; see [`read_inline`].
+    fn read_inline(&self, own: Option<u16>, budget: &mut usize) -> InlineRead {
+        read_inline(&self.io, &self.shared, &self.driver_waker, own, budget)
+    }
+
+    /// The stream, for tests that hold it as a session reader would.
+    #[cfg(test)]
+    pub(crate) fn read_cell(&self) -> Option<Arc<SmpReadCell>> {
+        self.io.upgrade()
+    }
+
+    /// Writes one `DATA` frame on the sender's thread; see [`write_inline`].
+    fn write_inline(
+        &self,
+        entry: &SmpSessionEntry,
+        payload: &[u8],
+        deadline: Option<Instant>,
+    ) -> InlineWrite {
+        write_inline(
+            &self.io,
+            &self.shared,
+            &self.driver_waker,
+            entry,
+            payload,
+            deadline,
+        )
+    }
+
+    /// Writes a session's `ACK` on the reader's thread; see [`write_ack_inline`].
+    fn write_ack_inline(&self, entry: &SmpSessionEntry) -> bool {
+        write_ack_inline(&self.io, &self.shared, &self.driver_waker, entry)
+    }
+
+    /// Reads what the stream holds on the caller's thread, leaving the driver task
+    /// registered for more, or wakes the task when this thread cannot.
+    fn read_available(&self) {
+        if self.dispatch_arrived() != InlineRead::WouldBlock {
+            self.shared.wake_driver();
+        }
+    }
+
+    /// Dispatches everything that arrived, within one read budget. Only
+    /// `WouldBlock` means all of it was seen.
+    fn dispatch_arrived(&self) -> InlineRead {
+        let mut budget = MAX_INLINE_FRAMES;
+        self.read_inline(None, &mut budget)
+    }
+
+    /// See [`SmpShared::idle_catch_up_pending`].
+    pub(crate) fn idle_catch_up_pending(&self) -> bool {
+        self.shared.idle_catch_up_pending()
+    }
+
+    /// Before a cached session is reused: when frames that arrived may be unread
+    /// ([`SmpShared::arrivals_unseen`]), dispatches them, so a `FIN` the server
+    /// sent for that session is seen, as the eager driver task would have seen it.
+    /// `false` when that could not finish now, and the cached sessions cannot be
+    /// trusted.
+    pub(crate) fn saw_arrived(&self) -> bool {
+        !self.shared.arrivals_unseen() || self.dispatch_arrived() == InlineRead::WouldBlock
+    }
+
+    /// Waits until a read pass that started after this call found the stream
+    /// empty, so everything that arrived before the call was dispatched: its own
+    /// pass, or else the driver task's, which reads for it meanwhile and records
+    /// such a pass ([`SmpShared::note_caught_up`]). A pass that leaves frames
+    /// unread proves nothing. `false` when the transport failed or is shutting
+    /// down instead; the driver task publishes why.
+    pub(crate) async fn see_arrived(&self) -> bool {
+        let epoch = self.shared.catch_up_epoch();
+        let _demand = ReadDemand::new(&self.shared);
+        loop {
+            let caught_up = self.shared.caught_up_notify.notified();
+            tokio::pin!(caught_up);
+            // Registered before checking, so a pass or failure in between still wakes it.
+            caught_up.as_mut().enable();
+            // Death first: no pass records a catch-up or notifies after it, and the
+            // stream may stay busy with a holder that cannot know.
+            if self.shared.is_dead() {
+                return false;
+            }
+            if self.shared.caught_up_to(epoch) {
+                return true;
+            }
+            let mut budget = MAX_INLINE_FRAMES;
+            match self.read_inline(None, &mut budget) {
+                InlineRead::WouldBlock => return true,
+                InlineRead::Stopped => return false,
+                InlineRead::Busy | InlineRead::Budget | InlineRead::OwnData => {
+                    self.shared.wake_driver();
+                    caught_up.await;
+                }
+            }
+        }
+    }
+
+    /// Queues `cmd` for the driver task, counted until the task takes it.
+    pub(crate) fn send_cmd(
+        &self,
+        cmd: SmpDriverCmd,
+    ) -> Result<(), mpsc::error::SendError<SmpDriverCmd>> {
+        self.shared.cmd_queued();
+        let sent = self.cmd_tx.send(cmd);
+        if sent.is_err() {
+            self.shared.cmd_taken();
+        }
+        sent
     }
 
     /// Registers a one-shot callback fired atomically on the first physical
@@ -423,8 +685,7 @@ impl SmpMultiplexer {
         // SYN that overtakes a lower new SID skips ahead, and SQL Server closes the
         // connection (spec-ambiguities.md, MC-SMP 3.3.2.2).
         if self
-            .cmd_tx
-            .send(SmpDriverCmd::Syn {
+            .send_cmd(SmpDriverCmd::Syn {
                 entry: Arc::clone(&entry),
             })
             .is_err()
@@ -446,8 +707,7 @@ impl SmpMultiplexer {
     pub(crate) async fn shutdown(&self, graceful: bool) -> TdsResult<()> {
         let (done_tx, done_rx) = oneshot::channel();
         if self
-            .cmd_tx
-            .send(SmpDriverCmd::Shutdown { graceful, done_tx })
+            .send_cmd(SmpDriverCmd::Shutdown { graceful, done_tx })
             .is_err()
         {
             return Ok(());
@@ -628,6 +888,28 @@ impl SmpSession {
                 )));
             }
 
+            // Written on this thread when nothing else writes, if it waits for the
+            // write anyway ([`write_inline`]).
+            if await_write {
+                match self.mux.write_inline(&self.entry, payload, deadline) {
+                    InlineWrite::Written => {
+                        on_enqueued();
+                        // As for a queued frame found written, cancellation wins.
+                        if cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
+                            return Err(Error::OperationCancelledError(
+                                "SMP send cancelled while flushing frame".to_string(),
+                            ));
+                        }
+                        return Ok(());
+                    }
+                    InlineWrite::HandedOver(done_rx) => {
+                        on_enqueued();
+                        break Some(done_rx);
+                    }
+                    InlineWrite::NotNow => {}
+                }
+            }
+
             // Credit is usually available, so try before registering for a wakeup.
             if let Enqueued::Committed(done_rx) =
                 self.try_enqueue_data(payload, deadline, await_write, &mut on_enqueued)?
@@ -642,6 +924,13 @@ impl SmpSession {
                 self.try_enqueue_data(payload, deadline, await_write, &mut on_enqueued)?
             {
                 break done_rx;
+            }
+            // Credit comes in an ACK or DATA frame someone must read: counted as a
+            // reader while waiting, so the driver task reads for it even while a
+            // response streams. That frame may already be buffered, so read it here.
+            let _demand = ReadDemand::new(&self.mux.shared);
+            if self.mux.shared.demand_mode() {
+                self.mux.read_available();
             }
 
             // Wait for window advancement, deadline, or cancellation.
@@ -762,7 +1051,7 @@ impl SmpSession {
             credit: SendCreditGuard::new(Arc::clone(&self.entry)),
             done_tx,
         };
-        if let Err(send_err) = self.mux.cmd_tx.send(cmd) {
+        if let Err(send_err) = self.mux.send_cmd(cmd) {
             // Release credit while holding the lock and disarm guard to avoid
             // re-entrant mutex lock on SendCreditGuard::drop.
             if let SmpDriverCmd::Data { mut credit, .. } = send_err.0 {
@@ -782,19 +1071,102 @@ impl SmpSession {
     /// Skips 0-byte `DATA` packets (`LENGTH == 16`, `MC-SMP 2.2.5`) without
     /// reporting EOF. Returns `Ready(Ok(None))` only after peer `FIN` is received
     /// and all queued `DATA` packets have been drained, and `Ready(Err(_))` once the
-    /// physical transport is dead and nothing remains queued. On `Pending` the
-    /// waker in `cx` is woken by the next inbound `DATA`/`FIN` or transport death.
-    pub(crate) fn poll_recv_data(&self, cx: &mut Context<'_>) -> Poll<TdsResult<Option<Bytes>>> {
-        if let ready @ Poll::Ready(_) = self.take_recv_data() {
-            return ready;
+    /// physical transport is dead and nothing remains queued. With `wait`, on
+    /// `Pending` the waker in `cx` is woken by the next inbound `DATA`/`FIN` or
+    /// transport death, and the reader counts as waiting until a payload, its
+    /// session's end or the transport's death reaches it, or
+    /// [`Self::end_read_wait`]. Without `wait` (a synchronous probe) nothing is
+    /// registered, so `Pending` only means "not yet".
+    ///
+    /// While a response streams on the connection ([`SmpShared::demand_mode`]), a
+    /// reader whose queue is empty reads the stream itself (see [`read_inline`]),
+    /// as the application thread does on a connection without MARS.
+    pub(crate) fn poll_recv_data(
+        &self,
+        cx: &mut Context<'_>,
+        wait: bool,
+    ) -> Poll<TdsResult<Option<Bytes>>> {
+        // One budget for the whole poll, skipped empty packets included.
+        let mut budget = MAX_INLINE_FRAMES;
+        loop {
+            if let ready @ Poll::Ready(_) = self.take_recv_data() {
+                return ready;
+            }
+            if wait {
+                // Register, then count the wait, before reading: a frame queued from
+                // here on wakes this waker, and a driver task woken by the stream
+                // finds the wait and reads for it.
+                self.entry.recv_waker.register(cx.waker());
+                if !self.begin_read_wait() {
+                    continue;
+                }
+            }
+            if !self.mux.shared.demand_mode() {
+                // The driver task reads everything while no response streams.
+                return Poll::Pending;
+            }
+            match self.mux.read_inline(Some(self.entry.sid), &mut budget) {
+                InlineRead::OwnData => {}
+                // The driver task is registered for the stream's next data.
+                InlineRead::WouldBlock => return Poll::Pending,
+                InlineRead::Budget => {
+                    if wait {
+                        cx.waker().wake_by_ref();
+                    }
+                    return Poll::Pending;
+                }
+                // The holder may be the driver task, having decided not to read
+                // before this wait was counted. A failure is published by the task.
+                InlineRead::Busy | InlineRead::Stopped => {
+                    if wait {
+                        self.mux.shared.wake_driver();
+                    }
+                    return Poll::Pending;
+                }
+            }
         }
-        // Register before re-checking: a packet queued after the first attempt
-        // either shows up in the re-check or wakes the waker registered here.
-        self.entry.recv_waker.register(cx.waker());
-        self.take_recv_data()
     }
 
-    /// One non-blocking receive attempt, without registering a waker.
+    /// Counts this session's reader as waiting unless something already reached
+    /// it: queued data, its session's end, or the transport's death. `false` means
+    /// take that instead.
+    fn begin_read_wait(&self) -> bool {
+        let mut core = self
+            .entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !core.recv_queue.is_empty()
+            || matches!(
+                core.state,
+                SmpSessionState::FinReceived | SmpSessionState::Closed
+            )
+            || self.mux.is_dead()
+        {
+            return false;
+        }
+        if core.begin_reader_wait() {
+            self.mux.shared.add_read_waiter();
+        }
+        true
+    }
+
+    /// Ends this session reader's wait, for a read abandoned while it waited (a
+    /// cancellation or a lookahead's deadline), so the driver task stops reading
+    /// for it.
+    pub(crate) fn end_read_wait(&self) {
+        let mut core = self
+            .entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if core.end_reader_wait() {
+            self.mux.shared.remove_read_waiter();
+        }
+    }
+
+    /// One non-blocking receive attempt, without registering a waker. Anything it
+    /// returns ends the reader's wait.
     fn take_recv_data(&self) -> Poll<TdsResult<Option<Bytes>>> {
         loop {
             let (payload, should_ack) = {
@@ -803,27 +1175,65 @@ impl SmpSession {
                     .core
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                match core.consume_recv_packet(Instant::now) {
-                    Some(consumed) => consumed,
-                    None if self.mux.is_dead() => return Poll::Ready(Err(self.mux.dead_error())),
-                    None if matches!(
+                let consumed = core.consume_recv_packet(Instant::now);
+                if consumed.is_none()
+                    && !self.mux.is_dead()
+                    && !matches!(
                         core.state,
                         SmpSessionState::FinReceived | SmpSessionState::Closed
-                    ) =>
-                    {
-                        return Poll::Ready(Ok(None));
-                    }
-                    None => return Poll::Pending,
+                    )
+                {
+                    return Poll::Pending;
+                }
+                if core.end_reader_wait() {
+                    self.mux.shared.remove_read_waiter();
+                }
+                match consumed {
+                    Some(consumed) => consumed,
+                    None if self.mux.is_dead() => return Poll::Ready(Err(self.mux.dead_error())),
+                    None => return Poll::Ready(Ok(None)),
                 }
             };
-            if should_ack {
-                let _ = self.mux.cmd_tx.send(SmpDriverCmd::Ack {
+            if should_ack && !self.mux.write_ack_inline(&self.entry) {
+                let _ = self.mux.send_cmd(SmpDriverCmd::Ack {
                     entry: Arc::clone(&self.entry),
                 });
             }
             if !payload.is_empty() {
                 return Poll::Ready(Ok(Some(payload)));
             }
+        }
+    }
+
+    /// Records whether a response is being streamed to this session: whether the
+    /// last TDS packet its reader framed lacked `EOM` (`MS-TDS 2.2.3.1.2`).
+    ///
+    /// When the last streaming session on the connection stops, the driver task,
+    /// which did not poll the stream meanwhile, reads eagerly again. This reader
+    /// catches up with what arrived and leaves the task registered for more,
+    /// without waking it: a wake per response costs a thread hand-off. A failure
+    /// it finds is left for the task to publish; until a pass catches up,
+    /// admission waits for that ([`SmpShared::idle_catch_up_pending`]), so an idle
+    /// connection can still recover.
+    pub(crate) fn set_streaming(&self, streaming: bool) {
+        if self.entry.streaming.load(Ordering::Relaxed) == streaming
+            || self.entry.streaming.swap(streaming, Ordering::AcqRel) == streaming
+        {
+            return;
+        }
+        if streaming {
+            self.mux.shared.add_streaming_session();
+        } else if self.mux.shared.remove_streaming_session() {
+            self.mux.read_available();
+        }
+    }
+
+    /// Dispatches what the stream holds when a response streams and nobody may be
+    /// reading, for tests that observe a session's state without reading it.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn dispatch_received(&self) {
+        if self.mux.shared.demand_mode() {
+            self.mux.read_available();
         }
     }
 
@@ -841,7 +1251,7 @@ impl SmpSession {
     /// [`Self::poll_recv_data`].
     #[cfg(test)]
     pub(crate) async fn recv_data(&self) -> TdsResult<Option<Bytes>> {
-        std::future::poll_fn(|cx| self.poll_recv_data(cx)).await
+        std::future::poll_fn(|cx| self.poll_recv_data(cx, true)).await
     }
 
     /// Linearizes `FIN` behind all committed `DATA` on this SID without blocking
@@ -856,7 +1266,7 @@ impl SmpSession {
             return None;
         }
         let (done_tx, done_rx) = oneshot::channel();
-        let _ = self.mux.cmd_tx.send(SmpDriverCmd::Fin {
+        let _ = self.mux.send_cmd(SmpDriverCmd::Fin {
             entry: Arc::clone(&self.entry),
             done_tx,
         });
@@ -898,8 +1308,31 @@ enum Enqueued {
     Committed(Option<oneshot::Receiver<TdsResult<()>>>),
 }
 
+/// Counts a sender waiting for send credit as a reader for as long as it waits.
+struct ReadDemand<'a>(&'a SmpShared);
+
+impl<'a> ReadDemand<'a> {
+    fn new(shared: &'a SmpShared) -> Self {
+        shared.add_read_waiter();
+        Self(shared)
+    }
+}
+
+impl Drop for ReadDemand<'_> {
+    fn drop(&mut self) {
+        self.0.remove_read_waiter();
+    }
+}
+
 impl Drop for SmpSession {
     fn drop(&mut self) {
+        self.end_read_wait();
+        if self.entry.streaming.swap(false, Ordering::AcqRel)
+            && self.mux.shared.remove_streaming_session()
+        {
+            // Back to eager reads; nothing may otherwise wake the task for them.
+            self.mux.shared.wake_driver();
+        }
         // Ensure a dropped SMP session always transitions out of Established so the
         // server can reclaim the session and return FIN to recycle its SID.
         if !self.mux.is_dead() {

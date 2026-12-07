@@ -13,14 +13,18 @@
 //!   written alone,
 //! - Buffered inbound reads (`SMP_READ_CHUNK_SIZE`) that decode and validate each
 //!   header in place before reserving room for its payload,
-//! - Write-stall watchdog aborting wedged physical streams past active deadlines.
+//! - Write-stall watchdog aborting wedged physical streams past active deadlines,
+//! - Demand-driven reads while a response streams: session readers read the stream
+//!   themselves ([`read_inline`]) and the task reads only for waiting readers, so
+//!   on Windows SQL Server's sends do not each wake a parked thread.
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io::ErrorKind;
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError};
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::task::{Context, Poll, Waker};
 
 use bytes::{Buf, BytesMut};
 use tokio::sync::{mpsc, oneshot};
@@ -47,6 +51,564 @@ const MAX_COALESCED_BYTES: usize = 64 * 1024;
 /// TLS record drain) yields several frames instead of a header and a payload read
 /// per frame. A frame larger than this is read whole once its header validates.
 const SMP_READ_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Frames one session reader may dispatch per poll before yielding, bounding how
+/// long it holds the stream for other sessions' frames on its own thread.
+pub(crate) const MAX_INLINE_FRAMES: usize = MAX_FRAMES_PER_POLL;
+
+/// The physical stream and its unread bytes, shared by the driver task and the
+/// session readers that read it inline while a response streams ([`read_inline`]).
+///
+/// Only the driver task holds it strongly: when the task ends, however it ends,
+/// the stream is closed once any reader still holding it lets go. Nobody holds it
+/// across `Pending`. The task never blocks on it: it only tries the lock, and a
+/// reader that releases it wakes the task if the task found it busy meanwhile, so
+/// an application thread descheduled while holding it cannot stall the runtime.
+pub(crate) struct SmpReadCell {
+    io: Mutex<SmpIo>,
+    /// The driver task found the cell busy and waits for its holder to release it.
+    task_wanted: AtomicBool,
+}
+
+pub(crate) struct SmpIo {
+    stream: Box<dyn Stream>,
+    /// Inbound bytes read from the stream but not yet dispatched as frames.
+    rx: BytesMut,
+    /// A failure a session reader or writer found, for the driver task to publish.
+    fatal: Option<FatalSmpError>,
+    /// The transport failed or is shutting down: nobody reads the stream again.
+    stopped: bool,
+    /// The outbound write in progress, shared with senders writing inline
+    /// ([`write_inline`]), which start one only from `Idle`.
+    write: WriteState,
+    /// Completions of the frames in the current `Writing`/`Flushing` batch.
+    batch_done: Vec<oneshot::Sender<TdsResult<()>>>,
+    /// Reused for multi-frame batches, header-only frames and inline writes.
+    coalesce_buf: Vec<u8>,
+}
+
+fn try_lock_io(io: &Mutex<SmpIo>) -> Option<MutexGuard<'_, SmpIo>> {
+    match io.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+impl SmpReadCell {
+    fn new(stream: Box<dyn Stream>) -> Self {
+        Self {
+            io: Mutex::new(SmpIo {
+                stream,
+                rx: BytesMut::with_capacity(SMP_READ_CHUNK_SIZE),
+                fatal: None,
+                stopped: false,
+                write: WriteState::Idle,
+                batch_done: Vec::new(),
+                coalesce_buf: Vec::new(),
+            }),
+            task_wanted: AtomicBool::new(false),
+        }
+    }
+
+    /// The driver task's acquisition. On contention it asks the holder to wake the
+    /// task and returns `None`. Its want stays set until it acquires the cell,
+    /// and session readers and writers leave the cell to it meanwhile
+    /// ([`lock_for_inline`]), so they cannot starve it of the stream.
+    fn lock_for_driver(&self) -> Option<MutexGuard<'_, SmpIo>> {
+        if let Some(io) = try_lock_io(&self.io) {
+            self.task_wanted.store(false, Ordering::Relaxed);
+            return Some(io);
+        }
+        self.task_wanted.store(true, Ordering::Relaxed);
+        // Pairs with the fence in `ReleaseNotice::drop`: either this retry sees the
+        // holder's unlock, or the holder sees `task_wanted` and wakes the task.
+        fence(Ordering::SeqCst);
+        let io = try_lock_io(&self.io)?;
+        self.task_wanted.store(false, Ordering::Relaxed);
+        Some(io)
+    }
+}
+
+/// A session reader's or writer's acquisition: none while the driver task wants
+/// the cell.
+fn lock_for_inline(cell: &SmpReadCell) -> Option<MutexGuard<'_, SmpIo>> {
+    if cell.task_wanted.load(Ordering::Relaxed) {
+        return None;
+    }
+    try_lock_io(&cell.io)
+}
+
+/// Wakes the driver task if it found the cell busy, once the holder released it.
+struct ReleaseNotice<'a> {
+    cell: &'a SmpReadCell,
+    shared: &'a SmpShared,
+}
+
+impl Drop for ReleaseNotice<'_> {
+    fn drop(&mut self) {
+        fence(Ordering::SeqCst);
+        if self.cell.task_wanted.load(Ordering::Relaxed) {
+            self.shared.wake_driver();
+        }
+    }
+}
+
+/// The cell as held by a session reader. Fields drop in declaration order, so the
+/// lock is released before the driver task is told.
+struct InlineIo<'a> {
+    io: MutexGuard<'a, SmpIo>,
+    _notice: ReleaseNotice<'a>,
+}
+
+/// How a session reader's own read of the stream ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineRead {
+    /// A `DATA` payload or `FIN` for the reader's session was dispatched.
+    OwnData,
+    /// The stream has nothing more for now; the driver task is registered for it,
+    /// and everything that arrived before the read was dispatched.
+    WouldBlock,
+    /// Another reader or the driver task holds the stream, or the task wants it.
+    Busy,
+    /// The transport failed, ended, or is shutting down; the driver task publishes
+    /// the failure.
+    Stopped,
+    /// The reader used up its read budget, or the task its cooperative budget;
+    /// what remains unread is unknown.
+    Budget,
+}
+
+/// Reads the stream and dispatches its frames (`MC-SMP 3.1.5`) on a session
+/// reader's thread, until a `DATA` payload or `FIN` for session `own` arrives, the
+/// stream would block, or `budget` frames are dispatched.
+///
+/// Frames already buffered are dispatched before the stream is polled, and with
+/// the frames read alongside the reader's own; those left over when the budget
+/// runs out are left to the driver task, which is woken for them and dispatches
+/// buffered frames whether or not anyone waits. The stream is polled with
+/// `driver`, the driver task's waker: when it would block, the task, which
+/// outlives the caller's future, is the one registered for more. A failure is kept
+/// for the task to publish, and the task is woken for it.
+pub(crate) fn read_inline(
+    cell: &Weak<SmpReadCell>,
+    shared: &SmpShared,
+    driver: &Waker,
+    own: Option<u16>,
+    budget: &mut usize,
+) -> InlineRead {
+    let Some(cell) = cell.upgrade() else {
+        return InlineRead::Stopped;
+    };
+    let Some(io) = lock_for_inline(&cell) else {
+        return InlineRead::Busy;
+    };
+    let mut held = InlineIo {
+        io,
+        _notice: ReleaseNotice {
+            cell: &cell,
+            shared,
+        },
+    };
+    let outcome = read_held(&mut held.io, shared, driver, own, budget);
+    let backlog = matches!(
+        next_buffered_frame(&held.io.rx),
+        Ok(BufferedFrame::Complete(_))
+    );
+    drop(held);
+    if backlog || outcome == InlineRead::Stopped {
+        shared.wake_driver();
+    }
+    outcome
+}
+
+fn read_held(
+    io: &mut SmpIo,
+    shared: &SmpShared,
+    driver: &Waker,
+    own: Option<u16>,
+    budget: &mut usize,
+) -> InlineRead {
+    if io.stopped || io.fatal.is_some() || shared.is_dead() {
+        return InlineRead::Stopped;
+    }
+    let epoch = shared.catch_up_epoch();
+    let mut cx = Context::from_waker(driver);
+    let mut own_ready = false;
+    loop {
+        let needed = loop {
+            match next_buffered_frame(&io.rx) {
+                Ok(BufferedFrame::Complete(header)) => {
+                    if *budget == 0 {
+                        return if own_ready {
+                            InlineRead::OwnData
+                        } else {
+                            InlineRead::Budget
+                        };
+                    }
+                    *budget -= 1;
+                    let frame_len = SMP_HEADER_SIZE + header.payload_len();
+                    let dispatched =
+                        dispatch_frame(shared, header, &io.rx[SMP_HEADER_SIZE..frame_len], own);
+                    io.rx.advance(frame_len);
+                    match dispatched {
+                        Ok(for_own) => own_ready |= for_own,
+                        Err(err) => {
+                            io.fatal = Some(FatalSmpError::protocol(err));
+                            return InlineRead::Stopped;
+                        }
+                    }
+                }
+                Ok(BufferedFrame::Incomplete { needed }) => break needed,
+                Err(err) => {
+                    io.fatal = Some(FatalSmpError::protocol(err));
+                    return InlineRead::Stopped;
+                }
+            }
+        };
+        if own_ready {
+            return InlineRead::OwnData;
+        }
+        if *budget == 0 {
+            return InlineRead::Budget;
+        }
+        io.rx.reserve(needed.max(SMP_READ_CHUNK_SIZE));
+        match tokio_util::io::poll_read_buf(Pin::new(&mut *io.stream), &mut cx, &mut io.rx) {
+            Poll::Ready(Ok(0)) => {
+                io.fatal = Some(closed_while_reading(&io.rx));
+                return InlineRead::Stopped;
+            }
+            Poll::Ready(Ok(_)) => {}
+            Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {}
+            Poll::Ready(Err(err)) => {
+                io.fatal = Some(FatalSmpError::io("SMP read failed", err));
+                return InlineRead::Stopped;
+            }
+            Poll::Pending => {
+                return if read_would_block(shared, epoch) {
+                    InlineRead::WouldBlock
+                } else {
+                    InlineRead::Budget
+                };
+            }
+        }
+    }
+}
+
+/// Whether a stream read that returned `Pending` found nothing to read. Out of
+/// cooperative budget, tokio returns `Pending` without polling the stream, which
+/// proves nothing about what arrived. A pass that started at catch-up `epoch` and
+/// found the stream empty has dispatched everything that arrived before it.
+fn read_would_block(shared: &SmpShared, epoch: u64) -> bool {
+    let found_empty = tokio::task::coop::has_budget_remaining();
+    if found_empty {
+        shared.note_caught_up(epoch);
+    }
+    found_empty
+}
+
+/// How a sender's own write of a `DATA` frame went ([`write_inline`]).
+pub(crate) enum InlineWrite {
+    /// Written and flushed on the sender's thread.
+    Written,
+    /// Committed, its write, flush or failure left to the driver task, which
+    /// reports through the receiver.
+    HandedOver(oneshot::Receiver<TdsResult<()>>),
+    /// Not written: queue it.
+    NotNow,
+}
+
+/// Writes one `DATA` frame of `entry` on the sender's thread, as a connection
+/// without MARS does, instead of handing it to the driver task. For a sender
+/// that waits for the write: one with more to send gains by leaving the write to
+/// the task meanwhile. Only from an idle writer with nothing queued for the task,
+/// while the task does not want the stream, and when nothing of the session is
+/// queued before it, so its frames reach the wire in the order sent: a queued
+/// `DATA` holds a send reservation until the task stamps it, a queued `FIN`
+/// marks the session closing, and its `SYN` is stamped first. `SYN`s, whose
+/// order SQL Server checks (spec-ambiguities.md, MC-SMP 3.3.2.2), are never
+/// written here.
+///
+/// The header is stamped at wire-commit time under the session's lock, so
+/// `SEQNUM` and `WNDW` follow wire order (`MC-SMP 3.1.5.2.1`). A write or flush
+/// that would block is left to the task as a write it started itself, and a
+/// failure is left for it to publish; the sender waits for either through the
+/// task, which is woken for it.
+pub(crate) fn write_inline(
+    cell: &Weak<SmpReadCell>,
+    shared: &SmpShared,
+    driver: &Waker,
+    entry: &SmpSessionEntry,
+    payload: &[u8],
+    deadline: Option<Instant>,
+) -> InlineWrite {
+    let Some(cell) = cell.upgrade() else {
+        return InlineWrite::NotNow;
+    };
+    let Some(io) = lock_for_inline(&cell) else {
+        return InlineWrite::NotNow;
+    };
+    let mut held = InlineIo {
+        io,
+        _notice: ReleaseNotice {
+            cell: &cell,
+            shared,
+        },
+    };
+    let io = &mut *held.io;
+    if !writer_idle(io, shared) {
+        return InlineWrite::NotNow;
+    }
+    let header = {
+        let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+        if !core.syn_stamped || core.reserved_sends != 0 || !core.try_reserve_send() {
+            return InlineWrite::NotNow;
+        }
+        match core.stamp_data(payload.len()) {
+            Ok(header) => header,
+            Err(_) => return InlineWrite::NotNow,
+        }
+    };
+    trace!(
+        sid = header.sid,
+        seq = header.seqnum,
+        wndw = header.wndw,
+        len = payload.len(),
+        "SMP TX DATA inline"
+    );
+    let mut buf = take_coalesce_buf(&mut io.coalesce_buf);
+    let mut raw = [0u8; SMP_HEADER_SIZE];
+    header.encode(&mut raw);
+    buf.extend_from_slice(&raw);
+    buf.extend_from_slice(payload);
+    let outcome = match write_frame_held(io, driver, buf, deadline) {
+        FrameWrite::Written => InlineWrite::Written,
+        FrameWrite::HandedOver | FrameWrite::Failed => InlineWrite::HandedOver(write_waiter(io)),
+    };
+    drop(held);
+    if !matches!(outcome, InlineWrite::Written) {
+        shared.wake_driver();
+    }
+    outcome
+}
+
+/// Writes `entry`'s `ACK` (`MC-SMP 3.1.5.2.3`) on the reader's thread on the
+/// terms of [`write_inline`], sparing the driver task a turn that would hold
+/// the stream while the reader reads it. `false` when it must be queued
+/// instead. It is stamped at wire-commit time, and elided if a `DATA` of the
+/// session advertised the window meanwhile.
+pub(crate) fn write_ack_inline(
+    cell: &Weak<SmpReadCell>,
+    shared: &SmpShared,
+    driver: &Waker,
+    entry: &SmpSessionEntry,
+) -> bool {
+    let Some(cell) = cell.upgrade() else {
+        return false;
+    };
+    let Some(io) = lock_for_inline(&cell) else {
+        return false;
+    };
+    let mut held = InlineIo {
+        io,
+        _notice: ReleaseNotice {
+            cell: &cell,
+            shared,
+        },
+    };
+    let io = &mut *held.io;
+    if !writer_idle(io, shared) {
+        return false;
+    }
+    let stamped = {
+        let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+        core.stamp_ack_if_needed()
+    };
+    let Some(header) = stamped else {
+        return true;
+    };
+    trace!(
+        sid = header.sid,
+        seq = header.seqnum,
+        wndw = header.wndw,
+        "SMP TX ACK inline"
+    );
+    let mut buf = take_coalesce_buf(&mut io.coalesce_buf);
+    let mut raw = [0u8; SMP_HEADER_SIZE];
+    header.encode(&mut raw);
+    buf.extend_from_slice(&raw);
+    let written = matches!(write_frame_held(io, driver, buf, None), FrameWrite::Written);
+    drop(held);
+    if !written {
+        shared.wake_driver();
+    }
+    true
+}
+
+/// Nothing is being written, and nothing waits for the driver task to write it,
+/// which an inline frame would overtake, possibly again and again.
+fn writer_idle(io: &SmpIo, shared: &SmpShared) -> bool {
+    !io.stopped
+        && io.fatal.is_none()
+        && !shared.is_dead()
+        && matches!(io.write, WriteState::Idle)
+        && !shared.has_queued_cmds()
+}
+
+enum FrameWrite {
+    Written,
+    HandedOver,
+    Failed,
+}
+
+/// Writes one whole frame from an idle writer, with the driver task's waker.
+/// What would block is left to the task as a write it started itself
+/// (`SchannelTlsStream` must be offered the same bytes again, and is never
+/// flushed mid-write); a failure is kept for the task to publish.
+fn write_frame_held(
+    io: &mut SmpIo,
+    driver: &Waker,
+    buf: Vec<u8>,
+    deadline: Option<Instant>,
+) -> FrameWrite {
+    let mut cx = Context::from_waker(driver);
+    let mut cursor = 0;
+    while cursor < buf.len() {
+        let failure = match Pin::new(&mut *io.stream).poll_write(&mut cx, &buf[cursor..]) {
+            Poll::Ready(Ok(0)) => FatalSmpError::Closed(
+                "Physical stream accepted zero bytes during SMP write".to_string(),
+            ),
+            Poll::Ready(Ok(n)) => {
+                cursor += n;
+                continue;
+            }
+            Poll::Ready(Err(err)) => FatalSmpError::io("SMP write failed", err),
+            Poll::Pending => {
+                io.write = WriteState::Writing {
+                    buf,
+                    cursor,
+                    deadline,
+                    reusable: true,
+                };
+                return FrameWrite::HandedOver;
+            }
+        };
+        io.fatal.get_or_insert(failure);
+        return FrameWrite::Failed;
+    }
+    io.coalesce_buf = buf;
+    match Pin::new(&mut *io.stream).poll_flush(&mut cx) {
+        Poll::Ready(Ok(())) => FrameWrite::Written,
+        Poll::Ready(Err(err)) => {
+            io.fatal
+                .get_or_insert(FatalSmpError::io("SMP flush failed", err));
+            FrameWrite::Failed
+        }
+        Poll::Pending => {
+            io.write = WriteState::Flushing { deadline };
+            FrameWrite::HandedOver
+        }
+    }
+}
+
+/// A waiter for the write in progress, completed by the driver task with it, or
+/// failed as the task publishes why it ended.
+fn write_waiter(io: &mut SmpIo) -> oneshot::Receiver<TdsResult<()>> {
+    let (tx, rx) = oneshot::channel();
+    io.batch_done.push(tx);
+    rx
+}
+
+/// The failure for an end of stream with `rx` holding what was read of a frame.
+fn closed_while_reading(rx: &BytesMut) -> FatalSmpError {
+    let section = if rx.len() < SMP_HEADER_SIZE {
+        "header"
+    } else {
+        "DATA payload"
+    };
+    FatalSmpError::Closed(format!(
+        "Connection closed by server while reading SMP {section}"
+    ))
+}
+
+/// Decodes and validates the header at the front of `rx` (`MC-SMP 2.2.1`),
+/// reporting whether its whole frame is buffered or how many more bytes it needs.
+fn next_buffered_frame(rx: &BytesMut) -> TdsResult<BufferedFrame> {
+    let Some(raw) = rx.first_chunk::<SMP_HEADER_SIZE>() else {
+        return Ok(BufferedFrame::Incomplete {
+            needed: SMP_HEADER_SIZE - rx.len(),
+        });
+    };
+    let header = SmpHeader::decode(raw)?;
+    let total = header.length as usize;
+    Ok(match total.checked_sub(rx.len()) {
+        Some(missing) if missing > 0 => BufferedFrame::Incomplete { needed: missing },
+        _ => BufferedFrame::Complete(header),
+    })
+}
+
+/// Hands one inbound frame to its session. Returns whether it was a `DATA`
+/// payload or `FIN` for session `reader`, the inline reader dispatching it, whose
+/// waker is then not woken: that reader is running.
+fn dispatch_frame(
+    shared: &SmpShared,
+    header: SmpHeader,
+    payload: &[u8],
+    reader: Option<u16>,
+) -> TdsResult<bool> {
+    trace!(
+        sid = header.sid,
+        flags = ?header.flags,
+        seq = header.seqnum,
+        wndw = header.wndw,
+        payload_len = payload.len(),
+        "SMP RX"
+    );
+
+    // MC-SMP 3.3.3.1: client MUST reject SYN from server.
+    if header.flags == SmpFlags::Syn {
+        return Err(Error::ProtocolError(format!(
+            "Client received unexpected SMP SYN for session {} (MC-SMP 3.3.3.1)",
+            header.sid
+        )));
+    }
+
+    // MC-SMP 3.1.5.1: unknown SID for non-SYN is a fatal protocol error.
+    let entry = shared.get_session(header.sid).ok_or_else(|| {
+        Error::ProtocolError(format!(
+            "Received SMP {:?} for unknown session {} (MC-SMP 3.1.5.1)",
+            header.flags, header.sid
+        ))
+    })?;
+
+    let outcome = {
+        let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+        let outcome = match header.flags {
+            SmpFlags::Data => core.on_recv_data(&header, payload)?,
+            SmpFlags::Ack => core.on_recv_ack(&header)?,
+            SmpFlags::Fin => core.on_recv_fin(&header)?,
+            SmpFlags::Syn => unreachable!("handled above"),
+        };
+        // Its reader's wait is over once something is queued for it, so the
+        // driver task stops reading for it before it even runs.
+        if outcome.wake_readers && core.end_reader_wait() {
+            shared.remove_read_waiter();
+        }
+        outcome
+    };
+
+    if outcome.recycle_sid {
+        shared.remove_sid(header.sid);
+    }
+    if outcome.wake_senders {
+        entry.send_window_notify.notify_waiters();
+    }
+    let for_reader = outcome.wake_readers && reader == Some(header.sid);
+    if outcome.wake_readers && !for_reader {
+        entry.recv_waker.wake();
+    }
+    Ok(for_reader)
+}
 
 pub(crate) enum SmpDriverCmd {
     Syn {
@@ -141,17 +703,24 @@ enum CmdOutcome {
     Exit,
 }
 
+/// How the driver task ends, published once it released the stream.
+enum Terminal {
+    Failed {
+        error: FatalSmpError,
+        /// The waiter of the command being executed, given the failure itself.
+        active_tx: Option<oneshot::Sender<TdsResult<()>>>,
+    },
+    ShutDown {
+        result: std::io::Result<()>,
+        done_tx: Option<oneshot::Sender<TdsResult<()>>>,
+    },
+}
+
 pub(crate) struct SmpDriver {
-    stream: Box<dyn Stream>,
+    /// Held strongly only here, so the stream closes when the task ends.
+    cell: Arc<SmpReadCell>,
     shared: Arc<SmpShared>,
     cmd_rx: mpsc::UnboundedReceiver<SmpDriverCmd>,
-    /// Inbound bytes read from the stream but not yet dispatched as frames.
-    rx: BytesMut,
-    write_state: WriteState,
-    /// Completions of the frames in the current `Writing`/`Flushing` batch.
-    batch_done: Vec<oneshot::Sender<TdsResult<()>>>,
-    /// Reused for multi-frame batches and header-only frames.
-    coalesce_buf: Vec<u8>,
     /// Off for TLS streams: SQL Server parses each TLS record as whole SMP frames
     /// of at most one packet in total (spec-ambiguities.md, MC-SMP 2.1).
     coalesce_writes: bool,
@@ -160,6 +729,12 @@ pub(crate) struct SmpDriver {
     pending_shutdown_done: Option<oneshot::Sender<TdsResult<()>>>,
     stall_sleep: Pin<Box<Sleep>>,
     armed_deadline: Option<Instant>,
+    terminal: Option<Terminal>,
+    /// The write waiters left in the cell when the task ended, failed as it
+    /// publishes why.
+    orphaned_done: Vec<oneshot::Sender<TdsResult<()>>>,
+    /// How the task ended was published; see `Drop`.
+    published: bool,
 }
 
 impl SmpDriver {
@@ -170,18 +745,22 @@ impl SmpDriver {
     ) -> Self {
         Self {
             coalesce_writes: !stream.is_tls(),
-            stream,
+            cell: Arc::new(SmpReadCell::new(stream)),
             shared,
             cmd_rx,
-            rx: BytesMut::with_capacity(SMP_READ_CHUNK_SIZE),
-            write_state: WriteState::Idle,
-            batch_done: Vec::new(),
-            coalesce_buf: Vec::new(),
             shutdown_fins: VecDeque::new(),
             pending_shutdown_done: None,
             stall_sleep: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(3600))),
             armed_deadline: None,
+            terminal: None,
+            orphaned_done: Vec::new(),
+            published: false,
         }
+    }
+
+    /// The stream, for session readers; it lives only as long as this task.
+    pub(crate) fn read_cell(&self) -> Weak<SmpReadCell> {
+        Arc::downgrade(&self.cell)
     }
 
     pub(crate) async fn run(mut self) {
@@ -189,37 +768,82 @@ impl SmpDriver {
     }
 
     fn poll_loop(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        // Registers this task's waker before anything else, so every later wake
+        // (an abort, a reader, the stream) reaches this poll or the next.
+        let abort = self.shared.poll_abort_requested(cx);
+        let cell = Arc::clone(&self.cell);
+        let Some(mut io) = cell.lock_for_driver() else {
+            // Its holder wakes this task once it lets go.
+            return Poll::Pending;
+        };
+        let need_self_wake = self.poll_io(cx, &mut io, abort);
+        if let Some(terminal) = &mut self.terminal {
+            io.stopped = true;
+            if let Terminal::Failed { active_tx, .. } = terminal {
+                // A graceful shutdown under way when the task failed hears why.
+                if active_tx.is_none()
+                    && let WriteState::ShuttingDown { done_tx } = &mut io.write
+                {
+                    *active_tx = done_tx.take();
+                }
+                io.stream.abort();
+            }
+            self.orphaned_done.append(&mut io.batch_done);
+        }
+        drop(io);
+        // Published with the stream released: the failure hook it runs may drop
+        // sessions, which must not wait on a lock their own readers take.
+        if let Some(terminal) = self.terminal.take() {
+            self.publish(terminal);
+            return Poll::Ready(());
+        }
+        if need_self_wake {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+
+    /// One turn with the stream held. Returns whether to poll again at once; a
+    /// turn that ends the task records why in `terminal`.
+    fn poll_io(&mut self, cx: &mut Context<'_>, io: &mut SmpIo, abort: bool) -> bool {
         // Checked before any I/O: an abort must preempt a write the stream holds
         // pending, which a queued command would never reach. A retirement turns
         // the error into `Retired` where it is published.
-        if self.shared.poll_abort_requested(cx) {
+        if abort {
             self.fail_and_abort(FatalSmpError::Closed(
                 "SMP transport connection aborted".to_string(),
             ));
-            return Poll::Ready(());
+            return false;
+        }
+        if let Some(error) = io.fatal.take() {
+            self.fail_and_abort(error);
+            return false;
         }
         let mut need_self_wake = false;
 
         // 1. Progress outbound writes (up to MAX_FRAMES_PER_POLL).
-        match self.poll_writes(cx) {
-            LoopStep::Done => return Poll::Ready(()),
+        match self.poll_writes(cx, io) {
+            LoopStep::Done => return false,
             LoopStep::Pending => {}
             LoopStep::BudgetReached => need_self_wake = true,
         }
 
-        // 2. Progress inbound reads (up to MAX_FRAMES_PER_POLL).
-        if !matches!(self.write_state, WriteState::ShuttingDown { .. })
-            && self.pending_shutdown_done.is_none()
+        // 2. Progress inbound reads (up to MAX_FRAMES_PER_POLL). Nobody reads
+        // once a graceful shutdown started.
+        if matches!(io.write, WriteState::ShuttingDown { .. })
+            || self.pending_shutdown_done.is_some()
         {
-            match self.poll_reads(cx) {
-                LoopStep::Done => return Poll::Ready(()),
+            io.stopped = true;
+        } else {
+            match self.poll_reads(cx, io) {
+                LoopStep::Done => return false,
                 LoopStep::Pending => {}
                 LoopStep::BudgetReached => need_self_wake = true,
             }
         }
 
         // 3. Enforce write-stall watchdog when a write or flush is pending with a deadline.
-        if let Some(deadline) = self.active_write_deadline() {
+        if let Some(deadline) = active_write_deadline(&io.write) {
             if self.armed_deadline != Some(deadline) {
                 self.stall_sleep.as_mut().reset(deadline);
                 self.armed_deadline = Some(deadline);
@@ -232,36 +856,23 @@ impl SmpDriver {
                     "SMP physical write stalled past its deadline; the connection was aborted"
                         .to_string(),
                 ));
-                return Poll::Ready(());
+                return false;
             }
         } else {
             self.armed_deadline = None;
         }
-
-        if need_self_wake {
-            cx.waker().wake_by_ref();
-        }
-        Poll::Pending
+        need_self_wake
     }
 
-    fn active_write_deadline(&self) -> Option<Instant> {
-        match &self.write_state {
-            WriteState::Writing { deadline, .. } | WriteState::Flushing { deadline, .. } => {
-                *deadline
-            }
-            WriteState::Idle | WriteState::ShuttingDown { .. } => None,
-        }
-    }
-
-    fn poll_writes(&mut self, cx: &mut Context<'_>) -> LoopStep {
+    fn poll_writes(&mut self, cx: &mut Context<'_>, io: &mut SmpIo) -> LoopStep {
         // Every command taken from `cmd_rx` counts, including those that write
         // nothing, so a long queue cannot starve reads or the stall watchdog.
         let mut dequeued = 0usize;
         loop {
-            match &mut self.write_state {
+            match &mut io.write {
                 WriteState::Idle => {
                     if !self.shutdown_fins.is_empty() {
-                        let mut buf = self.take_coalesce_buf();
+                        let mut buf = take_coalesce_buf(&mut io.coalesce_buf);
                         let count = if self.coalesce_writes {
                             self.shutdown_fins.len()
                         } else {
@@ -270,7 +881,7 @@ impl SmpDriver {
                         for raw in self.shutdown_fins.drain(..count) {
                             buf.extend_from_slice(&raw);
                         }
-                        self.write_state = WriteState::Writing {
+                        io.write = WriteState::Writing {
                             buf,
                             cursor: 0,
                             deadline: None,
@@ -279,7 +890,7 @@ impl SmpDriver {
                         continue;
                     }
                     if let Some(done_tx) = self.pending_shutdown_done.take() {
-                        self.write_state = WriteState::ShuttingDown {
+                        io.write = WriteState::ShuttingDown {
                             done_tx: Some(done_tx),
                         };
                         continue;
@@ -293,7 +904,7 @@ impl SmpDriver {
                             dequeued += 1;
                             match self.stamp_cmd(cmd) {
                                 CmdOutcome::Frame(frame) => {
-                                    if self.start_batch(frame, &mut dequeued) {
+                                    if self.start_batch(io, frame, &mut dequeued) {
                                         return LoopStep::Done;
                                     }
                                 }
@@ -319,7 +930,7 @@ impl SmpDriver {
                     reusable,
                 } => {
                     while *cursor < buf.len() {
-                        match Pin::new(&mut *self.stream).poll_write(cx, &buf[*cursor..]) {
+                        match Pin::new(&mut *io.stream).poll_write(cx, &buf[*cursor..]) {
                             Poll::Ready(Ok(0)) => {
                                 self.fail_and_abort(FatalSmpError::Closed(
                                     "Physical stream accepted zero bytes during SMP write"
@@ -339,16 +950,16 @@ impl SmpDriver {
                     }
                     let (written, reusable, deadline) = (std::mem::take(buf), *reusable, *deadline);
                     if reusable {
-                        self.coalesce_buf = written;
+                        io.coalesce_buf = written;
                     }
-                    self.write_state = WriteState::Flushing { deadline };
+                    io.write = WriteState::Flushing { deadline };
                 }
-                WriteState::Flushing { .. } => match Pin::new(&mut *self.stream).poll_flush(cx) {
+                WriteState::Flushing { .. } => match Pin::new(&mut *io.stream).poll_flush(cx) {
                     Poll::Ready(Ok(())) => {
-                        for tx in self.batch_done.drain(..) {
+                        for tx in io.batch_done.drain(..) {
                             let _ = tx.send(Ok(()));
                         }
-                        self.write_state = WriteState::Idle;
+                        io.write = WriteState::Idle;
                     }
                     Poll::Ready(Err(err)) => {
                         self.fail_and_abort(FatalSmpError::io("SMP flush failed", err));
@@ -357,14 +968,12 @@ impl SmpDriver {
                     Poll::Pending => return LoopStep::Pending,
                 },
                 WriteState::ShuttingDown { done_tx } => {
-                    match Pin::new(&mut *self.stream).poll_shutdown(cx) {
-                        Poll::Ready(res) => {
-                            self.shared.mark_dead(FatalSmpError::Closed(
-                                "SMP connection closed".to_string(),
-                            ));
-                            if let Some(tx) = done_tx.take() {
-                                let _ = tx.send(res.map_err(Error::from));
-                            }
+                    match Pin::new(&mut *io.stream).poll_shutdown(cx) {
+                        Poll::Ready(result) => {
+                            self.terminal = Some(Terminal::ShutDown {
+                                result,
+                                done_tx: done_tx.take(),
+                            });
                             return LoopStep::Done;
                         }
                         Poll::Pending => return LoopStep::Pending,
@@ -379,14 +988,14 @@ impl SmpDriver {
     /// one write sequence and one flush. Over TLS every frame is written alone, so
     /// each TLS record holds exactly one whole frame. Returns `true` if
     /// the driver must exit.
-    fn start_batch(&mut self, first: OutFrame, dequeued: &mut usize) -> bool {
+    fn start_batch(&mut self, io: &mut SmpIo, first: OutFrame, dequeued: &mut usize) -> bool {
         let mut deadline = first.deadline;
-        self.batch_done.extend(first.done_tx);
+        io.batch_done.extend(first.done_tx);
         // A lone DATA frame is written from its sender's buffer without a copy.
         let (mut buf, mut reusable) = match first.bytes {
             FrameBytes::Data(frame) => (frame, false),
             FrameBytes::Header(raw) => {
-                let mut buf = self.take_coalesce_buf();
+                let mut buf = take_coalesce_buf(&mut io.coalesce_buf);
                 buf.extend_from_slice(&raw);
                 (buf, true)
             }
@@ -404,13 +1013,13 @@ impl SmpDriver {
             match self.stamp_cmd(cmd) {
                 CmdOutcome::Frame(next) => {
                     if !reusable {
-                        let mut joined = self.take_coalesce_buf();
+                        let mut joined = take_coalesce_buf(&mut io.coalesce_buf);
                         joined.extend_from_slice(&buf);
                         buf = joined;
                         reusable = true;
                     }
                     buf.extend_from_slice(next.bytes.as_slice());
-                    self.batch_done.extend(next.done_tx);
+                    io.batch_done.extend(next.done_tx);
                     deadline = earliest(deadline, next.deadline);
                 }
                 CmdOutcome::Handled => {}
@@ -420,7 +1029,7 @@ impl SmpDriver {
                 break;
             }
         }
-        self.write_state = WriteState::Writing {
+        io.write = WriteState::Writing {
             buf,
             cursor: 0,
             deadline,
@@ -429,15 +1038,10 @@ impl SmpDriver {
         false
     }
 
-    fn take_coalesce_buf(&mut self) -> Vec<u8> {
-        let mut buf = std::mem::take(&mut self.coalesce_buf);
-        buf.clear();
-        buf
-    }
-
     /// Stamps one command's frame at wire-commit time (`MC-SMP 3.1.5.2.1`), so
     /// `SEQNUM`/`WNDW` follow queue order.
     fn stamp_cmd(&mut self, cmd: SmpDriverCmd) -> CmdOutcome {
+        self.shared.cmd_taken();
         match cmd {
             SmpDriverCmd::Shutdown { graceful, done_tx } => {
                 if !graceful {
@@ -564,19 +1168,24 @@ impl SmpDriver {
         }
     }
 
-    fn poll_reads(&mut self, cx: &mut Context<'_>) -> LoopStep {
+    fn poll_reads(&mut self, cx: &mut Context<'_>, io: &mut SmpIo) -> LoopStep {
+        let epoch = self.shared.catch_up_epoch();
         let mut frames_completed = 0usize;
         loop {
             // Dispatch every complete buffered frame before reading again, so a
             // later EOF or read error never preempts frames that fully arrived.
-            let needed = match self.next_buffered_frame() {
+            let needed = match next_buffered_frame(&io.rx) {
                 Ok(BufferedFrame::Complete(header)) => {
                     let frame_len = SMP_HEADER_SIZE + header.payload_len();
                     // The session copies a valid DATA payload out of `rx` into its own
                     // arena, so no other session's bytes are pinned by it.
-                    let dispatched =
-                        self.dispatch_inbound_frame(header, &self.rx[SMP_HEADER_SIZE..frame_len]);
-                    self.rx.advance(frame_len);
+                    let dispatched = dispatch_frame(
+                        &self.shared,
+                        header,
+                        &io.rx[SMP_HEADER_SIZE..frame_len],
+                        None,
+                    );
+                    io.rx.advance(frame_len);
                     if let Err(err) = dispatched {
                         self.fail_and_abort(FatalSmpError::protocol(err));
                         return LoopStep::Done;
@@ -593,19 +1202,17 @@ impl SmpDriver {
                     return LoopStep::Done;
                 }
             };
+            if !self.should_read(&io.write) {
+                // Leaves the stream unpolled; on Windows its next data then wakes
+                // no thread.
+                return LoopStep::Pending;
+            }
 
             // `needed` is bounded by MAX_SMP_FRAME_LENGTH once a header validated.
-            self.rx.reserve(needed.max(SMP_READ_CHUNK_SIZE));
-            match tokio_util::io::poll_read_buf(Pin::new(&mut *self.stream), cx, &mut self.rx) {
+            io.rx.reserve(needed.max(SMP_READ_CHUNK_SIZE));
+            match tokio_util::io::poll_read_buf(Pin::new(&mut *io.stream), cx, &mut io.rx) {
                 Poll::Ready(Ok(0)) => {
-                    let section = if self.rx.len() < SMP_HEADER_SIZE {
-                        "header"
-                    } else {
-                        "DATA payload"
-                    };
-                    self.fail_and_abort(FatalSmpError::Closed(format!(
-                        "Connection closed by server while reading SMP {section}"
-                    )));
+                    self.fail_and_abort(closed_while_reading(&io.rx));
                     return LoopStep::Done;
                 }
                 Poll::Ready(Ok(_)) => {}
@@ -614,81 +1221,34 @@ impl SmpDriver {
                     self.fail_and_abort(FatalSmpError::io("SMP read failed", err));
                     return LoopStep::Done;
                 }
-                Poll::Pending => return LoopStep::Pending,
+                Poll::Pending => {
+                    // Out of cooperative budget, tokio has already woken this task.
+                    read_would_block(&self.shared, epoch);
+                    return LoopStep::Pending;
+                }
             }
         }
     }
 
-    /// Decodes and validates the header at the front of `rx` (`MC-SMP 2.2.1`),
-    /// reporting whether its whole frame is buffered or how many more bytes it needs.
-    fn next_buffered_frame(&self) -> TdsResult<BufferedFrame> {
-        let Some(raw) = self.rx.first_chunk::<SMP_HEADER_SIZE>() else {
-            return Ok(BufferedFrame::Incomplete {
-                needed: SMP_HEADER_SIZE - self.rx.len(),
-            });
-        };
-        let header = SmpHeader::decode(raw)?;
-        let total = header.length as usize;
-        Ok(match total.checked_sub(self.rx.len()) {
-            Some(missing) if missing > 0 => BufferedFrame::Incomplete { needed: missing },
-            _ => BufferedFrame::Complete(header),
-        })
+    /// Whether the task polls the stream for more. Always, unless a response
+    /// streams on the connection ([`SmpShared::demand_mode`]): then only while a
+    /// reader or a sender waiting for credit needs a frame, or a write is stalled
+    /// (the peer may be waiting for its sends to drain before it reads ours). On
+    /// Windows a socket poll that finds nothing re-arms its AFD poll, and each
+    /// send of the response would then wake this task for one packet.
+    fn should_read(&self, write: &WriteState) -> bool {
+        !self.shared.demand_mode()
+            || self.shared.has_read_waiters()
+            || matches!(
+                write,
+                WriteState::Writing { .. } | WriteState::Flushing { .. }
+            )
     }
 
-    fn dispatch_inbound_frame(&self, header: SmpHeader, payload: &[u8]) -> TdsResult<()> {
-        trace!(
-            sid = header.sid,
-            flags = ?header.flags,
-            seq = header.seqnum,
-            wndw = header.wndw,
-            payload_len = payload.len(),
-            "SMP RX"
-        );
-
-        // MC-SMP 3.3.3.1: client MUST reject SYN from server.
-        if header.flags == SmpFlags::Syn {
-            return Err(Error::ProtocolError(format!(
-                "Client received unexpected SMP SYN for session {} (MC-SMP 3.3.3.1)",
-                header.sid
-            )));
-        }
-
-        // MC-SMP 3.1.5.1: unknown SID for non-SYN is a fatal protocol error.
-        let entry = self.shared.get_session(header.sid).ok_or_else(|| {
-            Error::ProtocolError(format!(
-                "Received SMP {:?} for unknown session {} (MC-SMP 3.1.5.1)",
-                header.flags, header.sid
-            ))
-        })?;
-
-        let outcome = {
-            let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-            match header.flags {
-                SmpFlags::Data => core.on_recv_data(&header, payload)?,
-                SmpFlags::Ack => core.on_recv_ack(&header)?,
-                SmpFlags::Fin => core.on_recv_fin(&header)?,
-                SmpFlags::Syn => unreachable!("handled above"),
-            }
-        };
-
-        if outcome.recycle_sid {
-            self.shared.remove_sid(header.sid);
-        }
-        if outcome.wake_senders {
-            entry.send_window_notify.notify_waiters();
-        }
-        if outcome.wake_readers {
-            entry.recv_waker.wake();
-        }
-        Ok(())
-    }
-
+    /// Records that the task ends with `error`. The stream is aborted with the
+    /// cell still held, and the failure published once it is released.
     fn fail_and_abort(&mut self, error: FatalSmpError) {
-        let tx = match &mut self.write_state {
-            WriteState::ShuttingDown { done_tx } => done_tx.take(),
-            WriteState::Idle | WriteState::Writing { .. } | WriteState::Flushing { .. } => None,
-        };
-        self.fail_and_abort_with_tx(error, tx);
+        self.fail_and_abort_with_tx(error, None);
     }
 
     fn fail_and_abort_with_tx(
@@ -696,13 +1256,36 @@ impl SmpDriver {
         error: FatalSmpError,
         active_tx: Option<oneshot::Sender<TdsResult<()>>>,
     ) {
-        self.stream.abort();
+        if self.terminal.is_none() {
+            self.terminal = Some(Terminal::Failed { error, active_tx });
+        }
+    }
+
+    /// Publishes how the task ended: marks the connection dead, which runs the
+    /// failure hook and wakes every session, and fails whatever still waits on
+    /// the task.
+    fn publish(&mut self, terminal: Terminal) {
+        self.published = true;
+        let (error, active_tx) = match terminal {
+            Terminal::ShutDown { result, done_tx } => {
+                self.shared
+                    .mark_dead(FatalSmpError::Closed("SMP connection closed".to_string()));
+                for tx in self.orphaned_done.drain(..) {
+                    let _ = tx.send(Err(self.shared.dead_error()));
+                }
+                if let Some(tx) = done_tx {
+                    let _ = tx.send(result.map_err(Error::from));
+                }
+                return;
+            }
+            Terminal::Failed { error, active_tx } => (error, active_tx),
+        };
         let tds_err = error.to_tds_error();
         self.shared.mark_dead(error);
         if let Some(tx) = active_tx {
             let _ = tx.send(Err(tds_err));
         }
-        for tx in self.batch_done.drain(..) {
+        for tx in self.orphaned_done.drain(..) {
             let _ = tx.send(Err(self.shared.dead_error()));
         }
         if let Some(tx) = self.pending_shutdown_done.take() {
@@ -711,6 +1294,7 @@ impl SmpDriver {
         // Drain any remaining queued commands so their SendCreditGuards and waiters
         // fail cleanly immediately rather than lingering until receiver drop.
         while let Ok(cmd) = self.cmd_rx.try_recv() {
+            self.shared.cmd_taken();
             match cmd {
                 SmpDriverCmd::Data {
                     done_tx: Some(done_tx),
@@ -728,6 +1312,43 @@ impl SmpDriver {
     }
 }
 
+/// A task dropped before it ended (its runtime shut down) never published why:
+/// without this, sessions waiting on it, and session readers relying on it to
+/// read for them, would wait forever. Write and shutdown waiters left in the
+/// cell are failed with it; if a session holds the cell this instant, they fail
+/// as it lets go and the cell, which only this task holds for longer, is dropped.
+impl Drop for SmpDriver {
+    fn drop(&mut self) {
+        if !self.published {
+            if let Some(mut io) = try_lock_io(&self.cell.io) {
+                self.orphaned_done.append(&mut io.batch_done);
+                if let WriteState::ShuttingDown { done_tx } = &mut io.write {
+                    self.orphaned_done.extend(done_tx.take());
+                }
+            }
+            let terminal = self.terminal.take().unwrap_or(Terminal::Failed {
+                error: FatalSmpError::Closed("SMP driver task stopped".to_string()),
+                active_tx: None,
+            });
+            self.publish(terminal);
+        }
+    }
+}
+
+/// The deadline of the write or flush in progress, which the stall watchdog
+/// enforces.
+fn active_write_deadline(write: &WriteState) -> Option<Instant> {
+    match write {
+        WriteState::Writing { deadline, .. } | WriteState::Flushing { deadline, .. } => *deadline,
+        WriteState::Idle | WriteState::ShuttingDown { .. } => None,
+    }
+}
+
+fn take_coalesce_buf(coalesce_buf: &mut Vec<u8>) -> Vec<u8> {
+    let mut buf = std::mem::take(coalesce_buf);
+    buf.clear();
+    buf
+}
 /// The earlier of two optional deadlines, where `None` sets no deadline.
 fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     match (a, b) {
@@ -756,6 +1377,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use futures::FutureExt;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
     use super::*;
@@ -1382,6 +2004,260 @@ mod tests {
         assert!(!violation.load(Ordering::SeqCst));
     }
 
+    /// A request on an idle session is written on the sender's thread, stamped as
+    /// the driver task would stamp it (`MC-SMP 2.2.1`, `3.1.5.2.1`): its send is
+    /// done on its first poll, before the task runs.
+    #[tokio::test]
+    async fn a_request_on_an_idle_session_is_written_without_the_driver() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+
+        let sent = session.send_data(b"request", None, None).now_or_never();
+        assert!(matches!(sent, Some(Ok(()))), "{sent:?}");
+        let mut frame = [0u8; SMP_HEADER_SIZE + 7];
+        server_io.read_exact(&mut frame).await.unwrap();
+        let expected_header: [u8; SMP_HEADER_SIZE] = [
+            0x53, // SMID
+            0x08, // FLAGS = DATA
+            0x00, 0x00, // SID 0
+            0x17, 0x00, 0x00, 0x00, // LENGTH = 16 + 7
+            0x01, 0x00, 0x00, 0x00, // SEQNUM 1
+            0x04, 0x00, 0x00, 0x00, // WNDW 4
+        ];
+        assert_eq!(frame[..SMP_HEADER_SIZE], expected_header);
+        assert_eq!(&frame[SMP_HEADER_SIZE..], b"request");
+    }
+
+    /// A packet with more of its message to follow is left to the driver task even
+    /// when the writer is idle: the sender builds the next packet meanwhile, which
+    /// an inline write would make wait for the encryption and send.
+    #[tokio::test]
+    async fn a_packet_with_more_to_follow_is_left_to_the_driver_task() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+
+        let sent = session
+            .send_data_with_hook(b"more", None, None, false, || {})
+            .now_or_never();
+        assert!(matches!(sent, Some(Ok(()))), "{sent:?}");
+        assert!(mux.shared.has_queued_cmds(), "queued, not written");
+        let (hdr, body) = read_smp_frame(&mut server_io).await;
+        assert_eq!((hdr.seqnum, body.as_slice()), (1, &b"more"[..]));
+    }
+
+    /// A frame of a session whose earlier frame holds a send reservation queues
+    /// behind it, however idle the writer and whatever the queued-command count,
+    /// a hint read before the session's lock: written inline, it would take the
+    /// earlier frame's place on the wire.
+    #[tokio::test]
+    async fn a_frame_behind_a_reserved_frame_of_its_session_queues() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        // A sender between reserving its frame and queuing it.
+        let entry = mux.shared.get_session(0).unwrap();
+        entry.core.lock().unwrap().reserved_sends += 1;
+        assert!(!mux.shared.has_queued_cmds());
+
+        let second = session.send_data(b"second", None, None);
+        tokio::pin!(second);
+        assert!(futures::poll!(&mut second).is_pending(), "queued");
+        second.await.unwrap();
+        let (hdr, body) = read_smp_frame(&mut server_io).await;
+        assert_eq!((hdr.seqnum, body.as_slice()), (1, &b"second"[..]));
+    }
+
+    /// A frame of another session queued for the driver task is not overtaken by
+    /// one written inline: the task would otherwise wait for an idle writer that
+    /// inline senders keep busy.
+    #[tokio::test]
+    async fn a_frame_queued_for_the_driver_is_not_overtaken_inline() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let queued = mux.open_session().unwrap();
+        let other = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN 0
+        let _ = read_smp_frame(&mut server_io).await; // SYN 1
+        let first = queued
+            .send_data_with_hook(b"queued", None, None, false, || {})
+            .now_or_never();
+        assert!(matches!(first, Some(Ok(()))), "queued without waiting");
+
+        let second = other.send_data(b"other", None, None);
+        tokio::pin!(second);
+        assert!(futures::poll!(&mut second).is_pending(), "queued behind it");
+        second.await.unwrap();
+        for (sid, payload) in [(0, &b"queued"[..]), (1, b"other")] {
+            let (hdr, body) = read_smp_frame(&mut server_io).await;
+            assert_eq!((hdr.sid, body.as_slice()), (sid, payload));
+        }
+    }
+
+    /// While the driver task waits for the stream, sessions leave it to the task:
+    /// writing inline on and on, they could starve its queued work.
+    #[tokio::test]
+    async fn writers_leave_the_stream_to_a_driver_task_waiting_for_it() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        let cell = mux.read_cell().unwrap();
+        cell.task_wanted.store(true, Ordering::SeqCst);
+
+        let send = session.send_data(b"after the task", None, None);
+        tokio::pin!(send);
+        assert!(
+            futures::poll!(&mut send).is_pending(),
+            "queued for the task"
+        );
+        send.await.unwrap();
+        let (_, body) = read_smp_frame(&mut server_io).await;
+        assert_eq!(body, b"after the task");
+        assert!(
+            !cell.task_wanted.load(Ordering::SeqCst),
+            "the task got the stream"
+        );
+    }
+
+    /// A frame written inline that the stream takes only in part is finished by
+    /// the driver task from the same bytes and never flushed mid-write, as
+    /// `SchannelTlsStream` requires.
+    #[tokio::test]
+    async fn an_inline_write_the_stream_takes_in_part_is_finished_by_the_driver() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let violation = Arc::new(AtomicBool::new(false));
+        let mock = StrictSchannelMockStream {
+            inner: client_io,
+            max_chunk: 7,
+            pending_every: 3,
+            write_calls: 0,
+            write_in_progress: false,
+            flush_during_pending_write: Arc::clone(&violation),
+        };
+        let mux = SmpMultiplexer::start(Box::new(mock), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+        let send = session.send_data(payload, None, None);
+        tokio::pin!(send);
+        assert!(futures::poll!(&mut send).is_pending(), "handed to the task");
+        // The SYN took write calls 1-5; the frame's first call (6) took 7 bytes,
+        // its second (7) was pending.
+        let cell = mux.read_cell().unwrap();
+        let cursor = match &cell.io.lock().unwrap().write {
+            WriteState::Writing { cursor, .. } => *cursor,
+            _ => panic!("the write is not left to the task mid-frame"),
+        };
+        assert_eq!(cursor, 7);
+        drop(cell);
+        send.await.unwrap();
+        let (hdr, body) = read_smp_frame(&mut server_io).await;
+        assert_eq!(hdr, SmpHeader::data(0, payload.len(), 1, 4).unwrap());
+        assert_eq!(body, payload);
+        assert!(!violation.load(Ordering::SeqCst));
+    }
+
+    /// A frame written inline that the stream fails is reported once the failure
+    /// is published: the session is dead when its sender hears of it.
+    #[tokio::test]
+    async fn an_inline_write_failure_is_published_before_its_sender_hears_of_it() {
+        /// Takes the SYN, then fails every write.
+        struct FailAfterSyn {
+            written: usize,
+        }
+        impl AsyncRead for FailAfterSyn {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for FailAfterSyn {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let room = SMP_HEADER_SIZE - self.written;
+                if room == 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "peer reset",
+                    )));
+                }
+                let take = room.min(buf.len());
+                self.written += take;
+                Poll::Ready(Ok(take))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl Stream for FailAfterSyn {
+            fn tls_handshake_starting(&mut self) {}
+            fn tls_handshake_completed(&mut self) {}
+        }
+
+        let mux = SmpMultiplexer::start(Box::new(FailAfterSyn { written: 0 }), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await; // the SYN is written
+
+        let sent = session.send_data(b"lost", None, None).await;
+        assert!(
+            matches!(&sent, Err(Error::Io(error)) if error.kind() == io::ErrorKind::ConnectionReset),
+            "{sent:?}"
+        );
+        assert!(session.is_dead());
+    }
+
+    /// A reader writes its session's ACK itself when nothing else writes, sparing
+    /// the driver task a turn that would hold the stream while the reader reads.
+    #[tokio::test]
+    async fn a_reader_writes_its_ack_without_the_driver() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        for seq in 1..=2 {
+            write_smp_frame(&mut server_io, SmpHeader::data(0, 1, seq, 4).unwrap(), &[0]).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(session.recv_queue_len(), 2);
+
+        // Two packets retrieved reach the ACK threshold of a 4-packet window.
+        for _ in 0..2 {
+            session
+                .recv_data()
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        let read = server_io.read_exact(&mut raw).now_or_never();
+        assert!(matches!(read, Some(Ok(_))), "the ACK is on the wire");
+        let expected: [u8; SMP_HEADER_SIZE] = [
+            0x53, // SMID
+            0x02, // FLAGS = ACK
+            0x00, 0x00, // SID 0
+            0x10, 0x00, 0x00, 0x00, // LENGTH 16
+            0x00, 0x00, 0x00, 0x00, // SEQNUM 0: nothing sent
+            0x06, 0x00, 0x00, 0x00, // WNDW 4 + 2 retrieved
+        ];
+        assert_eq!(raw, expected);
+    }
+
     #[tokio::test]
     async fn wedged_write_aborts_on_deadline() {
         struct WedgeAfterSyn {
@@ -1830,14 +2706,9 @@ mod tests {
         };
         let mux = SmpMultiplexer::start(Box::new(stream), INITIAL_SMP_WINDOW);
         let sessions: Vec<_> = (0..4).map(|_| mux.open_session().unwrap()).collect();
-        for sid in 0..4u16 {
-            let (syn, _) = read_smp_frame(&mut server_io).await;
-            assert_eq!(syn, SmpHeader::syn(sid, INITIAL_SMP_WINDOW));
-        }
-        let writes_before = writes.load(Ordering::SeqCst);
-        let flushes_before = flushes.load(Ordering::SeqCst);
 
-        // Polled together, all four sends are queued before the driver runs again.
+        // Polled together before the driver first runs, all four sends queue behind
+        // their sessions' SYNs, which are not yet stamped.
         let payloads: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 100 + usize::from(i)]).collect();
         let sends = sessions
             .iter()
@@ -1847,6 +2718,10 @@ mod tests {
             sent.unwrap();
         }
 
+        for sid in 0..4u16 {
+            let (syn, _) = read_smp_frame(&mut server_io).await;
+            assert_eq!(syn, SmpHeader::syn(sid, INITIAL_SMP_WINDOW));
+        }
         for (sid, payload) in (0u16..).zip(&payloads) {
             let (hdr, body) = read_smp_frame(&mut server_io).await;
             assert_eq!(
@@ -1856,12 +2731,12 @@ mod tests {
             assert_eq!(&body, payload);
         }
         (
-            writes.load(Ordering::SeqCst) - writes_before,
-            flushes.load(Ordering::SeqCst) - flushes_before,
+            writes.load(Ordering::SeqCst),
+            flushes.load(Ordering::SeqCst),
         )
     }
 
-    /// Frames queued while the driver was busy leave in one write and one flush.
+    /// Frames queued before the driver ran leave in one write and one flush.
     #[tokio::test]
     async fn queued_frames_share_one_write_and_one_flush() {
         assert_eq!(write_four_queued_frames(false).await, (1, 1));
@@ -1905,7 +2780,7 @@ mod tests {
     /// of its own.
     #[tokio::test]
     async fn tls_streams_never_share_a_write_between_frames() {
-        assert_eq!(write_four_queued_frames(true).await, (4, 4));
+        assert_eq!(write_four_queued_frames(true).await, (8, 8));
     }
 
     /// Graceful shutdown over TLS also writes each session's FIN on its own.
@@ -2001,8 +2876,12 @@ mod tests {
         }
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
+        let cell = Arc::clone(&driver.cell);
+        let mut io = cell
+            .lock_for_driver()
+            .expect("nobody else holds the stream");
         assert!(matches!(
-            driver.poll_writes(&mut cx),
+            driver.poll_writes(&mut cx, &mut io),
             LoopStep::BudgetReached
         ));
         assert_eq!(driver.cmd_rx.len(), 2 * MAX_FRAMES_PER_POLL);
@@ -2226,5 +3105,486 @@ mod tests {
             s.send_data(b"after-abort", None, None).await,
             Err(Error::ConnectionClosed(_))
         ));
+    }
+
+    /// While a response streams, the driver leaves packets nobody waits for on the
+    /// stream, so their arrival wakes no thread, and the reader reads them itself.
+    #[tokio::test]
+    async fn a_streamed_response_is_read_only_when_its_reader_asks() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        session.set_streaming(true);
+        write_smp_frame(
+            &mut server_io,
+            SmpHeader::data(0, 4, 1, 4).unwrap(),
+            b"pkt1",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            session.recv_queue_len(),
+            0,
+            "nobody waits, so nothing is read"
+        );
+
+        assert_eq!(
+            session.recv_data().await.unwrap().unwrap().as_ref(),
+            b"pkt1"
+        );
+        assert!(!mux.shared.has_read_waiters());
+    }
+
+    /// A reader that waits on a streamed response before its next packet arrives
+    /// is served by the driver, which then stops reading.
+    #[tokio::test]
+    async fn a_reader_waiting_on_a_streamed_response_is_served_by_the_driver() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let session = Arc::new(mux.open_session().unwrap());
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        session.set_streaming(true);
+        let reader = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.recv_data().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!reader.is_finished());
+        assert!(mux.shared.has_read_waiters());
+
+        write_smp_frame(
+            &mut server_io,
+            SmpHeader::data(0, 4, 1, 4).unwrap(),
+            b"pkt1",
+        )
+        .await;
+        let got = tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("the driver reads for a waiting reader")
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.as_ref(), b"pkt1");
+        assert!(!mux.shared.has_read_waiters());
+
+        write_smp_frame(
+            &mut server_io,
+            SmpHeader::data(0, 4, 2, 4).unwrap(),
+            b"pkt2",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            session.recv_queue_len(),
+            0,
+            "a served reader stops the reads"
+        );
+        assert_eq!(
+            session.recv_data().await.unwrap().unwrap().as_ref(),
+            b"pkt2"
+        );
+    }
+
+    /// A reader that finds its own frame read together with another session's
+    /// dispatches both before releasing the stream: that other session may be
+    /// waiting with nobody left to read for it.
+    #[tokio::test]
+    async fn an_inline_read_dispatches_every_buffered_frame() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let a = mux.open_session().unwrap();
+        let b = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN 0
+        let _ = read_smp_frame(&mut server_io).await; // SYN 1
+        a.set_streaming(true);
+        let mut both = Vec::new();
+        for (sid, payload) in [(0u16, b"for a"), (1, b"for b")] {
+            let mut raw = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(sid, payload.len(), 1, 4)
+                .unwrap()
+                .encode(&mut raw);
+            both.extend_from_slice(&raw);
+            both.extend_from_slice(payload);
+        }
+        // One write, so one stream read returns both frames.
+        server_io.write_all(&both).await.unwrap();
+
+        assert_eq!(a.recv_data().await.unwrap().unwrap().as_ref(), b"for a");
+        assert_eq!(b.recv_queue_len(), 1);
+        assert_eq!(b.try_recv_data().unwrap().unwrap().as_ref(), b"for b");
+    }
+
+    /// A sender waiting for send credit counts as a reader, so the ACK granting it
+    /// is read while a response streams and nobody else reads.
+    #[tokio::test]
+    async fn a_sender_waiting_for_credit_reads_its_ack_while_a_response_streams() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let session = Arc::new(mux.open_session().unwrap());
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        session.set_streaming(true);
+        for i in 1..=4u32 {
+            session.send_data(&[i as u8; 8], None, None).await.unwrap();
+            let _ = read_smp_frame(&mut server_io).await;
+        }
+        let blocked = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.send_data(b"fifth", None, None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!blocked.is_finished());
+        assert!(mux.shared.has_read_waiters());
+
+        write_smp_frame(&mut server_io, SmpHeader::ack(0, 0, 6), &[]).await;
+        tokio::time::timeout(Duration::from_secs(2), blocked)
+            .await
+            .expect("the ACK is read for the waiting sender")
+            .unwrap()
+            .unwrap();
+        let (hdr, body) = read_smp_frame(&mut server_io).await;
+        assert_eq!((hdr.seqnum, body.as_slice()), (5, &b"fifth"[..]));
+        assert!(!mux.shared.has_read_waiters());
+    }
+
+    /// An end of stream a reader finds while a response streams fails every
+    /// session, and runs the failure hook once, as one the driver finds does.
+    #[tokio::test]
+    async fn an_end_of_stream_read_inline_fails_every_session_once() {
+        let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let hook_fired = Arc::new(AtomicUsize::new(0));
+        let hook_clone = Arc::clone(&hook_fired);
+        mux.set_on_physical_failure(move |_| {
+            hook_clone.fetch_add(1, Ordering::SeqCst);
+        });
+        let s0 = mux.open_session().unwrap();
+        let s1 = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN 0
+        let _ = read_smp_frame(&mut server_io).await; // SYN 1
+        s0.set_streaming(true);
+        drop(server_io);
+
+        for session in [&s0, &s1] {
+            let error = tokio::time::timeout(Duration::from_secs(2), session.recv_data())
+                .await
+                .expect("the failure reaches every session");
+            assert!(
+                matches!(error, Err(Error::ConnectionClosed(_) | Error::Io(_))),
+                "{error:?}"
+            );
+        }
+        assert!(mux.is_dead());
+        assert_eq!(hook_fired.load(Ordering::SeqCst), 1);
+    }
+
+    /// The end of the last streamed response catches up with what arrived on the
+    /// reader's thread, so a FIN sent right after its last packet is seen at
+    /// once, as the eager driver would have seen it.
+    #[tokio::test]
+    async fn the_end_of_a_streamed_response_dispatches_a_fin_sent_after_it() {
+        use crate::connection::transport::smp::SmpSessionState;
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        session.set_streaming(true);
+        write_smp_frame(
+            &mut server_io,
+            SmpHeader::data(0, 4, 1, 4).unwrap(),
+            b"last",
+        )
+        .await;
+        assert_eq!(
+            session.recv_data().await.unwrap().unwrap().as_ref(),
+            b"last"
+        );
+        write_smp_frame(&mut server_io, SmpHeader::fin(0, 1, 4), &[]).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(session.state(), SmpSessionState::Established);
+
+        session.set_streaming(false);
+        assert_eq!(
+            session.state(),
+            SmpSessionState::FinReceived,
+            "the reader catches up itself"
+        );
+        assert!(!mux.shared.arrivals_unseen());
+    }
+
+    /// A session dropped while its response streams leaves the catch-up to the
+    /// driver task, whose next pass does it, so new requests stop reading first.
+    #[tokio::test]
+    async fn the_driver_catches_up_once_the_last_streamed_response_ends() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        assert!(!mux.shared.arrivals_unseen());
+        session.set_streaming(true);
+        drop(session);
+        assert!(mux.shared.idle_catch_up_pending());
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while mux.shared.arrivals_unseen() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the driver task catches up");
+    }
+
+    /// Frames that keep arriving hold a catch-up only until a pass drains the
+    /// stream, here once they pause: what arrived before it is then all seen.
+    #[tokio::test]
+    async fn catching_up_ends_once_arriving_frames_pause() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let streaming = mux.open_session().unwrap();
+        let _sibling = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN 0
+        let _ = read_smp_frame(&mut server_io).await; // SYN 1
+        streaming.set_streaming(true);
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::ack(1, 0, 4).encode(&mut raw);
+        let batch = raw.repeat(64);
+        let stop = Arc::new(AtomicBool::new(false));
+        let flood = tokio::spawn({
+            let stop = Arc::clone(&stop);
+            async move {
+                while !stop.load(Ordering::SeqCst) {
+                    server_io.write_all(&batch).await.unwrap();
+                }
+                server_io
+            }
+        });
+        // The flood fills the stream before the catch-up starts.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Dropped mid-stream: the catch-up is left to whoever reads next.
+        drop(streaming);
+        assert!(mux.shared.idle_catch_up_pending());
+
+        let catch_up = tokio::spawn({
+            let mux = Arc::clone(&mux);
+            async move { mux.see_arrived().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.store(true, Ordering::SeqCst);
+        let _server_io = flood.await.unwrap();
+        let seen = tokio::time::timeout(Duration::from_secs(5), catch_up)
+            .await
+            .expect("catching up ends")
+            .unwrap();
+        assert!(seen);
+        assert!(!mux.shared.idle_catch_up_pending());
+    }
+
+    /// However many frames arrived before an end of stream, a catch-up reads on
+    /// to it: none is recorded before the failure, which the next request must
+    /// find published to recover the idle connection.
+    #[tokio::test]
+    async fn a_catch_up_reads_on_to_an_end_of_stream_behind_many_frames() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let streaming = mux.open_session().unwrap();
+        let _sibling = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN 0
+        let _ = read_smp_frame(&mut server_io).await; // SYN 1
+        streaming.set_streaming(true);
+        drop(streaming);
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::ack(1, 0, 4).encode(&mut raw);
+        server_io.write_all(&raw.repeat(4000)).await.unwrap();
+        drop(server_io);
+        assert!(mux.shared.idle_catch_up_pending());
+
+        let seen = tokio::time::timeout(Duration::from_secs(5), mux.see_arrived())
+            .await
+            .expect("catching up ends");
+        assert!(!seen, "the end of stream stops it");
+        assert!(mux.is_dead());
+        assert!(mux.shared.idle_catch_up_pending(), "nothing was recorded");
+    }
+
+    /// A connection that dies while someone holds the stream ends every catch-up
+    /// at once, waiting or starting after: no pass will record one, and the holder
+    /// cannot tell them.
+    #[tokio::test]
+    async fn a_catch_up_ends_when_the_connection_dies_with_the_stream_held() {
+        let (client_io, _server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        mux.shared.end_stream();
+        let cell = mux.read_cell().unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _held = cell.io.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        let waiting = tokio::spawn({
+            let mux = Arc::clone(&mux);
+            async move { mux.see_arrived().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished());
+
+        mux.abort();
+        let after = tokio::time::timeout(Duration::from_secs(2), mux.see_arrived())
+            .await
+            .expect("a catch-up starting after the failure ends");
+        let before = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("the waiting catch-up ends")
+            .unwrap();
+        assert_eq!((before, after), (false, false));
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+    }
+
+    /// A stream held by someone else is no evidence of what arrived, even with no
+    /// session left to read for: the catch-up waits for a pass that drains it.
+    #[tokio::test]
+    async fn a_busy_stream_never_counts_as_caught_up() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        mux.shared.end_stream();
+        // Held on another thread, as a session reader there holds it.
+        let cell = mux.read_cell().unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _held = cell.io.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        drop(server_io);
+
+        let catch_up = tokio::spawn({
+            let mux = Arc::clone(&mux);
+            async move { mux.see_arrived().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!catch_up.is_finished(), "nothing was read");
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        mux.shared.wake_driver();
+        let seen = tokio::time::timeout(Duration::from_secs(2), catch_up)
+            .await
+            .expect("the driver task reads the end of stream")
+            .unwrap();
+        assert!(!seen);
+        assert!(mux.is_dead());
+    }
+
+    /// An inline reader dispatches at most its budget of frames, its own among
+    /// them, and wakes the driver task for those it leaves buffered: nothing
+    /// else would, as no read is registered on the stream.
+    #[tokio::test]
+    async fn an_inline_read_leaves_frames_past_its_budget_to_the_driver() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let sessions: Vec<_> = (0..4).map(|_| mux.open_session().unwrap()).collect();
+        for _ in 0..4 {
+            let _ = read_smp_frame(&mut server_io).await; // SYN
+        }
+        sessions[0].set_streaming(true);
+        // Consumes the read the driver registered while it read eagerly; parked
+        // without demand, it registers none.
+        write_smp_frame(&mut server_io, SmpHeader::data(1, 1, 1, 4).unwrap(), &[1]).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(sessions[1].recv_queue_len(), 0);
+
+        // With the frame above, 13 frames wait on the stream, the reader's second.
+        let mut frames = Vec::new();
+        let mut push = |sid: u16, seq: u32| {
+            let mut raw = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(sid, 1, seq, 4).unwrap().encode(&mut raw);
+            frames.extend_from_slice(&raw);
+            frames.push(sid as u8);
+        };
+        push(0, 1);
+        (2..=4).for_each(|seq| push(1, seq));
+        for sid in [2, 3] {
+            (1..=4).for_each(|seq| push(sid, seq));
+        }
+        server_io.write_all(&frames).await.unwrap();
+
+        assert_eq!(MAX_INLINE_FRAMES, 8);
+        assert_eq!(
+            sessions[0].recv_data().await.unwrap().unwrap().as_ref(),
+            [0]
+        );
+        let queued = || {
+            sessions[1..]
+                .iter()
+                .map(|session| session.recv_queue_len())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(queued(), [4, 3, 0], "8 frames dispatched inline");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while queued() != [4, 4, 4] {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the driver task dispatches the frames left buffered");
+    }
+
+    /// A driver task dropped before it ended, as its runtime shut down, fails
+    /// the sessions waiting on it, a reader relying on it to read included.
+    #[tokio::test]
+    async fn a_dropped_driver_task_fails_its_waiting_readers() {
+        let driver_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = {
+            let _entered = driver_runtime.enter();
+            SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW)
+        };
+        let session = Arc::new(mux.open_session().unwrap());
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        session.set_streaming(true);
+        let reader = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.recv_data().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!reader.is_finished());
+
+        driver_runtime.shutdown_background();
+        let read = tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("the dropped task fails its waiting reader")
+            .unwrap();
+        assert!(
+            matches!(&read, Err(Error::ConnectionClosed(msg)) if msg == "SMP driver task stopped"),
+            "{read:?}"
+        );
+        assert!(mux.is_dead());
+    }
+
+    /// The stream closes when the driver task ends, though the multiplexer and its
+    /// sessions, which session readers reach it through, live on.
+    #[tokio::test]
+    async fn the_stream_closes_when_the_driver_ends() {
+        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        mux.abort();
+        let mut buf = [0u8; SMP_HEADER_SIZE];
+        let read = tokio::time::timeout(Duration::from_secs(2), server_io.read(&mut buf))
+            .await
+            .expect("the driver's end closes the stream")
+            .unwrap();
+        assert_eq!(read, 0);
+        assert!(session.is_dead());
     }
 }
