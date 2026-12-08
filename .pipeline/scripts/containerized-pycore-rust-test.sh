@@ -15,6 +15,8 @@ export PYTHONPATH
 # need a dedicated run here.
 echo '==> Running mssql-py-core Rust unit tests with coverage...'
 cd /workspace/mssql-py-core
+# A prior build container does not guarantee a complete cache for frozen metadata.
+cargo fetch --locked
 cargo llvm-cov clean --workspace
 cargo llvm-cov nextest --frozen --profile ci --no-fail-fast --no-report
 

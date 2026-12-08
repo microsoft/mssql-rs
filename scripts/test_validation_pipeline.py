@@ -405,6 +405,7 @@ def test_container_pool_validation_receives_sql_and_preserves_unit_results():
         encoding="utf-8"
     )
     assert "set -e\n" in script
+    assert script.index("cargo fetch --locked") < script.index("cargo llvm-cov nextest --frozen")
     assert "--test pool_sql -E 'test(live_)'" in script
     assert "--run-ignored only --profile pool-sql" in script
     assert script.index("--profile ci") < script.index("--profile pool-sql")
