@@ -198,6 +198,10 @@ pub(crate) struct Credentials {
     /// service on another host name was cached, which the login may have used
     /// after canonicalizing the host name.
     pub(crate) valid_ticket_for_another_host: bool,
+    /// Whether, with the ticket-granting ticket shown not usable, a usable
+    /// one for another realm was cached: a login to a server in that realm
+    /// can get its service ticket with it.
+    pub(crate) usable_tgt_for_another_realm: bool,
     /// The other caches with a principal in the collection this cache is the
     /// primary one of (`DIR`, `KCM`, `KEYRING`): for a login that does not
     /// name its credentials, the Kerberos library can choose one of those
@@ -217,14 +221,16 @@ impl Credentials {
             service_ticket: None,
             service_ticket_for_another_host: false,
             valid_ticket_for_another_host: false,
+            usable_tgt_for_another_realm: false,
             other_caches: 0,
             failure: None,
         }
     }
 
     /// From the tickets listed: the ticket-granting ticket for the client's
-    /// own realm, else any, and the service ticket for `spn`. Where several
-    /// match, a usable one before others, and the one that ends last.
+    /// own realm, else one for another realm, and the service ticket for
+    /// `spn`. Where several match, a usable one before others, and the one
+    /// that ends last.
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     pub(crate) fn read_tickets(&mut self, tickets: &[Listed], spn: Option<&str>) {
         let realm = self
@@ -238,9 +244,13 @@ impl Credentials {
                 .zip(realm.as_deref())
                 .is_some_and(|(granted, own)| granted.eq_ignore_ascii_case(own))
         };
+        let tgs = |t: &Listed| tgs_realm(&t.server).is_some();
         let tgt = last(tickets, |t| own_realm(t) && t.ticket.usable())
             .or_else(|| last(tickets, own_realm))
-            .or_else(|| last(tickets, |t| tgs_realm(&t.server).is_some()));
+            .or_else(|| last(tickets, |t| tgs(t) && t.ticket.usable()))
+            .or_else(|| last(tickets, tgs));
+        self.usable_tgt_for_another_realm = tgt.is_some_and(|t| !t.ticket.usable())
+            && tickets.iter().any(|t| tgs(t) && t.ticket.usable());
         match tgt {
             Some(tgt) => {
                 if self.principal.is_none() {
@@ -424,6 +434,15 @@ impl Credentials {
                 vec![],
             ));
         }
+        if self.usable_tgt_for_another_realm {
+            limitations.push(LocalizedText::new(
+                "diagnose.limitation.kerberos_tgt_for_another_realm",
+                "The cache holds a valid ticket-granting ticket for another realm, which a login \
+                 to a server in that realm can use: the client's own ticket-granting ticket not \
+                 being valid does not show that the login had no Kerberos credentials.",
+                vec![],
+            ));
+        }
         if self.service_ticket_for_another_host {
             limitations.push(LocalizedText::new(
                 "diagnose.limitation.kerberos_spn_host_canonicalized",
@@ -477,7 +496,8 @@ impl Credentials {
     /// present; `None` for a logon session, whose tickets Windows gets when
     /// needed, or when a ticket the login may have used instead was cached: a
     /// valid service ticket for the SPN, or for its service on another host
-    /// name the SPN's may have been canonicalized to, or the collection holds
+    /// name the SPN's may have been canonicalized to, or a valid
+    /// ticket-granting ticket for another realm; or the collection holds
     /// other caches the library can choose for the server.
     pub(crate) fn missing_ticket_finding(&self) -> Option<LocalizedText> {
         let Store::Cache { named, .. } = &self.store else {
@@ -485,6 +505,7 @@ impl Credentials {
         };
         if matches!(self.service_ticket, Some(Some(ticket)) if ticket.usable())
             || self.valid_ticket_for_another_host
+            || self.usable_tgt_for_another_realm
             || self.other_caches > 0
         {
             return None;
@@ -1352,6 +1373,46 @@ mod tests {
             served.missing_ticket_finding().and_then(|text| text.id),
             Some("diagnose.finding.kerberos_no_tgt")
         );
+    }
+
+    /// A usable ticket-granting ticket for another realm gets a login to a
+    /// server in that realm its service ticket: with the client's own not
+    /// usable, that one is shown, and the finding is not drawn. Without the
+    /// client's own realm's, a usable one comes first, though it ends sooner.
+    #[test]
+    fn a_usable_tgt_for_another_realm_rules_out_the_finding() {
+        let own_expired = listed("krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL", 100, true, 18);
+        let other = |ends, expired| listed("krbtgt/OTHER.LOCAL@EXAMPLE.LOCAL", ends, expired, 18);
+        let mut read = cache(false);
+        read.read_tickets(&[own_expired.clone(), other(200, false)], None);
+        assert_eq!(read.state, State::Expired, "the client's own is shown");
+        assert!(read.missing_ticket_finding().is_none());
+        assert!(
+            ids(&read.limitations())
+                .contains(&"diagnose.limitation.kerberos_tgt_for_another_realm"),
+            "{:?}",
+            ids(&read.limitations())
+        );
+        // One for another realm that is not usable either rules nothing out.
+        read.read_tickets(&[own_expired, other(150, true)], None);
+        assert!(read.missing_ticket_finding().is_some());
+        assert!(
+            !ids(&read.limitations())
+                .contains(&"diagnose.limitation.kerberos_tgt_for_another_realm")
+        );
+
+        let mut postdated = other(300, false);
+        postdated.ticket.invalid = true;
+        let mut foreign = cache(false);
+        foreign.read_tickets(
+            &[
+                postdated,
+                listed("krbtgt/THIRD.LOCAL@EXAMPLE.LOCAL", 200, false, 17),
+            ],
+            None,
+        );
+        assert_eq!(foreign.state, State::Valid);
+        assert_eq!(foreign.tgt.and_then(|t| t.encryption), Some(17));
     }
 
     #[test]
