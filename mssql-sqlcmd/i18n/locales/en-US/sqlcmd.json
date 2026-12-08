@@ -5111,6 +5111,12 @@
       "placeholders": []
     },
     {
+      "id": "diagnose.limitation.kerberos_tgt_for_another_realm",
+      "message": "The cache holds a valid ticket-granting ticket for another realm, which a login to a server in that realm can use: the client's own ticket-granting ticket not being valid does not show that the login had no Kerberos credentials.",
+      "translation": "The cache holds a valid ticket-granting ticket for another realm, which a login to a server in that realm can use: the client's own ticket-granting ticket not being valid does not show that the login had no Kerberos credentials.",
+      "placeholders": []
+    },
+    {
       "id": "diagnose.error.ldap_result",
       "message": "LDAP error {code}",
       "translation": "LDAP error {code}",

@@ -362,8 +362,9 @@ postdated ticket not validated yet, flagged invalid), `absent`, `unreadable`
 with `kerberosPrincipal` (a label), `tgtEndTime` and the ticket's encryption
 types; `serviceTicket` is `found` or `notFound` for the SPN, in its realm when
 it names one, with its encryption types and key version
-(`serviceTicketKeyVersion`, off Windows). A usable ticket is shown before one
-that has ended or is flagged invalid.
+(`serviceTicketKeyVersion`, off Windows). The ticket-granting ticket shown is
+the client's own realm's when one is cached, else another realm's; a usable
+ticket is shown before one that has ended or is flagged invalid.
 They are read for the SPN shown: sqlcmd's own driver check shows one read, the
 diagnostic client's evidence login's when that login requested the SPN the
 check shows (after a routing redirect, say, another than the check's own read
@@ -376,7 +377,9 @@ cache held no valid ticket-granting ticket and no valid service ticket for the
 SPN, the login had no Kerberos credentials to present: a confirmed finding. It
 is not drawn when the login may have used other credentials: a valid ticket for
 a host-based SPN's service on another host name, which the Kerberos library can
-canonicalize the SPN's host name to, or another cache in the collection. A code
+canonicalize the SPN's host name to, a valid ticket-granting ticket for another
+realm, which a login to a server in that realm can use (a limitation says so),
+or another cache in the collection. A code
 says more, and a server that
 answered the login was presented credentials, so neither gets it. sqlcmd's own
 driver runs in the same process with the same credentials: its failed login
