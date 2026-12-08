@@ -248,7 +248,7 @@ impl Credentials {
             Some(principal) => {
                 own = tickets
                     .iter()
-                    .filter(|t| t.client.is_empty() || t.client == principal)
+                    .filter(|t| t.client == principal)
                     .cloned()
                     .collect();
                 own.as_slice()
