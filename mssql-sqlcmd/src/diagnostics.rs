@@ -4606,7 +4606,9 @@ impl Diagnosis {
                 // own (`-E`) and that login requested another SPN or none.
                 if tds.field("kerberosTicketCache").is_some() {
                     match own_read {
-                        Some((own, _)) if !read_for_shown => self.keep_own_credentials(own),
+                        Some((own, _)) if !read_for_shown => {
+                            self.keep_own_credentials(own, errors);
+                        }
                         own => self.take_client_credentials(&mut check, &tds, own),
                     }
                 }
@@ -4827,12 +4829,23 @@ impl Diagnosis {
 
     /// Keeps the driver check's own read of the Kerberos credentials, for the
     /// SPN it shows, over the diagnostic client's, for another SPN or none:
-    /// the limitations and the finding only the client's read gave go, and
-    /// its records stay superseded.
-    fn keep_own_credentials(&mut self, own: Option<kerberos::Credentials>) {
+    /// the limitations, the finding and the records only the client's read
+    /// gave go. Those records, in the evidence login's part of the error
+    /// chain from `from`, can name the principal and the cache in their
+    /// words, with no field shown to label them by.
+    fn keep_own_credentials(&mut self, own: Option<kerberos::Credentials>, from: usize) {
         let client = std::mem::replace(&mut self.kerberos_credentials, own);
         let own = self.kerberos_credentials.clone();
         self.forget_read(&client, &own);
+        let records = client
+            .iter()
+            .flat_map(|read| read.records(CheckId::ConnectionAttempt));
+        for mut record in records {
+            record.superseded = true;
+            if let Some(i) = self.errors[from..].iter().position(|r| *r == record) {
+                self.errors.remove(from + i);
+            }
+        }
     }
 
     /// Removes the limitations and the finding that `dropped`, a read of the
@@ -22275,6 +22288,13 @@ pub(crate) mod tests {
                 "{:#?}",
                 report.limitations
             );
+            // The read no check shows leaves no words in the report, which
+            // could name its principal without a label.
+            let json = report::json(&report).unwrap();
+            let text = report::text(&report);
+            for shown in [&json, &text] {
+                assert!(!shown.contains("alice"), "{shown}");
+            }
         }
     }
 

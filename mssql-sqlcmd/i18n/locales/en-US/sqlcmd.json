@@ -5117,6 +5117,27 @@
       "placeholders": []
     },
     {
+      "id": "diagnose.limitation.kerberos_cache_collection_unlisted",
+      "message": "The other caches of the Kerberos credentials cache collection could not all be listed ({code}): the Kerberos library can choose one of those for the server, so which credentials the login used is not known.",
+      "translation": "The other caches of the Kerberos credentials cache collection could not all be listed ({code}): the Kerberos library can choose one of those for the server, so which credentials the login used is not known.",
+      "placeholders": [
+        {
+          "id": "code",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "code"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.limitation.kerberos_spn_unknown_service_ticket",
+      "message": "The SPN the login requested is not known, and the cache holds a valid service ticket, which the login may have used: the client not having a valid ticket-granting ticket does not show that the login had no Kerberos credentials.",
+      "translation": "The SPN the login requested is not known, and the cache holds a valid service ticket, which the login may have used: the client not having a valid ticket-granting ticket does not show that the login had no Kerberos credentials.",
+      "placeholders": []
+    },
+    {
       "id": "diagnose.error.ldap_result",
       "message": "LDAP error {code}",
       "translation": "LDAP error {code}",

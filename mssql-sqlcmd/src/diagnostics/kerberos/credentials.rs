@@ -203,11 +203,18 @@ pub(crate) struct Credentials {
     /// one for another realm was cached: a login to a server in that realm
     /// can get its service ticket with it.
     pub(crate) usable_tgt_for_another_realm: bool,
+    /// Whether, with no SPN known and the ticket-granting ticket shown not
+    /// usable, a usable service ticket was cached, which the login may have
+    /// used.
+    pub(crate) usable_service_ticket_spn_unknown: bool,
     /// The other caches with a principal in the collection this cache is the
     /// primary one of (`DIR`, `KCM`, `KEYRING`): for a login that does not
     /// name its credentials, the Kerberos library can choose one of those
     /// for the server instead.
     pub(crate) other_caches: usize,
+    /// Why the collection's other caches could not all be listed: any of
+    /// them may hold the credentials the library chose.
+    pub(crate) collection_failure: Option<Failure>,
     pub(crate) failure: Option<Failure>,
 }
 
@@ -223,7 +230,9 @@ impl Credentials {
             service_ticket_for_another_host: false,
             valid_ticket_for_another_host: false,
             usable_tgt_for_another_realm: false,
+            usable_service_ticket_spn_unknown: false,
             other_caches: 0,
+            collection_failure: None,
             failure: None,
         }
     }
@@ -245,9 +254,22 @@ impl Credentials {
     /// From the tickets listed: the ticket-granting ticket for the client's
     /// own realm, else one for another realm, and the service ticket for
     /// `spn`. Where several match, a usable one before others, and the one
-    /// that ends last.
+    /// that ends last. A cache's tickets for another client than its
+    /// principal are not the ones a login as that principal presents.
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     pub(crate) fn read_tickets(&mut self, tickets: &[Listed], spn: Option<&str>) {
+        let own: Vec<Listed>;
+        let tickets = match self.principal.as_deref() {
+            Some(principal) => {
+                own = tickets
+                    .iter()
+                    .filter(|t| t.client.is_empty() || t.client == principal)
+                    .cloned()
+                    .collect();
+                own.as_slice()
+            }
+            None => tickets,
+        };
         let realm = self
             .principal
             .as_deref()
@@ -266,6 +288,9 @@ impl Credentials {
             .or_else(|| last(tickets, tgs));
         self.usable_tgt_for_another_realm = tgt.is_some_and(|t| !t.ticket.usable())
             && tickets.iter().any(|t| tgs(t) && t.ticket.usable());
+        self.usable_service_ticket_spn_unknown = spn.is_none()
+            && tgt.is_none_or(|t| !t.ticket.usable())
+            && tickets.iter().any(|t| !tgs(t) && t.ticket.usable());
         match tgt {
             Some(tgt) => {
                 if self.principal.is_none() {
@@ -429,6 +454,18 @@ impl Credentials {
                 vec![],
             ));
         }
+        if let Some(failure) = &self.collection_failure {
+            let code = failure.code_name();
+            limitations.push(LocalizedText::new(
+                "diagnose.limitation.kerberos_cache_collection_unlisted",
+                format!(
+                    "The other caches of the Kerberos credentials cache collection could not all \
+                     be listed ({code}): the Kerberos library can choose one of those for the \
+                     server, so which credentials the login used is not known."
+                ),
+                vec![("code", code)],
+            ));
+        }
         if logon_session && matches!(self.state, State::NoTicket | State::Expired) {
             limitations.push(LocalizedText::new(
                 "diagnose.limitation.kerberos_tickets_on_demand",
@@ -458,6 +495,16 @@ impl Credentials {
                 vec![],
             ));
         }
+        if self.usable_service_ticket_spn_unknown {
+            limitations.push(LocalizedText::new(
+                "diagnose.limitation.kerberos_spn_unknown_service_ticket",
+                "The SPN the login requested is not known, and the cache holds a valid service \
+                 ticket, which the login may have used: the client not having a valid \
+                 ticket-granting ticket does not show that the login had no Kerberos \
+                 credentials.",
+                vec![],
+            ));
+        }
         if self.service_ticket_for_another_host {
             limitations.push(LocalizedText::new(
                 "diagnose.limitation.kerberos_spn_host_canonicalized",
@@ -484,26 +531,28 @@ impl Credentials {
         limitations
     }
 
-    /// The error-chain records of a read that failed, in the words of what
+    /// The error-chain records of a read that failed, or of a collection
+    /// whose other caches could not all be listed, in the words of what
     /// failed: the Kerberos library's, or the Windows LSA call's.
     pub(crate) fn records(&self, check: CheckId) -> Vec<ErrorRecord> {
-        let Some(failure) = &self.failure else {
-            return Vec::new();
-        };
-        match failure {
-            Failure::Krb5 { code, message } => vec![kerberos_record(check, *code, message)],
-            Failure::Lsa { status, call } => {
-                let mut record = ErrorRecord::new("lsa", check, String::new());
-                record.message = LocalizedText::new(
-                    "diagnose.error.lsa_call_failed",
-                    format!("Windows did not complete {call}."),
-                    vec![("call", (*call).to_string())],
-                );
-                record.code = ntstatus_name(*status).map(str::to_string);
-                record.native_error = Some(*status);
-                vec![record]
-            }
-        }
+        self.failure
+            .iter()
+            .chain(&self.collection_failure)
+            .map(|failure| match failure {
+                Failure::Krb5 { code, message } => kerberos_record(check, *code, message),
+                Failure::Lsa { status, call } => {
+                    let mut record = ErrorRecord::new("lsa", check, String::new());
+                    record.message = LocalizedText::new(
+                        "diagnose.error.lsa_call_failed",
+                        format!("Windows did not complete {call}."),
+                        vec![("call", (*call).to_string())],
+                    );
+                    record.code = ntstatus_name(*status).map(str::to_string);
+                    record.native_error = Some(*status);
+                    record
+                }
+            })
+            .collect()
     }
 
     /// The finding, confirmed, when a credentials cache held no valid
@@ -511,17 +560,20 @@ impl Credentials {
     /// present; `None` for a logon session, whose tickets Windows gets when
     /// needed, or when a ticket the login may have used instead was cached: a
     /// valid service ticket for the SPN, or for its service on another host
-    /// name the SPN's may have been canonicalized to, or a valid
-    /// ticket-granting ticket for another realm; or the collection holds
-    /// other caches the library can choose for the server.
+    /// name the SPN's may have been canonicalized to, or, with no SPN known,
+    /// for any service, or a valid ticket-granting ticket for another realm;
+    /// or the collection holds other caches the library can choose for the
+    /// server, or could not all be listed.
     pub(crate) fn missing_ticket_finding(&self) -> Option<LocalizedText> {
         let Store::Cache { named, .. } = &self.store else {
             return None;
         };
         if matches!(self.service_ticket, Some(Some(ticket)) if ticket.usable())
             || self.valid_ticket_for_another_host
+            || self.usable_service_ticket_spn_unknown
             || self.usable_tgt_for_another_realm
             || self.other_caches > 0
+            || self.collection_failure.is_some()
         {
             return None;
         }
@@ -798,7 +850,7 @@ fn logon_type_name(kind: u32) -> String {
 }
 
 /// The time now, in seconds since the Unix epoch.
-#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1366,6 +1418,91 @@ mod tests {
         );
         assert_eq!(foreign.state, State::Valid);
         assert_eq!(foreign.tgt.and_then(|t| t.encryption), Some(17));
+    }
+
+    /// With no SPN known, a usable service ticket in the cache may be the
+    /// one the login used: the finding is not drawn, and a limitation says
+    /// why. A known SPN decides which ticket counts, and a cache without a
+    /// usable one still gets the finding.
+    #[test]
+    fn an_unknown_spn_with_a_usable_service_ticket_rules_out_the_finding() {
+        let unknown = "diagnose.limitation.kerberos_spn_unknown_service_ticket";
+        let expired = listed("krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL", 100, true, 18);
+        let service = |expired| listed("MSSQLSvc/sql:1433@EXAMPLE.LOCAL", 200, expired, 18);
+        let read = |tickets: &[Listed], spn: Option<&str>| {
+            let mut read = cache(false);
+            read.read_tickets(tickets, spn);
+            read
+        };
+        let served = read(&[expired.clone(), service(false)], None);
+        assert!(served.missing_ticket_finding().is_none());
+        assert!(ids(&served.limitations()).contains(&unknown));
+
+        let another = read(
+            &[expired.clone(), service(false)],
+            Some("MSSQLSvc/other:1433"),
+        );
+        assert!(another.missing_ticket_finding().is_some());
+        assert!(!ids(&another.limitations()).contains(&unknown));
+        let ended = read(&[expired, service(true)], None);
+        assert!(ended.missing_ticket_finding().is_some());
+        assert!(!ids(&ended.limitations()).contains(&unknown));
+    }
+
+    /// A cache can hold tickets for another client than its principal: they
+    /// are not the ones a login as the principal presents. Where the
+    /// principal is not known before the tickets are (a Windows logon
+    /// session), every ticket counts.
+    #[test]
+    fn another_clients_tickets_are_not_the_principals() {
+        let bobs = |server: &str| Listed {
+            client: "bob@EXAMPLE.LOCAL".to_string(),
+            ..listed(server, 300, false, 18)
+        };
+        let tickets = [
+            bobs("krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL"),
+            bobs("MSSQLSvc/sql:1433@EXAMPLE.LOCAL"),
+            listed("krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL", 100, true, 17),
+        ];
+        let mut read = cache(false);
+        read.principal = Some("testuser@EXAMPLE.LOCAL".to_string());
+        read.read_tickets(&tickets, Some("MSSQLSvc/sql:1433"));
+        assert_eq!(read.state, State::Expired);
+        assert_eq!(read.tgt.and_then(|t| t.encryption), Some(17));
+        assert_eq!(read.service_ticket, Some(None));
+        assert!(read.missing_ticket_finding().is_some());
+
+        let mut unknown = cache(false);
+        unknown.read_tickets(&tickets[..2], Some("MSSQLSvc/sql:1433"));
+        assert_eq!(unknown.state, State::Valid);
+        assert_eq!(unknown.principal.as_deref(), Some("bob@EXAMPLE.LOCAL"));
+    }
+
+    /// A collection whose other caches could not all be listed may hold the
+    /// credentials the library chose: no finding, a limitation with the
+    /// code, and its record in the error chain.
+    #[test]
+    fn a_collection_not_listed_whole_rules_out_the_finding() {
+        let mut read = cache(false);
+        read.read_tickets(
+            &[listed("krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL", 100, true, 18)],
+            None,
+        );
+        assert!(read.missing_ticket_finding().is_some());
+        read.collection_failure = Some(Failure::Krb5 {
+            code: super::super::KRB5_CC_IO,
+            message: Some("Credentials cache I/O operation failed".to_string()),
+        });
+        assert!(read.missing_ticket_finding().is_none());
+        let limitations = read.limitations();
+        let unlisted = limitations
+            .iter()
+            .find(|l| l.id == Some("diagnose.limitation.kerberos_cache_collection_unlisted"))
+            .expect("a limitation");
+        assert!(unlisted.contains("(KRB5_CC_IO)"), "{unlisted:?}");
+        let records = read.records(CheckId::ConnectionAttempt);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].code.as_deref(), Some("KRB5_CC_IO"));
     }
 
     #[test]
