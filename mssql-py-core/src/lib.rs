@@ -123,6 +123,8 @@ fn mssql_py_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<cursor::PyCoreCursor>()?;
     m.add_class::<vector::BulkCopyVector>()?;
     m.add_class::<json::BulkCopyJson>()?;
+    m.add_class::<json::JsonSnapshot>()?;
+    m.add("_ASYNC_JSON_SNAPSHOT_VERSION", 1)?;
     m.add_class::<async_connection::PyAsyncConnection>()?;
     m.add_class::<async_pool::PyAsyncPool>()?;
     m.add_class::<async_cursor::PyAsyncCursor>()?;
