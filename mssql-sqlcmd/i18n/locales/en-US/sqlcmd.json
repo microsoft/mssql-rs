@@ -5115,6 +5115,27 @@
       "message": "The cache holds a valid ticket-granting ticket for another realm, which a login to a server in that realm can use: the client's own ticket-granting ticket not being valid does not show that the login had no Kerberos credentials.",
       "translation": "The cache holds a valid ticket-granting ticket for another realm, which a login to a server in that realm can use: the client's own ticket-granting ticket not being valid does not show that the login had no Kerberos credentials.",
       "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.kerberos_cache_collection_unlisted",
+      "message": "The other caches of the Kerberos credentials cache collection could not all be listed ({code}): the Kerberos library can choose one of those for the server, so which credentials the login used is not known.",
+      "translation": "The other caches of the Kerberos credentials cache collection could not all be listed ({code}): the Kerberos library can choose one of those for the server, so which credentials the login used is not known.",
+      "placeholders": [
+        {
+          "id": "code",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "code"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.limitation.kerberos_spn_unknown_service_ticket",
+      "message": "The SPN the login requested is not known, and the cache holds a valid service ticket, which the login may have used: the client not having a valid ticket-granting ticket does not show that the login had no Kerberos credentials.",
+      "translation": "The SPN the login requested is not known, and the cache holds a valid service ticket, which the login may have used: the client not having a valid ticket-granting ticket does not show that the login had no Kerberos credentials.",
+      "placeholders": []
     }
   ]
 }

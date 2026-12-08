@@ -349,7 +349,11 @@ library (`libkrb5.so.3`, loaded at run time) gives the cache's
 (`kerberosCache`, a label) and its tickets. That cache is the default one, the
 primary cache of a `DIR`, `KCM` or `KEYRING` collection; when the collection
 holds other caches, which the Kerberos library can choose for the server
-instead, a limitation says so. On macOS, whose library is another
+instead, or its other caches could not all be listed (their code follows the
+attempt's errors in the error chain), a limitation says so. Only the tickets of
+the cache's own principal count, and whether one has ended is by the library's
+clock: this computer's, moved by the KDC's offset from it that a `FILE` cache
+can hold. On macOS, whose library is another
 implementation, the cache is not read, and a limitation says so: GSSAPI, the
 interface the two share, finds the default credentials only by acquiring them,
 which can get tickets with a keytab. On Windows,
@@ -377,9 +381,10 @@ cache held no valid ticket-granting ticket and no valid service ticket for the
 SPN, the login had no Kerberos credentials to present: a confirmed finding. It
 is not drawn when the login may have used other credentials: a valid ticket for
 a host-based SPN's service on another host name, which the Kerberos library can
-canonicalize the SPN's host name to, a valid ticket-granting ticket for another
-realm, which a login to a server in that realm can use (a limitation says so),
-or another cache in the collection. A code
+canonicalize the SPN's host name to, a valid service ticket when the SPN the
+login requested is not known, a valid ticket-granting ticket for another
+realm, which a login to a server in that realm can use (a limitation says
+each), or another cache in the collection, or one not listed. A code
 says more, and a server that
 answered the login was presented credentials, so neither gets it. sqlcmd's own
 driver runs in the same process with the same credentials: its failed login

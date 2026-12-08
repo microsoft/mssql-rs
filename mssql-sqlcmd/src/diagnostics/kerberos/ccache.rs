@@ -69,9 +69,10 @@ mod mit {
     use std::ptr::null_mut;
     use std::sync::OnceLock;
 
+    use super::super::KRB5_CC_FORMAT;
     use super::super::credentials::{
         Credentials, Failure, Listed, State, Store, TICKET_FLAG_INVALID, Ticket, no_cache,
-        ticket_encryption, unix_now,
+        ticket_encryption,
     };
     use super::{cache_path, named_store};
 
@@ -129,15 +130,15 @@ mod mit {
 
     /// MIT krb5's functions, resolved from `libkrb5.so.3`.
     macro_rules! library {
-        ($($field:ident: $symbol:literal => fn($($argument:ty),*) $(-> $result:ty)?;)*) => {
+        ($($(#[$attribute:meta])* $field:ident: $symbol:literal => fn($($argument:ty),*) $(-> $result:ty)?;)*) => {
             struct Library {
-                $($field: unsafe extern "C" fn($($argument),*) $(-> $result)?,)*
+                $($(#[$attribute])* $field: unsafe extern "C" fn($($argument),*) $(-> $result)?,)*
             }
 
             impl Library {
                 fn load(handle: *mut c_void) -> Option<Self> {
                     Some(Self {
-                        $($field: {
+                        $($(#[$attribute])* $field: {
                             // SAFETY: `handle` is an open library and the name
                             // a C string.
                             let address = unsafe { libc::dlsym(handle, $symbol.as_ptr()) };
@@ -165,6 +166,8 @@ mod mit {
         get_error_message: c"krb5_get_error_message" => fn(Context, Code) -> *const c_char;
         free_error_message: c"krb5_free_error_message" => fn(Context, *const c_char);
         cc_default: c"krb5_cc_default" => fn(Context, *mut Ccache) -> Code;
+        #[cfg(test)]
+        cc_resolve: c"krb5_cc_resolve" => fn(Context, *const c_char, *mut Ccache) -> Code;
         cc_close: c"krb5_cc_close" => fn(Context, Ccache) -> Code;
         cc_get_type: c"krb5_cc_get_type" => fn(Context, Ccache) -> *const c_char;
         cc_get_name: c"krb5_cc_get_name" => fn(Context, Ccache) -> *const c_char;
@@ -179,6 +182,7 @@ mod mit {
         cccol_cursor_new: c"krb5_cccol_cursor_new" => fn(Context, *mut CollectionCursor) -> Code;
         cccol_cursor_next: c"krb5_cccol_cursor_next" => fn(Context, CollectionCursor, *mut Ccache) -> Code;
         cccol_cursor_free: c"krb5_cccol_cursor_free" => fn(Context, *mut CollectionCursor) -> Code;
+        timeofday: c"krb5_timeofday" => fn(Context, *mut i32) -> Code;
     }
 
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
@@ -209,6 +213,27 @@ mod mit {
     /// The default cache's credentials, or `None` where MIT krb5's library
     /// is not installed; `named`, the cache `KRB5CCNAME` names.
     pub(super) fn read(spn: Option<&str>, named: Option<&str>) -> Option<Credentials> {
+        read_cache(spn, named, |library, context, raw| {
+            // SAFETY: a live context; `raw` receives the default cache.
+            unsafe { (library.cc_default)(context, raw) }
+        })
+    }
+
+    /// The credentials of the cache `name` (`TYPE:residual`).
+    #[cfg(test)]
+    pub(super) fn read_named(spn: Option<&str>, name: &CStr) -> Option<Credentials> {
+        read_cache(spn, None, |library, context, raw| {
+            // SAFETY: a live context and a C string; `raw` receives the cache.
+            unsafe { (library.cc_resolve)(context, name.as_ptr(), raw) }
+        })
+    }
+
+    /// The credentials of the cache `open` gives.
+    fn read_cache(
+        spn: Option<&str>,
+        named: Option<&str>,
+        open: impl FnOnce(&Library, Context, &mut Ccache) -> Code,
+    ) -> Option<Credentials> {
         let library = library()?;
         // Until the library resolves the cache, its name says what it is.
         let mut credentials = Credentials::new(named_store(named), State::Unreadable);
@@ -224,8 +249,7 @@ mod mit {
         }
         let krb5 = Krb5 { library, context };
         let mut raw: Ccache = null_mut();
-        // SAFETY: a live context; `raw` receives the default cache.
-        let code = unsafe { (library.cc_default)(context, &mut raw) };
+        let code = open(library, context, &mut raw);
         if code != 0 {
             // A DIR collection whose directory does not exist fails here.
             if no_cache(code) {
@@ -246,10 +270,16 @@ mod mit {
             path,
             named: named.is_some(),
         };
-        credentials.other_caches = krb5.other_caches(&cache);
+        // The cache's own header is read first: the library keeps the KDC
+        // time offset of the first `FILE` cache it reads, which is then this
+        // cache's, not another of the collection's.
         let mut principal: Principal = null_mut();
         // SAFETY: a live context and cache; `principal` receives a new one.
         let code = unsafe { (library.cc_get_principal)(context, raw, &mut principal) };
+        match krb5.other_caches(&cache) {
+            Ok(others) => credentials.other_caches = others,
+            Err(code) => credentials.collection_failure = Some(krb5.failure(code)),
+        }
         if code != 0 {
             if no_cache(code) {
                 credentials.state = State::NoCache;
@@ -311,8 +341,10 @@ mod mit {
         /// How many caches besides `primary`, the default cache, have a
         /// principal in the collection the library's cache selection chooses
         /// from for a server: the default cache's own (a `DIR`, `KCM` or
-        /// `KEYRING` collection), or that cache alone.
-        fn other_caches(&self, primary: &Cache) -> usize {
+        /// `KEYRING` collection), or that cache alone. The code that kept
+        /// the collection from being listed whole: any cache left out may be
+        /// the one the library chose.
+        fn other_caches(&self, primary: &Cache) -> Result<usize, Code> {
             let name = |cache: &Cache| {
                 (
                     cache.text(self.library.cc_get_type),
@@ -322,24 +354,32 @@ mod mit {
             let primary = name(primary);
             let mut cursor: CollectionCursor = null_mut();
             // SAFETY: a live context; `cursor` receives a new cursor.
-            if unsafe { (self.library.cccol_cursor_new)(self.context, &mut cursor) } != 0 {
-                return 0;
+            let code = unsafe { (self.library.cccol_cursor_new)(self.context, &mut cursor) };
+            if code != 0 {
+                return Err(code);
             }
-            let mut others = 0;
-            loop {
+            let mut count = 0;
+            let others = loop {
                 let mut raw: Ccache = null_mut();
                 // SAFETY: a live cursor; `raw` receives the next cache, or
                 // stays null after the last.
                 let code =
                     unsafe { (self.library.cccol_cursor_next)(self.context, cursor, &mut raw) };
-                if code != 0 || raw.is_null() {
-                    break;
+                if code != 0 {
+                    break Err(code);
+                }
+                if raw.is_null() {
+                    break Ok(count);
                 }
                 let cache = Cache { krb5: self, raw };
-                if name(&cache) != primary && cache.has_principal() {
-                    others += 1;
+                if name(&cache) != primary {
+                    match cache.has_principal() {
+                        Ok(true) => count += 1,
+                        Ok(false) => {}
+                        Err(code) => break Err(code),
+                    }
                 }
-            }
+            };
             // SAFETY: the cursor came from krb5_cccol_cursor_new.
             unsafe { (self.library.cccol_cursor_free)(self.context, &mut cursor) };
             others
@@ -376,8 +416,10 @@ mod mit {
         }
 
         /// Whether the cache has a principal: it was initialized, and the
-        /// library's cache selection can choose it.
-        fn has_principal(&self) -> bool {
+        /// library's cache selection can choose it. A cache that does not
+        /// exist, or is not one the library can read the format of, has
+        /// none; another code is the library's failure to tell.
+        fn has_principal(&self) -> Result<bool, Code> {
             let Krb5 { library, context } = *self.krb5;
             let mut principal: Principal = null_mut();
             // SAFETY: a live context and cache; `principal` receives a new
@@ -387,11 +429,18 @@ mod mit {
                 // SAFETY: `principal` came from krb5_cc_get_principal.
                 unsafe { (library.free_principal)(context, principal) };
             }
-            code == 0
+            match code {
+                0 => Ok(true),
+                code if no_cache(code) || code == KRB5_CC_FORMAT => Ok(false),
+                code => Err(code),
+            }
         }
 
         /// The tickets in the cache, without its configuration entries, or
-        /// the code that stopped the listing.
+        /// the code that stopped the listing. Whether a ticket has ended is
+        /// by the library's clock: this computer's, with the KDC's offset
+        /// from it that a `FILE` cache can hold (`kdc_timesync`), which the
+        /// library takes on reading the cache's header.
         fn tickets(&self) -> Result<Vec<Listed>, Code> {
             let Krb5 { library, context } = *self.krb5;
             let mut cursor: Cursor = null_mut();
@@ -400,25 +449,33 @@ mod mit {
             if code != 0 {
                 return Err(code);
             }
-            let now = unix_now();
+            let mut now = 0;
+            // SAFETY: a live context; `now` receives the time.
+            let code = unsafe { (library.timeofday)(context, &mut now) };
+            let now = i64::from(now as u32);
             let mut tickets = Vec::new();
-            let ended = loop {
-                // SAFETY: every field of `krb5_creds` may be zero.
-                let mut creds: Creds = unsafe { std::mem::zeroed() };
-                // SAFETY: a live cursor; krb5 fills `creds`.
-                let code =
-                    unsafe { (library.cc_next_cred)(context, self.raw, &mut cursor, &mut creds) };
-                if code == KRB5_CC_END {
-                    break Ok(());
+            let ended = if code != 0 {
+                Err(code)
+            } else {
+                loop {
+                    // SAFETY: every field of `krb5_creds` may be zero.
+                    let mut creds: Creds = unsafe { std::mem::zeroed() };
+                    // SAFETY: a live cursor; krb5 fills `creds`.
+                    let code = unsafe {
+                        (library.cc_next_cred)(context, self.raw, &mut cursor, &mut creds)
+                    };
+                    if code == KRB5_CC_END {
+                        break Ok(());
+                    }
+                    if code != 0 {
+                        break Err(code);
+                    }
+                    if let Some(listed) = self.listed(&creds, now) {
+                        tickets.push(listed);
+                    }
+                    // SAFETY: `creds` was filled by krb5_cc_next_cred.
+                    unsafe { (library.free_cred_contents)(context, &mut creds) };
                 }
-                if code != 0 {
-                    break Err(code);
-                }
-                if let Some(listed) = self.listed(&creds, now) {
-                    tickets.push(listed);
-                }
-                // SAFETY: `creds` was filled by krb5_cc_next_cred.
-                unsafe { (library.free_cred_contents)(context, &mut creds) };
             };
             // SAFETY: the cursor came from krb5_cc_start_seq_get.
             unsafe { (library.cc_end_seq_get)(context, self.raw, &mut cursor) };
@@ -494,5 +551,90 @@ mod tests {
         assert_eq!(cache_path("KCM", "1000"), None);
         assert_eq!(cache_path("KEYRING", "persistent:1000"), None);
         assert_eq!(cache_path("FILE", "relative"), None);
+    }
+
+    /// A version 4 `FILE` cache, as MIT krb5 writes it, of `principal`, its
+    /// header holding the KDC's `offset` from this computer's clock, with
+    /// ticket-granting tickets: `(client, ends)`.
+    #[cfg(target_os = "linux")]
+    fn file_cache(offset: i32, principal: &str, tgts: &[(&str, u32)]) -> Vec<u8> {
+        fn data(out: &mut Vec<u8>, bytes: &[u8]) {
+            out.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(bytes);
+        }
+        fn name(out: &mut Vec<u8>, principal: &str) {
+            let (components, realm) = principal.rsplit_once('@').unwrap();
+            let components: Vec<&str> = components.split('/').collect();
+            out.extend_from_slice(&1_u32.to_be_bytes());
+            out.extend_from_slice(&u32::try_from(components.len()).unwrap().to_be_bytes());
+            data(out, realm.as_bytes());
+            for component in components {
+                data(out, component.as_bytes());
+            }
+        }
+        let mut out = vec![0x05, 0x04];
+        // The header: its length, then the KDC time offset's tag, length,
+        // seconds and microseconds.
+        for field in [12_u16, 1, 8] {
+            out.extend_from_slice(&field.to_be_bytes());
+        }
+        out.extend_from_slice(&offset.to_be_bytes());
+        out.extend_from_slice(&0_i32.to_be_bytes());
+        name(&mut out, principal);
+        for (client, ends) in tgts {
+            name(&mut out, client);
+            name(&mut out, "krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL");
+            out.extend_from_slice(&18_u16.to_be_bytes());
+            data(&mut out, &[0; 32]);
+            for time in [ends - 36_000, ends - 36_000, *ends, 0] {
+                out.extend_from_slice(&time.to_be_bytes());
+            }
+            // Not a session-key ticket; no flags, addresses or authorization
+            // data; the ticket and second ticket left empty.
+            out.push(0);
+            for count in [0_u32; 3] {
+                out.extend_from_slice(&count.to_be_bytes());
+            }
+            data(&mut out, &[]);
+            data(&mut out, &[]);
+        }
+        out
+    }
+
+    /// MIT krb5's library reads a `FILE` cache by its own clock, which the
+    /// KDC's offset in the cache's header moves: a ticket that ended by this
+    /// computer's clock, two hours ahead of the KDC's, is still valid. A
+    /// ticket of another client than the cache's principal is not its own.
+    /// Where the library is not installed, nothing is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_cache_is_read_by_the_librarys_clock_and_for_its_principal() {
+        let now = u32::try_from(super::super::credentials::unix_now()).unwrap();
+        let read = |offset: i32, tgts: &[(&str, u32)]| {
+            let path = std::env::temp_dir().join(format!(
+                "sqlcmd-diagnose-ccache-{}-{offset}-{}",
+                std::process::id(),
+                tgts.len()
+            ));
+            std::fs::write(&path, file_cache(offset, "testuser@EXAMPLE.LOCAL", tgts)).unwrap();
+            let name = std::ffi::CString::new(format!("FILE:{}", path.display())).unwrap();
+            let credentials = mit::read_named(None, &name);
+            std::fs::remove_file(&path).unwrap();
+            credentials
+        };
+        let ended = [("testuser@EXAMPLE.LOCAL", now - 3600)];
+        let Some(by_this_clock) = read(0, &ended) else {
+            return;
+        };
+        assert_eq!(
+            by_this_clock.principal.as_deref(),
+            Some("testuser@EXAMPLE.LOCAL")
+        );
+        assert_eq!(by_this_clock.state, State::Expired, "{by_this_clock:#?}");
+        let by_the_kdcs = read(-7200, &ended).unwrap();
+        assert_eq!(by_the_kdcs.state, State::Valid, "{by_the_kdcs:#?}");
+
+        let bobs = read(0, &[("bob@EXAMPLE.LOCAL", now + 3600), ended[0]]).unwrap();
+        assert_eq!(bobs.state, State::Expired, "{bobs:#?}");
     }
 }
