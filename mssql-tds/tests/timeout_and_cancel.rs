@@ -97,6 +97,17 @@ mod timeout_and_cancel_tests {
 
     #[tokio::test]
     pub async fn query_cancel() {
+        let resource = format!("query_cancel_{}", uuid::Uuid::new_v4().simple());
+        let acquire_lock = format!(
+            "DECLARE @result int;
+             EXEC @result = sys.sp_getapplock @Resource = N'{resource}',
+                 @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = -1;
+             IF @result < 0 THROW 50000, 'Could not acquire cancellation test lock', 1;"
+        );
+        let mut blocker = begin_connection(&build_tcp_datasource()).await;
+        blocker.execute(acquire_lock.clone(), ()).await.unwrap();
+        blocker.close_query().await.unwrap();
+
         // Setup the cancellation handle.
         let cancel_handle = CancelHandle::new();
         let child_handle = cancel_handle.child_handle();
@@ -112,7 +123,7 @@ mod timeout_and_cancel_tests {
             let start_time = Instant::now();
             let result = connection
                 .execute(
-                    "WAITFOR DELAY '00:00:05'".to_string(),
+                    acquire_lock,
                     mssql_tds::connection::tds_client::ExecuteOptions {
                         timeout: None,
                         cancel: Some(&child_handle),
@@ -134,6 +145,7 @@ mod timeout_and_cancel_tests {
 
         // Validation happens within the closure. Block until the closure finishes.
         join_handle.await.unwrap();
+        blocker.close_connection().await.unwrap();
     }
 
     fn verify_duration<T>(

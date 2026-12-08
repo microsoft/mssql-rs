@@ -313,6 +313,10 @@ def test_container_pool_validation_receives_sql_and_preserves_unit_results():
         encoding="utf-8"
     )
     assert "set -e\n" in script
+    # mssql-py-core is outside the workspace the build fetched: its crates are
+    # fetched before any offline (--frozen) run.
+    assert "\ncargo fetch\n" in script
+    assert script.index("\ncargo fetch\n") < script.index("nextest --frozen")
     assert "--test pool_sql -E 'test(live_)'" in script
     assert "--run-ignored only --profile pool-sql" in script
     assert script.index("--profile ci") < script.index("--profile pool-sql")
@@ -1134,6 +1138,7 @@ printf "concurrent:%s\\n" "${{ODBC_E2E_CONCURRENT:-}}"
         "scripts/test_bump_released_versions.py",
         "scripts/test_bump_mssql_python_release.py",
         "scripts/test_validation_pipeline.py",
+        "scripts/test_perf_lab_runner.py",
     ],
 )
 def test_pipeline_tests_run_in_shared_validation(selector):
@@ -2138,9 +2143,14 @@ def test_miri_is_limited_to_windows_and_linux_x64_pr_jobs():
         command = run[shell]
         assert "rustup toolchain install $(miriToolchain)" in command
         assert "--component miri,rust-src" in command
-        assert f"cargo +$(miriToolchain) miri setup --target {target}" in command
-        assert "cargo +$(miriToolchain) miri nextest run" in command
-        assert command.count("$(miriToolchain)") == 3
+        setup = f"cargo +$(miriToolchain) miri setup --target {target}"
+        fetch = "cargo +$(miriToolchain) fetch"
+        test = "cargo +$(miriToolchain) miri nextest run"
+        assert setup in command
+        assert fetch in command
+        assert test in command
+        assert command.index(setup) < command.index(fetch) < command.index(test)
+        assert command.count("$(miriToolchain)") == 4
         assert "nightly-" not in command
         assert f"--target {target}" in command
         for argument in (
@@ -2149,7 +2159,7 @@ def test_miri_is_limited_to_windows_and_linux_x64_pr_jobs():
         ):
             assert argument in command
         if shell == "pwsh":
-            assert command.count("if ($LASTEXITCODE -ne 0) { throw ") == 3
+            assert command.count("if ($LASTEXITCODE -ne 0) { throw ") == 4
             assert run["env"]["MIRIFLAGS"] == "-Zmiri-seed=0"
         else:
             assert command.count("set -euo pipefail") == 2
@@ -2374,6 +2384,30 @@ def test_non_windows_format_installs_rustfmt_first():
     assert install["script"] == "rustup component add rustfmt"
     assert install["condition"] == fmt["condition"]
     assert install["retryCountOnTaskFailure"] == 3
+
+
+def test_macos_pr_validation_builds_and_exercises_native_js_tooling():
+    stages = load_template("validation-stages.yml")["stages"]
+    build = next(stage for stage in stages if stage["stage"] == "Build")
+    macos = next(job for job in build["jobs"] if job.get("job") == "Build_MacOS")
+    template = next(
+        step for step in macos["steps"]
+        if step.get("template") == "build-template.yml"
+    )
+    assert template["parameters"]["enableJsBuild"] is True
+    group = next(
+        step["${{ if eq(parameters.enableJsBuild, true) }}"]
+        for step in load_template("build-template.yml")["steps"]
+        if "${{ if eq(parameters.enableJsBuild, true) }}" in step
+    )
+    step = next(step for step in group if step.get("displayName") == "Build JS Integration")
+    command = step["bash"]
+    assert command.startswith("set -e\n")
+    assert command.index("corepack yarn install --immutable") < command.index("corepack yarn build\n")
+    test = "corepack yarn exec ava __test__/unittests/dependency_tooling.spec.mjs"
+    assert command.index("corepack yarn buildapi") < command.index(test)
+    assert not step.get("continueOnError", False)
+    assert step.get("condition", "succeeded()") == "succeeded()"
 
 
 def test_macos_builds_set_a_supported_deployment_target():

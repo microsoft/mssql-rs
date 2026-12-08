@@ -102,8 +102,10 @@ impl Client {
     /// # Errors
     ///
     /// Returns [`Error::Tds`] if the connection fails (DNS resolution,
-    /// TCP timeout, TLS handshake, authentication failure, etc.).
+    /// TCP timeout, TLS handshake, authentication failure, invalid configuration,
+    /// etc.).
     pub async fn connect(config: &Config) -> Result<Self> {
+        config.validate()?;
         let ctx = config.to_client_context();
         let datasource = config.datasource_string();
         let provider = TdsConnectionProvider {};

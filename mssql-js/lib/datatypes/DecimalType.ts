@@ -37,6 +37,7 @@ export class DecimalType extends DataType {
     value: bigint | number | string | Date | boolean | null,
     encoding?: Encoding,
   ): unknown {
+    void encoding;
     this.validate(value);
     return fromJsToNapiDecimalPartTransformer(
       value as number | null,
