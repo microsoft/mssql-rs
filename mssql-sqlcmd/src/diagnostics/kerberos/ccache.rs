@@ -56,11 +56,12 @@ fn split_name(name: &str) -> (String, &str) {
     }
 }
 
-/// The file a `FILE` or `DIR` cache's residual names. A `DIR` cache's own
-/// residual is its subsidiary file after a `:`.
+/// The file a `FILE` or `DIR` cache's residual names, absolute or relative
+/// to the working directory. A `DIR` cache's own residual is its subsidiary
+/// file after a `:`.
 fn cache_path(kind: &str, residual: &str) -> Option<String> {
     let path = residual.strip_prefix(':').unwrap_or(residual);
-    (matches!(kind, "FILE" | "DIR") && path.starts_with('/')).then(|| path.to_string())
+    (matches!(kind, "FILE" | "DIR") && !path.is_empty()).then(|| path.to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -289,7 +290,7 @@ mod mit {
             }
             return Some(credentials);
         }
-        credentials.principal = krb5.name(principal);
+        credentials.principal = krb5.name(principal).ok();
         // SAFETY: `principal` came from krb5_cc_get_principal.
         unsafe { (library.free_principal)(context, principal) };
         match cache.tickets() {
@@ -321,14 +322,18 @@ mod mit {
             Failure::Krb5 { code, message }
         }
 
-        /// A principal's name, `name@REALM`.
-        fn name(&self, principal: Principal) -> Option<String> {
+        /// A principal's name, `name@REALM`, or the code the library could
+        /// not give it with.
+        fn name(&self, principal: Principal) -> Result<String, Code> {
             let mut name: *mut c_char = null_mut();
             // SAFETY: a live context and principal; `name` receives a new
             // string.
             let code = unsafe { (self.library.unparse_name)(self.context, principal, &mut name) };
-            if code != 0 || name.is_null() {
-                return None;
+            if code != 0 {
+                return Err(code);
+            }
+            if name.is_null() {
+                return Err(libc::ENOMEM);
             }
             // SAFETY: krb5 returns a C string.
             let text = unsafe { CStr::from_ptr(name) }
@@ -336,7 +341,7 @@ mod mit {
                 .into_owned();
             // SAFETY: `name` came from krb5_unparse_name.
             unsafe { (self.library.free_unparsed_name)(self.context, name) };
-            Some(text)
+            Ok(text)
         }
 
         /// How many caches besides `primary`, the default cache, have a
@@ -471,11 +476,14 @@ mod mit {
                     if code != 0 {
                         break Err(code);
                     }
-                    if let Some(listed) = self.listed(&creds, now) {
-                        tickets.push(listed);
-                    }
+                    let listed = self.listed(&creds, now);
                     // SAFETY: `creds` was filled by krb5_cc_next_cred.
                     unsafe { (library.free_cred_contents)(context, &mut creds) };
+                    match listed {
+                        Ok(Some(listed)) => tickets.push(listed),
+                        Ok(None) => {}
+                        Err(code) => break Err(code),
+                    }
                 }
             };
             // SAFETY: the cursor came from krb5_cc_start_seq_get.
@@ -483,16 +491,20 @@ mod mit {
             ended.map(|()| tickets)
         }
 
-        fn listed(&self, creds: &Creds, now: i64) -> Option<Listed> {
+        /// The ticket an entry holds, `None` for a configuration entry, or
+        /// the code of a name the library could not give: a ticket left out
+        /// would read as one missing.
+        fn listed(&self, creds: &Creds, now: i64) -> Result<Option<Listed>, Code> {
             let Krb5 { library, context } = *self.krb5;
             // A configuration entry the library keeps in the cache (its realm
             // is `X-CACHECONF:`), not a ticket.
             // SAFETY: a live context; `creds.server` was filled by
             // krb5_cc_next_cred.
             if unsafe { (library.is_config_principal)(context, creds.server) } != 0 {
-                return None;
+                return Ok(None);
             }
             let server = self.krb5.name(creds.server)?;
+            let client = self.krb5.name(creds.client)?;
             // MIT reads timestamps as unsigned, past 2038.
             let ends = (creds.times.endtime != 0).then(|| i64::from(creds.times.endtime as u32));
             let encoded = (!creds.ticket.data.is_null() && creds.ticket.length > 0).then(|| {
@@ -507,8 +519,8 @@ mod mit {
             let (encryption, key_version) = encoded
                 .and_then(ticket_encryption)
                 .map_or((None, None), |(etype, kvno)| (Some(etype), kvno));
-            Some(Listed {
-                client: self.krb5.name(creds.client).unwrap_or_default(),
+            Ok(Some(Listed {
+                client,
                 server,
                 ticket: Ticket {
                     ends,
@@ -519,7 +531,7 @@ mod mit {
                     session_key: Some(creds.keyblock.enctype),
                     key_version,
                 },
-            })
+            }))
         }
     }
 
@@ -556,7 +568,14 @@ mod tests {
         );
         assert_eq!(cache_path("KCM", "1000"), None);
         assert_eq!(cache_path("KEYRING", "persistent:1000"), None);
-        assert_eq!(cache_path("FILE", "relative"), None);
+        // A relative file is one too, which its label stands for wherever a
+        // message quotes it.
+        assert_eq!(
+            cache_path("FILE", "krb5cc_alice").as_deref(),
+            Some("krb5cc_alice")
+        );
+        assert_eq!(cache_path("DIR", "krb5cc").as_deref(), Some("krb5cc"));
+        assert_eq!(cache_path("FILE", ""), None);
     }
 
     /// A version 4 `FILE` cache, as MIT krb5 writes it, of `principal`, its
