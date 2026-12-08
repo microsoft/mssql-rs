@@ -209,8 +209,6 @@ stages:
           if ($LASTEXITCODE -ne 0) { throw "Miri toolchain installation failed (exit $LASTEXITCODE)" }
           cargo +$(miriToolchain) miri setup --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw "Miri sysroot setup failed (exit $LASTEXITCODE)" }
-          cargo +$(miriToolchain) fetch --locked
-          if ($LASTEXITCODE -ne 0) { throw "Miri dependency fetch failed (exit $LASTEXITCODE)" }
           cargo +$(miriToolchain) miri nextest run --frozen --package mssqlodbc --lib `
             --target x86_64-pc-windows-msvc --profile miri-odbc --no-fail-fast --no-tests=fail
           if ($LASTEXITCODE -ne 0) { throw "ODBC Miri tests failed (exit $LASTEXITCODE)" }
@@ -432,7 +430,6 @@ stages:
               source "$HOME/.cargo/env"
               rustup toolchain install $(miriToolchain) --profile minimal --component miri,rust-src
               cargo +$(miriToolchain) miri setup --target x86_64-unknown-linux-gnu
-              cargo +$(miriToolchain) fetch --locked
               cargo +$(miriToolchain) miri nextest run --frozen --package mssqlodbc --lib \
                 --target x86_64-unknown-linux-gnu --profile miri-odbc --no-fail-fast --no-tests=fail
             '

@@ -15,8 +15,6 @@ export PYTHONPATH
 # need a dedicated run here.
 echo '==> Running mssql-py-core Rust unit tests with coverage...'
 cd /workspace/mssql-py-core
-echo '==> Fetching locked mssql-py-core test dependencies...'
-cargo fetch --locked
 cargo llvm-cov clean --workspace
 cargo llvm-cov nextest --frozen --profile ci --no-fail-fast --no-report
 
