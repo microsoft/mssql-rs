@@ -1283,7 +1283,7 @@ fn database_user_name(dbc: &DbcHandle) -> String {
     // leaves `DBUserName` untouched on a failed refresh and keeps answering
     // from it, retrying on the next call because `ExecImmediate` returning
     // `SQL_ERROR` skips the `CONN_ST_REFRESH_UDT` clear (`sqlccmd.cpp:10387`).
-    let (busy_fallback, timeout_secs) = {
+    let (busy_fallback, snapshot_generation, timeout_secs) = {
         let Ok(state) = dbc.inner.lock() else {
             error!("SQLGetInfoW(SQL_USER_NAME): dbc mutex poisoned");
             return String::new();
@@ -1331,7 +1331,7 @@ fn database_user_name(dbc: &DbcHandle) -> String {
         // There is no statement here to take `SQL_ATTR_QUERY_TIMEOUT` from:
         // `SQLGetInfo` is a connection-level call, and msodbcsql reaches for
         // the connection timeout for exactly that reason.
-        (stale, dbc.connection_timeout())
+        (stale, state.session_generation, dbc.connection_timeout())
     };
 
     // The claim returns the cache entry with the client, read under its own
@@ -1346,7 +1346,7 @@ fn database_user_name(dbc: &DbcHandle) -> String {
         try_claim_idle_dbc_client(dbc, timeout_secs)
     else {
         debug!("SQLGetInfoW(SQL_USER_NAME): connection is busy; reporting the cached value");
-        return busy_fallback;
+        return cached_user_name_after_refusal(dbc, busy_fallback, snapshot_generation);
     };
     let outcome = dbc
         .runtime
@@ -1398,6 +1398,24 @@ fn database_user_name(dbc: &DbcHandle) -> String {
         cache,
         fallback,
     )
+}
+
+/// The value to report when the lookup could not claim the connection.
+///
+/// `fallback` was read before the claim, which may have waited for MARS
+/// admission with the lock released. If the session turned over meanwhile, that
+/// value describes a closed session; like [`publish_lookup`], report nothing
+/// rather than attach it to the new one.
+fn cached_user_name_after_refusal(dbc: &DbcHandle, fallback: String, generation: u64) -> String {
+    match dbc.inner.lock() {
+        Ok(state)
+            if state.session_generation == generation
+                && state.connection_state == ConnectionState::Connected =>
+        {
+            fallback
+        }
+        _ => String::new(),
+    }
 }
 
 /// Hands the claimed client back and installs the cache entry **in one critical
@@ -3498,6 +3516,41 @@ mod tests {
         );
         assert_eq!(state.connection_state, ConnectionState::Disconnected);
         assert!(state.database_user_name.is_none());
+    }
+
+    /// The busy path's fallback is read before the claim, which can wait for
+    /// MARS admission with the lock released. If the session turned over
+    /// during that wait, the fallback names the old session's principal and
+    /// must not be reported for the new one; same session keeps it.
+    #[test]
+    fn user_name_busy_fallback_is_dropped_when_the_session_turned_over() {
+        use crate::api::disconnect::sql_disconnect;
+        use crate::test_support::connect_to_mock_with;
+
+        let (h, server) = user_name_fixture(user_name_row("dbo"));
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let generation = dbc.inner.lock().unwrap().session_generation;
+        let fallback = || "dbo".to_string();
+
+        assert_eq!(
+            super::cached_user_name_after_refusal(dbc, fallback(), generation),
+            "dbo"
+        );
+
+        assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
+        assert_eq!(
+            super::cached_user_name_after_refusal(dbc, fallback(), generation),
+            "",
+            "a disconnected handle reports no principal"
+        );
+
+        assert_eq!(connect_to_mock_with(&h, &server, ""), SQL_SUCCESS);
+        assert_ne!(dbc.inner.lock().unwrap().session_generation, generation);
+        assert_eq!(
+            super::cached_user_name_after_refusal(dbc, fallback(), generation),
+            "",
+            "the old session's principal must not describe the new one"
+        );
     }
 
     /// The internal query's INFO messages must not reach the application. They

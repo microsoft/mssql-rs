@@ -101,6 +101,9 @@ fn sql_disconnect_safe(dbc: &DbcHandle) -> SqlReturn {
     // the DBC lock). However, a call that already took the client and is mid-execute() holds
     // no locks during I/O, so it can race here and access a STMT handle we are about to free.
     // TODO: fix with refcounted handle lifetimes so STMT handles cannot be freed while in use.
+    // A MARS claim waiting for async admission also holds no lock; the session it returns
+    // belongs to this connection, and `register_async_mars_lease` refuses it if a reconnect
+    // installed another one meanwhile.
     //
     // Locking each STMT's own mutex here is pure synchronization, not a read
     // of its data: a poisoning panic still fully releases the lock on

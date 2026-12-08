@@ -3057,10 +3057,19 @@ impl MarsSessionLease {
         }
     }
 
-    /// Returns `true` if this lease's checkout generation still matches the
-    /// underlying physical MARS connection.
+    /// Returns `true` if this lease's checkout generation still matches its
+    /// own physical MARS connection. It says nothing about whether a consumer
+    /// has since replaced that connection; use [`Self::is_from`] for that.
     pub fn is_generation_current(&self) -> bool {
         self.mars.current_generation() == self.checkout_generation
+    }
+
+    /// Returns `true` if this lease was issued by the physical connection
+    /// behind `handle`. A consumer that waits for admission without holding its
+    /// own lock must check this before adopting the lease, since the connection
+    /// it waited on may have been replaced meanwhile.
+    pub fn is_from(&self, handle: &MarsHandle) -> bool {
+        Arc::ptr_eq(&self.mars, &handle.mars)
     }
 
     /// Cleanly releases this session, returning its `[MC-SMP]` transport to the

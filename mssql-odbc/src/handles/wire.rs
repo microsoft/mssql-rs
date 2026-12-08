@@ -288,12 +288,22 @@ impl ConnectionWire {
 
     /// Registers a [`MarsSessionLease`] acquired off-lock via
     /// [`MarsHandle::acquire_session`] after `claim()` returned `NeedsAsyncMars`.
+    ///
+    /// The caller waited without the DBC lock, so a disconnect and reconnect
+    /// may have installed another MARS connection meanwhile. A session from
+    /// the replaced connection is refused here, at the one registration point,
+    /// rather than trusting every caller to check; dropping it settles it on
+    /// the connection that issued it.
     pub(crate) fn register_async_mars_lease(
         &mut self,
         owner: WireOwner,
         session: MarsSessionLease,
     ) -> Result<WireLease, ClaimError> {
-        if !self.is_mars() {
+        if !self.is_mars()
+            || !self
+                .mars_handle()
+                .is_some_and(|current| session.is_from(&current))
+        {
             return Err(ClaimError::NoClient);
         }
         if self.lease.is_some() {
@@ -810,5 +820,65 @@ mod tests {
 
         let _ = state.wire.uninstall();
         assert!(!state.wire.is_mars());
+    }
+
+    /// The async claim paths wait for MARS admission with the DBC lock
+    /// released, so a disconnect and reconnect can install a new MARS
+    /// connection before the session is registered. The session must be
+    /// refused for every owner kind, leaving the new connection's bookkeeping
+    /// untouched, while a session from the current connection still registers.
+    #[test]
+    fn session_from_a_replaced_mars_connection_is_not_registered() {
+        use crate::api::SQLDisconnect;
+        use crate::api::odbc_types::SQL_SUCCESS;
+        use crate::handles::{DbcHandle, handle_from_raw};
+        use crate::test_support::{MockServer, TestHandles, connect_to_mock_with};
+
+        let server = MockServer::start();
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let connect = || {
+            assert_eq!(
+                connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+                SQL_SUCCESS
+            );
+            dbc.inner.lock().unwrap().wire.mars_handle().expect("MARS")
+        };
+        let acquire = |handle: &MarsHandle| {
+            dbc.runtime
+                .block_on(handle.acquire_session(true, None, None))
+                .unwrap()
+        };
+
+        let replaced = connect();
+        let stale_stmt = acquire(&replaced);
+        let stale_conn = acquire(&replaced);
+        assert_eq!(unsafe { SQLDisconnect(h.dbc) }, SQL_SUCCESS);
+        let current = connect();
+        assert!(stale_stmt.is_from(&replaced) && !stale_stmt.is_from(&current));
+
+        let mut state = dbc.inner.lock().unwrap();
+        for (owner, session) in [
+            (WireOwner::Statement(STMT_A), stale_stmt),
+            (COMMIT, stale_conn),
+        ] {
+            assert!(matches!(
+                state.wire.register_async_mars_lease(owner, session),
+                Err(ClaimError::NoClient)
+            ));
+        }
+        assert!(state.wire.mars_stmts.is_empty());
+        assert!(state.wire.mars_conn_leases.is_empty());
+        assert!(!state.wire.is_checked_out());
+        drop(state);
+
+        let fresh = acquire(&current);
+        let mut state = dbc.inner.lock().unwrap();
+        let lease = state
+            .wire
+            .register_async_mars_lease(WireOwner::Statement(STMT_A), fresh)
+            .unwrap();
+        assert_eq!(state.wire.statement_owner(), Some(STMT_A));
+        assert!(state.wire.restore(lease, LeaseReturn::Release));
     }
 }
