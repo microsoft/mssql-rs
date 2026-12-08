@@ -23,9 +23,13 @@ The hosted `Azure Pipelines` pool has a small number of parallel slots shared ac
 
 Each new job pays for its own agent, checkout, toolchain setup and Rust build, which often takes 10–15 minutes before any tests run. Add a step to an existing job that already builds the same crate:
 
-- Windows and macOS tests: `build-template.yml`, gated on `enableTests`.
+- Windows and macOS tests: `build-template.yml`, gated on `enableTests` for the
+  main suites. `runSqlPoolKeyTests` also works in a macOS build job without SQL
+  Server or coverage instrumentation.
 - Linux x64 tests: `build-template-container.yml`.
-- `mssql-py-core` tests: the existing steps that already build its test binaries. Keep `PYO3_PYTHON` the same as theirs, because changing it triggers a PyO3 rebuild.
+- `mssql-py-core` tests: reuse the existing steps that build its test binaries
+  when the suites share a job. Keep `PYO3_PYTHON` the same, because changing it
+  triggers a PyO3 rebuild.
 
 If a check must also run on non-PR builds, give its step a non-PR condition. Do not add a separate job for this. Give each extra nextest run its own profile so its JUnit file does not overwrite another run's results.
 

@@ -2,7 +2,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Build fresh Python extensions and run recovery-authentication contracts."""
+"""Build fresh Python extensions and run recovery-authentication and optional lifecycle tests."""
 
 import os
 from pathlib import Path
@@ -21,8 +21,8 @@ TESTS = [
 ]
 
 
-def run(command, *, env=None):
-    subprocess.run(command, cwd=ROOT, env=env, check=True)
+def run(command, *, env=None, cwd=None):
+    subprocess.run(command, cwd=cwd or ROOT, env=env, check=True)
 
 
 def validate_junit(results):
@@ -41,6 +41,12 @@ def validate_junit(results):
 def main():
     if sys.version_info[:2] != (3, 13):
         raise RuntimeError(f"Recovery-authentication tests require Python 3.13, got {sys.version}")
+
+    run_lifecycle = os.environ.get("RUN_PLATFORM_LIFECYCLE_TESTS") == "true"
+    # Keep the SQL password out of the venv bootstrap, builds, and mock suite.
+    sql_password = os.environ.pop("LIFECYCLE_SQL_PASSWORD", "")
+    if run_lifecycle and not sql_password:
+        raise RuntimeError("The live lifecycle suite requires LIFECYCLE_SQL_PASSWORD")
 
     with tempfile.TemporaryDirectory(prefix="recovery-auth-") as temp_dir:
         temp = Path(temp_dir)
@@ -113,6 +119,20 @@ def main():
         )
 
         validate_junit(results)
+
+        if run_lifecycle:
+            run(
+                [str(python), "tests/run_platform_lifecycle_tests.py"],
+                cwd=ROOT / "mssql-py-core",
+                env={
+                    **env,
+                    "SQL_SERVER": "localhost,1433",
+                    "SQL_DATABASE": "master",
+                    "DB_USERNAME": "sa",
+                    "SQL_PASSWORD": sql_password,
+                    "TRUST_SERVER_CERTIFICATE": "true",
+                },
+            )
 
 
 if __name__ == "__main__":

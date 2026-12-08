@@ -242,7 +242,9 @@ def test_key_contracts_run_in_existing_build_jobs_on_pr_and_ci():
     ]
     assert len(installs) == 2
     pool = next(s for s in steps if "--profile pool-sql" in str(s.get("script")))
-    assert pool["env"]["PYO3_PYTHON"] == "$(POOL_KEY_PYTHON)"
+    assert pool["env"]["${{ if eq(parameters.runSqlPoolKeyTests, true) }}"] == {
+        "PYO3_PYTHON": "$(POOL_KEY_PYTHON)"
+    }
 
     container = _template_steps("build-template-container.yml")
     ci_run = next(s for s in container if "--pool-key-only" in str(s.get("script")))
@@ -304,6 +306,44 @@ def test_key_contracts_run_in_existing_build_jobs_on_pr_and_ci():
         ROOT / ".pipeline" / "templates" / "validation-stages.yml"
     ).read_text(encoding="utf-8")
     assert validation.count("runRecoveryAuthTests: true") == 3
+
+
+def test_macos_keys_run_in_build_job_without_sql_setup_or_coverage():
+    stages = yaml.safe_load(
+        (ROOT / ".pipeline" / "templates" / "validation-stages.yml").read_text(encoding="utf-8")
+    )["stages"]
+    stage = next(item for item in stages if item.get("stage") == "Build")
+    jobs = {job.get("job"): job for job in stage["jobs"]}
+
+    def native_template(job):
+        return next(step for step in job["steps"] if step.get("template") == "build-template.yml")
+
+    build = jobs["Build_MacOS"]
+    params = native_template(build)["parameters"]
+    assert params["runSqlPoolKeyTests"] is True
+    assert params["enableTests"] is False
+    assert "dependsOn" not in build
+    assert all(step.get("template") != "sql-setup-template.yml" for step in build["steps"])
+    assert not native_template(jobs["Test_MacOS"])["parameters"].get("runSqlPoolKeyTests")
+    assert native_template(jobs["Build_Windows"])["parameters"]["runSqlPoolKeyTests"] is True
+
+    steps = yaml.safe_load(
+        (ROOT / ".pipeline" / "templates" / "build-template.yml").read_text(encoding="utf-8")
+    )["steps"]
+    mac_keys_only = (
+        "${{ if and(eq(parameters.osType, 'MacOS'), eq(parameters.enableTests, false), "
+        "eq(parameters.runSqlPoolKeyTests, true)) }}"
+    )
+    key_steps = [
+        item
+        for step in steps
+        for item in step.get("${{ if eq(parameters.runSqlPoolKeyTests, true) }}", [])
+    ]
+    install, = next(step[mac_keys_only] for step in steps if mac_keys_only in step)
+    assert install["script"].endswith(" --nextest-only")
+    assert "condition" not in install
+    run = next(step for step in key_steps if "run-sql-pool-keys.py" in step.get("script", ""))
+    assert not run.get("env")
 
 
 def _jobs(node):
@@ -390,3 +430,65 @@ def test_auth_contract_ci_rejects_skipped_or_empty_execution(tmp_path, report, s
     else:
         with pytest.raises(RuntimeError):
             recovery_auth_runner.validate_junit(junit)
+
+
+@pytest.mark.parametrize("with_lifecycle", [False, True])
+def test_recovery_runner_reuses_its_installed_wheel_for_lifecycle(
+    tmp_path, monkeypatch, with_lifecycle
+):
+    recovery = recovery_auth_runner
+    marker = str(tmp_path)
+    monkeypatch.setattr(recovery, "ROOT", tmp_path)
+    monkeypatch.setattr(recovery.sys, "version_info", (3, 13))
+    monkeypatch.setenv("OPENSSL_DIR", marker)
+    monkeypatch.setattr(recovery.subprocess, "check_output", lambda *args, **kwargs: marker)
+    monkeypatch.delenv("SQL_PASSWORD", raising=False)
+    monkeypatch.delenv("RUN_PLATFORM_LIFECYCLE_TESTS", raising=False)
+    monkeypatch.delenv("LIFECYCLE_SQL_PASSWORD", raising=False)
+    if with_lifecycle:
+        monkeypatch.setenv("RUN_PLATFORM_LIFECYCLE_TESTS", "true")
+        monkeypatch.setenv("LIFECYCLE_SQL_PASSWORD", marker)
+
+    def create_venv(builder, directory):
+        assert "LIFECYCLE_SQL_PASSWORD" not in os.environ
+
+    calls = []
+
+    def run(command, *, cwd, env, check):
+        assert check is True
+        assert "LIFECYCLE_SQL_PASSWORD" not in (os.environ if env is None else env)
+        calls.append((command, cwd, env))
+        if command[1:4] == ["-m", "maturin", "build"]:
+            output = Path(command[command.index("--out") + 1])
+            manifest = command[command.index("--manifest-path") + 1]
+            (output / f"{Path(manifest).parent.name}.whl").touch()
+        if command[1:3] == ["-m", "pytest"]:
+            assert "SQL_PASSWORD" not in env
+            report = next(arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml="))
+            Path(report).write_text('<testsuite tests="1" skipped="0"/>', encoding="utf-8")
+
+    monkeypatch.setattr(recovery.venv.EnvBuilder, "create", create_venv)
+    monkeypatch.setattr(recovery.subprocess, "run", run)
+    recovery.main()
+
+    builds = [command for command, _, _ in calls if command[1:4] == ["-m", "maturin", "build"]]
+    assert len(builds) == 2
+    install_index = next(i for i, (command, _, _) in enumerate(calls) if "--no-deps" in command)
+    recovery_command, _, _ = calls[install_index + 1]
+    assert recovery_command[1:3] == ["-m", "pytest"]
+    assert len(calls) == install_index + (3 if with_lifecycle else 2)
+    if with_lifecycle:
+        command, cwd, env = calls[-1]
+        assert command == [recovery_command[0], "tests/run_platform_lifecycle_tests.py"]
+        assert cwd == tmp_path / "mssql-py-core"
+        assert env["SQL_SERVER"] == "localhost,1433"
+        assert env["SQL_PASSWORD"] == marker
+
+
+def test_recovery_runner_does_not_skip_live_lifecycle_when_password_is_missing(monkeypatch):
+    monkeypatch.setattr(recovery_auth_runner.sys, "version_info", (3, 13))
+    monkeypatch.setenv("RUN_PLATFORM_LIFECYCLE_TESTS", "true")
+    monkeypatch.delenv("LIFECYCLE_SQL_PASSWORD", raising=False)
+
+    with pytest.raises(RuntimeError, match="requires LIFECYCLE_SQL_PASSWORD"):
+        recovery_auth_runner.main()

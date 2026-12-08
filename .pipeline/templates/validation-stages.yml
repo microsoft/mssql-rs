@@ -164,6 +164,7 @@ stages:
           buildType: ${{ parameters.buildType }}
           testFilter: -E "not (test(connectivity))"
           enableOdbcE2E: true
+          runSqlPoolKeyTests: true
           runRecoveryAuthTests: true
       - pwsh: |
           $ErrorActionPreference = 'Stop'
@@ -533,7 +534,7 @@ stages:
           buildImage: 'ghcr.io/microsoft/mssql-rs/python-build/manylinux_2_28_aarch64_rust:latest'
           artifactName: 'Odbc_glibc228_arm64'
   - job: Build_MacOS
-    displayName: Build MacOS
+    displayName: Build MacOS and test pool keys
     pool:
       name: Azure Pipelines
       vmImage: macOS-latest
@@ -556,6 +557,7 @@ stages:
           # Git-prepared JS security dependencies need actual macOS qualification.
           enableJsBuild: true
           enableTests: false
+          runSqlPoolKeyTests: true
       - ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
         - template: build-python-wheels-template.yml
           parameters:
@@ -595,17 +597,11 @@ stages:
           enableClippy: false
           prebuildTests: true
           runRecoveryAuthTests: true
+          includePythonLifecycleTests: true
           # The report takes ~12 minutes here and needs only the Rust test
           # data, so it runs alongside the ODBC e2e suite below.
           backgroundCoverageReport: true
           beforeTestSteps:
-            - script: |
-                set -euo pipefail
-                cargo nextest run --frozen --package mssql-tds --all-features --lib \
-                  -E 'test(cancellation_preserves_a_parser_paused_mid_row) | test(attention_timeout_while_draining_after_a_partial_row_retires_the_connection)'
-              displayName: Run deterministic transport cancellation tests (macOS, pre-SQL)
-              condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
-              timeoutInMinutes: 15
             # Covers Colima's 32m retry budget, SQL's 20m budget, and cleanup.
             - script: bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300
               displayName: 'Wait for Colima and SQL Server'
@@ -624,32 +620,6 @@ stages:
               displayName: 'Verify macOS SQL Server before tests'
               env:
                 SQL_PASSWORD: $(SQL_PASSWORD)
-      - script: |
-          set -euo pipefail
-          python -m venv "$AGENT_TEMPDIRECTORY/pycore-platform-venv"
-          source "$AGENT_TEMPDIRECTORY/pycore-platform-venv/bin/activate"
-          python -m pip install --quiet 'maturin>=1.0,<2.0' 'pytest>=7.0' 'pytest-asyncio>=0.21.0' 'python-dotenv>=1.0.0'
-          cd mssql-py-core
-          maturin develop
-          python tests/run_platform_lifecycle_tests.py
-        displayName: Run Python lifecycle tests (macOS)
-        condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
-        timeoutInMinutes: 20
-        env:
-          SQL_SERVER: localhost,1433
-          SQL_DATABASE: master
-          DB_USERNAME: sa
-          SQL_PASSWORD: $(SQL_PASSWORD)
-          TRUST_SERVER_CERTIFICATE: 'true'
-      - task: PublishTestResults@2
-        displayName: Publish Python lifecycle test results (macOS)
-        condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
-        inputs:
-          testResultsFormat: JUnit
-          testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/pytest-platform-lifecycle-results.xml
-          testRunTitle: $(System.PhaseName)-PythonLifecycle
-          failTaskOnFailedTests: true
-          failTaskOnMissingResultsFile: false
       - script: |
           set -euo pipefail
           if ! command -v cmake >/dev/null 2>&1; then
