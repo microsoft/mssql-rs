@@ -10,7 +10,7 @@
 //! (AB#49225). A statement can keep the wire reserved between calls while its
 //! results are pending on it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::{Deref, DerefMut};
@@ -56,7 +56,7 @@ pub(crate) enum LeaseReturn {
 
 #[derive(Debug)]
 enum MarsStmtSlot {
-    Reserved(Box<MarsSessionLease>),
+    Reserved(MarsSessionLease),
     Leased(u64),
 }
 
@@ -106,7 +106,7 @@ pub(crate) struct ConnectionWire {
     lease: Option<u64>,
     next_lease_id: u64,
     mars_stmts: MarsStmtMap,
-    mars_conn_leases: HashSet<u64>,
+    mars_conn_leases: Vec<u64>,
 }
 
 impl ConnectionWire {
@@ -242,7 +242,7 @@ impl ConnectionWire {
                                 let id = self.next_lease_id;
                                 self.mars_stmts.insert(stmt, MarsStmtSlot::Leased(id));
                                 Ok(WireLease {
-                                    client: LeaseClient::Mars(Box::new(session)),
+                                    client: LeaseClient::Mars(session),
                                     owner_ptr: WireLease::encode_owner(owner),
                                     id,
                                 })
@@ -260,9 +260,9 @@ impl ConnectionWire {
                         Ok(Some(session)) => {
                             self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
                             let id = self.next_lease_id;
-                            self.mars_conn_leases.insert(id);
+                            self.mars_conn_leases.push(id);
                             Ok(WireLease {
-                                client: LeaseClient::Mars(Box::new(session)),
+                                client: LeaseClient::Mars(session),
                                 owner_ptr: WireLease::encode_owner(owner),
                                 id,
                             })
@@ -319,11 +319,11 @@ impl ConnectionWire {
                 self.mars_stmts.insert(stmt, MarsStmtSlot::Leased(id));
             }
             WireOwner::Connection => {
-                self.mars_conn_leases.insert(id);
+                self.mars_conn_leases.push(id);
             }
         }
         Ok(WireLease {
-            client: LeaseClient::Mars(Box::new(session)),
+            client: LeaseClient::Mars(session),
             owner_ptr: WireLease::encode_owner(owner),
             id,
         })
@@ -373,7 +373,7 @@ impl ConnectionWire {
                         if policy == ClaimPolicy::IdleOnly {
                             Err(ClaimError::Busy(owner))
                         } else {
-                            Ok(&mut **session)
+                            Ok(&mut *session)
                         }
                     }
                     Some(MarsStmtSlot::Leased(_)) => Err(ClaimError::Busy(owner)),
@@ -431,14 +431,16 @@ impl ConnectionWire {
                         true
                     }
                     WireOwner::Connection => {
-                        if !self.mars_conn_leases.remove(&id) {
+                        let Some(pos) = self.mars_conn_leases.iter().position(|&cur| cur == id)
+                        else {
                             warn!(
                                 ?owner,
                                 "stale MARS connection lease returned; releasing session"
                             );
                             session.release();
                             return false;
-                        }
+                        };
+                        self.mars_conn_leases.swap_remove(pos);
                         session.release();
                         true
                     }
@@ -524,7 +526,7 @@ impl ConnectionWire {
 #[derive(Debug)]
 enum LeaseClient {
     Direct(Box<TdsClient>),
-    Mars(Box<MarsSessionLease>),
+    Mars(MarsSessionLease),
 }
 
 /// A checked-out client, returned with [`ConnectionWire::restore`].
@@ -596,6 +598,8 @@ impl DerefMut for WireLease {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use mssql_tds::test_client_support::tds_client_from_tokens;
 
     use super::*;
@@ -880,5 +884,46 @@ mod tests {
             .unwrap();
         assert_eq!(state.wire.statement_owner(), Some(STMT_A));
         assert!(state.wire.restore(lease, LeaseReturn::Release));
+    }
+
+    /// Multiple concurrent MARS connection leases (`WireOwner::Connection`)
+    /// track cleanly without hashing, release in any order, and block reset
+    /// until the last one returns.
+    #[test]
+    fn mars_connection_leases_release_out_of_order_and_keep_wire_lease_compact() {
+        use crate::api::odbc_types::SQL_SUCCESS;
+        use crate::handles::{DbcHandle, handle_from_raw};
+        use crate::test_support::{MockServer, TestHandles, connect_to_mock_with};
+
+        assert!(size_of::<WireLease>() <= 32);
+
+        let server = MockServer::start();
+        let h = TestHandles::with_env_dbc();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut state = dbc.inner.lock().unwrap();
+
+        let first = state.wire.claim(COMMIT, ClaimPolicy::IdleOnly).unwrap();
+        let second = state.wire.claim(COMMIT, ClaimPolicy::IdleOnly).unwrap();
+        assert_eq!(state.wire.mars_conn_leases.len(), 2);
+        assert!(matches!(
+            state.wire.claim_for_reset(),
+            Err(ClaimError::Busy(WireOwner::Connection))
+        ));
+
+        assert!(state.wire.restore(first, LeaseReturn::Release));
+        assert_eq!(state.wire.mars_conn_leases.len(), 1);
+        assert!(matches!(
+            state.wire.claim_for_reset(),
+            Err(ClaimError::Busy(WireOwner::Connection))
+        ));
+
+        assert!(state.wire.restore(second, LeaseReturn::Release));
+        assert!(state.wire.mars_conn_leases.is_empty());
+        let reset = state.wire.claim_for_reset().unwrap();
+        assert!(state.wire.restore(reset, LeaseReturn::Release));
     }
 }

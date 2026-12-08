@@ -709,9 +709,29 @@ pub struct MarsSettlementCounts {
     pub attentions: u64,
 }
 
+/// An idle, clean `[MC-SMP]` session held in [`MarsSessionCache`]: either a
+/// whole reset child [`TdsClient`] ready to reuse without heap allocation, or a
+/// bare [`NetworkTransport`] returned by primary-client or background settlement.
+enum CachedMarsSession {
+    Client(Box<TdsClient>),
+    Transport(NetworkTransport),
+}
+
+impl CachedMarsSession {
+    fn is_smp_clean(&self) -> bool {
+        match self {
+            Self::Client(client) => client
+                .transport
+                .as_network()
+                .is_some_and(NetworkTransport::is_smp_clean),
+            Self::Transport(net) => net.is_smp_clean(),
+        }
+    }
+}
+
 /// Bounded LIFO cache of up to [`DEFAULT_MARS_SESSION_CACHE_CAPACITY`] clean SMP sessions.
 struct MarsSessionCache {
-    sessions: Vec<NetworkTransport>,
+    sessions: Vec<CachedMarsSession>,
     capacity: usize,
 }
 
@@ -726,34 +746,56 @@ impl MarsSessionCache {
     /// The most recently cached session, which the caller checks outside the lock:
     /// a transport is never dropped while the cache is locked, since dropping one
     /// can end the connection (see `NetworkTransport`'s `Drop`).
-    fn pop(&mut self) -> Option<NetworkTransport> {
+    fn pop(&mut self) -> Option<CachedMarsSession> {
         self.sessions.pop()
     }
 
     /// Caches a clean transport, or hands it back for the caller to drop once the
     /// lock is released.
-    fn push(&mut self, mut transport: NetworkTransport) -> Option<NetworkTransport> {
+    fn push(&mut self, mut transport: NetworkTransport) -> Option<CachedMarsSession> {
         // A grown receive window is credit the server may fill while the session
         // sits idle, so the session is closed (`FIN`) and the next request starts
         // from the base window.
         if transport.smp_holds_grown_window() {
             debug!("Closing a MARS session with a grown receive window instead of caching it");
-            return Some(transport);
+            return Some(CachedMarsSession::Transport(transport));
         }
         if self.sessions.len() < self.capacity && transport.is_smp_clean() {
             crate::io::packet_reader::TdsPacketReader::reset_reader(&mut transport);
             transport.set_on_reset_enqueued(None);
             transport.clear_reset_arm();
-            self.sessions.push(transport);
+            self.sessions.push(CachedMarsSession::Transport(transport));
             None
         } else {
             // Overflow beyond capacity or dirty transport: dropped by the caller.
-            Some(transport)
+            Some(CachedMarsSession::Transport(transport))
+        }
+    }
+
+    /// Caches a clean, already-reset child [`TdsClient`] whose settlement was
+    /// already verified `Clean`, or hands it back for the caller to drop once
+    /// the lock is released.
+    fn push_clean_client(&mut self, mut client: Box<TdsClient>) -> Option<CachedMarsSession> {
+        let Some(transport) = client.transport.as_network_mut() else {
+            return Some(CachedMarsSession::Client(client));
+        };
+        if transport.smp_holds_grown_window() {
+            debug!("Closing a MARS session with a grown receive window instead of caching it");
+            return Some(CachedMarsSession::Client(client));
+        }
+        if self.sessions.len() < self.capacity {
+            crate::io::packet_reader::TdsPacketReader::reset_reader(transport);
+            transport.set_on_reset_enqueued(None);
+            transport.clear_reset_arm();
+            self.sessions.push(CachedMarsSession::Client(client));
+            None
+        } else {
+            Some(CachedMarsSession::Client(client))
         }
     }
 
     /// Empties the cache, handing the sessions back to be dropped unlocked.
-    fn clear(&mut self) -> Vec<NetworkTransport> {
+    fn clear(&mut self) -> Vec<CachedMarsSession> {
         std::mem::take(&mut self.sessions)
     }
 
@@ -1281,6 +1323,15 @@ impl MarsConnection {
         }
     }
 
+    /// Returns `true` while no response streams on the multiplexer and no read
+    /// pass has caught up since its last streamed response ended.
+    fn is_mux_catching_up(&self) -> bool {
+        self.multiplexer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .idle_catch_up_pending()
+    }
+
     /// The multiplexer, while no response streams on it and no read pass caught
     /// up since its last streamed response ended
     /// ([`SmpMultiplexer::idle_catch_up_pending`]).
@@ -1310,9 +1361,9 @@ impl MarsConnection {
             )
     }
 
-    /// Checks out a clean cached [`NetworkTransport`] from the 10-session pool,
-    /// or opens a new `[MC-SMP]` session (`SYN`) if the cache is empty.
-    pub(crate) fn checkout_session(&self) -> TdsResult<NetworkTransport> {
+    /// Checks out a clean cached session entry or opens a fresh `[MC-SMP]`
+    /// session (`SYN`) if the cache is empty.
+    fn checkout_cached_or_open(&self) -> TdsResult<CachedMarsSession> {
         let mux = Arc::clone(
             &self
                 .multiplexer
@@ -1330,7 +1381,7 @@ impl MarsConnection {
                     .unwrap_or_else(PoisonError::into_inner)
                     .pop();
                 match cached {
-                    Some(transport) if transport.is_smp_clean() => return Ok(transport),
+                    Some(entry) if entry.is_smp_clean() => return Ok(entry),
                     // A stale cached session (its session or connection failed meanwhile).
                     Some(stale) => drop(stale),
                     None => break,
@@ -1343,7 +1394,25 @@ impl MarsConnection {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        Ok(NetworkTransport::from_smp_session(session, &template))
+        Ok(CachedMarsSession::Transport(
+            NetworkTransport::from_smp_session(session, &template),
+        ))
+    }
+
+    /// Checks out a clean cached [`NetworkTransport`] from the 10-session pool,
+    /// or opens a new `[MC-SMP]` session (`SYN`) if the cache is empty.
+    pub(crate) fn checkout_session(&self) -> TdsResult<NetworkTransport> {
+        match self.checkout_cached_or_open()? {
+            CachedMarsSession::Transport(net) => Ok(net),
+            CachedMarsSession::Client(mut client) => {
+                let template = self.template();
+                let net = client
+                    .take_network_transport_with_template(&template)
+                    .expect("cached MARS client always holds a network transport");
+                drop(client);
+                Ok(net)
+            }
+        }
     }
 
     /// Returns a clean [`NetworkTransport`] to the 10-session cache, or drops it
@@ -1364,14 +1433,56 @@ impl MarsConnection {
         }
     }
 
-    /// Builds a fresh internal [`TdsClient`] backed by a checked-out SMP session
-    /// and sharing `self` (`Arc<MarsConnection>`), for the request admitted with
-    /// `request`.
+    /// Returns a clean child [`TdsClient`] to the 10-session cache, keeping its
+    /// allocations intact for the next checkout.
+    fn checkin_client(&self, mut client: Box<TdsClient>) {
+        client.prepare_for_mars_cache();
+        if matches!(
+            *self.lifecycle.lock(),
+            ConnectionLifecycleState::Live { .. }
+        ) {
+            let rejected = self
+                .session_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_clean_client(client);
+            drop(rejected);
+        }
+    }
+
+    /// Builds or reuses an internal [`TdsClient`] backed by a checked-out SMP
+    /// session and sharing `self` (`Arc<MarsConnection>`), for the request
+    /// admitted with `request`.
     pub(crate) fn build_session_client(
         self: &Arc<Self>,
         request: Option<RequestInterval>,
     ) -> TdsResult<Box<TdsClient>> {
-        let transport = self.checkout_session()?;
+        let transport = match self.checkout_cached_or_open()? {
+            CachedMarsSession::Client(mut client) => {
+                let current_login = self
+                    .negotiated_template
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .client_connection_id;
+                if client.negotiated_settings.client_connection_id != current_login {
+                    // Preserve the clean SMP session even if login settings changed.
+                    let tmpl = self
+                        .negotiated_template
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    client.negotiated_settings = Self::clone_negotiated_settings(&tmpl);
+                    client.set_mars_synced_env_version(None);
+                }
+                self.sync_env_into_client(&mut client);
+                client.reattach_cached_mars_client(
+                    Arc::clone(self),
+                    self.current_transaction_descriptor(),
+                    request,
+                );
+                return Ok(client);
+            }
+            CachedMarsSession::Transport(net) => net,
+        };
         let spare = self
             .spare_settings
             .lock()
@@ -1389,7 +1500,7 @@ impl MarsConnection {
                 _ => Self::clone_negotiated_settings(&tmpl),
             }
         };
-        self.sync_env_into_settings(&mut ns);
+        let synced_version = self.sync_env_into_settings(&mut ns);
 
         let mut exec = ExecutionContext::new();
         exec.set_transaction_descriptor(self.current_transaction_descriptor());
@@ -1400,6 +1511,7 @@ impl MarsConnection {
             exec,
             Arc::clone(self),
         ));
+        client.set_mars_synced_env_version(Some(synced_version));
         client.bind_mars_request(request);
         Ok(client)
     }
@@ -1869,18 +1981,17 @@ impl MarsConnection {
         let interrupted = client.mars_operation_interrupted();
         let streamed = client.has_active_streamed_write();
         let open_batch = client.has_open_batch();
+        let settlement = client.smp_settlement();
         if !interrupted
             && !streamed
             && !open_batch
             && matches!(
-                client.smp_settlement(),
+                settlement,
                 SmpSettlement::Clean | SmpSettlement::Tail | SmpSettlement::Ended
             )
         {
             client.commit_mars_batch_env_if_dirty();
-            if let Some(net) = client.take_network_transport_for_mars_cache() {
-                self.settle_session(net, token, guard);
-            }
+            self.checkin_clean_client_or_settle(client, settlement, token, guard);
             return;
         }
         client.abort_mars_batch_env_if_dirty();
@@ -1905,6 +2016,29 @@ impl MarsConnection {
             if let Some(token) = token.or_else(|| self.cleanup_admission()) {
                 self.handoff_dirty_drop(client, token, guard);
             }
+            return;
+        }
+        if let Some(net) = client.take_network_transport_for_mars_cache() {
+            self.settle_session(net, token, guard);
+        }
+    }
+
+    /// Fast-paths a clean child [`TdsClient`] directly into [`MarsSessionCache`]
+    /// without destroying and rebuilding the client; falls back to
+    /// [`Self::settle_session`] for any non-clean or non-cacheable session.
+    fn checkin_clean_client_or_settle(
+        self: &Arc<Self>,
+        mut client: Box<TdsClient>,
+        settlement: SmpSettlement,
+        token: Option<ActiveRequestToken>,
+        guard: Option<ResetCarrierGuard>,
+    ) {
+        if settlement == SmpSettlement::Clean && client.can_cache_mars_client() {
+            // Drop the carrier guard first so an unacknowledged dispatched reset
+            // retires the connection before deciding whether to cache.
+            drop(guard);
+            self.checkin_client(client);
+            drop(token);
             return;
         }
         if let Some(net) = client.take_network_transport_for_mars_cache() {
@@ -2248,11 +2382,22 @@ impl MarsConnection {
         deadline: Option<tokio::time::Instant>,
         cancel: Option<&CancelHandle>,
     ) -> TdsResult<OwnedRwLockWriteGuard<()>> {
+        const WHAT: &str = "waiting for other MARS requests to finish sending";
+        if cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
+            return Err(Error::OperationCancelledError(format!(
+                "Request cancelled while {WHAT}"
+            )));
+        }
+        if deadline.is_none_or(|at| tokio::time::Instant::now() < at)
+            && let Ok(guard) = Arc::clone(&self.txn_barrier).try_write_owned()
+        {
+            return Ok(guard);
+        }
         bounded_wait(
             Arc::clone(&self.txn_barrier).write_owned(),
             deadline,
             cancel,
-            "waiting for other MARS requests to finish sending",
+            WHAT,
         )
         .await
     }
@@ -2263,6 +2408,9 @@ impl MarsConnection {
         deadline: Option<tokio::time::Instant>,
         cancel: Option<&CancelHandle>,
     ) -> TdsResult<()> {
+        if self.settlements.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
         loop {
             let settled = self.settled_notify.notified();
             tokio::pin!(settled);
@@ -2311,11 +2459,22 @@ impl MarsConnection {
         deadline: Option<tokio::time::Instant>,
         cancel: Option<&CancelHandle>,
     ) -> TdsResult<OwnedRwLockReadGuard<()>> {
+        const WHAT: &str = "waiting for a MARS transaction request to finish";
+        if cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
+            return Err(Error::OperationCancelledError(format!(
+                "Request cancelled while {WHAT}"
+            )));
+        }
+        if deadline.is_none_or(|at| tokio::time::Instant::now() < at)
+            && let Ok(guard) = Arc::clone(&self.txn_barrier).try_read_owned()
+        {
+            return Ok(guard);
+        }
         bounded_wait(
             Arc::clone(&self.txn_barrier).read_owned(),
             deadline,
             cancel,
-            "waiting for a MARS transaction request to finish",
+            WHAT,
         )
         .await
     }
@@ -2395,15 +2554,37 @@ impl MarsConnection {
     }
 
     /// Copies the five connection-default environment fields into `ns`, reusing
-    /// its string buffers.
-    pub(crate) fn sync_env_into_settings(&self, ns: &mut NegotiatedSettings) {
+    /// its string buffers, and returns the `database_change_count` synced.
+    pub(crate) fn sync_env_into_settings(&self, ns: &mut NegotiatedSettings) -> u64 {
         self.with_env(|env| {
             ns.database.clone_from(&env.database);
             ns.language.clone_from(&env.language);
             ns.char_set.clone_from(&env.char_set);
             ns.database_collation = env.database_collation;
             ns.database_change_count = env.database_change_count;
+            env.database_change_count
+        })
+    }
+
+    /// Copies the five connection-default environment fields into `client` only
+    /// when `SharedEnvState` has advanced since the client's last sync.
+    fn sync_env_into_client(&self, client: &mut TdsClient) {
+        let synced = client.mars_synced_env_version();
+        let updated = self.with_env(|env| {
+            if synced == Some(env.database_change_count) {
+                return None;
+            }
+            let ns = &mut client.negotiated_settings;
+            ns.database.clone_from(&env.database);
+            ns.language.clone_from(&env.language);
+            ns.char_set.clone_from(&env.char_set);
+            ns.database_collation = env.database_collation;
+            ns.database_change_count = env.database_change_count;
+            Some(env.database_change_count)
         });
+        if let Some(version) = updated {
+            client.set_mars_synced_env_version(Some(version));
+        }
     }
 
     pub(crate) fn template(&self) -> SmpTransportTemplate {
@@ -2819,18 +3000,23 @@ impl MarsConnection {
                 // final DONE can still be followed by the packet that ends its
                 // message: settled like a request's, the session keeps its
                 // admission until that packet is read, then is cached again.
-                if matches!(res, Ok(()) | Err(Error::SqlServerError { .. }))
-                    && let Some(net) = client.take_network_transport_for_mars_cache()
-                {
-                    self.settle_session(net, token.take(), None);
+                if matches!(res, Ok(()) | Err(Error::SqlServerError { .. })) {
+                    let settlement = client.smp_settlement();
+                    self.checkin_clean_client_or_settle(
+                        client,
+                        settlement,
+                        token.take(),
+                        reset_guard.take(),
+                    );
+                } else {
+                    // A session the error left with a request that may still run retires
+                    // the connection when it is dropped, which must happen while the
+                    // admission still counts it: released first, a failure published
+                    // meanwhile could find the connection idle and recover it.
+                    drop(client);
+                    drop(reset_guard);
+                    drop(token);
                 }
-                // A session the error left with a request that may still run retires
-                // the connection when it is dropped, which must happen while the
-                // admission still counts it: released first, a failure published
-                // meanwhile could find the connection idle and recover it.
-                drop(client);
-                drop(reset_guard);
-                drop(token);
                 res.map(|()| true)
             }
             .await;
@@ -2948,7 +3134,7 @@ impl MarsHandle {
                     // Admitted alone, this lease would have to resync first, or
                     // first read what arrived since the last streamed response.
                     if *active_requests == 0
-                        && (self.mars.env_awaits_resync() || self.mars.mux_catching_up().is_some())
+                        && (self.mars.env_awaits_resync() || self.mars.is_mux_catching_up())
                     {
                         return Ok(None);
                     }
@@ -3001,13 +3187,10 @@ impl MarsHandle {
     }
 
     fn lease(&self, admitted: AdmittedMarsOp) -> TdsResult<MarsSessionLease> {
-        let client = self.mars.build_admitted_client(&admitted)?;
+        let mut client = self.mars.build_admitted_client(&admitted)?;
+        client.install_mars_lease(admitted.token, admitted.reset_guard, admitted.generation);
         Ok(MarsSessionLease {
-            mars: Arc::clone(&self.mars),
             client: Some(client),
-            active_token: Some(admitted.token),
-            reset_guard: admitted.reset_guard,
-            checkout_generation: admitted.generation,
         })
     }
 
@@ -3042,18 +3225,16 @@ impl MarsHandle {
 /// [`TdsRequest`].
 #[derive(Debug)]
 pub struct MarsSessionLease {
-    mars: Arc<MarsConnection>,
     client: Option<Box<TdsClient>>,
-    active_token: Option<ActiveRequestToken>,
-    reset_guard: Option<ResetCarrierGuard>,
-    checkout_generation: u64,
 }
 
 impl MarsSessionLease {
     /// Synchronizes post-token reset acknowledgement and batch-local env changes.
     pub fn sync_post_token_state(&mut self) {
         if let Some(client) = self.client.as_deref_mut() {
-            settle_carrier_guard(client, &mut self.reset_guard);
+            let mut guard = client.take_mars_lease_reset_guard();
+            settle_carrier_guard(client, &mut guard);
+            client.put_mars_lease_reset_guard(guard);
         }
     }
 
@@ -3061,7 +3242,9 @@ impl MarsSessionLease {
     /// own physical MARS connection. It says nothing about whether a consumer
     /// has since replaced that connection; use [`Self::is_from`] for that.
     pub fn is_generation_current(&self) -> bool {
-        self.mars.current_generation() == self.checkout_generation
+        self.client
+            .as_deref()
+            .is_some_and(TdsClient::mars_lease_is_generation_current)
     }
 
     /// Returns `true` if this lease was issued by the physical connection
@@ -3069,7 +3252,9 @@ impl MarsSessionLease {
     /// own lock must check this before adopting the lease, since the connection
     /// it waited on may have been replaced meanwhile.
     pub fn is_from(&self, handle: &MarsHandle) -> bool {
-        Arc::ptr_eq(&self.mars, &handle.mars)
+        self.client
+            .as_deref()
+            .is_some_and(|client| client.mars_lease_is_from(&handle.mars))
     }
 
     /// Cleanly releases this session, returning its `[MC-SMP]` transport to the
@@ -3104,12 +3289,10 @@ impl std::ops::DerefMut for MarsSessionLease {
 
 impl Drop for MarsSessionLease {
     fn drop(&mut self) {
-        if let Some(client) = self.client.take() {
-            self.mars.settle_dropped_session(
-                client,
-                self.active_token.take(),
-                self.reset_guard.take(),
-            );
+        if let Some(mut client) = self.client.take()
+            && let Some((mars, token, guard)) = client.take_mars_lease_parts()
+        {
+            mars.settle_dropped_session(client, token, guard);
         }
     }
 }
@@ -3224,26 +3407,30 @@ impl TdsRequest {
     /// the 10-session cache, through the packets still framing that response's
     /// final DONE if any.
     fn release_session_if_clean(&mut self) {
-        let finished = self.inner.as_ref().is_some_and(|c| {
-            !c.mars_operation_interrupted()
-                && !c.has_open_batch()
-                && !c.has_active_streamed_write()
-                && matches!(
-                    c.smp_settlement(),
-                    SmpSettlement::Clean | SmpSettlement::Tail | SmpSettlement::Ended
-                )
-        });
-        if !finished {
+        let Some(settlement) = self.inner.as_ref().and_then(|c| {
+            if c.mars_operation_interrupted() || c.has_open_batch() || c.has_active_streamed_write()
+            {
+                return None;
+            }
+            let settlement = c.smp_settlement();
+            matches!(
+                settlement,
+                SmpSettlement::Clean | SmpSettlement::Tail | SmpSettlement::Ended
+            )
+            .then_some(settlement)
+        }) else {
             return;
-        }
+        };
         self.settle_reset_guard();
         if let Some(mut client) = self.inner.take() {
             client.commit_mars_batch_env_if_dirty();
             self.outputs = RequestOutputs::take_from(&mut client);
-            if let Some(net) = client.take_network_transport_for_mars_cache() {
-                self.mars
-                    .settle_session(net, self.active_token.take(), self.reset_guard.take());
-            }
+            self.mars.checkin_clean_client_or_settle(
+                client,
+                settlement,
+                self.active_token.take(),
+                self.reset_guard.take(),
+            );
         }
         self.reset_guard = None;
         self.active_token = None;
@@ -4293,7 +4480,7 @@ mod tests {
         for _ in 0..2 {
             let carrier = handle.try_acquire_session_now().unwrap().expect("admitted");
             assert_eq!(
-                carrier.reset_guard.as_ref().map(ResetCarrierGuard::mode),
+                carrier.mars_lease_reset_mode(),
                 Some(ResetConnectionMode::ResetSkipTran)
             );
             assert!(handle.try_acquire_session_now().unwrap().is_none());
@@ -5336,5 +5523,138 @@ mod tests {
         })
         .await
         .expect("the physical stream is aborted");
+    }
+
+    /// Clean `MarsSessionLease` checkouts reuse the cached `Box<TdsClient>`
+    /// allocation, reset per-command state, re-sync environment and transaction
+    /// state on change, and hold no `Arc<MarsConnection>` cycle while cached.
+    #[tokio::test]
+    async fn clean_mars_lease_reuses_client_resets_state_and_avoids_arc_cycle() {
+        assert_eq!(size_of::<MarsSessionLease>(), size_of::<usize>());
+
+        let (client_stream, _server_stream) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(mux, test_template(), &ns, RecoveryContext::new());
+        let weak_mars = Arc::downgrade(&mars);
+        let handle = MarsHandle::new(Arc::clone(&mars));
+
+        let first_ptr = {
+            let mut lease = handle.try_acquire_session_now().unwrap().unwrap();
+            let ptr = std::ptr::from_ref::<TdsClient>(&lease);
+            lease.execution_context.set_transaction_descriptor(99);
+            lease.negotiated_settings.language = "fr_FR".to_string();
+            lease.set_mars_synced_env_version(None);
+            lease.last_return_status = crate::connection::tds_client::ReturnStatus::Received(7);
+            lease.current_result_set_has_been_read_till_end = true;
+            lease.release();
+            ptr
+        };
+
+        assert_eq!(mars.cached_session_count(), 1);
+        // Only `mars` and `handle` hold strong refs; the cached client does not.
+        assert_eq!(Arc::strong_count(&mars), 2);
+
+        let mut batch = create_test_negotiated_settings_internal();
+        batch.database = "db_after_reuse".to_string();
+        mars.begin_batch_env_mutation();
+        mars.commit_batch_env(
+            None,
+            EnvFields {
+                database: true,
+                ..EnvFields::default()
+            },
+            &batch,
+        );
+        mars.txn_state.lock().unwrap().descriptor = 42;
+
+        {
+            let lease = handle.try_acquire_session_now().unwrap().unwrap();
+            assert_eq!(std::ptr::from_ref::<TdsClient>(&lease), first_ptr);
+            assert_eq!(
+                lease.last_return_status,
+                crate::connection::tds_client::ReturnStatus::NotReceived
+            );
+            assert!(!lease.current_result_set_has_been_read_till_end);
+            assert_eq!(lease.execution_context.get_transaction_descriptor(), 42);
+            assert_eq!(lease.negotiated_settings.database, "db_after_reuse");
+            assert_eq!(lease.negotiated_settings.language, ns.language);
+            assert_eq!(lease.last_rows_affected(), -1);
+            lease.release();
+        }
+
+        // Changing login settings keeps the cached SMP session and refreshes settings.
+        let new_login = uuid::Uuid::new_v4();
+        mars.negotiated_template
+            .lock()
+            .unwrap()
+            .client_connection_id = new_login;
+        {
+            let lease = handle.try_acquire_session_now().unwrap().unwrap();
+            assert_eq!(std::ptr::from_ref::<TdsClient>(&lease), first_ptr);
+            assert_eq!(lease.negotiated_settings.client_connection_id, new_login);
+            assert_eq!(lease.negotiated_settings.database, "db_after_reuse");
+            lease.release();
+        }
+
+        drop(handle);
+        drop(mars);
+        assert!(
+            weak_mars.upgrade().is_none(),
+            "cached TdsClient must not keep MarsConnection alive via an Arc cycle"
+        );
+    }
+
+    /// The uncontended fast path on `read_txn_barrier` and `lock_txn_barrier`
+    /// still honors pre-cancelled handles and blocks behind an opposing guard.
+    #[tokio::test]
+    async fn txn_barrier_fast_path_respects_cancel_and_contention() {
+        let (client_stream, _server_stream) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            mux,
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+
+        let cancelled = CancelHandle::new();
+        cancelled.cancel();
+        assert!(matches!(
+            mars.read_txn_barrier(None, Some(&cancelled)).await,
+            Err(Error::OperationCancelledError(_))
+        ));
+        assert!(matches!(
+            mars.lock_txn_barrier(None, Some(&cancelled)).await,
+            Err(Error::OperationCancelledError(_))
+        ));
+
+        let future = tokio::time::Instant::now() + Duration::from_secs(30);
+        let write = mars.lock_txn_barrier(Some(future), None).await.unwrap();
+        let mars_reader = Arc::clone(&mars);
+        let reader = tokio::spawn(async move { mars_reader.read_txn_barrier(None, None).await });
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!reader.is_finished(), "reader must wait behind write guard");
+        drop(write);
+        let read = tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        let mars_writer = Arc::clone(&mars);
+        let writer = tokio::spawn(async move { mars_writer.lock_txn_barrier(None, None).await });
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!writer.is_finished(), "writer must wait behind read guard");
+        drop(read);
+        let _write = tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

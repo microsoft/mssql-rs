@@ -735,6 +735,14 @@ struct MarsClientState {
     /// Time this session client's command already spent being admitted, charged
     /// to the command's budget by the next `check_connection`.
     admission_elapsed: Duration,
+    /// `SharedEnvState::database_change_count` last synced into `negotiated_settings`,
+    /// cleared whenever a batch mutates local env fields so stale values are re-synced.
+    synced_env_version: Option<u64>,
+    /// Bookkeeping for a [`MarsSessionLease`] owning this child client, stored
+    /// here so `MarsSessionLease` stays pointer-sized without double-boxing.
+    lease_token: Option<ActiveRequestToken>,
+    lease_reset_guard: Option<ResetCarrierGuard>,
+    lease_checkout_generation: u64,
 }
 
 impl MarsClientState {
@@ -753,6 +761,10 @@ impl MarsClientState {
             session_hold: Some(Arc::new(std::sync::atomic::AtomicBool::new(false))),
             internal_txn_owner: std::sync::Weak::new(),
             admission_elapsed: Duration::ZERO,
+            synced_env_version: None,
+            lease_token: None,
+            lease_reset_guard: None,
+            lease_checkout_generation: 0,
         }
     }
 
@@ -771,7 +783,30 @@ impl MarsClientState {
             session_hold: None,
             internal_txn_owner: std::sync::Weak::new(),
             admission_elapsed: Duration::ZERO,
+            synced_env_version: None,
+            lease_token: None,
+            lease_reset_guard: None,
+            lease_checkout_generation: 0,
         }
+    }
+
+    fn reset_for_reuse(&mut self) {
+        debug_assert!(self.is_child_session);
+        self.primary_token = None;
+        self.primary_reset_guard = None;
+        self.reset_acked = false;
+        self.reset_withdrawn = false;
+        self.txn_envchange_applied = false;
+        self.operation_in_flight = false;
+        self.batch_env = EnvFields::default();
+        self.request_interval = None;
+        self.in_tm_request = false;
+        self.session_hold = None;
+        self.internal_txn_owner = std::sync::Weak::new();
+        self.admission_elapsed = Duration::ZERO;
+        self.lease_token = None;
+        self.lease_reset_guard = None;
+        self.lease_checkout_generation = 0;
     }
 }
 
@@ -1708,19 +1743,22 @@ impl TdsClient {
             return Ok(None);
         };
         mars.check_internal_transaction(self.internal_txn_owner())?;
-        let started = tokio::time::Instant::now();
-        let budget_deadline = send_timeout
-            .and_then(NonZeroU32::new)
-            .map(|seconds| started + Duration::from_secs(u64::from(seconds.get())));
+        let started_and_budget = send_timeout.and_then(NonZeroU32::new).map(|seconds| {
+            let started = tokio::time::Instant::now();
+            (
+                started,
+                started + Duration::from_secs(u64::from(seconds.get())),
+            )
+        });
         let wait_deadline = match (
-            budget_deadline,
+            started_and_budget.map(|(_, budget)| budget),
             deadline.map(tokio::time::Instant::from_std),
         ) {
             (Some(budget), Some(deadline)) => Some(budget.min(deadline)),
             (budget, deadline) => budget.or(deadline),
         };
         let guard = mars.read_txn_barrier(wait_deadline, cancel).await?;
-        if budget_deadline.is_some() {
+        if let Some((started, _)) = started_and_budget {
             *send_timeout = Self::deduct_timeout(*send_timeout, started.elapsed())
                 .into_timeout()?
                 .seconds();
@@ -1819,6 +1857,281 @@ impl TdsClient {
             AnyTransport::network(NetworkTransport::from_smp_template_parked(&template));
         let taken = std::mem::replace(&mut self.transport, placeholder);
         taken.into_network()
+    }
+
+    pub(crate) fn take_network_transport_with_template(
+        &mut self,
+        template: &crate::connection::transport::network_transport::SmpTransportTemplate,
+    ) -> Option<NetworkTransport> {
+        let placeholder =
+            AnyTransport::network(NetworkTransport::from_smp_template_parked(template));
+        let taken = std::mem::replace(&mut self.transport, placeholder);
+        taken.into_network()
+    }
+
+    pub(crate) fn can_cache_mars_client(&self) -> bool {
+        let is_child = self
+            .mars_state
+            .as_ref()
+            .is_some_and(|state| state.is_child_session);
+        if !is_child {
+            return false;
+        }
+        #[cfg(feature = "test-util")]
+        if self.reset_ack_filter.is_some() {
+            return false;
+        }
+        self.transport
+            .as_network()
+            .is_some_and(|net| !net.has_unapplied_attention_settlement())
+    }
+
+    /// Resets per-command state and breaks the `Arc<MarsConnection>` back-link
+    /// so this child `TdsClient` can sit idle in `MarsSessionCache` without a
+    /// reference cycle or leaking prior query state across requests.
+    pub(crate) fn prepare_for_mars_cache(&mut self) {
+        fn clear_vec_capped<T>(v: &mut Vec<T>) {
+            v.clear();
+            if v.capacity() > 16 {
+                v.shrink_to(0);
+            }
+        }
+        fn clear_map_capped<K, V>(m: &mut HashMap<K, V>) {
+            if m.capacity() > 16 {
+                *m = HashMap::new();
+            } else {
+                m.clear();
+            }
+        }
+        static EMPTY_METADATA: std::sync::OnceLock<Arc<ColMetadataToken>> =
+            std::sync::OnceLock::new();
+
+        // Exhaustive destructuring ensures any field added to `TdsClient` must
+        // be explicitly reset or justified for reuse.
+        let Self {
+            transport,
+            negotiated_settings: _,
+            execution_context,
+            recovery_context: _,
+            mars,
+            mars_state,
+            reset_state,
+            current_metadata,
+            current_data_classification,
+            current_decryptor,
+            buffered_row_support,
+            count_map,
+            requests_admitted,
+            last_transaction_request_began,
+            last_rows_affected,
+            dml_result_counts,
+            prepared_batch,
+            batch_error_mode,
+            statement_error_completion_pending,
+            failed_statement_done_pending,
+            row_set_errors,
+            row_set_error_tokens,
+            row_set_error_bytes,
+            last_result_row_count,
+            return_values,
+            info_messages,
+            next_diagnostic_ordinal,
+            code_page_conversion_loss,
+            prepared_param_encryption,
+            query_metadata_cache,
+            describe_round_trips,
+            output_param_ceks,
+            output_names_by_ordinal,
+            last_return_status,
+            current_result_set_has_been_read_till_end,
+            current_result_ended_with_done_in_proc,
+            current_command_ce_setting,
+            pending_capture,
+            pending_prepared_param_encryption,
+            next_statement_id,
+            prepared_handles,
+            remaining_request_timeout,
+            cancel_handle,
+            interrupted_read_settled,
+            discarding_response,
+            empty_metadata,
+            active_row_read_state,
+            spare_row_pause,
+            spare_plp_pause,
+            row_already_positioned,
+            parked_token,
+            #[cfg(test)]
+            reconnect_elapsed_for_test,
+            streamed_write_state,
+            #[cfg(feature = "test-util")]
+            reset_ack_filter,
+        } = self;
+
+        *mars = None;
+        if let Some(net) = transport.as_network_mut() {
+            net.release_smp_recv_arena();
+        }
+        execution_context.reset_for_mars_reuse();
+        if let Some(state) = mars_state.as_mut() {
+            state.reset_for_reuse();
+        }
+        *reset_state = ResetAckState::Idle;
+        *current_metadata = None;
+        *current_data_classification = None;
+        *current_decryptor = None;
+        *buffered_row_support = None;
+        clear_map_capped(count_map);
+        *requests_admitted = 0;
+        *last_transaction_request_began = false;
+        *last_rows_affected = -1;
+        clear_vec_capped(dml_result_counts);
+        *prepared_batch = None;
+        *batch_error_mode = BatchErrorMode::Abort;
+        *statement_error_completion_pending = false;
+        *failed_statement_done_pending = false;
+        clear_vec_capped(row_set_errors);
+        *row_set_error_tokens = 0;
+        *row_set_error_bytes = 0;
+        *last_result_row_count = None;
+        clear_vec_capped(return_values);
+        clear_vec_capped(info_messages);
+        *next_diagnostic_ordinal = 0;
+        *code_page_conversion_loss = false;
+        clear_map_capped(prepared_param_encryption);
+        query_metadata_cache.clear();
+        *describe_round_trips = 0;
+        clear_map_capped(output_param_ceks);
+        clear_vec_capped(output_names_by_ordinal);
+        *last_return_status = ReturnStatus::NotReceived;
+        *current_result_set_has_been_read_till_end = false;
+        *current_result_ended_with_done_in_proc = false;
+        *current_command_ce_setting =
+            crate::connection::client_context::ExecutionColumnEncryptionSetting::default();
+        *pending_capture = None;
+        *pending_prepared_param_encryption = None;
+        *next_statement_id = 0;
+        clear_map_capped(prepared_handles);
+        *remaining_request_timeout = None;
+        *cancel_handle = None;
+        *interrupted_read_settled = false;
+        *discarding_response = false;
+        debug_assert!(empty_metadata.is_empty());
+        *active_row_read_state = ActiveRowReadState::Idle;
+        // Retain the `Box<RowPauseState>` allocation while releasing the prior
+        // query's column metadata and any CEK table it referenced.
+        if let Some(spare) = spare_row_pause.as_mut() {
+            let empty =
+                Arc::clone(EMPTY_METADATA.get_or_init(|| Arc::new(ColMetadataToken::default())));
+            spare.next_column_index = 0;
+            spare.metadata = empty;
+            spare.nbc_null_bitmap = None;
+            spare.decryptor = None;
+        }
+        *spare_plp_pause = None;
+        *row_already_positioned = false;
+        *parked_token = None;
+        #[cfg(test)]
+        {
+            *reconnect_elapsed_for_test = None;
+        }
+        *streamed_write_state = StreamedWriteState::Idle;
+        #[cfg(feature = "test-util")]
+        {
+            *reset_ack_filter = None;
+        }
+    }
+
+    pub(crate) fn reattach_cached_mars_client(
+        &mut self,
+        mars: Arc<MarsConnection>,
+        txn_descriptor: u64,
+        request: Option<RequestInterval>,
+    ) {
+        self.mars = Some(mars);
+        self.execution_context
+            .set_transaction_descriptor(txn_descriptor);
+        if let Some(state) = self.mars_state.as_mut() {
+            state.request_interval = request;
+        }
+    }
+
+    pub(crate) fn mars_synced_env_version(&self) -> Option<u64> {
+        self.mars_state
+            .as_ref()
+            .and_then(|state| state.synced_env_version)
+    }
+
+    pub(crate) fn set_mars_synced_env_version(&mut self, version: Option<u64>) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.synced_env_version = version;
+        }
+    }
+
+    pub(crate) fn install_mars_lease(
+        &mut self,
+        token: ActiveRequestToken,
+        reset_guard: Option<ResetCarrierGuard>,
+        checkout_generation: u64,
+    ) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.lease_token = Some(token);
+            state.lease_reset_guard = reset_guard;
+            state.lease_checkout_generation = checkout_generation;
+        }
+    }
+
+    pub(crate) fn take_mars_lease_parts(
+        &mut self,
+    ) -> Option<(
+        Arc<MarsConnection>,
+        Option<ActiveRequestToken>,
+        Option<ResetCarrierGuard>,
+    )> {
+        let mars = Arc::clone(self.mars.as_ref()?);
+        let (token, guard) = match self.mars_state.as_mut() {
+            Some(state) => (state.lease_token.take(), state.lease_reset_guard.take()),
+            None => (None, None),
+        };
+        Some((mars, token, guard))
+    }
+
+    pub(crate) fn take_mars_lease_reset_guard(&mut self) -> Option<ResetCarrierGuard> {
+        self.mars_state
+            .as_mut()
+            .and_then(|state| state.lease_reset_guard.take())
+    }
+
+    pub(crate) fn put_mars_lease_reset_guard(&mut self, guard: Option<ResetCarrierGuard>) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.lease_reset_guard = guard;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mars_lease_reset_mode(&self) -> Option<ResetConnectionMode> {
+        self.mars_state.as_ref().and_then(|state| {
+            state
+                .lease_reset_guard
+                .as_ref()
+                .map(ResetCarrierGuard::mode)
+        })
+    }
+
+    pub(crate) fn mars_lease_is_generation_current(&self) -> bool {
+        let Some(mars) = self.mars.as_ref() else {
+            return false;
+        };
+        let checkout = self
+            .mars_state
+            .as_ref()
+            .map_or(0, |state| state.lease_checkout_generation);
+        mars.current_generation() == checkout
+    }
+
+    pub(crate) fn mars_lease_is_from(&self, expected: &Arc<MarsConnection>) -> bool {
+        self.mars
+            .as_ref()
+            .is_some_and(|mars| Arc::ptr_eq(mars, expected))
     }
 
     pub(crate) fn has_active_streamed_write(&self) -> bool {
@@ -2038,6 +2351,7 @@ impl TdsClient {
                         mars.begin_batch_env_mutation();
                     }
                     state.batch_env.mark(env_change.sub_type);
+                    state.synced_env_version = None;
                 }
                 Ok(())
             }
@@ -2215,6 +2529,7 @@ impl TdsClient {
         if let Some(state) = self.mars_state.as_mut() {
             state.reset_acked = true;
             state.batch_env = EnvFields::default();
+            state.synced_env_version = None;
         }
         if let Some(mars) = &self.mars {
             mars.on_reset_connection_ack();
