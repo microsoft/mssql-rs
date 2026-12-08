@@ -253,3 +253,101 @@ MARS connections have full parity with existing in-process connection pooling, k
 | **Slice 9** | `mssql-js`: `JsClientContext.mars_enabled`, NAPI `MarsRequest` + `Connection.create_request(&self)` + close revocation, TypeScript `SqlJsConnection.createRequest()` / `SqlJsRequest`. | Slice 5 | `yarn build && yarn buildapi && yarn test && yarn lint && yarn format:check` |
 | **Slice 10** | Hardening: `audit-test-honesty`, `variant-hunting`, finalize `docs/mars-design.md`, `docs/mars-test-plan.md` (100% matrix verified), `docs/protocols/spec-ambiguities.md`, consumer READMEs, full validation matrix. | Slices 6–9 | `.\scripts\bfmt.ps1`, `.\scripts\bclippy.ps1`, `cargo btest`, all consumer suites |
 
+---
+
+## 8. Pipeline Changes and Justification
+
+The pipeline changes answer three separate questions: does existing behavior still
+work with MARS off, does MARS correctly support overlapping requests, and how much
+does enabling MARS cost? A smoke run answers the second question for a small set
+of workloads; it is not a performance-regression verdict.
+
+### Correctness and Fuzz Coverage
+
+| Change | Why it is needed | Where it runs |
+| --- | --- | --- |
+| Include `mssql-mock-tds` in explicitly selected nextest archives, test runs, and coverage reports. | The mock implements MARS and is part of the test oracle. Its tests must run even where CI selects packages rather than the whole workspace. | [Native builds](../.pipeline/templates/build-template.yml), [container builds](../.pipeline/scripts/containerized-build.sh) and [tests](../.pipeline/scripts/containerized-test.sh), and [Alpine archives](../scripts/dockerentry/alpine-build.sh). |
+| Run Microsoft.Data.SqlClient against the mock's ordinary, typed, error, and MARS responses. | An independent client can catch encoding mistakes that this repository's client and mock might otherwise share. This is interoperability evidence, not a SQL Server performance measurement. | [Linux x64 PR validation](../.pipeline/templates/build-template-container.yml), using a [separate script](../.pipeline/scripts/containerized-sqlclient-reference.sh) and nextest/JUnit profile. Requires .NET 10 and NuGet access; not enabled on ARM64. |
+| Replay committed MARS fuzz seeds during Linux PR builds. | Catch known session-interleaving, connection-keyword, and statement-lifecycle failures without a full mutation campaign. Compiling replay binaries still adds PR cost. Missing selected tests fail instead of silently passing. | The container/native build templates; the full timed fuzz campaign remains separate. |
+| Add `fuzz_mars_sessions`, `fuzz_mars_keyword`, and `fuzz_mars_statements`, each with a 300-second budget. | Explore combinations beyond the retained regression cases. Preserve committed seeds separately from the writable generated corpus. | [Periodic fuzz validation](../.pipeline/templates/validation-stages.yml) through the [shared fuzz template](../.pipeline/templates/fuzz-template.yml). |
+| Stop ignoring fork-mode crashes; propagate fuzz failures and fail when crash artifacts exist. | A successful pipeline must not hide a discovered crash. This changes existing targets as well as the new MARS targets. | Every consumer of the shared fuzz template. Timeout/OOM failures can fail a run without matching the existing `crash-*` artifact filter. |
+
+The three new fuzz invocations budget 15 agent-minutes of mutation work per run,
+before compilation/setup. The additional TDS-target job grows from 35 to 40
+minutes of prescribed fuzzing, and the ODBC-target job from 35 to 45. Parallel
+jobs mean this is not necessarily 15 extra minutes of elapsed pipeline time.
+
+### Performance Measurements and Gates
+
+| Change | Justification | What a successful run means |
+| --- | --- | --- |
+| Keep the [PR Criterion comparison](../.pipeline/benchmark-pipeline.yml) explicitly MARS-off, require SQL Server, clear old Criterion samples, and validate workload IDs/raw samples after `critcmp`. | Preserve the non-MARS baseline and reject empty, stale, or mismatched evidence. Clearing `target/criterion` does not discard the rest of the compiled build cache. | Both sides produced valid comparable data. This job does **not** reject a timing slowdown; its added native MARS smoke run is also not a timing gate. |
+| Add a [Linux Rust/Python/JS binding job](../.pipeline/templates/mars-binding-benchmarks.yml) with ordinary OFF/ON pairs and overlapping requests over a shared SQL-auth TCP endpoint. | Exercise consumer paths, not only the core driver. PRs use short smoke workloads; manual/weekly runs use full measurements with reversed pair order. PRs additionally run ODBC latency/overlap smoke. | The workloads and evidence checks passed. Full binding timings are **informational**, so an owner must inspect them. |
+| Retain the native historical OFF gate and add full same-candidate ON/OFF measurements in [both lab runners](../mssql-tds-bench/perf-lab/). | Historical comparison detects regressions affecting both modes; ON/OFF comparison isolates the added cost of MARS. Neither comparison replaces the other. | The [native gate](../mssql-tds-bench/src/bin/native-perf.rs) defaults to strictly more than 5% overhead, confirmed by at least three of four repeat pairs. The screening sample does not vote. ON-only overlap is reported separately. |
+| Add adjacent ODBC OFF/ON pairs, extending undecided scenarios from four to eight to twelve pairs. Require both historical and MARS result sets in the Linux/Windows pipeline gate. | Control ordering effects, bound measurement work, and reject partial or mislabeled results instead of publishing an incomplete pass. | The [ODBC policy](../mssql-odbc-bench/perf-lab/mars-gate-policy.md) passes both comparisons. Its twelve-pair median fallback is explicitly a heuristic, not a confidence-backed verdict. |
+| Record allocation/work counters, revision, fixture, mode, run identity, raw samples, and the allowance-policy hash. | Make a verdict auditable and prevent stale data or different workloads from being compared. | Required evidence is complete. A report marked `complete` can still contain a regression; allocation recording is not a separate allocation-budget gate. |
+| Make the Microsoft ODBC performance reference optional and pre-provisioned at version `18.6.2.1`. | Avoid installing/changing a system reference driver during a measurement. The historical Rust driver and MARS gates remain mandatory. | Missing, wrong-version, or failed reference measurements are reported as `not compared`; they do not fail those two gates. Monitor `reference-status.txt` rather than interpreting green as reference parity. |
+| Preserve and restore Windows benchmark-driver registrations and verify the DLL selected by each alias. | Avoid measuring an unintended installed driver or overwriting an existing registration permanently. | Registration was verified and cleanup attempted; restoration failures are warnings that need attention. |
+
+The default ODBC MARS allowance is 5%. The
+[allowance file](../mssql-odbc-bench/perf-lab/mars-gate-allowances.json) permits
+14%, 15%, or 16% for specific Windows insert workloads and 25% for streamed
+varbinary on Windows/Linux, based on the documented SQL Server CPU contribution.
+These are explicit wall-time budgets, not time subtracted from the samples.
+They do not relax the historical OFF gate, and they require performance-owner
+agreement. Live CPU measurements do not automatically increase a budget.
+
+The native labs retain their Monday YAML schedules. The binding job adds a
+Tuesday schedule, and the ODBC labs add Wednesday schedules. Azure pipeline UI
+schedules can override YAML schedules; reconcile them when deploying these
+changes. Full lab runs are separate from normal PR validation, so green PR smoke
+checks do not establish that the full performance gates passed on that revision.
+
+### Runtime Limits and Infrastructure Reliability
+
+| Change | Justification and operational cost |
+| --- | --- |
+| Raise the existing PR Criterion job limit from 30 to 60 minutes; give the new binding job 120 minutes. | Allow added build/measurement work to finish. These are failure ceilings, not runtime targets or evidence that the extra time is justified. |
+| Raise native lab limits from 120 to 600 minutes and ODBC lab limits from 180 to 360 minutes. | Bound the combined historical, OFF/ON, overlap, and confirmation workload. Monitor actual task durations and confirmation counts; a larger limit must not hide a regression. |
+| Use `workspace-%8m.profraw` for container coverage. | Merge profiles into an eight-slot pool per instrumented binary instead of creating a large profile file for every test process. |
+| Delete completed `target/llvm-cov-target` and `target/miri` builds before Alpine compilation. | Release disk space after their reports are available, without deleting `target/nextest` or all build output. |
+| Disable automatic Cargo cache cleanup in [wrapper-launched containers](../.pipeline/scripts/docker-cargo-run.sh). | Old image cache timestamps must not delete host-mounted crates needed by later `--frozen` steps. This affects other pipelines too; agent maintenance must manage cache capacity. |
+| Fail when coverage inputs were found but the merge step reported success without completing. | Prevent a success-shaped missing artifact from leaving downstream coverage reporting waiting. The existing no-input warning remains a separate case. |
+| Test the ODBC comparator with pinned NumPy/SciPy and a verified Google Benchmark checkout. | Exercise real comparator behavior and malformed-evidence cases, not only mocks. This adds dependency-fetch/setup work to Linux validation. |
+
+The storage, cache, and artifact changes are shared pipeline maintenance, not MARS
+protocol requirements. Review them with the designated pipeline maintainers.
+When evaluating runtime impact, compare the same jobs and execution modes,
+separate queueing and retries from execution, and inspect task logs before
+attributing a longer run to MARS.
+
+### Initial Runtime Evidence (2026-12-08)
+
+The initial audit inspected 317 runs across 14 directly or indirectly affected
+Azure definitions over seven days, extending sparse histories to 30 days.
+The following are execution-time medians, excluding queueing, not runtime
+targets or controlled same-source A/B measurements:
+
+| Pipeline/job | Comparison -> MARS | Observed reason |
+| --- | --- | --- |
+| PR validation, Linux build job | 45.9 -> 54.4 minutes (+18.5%; four other PR runs versus three MARS runs). | The added SqlClient step takes about 2.5 minutes. The container build grows by about 2.7 minutes, including about 90 seconds compiling retained-seed replay binaries. Binding, Miri, and other build tasks also grow. |
+| ODBC Linux lab | 41.4 -> 64.5 minutes (+55.9%; three main runs versus two MARS runs). | The added MARS phase takes 28.8-29.5 minutes; shorter historical/confirmation phases offset part of that cost. |
+| ODBC Windows lab | 52.3 -> 78.2 minutes (+49.6%; three main runs versus three MARS runs). | The added MARS phase takes 32.4-39.8 minutes, including extensions of undecided scenarios to eight/twelve pairs. |
+
+Representative evidence: [PR validation, run 197685](https://dev.azure.com/SqlClientDrivers/904996cc-6198-4d39-8540-eca72bdf0b7b/_build/results?buildId=197685),
+[ODBC Linux, run 197708](https://dev.azure.com/SqlClientDrivers/b95cf060-8083-439d-8ef1-405d5bf219d8/_build/results?buildId=197708),
+and [ODBC Windows, run 197707](https://dev.azure.com/SqlClientDrivers/b95cf060-8083-439d-8ef1-405d5bf219d8/_build/results?buildId=197707).
+The ODBC examples tested `adc536e5`, not the later `fee18ef0` head.
+These are pipeline costs, not percentages of driver/query slowdown.
+
+The macOS job of PR validation run 197734 took 100.4 minutes, against 59.0 in the
+preceding successful run and 50.6 in the next one (197776), despite unchanged
+executable code and validation YAML in the tested trees.
+Compilation, e2e execution, and retries grew; the underlying cause
+was not established. This is not evidence of a source-induced MARS regression.
+
+No MARS native-lab run or new binding/PR-benchmark run was found in the inspected
+history. Their cost remains unmeasured. The observed ODBC runs fit within the
+previous 180-minute limit, so they do not demonstrate a need for 360 minutes;
+the native 600-minute ceiling likewise still needs full-run evidence.
+
