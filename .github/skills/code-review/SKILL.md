@@ -353,6 +353,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `bindings.is_empty()`), redundant DBC/STMT locks or repeated lookahead peeks
   after `SQLFetch` already parked the next row, and unconditional writes to empty
   `DiagRecords` or unchanged atomics.
+- **Scaffolding meant for this PR only must not merge.** Read every changed file
+  under `.pipeline/` and other CI config, not only the code. Flag as blocking any
+  addition that names this PR or its branch — "temporary", "for #N", "remove before
+  merge", or conditions on `System.PullRequest.PullRequestNumber` or a source
+  branch. Such a stage is dead config on `main`. One merged a
+  `Json_Catalog_PR_Validation` stage gated on its own PR number after five reviews
+  passed over it.
 
 ## Reviewing Alongside Other Reviewers
 
