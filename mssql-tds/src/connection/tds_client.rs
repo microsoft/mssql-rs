@@ -2095,15 +2095,30 @@ impl TdsClient {
         Some((mars, token, guard))
     }
 
-    pub(crate) fn take_mars_lease_reset_guard(&mut self) -> Option<ResetCarrierGuard> {
-        self.mars_state
-            .as_mut()
-            .and_then(|state| state.lease_reset_guard.take())
+    #[inline]
+    pub(crate) fn sync_mars_lease_post_token_state(&mut self) {
+        if let Some(state) = self.mars_state.as_deref()
+            && state.lease_reset_guard.is_some()
+        {
+            self.sync_mars_lease_post_token_state_cold();
+        }
     }
 
-    pub(crate) fn put_mars_lease_reset_guard(&mut self, guard: Option<ResetCarrierGuard>) {
-        if let Some(state) = self.mars_state.as_mut() {
-            state.lease_reset_guard = guard;
+    #[cold]
+    #[inline(never)]
+    fn sync_mars_lease_post_token_state_cold(&mut self) {
+        let Some(state) = self.mars_state.as_deref_mut() else {
+            return;
+        };
+        if state.reset_withdrawn {
+            state.reset_withdrawn = false;
+            if let Some(guard) = state.lease_reset_guard.take() {
+                guard.release_withdrawn();
+            }
+        } else if state.reset_acked
+            && let Some(guard) = state.lease_reset_guard.as_mut()
+        {
+            guard.mark_acknowledged();
         }
     }
 

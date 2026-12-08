@@ -3096,10 +3096,6 @@ impl Drop for ConnectionSessionClient {
     }
 }
 
-/// Concurrent MARS request/command handle spawned from a MARS-enabled [`TdsClient`].
-///
-/// Internally leases a cached logical `[MC-SMP]` session from the connection's
-/// 10-session pool on demand and returns it cleanly when finished. Dropping a
 /// Cheaply cloneable handle to a live MARS connection, enabling low-level
 /// consumers (such as `mssql-odbc`'s `ConnectionWire`) to check out
 /// [`MarsSessionLease`] instances without holding any parent connection mutex
@@ -3230,11 +3226,10 @@ pub struct MarsSessionLease {
 
 impl MarsSessionLease {
     /// Synchronizes post-token reset acknowledgement and batch-local env changes.
+    #[inline]
     pub fn sync_post_token_state(&mut self) {
         if let Some(client) = self.client.as_deref_mut() {
-            let mut guard = client.take_mars_lease_reset_guard();
-            settle_carrier_guard(client, &mut guard);
-            client.put_mars_lease_reset_guard(guard);
+            client.sync_mars_lease_post_token_state();
         }
     }
 
@@ -3288,12 +3283,18 @@ impl std::ops::DerefMut for MarsSessionLease {
 }
 
 impl Drop for MarsSessionLease {
+    #[inline]
     fn drop(&mut self) {
-        if let Some(mut client) = self.client.take()
-            && let Some((mars, token, guard)) = client.take_mars_lease_parts()
-        {
-            mars.settle_dropped_session(client, token, guard);
+        if let Some(client) = self.client.take() {
+            drop_mars_session_lease(client);
         }
+    }
+}
+
+#[inline(never)]
+fn drop_mars_session_lease(mut client: Box<TdsClient>) {
+    if let Some((mars, token, guard)) = client.take_mars_lease_parts() {
+        mars.settle_dropped_session(client, token, guard);
     }
 }
 
@@ -3982,9 +3983,8 @@ impl TdsRequest {
         res
     }
 
-    /// Explicitly closes this request handle, draining any active query cleanly
-    /// and returning its SMP session to the 10-session cache.
-    /// Drains any remaining results and closes this MARS request handle.
+    /// Drains any remaining results and closes this request handle, returning its
+    /// SMP session to the 10-session cache.
     pub async fn close(mut self) -> TdsResult<()> {
         self.close_query().await
     }
