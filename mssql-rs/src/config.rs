@@ -911,6 +911,12 @@ mod tests {
 
         cfg.connect_retry_interval(1);
         cfg.validate().expect("lower bounds should be valid");
+
+        cfg.connect_retry_interval(MAX_CONNECT_RETRY_INTERVAL_SECS + 1);
+        assert!(matches!(
+            cfg.validate(),
+            Err(crate::Error::Tds(TdsError::UsageError(_)))
+        ));
     }
 
     #[test]
