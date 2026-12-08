@@ -3,6 +3,7 @@
 
 """Classify SQL-host consumers from the current Azure Pipelines timeline."""
 
+from datetime import datetime
 import json
 import os
 import re
@@ -11,6 +12,12 @@ import sys
 SUCCESS_RESULTS = {"succeeded", "succeededWithIssues"}
 FAILED_RESULTS = {"failed", "canceled", "abandoned"}
 NAME = re.compile(r"[A-Za-z0-9_.-]+\Z")
+
+
+def timestamp(value):
+    if not value:
+        return None
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
 def classify(data, consumers, stage_name, stage_attempt, sentinel_suffix):
@@ -29,9 +36,16 @@ def classify(data, consumers, stage_name, stage_attempt, sentinel_suffix):
         item.get("name") for item in artifacts
         if isinstance(item, dict) and isinstance(item.get("name"), str)
     }
+    stage_start = None
     latest = {}
     for record in records:
-        if not isinstance(record, dict) or record.get("type") != "Job":
+        if not isinstance(record, dict):
+            continue
+        if record.get("type") == "Stage":
+            if record.get("identifier") == stage_name and record.get("attempt") == stage_attempt:
+                stage_start = timestamp(record.get("startTime"))
+            continue
+        if record.get("type") != "Job":
             continue
         identifier = record.get("identifier")
         attempt = record.get("attempt")
@@ -47,26 +61,23 @@ def classify(data, consumers, stage_name, stage_attempt, sentinel_suffix):
         identifier = f"{stage_name}.{consumer['job']}"
         sentinel = f"{consumer['sentinel']}{sentinel_suffix}"
         record = latest.get(identifier)
-        if record is None:
+        if stage_start is None or record is None or record.get("state") != "completed":
             waiting.append(identifier)
             active.append(sentinel)
             continue
 
-        attempt = record["attempt"]
         result = record.get("result")
-        completed = record.get("state") == "completed"
-        if attempt < stage_attempt:
-            if completed and result in SUCCESS_RESULTS | {"skipped"}:
-                continue
-            # A failed earlier attempt is expected to acquire a new attempt when
-            # Azure Pipelines reruns failed jobs.
-            waiting.append(identifier)
-            active.append(sentinel)
-        elif not completed:
-            waiting.append(identifier)
-            active.append(sentinel)
-        elif result == "skipped":
+        if result == "skipped":
             continue
+
+        # The timeline retains completed jobs that weren't selected for retry.
+        # A job's attempt counter only orders retries of that same job.
+        finish = timestamp(record.get("finishTime"))
+        if finish is None or finish < stage_start:
+            if finish is not None and result in SUCCESS_RESULTS:
+                continue
+            waiting.append(identifier)
+            active.append(sentinel)
         elif result in SUCCESS_RESULTS:
             if sentinel not in artifact_names:
                 waiting.append(f"{identifier} (missing {sentinel})")

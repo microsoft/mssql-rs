@@ -308,6 +308,17 @@ def publish_endpoint(agent, generation, payload=None):
     agent.publish(f"sql-ready-test-{generation}-2", {"endpoint.txt": payload + "\n"})
 
 
+def stage_record(name, attempt):
+    return {"type": "Stage", "identifier": name, "attempt": attempt,
+            "startTime": f"2026-12-01T00:0{attempt}:00.0000000Z"}
+
+
+def job_record(identifier, attempt, result, *, stage_attempt):
+    return {"type": "Job", "identifier": identifier, "attempt": attempt,
+            "state": "completed", "result": result,
+            "finishTime": f"2026-12-01T00:0{stage_attempt}:30.0000000Z"}
+
+
 def start_host(agent, password, generation, **values):
     require_bash_openssl()
     consumers = json.loads(values.get(
@@ -316,13 +327,12 @@ def start_host(agent, password, generation, **values):
     stage_attempt = int(values.get("SYSTEM_STAGEATTEMPT", "2"))
     timeline_records = values.pop("TIMELINE_RECORDS", None)
     if timeline_records is None:
-        agent.set_timeline([
-            {"type": "Job", "identifier": f"{stage_name}.{consumer['job']}",
-             "attempt": stage_attempt, "state": "completed", "result": "succeeded"}
+        timeline_records = [
+            job_record(f"{stage_name}.{consumer['job']}", stage_attempt, "succeeded",
+                       stage_attempt=stage_attempt)
             for consumer in consumers
-        ])
-    else:
-        agent.set_timeline(timeline_records)
+        ]
+    agent.set_timeline([stage_record(stage_name, stage_attempt), *timeline_records])
     values = {
         "EXPECTED_CONSUMERS": json.dumps(consumers),
         "SYSTEM_STAGENAME": stage_name,
@@ -686,15 +696,15 @@ def test_teardown_ignores_prior_generation_and_stage_attempt(tmp_path):
 curl() {
     url="${@: -1}"
     if [[ "$url" == *"/timeline?"* ]]; then
-        printf '{"records":[{"type":"Job","identifier":"Test.Test.__default","attempt":2,"state":"completed","result":"succeeded"}]}'
+        printf '%s' "$TEST_TIMELINE"
         return
     fi
     count=$(cat "$TEST_COUNTER")
     count=$((count + 1))
     echo "$count" > "$TEST_COUNTER"
     case "$count" in
-        1) suffix="-$OLD_GENERATION-2" ;;
-        2) suffix="-$SQL_CREDENTIAL_GENERATION-1" ;;
+        1) suffix="-$OLD_GENERATION-3" ;;
+        2) suffix="-$SQL_CREDENTIAL_GENERATION-2" ;;
         *) suffix="$SENTINEL_SUFFIX" ;;
     esac
     printf '{"value":[{"name":"test%s"}]}' "$suffix"
@@ -703,9 +713,13 @@ sleep() { :; }
 source .pipeline/scripts/sql-host/wait-for-teardown.sh
 ''', {
         "TEST_COUNTER": counter.as_posix(), "OLD_GENERATION": old_generation,
-        "SQL_CREDENTIAL_GENERATION": generation, "SENTINEL_SUFFIX": f"-{generation}-2",
+        "TEST_TIMELINE": json.dumps({"records": [
+            stage_record("Test", 3),
+            job_record("Test.Test.__default", 2, "succeeded", stage_attempt=3),
+        ]}),
+        "SQL_CREDENTIAL_GENERATION": generation, "SENTINEL_SUFFIX": f"-{generation}-3",
         "EXPECTED_CONSUMERS": '[{"job":"Test.__default","sentinel":"test"}]',
-        "SYSTEM_STAGENAME": "Test", "SYSTEM_STAGEATTEMPT": "2",
+        "SYSTEM_STAGENAME": "Test", "SYSTEM_STAGEATTEMPT": "3",
         "BUILD_BUILDID": "1", "SQL_PASSWORD": credential(),
         "SYSTEM_COLLECTIONURI": "https://example.invalid/", "SYSTEM_TEAMPROJECT": "test",
         "SYSTEM_ACCESSTOKEN": secrets.token_hex(16), "MAX_LIFETIME_SECONDS": "10",
@@ -727,10 +741,8 @@ def test_failed_job_rerun_ignores_prior_successful_consumers(agent):
         agent, password, generation,
         EXPECTED_CONSUMERS=json.dumps(consumers),
         TIMELINE_RECORDS=[
-            {"type": "Job", "identifier": "Test.Matrix.Passed", "attempt": 1,
-             "state": "completed", "result": "succeeded"},
-            {"type": "Job", "identifier": "Test.Matrix.Retry", "attempt": 1,
-             "state": "completed", "result": "failed"},
+            job_record("Test.Matrix.Passed", 1, "succeeded", stage_attempt=1),
+            job_record("Test.Matrix.Retry", 1, "failed", stage_attempt=1),
         ],
     )
     deadline = time.monotonic() + 10
@@ -740,10 +752,9 @@ def test_failed_job_rerun_ignores_prior_successful_consumers(agent):
     retry_sentinel = f"retry-{generation}-2"
     agent.publish(retry_sentinel, {"done.txt": "done\n"})
     agent.set_timeline([
-        {"type": "Job", "identifier": "Test.Matrix.Passed", "attempt": 1,
-         "state": "completed", "result": "succeeded"},
-        {"type": "Job", "identifier": "Test.Matrix.Retry", "attempt": 2,
-         "state": "completed", "result": "succeeded"},
+        stage_record("Test", 2),
+        job_record("Test.Matrix.Passed", 1, "succeeded", stage_attempt=1),
+        job_record("Test.Matrix.Retry", 2, "succeeded", stage_attempt=2),
     ])
     assert host.wait() == 0, host.output
     assert "All active dependent jobs succeeded" in host.output
@@ -754,11 +765,10 @@ def test_failed_dependent_job_fails_sql_host(agent):
     host = start_host(
         agent, password, generation,
         TIMELINE_RECORDS=[
-            {"type": "Job", "identifier": "Test.Test.__default", "attempt": 2,
-             "state": "completed", "result": "failed"},
+            job_record("Test.Test.__default", 1, "failed", stage_attempt=2),
         ],
     )
-    assert host.wait() == 1, host.output
+    assert host.wait(timeout=10) == 1, host.output
     assert "dependent job(s) failed" in host.output
 
 

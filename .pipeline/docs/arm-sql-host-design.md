@@ -382,8 +382,9 @@ unchanged.
   the same stage, they observe the same `System.StageAttempt` and rendezvous
   only within their attempt; the previous attempt's artifacts are inert.
   (Publishers append the suffix inline; `wait-for-teardown.sh` appends the same
-  value via `SENTINEL_SUFFIX`.) On **Rerun failed jobs**, the host uses timeline
-  job attempts to ignore prior successes and wait only for jobs being retried.
+  value via `SENTINEL_SUFFIX`.) On **Rerun failed jobs**, the host compares job
+  completion times against the current timeline stage's start time to ignore
+  prior successes. Stage and job attempt counters are independent.
 - **No deadlock.** Symmetric pipeline-artifact sentinels with no ADO
   `dependsOn` between SQL host and test jobs. Either side can be late and
   the other side polls until it appears.
