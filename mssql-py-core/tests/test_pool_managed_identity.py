@@ -336,6 +336,50 @@ def test_cancelled_connect_never_sends_a_token_released_by_credential_close(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("released", [True, False])
+def test_pool_close_waits_for_credential_cleanup_of_a_cancelled_connect(
+    context, server, builtin_sdk, released
+):
+    async def run():
+        acquired = asyncio.Event()
+        closing = asyncio.Event()
+        release_close = asyncio.Event()
+
+        async def token(instance):
+            acquired.set()
+            await asyncio.Future()
+
+        async def close(instance):
+            closing.set()
+            await release_close.wait()
+
+        builtin_sdk.get_hook = token
+        builtin_sdk.close_hook = close
+        active = pool(shutdown_timeout=2)
+        future = asyncio.ensure_future(connect(context, active))
+        await asyncio.wait_for(acquired.wait(), 5)
+        future.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await future
+        await asyncio.wait_for(closing.wait(), 5)
+
+        shutdown = asyncio.ensure_future(active.aclose())
+        await asyncio.sleep(0.3)
+        # Credential cleanup is part of the pool's shutdown budget.
+        assert not shutdown.done()
+        if released:
+            release_close.set()
+            await asyncio.wait_for(shutdown, 5)
+            assert builtin_sdk.instances[0].close_finished
+        else:
+            with pytest.raises(core.OperationalError) as caught:
+                await asyncio.wait_for(shutdown, 5)
+            assert caught.value.pool_reason == "ShutdownTimeout"
+            release_close.set()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("expiry", [Ellipsis, None, True, 0, "near-expiry"])
 def test_ineligible_token_metadata_fails_without_sending_the_token(
     context, server, builtin_sdk, expiry

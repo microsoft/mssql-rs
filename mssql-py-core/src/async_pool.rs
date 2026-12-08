@@ -448,7 +448,9 @@ pub(crate) fn connect<'py>(
                 BuiltInEntraCredential::ManagedIdentity {
                     client_id: Some(spec.context().user_name.clone()),
                 },
-            )?;
+            )?
+            // Pool shutdown waits for owned-credential cleanup, even after the connect ends.
+            .with_cleanup_guard(Arc::new(pool.inner.register()?));
             auth_cancellation_callback = Some(adapter.connection_cancellation_callback(py)?);
             let binding = spec.expected_auth().clone();
             let retained =
