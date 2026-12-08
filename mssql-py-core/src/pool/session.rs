@@ -414,7 +414,6 @@ async fn initialize(
     if !quiescent(client) {
         return Err(PoolError::InvalidSession);
     }
-    connection.verify_auth(spec, margin)?;
     Ok(connection)
 }
 
