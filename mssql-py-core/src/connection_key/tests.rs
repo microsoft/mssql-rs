@@ -534,7 +534,8 @@ fn process_keys_are_private() {
     assert_ne!(child("1"), child("2"));
 }
 
-const CLIENT_ID: &str = "11111111-2222-3333-4444-555555555555";
+// Hex letters make the uppercase spelling a real normalization case.
+const CLIENT_ID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
 fn identity_options(py: Python<'_>) -> Bound<'_, PyDict> {
     [
@@ -579,6 +580,7 @@ fn managed_identity_binding_partitions_tenant_selector_and_mode_before_lookup() 
 
         // Equivalent tenant/selector spellings share the configured identity.
         let upper = identity_options(py);
+        assert_ne!(CLIENT_ID.to_ascii_uppercase(), CLIENT_ID);
         upper
             .set_item("user_name", CLIENT_ID.to_ascii_uppercase())
             .unwrap();
