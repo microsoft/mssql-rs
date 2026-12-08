@@ -5542,9 +5542,12 @@ mod tests {
         let first_ptr = {
             let mut lease = handle.try_acquire_session_now().unwrap().unwrap();
             let ptr = std::ptr::from_ref::<TdsClient>(&lease);
+            assert!(lease.mars_synced_env_version().is_some());
             lease.execution_context.set_transaction_descriptor(99);
+            // Keep `synced_env_version` intact (`Some(n)`) so the next checkout
+            // must detect that `database_change_count` moved on and re-sync all
+            // five environment fields (catching a broken `synced.is_some()` skip).
             lease.negotiated_settings.language = "fr_FR".to_string();
-            lease.set_mars_synced_env_version(None);
             lease.last_return_status = crate::connection::tds_client::ReturnStatus::Received(7);
             lease.current_result_set_has_been_read_till_end = true;
             lease.release();
@@ -5580,6 +5583,32 @@ mod tests {
             assert_eq!(lease.negotiated_settings.database, "db_after_reuse");
             assert_eq!(lease.negotiated_settings.language, ns.language);
             assert_eq!(lease.last_rows_affected(), -1);
+            lease.release();
+        }
+
+        // A local ENVCHANGE clears `synced_env_version` so even without a
+        // subsequent change to `database_change_count`, a reused client
+        // re-syncs from `SharedEnvState`.
+        {
+            let mut lease = handle.try_acquire_session_now().unwrap().unwrap();
+            assert_eq!(std::ptr::from_ref::<TdsClient>(&lease), first_ptr);
+            let lang_change = crate::token::tokens::EnvChangeToken {
+                sub_type: EnvChangeTokenSubType::Language,
+                change_type: crate::token::tokens::EnvChangeContainer::from((
+                    ns.language.clone(),
+                    "Deutsch".to_string(),
+                )),
+            };
+            lease.apply_env_change_token(&lang_change).unwrap();
+            assert!(lease.mars_synced_env_version().is_none());
+            assert_eq!(lease.negotiated_settings.language, "Deutsch");
+            lease.release();
+        }
+        {
+            let lease = handle.try_acquire_session_now().unwrap().unwrap();
+            assert_eq!(std::ptr::from_ref::<TdsClient>(&lease), first_ptr);
+            assert_eq!(lease.negotiated_settings.language, "Deutsch");
+            assert!(lease.mars_synced_env_version().is_some());
             lease.release();
         }
 

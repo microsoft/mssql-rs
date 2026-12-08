@@ -29,13 +29,7 @@ impl ExecutionContext {
     }
 
     pub(crate) fn reset_for_mars_reuse(&mut self) {
-        self.transaction_descriptor = 0;
-        self.outstanding_requests = 1;
-        self.has_open_batch = false;
-        #[cfg(test)]
-        {
-            self.has_open_result_set = false;
-        }
+        *self = Self::new();
     }
 
     pub(crate) fn get_transaction_descriptor(&self) -> u64 {

@@ -2317,7 +2317,10 @@ impl TdsClient {
     }
 
     /// Centralized `ENVCHANGE` handler used across every response-reading loop.
-    fn apply_env_change_token(&mut self, env_change: &EnvChangeToken) -> TdsResult<()> {
+    pub(in crate::connection) fn apply_env_change_token(
+        &mut self,
+        env_change: &EnvChangeToken,
+    ) -> TdsResult<()> {
         if env_change.sub_type == EnvChangeTokenSubType::ResetConnection {
             self.on_reset_connection_ack();
         }
