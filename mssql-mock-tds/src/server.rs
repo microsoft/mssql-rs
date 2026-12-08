@@ -35,6 +35,20 @@ use tracing::{debug, error, info, warn};
 const FEDAUTH_CHALLENGE_STS_URL: &str = "https://login.microsoftonline.com/test-tenant/";
 const FEDAUTH_CHALLENGE_SPN: &str = "https://database.windows.net/";
 
+fn prepend_reset_ack(packet: &mut BytesMut) -> Result<(), ProtocolError> {
+    const RESET_ACK: [u8; 6] = [0xE3, 3, 0, 0x12, 0, 0];
+    let length = u16::from_be_bytes([packet[2], packet[3]])
+        .checked_add(RESET_ACK.len() as u16)
+        .ok_or_else(|| ProtocolError::Protocol("Reset response exceeds one packet".to_string()))?;
+    let mut acknowledged = BytesMut::with_capacity(packet.len() + RESET_ACK.len());
+    acknowledged.extend_from_slice(&packet[..PACKET_HEADER_SIZE]);
+    acknowledged[2..4].copy_from_slice(&length.to_be_bytes());
+    acknowledged.extend_from_slice(&RESET_ACK);
+    acknowledged.extend_from_slice(&packet[PACKET_HEADER_SIZE..]);
+    *packet = acknowledged;
+    Ok(())
+}
+
 /// Outcome of [`ConnectionProcessor::wait_out_delay_or_attention`].
 enum DelayOutcome {
     /// `delay` elapsed (or there was none); the caller should build and send
@@ -478,6 +492,15 @@ impl ConnectionProcessor {
             break (header, packet_data);
         };
 
+        // A reassembled batch keeps its first header, which carries RESETCONNECTION.
+        let mut reset_ack_pending = self.is_authenticated
+            && matches!(
+                header.packet_type,
+                PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
+            )
+            && packet_data[1] & 0x18 != 0
+            && self.query_registry.lock().await.reset_connection_ack();
+
         // Process the packet and build response
         let mut response = match header.packet_type {
             PacketType::Login7 => {
@@ -860,6 +883,10 @@ impl ConnectionProcessor {
                         header.status = PacketStatus::normal();
                         header.write(&mut packet);
                         packet.extend_from_slice(&envchange);
+                        if reset_ack_pending {
+                            prepend_reset_ack(&mut packet)?;
+                            reset_ack_pending = false;
+                        }
                         socket.write_all(&packet).await?;
                         socket.flush().await?;
                         packet_id = 2;
@@ -890,28 +917,8 @@ impl ConnectionProcessor {
             }
         };
 
-        // A reassembled batch keeps its first header, which carries RESETCONNECTION.
-        if self.is_authenticated
-            && matches!(
-                header.packet_type,
-                PacketType::SqlBatch | PacketType::RpcRequest
-            )
-            && packet_data[1] & 0x18 != 0
-            && self.query_registry.lock().await.reset_connection_ack()
-            && let Some(packet) = response.as_mut()
-        {
-            const RESET_ACK: [u8; 6] = [0xE3, 3, 0, 0x12, 0, 0];
-            let length = u16::from_be_bytes([packet[2], packet[3]])
-                .checked_add(RESET_ACK.len() as u16)
-                .ok_or_else(|| {
-                    ProtocolError::Protocol("Reset response exceeds one packet".to_string())
-                })?;
-            let mut acknowledged = BytesMut::with_capacity(packet.len() + RESET_ACK.len());
-            acknowledged.extend_from_slice(&packet[..PACKET_HEADER_SIZE]);
-            acknowledged[2..4].copy_from_slice(&length.to_be_bytes());
-            acknowledged.extend_from_slice(&RESET_ACK);
-            acknowledged.extend_from_slice(&packet[PACKET_HEADER_SIZE..]);
-            *packet = acknowledged;
+        if reset_ack_pending && let Some(packet) = response.as_mut() {
+            prepend_reset_ack(packet)?;
         }
 
         Ok(response)
@@ -2042,5 +2049,73 @@ mod tests {
         // Only reset-flagged requests are acknowledged.
         let unflagged = reply(&mut processor, batch(0)).await;
         assert_eq!(unflagged, plain);
+    }
+
+    #[tokio::test]
+    async fn transaction_reset_ack_precedes_begin_including_delayed_completion() {
+        const RESET_ACK: [u8; 6] = [0xE3, 3, 0, 0x12, 0, 0];
+        let expected = build_transaction_manager_response_for(TM_BEGIN_XACT, false);
+        for enabled in [false, true] {
+            for reset_status in [0, 0x08, 0x10] {
+                for delayed in [false, true] {
+                    let mut registry = QueryRegistry::new();
+                    registry.set_reset_connection_ack(enabled);
+                    if delayed {
+                        registry.register(
+                            TM_BEGIN_COMPLETION_DELAY_KEY,
+                            crate::query_response::QueryResponse::select_one()
+                                .with_delay(Duration::from_millis(1)),
+                        );
+                    }
+                    let mut processor = ConnectionProcessor::new(
+                        0,
+                        "127.0.0.1:1".parse().unwrap(),
+                        Arc::new(Mutex::new(registry)),
+                        None,
+                    );
+                    processor.is_authenticated = true;
+                    let mut body = Vec::from(4u32.to_le_bytes());
+                    body.extend_from_slice(&TM_BEGIN_XACT.to_le_bytes());
+                    processor.buffer_mut().extend_from_slice(&packet(
+                        PacketType::TransactionManager,
+                        0x01 | reset_status,
+                        &body,
+                    ));
+                    let (mut server, mut client) = tokio::io::duplex(1024);
+                    let reply = processor
+                        .process_packet(&mut server)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    drop(server);
+                    let mut early = Vec::new();
+                    client.read_to_end(&mut early).await.unwrap();
+                    let first = if delayed { &early[..] } else { &reply[..] };
+                    assert_eq!(
+                        usize::from(u16::from_be_bytes([first[2], first[3]])),
+                        first.len()
+                    );
+                    let mut tokens = first[PACKET_HEADER_SIZE..].to_vec();
+                    if enabled && reset_status != 0 {
+                        assert_eq!(&tokens[..RESET_ACK.len()], &RESET_ACK);
+                        tokens.drain(..RESET_ACK.len());
+                    }
+                    if delayed {
+                        assert_eq!(early[1], 0);
+                        assert_eq!(early[6], 1);
+                        assert_eq!(reply[1], 1);
+                        assert_eq!(reply[6], 2);
+                        assert_eq!(
+                            usize::from(u16::from_be_bytes([reply[2], reply[3]])),
+                            reply.len()
+                        );
+                        tokens.extend_from_slice(&reply[PACKET_HEADER_SIZE..]);
+                    } else {
+                        assert!(early.is_empty());
+                    }
+                    assert_eq!(tokens, expected);
+                }
+            }
+        }
     }
 }

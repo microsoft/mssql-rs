@@ -245,8 +245,9 @@ set's metadata. `set_data_classification_ack` (`DataClassificationAck`) controls
 how Login7's Data Classification request is acknowledged; with
 `set_session_recovery` and `close_connection_after`, tests can drive session
 recovery. `set_reset_connection_ack(true)` acknowledges RESETCONNECTION
-requests so pooled-reuse tests can check out a cached session; it is off by
-default so tests can still model a server that omits the acknowledgement.
+on SQL batch, RPC, and transaction-manager requests before their response
+tokens, including delayed transaction-begin replies. It is off by default
+so tests can still model a server that omits the acknowledgement.
 
 ## Current limitations
 
