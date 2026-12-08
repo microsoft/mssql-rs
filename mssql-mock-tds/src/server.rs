@@ -1992,4 +1992,55 @@ mod tests {
             COLMETADATA
         );
     }
+
+    #[tokio::test]
+    async fn opted_in_reset_requests_are_acknowledged_before_the_reply() {
+        const COLMETADATA: u8 = 0x81;
+        const ENVCHANGE: u8 = 0xE3;
+        const RESET_CONNECTION: u8 = 0x08;
+        const RESET_CONNECTION_SKIP_TRAN: u8 = 0x10;
+
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        registry.lock().await.register(
+            "SELECT 1",
+            crate::query_response::QueryResponse::select_one(),
+        );
+        let mut processor =
+            ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry.clone(), None);
+        processor.is_authenticated = true;
+        let batch = |status| packet(PacketType::SqlBatch, 0x01 | status, &batch_body("SELECT 1"));
+        async fn reply(processor: &mut ConnectionProcessor, packet: Vec<u8>) -> BytesMut {
+            processor.buffer_mut().extend_from_slice(&packet);
+            processor
+                .process_packet(&mut tokio::io::empty())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        // Not opted in: a reset request gets the ordinary reply.
+        let plain = reply(&mut processor, batch(RESET_CONNECTION)).await;
+        assert_eq!(plain[PACKET_HEADER_SIZE], COLMETADATA);
+
+        registry.lock().await.set_reset_connection_ack(true);
+        for status in [RESET_CONNECTION, RESET_CONNECTION_SKIP_TRAN] {
+            let acknowledged = reply(&mut processor, batch(status)).await;
+            assert_eq!(
+                &acknowledged[PACKET_HEADER_SIZE..PACKET_HEADER_SIZE + 6],
+                &[ENVCHANGE, 3, 0, 0x12, 0, 0]
+            );
+            assert_eq!(
+                &acknowledged[PACKET_HEADER_SIZE + 6..],
+                &plain[PACKET_HEADER_SIZE..]
+            );
+            assert_eq!(
+                usize::from(u16::from_be_bytes([acknowledged[2], acknowledged[3]])),
+                acknowledged.len()
+            );
+        }
+
+        // Only reset-flagged requests are acknowledged.
+        let unflagged = reply(&mut processor, batch(0)).await;
+        assert_eq!(unflagged, plain);
+    }
 }

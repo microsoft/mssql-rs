@@ -107,6 +107,13 @@ impl PoolLease {
             .client_mut()
     }
 
+    pub(crate) fn token_validity(&mut self) -> Option<super::connection::TokenValidity> {
+        self.slot
+            .value_mut()
+            .expect("published client")
+            .token_validity()
+    }
+
     pub(crate) fn mark_discard(&mut self) {
         self.discard = true;
     }

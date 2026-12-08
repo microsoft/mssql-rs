@@ -238,13 +238,20 @@ impl OpenedConnection {
         &mut self.client
     }
 
+    pub(crate) fn token_validity(&self) -> Option<TokenValidity> {
+        match &self.auth.expiry {
+            TokenExpiry::Known(validity) => Some(validity.clone()),
+            TokenExpiry::NonToken | TokenExpiry::UnknownRawToken => None,
+        }
+    }
+
     pub(super) fn record_auth(&mut self, auth: AuthMetadata) -> PoolResult<()> {
         auth.verify_binding(&self.auth.binding)?;
         self.auth = auth;
         Ok(())
     }
 
-    pub(super) fn verify_auth(&self, spec: &ConnectSpec, margin: Duration) -> PoolResult<()> {
+    pub(crate) fn verify_auth(&self, spec: &ConnectSpec, margin: Duration) -> PoolResult<()> {
         self.auth.verify_binding(spec.expected_auth())?;
         match (&self.auth.expiry, spec.managed_identity_tenant()) {
             (TokenExpiry::NonToken, None) => Ok(()),

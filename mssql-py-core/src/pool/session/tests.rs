@@ -236,6 +236,63 @@ async fn managed_identity_expiring_during_initialization_is_not_published_or_ret
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn managed_identity_login_without_token_metadata_is_destroyed_not_published() {
+    let spec = managed_identity_spec();
+    let missing_recovery = |client| {
+        OpenedConnection::new(
+            client,
+            AuthMetadata {
+                binding: binding(),
+                expiry: token_connection(tds_client_from_tokens(vec![]), 600)
+                    .into_parts()
+                    .1
+                    .expiry,
+            },
+        )
+    };
+    let non_token = |client| {
+        OpenedConnection::new(
+            client,
+            AuthMetadata {
+                binding: binding(),
+                expiry: TokenExpiry::NonToken,
+            },
+        )
+    };
+    for opened in [
+        non_token as fn(TdsClient) -> OpenedConnection,
+        missing_recovery,
+    ] {
+        let manager = manager(1);
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let client = tds_client_from_tokens_gated(
+            vec![done_no_more()],
+            Arc::new(Semaphore::new(10)),
+            destroyed.clone(),
+        );
+        let factory = Factory::new(vec![opened(client)]);
+        let result = manager
+            .acquire(
+                key(),
+                &spec,
+                &factory,
+                isolation(),
+                control(CancellationToken::new()),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(PoolError::InvalidRequest {
+                field: "authentication",
+                ..
+            })
+        ));
+        assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    }
+}
+
 #[test]
 fn managed_identity_admission_requires_its_prepared_mode() {
     managed_identity_spec().validate_pool().unwrap();

@@ -23,10 +23,10 @@ use crate::async_errors::{InterfaceError, InternalError, map_pool_error};
 use crate::async_handle::{ConnHandle, LogicalConnection};
 use crate::pool::auth::RecoveryAuth;
 use crate::pool::config::PoolConfig;
-use crate::pool::connection::{ConnectionFactory, SqlConnectionFactory};
+use crate::pool::connection::{ConnectionFactory, SqlConnectionFactory, TokenValidity};
 use crate::pool::control::AcquireControl;
 use crate::pool::error::AcquireStage;
-use crate::pool::error::PoolError;
+use crate::pool::error::{PoolError, PoolResult};
 use crate::pool::manager::AsyncPoolManager;
 use crate::pool::session::Isolation;
 use mssql_tds::message::transaction_management::TransactionIsolationLevel;
@@ -46,6 +46,7 @@ pub(crate) fn isolation(value: Option<&str>) -> PyResult<Isolation> {
 struct DeliveryState {
     connection: Option<Arc<LogicalConnection>>,
     attempt: Option<Arc<ConnectAttempt>>,
+    token: Option<(TokenValidity, Duration)>,
 }
 
 pub(crate) struct ConnectDelivery {
@@ -132,6 +133,12 @@ impl ConnectionPublication {
             target.call_method1("set_exception", (error.value(py),))?;
             return Ok(());
         }
+        // Loop congestion can outlast the native publication check.
+        if let Err(error) = self.guard.delivery.verify_token() {
+            self.guard.finish(true)?;
+            target.call_method1("set_exception", (map_pool_error(error).value(py),))?;
+            return Ok(());
+        }
         self.guard.delivery.begin_publication()?;
         target.call_method1("set_result", (result,))?;
         self.guard.finish(false)
@@ -169,8 +176,27 @@ impl ConnectDelivery {
             inner: Mutex::new(DeliveryState {
                 connection: None,
                 attempt: attempt.map(Arc::new),
+                token: None,
             }),
         })
+    }
+
+    pub(crate) fn require_token(&self, validity: TokenValidity, margin: Duration) -> PyResult<()> {
+        self.inner
+            .lock()
+            .map_err(|_| InternalError::new_err("Connection delivery tracking was poisoned"))?
+            .token = Some((validity, margin));
+        Ok(())
+    }
+
+    fn verify_token(&self) -> PoolResult<()> {
+        let inner = self.inner.lock().map_err(|_| PoolError::Internal {
+            reason: "connection delivery tracking was poisoned",
+        })?;
+        match &inner.token {
+            Some((validity, margin)) => validity.verify(*margin),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn store(&self, connection: Arc<LogicalConnection>) -> PyResult<()> {
@@ -455,35 +481,45 @@ pub(crate) fn connect<'py>(
         let _attempt = native_attempt;
         let deadline = control.deadline();
         let cancel = control.cancellation().clone();
-        let handle = match pool
+        let margin = pool.config.token_refresh_margin();
+        let (handle, validity) = match pool
             .manager
             .acquire(key, &spec, factory.as_ref(), requested.clone(), control)
             .await
             .map_err(map_pool_error)?
         {
-            Some(lease) => ConnHandle::Pooled(Box::new(lease)),
+            Some(mut lease) => {
+                let validity = lease.token_validity();
+                (ConnHandle::Pooled(Box::new(lease)), validity)
+            }
             None => {
                 // This is the sole bypass: the manager was disabled at admission.
                 let control = AcquireControl::new(deadline, cancel.clone());
-                let opened = control
+                let mut opened = control
                     .run(AcquireStage::Open, async {
                         let cancel = mssql_tds::core::CancelHandle::new();
                         factory.open(&spec, &cancel).await.map_err(PoolError::from)
                     })
                     .await
                     .map_err(map_pool_error)?;
-                let (mut client, _) = opened.into_parts();
                 control
                     .run(AcquireStage::Isolation, async {
-                        requested.apply(&mut client).await
+                        requested.apply(opened.client_mut()).await
                     })
                     .await
                     .map_err(map_pool_error)?;
-                ConnHandle::Direct(Box::new(client))
+                // Isolation can consume the token's remaining validity.
+                opened.verify_auth(&spec, margin).map_err(map_pool_error)?;
+                let validity = opened.token_validity();
+                let (client, _) = opened.into_parts();
+                (ConnHandle::Direct(Box::new(client)), validity)
             }
         };
         // Login is complete; no idle client may keep the caller's credential scope.
         drop(factory);
+        if let Some(validity) = validity {
+            future_delivery.require_token(validity, margin)?;
+        }
         let connection = Arc::new(LogicalConnection::from_handle(
             handle,
             pool.config.cleanup_timeout(),
