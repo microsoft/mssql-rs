@@ -5,6 +5,7 @@ import importlib.util
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tomllib
 from types import SimpleNamespace
@@ -19,6 +20,13 @@ SPEC = importlib.util.spec_from_file_location(
 assert SPEC and SPEC.loader
 runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
+
+RECOVERY_AUTH_SPEC = importlib.util.spec_from_file_location(
+    "recovery_auth_runner", ROOT / ".pipeline" / "scripts" / "run_recovery_auth_tests.py"
+)
+assert RECOVERY_AUTH_SPEC and RECOVERY_AUTH_SPEC.loader
+recovery_auth_runner = importlib.util.module_from_spec(RECOVERY_AUTH_SPEC)
+RECOVERY_AUTH_SPEC.loader.exec_module(recovery_auth_runner)
 
 
 @pytest.fixture
@@ -271,6 +279,33 @@ def test_key_contracts_run_in_existing_build_jobs_on_pr_and_ci():
     requirements = ROOT / "mssql-py-core" / "tests" / "requirements-pool-key.txt"
     assert "mssql-python>=1.18.0" in requirements.read_text(encoding="utf-8").splitlines()
 
+    recovery = ROOT / ".pipeline" / "scripts" / "run_recovery_auth_tests.py"
+    recovery_script = recovery.read_text(encoding="utf-8")
+    assert "sys.version_info[:2] != (3, 13)" in recovery_script
+    assert "maturin" in recovery_script
+    assert "mssql-mock-tds-py/Cargo.toml" in recovery_script
+    assert "test_async_entra_recovery.py" in recovery_script
+    assert 'suite.get("skipped", "0")' in recovery_script
+
+    template = (ROOT / ".pipeline" / "templates" / "build-template.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "runRecoveryAuthTests" in template
+    assert "UsePythonVersion@0" in template
+    assert "run_recovery_auth_tests.py" in template
+
+    container_template = (
+        ROOT / ".pipeline" / "templates" / "build-template-container.yml"
+    ).read_text(encoding="utf-8")
+    assert "runRecoveryAuthTests" in container_template
+    assert '"$(pythonLocation):/opt/python:ro"' in container_template
+    assert "run_recovery_auth_tests.sh" in container_template
+
+    validation = (
+        ROOT / ".pipeline" / "templates" / "validation-stages.yml"
+    ).read_text(encoding="utf-8")
+    assert validation.count("runRecoveryAuthTests: true") == 3
+
 
 def _jobs(node):
     if isinstance(node, dict):
@@ -305,3 +340,47 @@ def test_runner_suite_is_selected_by_ci():
     assert "scripts/test_sql_pool_keys_runner.py" in command.split()
     assert "-k" not in command.split()
     assert "continueOnError" not in step
+
+
+def test_recovery_auth_contracts_run_in_existing_platform_jobs():
+    validation = (ROOT / ".pipeline" / "templates" / "validation-stages.yml").read_text(
+        encoding="utf-8"
+    )
+    assert validation.count("runRecoveryAuthTests: true") == 3
+
+    for name in ("build-template.yml", "build-template-container.yml"):
+        steps = _template_steps(name)
+        assert any(
+            step.get("task") == "UsePythonVersion@0"
+            and step["inputs"]["versionSpec"] == "3.13"
+            for step in steps
+        )
+        assert any("run_recovery_auth_tests" in str(step) for step in steps)
+        publication = next(
+            step
+            for step in steps
+            if step.get("task") == "PublishTestResults@2"
+            and "recovery-auth-junit.xml" in step["inputs"]["testResultsFiles"]
+        )
+        assert publication["condition"] == "succeededOrFailed()"
+        assert publication["inputs"]["failTaskOnFailedTests"] is True
+        assert publication["inputs"]["failTaskOnMissingResultsFile"] is True
+
+
+@pytest.mark.parametrize(
+    ("report", "succeeds"),
+    [
+        ('<testsuites><testsuite tests="204" skipped="0"/></testsuites>', True),
+        ('<testsuites><testsuite tests="204" skipped="1"/></testsuites>', False),
+        ('<testsuites><testsuite tests="0" skipped="0"/></testsuites>', False),
+        ('<testsuites/>', False),
+    ],
+)
+def test_auth_contract_ci_rejects_skipped_or_empty_execution(tmp_path, report, succeeds):
+    junit = tmp_path / "auth.xml"
+    junit.write_text(report, encoding="utf-8")
+    if succeeds:
+        recovery_auth_runner.validate_junit(junit)
+    else:
+        with pytest.raises(RuntimeError):
+            recovery_auth_runner.validate_junit(junit)

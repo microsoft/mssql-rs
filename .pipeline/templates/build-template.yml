@@ -66,6 +66,11 @@ parameters:
   type: boolean
   default: false
 
+- name: runRecoveryAuthTests
+  displayName: Run Python recovery authentication tests
+  type: boolean
+  default: false
+
 steps:
 - template: coverage-attempt-template.yml
   parameters:
@@ -375,7 +380,25 @@ steps:
       artifactName: "CoberturaCoverageOdbcE2E_Windows_$(coverageAttempt.value)"
 
 - ${{ if eq(parameters.enableJsBuild, true) }}:
+  - ${{ if eq(parameters.osType, 'Windows') }}:
+    - pwsh: |
+        $ErrorActionPreference = 'Stop'
+        if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $cmake = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.CMake.Project -find 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe' | Select-Object -First 1
+          if (-not $cmake) { throw 'CMake not found on PATH or in Visual Studio.' }
+          Write-Host "##vso[task.prependpath]$(Split-Path $cmake)"
+        }
+      displayName: Expose CMake for JS source dependencies
+  - ${{ if eq(parameters.osType, 'MacOS') }}:
+    - bash: |
+        set -e
+        if ! command -v cmake >/dev/null 2>&1; then
+          brew install cmake
+        fi
+      displayName: Install CMake for JS source dependencies
   - bash: |
+      set -e
       export DB_USER=sa
       if [ -f "$HOME/.bashrc" ]; then
         . $HOME/.bashrc
@@ -383,23 +406,30 @@ steps:
       export FNM_PATH="$HOME/.local/share/fnm"
       export PATH="$FNM_PATH:$PATH"
       eval "`fnm env`"
-      fnm use 20
+      fnm install 22.23.5 || exit $?
+      fnm use 22.23.5 || exit $?
       cd mssql-js 
       pwd
-      yarn install
-      yarn build
+      corepack yarn install --immutable
+      corepack yarn build
       echo "Generated files:"
       ls lib/generated
       echo "Check for formatting"
-      yarn format:check
+      corepack yarn format:check
       echo "Compiling Typescript files"
-      yarn buildapi 
+      corepack yarn buildapi
+      corepack yarn exec ava __test__/unittests/dependency_tooling.spec.mjs
     displayName: Build JS Integration
     env:
       RUST_BACKTRACE: full
+      ${{ if eq(parameters.osType, 'Windows') }}:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: core.longpaths
+        GIT_CONFIG_VALUE_0: 'true'
 
 - ${{ if eq(parameters.enableJsTest, true) }}:
   - bash: |
+      set -e
       export DB_USER=sa
       if [ -f "$HOME/.bashrc" ]; then
         . $HOME/.bashrc
@@ -407,10 +437,10 @@ steps:
       export FNM_PATH="$HOME/.local/share/fnm"
       export PATH="$FNM_PATH:$PATH"
       eval "`fnm env`"
-      fnm use 20
+      fnm use 22.23.5 || exit $?
       cd mssql-js 
       echo "Run Tests"
-      yarn testci > junit.xml 
+      corepack yarn testci > junit.xml
     displayName: Test JS Integration
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
@@ -424,3 +454,26 @@ steps:
       testResultsFormat: "JUnit"
       testResultsFiles: $(Build.SourcesDirectory)/mssql-js/junit.xml
       testRunTitle: $(System.PhaseName)-Js
+
+- ${{ if eq(parameters.runRecoveryAuthTests, true) }}:
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '3.13'
+      addToPath: true
+    displayName: Use Python 3.13 for recovery authentication tests
+
+  - pwsh: |
+      $ErrorActionPreference = 'Stop'
+      python .pipeline/scripts/run_recovery_auth_tests.py
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    displayName: Build extensions and verify Python recovery authentication
+
+  - task: PublishTestResults@2
+    condition: succeededOrFailed()
+    displayName: Publish Python recovery-authentication results
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/target/recovery-auth-junit.xml
+      testRunTitle: $(System.PhaseName)-PythonRecoveryAuth
+      failTaskOnFailedTests: true
+      failTaskOnMissingResultsFile: true

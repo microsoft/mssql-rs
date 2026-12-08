@@ -156,7 +156,7 @@ stages:
       # Packaging and artifact gates must be tested even when PR runs skip them.
       - pwsh: |
           python -m pip install --quiet pytest pyyaml packaging
-          python -m pytest scripts/test_inject_odbc.py scripts/test_verify_python_wheels.py scripts/test_release_pipeline.py scripts/test_validation_pipeline.py scripts/test_macos_deployment_target.py scripts/test_shared_sql_credentials.py scripts/test_repair_glibc_wheels.py scripts/test_bump_released_versions.py scripts/test_bump_mssql_python_release.py scripts/test_python_wheel_install.py scripts/test_coverage_report.py scripts/test_ghcr_parameters.py scripts/test_sync_pipeline.py scripts/test_benchmark_pipeline.py scripts/test_docker_cargo_run.py scripts/test_sql_pool_keys_runner.py -q
+          python -m pytest scripts/test_inject_odbc.py scripts/test_verify_python_wheels.py scripts/test_release_pipeline.py scripts/test_validation_pipeline.py scripts/test_macos_deployment_target.py scripts/test_shared_sql_credentials.py scripts/test_repair_glibc_wheels.py scripts/test_bump_released_versions.py scripts/test_bump_mssql_python_release.py scripts/test_python_wheel_install.py scripts/test_coverage_report.py scripts/test_ghcr_parameters.py scripts/test_sync_pipeline.py scripts/test_benchmark_pipeline.py scripts/test_docker_cargo_run.py scripts/test_sql_pool_keys_runner.py scripts/test_perf_lab_runner.py -q
         displayName: 'Unit test packaging scripts and pipeline configuration'
       - template: build-template.yml
         parameters:
@@ -164,6 +164,7 @@ stages:
           buildType: ${{ parameters.buildType }}
           testFilter: -E "not (test(connectivity))"
           enableOdbcE2E: true
+          runRecoveryAuthTests: true
       - pwsh: |
           $ErrorActionPreference = 'Stop'
           $venv = Join-Path $env:AGENT_TEMPDIRECTORY 'pycore-platform-venv'
@@ -209,6 +210,8 @@ stages:
           if ($LASTEXITCODE -ne 0) { throw "Miri toolchain installation failed (exit $LASTEXITCODE)" }
           cargo +$(miriToolchain) miri setup --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw "Miri sysroot setup failed (exit $LASTEXITCODE)" }
+          cargo +$(miriToolchain) fetch
+          if ($LASTEXITCODE -ne 0) { throw "Cargo dependency fetch failed (exit $LASTEXITCODE)" }
           cargo +$(miriToolchain) miri nextest run --frozen --package mssqlodbc --lib `
             --target x86_64-pc-windows-msvc --profile miri-odbc --no-fail-fast --no-tests=fail
           if ($LASTEXITCODE -ne 0) { throw "ODBC Miri tests failed (exit $LASTEXITCODE)" }
@@ -411,6 +414,7 @@ stages:
           architecture: x64
           buildType: ${{ parameters.buildType }}
           testFilter: -E 'not (test(connectivity))'
+          runRecoveryAuthTests: true
           enableJsBuild: true
           enableJsTest: true
           additionalPythonTestArgs: '--coverage'
@@ -430,6 +434,7 @@ stages:
               source "$HOME/.cargo/env"
               rustup toolchain install $(miriToolchain) --profile minimal --component miri,rust-src
               cargo +$(miriToolchain) miri setup --target x86_64-unknown-linux-gnu
+              cargo +$(miriToolchain) fetch
               cargo +$(miriToolchain) miri nextest run --frozen --package mssqlodbc --lib \
                 --target x86_64-unknown-linux-gnu --profile miri-odbc --no-fail-fast --no-tests=fail
             '
@@ -548,9 +553,8 @@ stages:
           osType: MacOS
           buildType: ${{ parameters.buildType }}
           testFilter: -E 'not (test(connectivity))'
-          # JS build and macOS wheels dominate this job's runtime and nothing in a
-          # PR run consumes their output, so they only run on CI (non-PR) builds.
-          enableJsBuild: ${{ ne(variables['Build.Reason'], 'PullRequest') }}
+          # Git-prepared JS security dependencies need actual macOS qualification.
+          enableJsBuild: true
           enableTests: false
       - ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
         - template: build-python-wheels-template.yml
@@ -590,6 +594,7 @@ stages:
           testFilter: -E 'not (test(connectivity))'
           enableClippy: false
           prebuildTests: true
+          runRecoveryAuthTests: true
           # The report takes ~12 minutes here and needs only the Rust test
           # data, so it runs alongside the ODBC e2e suite below.
           backgroundCoverageReport: true

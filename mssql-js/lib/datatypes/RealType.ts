@@ -13,6 +13,7 @@ export class RealType extends DataType {
     value: bigint | number | string | Date | boolean | null,
     encoding?: Encoding,
   ): unknown {
+    void encoding;
     if (value === null) return null;
     if (typeof value === 'number') {
       const buffer = Buffer.alloc(4);

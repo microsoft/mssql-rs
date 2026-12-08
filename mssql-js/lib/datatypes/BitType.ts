@@ -3,13 +3,13 @@
 
 import { DataType } from './DataType';
 import { JsSqlDataTypes } from './enums';
-import type { Encoding } from '../codepages';
 
 export class BitType extends DataType {
   constructor() {
     super(JsSqlDataTypes.Bit);
   }
   validate(value: bigint | number | string | Date | boolean | null): boolean {
+    void value;
     throw new Error('BitType does not support validation.');
   }
   transformForNapiWrites(

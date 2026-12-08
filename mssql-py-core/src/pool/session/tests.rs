@@ -58,7 +58,7 @@ fn binding() -> AuthBinding {
 }
 
 fn spec() -> ConnectSpec {
-    let mut context = ClientContext::with_data_source("tcp:localhost,1433");
+    let mut context = ClientContext::with_data_source("tcp:localhost,1433"); // DevSkim: ignore DS162092 -- Scripted pool tests use a nonconnecting context.
     context.connect_retry_count = 0;
     context.user_name = "test-user".into();
     context.password = "test-password".into();

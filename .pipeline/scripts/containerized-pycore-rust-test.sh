@@ -26,6 +26,10 @@ export PYTHONPATH
 # need a dedicated run here.
 echo '==> Running mssql-py-core Rust unit tests with coverage...'
 cd /workspace/mssql-py-core
+# Its dependencies are resolved apart from the workspace's, which the build
+# fetched: without this, the --frozen runs fail on any crate the agent's cargo
+# cache does not already hold.
+cargo fetch
 cargo llvm-cov clean --workspace
 cargo llvm-cov nextest --frozen --profile ci --no-fail-fast --no-report
 
