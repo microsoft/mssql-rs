@@ -142,8 +142,8 @@ stages:
               git checkout --detach "$BASELINE_SHA"
 
               echo "=== Running baseline benchmarks ==="
-              mkdir -p target
-              mkdir target/criterion  # fail rather than reuse stale samples
+              rm -rf target/criterion
+              mkdir -p target/criterion
               cargo bench --package mssql-tds --bench perf -- --save-baseline base
             displayName: 'Baseline benchmarks ($(BASELINE_BRANCH))'
             env:

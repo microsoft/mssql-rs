@@ -355,6 +355,18 @@ def test_failed_checkout_does_not_run_benchmarks(steps, run_script, display_name
     assert commands[0][:3] == ["git", "checkout", "--detach"]
 
 
+def test_baseline_benchmarks_discard_stale_samples_in_a_reused_workspace(steps, run_script, tmp_path):
+    stale = tmp_path / "target" / "criterion" / "perf" / "base" / "estimates.json"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("{}", encoding="utf-8")
+    result, _ = run_script(
+        named(steps, "Baseline benchmarks ($(BASELINE_BRANCH))")["script"], BASELINE_SHA=_BASELINE_SHA,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "target" / "criterion").is_dir()
+    assert not stale.exists()
+
+
 def test_benchmark_tests_run_in_shared_validation():
     stages = yaml.safe_load(
         (_ROOT / ".pipeline" / "templates" / "validation-stages.yml").read_text(encoding="utf-8")
