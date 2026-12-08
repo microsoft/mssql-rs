@@ -1009,10 +1009,10 @@ consumer reachability has not been assessed.
   mssql-python binds**]**, temporal completion (P9c, AB#48246)
   **[not reachable** - see the pairing note below**]**, interval C sources (P9d,
   AB#48247) **[not reachable** - no interval C type is bound**]**, scalar value
-  conversions (P9e, AB#47790) **[reachable]**, the `HYC00` -> `07006` flip
+  conversions (P9e, AB#47790) **[reachable]**, and the `HYC00` -> `07006` flip
   (P9f, AB#48249) **[not reachable** - mssql-python never binds a missing cell,
-  so the state it would report is never observed**]**, and `vector`
-  (P9g, AB#48326, done in AB#50911). TVPs are tracked separately by AB#48148
+  so the state it would report is never observed**]**. `vector` (P9g, AB#48326)
+  is done in AB#50911. TVPs are tracked separately by AB#48148
   **[not reachable** - no `SQL_SS_TABLE` binding**]**. `ColumnSize` bounds a
   data-at-execution value within the character and binary families, enforced
   against the accumulated total on the `SQLPutData` that breaches it (`22001`);
