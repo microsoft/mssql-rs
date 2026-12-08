@@ -174,8 +174,10 @@ def test_unexpected_server_tenant_is_rejected_before_credential_use(
 ):
     async def run():
         async with pool() as active:
-            with pytest.raises(core.OperationalError):
+            with pytest.raises(core.OperationalError) as rejected:
                 await connect(context, active, tenant="other-tenant")
+        assert isinstance(rejected.value.__cause__, ValueError)
+        assert str(rejected.value.__cause__) == "Entra authority tenant changed"
         assert not builtin_sdk.instances
         assert server.get_last_access_token() is None
 
@@ -483,11 +485,13 @@ def test_live_user_assigned_identity_reuses_one_session(monkeypatch):
     async def run():
         async with pool(acquire_timeout=60, cleanup_timeout=30, shutdown_timeout=30) as active:
             # Real FEDAUTHINFO authority must match the trusted tenant before credential use.
-            with pytest.raises(core.OperationalError):
+            with pytest.raises(core.OperationalError) as rejected:
                 await connect(
                     context, active, tenant="00000000-0000-0000-0000-000000000000"
                 )
-            assert not requested
+            assert isinstance(rejected.value.__cause__, ValueError)
+            assert str(rejected.value.__cause__) == "Entra authority tenant changed"
+            assert not selected and not requested
 
             first = await connect(context, active, tenant=tenant, isolation_level="SERIALIZABLE")
             spid = await scalar(first, "SELECT @@SPID")
