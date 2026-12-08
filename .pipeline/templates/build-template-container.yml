@@ -553,6 +553,10 @@ steps:
         $BUILD_IMAGE \
         bash /workspace/.pipeline/scripts/run_recovery_auth_tests.sh
     displayName: Build extensions and verify Python recovery authentication
+    env:
+        ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
+          CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
+          CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()

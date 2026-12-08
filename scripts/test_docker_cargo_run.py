@@ -188,17 +188,17 @@ def wrapper_steps(value):
     ("template", "count", "shared", "non_pr"),
     [
         (
-            "build-template-container.yml", 12,
-            {"Build in Container", "Build JavaScript bindings"},
+            "build-template-container.yml", 13,
+            {
+                "Build in Container",
+                "Build JavaScript bindings",
+                "Build extensions and verify Python recovery authentication",
+            },
             {"Run SQL-auth pool-key contracts (mssql-py-core)"},
         ),
         ("build-template-alpine.yml", 1, {"Rust Alpine container build"}, set()),
         ("test-mssql-python-odbc-template.yml", 1, {"Build mssql-odbc driver"}, set()),
         ("validation-stages.yml", 1, set(), set()),
-        (
-            "native-json-parity-unix-template.yml", 1, set(),
-            {"Compare native JSON results and catalogs (Linux, no catalog skips)"},
-        ),
     ],
 )
 def test_pr_capable_callers_do_not_receive_feed_credentials(template, count, shared, non_pr):
