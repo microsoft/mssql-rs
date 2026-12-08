@@ -380,6 +380,148 @@ def test_pool_close_waits_for_credential_cleanup_of_a_cancelled_connect(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize("interrupt", ["cancel", "timeout", "shutdown"])
+def test_shutdown_joins_interrupted_auth_and_credential_cleanup(
+    context, server, builtin_sdk, disabled, interrupt
+):
+    async def run():
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        finish_auth = asyncio.Event()
+        closing = asyncio.Event()
+        finish_close = asyncio.Event()
+
+        async def token(instance):
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await finish_auth.wait()
+                return valid_token(instance)
+
+        async def close(instance):
+            closing.set()
+            await finish_close.wait()
+
+        builtin_sdk.get_hook = token
+        builtin_sdk.close_hook = close
+        active = pool(acquire_timeout=1 if interrupt == "timeout" else 10)
+        if disabled:
+            active.disable()
+        future = asyncio.ensure_future(connect(context, active))
+        shutdown = None
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            if interrupt == "cancel":
+                future.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await future
+            elif interrupt == "timeout":
+                with pytest.raises(core.OperationalError) as caught:
+                    await future
+                assert caught.value.pool_reason == "AcquireTimeout"
+            else:
+                shutdown = asyncio.ensure_future(active.aclose())
+                with pytest.raises(core.InterfaceError) as caught:
+                    await future
+                assert caught.value.pool_reason == "Closed"
+            await asyncio.wait_for(cancelled.wait(), 5)
+            if shutdown is None:
+                shutdown = asyncio.ensure_future(active.aclose())
+            done, _ = await asyncio.wait([shutdown], timeout=0.1)
+            assert not done, "shutdown finished before the auth task settled"
+            finish_auth.set()
+            await asyncio.wait_for(closing.wait(), 5)
+            done, _ = await asyncio.wait([shutdown], timeout=0.1)
+            assert not done, "shutdown finished before credential cleanup settled"
+            finish_close.set()
+            await asyncio.wait_for(shutdown, 5)
+            assert builtin_sdk.instances[0].close_finished
+            assert server.get_last_access_token() is None
+        finally:
+            finish_auth.set()
+            finish_close.set()
+            future.cancel()
+            await asyncio.gather(future, return_exceptions=True)
+            if shutdown is not None:
+                await asyncio.gather(shutdown, return_exceptions=True)
+            await active.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("interrupt", ["timeout", "cancel", "credential-timeout"])
+def test_incomplete_shutdown_can_rejoin_pending_credential_cleanup(
+    context, server, builtin_sdk, interrupt
+):
+    async def run():
+        closing = asyncio.Event()
+        close_cancelled = asyncio.Event()
+        finish_close = asyncio.Event()
+
+        async def token(instance):
+            return valid_token(instance)
+
+        async def close(instance):
+            closing.set()
+            try:
+                await finish_close.wait()
+            except asyncio.CancelledError:
+                if interrupt != "credential-timeout":
+                    raise
+                close_cancelled.set()
+                await finish_close.wait()
+
+        builtin_sdk.get_hook = token
+        builtin_sdk.close_hook = close
+        active = pool(shutdown_timeout=10 if interrupt == "cancel" else 0.5)
+        future = asyncio.ensure_future(connect(context, active))
+        shutdown = None
+        try:
+            await asyncio.wait_for(closing.wait(), 5)
+            if interrupt == "credential-timeout":
+                await asyncio.wait_for(close_cancelled.wait(), 10)
+                with pytest.raises(core.OperationalError):
+                    await future
+            else:
+                future.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await future
+            shutdown = asyncio.ensure_future(active.aclose())
+            if interrupt != "cancel":
+                with pytest.raises(core.OperationalError) as caught:
+                    await asyncio.wait_for(shutdown, 5)
+                assert caught.value.pool_reason == "ShutdownTimeout"
+            else:
+                done, _ = await asyncio.wait([shutdown], timeout=0.1)
+                assert not done
+                shutdown.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await shutdown
+            assert not builtin_sdk.instances[0].close_finished
+            with pytest.raises(core.InterfaceError) as caught:
+                await connect(context, active)
+            assert caught.value.pool_reason == "Closed"
+            shutdown = asyncio.ensure_future(active.aclose())
+            done, _ = await asyncio.wait([shutdown], timeout=0.05)
+            assert not done, "repeated shutdown lost pending credential cleanup"
+            finish_close.set()
+            await asyncio.wait_for(shutdown, 5)
+            assert builtin_sdk.instances[0].close_finished
+            assert server.get_last_access_token() is None
+        finally:
+            finish_close.set()
+            future.cancel()
+            await asyncio.gather(future, return_exceptions=True)
+            if shutdown is not None:
+                await asyncio.gather(shutdown, return_exceptions=True)
+            await active.aclose()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("expiry", [Ellipsis, None, True, 0, "near-expiry"])
 def test_ineligible_token_metadata_fails_without_sending_the_token(
     context, server, builtin_sdk, expiry

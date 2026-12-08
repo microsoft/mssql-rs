@@ -840,6 +840,11 @@ operation scope on the caller's loop for the physical open; hits acquire no toke
 and idle clients keep no Python references. Expired cached sessions are replaced,
 not refreshed in place. Synthetic loopback tests cover these contracts; live
 Azure SQL, TLS and platform evidence remain separate gates.
+The credential bridge retains a separately registered pool attempt until its
+Python auth task and owned-credential close task settle, independently of native
+acquisition cancellation or timeout. This includes disabled-at-admission opens.
+`aclose()` waits for that attempt under its original shutdown budget; an
+unsuccessful wait leaves cleanup tracked for a subsequent `aclose()`.
 
 Omitted pooled recovery count is zero; explicit nonzero values are rejected. The adapter resolves omitted
 or zero packet size to the existing async default, 4096, before key preparation.

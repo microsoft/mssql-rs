@@ -253,6 +253,12 @@ place. Owned credentials close after their task settles. Provider failures keep
 their Python cause chained but out of the message. A fresh token inside the
 margin fails closed; the pool cannot force the SDK to refresh its cache.
 
+The bridge retains a separate pool attempt through Python task completion and
+owned-credential cleanup, even after the native acquisition is cancelled or
+times out. `aclose()` joins that work within its original shutdown budget;
+timeout reports incomplete shutdown and a later `aclose()` can join again.
+This tracking also covers disabled-at-admission direct opens.
+
 Pooled AQE connections require `connect_retry_count=0`, so no token is acquired
 after login. `run_authenticated` keeps the binding and expiry checks for tracked
 recovery work; an inactive callback always fails rather than invoking an old
