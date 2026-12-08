@@ -235,8 +235,9 @@ temporal types, `xml` and `sql_variant`. Money needs no row of its own: ODBC
 names no money type - there is no `SQL_MONEY` identifier and no entry for one in
 `rgbTRANSTYPE380` - so `money` and `smallmoney` parameters are bound as
 `SQL_DECIMAL`, which is what `SQLDescribeParam` reports for them, and P8's
-decimal row carries them. What remains is the P9 series: `vector`, the character
-source for UDT, and the off-diagonal cross-product.
+decimal row carries them. What remains is the P9 series: the character source
+for UDT and the off-diagonal cross-product. `vector` (P9g) is supported natively
+since AB#50911; see the Vectors section of the [driver guide](driver-guide.md).
 
 ### Design rules
 
@@ -289,7 +290,7 @@ one task per phase.
 | P6 | [47370](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47370) | Partly done | Parity and e2e hardening |
 | P7 | [47371](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47371) | Partly done | Cleanup and follow-up hooks |
 | P8 | [47500](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47500) | Code complete | Scalar rows: bit, float, decimal, GUID, temporal, XML, variant |
-| P9 | series under [46373](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/46373) | In progress | Complete the matrix. P9a `SQL_C_NUMERIC` ([47946](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47946), closed), P9b UDT / `sql_variant` ([48248](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48248), closed), P9b_2 character -> UDT ([48815](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48815)), P9c temporal ([48246](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48246)), P9d interval sources ([48247](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48247)), P9e scalar values ([47790](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47790)), P9f the `07006` flip ([48249](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48249)), P9g vector ([48326](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48326)) |
+| P9 | series under [46373](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/46373) | In progress | Complete the matrix. P9a `SQL_C_NUMERIC` ([47946](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47946), closed), P9b UDT / `sql_variant` ([48248](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48248), closed), P9b_2 character -> UDT ([48815](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48815)), P9c temporal ([48246](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48246)), P9d interval sources ([48247](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48247)), P9e scalar values ([47790](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47790)), P9f the `07006` flip ([48249](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48249)), P9g vector ([48326](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48326), done in [50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911)) |
 
 P6 and P7 are each partly delivered in code while their work items are still
 open; the bullets under their sections mark which parts have landed.
@@ -504,8 +505,8 @@ Verified against msodbcsql source:
 - Malformed UTF-8 stays lossy - there is no msodbcsql behaviour to copy, since
   its conversion goes through `SystemLocale::FromUtf16` (`sqlccmd.cpp:10952`),
   which is not in this source tree. `22018` is tracked with AB#47565.
-- Still `HYC00`: `SQL_SS_VECTOR` (P9g, AB#48326) and `SQL_SS_TABLE` (TVPs,
-  AB#48148). `SQL_SS_UDT` binds from a `SQL_C_BINARY` buffer since AB#48248;
+- Still `HYC00`: `SQL_SS_TABLE` (TVPs, AB#48148). `SQL_SS_VECTOR` binds from
+  `SQL_C_SS_VECTOR` and `SQL_C_BINARY` since AB#50911. `SQL_SS_UDT` binds from a `SQL_C_BINARY` buffer since AB#48248;
   only the character source is still refused (P9b_2, AB#48815).
   `DescribesMaxLengthParameters` and
   `DescribedDecimalRoundTripsPrecisionAndScale` are both re-enabled - the first
@@ -939,7 +940,6 @@ reach for reasons unrelated to mssql-python.
 | 2 | `SQLExecDirect` with `PARAMSET_SIZE > 1` | `HYC00`, with or without markers | No - always prepares | AB#47939 |
 | 4 | data-at-execution combined with an array | `HYC00` at execute | No - drops to a row-by-row loop when any parameter is DAE | AB#47958 |
 | 5 | output / `InputOutput` parameters in arrays only (`SQL_ATTR_PARAMSET_SIZE > 1`) | binding accepted; array execution returns `HYC00` | No - binds `SQL_PARAM_INPUT` only | AB#48148 |
-| 6 | array stride for `SQL_C_SS_VECTOR` | binding refused | No - never binds the vector C type | AB#48326 |
 | 8 | server reports fewer sets than `PARAMSET_SIZE` with no error | `SQL_SUCCESS_WITH_INFO` and `01000` naming the reported count; msodbcsql returns `SQL_SUCCESS`; no known server behaviour produces it | n/a - not consumer-gated | AB#47945 |
 | 9 | `SQL_DIAG_ROW_NUMBER` on a diagnostic raised during array execution | always `SQL_NO_ROW_NUMBER` - no per-set attribution is plumbed through `post_tds_error` yet, so a batch with several failing sets reports several records with no mapping back to the row that produced each one | No - the array errors surface, but `AppendDiagRecords` reads records with `SQLGetDiagRecW` and its only `SQLGetDiagFieldW` call asks for `SQL_DIAG_SQLSTATE`, so the missing attribution is never observed | microsoft/mssql-rs#541 |
 
@@ -1012,7 +1012,7 @@ consumer reachability has not been assessed.
   conversions (P9e, AB#47790) **[reachable]**, the `HYC00` -> `07006` flip
   (P9f, AB#48249) **[not reachable** - mssql-python never binds a missing cell,
   so the state it would report is never observed**]**, and `vector`
-  (P9g, AB#48326) **[not reachable]**. TVPs are tracked separately by AB#48148
+  (P9g, AB#48326, done in AB#50911). TVPs are tracked separately by AB#48148
   **[not reachable** - no `SQL_SS_TABLE` binding**]**. `ColumnSize` bounds a
   data-at-execution value within the character and binary families, enforced
   against the accumulated total on the `SQLPutData` that breaches it (`22001`);
