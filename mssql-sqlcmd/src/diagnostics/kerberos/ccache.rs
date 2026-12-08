@@ -183,6 +183,7 @@ mod mit {
         cccol_cursor_next: c"krb5_cccol_cursor_next" => fn(Context, CollectionCursor, *mut Ccache) -> Code;
         cccol_cursor_free: c"krb5_cccol_cursor_free" => fn(Context, *mut CollectionCursor) -> Code;
         timeofday: c"krb5_timeofday" => fn(Context, *mut i32) -> Code;
+        is_config_principal: c"krb5_is_config_principal" => fn(Context, Principal) -> c_uint;
     }
 
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
@@ -483,10 +484,15 @@ mod mit {
         }
 
         fn listed(&self, creds: &Creds, now: i64) -> Option<Listed> {
-            let server = self.krb5.name(creds.server)?;
-            if server.starts_with("X-CACHECONF:") {
+            let Krb5 { library, context } = *self.krb5;
+            // A configuration entry the library keeps in the cache (its realm
+            // is `X-CACHECONF:`), not a ticket.
+            // SAFETY: a live context; `creds.server` was filled by
+            // krb5_cc_next_cred.
+            if unsafe { (library.is_config_principal)(context, creds.server) } != 0 {
                 return None;
             }
+            let server = self.krb5.name(creds.server)?;
             // MIT reads timestamps as unsigned, past 2038.
             let ends = (creds.times.endtime != 0).then(|| i64::from(creds.times.endtime as u32));
             let encoded = (!creds.ticket.data.is_null() && creds.ticket.length > 0).then(|| {
@@ -555,9 +561,10 @@ mod tests {
 
     /// A version 4 `FILE` cache, as MIT krb5 writes it, of `principal`, its
     /// header holding the KDC's `offset` from this computer's clock, with
-    /// ticket-granting tickets: `(client, ends)`.
+    /// entries `(client, server, ends)`: a configuration entry, whose realm
+    /// is `X-CACHECONF:`, has no times.
     #[cfg(target_os = "linux")]
-    fn file_cache(offset: i32, principal: &str, tgts: &[(&str, u32)]) -> Vec<u8> {
+    fn file_cache(offset: i32, principal: &str, entries: &[(&str, &str, u32)]) -> Vec<u8> {
         fn data(out: &mut Vec<u8>, bytes: &[u8]) {
             out.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
             out.extend_from_slice(bytes);
@@ -581,12 +588,13 @@ mod tests {
         out.extend_from_slice(&offset.to_be_bytes());
         out.extend_from_slice(&0_i32.to_be_bytes());
         name(&mut out, principal);
-        for (client, ends) in tgts {
+        for (client, server, ends) in entries {
             name(&mut out, client);
-            name(&mut out, "krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL");
+            name(&mut out, server);
             out.extend_from_slice(&18_u16.to_be_bytes());
             data(&mut out, &[0; 32]);
-            for time in [ends - 36_000, ends - 36_000, *ends, 0] {
+            let start = ends.saturating_sub(36_000);
+            for time in [start, start, *ends, 0] {
                 out.extend_from_slice(&time.to_be_bytes());
             }
             // Not a session-key ticket; no flags, addresses or authorization
@@ -604,26 +612,29 @@ mod tests {
     /// MIT krb5's library reads a `FILE` cache by its own clock, which the
     /// KDC's offset in the cache's header moves: a ticket that ended by this
     /// computer's clock, two hours ahead of the KDC's, is still valid. A
-    /// ticket of another client than the cache's principal is not its own.
-    /// Where the library is not installed, nothing is read.
+    /// ticket of another client than the cache's principal is not its own,
+    /// and the library's configuration entries are not tickets: with no SPN
+    /// known, one does not pass for a usable service ticket. Where the
+    /// library is not installed, nothing is read.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_cache_is_read_by_the_librarys_clock_and_for_its_principal() {
         let now = u32::try_from(super::super::credentials::unix_now()).unwrap();
-        let read = |offset: i32, tgts: &[(&str, u32)]| {
+        let read = |offset: i32, entries: &[(&str, &str, u32)]| {
             let path = std::env::temp_dir().join(format!(
                 "sqlcmd-diagnose-ccache-{}-{offset}-{}",
                 std::process::id(),
-                tgts.len()
+                entries.len()
             ));
-            std::fs::write(&path, file_cache(offset, "testuser@EXAMPLE.LOCAL", tgts)).unwrap();
+            std::fs::write(&path, file_cache(offset, "testuser@EXAMPLE.LOCAL", entries)).unwrap();
             let name = std::ffi::CString::new(format!("FILE:{}", path.display())).unwrap();
             let credentials = mit::read_named(None, &name);
             std::fs::remove_file(&path).unwrap();
             credentials
         };
-        let ended = [("testuser@EXAMPLE.LOCAL", now - 3600)];
-        let Some(by_this_clock) = read(0, &ended) else {
+        let tgt = "krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL";
+        let ended = ("testuser@EXAMPLE.LOCAL", tgt, now - 3600);
+        let Some(by_this_clock) = read(0, &[ended]) else {
             return;
         };
         assert_eq!(
@@ -631,10 +642,22 @@ mod tests {
             Some("testuser@EXAMPLE.LOCAL")
         );
         assert_eq!(by_this_clock.state, State::Expired, "{by_this_clock:#?}");
-        let by_the_kdcs = read(-7200, &ended).unwrap();
+        let by_the_kdcs = read(-7200, &[ended]).unwrap();
         assert_eq!(by_the_kdcs.state, State::Valid, "{by_the_kdcs:#?}");
 
-        let bobs = read(0, &[("bob@EXAMPLE.LOCAL", now + 3600), ended[0]]).unwrap();
+        let bobs = read(0, &[("bob@EXAMPLE.LOCAL", tgt, now + 3600), ended]).unwrap();
         assert_eq!(bobs.state, State::Expired, "{bobs:#?}");
+
+        let configuration = (
+            "testuser@EXAMPLE.LOCAL",
+            "krb5_ccache_conf_data/start_realm@X-CACHECONF:",
+            0,
+        );
+        let configured = read(0, &[ended, configuration]).unwrap();
+        assert_eq!(configured.state, State::Expired, "{configured:#?}");
+        assert!(
+            !configured.usable_service_ticket_spn_unknown,
+            "{configured:#?}"
+        );
     }
 }
