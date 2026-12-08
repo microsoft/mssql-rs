@@ -161,10 +161,11 @@ rejection, including keyword casing, without adding native vector support.
 This case applies only when the consumer recognizes the keyword, preserving
 compatibility with 1.18.0 and the completeness check for future keywords.
 
-The PR pipeline has dedicated Windows/Linux/macOS key-contract legs. Their
-configuration is not proof of passing results. Existing live-SQL regression jobs
-remain separate; no key-only test claims pooled acquisition, SPID reuse or reset.
-These legs intentionally test the latest supported consumer release: newly
+The key-contract checks are separate `pool-key`-profile test steps in those
+existing jobs. Their configuration is not proof of passing results. Live-SQL
+regression steps remain separate; no key-only test claims pooled acquisition,
+SPID reuse or reset.
+These steps intentionally test the latest supported consumer release: newly
 accepted options or changed private parser contracts fail CI until reconciled,
 including on otherwise unrelated Rust PRs. There is no older-version fallback.
 
