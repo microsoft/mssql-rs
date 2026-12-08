@@ -60,6 +60,22 @@ pub(crate) fn map_pool_error(error: PoolError) -> PyErr {
             map_tds_error("Async pool operation failed", *error, Vec::new())
         }
         PoolError::Internal { .. } | PoolError::InvalidSession => InternalError::new_err(message),
+        PoolError::Open(OpenError::Provider(source)) => match source.downcast::<PyErr>() {
+            Ok(cause) => Python::attach(|py| {
+                let cancelled = py
+                    .import("asyncio")
+                    .and_then(|module| module.getattr("CancelledError"))
+                    .is_ok_and(|class| cause.is_instance(py, &class));
+                if cancelled {
+                    return *cause;
+                }
+                // Chain the original provider exception; never copy its text.
+                let mapped = OperationalError::new_err(message);
+                mapped.set_cause(py, Some(*cause));
+                mapped
+            }),
+            Err(_) => OperationalError::new_err(message),
+        },
         _ => OperationalError::new_err(message),
     };
     Python::attach(|py| mapped.value(py).setattr("pool_reason", reason))

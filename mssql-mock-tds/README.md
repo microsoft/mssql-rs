@@ -244,7 +244,9 @@ login, unmatched RPCs, and transaction-begin replies respectively.
 set's metadata. `set_data_classification_ack` (`DataClassificationAck`) controls
 how Login7's Data Classification request is acknowledged; with
 `set_session_recovery` and `close_connection_after`, tests can drive session
-recovery.
+recovery. `set_reset_connection_ack(true)` acknowledges RESETCONNECTION
+requests so pooled-reuse tests can check out a cached session; it is off by
+default so tests can still model a server that omits the acknowledgement.
 
 ## Current limitations
 
@@ -254,6 +256,7 @@ recovery.
 | Unregistered requests | Unmatched SQL batches and RPCs return an empty DONE response, not an unknown-query error. Register expected responses explicitly. |
 | RPC | Matches registered text as uppercase UTF-16LE bytes within the raw request; send uppercase SQL on this path. No general parameter decoder, stored-procedure execution, or cursor engine. |
 | Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Isolation and data changes are not enforced. |
+| Session reset | An opted-in RESETCONNECTION acknowledgement models the protocol response only; no session state is actually reset. |
 | Types and metadata | Only the types above are exposed; metadata is simplified, not a full SQL Server schema model. |
 | Packet sizes | Responses are not fragmented. Keep each complete response within the advertised 4096-byte packet size, including the 8-byte header and all tokens; clients such as `TdsClient` reject larger packets. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
 | Authentication | Login flows and token inspection are test aids, not credential verification. |

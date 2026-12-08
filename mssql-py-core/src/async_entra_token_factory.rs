@@ -101,7 +101,7 @@ impl AsyncPythonEntraIdTokenFactory {
     ) -> PyResult<AcquiredToken> {
         let scope = token_scope(spn)?;
         Python::attach(|py| {
-            if validate_public_target(py, &scope, sts_url)? != tenant {
+            if !validate_public_target(py, &scope, sts_url)?.eq_ignore_ascii_case(tenant) {
                 return Err(PyValueError::new_err("Entra authority tenant changed"));
             }
             Ok(())

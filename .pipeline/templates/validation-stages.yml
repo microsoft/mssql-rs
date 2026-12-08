@@ -998,24 +998,31 @@ stages:
           }
           & $python -m pip install 'maturin>=1.0,<2.0' 'pytest>=7.0' 'pytest-asyncio>=0.21.0' 'python-dotenv>=1.0.0' 'azure-identity>=1.25.3' 'aiohttp>=3.12'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The real consumer parser backs the pooled identity parity test. It pins
+          # a published mssql-python-rs, which the fresh wheels below replace.
+          & $python -m pip install -r mssql-py-core/tests/requirements-pool-key.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $wheels = Join-Path '$(Agent.TempDirectory)' 'recovery-auth-wheels'
           foreach ($manifest in @('mssql-py-core/Cargo.toml', 'mssql-mock-tds-py/Cargo.toml')) {
             & $python -m maturin build --manifest-path $manifest --interpreter $python --auditwheel skip --out $wheels
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           foreach ($wheel in Get-ChildItem $wheels -Filter '*.whl') {
-            & $python -m pip install --no-deps $wheel.FullName
+            & $python -m pip install --no-deps --force-reinstall $wheel.FullName
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          & $python -c "import mssql_mock_tds, mssql_py_core; assert hasattr(mssql_py_core, '_EntraRecoveryAuth'); assert hasattr(mssql_mock_tds.PyMockTdsServer, 'set_reset_connection_ack')"
+          if ($LASTEXITCODE -ne 0) { throw 'Fresh debug extensions were not the ones imported.' }
           $junit = '$(Agent.TempDirectory)/recovery-auth-junit.xml'
-          & $python -m pytest mssql-py-core/tests/test_async_entra_id_token_factory.py mssql-py-core/tests/test_async_entra_id_connect.py mssql-py-core/tests/test_async_entra_builtin_credentials.py mssql-py-core/tests/test_async_entra_recovery.py -q --tb=short -ra --junitxml=$junit
+          # Live tests are opt-in integration tests; mock contracts must not skip.
+          & $python -m pytest mssql-py-core/tests/test_async_entra_id_token_factory.py mssql-py-core/tests/test_async_entra_id_connect.py mssql-py-core/tests/test_async_entra_builtin_credentials.py mssql-py-core/tests/test_async_entra_recovery.py mssql-py-core/tests/test_pool_managed_identity.py -m "not integration" -q --tb=short -ra --junitxml=$junit
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $suites = @(([xml](Get-Content $junit -Raw)).SelectNodes('//testsuite'))
           $testCount = ($suites | Measure-Object -Property tests -Sum).Sum
           if ($testCount -lt 1 -or ($suites | Where-Object { [int]$_.skipped -gt 0 })) {
-            throw 'Recovery authentication contracts must execute without skipped tests.'
+            throw 'Recovery and pooled identity authentication contracts must execute without skipped tests.'
           }
-        displayName: Build fresh extensions and verify Python recovery authentication
+        displayName: Build fresh extensions and verify Python recovery and pooled identity authentication
       - task: PublishTestResults@2
         condition: succeededOrFailed()
         inputs:

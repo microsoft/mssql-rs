@@ -17,8 +17,11 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::async_connection::PyAsyncConnection;
+use crate::async_entra_credentials::BuiltInEntraCredential;
+use crate::async_entra_token_factory::AsyncPythonEntraIdTokenFactory;
 use crate::async_errors::{InterfaceError, InternalError, map_pool_error};
 use crate::async_handle::{ConnHandle, LogicalConnection};
+use crate::pool::auth::RecoveryAuth;
 use crate::pool::config::PoolConfig;
 use crate::pool::connection::{ConnectionFactory, SqlConnectionFactory};
 use crate::pool::control::AcquireControl;
@@ -359,6 +362,7 @@ pub(crate) fn connect<'py>(
     timeout: Option<&Bound<'_, PyAny>>,
     level: Option<&str>,
     token_provider: bool,
+    managed_identity_tenant: Option<&str>,
     autocommit: bool,
     dispatch: Option<tracing::Dispatch>,
     started: Instant,
@@ -371,7 +375,7 @@ pub(crate) fn connect<'py>(
     let requested = isolation(level)?;
     if token_provider {
         return Err(InterfaceError::new_err(
-            "Pooled connections support only SQL password authentication",
+            "Pooled connections support only SQL password or user-assigned managed identity authentication",
         ));
     }
     let options = options.copy()?;
@@ -399,20 +403,49 @@ pub(crate) fn connect<'py>(
         }
     };
     options.set_item("packet_size", packet_size)?;
-    let prepared = crate::connection_key::prepare_sql_connection(&options).map_err(|error| {
-        if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
-            InterfaceError::new_err("Invalid or unsupported pooled SQL-password connection options")
-        } else {
-            InternalError::new_err("Failed to prepare pooled SQL-password connection options")
+    let prepared = crate::connection_key::prepare_connection(&options, managed_identity_tenant)
+        .map_err(|error| {
+            if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
+                InterfaceError::new_err("Invalid or unsupported pooled connection options")
+            } else {
+                InternalError::new_err("Failed to prepare pooled connection options")
+            }
+        })?;
+    let (key, spec) = prepared.into_parts();
+    let mut auth_cancellation_callback = None;
+    // Build on the caller's running loop; the per-key manager never stores it.
+    let factory: Box<dyn ConnectionFactory> = match spec.managed_identity_tenant() {
+        None => Box::new(SqlConnectionFactory),
+        Some(tenant) => {
+            let adapter = AsyncPythonEntraIdTokenFactory::built_in(
+                py,
+                BuiltInEntraCredential::ManagedIdentity {
+                    client_id: Some(spec.context().user_name.clone()),
+                },
+            )?;
+            auth_cancellation_callback = Some(adapter.connection_cancellation_callback(py)?);
+            let binding = spec.expected_auth().clone();
+            let retained =
+                RecoveryAuth::new(binding.clone(), tenant.to_owned()).map_err(map_pool_error)?;
+            // The explicit selector is immutable configuration, so its prepared
+            // binding is the current identity epoch for this call.
+            Box::new(
+                retained
+                    .activate(
+                        adapter,
+                        move || Ok(binding.clone()),
+                        pool.inner.config.token_refresh_margin(),
+                    )
+                    .map_err(map_pool_error)?,
+            )
         }
-    })?;
+    };
     let attempt = pool.inner.register()?;
     let control = AcquireControl::from_timeout(started, budget, attempt.cancel.clone())
         .map_err(map_pool_error)?;
     control
         .check(AcquireStage::Admission)
         .map_err(map_pool_error)?;
-    let (key, spec) = prepared.into_parts();
     let pool = pool.inner.clone();
     let delivery = ConnectDelivery::new(Some(attempt), Some(control.deadline()));
     let native_attempt = delivery.native_attempt()?;
@@ -424,13 +457,7 @@ pub(crate) fn connect<'py>(
         let cancel = control.cancellation().clone();
         let handle = match pool
             .manager
-            .acquire(
-                key,
-                &spec,
-                &SqlConnectionFactory,
-                requested.clone(),
-                control,
-            )
+            .acquire(key, &spec, factory.as_ref(), requested.clone(), control)
             .await
             .map_err(map_pool_error)?
         {
@@ -441,10 +468,7 @@ pub(crate) fn connect<'py>(
                 let opened = control
                     .run(AcquireStage::Open, async {
                         let cancel = mssql_tds::core::CancelHandle::new();
-                        SqlConnectionFactory
-                            .open(&spec, &cancel)
-                            .await
-                            .map_err(PoolError::from)
+                        factory.open(&spec, &cancel).await.map_err(PoolError::from)
                     })
                     .await
                     .map_err(map_pool_error)?;
@@ -458,6 +482,8 @@ pub(crate) fn connect<'py>(
                 ConnHandle::Direct(Box::new(client))
             }
         };
+        // Login is complete; no idle client may keep the caller's credential scope.
+        drop(factory);
         let connection = Arc::new(LogicalConnection::from_handle(
             handle,
             pool.config.cleanup_timeout(),
@@ -474,13 +500,20 @@ pub(crate) fn connect<'py>(
             .map_err(map_pool_error)?;
         Ok(result)
     };
-    delivery.bind(
+    let public = delivery.bind(
         py,
         Box::pin(crate::async_connection::with_optional_dispatch(
             future,
             future_dispatch,
         )),
-    )
+    )?;
+    // Lets token completion observe public cancellation on the owning loop
+    // before delivery callbacks run.
+    if let Some(callback) = auth_cancellation_callback {
+        callback.borrow(py).bind_future(&public)?;
+        public.call_method1("add_done_callback", (callback,))?;
+    }
+    Ok(public)
 }
 
 pub(crate) fn duration(

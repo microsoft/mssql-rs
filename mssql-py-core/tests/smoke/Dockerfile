@@ -10,11 +10,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends libssl3 \
 WORKDIR /app
 
 COPY *.whl ./
-RUN pip install --no-cache-dir *.whl pytest python-dotenv azure-identity
+RUN pip install --no-cache-dir *.whl pytest python-dotenv azure-identity aiohttp
 
 COPY tests/ tests/
 COPY pytest.ini .
 
 RUN mkdir -p /results
 
-CMD ["pytest", "tests/smoke/", "-v", "--tb=short", "--junitxml=/results/smoke-results.xml"]
+CMD ["pytest", "tests/smoke/", "tests/test_pool_managed_identity.py::test_live_user_assigned_identity_reuses_one_session", "-v", "--tb=short", "--junitxml=/results/smoke-results.xml"]

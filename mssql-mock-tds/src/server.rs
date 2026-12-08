@@ -479,7 +479,7 @@ impl ConnectionProcessor {
         };
 
         // Process the packet and build response
-        let response = match header.packet_type {
+        let mut response = match header.packet_type {
             PacketType::Login7 => {
                 debug!("Handling Login7 from {}", self.addr);
 
@@ -889,6 +889,30 @@ impl ConnectionProcessor {
                 None
             }
         };
+
+        // A reassembled batch keeps its first header, which carries RESETCONNECTION.
+        if self.is_authenticated
+            && matches!(
+                header.packet_type,
+                PacketType::SqlBatch | PacketType::RpcRequest
+            )
+            && packet_data[1] & 0x18 != 0
+            && self.query_registry.lock().await.reset_connection_ack()
+            && let Some(packet) = response.as_mut()
+        {
+            const RESET_ACK: [u8; 6] = [0xE3, 3, 0, 0x12, 0, 0];
+            let length = u16::from_be_bytes([packet[2], packet[3]])
+                .checked_add(RESET_ACK.len() as u16)
+                .ok_or_else(|| {
+                    ProtocolError::Protocol("Reset response exceeds one packet".to_string())
+                })?;
+            let mut acknowledged = BytesMut::with_capacity(packet.len() + RESET_ACK.len());
+            acknowledged.extend_from_slice(&packet[..PACKET_HEADER_SIZE]);
+            acknowledged[2..4].copy_from_slice(&length.to_be_bytes());
+            acknowledged.extend_from_slice(&RESET_ACK);
+            acknowledged.extend_from_slice(&packet[PACKET_HEADER_SIZE..]);
+            *packet = acknowledged;
+        }
 
         Ok(response)
     }
