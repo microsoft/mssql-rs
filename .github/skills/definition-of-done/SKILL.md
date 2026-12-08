@@ -73,7 +73,10 @@ There is no "silently partial" bucket:
      `yarn format:check`), `mssql-py-core` (`./dev/test-python.sh` / `pytest`), `mssql-odbc` e2e
      (`mssql-odbc/tests/e2e/run_e2e.sh`).
 6. **Sync docs and PR checklist.** Update user-facing READMEs or guides only when behavior or
-   limitations changed, and ensure every checked validation item reflects an actual run.
+   limitations changed, and ensure every checked validation item reflects an actual run. When a
+   change alters a caching, ownership, or layout invariant, re-read the entire enclosing section of
+   any affected design doc (not just keyword grep hits) and audit sibling `///` doc comments in the
+   touched modules so adjacent bullets and comments cannot contradict each other.
 
 ## Validate
 

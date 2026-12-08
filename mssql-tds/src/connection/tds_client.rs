@@ -792,21 +792,10 @@ impl MarsClientState {
 
     fn reset_for_reuse(&mut self) {
         debug_assert!(self.is_child_session);
-        self.primary_token = None;
-        self.primary_reset_guard = None;
-        self.reset_acked = false;
-        self.reset_withdrawn = false;
-        self.txn_envchange_applied = false;
-        self.operation_in_flight = false;
-        self.batch_env = EnvFields::default();
-        self.request_interval = None;
-        self.in_tm_request = false;
-        self.session_hold = None;
-        self.internal_txn_owner = std::sync::Weak::new();
-        self.admission_elapsed = Duration::ZERO;
-        self.lease_token = None;
-        self.lease_reset_guard = None;
-        self.lease_checkout_generation = 0;
+        *self = Self {
+            synced_env_version: self.synced_env_version,
+            ..Self::new_child()
+        };
     }
 }
 
@@ -2022,10 +2011,12 @@ impl TdsClient {
         if let Some(spare) = spare_row_pause.as_mut() {
             let empty =
                 Arc::clone(EMPTY_METADATA.get_or_init(|| Arc::new(ColMetadataToken::default())));
-            spare.next_column_index = 0;
-            spare.metadata = empty;
-            spare.nbc_null_bitmap = None;
-            spare.decryptor = None;
+            **spare = RowPauseState {
+                next_column_index: 0,
+                metadata: empty,
+                nbc_null_bitmap: None,
+                decryptor: None,
+            };
         }
         *spare_plp_pause = None;
         *row_already_positioned = false;
@@ -2130,6 +2121,68 @@ impl TdsClient {
                 .as_ref()
                 .map(ResetCarrierGuard::mode)
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mars_reset_acked_for_test(&mut self) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.reset_acked = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mars_reset_withdrawn_for_test(&mut self) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.reset_withdrawn = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigger_reset_ack_for_test(&mut self) {
+        self.on_reset_connection_ack();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_spare_row_pause_for_test(
+        &mut self,
+        metadata: Arc<ColMetadataToken>,
+    ) -> *const RowPauseState {
+        let boxed = Box::new(RowPauseState {
+            next_column_index: 1,
+            metadata,
+            nbc_null_bitmap: None,
+            decryptor: None,
+        });
+        let ptr = std::ptr::from_ref(boxed.as_ref());
+        self.spare_row_pause = Some(boxed);
+        ptr
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spare_row_pause_ptr_for_test(&self) -> Option<*const RowPauseState> {
+        self.spare_row_pause
+            .as_deref()
+            .map(std::ptr::from_ref::<RowPauseState>)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_dml_counts_for_test(&mut self, count: usize) {
+        self.dml_result_counts.extend(0..count as i64);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dml_counts_capacity_for_test(&self) -> usize {
+        self.dml_result_counts.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_count_map_for_test(&mut self) {
+        self.count_map.insert(CurrentCommand::Select, 1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_map_stats_for_test(&self) -> (usize, usize) {
+        (self.count_map.len(), self.count_map.capacity())
     }
 
     pub(crate) fn mars_lease_is_generation_current(&self) -> bool {
@@ -2547,19 +2600,17 @@ impl TdsClient {
         if let Some(state) = self.mars_state.as_mut() {
             state.reset_acked = true;
             state.batch_env = EnvFields::default();
-            state.synced_env_version = None;
         }
         if let Some(mars) = &self.mars {
             mars.on_reset_connection_ack();
-            mars.sync_env_into_settings(&mut self.negotiated_settings);
-            // Siblings wait for the reset only until the server acknowledges it,
-            // not until the primary's batch is drained.
-            if let Some(mut guard) = self
-                .mars_state
-                .as_mut()
-                .and_then(|state| state.primary_reset_guard.take())
-            {
-                guard.mark_acknowledged();
+            let synced = mars.sync_env_into_settings(&mut self.negotiated_settings);
+            if let Some(state) = self.mars_state.as_mut() {
+                state.synced_env_version = Some(synced);
+                // Siblings wait for the reset only until the server acknowledges it,
+                // not until the primary's batch is drained.
+                if let Some(mut guard) = state.primary_reset_guard.take() {
+                    guard.mark_acknowledged();
+                }
             }
         } else {
             self.recovery_context.session_state_table.reset();

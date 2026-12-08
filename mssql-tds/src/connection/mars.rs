@@ -677,9 +677,7 @@ impl SharedPreparedState {
     }
 
     pub(crate) fn clear_for_reset_or_reconnect(&mut self) {
-        self.prepared_handles.clear();
-        self.prepared_param_encryption.clear();
-        self.query_metadata_cache = QueryMetadataCache::new();
+        *self = Self::new();
     }
 }
 
@@ -844,8 +842,10 @@ pub(crate) struct MarsConnection {
     describe_round_trips: AtomicU64,
     /// Immutable template of negotiated session settings (packet size, features, versions).
     negotiated_template: Mutex<NegotiatedSettings>,
-    /// Settings of dropped session clients, reused by later ones of the same login
-    /// instead of deep-cloning `negotiated_template` for every command.
+    /// Settings of dropped (non-cached) session clients, reused when building
+    /// a fresh client over a new or bare-transport session instead of
+    /// deep-cloning `negotiated_template`. Clean child clients are retained
+    /// whole inside `session_cache`.
     spare_settings: Mutex<Vec<NegotiatedSettings>>,
     cleanup_tasks: Mutex<JoinSet<()>>,
     /// Settlements in flight: sessions of requests that finished or were
@@ -1529,8 +1529,8 @@ impl MarsConnection {
         Ok(client)
     }
 
-    /// Keeps a dropped session client's settings for the next session client;
-    /// only the environment fields differ between them, and those are re-synced.
+    /// Keeps a dropped (non-cached) session client's settings for the next
+    /// freshly built client; only the environment fields differ and are re-synced.
     pub(crate) fn recycle_session_settings(&self, settings: NegotiatedSettings) {
         if self.is_dead() {
             return;
@@ -3252,7 +3252,7 @@ impl MarsSessionLease {
             .is_some_and(|client| client.mars_lease_is_from(&handle.mars))
     }
 
-    /// Cleanly releases this session, returning its `[MC-SMP]` transport to the
+    /// Cleanly releases this session, returning its reset session client to the
     /// 10-session cache when clean, or settling via dirty-drop otherwise.
     pub fn release(mut self) {
         self.sync_post_token_state();
@@ -5544,10 +5544,10 @@ mod tests {
             let ptr = std::ptr::from_ref::<TdsClient>(&lease);
             assert!(lease.mars_synced_env_version().is_some());
             lease.execution_context.set_transaction_descriptor(99);
-            // Keep `synced_env_version` intact (`Some(n)`) so the next checkout
-            // must detect that `database_change_count` moved on and re-sync all
-            // five environment fields (catching a broken `synced.is_some()` skip).
-            lease.negotiated_settings.language = "fr_FR".to_string();
+            // Keep `synced_env_version` intact (`Some(n)`): while
+            // `database_change_count` has not moved, `sync_env_into_client`
+            // skips copying, so this sentinel survives a clean reuse.
+            lease.negotiated_settings.language = "unchanged_sentinel".to_string();
             lease.last_return_status = crate::connection::tds_client::ReturnStatus::Received(7);
             lease.current_result_set_has_been_read_till_end = true;
             lease.release();
@@ -5558,6 +5558,22 @@ mod tests {
         // Only `mars` and `handle` hold strong refs; the cached client does not.
         assert_eq!(Arc::strong_count(&mars), 2);
 
+        // Unchanged `database_change_count` exercises the fast-path skip (falsifies always-miss).
+        {
+            let lease = handle.try_acquire_session_now().unwrap().unwrap();
+            assert_eq!(std::ptr::from_ref::<TdsClient>(&lease), first_ptr);
+            assert_eq!(
+                lease.last_return_status,
+                crate::connection::tds_client::ReturnStatus::NotReceived
+            );
+            assert!(!lease.current_result_set_has_been_read_till_end);
+            assert_eq!(lease.negotiated_settings.language, "unchanged_sentinel");
+            assert_eq!(lease.last_rows_affected(), -1);
+            lease.release();
+        }
+
+        // Advancing `database_change_count` while cached client holds `Some(n)`
+        // must re-sync all five fields (falsifies always-hit `synced.is_some()`).
         let mut batch = create_test_negotiated_settings_internal();
         batch.database = "db_after_reuse".to_string();
         mars.begin_batch_env_mutation();
@@ -5574,21 +5590,16 @@ mod tests {
         {
             let lease = handle.try_acquire_session_now().unwrap().unwrap();
             assert_eq!(std::ptr::from_ref::<TdsClient>(&lease), first_ptr);
-            assert_eq!(
-                lease.last_return_status,
-                crate::connection::tds_client::ReturnStatus::NotReceived
-            );
-            assert!(!lease.current_result_set_has_been_read_till_end);
             assert_eq!(lease.execution_context.get_transaction_descriptor(), 42);
             assert_eq!(lease.negotiated_settings.database, "db_after_reuse");
             assert_eq!(lease.negotiated_settings.language, ns.language);
-            assert_eq!(lease.last_rows_affected(), -1);
             lease.release();
         }
 
-        // A local ENVCHANGE clears `synced_env_version` so even without a
-        // subsequent change to `database_change_count`, a reused client
-        // re-syncs from `SharedEnvState`.
+        // Local ENVCHANGE invalidation isolated from `commit_batch_env`:
+        // `apply_env_change_token` clears `synced_env_version` before
+        // `SharedEnvState::database_change_count` advances, so an immediate
+        // `sync_env_into_client` restores the shared language even at the same count.
         {
             let mut lease = handle.try_acquire_session_now().unwrap().unwrap();
             assert_eq!(std::ptr::from_ref::<TdsClient>(&lease), first_ptr);
@@ -5600,15 +5611,32 @@ mod tests {
                 )),
             };
             lease.apply_env_change_token(&lang_change).unwrap();
-            assert!(lease.mars_synced_env_version().is_none());
             assert_eq!(lease.negotiated_settings.language, "Deutsch");
+            mars.sync_env_into_client(&mut lease);
+            assert_eq!(lease.negotiated_settings.language, ns.language);
+            lease.abort_mars_batch_env_if_dirty();
+            lease.release();
+        }
+        // Clear the uncertainty left by `abort_mars_batch_env_if_dirty` so
+        // synchronous `try_acquire_session_now` can run the next check.
+        mars.shared_env.lock().unwrap().env_state_uncertain = false;
+
+        // `on_reset_connection_ack` syncs to login defaults and records the new
+        // `database_change_count`, so the next checkout skips re-syncing until
+        // another env change occurs.
+        {
+            let mut lease = handle.try_acquire_session_now().unwrap().unwrap();
+            assert_eq!(std::ptr::from_ref::<TdsClient>(&lease), first_ptr);
+            lease.trigger_reset_ack_for_test();
+            assert_eq!(lease.negotiated_settings.database, ns.database);
+            assert_eq!(lease.negotiated_settings.language, ns.language);
+            lease.negotiated_settings.language = "post_reset_sentinel".to_string();
             lease.release();
         }
         {
             let lease = handle.try_acquire_session_now().unwrap().unwrap();
             assert_eq!(std::ptr::from_ref::<TdsClient>(&lease), first_ptr);
-            assert_eq!(lease.negotiated_settings.language, "Deutsch");
-            assert!(lease.mars_synced_env_version().is_some());
+            assert_eq!(lease.negotiated_settings.language, "post_reset_sentinel");
             lease.release();
         }
 
@@ -5622,7 +5650,7 @@ mod tests {
             let lease = handle.try_acquire_session_now().unwrap().unwrap();
             assert_eq!(std::ptr::from_ref::<TdsClient>(&lease), first_ptr);
             assert_eq!(lease.negotiated_settings.client_connection_id, new_login);
-            assert_eq!(lease.negotiated_settings.database, "db_after_reuse");
+            assert_eq!(lease.negotiated_settings.database, ns.database);
             lease.release();
         }
 
@@ -5634,9 +5662,10 @@ mod tests {
         );
     }
 
-    /// The uncontended fast path on `read_txn_barrier` and `lock_txn_barrier`
-    /// still honors pre-cancelled handles and blocks behind an opposing guard.
-    #[tokio::test]
+    /// The uncontended fast path on `read_txn_barrier`, `lock_txn_barrier`, and
+    /// `wait_for_settlements` still honors pre-cancelled handles, expired
+    /// deadlines, active settlements, and opposing guards.
+    #[tokio::test(start_paused = true)]
     async fn txn_barrier_fast_path_respects_cancel_and_contention() {
         let (client_stream, _server_stream) = duplex(64 * 1024);
         let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
@@ -5657,6 +5686,39 @@ mod tests {
             mars.lock_txn_barrier(None, Some(&cancelled)).await,
             Err(Error::OperationCancelledError(_))
         ));
+
+        // Expired deadline on an uncontended barrier must fall through to
+        // `bounded_wait` and report `TimeoutError` rather than taking the lock.
+        let past = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(
+            mars.read_txn_barrier(Some(past), None).await,
+            Err(Error::TimeoutError(_))
+        ));
+        assert!(matches!(
+            mars.lock_txn_barrier(Some(past), None).await,
+            Err(Error::TimeoutError(_))
+        ));
+
+        // `wait_for_settlements` fast-path only bypasses when `settlements == 0`.
+        mars.settlements.fetch_add(1, Ordering::AcqRel);
+        let mars_settle = Arc::clone(&mars);
+        let settler =
+            tokio::spawn(async move { mars_settle.wait_for_settlements(None, None).await });
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !settler.is_finished(),
+            "wait_for_settlements must block while a settlement is in flight"
+        );
+        mars.settlements.fetch_sub(1, Ordering::AcqRel);
+        mars.settled_notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), settler)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
 
         let future = tokio::time::Instant::now() + Duration::from_secs(30);
         let write = mars.lock_txn_barrier(Some(future), None).await.unwrap();
@@ -5685,5 +5747,93 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    /// Cold-outlined `MarsSessionLease::sync_post_token_state` settles both
+    /// acknowledged resets (unblocking siblings) and withdrawn resets (re-arming
+    /// without retiring the connection).
+    #[tokio::test]
+    async fn mars_lease_sync_post_token_state_settles_ack_and_withdrawal() {
+        let (client_stream, _server_stream) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            mux,
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let handle = MarsHandle::new(Arc::clone(&mars));
+
+        // 1. Acknowledged reset transitions InFlight -> Idle so siblings can check out.
+        mars.try_prepare_reset(false).unwrap();
+        let mut carrier = handle.try_acquire_session_now().unwrap().expect("carrier");
+        assert!(handle.try_acquire_session_now().unwrap().is_none());
+        carrier.set_mars_reset_acked_for_test();
+        carrier.sync_post_token_state();
+        let sibling = handle
+            .try_acquire_session_now()
+            .unwrap()
+            .expect("acknowledged reset must unblock sibling checkout");
+        sibling.release();
+        carrier.release();
+
+        // 2. Withdrawn reset re-arms ResetPhase::Armed instead of retiring on drop.
+        mars.try_prepare_reset(true).unwrap();
+        let mut carrier = handle.try_acquire_session_now().unwrap().expect("carrier");
+        carrier.set_mars_reset_withdrawn_for_test();
+        carrier.sync_post_token_state();
+        assert!(matches!(
+            *mars.lifecycle.lock(),
+            ConnectionLifecycleState::Live {
+                reset: ResetPhase::Armed(ResetConnectionMode::ResetSkipTran),
+                ..
+            }
+        ));
+        carrier.release();
+        assert!(!mars.is_dead());
+    }
+
+    /// `prepare_for_mars_cache` drops the prior query's column metadata while
+    /// preserving the `Box<RowPauseState>` allocation, shrinks oversized buffers
+    /// (> 16), and keeps small `count_map` capacity (<= 16).
+    #[tokio::test]
+    async fn prepare_for_mars_cache_releases_row_pause_metadata_and_caps_buffers() {
+        let (client_stream, _server_stream) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            mux,
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let handle = MarsHandle::new(Arc::clone(&mars));
+
+        let meta = Arc::new(crate::token::tokens::ColMetadataToken::default());
+        let weak_meta = Arc::downgrade(&meta);
+        let box_ptr = {
+            let mut lease = handle.try_acquire_session_now().unwrap().unwrap();
+            let ptr = lease.install_spare_row_pause_for_test(meta);
+            lease.push_dml_counts_for_test(32);
+            lease.insert_count_map_for_test();
+            assert!(lease.dml_counts_capacity_for_test() >= 32);
+            let (len, cap) = lease.count_map_stats_for_test();
+            assert_eq!(len, 1);
+            assert!(cap > 0 && cap <= 16);
+            lease.release();
+            ptr
+        };
+
+        assert!(
+            weak_meta.upgrade().is_none(),
+            "cached client must release prior query's ColMetadataToken"
+        );
+
+        let lease = handle.try_acquire_session_now().unwrap().unwrap();
+        assert_eq!(lease.spare_row_pause_ptr_for_test(), Some(box_ptr));
+        assert_eq!(lease.dml_counts_capacity_for_test(), 0);
+        let (len, cap) = lease.count_map_stats_for_test();
+        assert_eq!(len, 0);
+        assert!(cap > 0, "small count_map allocation should be retained");
+        lease.release();
     }
 }

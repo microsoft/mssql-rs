@@ -41,7 +41,9 @@ Routine typos or one-off mistakes whose obvious regression test generalizes to n
 
 3. **Kill the false-confidence signal.**
    - Replace or harden any weak test that passed while the bug existed so it asserts against an
-     independent oracle and fails on the pre-fix code.
+     independent oracle and passes the
+     [`audit-test-honesty`](../audit-test-honesty/SKILL.md#falsification-protocol) falsification
+     protocol against the pre-fix code or mutant.
 
 4. **Persist to the right durable home(s) in the same change:**
    - **Regression test (always):** pin the *class* behavior in inline `#[cfg(test)]`,

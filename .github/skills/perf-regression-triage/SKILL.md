@@ -74,12 +74,14 @@ causal ablation, and exhaust zero-semantic-risk wins before touching driver sema
    - Re-run interleaved benchmarks against both the unpatched head and the pinned baseline
      (same toolchain and legacy toolchain if applicable), plus sibling shapes (fixed vs mixed LOB,
      bound `rowset`, MARS ON and OFF) to verify no regression shifted elsewhere.
-   - Add focused unit tests for every new cache, fast-path guard, and fallback invariant, and run
-     `cargo bfmt`, `cargo bclippy`, and `cargo nextest`.
+   - Add focused unit tests for every new cache, fast-path guard, and fallback invariant, falsify
+     each new guard per [`audit-test-honesty`](../audit-test-honesty/SKILL.md#falsification-protocol),
+     and run `cargo bfmt`, `cargo bclippy`, and `cargo nextest`.
 
 ## Validate
 
 - Baseline and candidate comparisons used the same compiler toolchain and interleaved rounds.
 - Every optimization is backed by a before/after measurement and codegen/profile confirmation.
 - Sibling benchmarks (including MARS ON/OFF and bound fetch) show no regressions.
-- New invariants are pinned by unit tests, and workspace fmt/clippy/tests are green.
+- New cache/fast-path invariants are pinned by unit tests that survive falsification, and
+  workspace fmt/clippy/tests are green.
