@@ -534,23 +534,14 @@ steps:
     publishRunAttachments: true
 
 - ${{ if eq(parameters.runRecoveryAuthTests, true) }}:
-  - task: UsePythonVersion@0
-    inputs:
-      versionSpec: '3.13'
-      addToPath: true
-    displayName: Use Python 3.13 for recovery authentication tests
-
   - script: |
       set -euo pipefail
       BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
-      python_root="$(python3.13 -c 'import sys; print(sys.base_prefix)')"
 
       bash .pipeline/scripts/docker-cargo-run.sh --rm \
         -v "$PWD:/workspace" \
-        -v "$python_root:$python_root:ro" \
         -v "$HOME/.cargo/registry:/root/.cargo/registry" \
         -v "$HOME/.cargo/git:/root/.cargo/git" \
-        -e "RECOVERY_AUTH_PYTHON=$python_root/bin/python3.13" \
         -w /workspace \
         $BUILD_IMAGE \
         bash /workspace/.pipeline/scripts/run_recovery_auth_tests.sh

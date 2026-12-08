@@ -183,15 +183,16 @@ def wrapper_steps(value):
             yield from wrapper_steps(child)
 
 
-def test_recovery_container_mounts_selected_python_at_original_path(run_wrapper):
+def test_recovery_container_does_not_mount_host_python(run_wrapper):
     steps = wrapper_steps(load_template("build-template-container.yml"))
     recovery = next(step for step in steps if "run_recovery_auth_tests.sh" in step["script"])
-    prefix = "/tool cache/Python/3.13.18/x64"
-    setup = f"python3.13() {{ printf '%s\\n' {shlex.quote(prefix)}; }}\n"
-    result, args, _ = run_wrapper({"BUILD_REASON": "PullRequest"}, setup + recovery["script"])
+    result, args, _ = run_wrapper({"BUILD_REASON": "PullRequest"}, recovery["script"])
     assert result.returncode == 0, result.stderr
-    assert f"{prefix}:{prefix}:ro" in args
-    assert f"RECOVERY_AUTH_PYTHON={prefix}/bin/python3.13" in args
+    mounts = [args[index + 1] for index, arg in enumerate(args) if arg == "-v"]
+    assert [mount.rsplit(":", 1)[-1] for mount in mounts] == [
+        "/workspace", "/root/.cargo/registry", "/root/.cargo/git"
+    ]
+    assert args[-2:] == ["bash", "/workspace/.pipeline/scripts/run_recovery_auth_tests.sh"]
 
 
 @pytest.mark.parametrize(

@@ -349,12 +349,18 @@ def test_recovery_auth_contracts_run_in_existing_platform_jobs():
 
     for name in ("build-template.yml", "build-template-container.yml"):
         steps = _template_steps(name)
-        assert any(
-            step.get("task") == "UsePythonVersion@0"
-            and step["inputs"]["versionSpec"] == "3.13"
-            and step["inputs"]["addToPath"] is True
+        python_version_tasks = [
+            step
             for step in steps
-        )
+            if step.get("task") == "UsePythonVersion@0"
+        ]
+        if name == "build-template-container.yml":
+            assert not python_version_tasks
+        else:
+            assert any(
+                step["inputs"]["versionSpec"] == "3.13" and step["inputs"]["addToPath"] is True
+                for step in python_version_tasks
+            )
         assert any("run_recovery_auth_tests" in str(step) for step in steps)
         publication = next(
             step
