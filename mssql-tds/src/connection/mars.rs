@@ -5596,6 +5596,23 @@ mod tests {
             lease.release();
         }
 
+        // Changing login settings while `synced_env_version == Some(n)` matches
+        // `database_change_count`: `build_session_client` clones
+        // `negotiated_template` (which still has `ns.database`) and must clear
+        // `synced_env_version` so `sync_env_into_client` re-applies `db_after_reuse`.
+        let new_login = uuid::Uuid::new_v4();
+        mars.negotiated_template
+            .lock()
+            .unwrap()
+            .client_connection_id = new_login;
+        {
+            let lease = handle.try_acquire_session_now().unwrap().unwrap();
+            assert_eq!(std::ptr::from_ref::<TdsClient>(&lease), first_ptr);
+            assert_eq!(lease.negotiated_settings.client_connection_id, new_login);
+            assert_eq!(lease.negotiated_settings.database, "db_after_reuse");
+            lease.release();
+        }
+
         // Local ENVCHANGE invalidation isolated from `commit_batch_env`:
         // `apply_env_change_token` clears `synced_env_version` before
         // `SharedEnvState::database_change_count` advances, so an immediate
@@ -5637,20 +5654,6 @@ mod tests {
             let lease = handle.try_acquire_session_now().unwrap().unwrap();
             assert_eq!(std::ptr::from_ref::<TdsClient>(&lease), first_ptr);
             assert_eq!(lease.negotiated_settings.language, "post_reset_sentinel");
-            lease.release();
-        }
-
-        // Changing login settings keeps the cached SMP session and refreshes settings.
-        let new_login = uuid::Uuid::new_v4();
-        mars.negotiated_template
-            .lock()
-            .unwrap()
-            .client_connection_id = new_login;
-        {
-            let lease = handle.try_acquire_session_now().unwrap().unwrap();
-            assert_eq!(std::ptr::from_ref::<TdsClient>(&lease), first_ptr);
-            assert_eq!(lease.negotiated_settings.client_connection_id, new_login);
-            assert_eq!(lease.negotiated_settings.database, ns.database);
             lease.release();
         }
 
@@ -5814,8 +5817,10 @@ mod tests {
             let mut lease = handle.try_acquire_session_now().unwrap().unwrap();
             let ptr = lease.install_spare_row_pause_for_test(meta);
             lease.push_dml_counts_for_test(32);
+            lease.insert_prepared_handles_for_test(32);
             lease.insert_count_map_for_test();
             assert!(lease.dml_counts_capacity_for_test() >= 32);
+            assert!(lease.prepared_handles_capacity_for_test() >= 32);
             let (len, cap) = lease.count_map_stats_for_test();
             assert_eq!(len, 1);
             assert!(cap > 0 && cap <= 16);
@@ -5831,6 +5836,7 @@ mod tests {
         let lease = handle.try_acquire_session_now().unwrap().unwrap();
         assert_eq!(lease.spare_row_pause_ptr_for_test(), Some(box_ptr));
         assert_eq!(lease.dml_counts_capacity_for_test(), 0);
+        assert_eq!(lease.prepared_handles_capacity_for_test(), 0);
         let (len, cap) = lease.count_map_stats_for_test();
         assert_eq!(len, 0);
         assert!(cap > 0, "small count_map allocation should be retained");

@@ -83,9 +83,12 @@ lifecycle/origin guards, FFI boundaries):
    - **Invalidation / reset write:** delete the clear or invalidation line and confirm an
      *observable* behavioral assertion fails — not only a white-box field read.
    - **Boundary / validation check:** flip `<`↔`<=`, drop a check, or invert a predicate.
-3. **Isolate coincidentally-coupled side effects:** if another step in the test already produces
-   the same end state (e.g., a commit bumping a shared counter, masking whether a local invalidation
-   ran), split or adjust the test so only the guard under test can satisfy the assertion.
+3. **Isolate coincidentally-coupled side effects and verify test comments:** if another step in
+   the test already produces the same end state (e.g., a commit bumping a shared counter, masking
+   whether a local invalidation ran), split or adjust the test so only the guard under test can
+   satisfy the assertion. Check every comment explaining what a test block proves against what
+   actually fails under its mutant — never leave a comment advertising coverage that holds only via
+   a coupled side effect or a separate white-box assertion.
 4. **Run targeted `cargo nextest` on each mutant:** edit the source in place (never restore via
    mtime-preserving `cp -p` / `Copy-Item`, which lets Cargo skip recompilation), confirm the target
    test fails for the expected reason, then revert and confirm green.

@@ -2134,6 +2134,9 @@ impl TdsClient {
     pub(crate) fn set_mars_reset_withdrawn_for_test(&mut self) {
         if let Some(state) = self.mars_state.as_mut() {
             state.reset_withdrawn = true;
+            if let Some(guard) = state.lease_reset_guard.as_ref() {
+                guard.dispatched_hook()();
+            }
         }
     }
 
@@ -2183,6 +2186,19 @@ impl TdsClient {
     #[cfg(test)]
     pub(crate) fn count_map_stats_for_test(&self) -> (usize, usize) {
         (self.count_map.len(), self.count_map.capacity())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_prepared_handles_for_test(&mut self, count: usize) {
+        for i in 1..=count as u64 {
+            self.prepared_handles
+                .insert(StatementId::from_raw(i), i as i32);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepared_handles_capacity_for_test(&self) -> usize {
+        self.prepared_handles.capacity()
     }
 
     pub(crate) fn mars_lease_is_generation_current(&self) -> bool {
