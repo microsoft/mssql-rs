@@ -4366,8 +4366,12 @@ impl Diagnosis {
                     }
                 }
             }
-            self.enrich_driver_check(driver_check, endpoint.as_ref(), self.request.timeout())
-                .await;
+            self.enrich_driver_check(
+                driver_check,
+                endpoint.as_ref(),
+                Instant::now() + self.request.timeout(),
+            )
+            .await;
             // The driver reports its result, not the certificate it saw: read
             // the server's certificate with a handshake of our own, over TCP.
             if endpoint.is_some() && on_the_tcp_path(transport, preliminary) {
@@ -4526,12 +4530,20 @@ impl Diagnosis {
             Skip::BlockedBy(CheckId::ConnectionAttempt)
         };
         self.skip_rest(CheckId::ConnectionAttempt, &skip);
+        // What diagnose reads and looks up for the driver's check runs within
+        // what is left of the time limit of the attempt it follows: the
+        // driver's, or, once the diagnostic client logged in for evidence,
+        // that login's. The time it takes is the check's.
+        let mut deadline = started + self.request.timeout();
+        let mut inspecting = Duration::ZERO;
         // With `-E` the driver's check reads the credentials of its own, for
         // the SPN it shows: what that read gave, and its records, which the
         // diagnostic client's read for the SPN shown replaces below.
         let own_records = self.errors.len();
-        self.enrich_driver_check(driver_check, endpoint.as_ref(), self.request.timeout())
+        let reading = Instant::now();
+        self.enrich_driver_check(driver_check, endpoint.as_ref(), deadline)
             .await;
+        inspecting += reading.elapsed();
         let own_records = own_records..self.errors.len();
         check = self.checks[driver_check].clone();
         let own_read = check
@@ -4550,9 +4562,6 @@ impl Diagnosis {
         // Whether the diagnostic client's login followed a routing redirect:
         // the SPN made for the endpoint is then the gateway's.
         let mut evidence_redirected = false;
-        // What that login, with its ticket cache lookup, left of the time
-        // limit.
-        let mut evidence_left = self.request.timeout();
         if evidence && !cancel_requested() {
             let (checks, errors) = (self.checks.len(), self.errors.len());
             // The driver's check keeps its own transport. Its SPN is the one
@@ -4583,8 +4592,13 @@ impl Diagnosis {
             self.server = None;
             if let Some(tds) = tds {
                 evidence_redirected = tds.field("redirected") == Some("true");
-                evidence_left = evidence_left
-                    .saturating_sub(Duration::from_millis(tds.duration_ms.unwrap_or_default()));
+                // What that login, with its credentials read, left of its
+                // own time limit.
+                deadline = Instant::now()
+                    + self
+                        .request
+                        .timeout()
+                        .saturating_sub(Duration::from_millis(tds.duration_ms.unwrap_or_default()));
                 // The client's SSPI login read the Kerberos credentials, which
                 // can be slow, within what was left of its time limit, for the
                 // SPN it requested. The driver's check shows one read, the one
@@ -4717,8 +4731,10 @@ impl Diagnosis {
         // time limit.
         if choice_open && self.logs_in_with_sspi() {
             let endpoint = endpoint.as_ref().filter(|_| !evidence_redirected);
-            self.enrich_driver_check(driver_check, endpoint, evidence_left)
+            let reading = Instant::now();
+            self.enrich_driver_check(driver_check, endpoint, deadline)
                 .await;
+            inspecting += reading.elapsed();
         }
         // sqlcmd's own driver requests the same SPN: a login SQL Server
         // refused with 18452, or an evidence login that failed in a way the
@@ -4726,13 +4742,18 @@ impl Diagnosis {
         // ActiveDirectoryIntegrated login used SSPI, and its SPN, can be known
         // only now.
         if (refused_18452 && self.logs_in_with_sspi()) || self.evidence_wants_spn_lookup {
-            let deadline = Instant::now() + self.request.timeout();
-            if let Some(reported) = self.look_up_spn(deadline).await {
+            let looking = Instant::now();
+            let lookup = self.look_up_spn(deadline).await;
+            inspecting += looking.elapsed();
+            if let Some(reported) = lookup {
                 self.checks[driver_check]
                     .fields
                     .extend(reported.fields.iter().cloned());
                 self.spn_lookup_reported(reported);
             }
+        }
+        if let Some(ms) = &mut self.checks[driver_check].duration_ms {
+            *ms = ms.saturating_add(u64::try_from(inspecting.as_millis()).unwrap_or(u64::MAX));
         }
     }
 
@@ -4843,7 +4864,7 @@ impl Diagnosis {
         &mut self,
         index: usize,
         endpoint: Option<&(String, u16)>,
-        budget: Duration,
+        deadline: Instant,
     ) {
         if !self.logs_in_with_sspi() {
             return;
@@ -4859,13 +4880,12 @@ impl Diagnosis {
         {
             // The SPN the diagnostic client recorded requesting, when it
             // logged in, or the one made for the endpoint.
-            let spn = self.requested_spn(host, *port, budget).await;
+            let left = deadline.saturating_duration_since(Instant::now());
+            let spn = self.requested_spn(host, *port, left).await;
             self.spn = Some(platform_spn(&spn));
             self.spn_source = SPN_DERIVED;
         }
-        let records = self
-            .kerberos_evidence(&mut check, Instant::now() + budget)
-            .await;
+        let records = self.kerberos_evidence(&mut check, deadline).await;
         self.errors.extend(records);
         self.checks[index] = check;
     }
@@ -6366,26 +6386,29 @@ impl Diagnosis {
     }
 
     /// Whether the attempt's outcome calls for looking its SPN up in the
-    /// directory: a login that failed in a way the SPN's registration can
-    /// explain (a security code that points at the SPN or names no cause, or
-    /// SQL Server's 18452), or Negotiate choosing NTLM.
+    /// directory: Negotiate choosing NTLM, whatever the login came to, or a
+    /// login that failed in a way the SPN's registration can explain (a
+    /// security code that points at the SPN or names no cause, or SQL
+    /// Server's 18452).
     fn spn_lookup_wanted(&self, check: &Check, ended: &Ended) -> bool {
-        match ended {
-            Ended::Failed(error) => {
-                failed_stage(&check.subphases, ended.timed_out()) == Some(Stage::Login)
-                    && match error {
-                        Error::Security(security) => kerberos::SecuritySignal::of(security)
-                            .is_none_or(kerberos::SecuritySignal::spn_related),
-                        Error::SqlServerError { diagnostics } => {
-                            diagnostics.errors.iter().any(|e| e.number == 18452)
+        let chose_ntlm = self.login_security.as_ref().is_some_and(|security| {
+            security.negotiate_chose_ntlm() && !security.retried_without_spn
+        });
+        chose_ntlm
+            || match ended {
+                Ended::Failed(error) => {
+                    failed_stage(&check.subphases, ended.timed_out()) == Some(Stage::Login)
+                        && match error {
+                            Error::Security(security) => kerberos::SecuritySignal::of(security)
+                                .is_none_or(kerberos::SecuritySignal::spn_related),
+                            Error::SqlServerError { diagnostics } => {
+                                diagnostics.errors.iter().any(|e| e.number == 18452)
+                            }
+                            _ => false,
                         }
-                        _ => false,
-                    }
+                }
+                _ => false,
             }
-            _ => self.login_security.as_ref().is_some_and(|security| {
-                security.negotiate_chose_ntlm() && !security.retried_without_spn
-            }),
-        }
     }
 
     /// Looks the SPN the attempt requested up in the directory by
@@ -6398,10 +6421,14 @@ impl Diagnosis {
             return None;
         }
         let searched = kerberos::directory_form(&requested);
-        let host = searched.split_once('/').map_or("", |(_, rest)| {
-            rest.rsplit_once(':').map_or(rest, |(host, _)| host)
-        });
-        if mssql_tds::security::is_loopback_address(host) {
+        // The host, then the host without a port: a bare or bracketed IPv6
+        // address has colons of its own.
+        let host = searched.split_once('/').map_or("", |(_, rest)| rest);
+        let named = host.rsplit_once(':').map_or(host, |(name, _)| name);
+        if [host, named]
+            .into_iter()
+            .any(mssql_tds::security::is_loopback_address)
+        {
             return None;
         }
         // Off Windows, the client's own realm says where its directory is,
@@ -15648,6 +15675,12 @@ pub(crate) mod tests {
             Some("found")
         );
         assert_eq!(looked_up(&ntlm, Ended::Connected).as_deref(), Some("found"));
+        // Negotiate chose NTLM, whatever the login then came to; not when the
+        // retry without an SPN explains it.
+        let refused = || Ended::Failed(server_error(18456, "Login failed."));
+        assert_eq!(looked_up(&ntlm, refused()).as_deref(), Some("found"));
+        let retried = [ntlm.as_slice(), &[(cs::SPN_RETRY, "true")]].concat();
+        assert_eq!(looked_up(&retried, refused()), None);
         // SSPI's wrong principal, or a service key the server did not have:
         // the SPN can be registered to another account than the service's.
         #[cfg(windows)]
@@ -15733,6 +15766,40 @@ pub(crate) mod tests {
             checked(&report, CheckId::ConnectionAttempt).field("spnLookup"),
             None
         );
+    }
+
+    /// A bare or bracketed IPv6 loopback address, with or without a port, is
+    /// this computer: the directory is not searched for its SPN. Another IPv6
+    /// address is.
+    #[test]
+    fn an_ipv6_loopback_spn_is_not_looked_up() {
+        static SEARCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn counted(query: kerberos::SpnQuery) -> kerberos::SpnLookup {
+            SEARCHES.fetch_add(1, Ordering::SeqCst);
+            echoing_directory(query)
+        }
+        let unexplained = || {
+            Ended::Failed(Error::Security(
+                mssql_tds::security::SecurityError::InternalError("unexpected".to_string()),
+            ))
+        };
+        let looked_up = |spn: &'static str| {
+            let report = integrated_login_looked_up(&[(cs::SPN, spn)], unexplained(), counted);
+            checked(&report, CheckId::ConnectionAttempt)
+                .field("spnLookup")
+                .map(str::to_string)
+        };
+        for spn in [
+            "MSSQLSvc@::1",
+            "MSSQLSvc@[::1]",
+            "MSSQLSvc/[::1]:1433",
+            "MSSQLSvc/::1:1433",
+        ] {
+            assert_eq!(looked_up(spn), None, "{spn}");
+        }
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 0);
+        assert_eq!(looked_up("MSSQLSvc@fe80::1").as_deref(), Some("found"));
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 1);
     }
 
     /// An `ActiveDirectoryIntegrated` login whose login stage shows it chose
@@ -19456,6 +19523,75 @@ pub(crate) mod tests {
         assert_eq!(attempt.field("spnLookup"), Some("found"), "{attempt:#?}");
     }
 
+    /// The lookup for sqlcmd's own driver has what is left of the driver
+    /// attempt's time limit, shared with the credentials read before it, not
+    /// a fresh one, and the time they take is the check's.
+    #[test]
+    fn a_driver_lookup_has_only_what_is_left_of_the_attempts_time_limit() {
+        let slow: fn(kerberos::SpnQuery) -> kerberos::SpnLookup = |query| {
+            std::thread::sleep(Duration::from_millis(1500));
+            echoing_directory(query)
+        };
+        let slow_read: fn(Option<String>) -> kerberos::Credentials = |spn| {
+            std::thread::sleep(Duration::from_millis(1500));
+            realm_credentials(spn)
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let refused = driver_failure(
+            "28000",
+            18452,
+            "Login failed. The login is from an untrusted domain and cannot be used with \
+             Integrated authentication.",
+        );
+        // The driver takes 600 ms of the 1 s time limit.
+        let hook = driver::DriverHook::new(move |_, _| {
+            std::thread::sleep(Duration::from_millis(600));
+            driver::DriverOutcome {
+                connect_ms: 600,
+                ..refused.clone()
+            }
+        });
+        // The lookup runs out of time, or the read leaves it none.
+        for read in [realm_credentials, slow_read] {
+            let mut integrated = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+            integrated.authentication = Authentication::Integrated;
+            integrated.login_timeout_seconds = 1;
+            integrated.driver = Some(hook.clone());
+            let mut diagnosis = Diagnosis::new(integrated);
+            diagnosis.credentials_lookup = Some(cache_lookup(read));
+            diagnosis.spn_directory = Some(slow);
+            let target = input(&mut diagnosis).unwrap();
+            let started = Instant::now();
+            runtime.block_on(diagnosis.driver_attempt(
+                hook.clone(),
+                &target,
+                Some(("db01.contoso.com".to_string(), 1433)),
+                &[],
+            ));
+            assert!(
+                started.elapsed() < Duration::from_millis(1400),
+                "{:?}",
+                started.elapsed()
+            );
+            let report = diagnosis.finish(0, 0);
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            assert_eq!(
+                attempt.field("spnLookup"),
+                Some("notChecked"),
+                "{attempt:#?}"
+            );
+            // The driver's 600 ms, then the read and the lookup until the
+            // time limit.
+            assert!(
+                attempt.duration_ms.is_some_and(|ms| ms >= 900),
+                "{attempt:#?}"
+            );
+        }
+    }
+
     /// An expired or not yet valid certificate is a finding, by this
     /// computer's clock; one that expires soon is mentioned.
     #[test]
@@ -19924,11 +20060,12 @@ pub(crate) mod tests {
             .checks
             .push(Check::new(CheckId::ConnectionAttempt, Coverage::Passed));
         let endpoint = ("db01".to_string(), 1433);
+        let deadline = Instant::now() + Duration::from_secs(8);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(diagnosis.enrich_driver_check(0, Some(&endpoint), Duration::from_secs(8)));
+            .block_on(diagnosis.enrich_driver_check(0, Some(&endpoint), deadline));
         assert_eq!(
             diagnosis.spn.as_deref(),
             Some("MSSQLSvc/alias.contoso.com:1433")

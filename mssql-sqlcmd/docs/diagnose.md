@@ -450,7 +450,10 @@ SPN: a limitation says so, and a directory's own error follows the attempt's
 in the error chain (`"source": "ldap"`). The search does not reach a trusted
 forest and, through a domain controller, only that domain. sqlcmd's own driver
 requests the same SPN: its check gets the lookup when the server refused its
-login with 18452 or the diagnostic client's evidence login failed that way.
+login with 18452 or the diagnostic client's evidence login failed that way or
+chose NTLM. The lookup, and the credentials read before it, have what is left
+of the time limit of the driver's attempt, or of the evidence login once that
+ran, and the time they take is the check's.
 Session validation of such a login reads `authScheme`, the scheme SQL
 Server authenticated the login with (`CONNECTIONPROPERTY('auth_scheme')`:
 `KERBEROS`, `NTLM`), in the same query, so it costs no round trip; NTLM is a
