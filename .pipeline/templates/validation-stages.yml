@@ -207,6 +207,8 @@ stages:
           $ErrorActionPreference = 'Stop'
           rustup toolchain install $(miriToolchain) --profile minimal --component miri,rust-src
           if ($LASTEXITCODE -ne 0) { throw "Miri toolchain installation failed (exit $LASTEXITCODE)" }
+          cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { throw "Miri dependency fetch failed (exit $LASTEXITCODE)" }
           cargo +$(miriToolchain) miri setup --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw "Miri sysroot setup failed (exit $LASTEXITCODE)" }
           cargo +$(miriToolchain) fetch
@@ -431,6 +433,7 @@ stages:
               set -euo pipefail
               source "$HOME/.cargo/env"
               rustup toolchain install $(miriToolchain) --profile minimal --component miri,rust-src
+              cargo fetch --locked
               cargo +$(miriToolchain) miri setup --target x86_64-unknown-linux-gnu
               cargo +$(miriToolchain) fetch
               cargo +$(miriToolchain) miri nextest run --frozen --package mssqlodbc --lib \
