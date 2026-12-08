@@ -23,11 +23,114 @@
 //! ```
 
 use mssql_tds::connection::client_context::{
-    ClientContext, DriverVersion, TdsAuthenticationMethod,
+    ClientContext, DEFAULT_CONNECT_TIMEOUT_SECS, DriverVersion,
+    EntraIdTokenFactory as TdsTokenFactory, TdsAuthenticationMethod,
 };
 use mssql_tds::core::EncryptionSetting;
+use mssql_tds::error::Error as TdsError;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+/// The credential flow configured for challenge-time token acquisition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TokenAuthenticationMethod {
+    /// The caller owns the credential implementation and token acquisition flow.
+    Custom,
+    /// Managed identity.
+    ManagedIdentity,
+    /// Workload identity.
+    WorkloadIdentity,
+    /// Service principal credentials.
+    ServicePrincipal,
+    /// Interactive browser-based authentication.
+    Interactive,
+    /// Device code authentication.
+    DeviceCode,
+}
+
+impl From<TokenAuthenticationMethod> for TdsAuthenticationMethod {
+    fn from(method: TokenAuthenticationMethod) -> Self {
+        match method {
+            TokenAuthenticationMethod::Custom => Self::ActiveDirectoryTokenCredential,
+            TokenAuthenticationMethod::ManagedIdentity => Self::ActiveDirectoryManagedIdentity,
+            TokenAuthenticationMethod::WorkloadIdentity => Self::ActiveDirectoryWorkloadIdentity,
+            TokenAuthenticationMethod::ServicePrincipal => Self::ActiveDirectoryServicePrincipal,
+            TokenAuthenticationMethod::Interactive => Self::ActiveDirectoryInteractive,
+            TokenAuthenticationMethod::DeviceCode => Self::ActiveDirectoryDeviceCodeFlow,
+        }
+    }
+}
+
+/// The server-provided inputs needed to acquire an access token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenChallenge {
+    /// The service principal name that identifies the token audience.
+    pub spn: String,
+    /// The security token service URL supplied by the server.
+    pub sts_url: String,
+    /// The credential flow requested by the connection configuration.
+    pub auth_method: TokenAuthenticationMethod,
+}
+
+/// How token acquisition failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum TokenProviderError {
+    /// The challenge or token configuration is invalid; login must not retry.
+    #[error("{0}")]
+    Rejected(String),
+    /// Token acquisition may succeed on a new connection attempt.
+    #[error("{0}")]
+    Transient(String),
+    /// The caller cancelled token acquisition; login must not retry.
+    #[error("Token acquisition cancelled")]
+    Cancelled,
+}
+
+/// Acquires an access token after the server sends a FedAuth challenge.
+#[async_trait::async_trait]
+pub trait TokenProvider: Send + Sync {
+    /// Returns a JWT for the challenged audience.
+    ///
+    /// Return [`TokenProviderError::Rejected`] for an unexpected SPN/STS URL or
+    /// invalid configuration, [`TokenProviderError::Transient`] for a retryable
+    /// acquisition failure, and [`TokenProviderError::Cancelled`] when acquisition
+    /// was cancelled by the provider.
+    async fn acquire_token(&self, challenge: TokenChallenge) -> Result<String, TokenProviderError>;
+}
+
+#[derive(Clone)]
+struct SharedTokenProvider {
+    provider: Arc<dyn TokenProvider>,
+    auth_method: TokenAuthenticationMethod,
+}
+
+#[async_trait::async_trait]
+impl TdsTokenFactory for SharedTokenProvider {
+    async fn create_token(
+        &self,
+        spn: String,
+        sts_url: String,
+        _auth_method: TdsAuthenticationMethod,
+    ) -> mssql_tds::core::TdsResult<Vec<u8>> {
+        let token = self
+            .provider
+            .acquire_token(TokenChallenge {
+                spn,
+                sts_url,
+                auth_method: self.auth_method,
+            })
+            .await
+            .map_err(|error| match error {
+                TokenProviderError::Rejected(message) => TdsError::UsageError(message),
+                TokenProviderError::Transient(message) => TdsError::ConnectionError(message),
+                TokenProviderError::Cancelled => TdsError::TokenAcquisitionCancelled,
+            })?;
+        Ok(token.encode_utf16().flat_map(u16::to_le_bytes).collect())
+    }
+}
 
 /// The driver name sent in the TDS Login7 packet and UserAgent feature extension.
 /// Follows the MS driver naming convention (e.g., `MS-TDS`, `MS-PYTHON`).
@@ -122,6 +225,9 @@ pub enum Transport {
     SharedMemory,
 }
 
+const MAX_CONNECT_RETRY_COUNT: u32 = 255;
+const MAX_CONNECT_RETRY_INTERVAL_SECS: u32 = 60;
+
 /// Authentication method for SQL Server connections.
 ///
 /// # Variants
@@ -138,6 +244,14 @@ pub enum AuthMethod {
     /// pre-acquired access token (JWT). Acquire the token from MSAL /
     /// `azure_identity` / `oauth2`, scoped for `https://database.windows.net/.default`.
     AadToken { token: String },
+    /// Federated authentication using a token provider called on demand.
+    /// See [`Self::token_provider`] for the challenge and validation contract.
+    TokenProvider {
+        /// Provider shared by clones of the configuration.
+        provider: Arc<dyn TokenProvider>,
+        /// Credential flow supplied to the provider and advertised during login.
+        auth_method: TokenAuthenticationMethod,
+    },
 }
 
 impl fmt::Debug for AuthMethod {
@@ -152,6 +266,10 @@ impl fmt::Debug for AuthMethod {
             Self::AadToken { .. } => formatter
                 .debug_struct("AadToken")
                 .field("token", &"<REDACTED>")
+                .finish(),
+            Self::TokenProvider { auth_method, .. } => formatter
+                .debug_struct("TokenProvider")
+                .field("auth_method", auth_method)
                 .finish(),
         }
     }
@@ -178,6 +296,35 @@ impl AuthMethod {
             token: token.into(),
         }
     }
+
+    /// Acquire an access token only when the server sends a FedAuthInfo challenge.
+    ///
+    /// The provider receives the server-provided SPN and STS URL. Validate them
+    /// against trusted configuration **before** acquiring a token. A
+    /// [`TokenProviderError::Rejected`] error aborts login without sending a token.
+    /// [`TokenProviderError::Transient`] failures are retried according to
+    /// [`Config::connect_retry_count`] while connecting to the initial endpoint.
+    /// Once the server redirects the client, a failure on the routed endpoint is
+    /// terminal and does not restart the initial connection. [`TokenProviderError::Cancelled`]
+    /// always stops login without retrying. Return the JWT as a Rust string.
+    ///
+    /// Clones share the provider, which can be called again on a new login,
+    /// including after routing or session recovery. Keep TLS certificate
+    /// validation enabled in production.
+    pub fn token_provider(provider: impl TokenProvider + 'static) -> Self {
+        Self::token_provider_for(TokenAuthenticationMethod::Custom, provider)
+    }
+
+    /// Use a specific credential flow with a challenge-time token provider.
+    pub fn token_provider_for(
+        auth_method: TokenAuthenticationMethod,
+        provider: impl TokenProvider + 'static,
+    ) -> Self {
+        Self::TokenProvider {
+            provider: Arc::new(provider),
+            auth_method,
+        }
+    }
 }
 
 /// Fluent connection configuration builder, mirroring tiberius' `Config`.
@@ -194,6 +341,10 @@ impl AuthMethod {
 /// | Database | `master` |
 /// | Encryption | [`On`](EncryptionLevel::On) |
 /// | Trust cert | `false` |
+/// | Connect timeout | Native default (15 seconds) |
+/// | Login timeout | 15 seconds, independent of connect timeout |
+/// | Connect retry count | Native default (1 retry) |
+/// | Connect retry interval | Native default (10 seconds) |
 #[derive(Debug, Clone)]
 pub struct Config {
     host: String,
@@ -212,6 +363,10 @@ pub struct Config {
     multi_subnet_failover: bool,
     mars: bool,
     transport: Transport,
+    connect_timeout: u32,
+    login_timeout: u32,
+    connect_retry_count: Option<u32>,
+    connect_retry_interval: Option<u32>,
 }
 
 impl Config {
@@ -237,6 +392,10 @@ impl Config {
             multi_subnet_failover: false,
             mars: false,
             transport: Transport::Tcp,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT_SECS,
+            login_timeout: DEFAULT_CONNECT_TIMEOUT_SECS,
+            connect_retry_count: None,
+            connect_retry_interval: None,
         }
     }
 
@@ -262,6 +421,74 @@ impl Config {
     pub fn authentication(&mut self, auth: AuthMethod) -> &mut Self {
         self.auth = auth;
         self
+    }
+
+    /// Set the timeout for each TCP connect attempt, in seconds.
+    ///
+    /// A value of `0` uses the native per-attempt timeout (15 seconds).
+    /// Changing this setting does not change the overall login deadline.
+    pub fn connect_timeout(&mut self, seconds: u32) -> &mut Self {
+        self.connect_timeout = match seconds {
+            0 => DEFAULT_CONNECT_TIMEOUT_SECS,
+            seconds => seconds,
+        };
+        self
+    }
+
+    /// Set the overall login timeout, in seconds, including network connect,
+    /// the TDS handshake, and token acquisition.
+    ///
+    /// The deadline does not interrupt SQL Browser instance discovery or
+    /// LocalDB startup, so `Client::connect` can take longer than this timeout.
+    ///
+    /// `None` restores the default of 15 seconds. `Some(0)` disables the overall
+    /// deadline without changing the per-attempt timeout.
+    pub fn login_timeout(&mut self, seconds: Option<u32>) -> &mut Self {
+        self.login_timeout = seconds.unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
+        self
+    }
+
+    /// Set the number of retries after a transient connection failure and the
+    /// number of reconnection attempts after an idle connection failure.
+    ///
+    /// Valid values are `0..=255`. `0` disables both login retries and idle
+    /// connection recovery. Login retries are subject to the login deadline.
+    /// Invalid values are rejected by [`Client::connect`](crate::Client::connect).
+    pub fn connect_retry_count(&mut self, count: u32) -> &mut Self {
+        self.connect_retry_count = Some(count);
+        self
+    }
+
+    /// Set the delay between connection retries, in seconds.
+    ///
+    /// Valid values are `1..=60`. Invalid values are rejected by
+    /// [`Client::connect`](crate::Client::connect).
+    pub fn connect_retry_interval(&mut self, seconds: u32) -> &mut Self {
+        self.connect_retry_interval = Some(seconds);
+        self
+    }
+
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        if let Some(count) = self.connect_retry_count
+            && count > MAX_CONNECT_RETRY_COUNT
+        {
+            return Err(TdsError::UsageError(format!(
+                "connect retry count must be between 0 and {MAX_CONNECT_RETRY_COUNT}"
+            ))
+            .into());
+        }
+
+        if let Some(interval) = self.connect_retry_interval
+            && !(1..=MAX_CONNECT_RETRY_INTERVAL_SECS).contains(&interval)
+        {
+            return Err(TdsError::UsageError(format!(
+                "connect retry interval must be between 1 and \
+                 {MAX_CONNECT_RETRY_INTERVAL_SECS} seconds"
+            ))
+            .into());
+        }
+
+        Ok(())
     }
 
     /// Trust the server's TLS certificate without validation.
@@ -535,7 +762,28 @@ impl Config {
                 ctx.tds_authentication_method = TdsAuthenticationMethod::AccessToken;
                 ctx.access_token = Some(token.clone());
             }
+            AuthMethod::TokenProvider {
+                provider,
+                auth_method,
+            } => {
+                let method: TdsAuthenticationMethod = (*auth_method).into();
+                ctx.tds_authentication_method = method.clone();
+                ctx.auth_method_map.insert(
+                    method,
+                    Box::new(SharedTokenProvider {
+                        provider: Arc::clone(provider),
+                        auth_method: *auth_method,
+                    }),
+                );
+            }
         }
+
+        ctx.connect_timeout = self.connect_timeout;
+        ctx.login_timeout = Some(self.login_timeout);
+        ctx.connect_retry_count = self.connect_retry_count.unwrap_or(ctx.connect_retry_count);
+        ctx.connect_retry_interval = self
+            .connect_retry_interval
+            .unwrap_or(ctx.connect_retry_interval);
 
         ctx.encryption_options.trust_server_certificate = self.trust_cert;
         ctx.encryption_options.server_certificate = self.server_certificate.clone();
@@ -591,13 +839,104 @@ impl Default for Config {
 #[cfg(test)]
 mod tests {
     use crate::config::*;
-    use mssql_tds::connection::client_context::TdsAuthenticationMethod;
 
     #[test]
     fn default_config() {
         let cfg = Config::new();
         assert_eq!(cfg.get_addr(), "localhost:1433");
         assert_eq!(cfg.datasource_string(), "tcp:localhost,1433");
+    }
+
+    #[test]
+    fn token_authentication_methods_map_to_tds() {
+        let cases = [
+            (
+                TokenAuthenticationMethod::Custom,
+                TdsAuthenticationMethod::ActiveDirectoryTokenCredential,
+            ),
+            (
+                TokenAuthenticationMethod::ManagedIdentity,
+                TdsAuthenticationMethod::ActiveDirectoryManagedIdentity,
+            ),
+            (
+                TokenAuthenticationMethod::WorkloadIdentity,
+                TdsAuthenticationMethod::ActiveDirectoryWorkloadIdentity,
+            ),
+            (
+                TokenAuthenticationMethod::ServicePrincipal,
+                TdsAuthenticationMethod::ActiveDirectoryServicePrincipal,
+            ),
+            (
+                TokenAuthenticationMethod::Interactive,
+                TdsAuthenticationMethod::ActiveDirectoryInteractive,
+            ),
+            (
+                TokenAuthenticationMethod::DeviceCode,
+                TdsAuthenticationMethod::ActiveDirectoryDeviceCodeFlow,
+            ),
+        ];
+
+        for (facade, tds) in cases {
+            assert_eq!(TdsAuthenticationMethod::from(facade), tds);
+        }
+    }
+
+    #[test]
+    fn connection_settings_preserve_native_defaults_and_explicit_values() {
+        let mut cfg = Config::new();
+        let native = ClientContext::default();
+        let ctx = cfg.to_client_context();
+        assert_eq!(ctx.connect_timeout, native.connect_timeout);
+        assert_eq!(ctx.login_timeout, Some(15));
+        assert_eq!(ctx.connect_retry_count, native.connect_retry_count);
+        assert_eq!(ctx.connect_retry_interval, native.connect_retry_interval);
+
+        cfg.connect_timeout(3)
+            .login_timeout(Some(0))
+            .connect_retry_count(0)
+            .connect_retry_interval(2);
+        let ctx = cfg.to_client_context();
+        assert_eq!(ctx.connect_timeout, 3);
+        assert_eq!(ctx.login_timeout, Some(0));
+        assert_eq!(ctx.connect_retry_count, 0);
+        assert_eq!(ctx.connect_retry_interval, 2);
+
+        cfg.login_timeout(None);
+        let ctx = cfg.to_client_context();
+        assert_eq!((ctx.connect_timeout, ctx.login_timeout), (3, Some(15)));
+
+        cfg.login_timeout(Some(60)).connect_timeout(0);
+        let ctx = cfg.to_client_context();
+        assert_eq!((ctx.connect_timeout, ctx.login_timeout), (15, Some(60)));
+    }
+
+    #[test]
+    fn connection_retry_settings_validate_ranges() {
+        let mut cfg = Config::new();
+        cfg.connect_retry_count(MAX_CONNECT_RETRY_COUNT)
+            .connect_retry_interval(MAX_CONNECT_RETRY_INTERVAL_SECS);
+        cfg.validate().expect("upper bounds should be valid");
+
+        cfg.connect_retry_count(MAX_CONNECT_RETRY_COUNT + 1);
+        assert!(matches!(
+            cfg.validate(),
+            Err(crate::Error::Tds(TdsError::UsageError(_)))
+        ));
+
+        cfg.connect_retry_count(0).connect_retry_interval(0);
+        assert!(matches!(
+            cfg.validate(),
+            Err(crate::Error::Tds(TdsError::UsageError(_)))
+        ));
+
+        cfg.connect_retry_interval(1);
+        cfg.validate().expect("lower bounds should be valid");
+
+        cfg.connect_retry_interval(MAX_CONNECT_RETRY_INTERVAL_SECS + 1);
+        assert!(matches!(
+            cfg.validate(),
+            Err(crate::Error::Tds(TdsError::UsageError(_)))
+        ));
     }
 
     #[test]

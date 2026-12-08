@@ -107,7 +107,10 @@ pub use column::{Collation, Column, ColumnType, MultiPartName};
 pub use compat::{
     ColumnData, FromSqlOwned, IntoSql, Query, QueryItem, QueryStream, ResultMetadata,
 };
-pub use config::{AuthMethod, Config, EncryptionLevel, Transport};
+pub use config::{
+    AuthMethod, Config, EncryptionLevel, TokenAuthenticationMethod, TokenChallenge, TokenProvider,
+    TokenProviderError, Transport,
+};
 pub use error::{Error, Result};
 pub use pool::{Pool, PooledConnection, RecyclingMethod, TdsManager};
 pub use prepared::PreparedStatement;

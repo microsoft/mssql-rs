@@ -194,6 +194,35 @@ Requires the platform TLS dependencies and a working TCP stack.
 Requires the platform TLS dependencies. Supply the JWT yourself, typically via
 `azure_identity` or MSAL.
 
+### Challenge-time token authentication (`AuthMethod::token_provider`)
+
+Implement `mssql_rs::TokenProvider` with `#[async_trait::async_trait]`
+and pass your provider to `cfg.authentication(AuthMethod::token_provider(provider))`.
+`Client::connect` calls `acquire_token` only after receiving a FedAuthInfo
+challenge, passing the server's SPN and STS URL plus the configured credential
+flow. Check the SPN against your expected audience, and validate the STS URL if
+your credential implementation uses it, before acquiring a token. Return a
+`TokenProviderError::Rejected` error to abort login without retrying or sending a
+token. `Transient` errors are retried according to `connect_retry_count`, and
+`Cancelled` stops without retrying. Retries apply before a server redirect;
+after routing, a failure on the target endpoint is terminal. Return the JWT as
+a Rust string. Keep TLS certificate validation enabled in production.
+
+### Connection timeouts and retries
+
+To set separate network and login budgets, use
+`cfg.connect_timeout(5).login_timeout(Some(20))`. The first value limits each
+TCP connect attempt; the second bounds connection attempts, retries, TLS and
+authentication, including token acquisition. It does not interrupt SQL Browser
+instance discovery or LocalDB startup. Both timeouts default to 15 seconds.
+`connect_timeout(0)` restores the
+per-attempt default without changing the login deadline. `login_timeout(None)`
+restores the default login deadline; `login_timeout(Some(0))` disables only
+that deadline. `connect_retry_interval` sets a delay of 1–60 seconds between
+retries. `connect_retry_count` accepts 0–255 and controls both initial login
+retries and recovery after an idle connection failure; setting it to `0`
+disables both. Invalid retry values fail before network access begins.
+
 ### Integrated authentication (`AuthMethod::Integrated`) — Linux / macOS
 
 Uses Kerberos via `libgssapi_krb5`, loaded at **runtime** with `dlopen`. The library is **not** linked at build time; binaries build without it, but calling `Client::connect` with `Integrated` auth will fail at runtime if it's missing.
