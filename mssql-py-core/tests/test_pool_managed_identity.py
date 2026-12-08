@@ -442,6 +442,8 @@ def test_existing_parser_adaptation_is_equivalent_for_pool_keys(context, server,
 @pytest.mark.integration
 def test_live_user_assigned_identity_reuses_one_session(monkeypatch):
     context = _build_context_async_entra("ActiveDirectoryMSI")
+    # Pooled preparation accepts only the canonical string form.
+    context["trust_server_certificate"] = "No"
     missing = [key for key in ("MI_CLIENT_ID", "AZURE_TENANT_ID") if not os.environ.get(key)]
     if missing:
         pytest.fail("Live pooled managed identity configuration is missing: " + ", ".join(missing))
