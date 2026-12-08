@@ -153,6 +153,7 @@ stages:
       - template: install-dependencies.yml
         parameters:
           osType: Windows
+          enableJsDeps: false
       # Packaging and artifact gates must be tested even when PR runs skip them.
       - pwsh: |
           python -m pip install --quiet pytest pyyaml packaging
@@ -585,6 +586,7 @@ stages:
       - template: install-dependencies.yml
         parameters:
           osType: MacOS
+          enableJsDeps: false
       - template: build-template.yml
         parameters:
           osType: MacOS
