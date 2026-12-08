@@ -121,7 +121,7 @@ per-consumer public-key exchange over pipeline artifacts:
    `<S>` is the consumer's own teardown sentinel name. The Bash poller writes
    the private key under a `umask 077` temporary directory that it removes on
    exit. The PowerShell poller keeps it in memory.
-3. `wait-for-teardown.sh` downloads each expected `sql-key-<S>`, requires an
+3. `wait-for-teardown.sh` downloads each active consumer's `sql-key-<S>`, requires an
    RSA key of at least 3072 bits, encrypts the password with RSA-OAEP
    (SHA-256, MGF1 SHA-256), and publishes the ciphertext as
    `sql-cred-<S>/credential.bin`. Each key is served at most once. The host
@@ -246,27 +246,30 @@ failure, and cancellation, so the SQL host is released regardless of test
 outcome.
 
 The SQL host job, after publishing the `sql-ready` artifact, runs
-`wait-for-teardown.sh`, which polls
+`wait-for-teardown.sh`, which polls both the build's artifacts and timeline:
 
 ```
 GET {System.CollectionUri}/{System.TeamProject}
     /_apis/build/builds/{Build.BuildId}/artifacts?api-version=7.1
+GET {System.CollectionUri}/{System.TeamProject}
+    /_apis/build/builds/{Build.BuildId}/timeline?api-version=7.1
 ```
 
 every `POLL_INTERVAL_SECONDS` (default 15 s), authenticated with
-`$(System.AccessToken)`. The watcher exits 0 when every name in
-`EXPECTED_SENTINELS` is present in the build's artifact list.
+`$(System.AccessToken)`. `EXPECTED_CONSUMERS` maps each sentinel base name to
+its stage-relative job timeline identifier; matrix legs include their matrix
+key. On reruns, completed successful or skipped jobs from earlier attempts are
+ignored, while prior failures are awaited for their new attempt. The host
+returns successfully only after every active consumer succeeds and publishes
+the current-attempt sentinel. Any active consumer failure or timeout fails the
+host job, causing Azure Pipelines' **Rerun failed jobs** to restart it along
+with the failed consumer.
 
-`EXPECTED_SENTINELS` is computed at template-eval time:
-
-- `shared` mode: comma-joined list of all target names (each matrix entry
-  publishes its own sentinel; the SQL host waits for all of them).
-- `per-job` mode: a single sentinel for the paired test job.
-
-A `MAX_LIFETIME_SECONDS` cap (default 7200 = 120 min) ensures the watcher
-returns even if a test agent goes offline before publishing its sentinel.
-The ADO `timeoutInMinutes` for the SQL host job is a separate hard ceiling
-so a misbehaving watcher cannot pin a 1ES VM.
+A `MAX_LIFETIME_SECONDS` cap (default 7200 = 120 min) fails the host if a
+dependent job does not finish, allowing the always-run teardown to release the
+SQL container while keeping the validation result unsuccessful. The ADO
+`timeoutInMinutes` for the SQL host job is a separate hard ceiling so a
+misbehaving watcher cannot pin a 1ES VM.
 
 ### Sequence diagram (shared mode)
 
@@ -379,9 +382,8 @@ unchanged.
   the same stage, they observe the same `System.StageAttempt` and rendezvous
   only within their attempt; the previous attempt's artifacts are inert.
   (Publishers append the suffix inline; `wait-for-teardown.sh` appends the same
-  value via `SENTINEL_SUFFIX`.) Note this makes **Rerun stage** clean; making
-  **Rerun failed jobs** work additionally requires coupling the SQL host's
-  outcome to the test's — see *Open assumptions*.
+  value via `SENTINEL_SUFFIX`.) On **Rerun failed jobs**, the host uses timeline
+  job attempts to ignore prior successes and wait only for jobs being retried.
 - **No deadlock.** Symmetric pipeline-artifact sentinels with no ADO
   `dependsOn` between SQL host and test jobs. Either side can be late and
   the other side polls until it appears.
@@ -395,7 +397,7 @@ unchanged.
 - **Teardown signal is `always()` on the test side.** Cancellation and
   failure paths still publish the sentinel.
 - **Cleanup is `always()` on the SQL side and idempotent.** Cleans up even
-  if the watcher hits the timeout cap or fails internally.
+  when the watcher fails a dependent job or hits its timeout cap.
 - **Hard timeout.** `MAX_LIFETIME_SECONDS` plus the ADO job-level
   `timeoutInMinutes` together cap the SQL host's lifetime.
 - **No new Azure resources.** Uses pipeline artifacts, the ADO REST API,
@@ -432,25 +434,17 @@ unchanged.
   extraction) and `openssl` (key generation, encryption, and decryption)
   available. Both are standard in the Azure Linux images; the scripts fail
   with a clear error when `openssl` is missing.
-- **Rerun granularity.** Attempt namespacing makes **Rerun stage** fully clean
-  (all jobs re-run under a new `System.StageAttempt`, forming a fresh
-  handshake). **Rerun failed jobs** is *not* fully supported yet: on a test
-  failure the SQL host job still reports success (its `always()` teardown
-  released it), so ADO does not re-run it, and the re-run test job polls for a
-  `sql-ready-*-<newAttempt>` artifact that no host will publish. To keep that
-  misuse from silently burning the full poll timeout, `poll-for-endpoint.sh`
-  detects `System.StageAttempt > 1` with no endpoint and surfaces ADO
-  `logissue` guidance — an early warning, then a failing error — telling the
-  operator to use **Rerun stage** instead. Fully supporting **Rerun failed
-  jobs** would additionally require coupling the SQL host's outcome to the test
-  job's (host mirrors the test's failure so both re-run together) — deferred as
-  a follow-up.
+- **Rerun granularity.** Attempt namespacing keeps **Rerun stage** clean.
+  **Rerun failed jobs** is also supported: timeline state distinguishes earlier
+  successful consumers from failed consumers being rerun, and the host mirrors
+  failures so it is included in the retry. Validate both paths with a live ADO
+  run because local tests cannot fully emulate Azure Pipelines retry timelines.
 
 ## Operational notes
 
-- To diagnose a stuck SQL host, look at the `Serve SQL credentials and wait
-  for test-completion sentinels` step's logs — it prints the missing sentinel
-  count every poll and warns about any rejected `sql-key-*` artifact.
+- To diagnose a stuck SQL host, look at the `Serve SQL credentials and monitor
+  dependent jobs` step's logs — it lists jobs still running or missing their
+  sentinel and warns about any rejected `sql-key-*` artifact.
   Cross-reference against the test job's `Publish teardown sentinel` step
   to see whether a particular matrix entry never published.
 - To diagnose a stuck test job, look at the `Wait for SQL host endpoint and

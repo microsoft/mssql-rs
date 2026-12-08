@@ -9,6 +9,7 @@ artifact behavior and service-side masking still need a live ADO run.
 """
 
 import importlib.util
+import json
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -48,6 +49,10 @@ UPLOAD = re.compile(r"##vso\[artifact\.upload containerfolder=([^;\]]*);artifact
 STORE_TOOL = r'''
 import json, os, sys, zipfile
 store = os.environ["FAKE_STORE"]
+if sys.argv[1] == "timeline":
+    with open(os.environ["FAKE_TIMELINE"], encoding="utf-8") as file:
+        print(json.dumps(json.load(file), separators=(",", ":")))
+    sys.exit()
 if sys.argv[1] == "list":
     names = sorted(n for n in os.listdir(store) if not n.startswith("."))
     value = [{"name": n, "resource": {"downloadUrl": "https://example.invalid/download/" + n}}
@@ -77,6 +82,8 @@ curl() {
     done
     if [ -n "$out" ]; then
         python3 "$FAKE_STORE_TOOL" zip "${url##*/}" "$out"
+    elif [[ "$url" == *"/timeline?"* ]]; then
+        python3 "$FAKE_STORE_TOOL" timeline
     else
         python3 "$FAKE_STORE_TOOL" list
     fi
@@ -215,6 +222,8 @@ class FakeAgent:
         self.store.mkdir()
         self.tool = root / "fake_store.py"
         self.tool.write_text(STORE_TOOL, encoding="utf-8")
+        self.timeline = root / "timeline.json"
+        self.set_timeline([])
         self.uploads, self.errors, self.runs = [], [], []
         self.on_upload = None
         self._lock = threading.Lock()
@@ -225,6 +234,11 @@ class FakeAgent:
         for file, content in files.items():
             (staging / file).write_bytes(content.encode() if isinstance(content, str) else content)
         os.rename(staging, self.store / name)
+
+    def set_timeline(self, records):
+        staging = self.timeline.with_suffix(".tmp")
+        staging.write_text(json.dumps({"records": records}), encoding="utf-8")
+        os.replace(staging, self.timeline)
 
     def handle(self, line):
         match = UPLOAD.search(line)
@@ -254,6 +268,7 @@ class FakeAgent:
         temp.mkdir()
         env = dict(
             os.environ, FAKE_STORE=str(self.store), FAKE_STORE_TOOL=self.tool.as_posix(),
+            FAKE_TIMELINE=str(self.timeline),
             TEST_PYTHON=PYTHON, AGENT_TEMPDIRECTORY=temp.as_posix(),
             BUILD_SOURCESDIRECTORY=temp.as_posix(), BUILD_BUILDID="1",
             SYSTEM_COLLECTIONURI="https://example.invalid/", SYSTEM_TEAMPROJECT="test",
@@ -295,8 +310,28 @@ def publish_endpoint(agent, generation, payload=None):
 
 def start_host(agent, password, generation, **values):
     require_bash_openssl()
-    values = {"EXPECTED_SENTINELS": "test", "SENTINEL_SUFFIX": f"-{generation}-2",
-              "SQL_PASSWORD": password, "MAX_LIFETIME_SECONDS": "120", **values}
+    consumers = json.loads(values.get(
+        "EXPECTED_CONSUMERS", '[{"job":"Test.__default","sentinel":"test"}]'))
+    stage_name = values.get("SYSTEM_STAGENAME", "Test")
+    stage_attempt = int(values.get("SYSTEM_STAGEATTEMPT", "2"))
+    timeline_records = values.pop("TIMELINE_RECORDS", None)
+    if timeline_records is None:
+        agent.set_timeline([
+            {"type": "Job", "identifier": f"{stage_name}.{consumer['job']}",
+             "attempt": stage_attempt, "state": "completed", "result": "succeeded"}
+            for consumer in consumers
+        ])
+    else:
+        agent.set_timeline(timeline_records)
+    values = {
+        "EXPECTED_CONSUMERS": json.dumps(consumers),
+        "SYSTEM_STAGENAME": stage_name,
+        "SYSTEM_STAGEATTEMPT": str(stage_attempt),
+        "SENTINEL_SUFFIX": f"-{generation}-{stage_attempt}",
+        "SQL_PASSWORD": password,
+        "MAX_LIFETIME_SECONDS": "120",
+        **values,
+    }
     return agent.start("bash", "source .pipeline/scripts/sql-host/wait-for-teardown.sh\n",
                        agent.root / "host", values)
 
@@ -480,7 +515,10 @@ def test_all_cross_pool_jobs_map_only_the_generation():
         "sql-host-template.yml", "test-matrix-template-arm64.yml",
         "test-matrix-template-alpine_arm64.yml", "test-matrix-odbc-template-arm64.yml",
     ]
-    jobs = [n for name in files for n in nodes(template(name)) if "job" in n]
+    jobs = [
+        n for name in files for n in nodes(template(name))
+        if isinstance(n.get("job"), str) and "steps" in n
+    ]
     assert len(jobs) == 7
     build = next(s for s in template("validation-stages.yml")["stages"] if s.get("stage") == "Build")
     for job in build["jobs"]:
@@ -501,6 +539,66 @@ def test_all_cross_pool_jobs_map_only_the_generation():
         if calls.intersection(files):
             assert "InitializeValidation" in stage["dependsOn"]
             assert "eq(dependencies.InitializeValidation.result, 'Succeeded')" in stage["condition"]
+
+
+def test_shared_sql_hosts_map_every_matrix_leg_to_its_sentinel():
+    stages = {
+        stage["stage"]: stage
+        for stage in template("validation-stages.yml")["stages"]
+        if "stage" in stage
+    }
+    build = stages["Build"]
+    build_host = next(
+        node for node in nodes(build["jobs"])
+        if node.get("template") == "sql-host-template.yml"
+    )
+    build_jobs = {node["job"] for node in build["jobs"] if isinstance(node, dict) and "job" in node}
+    assert {
+        (consumer["job"], consumer["sentinel"])
+        for consumer in build_host["parameters"]["expectedConsumers"]
+    } == {
+        ("Build_Linux_ARM.__default", "build_arm"),
+        ("Build_Windows_Arm.__default", "build_win_arm"),
+    }
+    assert {
+        consumer["job"].removesuffix(".__default")
+        for consumer in build_host["parameters"]["expectedConsumers"]
+    } <= build_jobs
+
+    for stage_name, matrix_job in (
+        ("Test_arm64", "Test_Matrix_arm64"),
+        ("Test_alpine_arm64", "Test_Matrix_alpine_arm64"),
+    ):
+        stage = stages[stage_name]
+        host = next(
+            node for node in nodes(stage["jobs"])
+            if node.get("template") == "sql-host-template.yml"
+        )
+        actual = {
+            (consumer["job"], consumer["sentinel"])
+            for consumer in host["parameters"]["expectedConsumers"]
+        }
+        expected = set()
+        for node in nodes(stage["jobs"]):
+            parameters = node.get("parameters", {})
+            if node.get("template") == "test-matrix-template-arm64.yml" and parameters.get("manageSqlHost") is False:
+                expected.update(
+                    (f"{matrix_job}.{target['name']}", target["name"])
+                    for target in parameters["targets"]
+                )
+            elif node.get("template") == "test-matrix-template-alpine_arm64.yml" and parameters.get("manageSqlHost") is False:
+                expected.update(
+                    (f"{matrix_job}.{target['name']}", target["name"])
+                    for target in parameters["targets"]
+                )
+            elif node.get("template") == "test-matrix-odbc-template-arm64.yml" and parameters.get("manageSqlHost") is False:
+                job = f"Test_Odbc_Matrix{parameters.get('nameSuffix', '')}_arm64"
+                prefix = parameters.get("sentinelPrefix", "")
+                expected.update(
+                    (f"{job}.{target['name']}", f"{prefix}{target['name']}")
+                    for target in parameters["targets"]
+                )
+        assert actual == expected
 
 
 def is_poll(node):
@@ -561,6 +659,9 @@ def test_sql_host_password_stays_job_local():
     assert not [name for name in job["variables"] if "PASSWORD" in name]
     serve = next(step for step in job["steps"] if "wait-for-teardown.sh" in step.get("script", ""))
     assert serve["env"]["SQL_PASSWORD"] == "$(SQL_PASSWORD)"
+    assert serve["env"]["EXPECTED_CONSUMERS"] == "$(EXPECTED_CONSUMERS)"
+    assert serve["env"]["SYSTEM_STAGENAME"] == "$(System.StageName)"
+    assert serve["env"]["SYSTEM_STAGEATTEMPT"] == "$(System.StageAttempt)"
     assert serve["env"]["AGENT_TEMPDIRECTORY"] == "$(Agent.TempDirectory)"
     assert serve["env"]["SENTINEL_SUFFIX"] == "-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)"
     generate = (TEMPLATES / "generate-sql-password-template.yml").read_text(encoding="utf-8")
@@ -583,6 +684,11 @@ def test_teardown_ignores_prior_generation_and_stage_attempt(tmp_path):
     counter.write_text("0", encoding="utf-8")
     result = bash_run(r'''
 curl() {
+    url="${@: -1}"
+    if [[ "$url" == *"/timeline?"* ]]; then
+        printf '{"records":[{"type":"Job","identifier":"Test.Test.__default","attempt":2,"state":"completed","result":"succeeded"}]}'
+        return
+    fi
     count=$(cat "$TEST_COUNTER")
     count=$((count + 1))
     echo "$count" > "$TEST_COUNTER"
@@ -598,14 +704,62 @@ source .pipeline/scripts/sql-host/wait-for-teardown.sh
 ''', {
         "TEST_COUNTER": counter.as_posix(), "OLD_GENERATION": old_generation,
         "SQL_CREDENTIAL_GENERATION": generation, "SENTINEL_SUFFIX": f"-{generation}-2",
-        "EXPECTED_SENTINELS": "test", "BUILD_BUILDID": "1", "SQL_PASSWORD": credential(),
+        "EXPECTED_CONSUMERS": '[{"job":"Test.__default","sentinel":"test"}]',
+        "SYSTEM_STAGENAME": "Test", "SYSTEM_STAGEATTEMPT": "2",
+        "BUILD_BUILDID": "1", "SQL_PASSWORD": credential(),
         "SYSTEM_COLLECTIONURI": "https://example.invalid/", "SYSTEM_TEAMPROJECT": "test",
         "SYSTEM_ACCESSTOKEN": secrets.token_hex(16), "MAX_LIFETIME_SECONDS": "10",
         "AGENT_TEMPDIRECTORY": tmp_path.as_posix(),
     })
     assert result.returncode == 0, result.stderr
-    assert "All 1 teardown sentinel(s) present" in result.stdout
+    assert "All active dependent jobs succeeded" in result.stdout
     assert counter.read_text().strip() == "3"
+
+
+def test_failed_job_rerun_ignores_prior_successful_consumers(agent):
+    require_bash_openssl()
+    password, generation = credential(), secrets.token_hex(16)
+    consumers = [
+        {"job": "Matrix.Passed", "sentinel": "passed"},
+        {"job": "Matrix.Retry", "sentinel": "retry"},
+    ]
+    host = start_host(
+        agent, password, generation,
+        EXPECTED_CONSUMERS=json.dumps(consumers),
+        TIMELINE_RECORDS=[
+            {"type": "Job", "identifier": "Test.Matrix.Passed", "attempt": 1,
+             "state": "completed", "result": "succeeded"},
+            {"type": "Job", "identifier": "Test.Matrix.Retry", "attempt": 1,
+             "state": "completed", "result": "failed"},
+        ],
+    )
+    deadline = time.monotonic() + 10
+    while "Test.Matrix.Retry" not in host.output and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert "Test.Matrix.Retry" in host.output, host.output
+    retry_sentinel = f"retry-{generation}-2"
+    agent.publish(retry_sentinel, {"done.txt": "done\n"})
+    agent.set_timeline([
+        {"type": "Job", "identifier": "Test.Matrix.Passed", "attempt": 1,
+         "state": "completed", "result": "succeeded"},
+        {"type": "Job", "identifier": "Test.Matrix.Retry", "attempt": 2,
+         "state": "completed", "result": "succeeded"},
+    ])
+    assert host.wait() == 0, host.output
+    assert "All active dependent jobs succeeded" in host.output
+
+
+def test_failed_dependent_job_fails_sql_host(agent):
+    password, generation = credential(), secrets.token_hex(16)
+    host = start_host(
+        agent, password, generation,
+        TIMELINE_RECORDS=[
+            {"type": "Job", "identifier": "Test.Test.__default", "attempt": 2,
+             "state": "completed", "result": "failed"},
+        ],
+    )
+    assert host.wait() == 1, host.output
+    assert "dependent job(s) failed" in host.output
 
 
 @pytest.mark.parametrize("shell", ["bash", "pwsh"])
@@ -646,11 +800,15 @@ def test_host_rejects_unusable_key(agent, case):
     elif case == "missing":
         files = {"other.pem": public_key(agent.root, 3072)}
     agent.publish(f"sql-key-{sentinel}", files)
-    agent.publish(sentinel, {"done.txt": "done\n"})
     host = start_host(agent, password, generation)
+    deadline = time.monotonic() + 10
+    warning = f"##vso[task.logissue type=warning]sql-key-{sentinel} "
+    while not host.logged(warning) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert host.logged(warning), host.output
+    agent.publish(sentinel, {"done.txt": "done\n"})
     assert host.wait() == 0, host.output
     assert agent.uploads == [] and agent.errors == []
-    assert host.logged(f"##vso[task.logissue type=warning]sql-key-{sentinel} "), host.output
     assert password not in host.output
 
 
@@ -663,7 +821,7 @@ def test_host_rejects_invalid_configuration(agent, case):
     elif case == "short-password":
         password = password[:-1]
     else:
-        values["EXPECTED_SENTINELS"] = "test;x"
+        values["EXPECTED_CONSUMERS"] = '[{"job":"Test.__default","sentinel":"test;x"}]'
     host = start_host(agent, password, generation, **values)
     assert host.wait() == 2, host.output
     assert agent.uploads == []

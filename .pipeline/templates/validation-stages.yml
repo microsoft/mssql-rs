@@ -128,7 +128,11 @@ stages:
       poolName: ${{ parameters.poolName }}
       poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
       instanceId: build_arm
-      expectedSentinels: build_arm,build_win_arm
+      expectedConsumers:
+        - job: Build_Linux_ARM.__default
+          sentinel: build_arm
+        - job: Build_Windows_Arm.__default
+          sentinel: build_win_arm
       sqlImageTag: ${{ parameters.sqlImageTag }}
       jobCondition: and(not(canceled()), eq(variables['Build.Reason'], 'PullRequest'))
   - job: Build_Windows
@@ -1122,7 +1126,8 @@ stages:
     # host. In shared mode this stage owns ONE host (shared_musl) that both
     # matrices consume, so we don't allocate a second SQL host agent. Each
     # matrix publishes its own teardown sentinels (ODBC prefixed 'odbc_'); the
-    # host releases once every expected sentinel arrives.
+    # host tracks job results and fails with any failed consumer so failed-job
+    # reruns restart it.
     - ${{ if eq(parameters.sqlInstanceMode, 'shared') }}:
       - template: sql-host-template.yml
         parameters:
@@ -1130,7 +1135,15 @@ stages:
           poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
           instanceId: shared_musl
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          expectedSentinels: 'Alpine3_18,Alpine3_21,odbc_Alpine3_18,odbc_Alpine3_21'
+          expectedConsumers:
+            - job: Test_Matrix_alpine_arm64.Alpine3_18
+              sentinel: Alpine3_18
+            - job: Test_Matrix_alpine_arm64.Alpine3_21
+              sentinel: Alpine3_21
+            - job: Test_Odbc_Matrix_arm64.Alpine3_18
+              sentinel: odbc_Alpine3_18
+            - job: Test_Odbc_Matrix_arm64.Alpine3_21
+              sentinel: odbc_Alpine3_21
       - template: test-matrix-template-alpine_arm64.yml
         parameters:
           sqlHostPoolName: ${{ parameters.poolName }}
@@ -1294,7 +1307,31 @@ stages:
           poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
           instanceId: shared
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          expectedSentinels: 'DebianBookworm,AzLinux3,RHEL9,OracleLinux9,SLES15,Ubuntu22,Ubuntu24,odbc_DebianBookworm,odbc_Ubuntu22,odbc_Ubuntu24,odbc_AzLinux3,odbc_RHEL8'
+          expectedConsumers:
+            - job: Test_Matrix_arm64.DebianBookworm
+              sentinel: DebianBookworm
+            - job: Test_Matrix_arm64.AzLinux3
+              sentinel: AzLinux3
+            - job: Test_Matrix_arm64.RHEL9
+              sentinel: RHEL9
+            - job: Test_Matrix_arm64.OracleLinux9
+              sentinel: OracleLinux9
+            - job: Test_Matrix_arm64.SLES15
+              sentinel: SLES15
+            - job: Test_Matrix_arm64.Ubuntu22
+              sentinel: Ubuntu22
+            - job: Test_Matrix_arm64.Ubuntu24
+              sentinel: Ubuntu24
+            - job: Test_Odbc_Matrix_arm64.DebianBookworm
+              sentinel: odbc_DebianBookworm
+            - job: Test_Odbc_Matrix_arm64.Ubuntu22
+              sentinel: odbc_Ubuntu22
+            - job: Test_Odbc_Matrix_arm64.Ubuntu24
+              sentinel: odbc_Ubuntu24
+            - job: Test_Odbc_Matrix_arm64.AzLinux3
+              sentinel: odbc_AzLinux3
+            - job: Test_Odbc_Matrix_glibc228_arm64.RHEL8
+              sentinel: odbc_RHEL8
       - template: test-matrix-template-arm64.yml
         parameters:
           sqlHostPoolName: ${{ parameters.poolName }}
@@ -1354,7 +1391,7 @@ stages:
       # glibc-2.28 arm64 track: driver + ctest prebuilt on manylinux_2_28 aarch64
       # (glibc 2.28, OpenSSL 1.1) so they load on RHEL 8 / UBI 8 arm64. Shares the
       # same cross-pool x64 SQL host; teardown sentinel odbc_RHEL8 is enumerated
-      # in the shared host's expectedSentinels above.
+      # in the shared host's expectedConsumers above.
       - template: test-matrix-odbc-template-arm64.yml
         parameters:
           sqlHostPoolName: ${{ parameters.poolName }}
