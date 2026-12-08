@@ -298,7 +298,6 @@ def test_key_contracts_run_in_existing_build_jobs_on_pr_and_ci():
         ROOT / ".pipeline" / "templates" / "build-template-container.yml"
     ).read_text(encoding="utf-8")
     assert "runRecoveryAuthTests" in container_template
-    assert '"$(pythonLocation):/opt/python:ro"' in container_template
     assert "run_recovery_auth_tests.sh" in container_template
 
     validation = (
@@ -353,6 +352,7 @@ def test_recovery_auth_contracts_run_in_existing_platform_jobs():
         assert any(
             step.get("task") == "UsePythonVersion@0"
             and step["inputs"]["versionSpec"] == "3.13"
+            and step["inputs"]["addToPath"] is True
             for step in steps
         )
         assert any("run_recovery_auth_tests" in str(step) for step in steps)

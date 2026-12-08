@@ -29,10 +29,9 @@ def run_wrapper(tmp_path):
         if os.name == "nt":
             pytest.skip("Bash execution is enforced by the Linux pipeline job")
         pytest.fail("Bash is required for the Cargo credential regression tests")
-    shutil.copyfile(
-        _ROOT / ".pipeline" / "scripts" / "docker-cargo-run.sh",
-        tmp_path / "docker-cargo-run.sh",
-    )
+    wrapper = Path(".pipeline") / "scripts" / "docker-cargo-run.sh"
+    (tmp_path / wrapper.parent).mkdir(parents=True)
+    shutil.copyfile(_ROOT / wrapper, tmp_path / wrapper)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "docker").write_text(
@@ -65,7 +64,7 @@ esac
         newline="\n",
     )
 
-    def run(values):
+    def run(values, script="bash .pipeline/scripts/docker-cargo-run.sh " + shlex.join(_ARGS)):
         env = {
             key: value for key, value in os.environ.items()
             if not key.startswith("CARGO_") and key not in ("BUILD_REASON", "DOCKER_RUN_EXIT")
@@ -78,7 +77,7 @@ esac
         # Keep quoting out of the Windows WSL launcher's command-line parser.
         (tmp_path / "invoke.sh").write_text(
             setup + 'chmod +x bin/docker bin/df; export PATH="$PWD/bin:$PATH"; '
-            "exec bash ./docker-cargo-run.sh " + shlex.join(_ARGS) + "\n",
+            + script + "\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -182,6 +181,17 @@ def wrapper_steps(value):
     elif isinstance(value, list):
         for child in value:
             yield from wrapper_steps(child)
+
+
+def test_recovery_container_mounts_selected_python_at_original_path(run_wrapper):
+    steps = wrapper_steps(load_template("build-template-container.yml"))
+    recovery = next(step for step in steps if "run_recovery_auth_tests.sh" in step["script"])
+    prefix = "/tool cache/Python/3.13.18/x64"
+    setup = f"python3.13() {{ printf '%s\\n' {shlex.quote(prefix)}; }}\n"
+    result, args, _ = run_wrapper({"BUILD_REASON": "PullRequest"}, setup + recovery["script"])
+    assert result.returncode == 0, result.stderr
+    assert f"{prefix}:{prefix}:ro" in args
+    assert f"RECOVERY_AUTH_PYTHON={prefix}/bin/python3.13" in args
 
 
 @pytest.mark.parametrize(
