@@ -28,11 +28,11 @@ with T-SQL in one batch and end it in another; see
 ## When to leave it off
 
 - **Write-heavy workloads.** SQL Server does more work for each statement that
-  arrives on a MARS session. Parameter-array inserts take 4–6% longer (5–7%
+  arrives on a MARS session. Parameter-array inserts take 2–7% longer (5–7%
   with Microsoft ODBC Driver 18).
 - **Uploading large values.** SQL Server lets a MARS client have only four
   packets in flight, so a 1 MiB `varbinary` parameter streamed with
-  `SQLPutData` takes 12% longer (9% with Microsoft ODBC Driver 18).
+  `SQLPutData` takes 15% longer (9% with Microsoft ODBC Driver 18).
 - **Parallel work.** SQL Server interleaves the requests of a MARS connection;
   it does not run them in parallel. Use several connections, for example from a
   pool.
@@ -44,28 +44,31 @@ with T-SQL in one batch and end it in another; see
 Change in time with MARS on against MARS off, for the same driver build.
 Negative means faster with MARS.
 
-| Workload | This driver | Microsoft ODBC Driver 18 |
-|---|---:|---:|
-| Fetch 64 to 1,000 rows per call (8 workloads, up to 2 million rows or 600 columns) | −1.2% to +1.4% | — |
-| Fetch one row per call (100,000 and 200,000 rows) | +3.7%, +1.5% | — |
-| Fetch one row per call and read its columns with `SQLGetData` (3 workloads) | +1.0% to +2.5% | — |
-| Small queries: `SELECT 1`, 16 KB of text | +0.6%, +4.0% | +2.3%, +2.4% |
-| One-row queries with 1 to 1,000 parameters | −0.2% to +5.2% | +0.7% to +5.3% |
-| SQLAlchemy checkout, Django `get` | +4.3%, +0.6% | +4.1%, +4.2% |
-| Parameter-array insert of 2,000 rows | +6.0% | +6.4% |
-| `mssql-python` `executemany` of 1,000 rows, 33 KB and 128 KB | +4.8%, +3.7% | +6.7%, +5.4% |
-| 1 MiB `varbinary` streamed with `SQLPutData` | +11.6% | +9.3% |
-| 1 MiB `nvarchar` streamed with `SQLPutData` | −5.7% | +2.2% |
-| LOB reads with `SQLGetData` in 8 KB chunks | −9.8% | — |
+| Workload | This driver, Windows | This driver, Linux | Microsoft ODBC Driver 18, Windows |
+|---|---:|---:|---:|
+| Fetch 64 to 1,000 rows per call (7 workloads, up to 2 million rows) | −1.1% to +2.7% | −0.1% to +1.8% | — |
+| Fetch 1,000 rows of 600 columns per call | +1.1% | +3.0% | — |
+| Fetch one row per call (100,000 and 200,000 rows) | +2.9%, −0.1% | +0.2%, +1.5% | — |
+| Fetch one row per call and read its columns with `SQLGetData` (3 workloads) | +0.8% to +2.5% | +0.7% to +1.0% | — |
+| Small queries: `SELECT 1`, 16 KB of text | +0.4%, +0.4% | −3.0%, −2.4% | +2.3%, +2.4% |
+| One-row queries with 1 to 1,000 parameters | +0.7% to +2.9% | +0.0% to +2.5% | +0.7% to +5.3% |
+| SQLAlchemy checkout, Django `get` | +4.2%, +1.1% | +3.0%, −1.7% | +4.1%, +4.2% |
+| Parameter-array insert of 2,000 rows | +6.8% | +4.2% | +6.4% |
+| `mssql-python` `executemany` of 1,000 rows, 33 KB and 128 KB | +4.4%, +2.4% | +4.0%, +1.9% | +6.7%, +5.4% |
+| 1 MiB `varbinary` streamed with `SQLPutData` | +15.4% | +14.8% | +9.3% |
+| 1 MiB `nvarchar` streamed with `SQLPutData` | −3.3% | −2.3% | +2.2% |
+| LOB reads with `SQLGetData` in 8 KB chunks | −13.6% | +2.3% | — |
 
-Measured with `mssql-odbc-bench` on one Windows VM (32 vCPUs) running SQL
-Server 2025 and the benchmark, over TLS with 16 KB packets: four alternating
-pairs of five samples per workload, the CI performance gate's first stage.
-This driver is built from commit `1f804a84`; Microsoft ODBC Driver 18 is
-18.6.2.1. This driver's parameter row comes from two further runs, because one
-round of the first was disturbed. Over a network every request also pays the
-round trip, with MARS or without it, so small requests lose less, relatively,
-than here; uploads and, on older servers, large reads lose more.
+Measured with `mssql-odbc-bench` by the CI performance gate on this driver's
+commit `adc536e5`: on Windows with SQL Server 2025, and on Linux (Ubuntu 22.04)
+with SQL Server 2022, each on one VM (32 vCPUs) running SQL Server and the
+benchmark, over TLS with 16 KB packets. Each figure is the geometric mean of
+four alternating pairs of five samples, or of 8 or 12 pairs when four did not
+decide. Microsoft ODBC Driver 18 (18.6.2.1) was
+measured the same way on Windows at an earlier commit of this driver. Over a
+network every request also pays the round trip, with MARS or without it, so
+small requests lose less, relatively, than here; uploads and, on older servers,
+large reads lose more.
 
 ## Why
 
@@ -86,7 +89,7 @@ waiting, and no client setting changes that
 ([`MC-SMP 3.1.3.1`](protocols/spec-ambiguities.md#mc-smp-3131--31523--receive-window-wider-than-the-initial-four-packets)).
 Through `mssql-tds`, a 1 MiB batch takes 2.5 times as long as without MARS
 (2.8 times with TLS); through ODBC, where storing the value dominates, a 1 MiB
-`varbinary` parameter takes 12% longer.
+`varbinary` parameter takes 15% longer.
 
 ### Large reads depend on the server
 
@@ -105,8 +108,9 @@ as round trips get longer.
 
 With MARS on, the driver's I/O task works alongside the application thread. It
 encrypts and sends one packet of a streamed `nvarchar` value while the
-application converts the next, and part of the network work of chunked LOB
-reads overlaps the application's own.
+application converts the next, and on Windows part of the network work of
+chunked LOB reads overlaps the application's own. On Linux those reads take
+about 2% longer with MARS.
 
 ## Using MARS well
 
