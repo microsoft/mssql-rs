@@ -1640,7 +1640,6 @@ pub(crate) enum SmpSettlement {
 impl SmpSettlement {
     /// Response data, which may change the environment or session state, is
     /// skipped unread.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn skips_response(self) -> bool {
         matches!(self, Self::Discard | Self::Close | Self::Attention)
     }
@@ -1960,7 +1959,6 @@ impl NetworkTransport {
 
     /// Captures the negotiated transport metadata needed to create sibling
     /// [`NetworkTransport`] instances over `[MC-SMP]` sessions.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn smp_transport_template(&self) -> SmpTransportTemplate {
         SmpTransportTemplate {
             encryption: self.encryption,
@@ -1977,7 +1975,6 @@ impl NetworkTransport {
     ///
     /// The multiplexer reads frames from the stream's next byte, so bytes the
     /// transport already read past the login response would be lost to it.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn take_raw_stream(&mut self) -> TdsResult<Box<dyn Stream>> {
         if self.tds_read_buffer.pending_bytes > 0
             || self.tds_read_buffer.get_remaining_byte_count() > 0
@@ -1999,7 +1996,6 @@ impl NetworkTransport {
 
     /// Wraps a logical [`SmpSession`] into a [`NetworkTransport`] sharing the
     /// connection's negotiated settings.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn from_smp_session(session: SmpSession, template: &SmpTransportTemplate) -> Self {
         debug!(
             sid = session.sid(),
@@ -2041,7 +2037,6 @@ impl NetworkTransport {
     /// Nothing is read through a parked transport, so its read buffer starts
     /// empty; `reset_reader` sizes it on first use. A parked placeholder is built
     /// on every MARS session release.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn from_smp_template_parked(template: &SmpTransportTemplate) -> Self {
         Self {
             encryption: template.encryption,
@@ -2068,7 +2063,6 @@ impl NetworkTransport {
 
     /// Installs a hook called immediately when an SMP packet carrying
     /// `RESETCONNECTION`/`RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn set_on_reset_enqueued(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
             smp.on_reset_enqueued = hook;
@@ -2078,7 +2072,6 @@ impl NetworkTransport {
     /// Drops a reset armed on this transport and the record of one dispatched.
     /// A MARS reset is armed per request by its carrier guard, so a cached
     /// session must not keep one for whichever request checks it out next.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn clear_reset_arm(&mut self) {
         self.pending_reset = ResetConnectionMode::None;
         self.reset_dispatched = false;
@@ -2091,7 +2084,6 @@ impl NetworkTransport {
 
     /// The server waits for the bulk data an INSERT BULK preamble announced; any
     /// other request on the session would fail, so it is cancelled first.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn note_awaiting_bulk_load(&mut self) {
         self.smp_request.awaiting_bulk_load = true;
     }
@@ -2241,14 +2233,12 @@ impl NetworkTransport {
     /// unread/pending bytes, response still owed, unsettled attention state, or
     /// partly sent message, so it can safely be returned to the MARS session
     /// cache.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn is_smp_clean(&self) -> bool {
         self.smp_settlement() == SmpSettlement::Clean
     }
 
     /// True when this transport's `[MC-SMP]` session holds a grown receive window,
     /// which the MARS session cache never keeps.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn smp_holds_grown_window(&self) -> bool {
         matches!(
             self.stream.as_ref(),
@@ -2258,7 +2248,6 @@ impl NetworkTransport {
 
     /// Frees this transport's `[MC-SMP]` receive arena before the session idles
     /// in the MARS session cache.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn release_smp_recv_arena(&self) {
         if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
             smp.session.release_recv_arena();
@@ -2266,7 +2255,6 @@ impl NetworkTransport {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn smp_recv_arena_capacity(&self) -> Option<usize> {
         self.smp_session().map(SmpSession::recv_arena_capacity)
     }
@@ -2275,7 +2263,6 @@ impl NetworkTransport {
     /// streams on the connection nobody may be reading its stream, so this first
     /// dispatches what arrived.
     #[cfg(any(test, feature = "test-util"))]
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn smp_closed_by_server(&self) -> bool {
         self.smp_session().is_some_and(|session| {
             session.dispatch_received();
@@ -2447,7 +2434,6 @@ impl NetworkTransport {
     /// Settles this `[MC-SMP]` session by its [`SmpSettlement`] using transport
     /// facts alone, all within `deadline`, so it is clean afterwards. Fails, and
     /// marks the transport known-dead, when it cannot be settled.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) async fn settle_smp_session(&mut self, deadline: Instant) -> TdsResult<()> {
         // Kept for a client that is gone; settling discards them unread.
         self.attention_settlement = None;
@@ -2484,7 +2470,6 @@ impl NetworkTransport {
 
     /// Tokens an ATTENTION drain kept for its client that no client applied:
     /// settling the session discards them unread.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn has_unapplied_attention_settlement(&self) -> bool {
         self.attention_settlement.is_some()
     }
@@ -2511,7 +2496,6 @@ impl NetworkTransport {
     /// Reads the packets still framing a response whose final DONE was read
     /// (`SmpSettlement::Tail`); a no-op for any other session state. Until they
     /// arrive the server counts the request as pending.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) async fn read_response_tail(&mut self) -> TdsResult<()> {
         if self.smp_settlement() != SmpSettlement::Tail {
             return Ok(());

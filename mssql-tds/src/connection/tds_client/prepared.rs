@@ -56,10 +56,7 @@ impl TdsClient {
 
         // Reuse the statement's handle when the client still holds one; a
         // reconnect clears the map, so an id from a dead session re-prepares.
-        match statement
-            .id
-            .filter(|id| self.prepared_handles.contains_key(id))
-        {
+        match statement.id.filter(|&id| self.prepared_handle_contains(id)) {
             Some(statement_id) => {
                 let binding = statement.value_binding(&named_params);
                 self.execute_sp_execute(statement_id, None, Some(named_params), binding, true, opts)
@@ -187,9 +184,7 @@ impl TdsClient {
         let mut budget = Self::deduct_timeout(original_timeout, reconnect_elapsed);
         opts.timeout = budget.into_timeout()?.seconds();
 
-        let live_id = statement
-            .id
-            .filter(|id| self.prepared_handles.contains_key(id));
+        let live_id = statement.id.filter(|&id| self.prepared_handle_contains(id));
         let statement_id = match live_id {
             Some(id) => id,
             None => {
@@ -308,13 +303,11 @@ impl TdsClient {
 
         self.ensure_parameter_features_supported(params.in_order())?;
 
-        if orphaned.is_some_and(|id| !self.prepared_handles.contains_key(&id)) {
+        if orphaned.is_some_and(|id| !self.prepared_handle_contains(id)) {
             *orphaned = None;
         }
         // A live plan uses sp_execute, whose handle is not a drop slot.
-        let live_handle = statement
-            .id
-            .and_then(|id| self.prepared_handles.get(&id).copied());
+        let live_handle = statement.id.and_then(|id| self.prepared_handle_get(id));
         if live_handle.is_some() && orphaned.is_some() {
             self.unprepare_orphan(
                 orphaned,
@@ -330,9 +323,10 @@ impl TdsClient {
             self.cancel_handle = opts.cancel.map(CancelHandle::child_handle);
         }
 
-        let live_handle = statement
-            .id
-            .and_then(|id| self.prepared_handles.get(&id).copied());
+        let txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, opts.cancel)
+            .await?;
+        let live_handle = statement.id.and_then(|id| self.prepared_handle_get(id));
         let (rpc, issued_id, declaration) = match live_handle {
             Some(handle) => {
                 // `sp_execute` carries the handle plus the parameter values; the
@@ -364,7 +358,7 @@ impl TdsClient {
                 let handle_parameter = RpcParameter::new(
                     None,
                     StatusFlags::BY_REF_VALUE,
-                    SqlType::Int(orphaned.and_then(|id| self.prepared_handles.get(&id).copied())),
+                    SqlType::Int(orphaned.and_then(|id| self.prepared_handle_get(id))),
                 );
 
                 let rpc = SqlRpc::new(
@@ -400,6 +394,7 @@ impl TdsClient {
                 timeout_sec,
                 opts.cancel,
                 database_collation,
+                txn_guard,
             )
             .await?;
 
@@ -415,12 +410,92 @@ impl TdsClient {
 
     /// Issues the next unique [`StatementId`] for a managed prepared statement.
     pub(super) fn issue_statement_id(&mut self) -> StatementId {
+        if let Some(mars) = &self.mars {
+            return mars.alloc_statement_id();
+        }
         let id = StatementId(self.next_statement_id);
         // Exhausting u64 (~1.8e19 prepares on one connection) is unreachable, so
         // wrap rather than branch; the insert-site debug_assert catches the
         // impossible id-0 collision in tests.
         self.next_statement_id = self.next_statement_id.wrapping_add(1);
         id
+    }
+
+    pub(super) fn prepared_handle_get(&self, statement_id: StatementId) -> Option<i32> {
+        if let Some(mars) = &self.mars {
+            mars.get_prepared_handle(statement_id)
+        } else {
+            self.prepared_handles.get(&statement_id).copied()
+        }
+    }
+
+    pub(super) fn prepared_handle_contains(&self, statement_id: StatementId) -> bool {
+        if let Some(mars) = &self.mars {
+            mars.contains_prepared_handle(statement_id)
+        } else {
+            self.prepared_handles.contains_key(&statement_id)
+        }
+    }
+
+    pub(super) fn prepared_handle_insert(
+        &mut self,
+        statement_id: StatementId,
+        handle: i32,
+    ) -> Option<i32> {
+        if let Some(mars) = &self.mars {
+            mars.insert_prepared_handle(statement_id, handle)
+        } else {
+            self.prepared_handles.insert(statement_id, handle)
+        }
+    }
+
+    pub(super) fn prepared_handle_remove(&mut self, statement_id: StatementId) -> Option<i32> {
+        if let Some(mars) = &self.mars {
+            mars.remove_prepared_handle(statement_id)
+        } else {
+            self.prepared_handles.remove(&statement_id)
+        }
+    }
+
+    fn prepared_param_encryption_get(
+        &self,
+        statement_id: StatementId,
+    ) -> Option<
+        Arc<crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult>,
+    > {
+        if let Some(mars) = &self.mars {
+            mars.get_prepared_param_encryption(statement_id)
+        } else {
+            self.prepared_param_encryption.get(&statement_id).cloned()
+        }
+    }
+
+    pub(super) fn prepared_param_encryption_insert(
+        &mut self,
+        statement_id: StatementId,
+        describe: Arc<
+            crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult,
+        >,
+    ) {
+        if let Some(mars) = &self.mars {
+            mars.insert_prepared_param_encryption(statement_id, describe);
+        } else {
+            self.prepared_param_encryption
+                .insert(statement_id, describe);
+        }
+    }
+
+    pub(super) fn prepared_param_encryption_remove(
+        &mut self,
+        statement_id: StatementId,
+    ) -> Option<
+        Arc<crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult>,
+    > {
+        if let Some(mars) = &self.mars {
+            mars.remove_prepared_param_encryption(statement_id)
+        } else {
+            self.prepared_param_encryption.remove(&statement_id)
+        }
     }
 
     /// Releases a managed prepared statement's server handle via `sp_unprepare`.
@@ -456,7 +531,7 @@ impl TdsClient {
         // Absent handle (never materialized, or a reconnect cleared the map):
         // already gone server-side, skip with no RPC — including the timeout
         // check below, since releasing nothing cannot time out.
-        if !self.prepared_handles.contains_key(&statement_id) {
+        if !self.prepared_handle_contains(statement_id) {
             return Ok(());
         }
         opts.timeout = budget.into_timeout()?.seconds();
@@ -549,7 +624,7 @@ impl TdsClient {
         // Store timeout and cancel handle for this operation
         let budget = Self::deduct_timeout(timeout_sec, Duration::ZERO);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
         self.remaining_request_timeout = request_timeout;
         self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
@@ -603,10 +678,10 @@ impl TdsClient {
         // preparing. The new handle comes back as the `@handle` RETURNVALUE captured during drain.
         // The orphan and its entries stay with the caller until a send is
         // attempted; only then may the server have consumed the piggybacked drop.
-        if orphan.is_some_and(|id| !self.prepared_handles.contains_key(&id)) {
+        if orphan.is_some_and(|id| !self.prepared_handle_contains(id)) {
             *orphan = None;
         }
-        let drop_handle = orphan.and_then(|id| self.prepared_handles.get(&id).copied());
+        let drop_handle = orphan.and_then(|id| self.prepared_handle_get(id));
         let handle_value = SqlType::Int(drop_handle);
 
         let handle_parameter = RpcParameter::new(None, StatusFlags::BY_REF_VALUE, handle_value);
@@ -617,6 +692,9 @@ impl TdsClient {
         let positional_parameters = Some(positional_parameters_list);
 
         // Build the RPC request.
+        let _mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::PrepExec),
             positional_parameters,
@@ -638,8 +716,8 @@ impl TdsClient {
         let released = orphan.take().map(|id| {
             (
                 id,
-                self.prepared_handles.remove(&id),
-                self.prepared_param_encryption.remove(&id),
+                self.prepared_handle_remove(id),
+                self.prepared_param_encryption_remove(id),
             )
         });
         let mut packet_writer =
@@ -652,13 +730,15 @@ impl TdsClient {
         {
             *orphan = Some(orphan_id);
             if let Some(handle) = handle {
-                self.prepared_handles.insert(orphan_id, handle);
+                self.prepared_handle_insert(orphan_id, handle);
             }
             if let Some(encryption) = encryption {
-                self.prepared_param_encryption.insert(orphan_id, encryption);
+                self.prepared_param_encryption_insert(orphan_id, encryption);
             }
         }
-        if let Err(e) = self.finish_send(serialize_result, message).await {
+        let finish_res = self.finish_send(serialize_result, message).await;
+        drop(_mars_txn_guard);
+        if let Err(e) = finish_res {
             self.report_issued_id(issued_id, statement_id);
             return Err(e);
         }
@@ -685,7 +765,7 @@ impl TdsClient {
     /// with no handle behind it would leave the statement claiming to be
     /// prepared when nothing was.
     pub(super) fn report_issued_id(&self, issued_id: StatementId, out: &mut Option<StatementId>) {
-        if self.prepared_handles.contains_key(&issued_id) {
+        if self.prepared_handle_contains(issued_id) {
             *out = Some(issued_id);
         }
     }
@@ -726,7 +806,7 @@ impl TdsClient {
         command_started: bool,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
-        let Some(handle) = self.prepared_handles.get(&statement_id).copied() else {
+        let Some(handle) = self.prepared_handle_get(statement_id) else {
             return Err(UsageError(
                 "Cannot execute. Given prepared statement is not materialized on this connection"
                     .to_string(),
@@ -753,7 +833,7 @@ impl TdsClient {
         // Store timeout and cancel handle for this operation
         let budget = Self::deduct_timeout(timeout_sec, Duration::ZERO);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
         self.remaining_request_timeout = request_timeout;
         self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
@@ -778,9 +858,7 @@ impl TdsClient {
         {
             let (providers, cek_cache, trusted_key_paths) = self.cloned_ce_key_material()?;
             let describe = self
-                .prepared_param_encryption
-                .get(&statement_id)
-                .cloned()
+                .prepared_param_encryption_get(statement_id)
                 .ok_or_else(|| {
                     crate::error::Error::ColumnEncryptionError(format!(
                         "Prepared statement handle {handle} has no Always Encrypted parameter \
@@ -825,6 +903,9 @@ impl TdsClient {
         let all_positional_parameters = Some(all_positional_parameters);
 
         // Build the RPC request.
+        let _mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::Execute),
             all_positional_parameters,
@@ -841,6 +922,7 @@ impl TdsClient {
         let message = packet_writer.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(_mars_txn_guard);
 
         self.position_on_first_result().await
     }
@@ -864,7 +946,7 @@ impl TdsClient {
     #[doc(hidden)]
     pub fn register_prepared_handle_for_test(&mut self, handle: i32) -> StatementId {
         let statement_id = self.issue_statement_id();
-        self.prepared_handles.insert(statement_id, handle);
+        self.prepared_handle_insert(statement_id, handle);
         statement_id
     }
 

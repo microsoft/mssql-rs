@@ -93,7 +93,7 @@ impl TdsClient {
             .await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         // Keep the shorter recovery-adjusted budget, if any.
@@ -130,8 +130,6 @@ impl TdsClient {
                 .collect()
         };
 
-        // STEP 2: Send INSERT BULK command and consume response
-        // Use the filtered metadata so the command only references mapped columns
         if self.negotiated_settings.vector_version() < 2
             && mapped_column_metadata.iter().any(|column| {
                 column.sql_type == crate::datatypes::bulk_copy_metadata::SqlDbType::Vector
@@ -143,18 +141,6 @@ impl TdsClient {
                 self.negotiated_settings.vector_version()
             )));
         }
-        let insert_bulk_command =
-            build_insert_bulk_command(&table_name, &mapped_column_metadata, &options)?;
-        self.send_batch_and_consume_response(
-            insert_bulk_command,
-            timeout_sec,
-            operation_deadline,
-            cancel_handle,
-        )
-        .await?;
-
-        // STEP 3: Create streaming writer and begin
-        let default_collation = self.get_collation();
 
         // Always Encrypted: when column encryption is negotiated and enabled,
         // resolve the plaintext CEK for each encrypted destination column so the
@@ -163,6 +149,9 @@ impl TdsClient {
         // With `allow_encrypted_value_modifications`, the caller supplies
         // ciphertext directly, so we skip CEK resolution entirely and let the
         // writer pass those values through verbatim.
+        //
+        // Resolved before the INSERT BULK preamble: once it is answered the server
+        // waits for bulk data, which a key store failure would never send.
         let has_encrypted_columns = mapped_column_metadata.iter().any(|c| c.is_encrypted);
         let encrypt_bulk_copy = self.should_encrypt_bulk_copy() && has_encrypted_columns;
         let passthrough_ciphertext =
@@ -173,16 +162,11 @@ impl TdsClient {
                 use crate::security::keystore::decrypt_cek;
 
                 let (providers, cek_cache, trusted_key_paths) = {
-                    let client_context =
-                        self.recovery_context
-                            .client_context
-                            .as_ref()
-                            .ok_or_else(|| {
-                                crate::error::Error::ColumnEncryptionError(
-                                    "Cannot encrypt bulk copy values without a client context"
-                                        .to_string(),
-                                )
-                            })?;
+                    let client_context = self.login_context().ok_or_else(|| {
+                        crate::error::Error::ColumnEncryptionError(
+                            "Cannot encrypt bulk copy values without a client context".to_string(),
+                        )
+                    })?;
                     (
                         client_context.column_encryption_key_store_providers.clone(),
                         client_context.cek_cache.clone(),
@@ -212,6 +196,32 @@ impl TdsClient {
             } else {
                 Vec::new()
             };
+
+        // STEP 2: Send INSERT BULK command and consume response
+        // Use the filtered metadata so the command only references mapped columns
+        let insert_bulk_command =
+            build_insert_bulk_command(&table_name, &mapped_column_metadata, &options)?;
+        // Held until the data message is sent: the rows load in the transaction
+        // the preamble ran in.
+        let mars_txn_guard = self
+            .stamp_mars_transaction_within(&mut timeout_sec, operation_deadline, cancel_handle)
+            .await?;
+        self.send_batch_and_consume_response(
+            insert_bulk_command,
+            timeout_sec,
+            operation_deadline,
+            cancel_handle,
+        )
+        .await?;
+        // SQL Server now waits for the bulk data this preamble announced, so the
+        // session is not settled until a BulkLoad packet follows or an ATTENTION
+        // ends the wait.
+        if let Some(net) = self.transport.as_network_mut() {
+            net.note_awaiting_bulk_load();
+        }
+
+        // STEP 3: Create streaming writer and begin
+        let default_collation = self.get_collation();
 
         let mut packet_writer = PacketWriter::new(
             PacketType::BulkLoad,
@@ -267,6 +277,10 @@ impl TdsClient {
                     // Neither ATTENTION nor TLS shutdown is safe after a
                     // partially written packet.
                     self.retire_without_writing();
+                } else if message.send_attempted() && !message.message_complete() {
+                    // MS-TDS 2.2.1.7: a request not completely sent is ended with
+                    // EOM | IGNORE; ATTENTION may only follow a complete one.
+                    self.retract_partial_request(message).await;
                 } else {
                     drop(message);
                     let attention_timeout = Duration::from_secs(ATTENTION_TIMEOUT_SECONDS);
@@ -275,6 +289,7 @@ impl TdsClient {
                 return Err(original_error);
             }
         };
+        drop(mars_txn_guard);
 
         // STEP 5: Drain the server response for error handling and INFO capture.
         if let Some(deadline) = operation_deadline {
@@ -339,16 +354,11 @@ impl TdsClient {
                 }
                 Tokens::EnvChange(env_change) => {
                     info!(?env_change);
-                    if env_change.sub_type == EnvChangeTokenSubType::ResetConnection {
-                        self.on_reset_connection_ack();
-                    }
-                    self.execution_context
-                        .capture_change_property(&env_change, &mut self.negotiated_settings)?;
+                    self.apply_env_change_token(&env_change)?;
                     continue;
                 }
                 Tokens::SessionState(session_state) => {
-                    self.recovery_context
-                        .process_session_state(&session_state)?;
+                    self.apply_session_state_token(&session_state)?;
                     continue;
                 }
                 _ => {
@@ -372,6 +382,8 @@ impl TdsClient {
     ///
     /// Returns the DONE token row count. Its only caller (the INSERT BULK preamble)
     /// discards it; see `consume_done_token` for why the count is informational.
+    /// The caller holds the transaction stamp, which bulk load keeps through its
+    /// data message.
     pub(super) async fn send_batch_and_consume_response(
         &mut self,
         sql_command: String,

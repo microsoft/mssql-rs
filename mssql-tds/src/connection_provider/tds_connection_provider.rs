@@ -43,7 +43,7 @@ pub(crate) static PARSER_REGISTRY: LazyLock<GenericTokenParserRegistry> =
 const MAX_REDIRECTS: u32 = 10;
 
 /// What a completed login yields, ready to become a [`TdsClient`].
-type ConnectionParts = (
+pub(crate) type ConnectionParts = (
     AnyTransport,
     crate::handler::handler_factory::NegotiatedSettings,
     crate::connection::execution_context::ExecutionContext,
@@ -418,18 +418,11 @@ impl TdsConnectionProvider {
                     None => connect_future.await,
                 };
                 // A route received over shared memory is followed over TCP like
-                // any other, instead of surfacing as a permanent failure below.
-                match Self::follow_redirects(context, sm_result, deadline, &mut redirect_count, diagnosis).await {
-                    Ok((transport, negotiated_settings, execution_context, info_messages, session_state_tokens)) => {
+                // any other, instead of surfacing as a permanent failure below,
+                // and MARS starts as on any other transport.
+                match Self::logged_in(context, sm_result, deadline, &mut redirect_count, diagnosis).await {
+                    Ok(client) => {
                         debug!("Shared Memory connection succeeded, skipping SSRP");
-                        let mut client = TdsClient::new(
-                            transport,
-                            negotiated_settings,
-                            execution_context,
-                            context.clone(),
-                            session_state_tokens,
-                        );
-                        client.extend_info_messages(info_messages);
                         return Ok(client);
                     }
                     Err(err) => {
@@ -1043,6 +1036,9 @@ impl TdsConnectionProvider {
             session_state_tokens,
         );
         client.extend_info_messages(info_messages);
+        if client.negotiated_settings.session_settings.mars_enabled {
+            client.activate_mars()?;
+        }
         Ok(client)
     }
 

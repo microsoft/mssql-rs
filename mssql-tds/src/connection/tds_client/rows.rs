@@ -1391,16 +1391,11 @@ impl TdsClient {
             }
             Tokens::EnvChange(env_change) => {
                 info!(?env_change);
-                if env_change.sub_type == EnvChangeTokenSubType::ResetConnection {
-                    self.on_reset_connection_ack();
-                }
-                self.execution_context
-                    .capture_change_property(&env_change, &mut self.negotiated_settings)?;
+                self.apply_env_change_token(&env_change)?;
                 Ok(None)
             }
             Tokens::SessionState(session_state) => {
-                self.recovery_context
-                    .process_session_state(&session_state)?;
+                self.apply_session_state_token(&session_state)?;
                 Ok(None)
             }
             Tokens::ReturnValue(return_value_token) => {
@@ -1521,6 +1516,7 @@ impl TdsClient {
                 self.take_row_set_errors(),
             ));
         }
+        self.release_mars_primary_session_if_clean();
         Ok(Some(false))
     }
 }

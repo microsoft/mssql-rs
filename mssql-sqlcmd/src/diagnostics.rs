@@ -6553,7 +6553,7 @@ impl Diagnosis {
                 self.server = Some(ServerInfo {
                     name: client.server_reported_name().map(str::to_string),
                     version: client.server_version().map(version_text),
-                    database: client.database().to_string(),
+                    database: client.current_database().into_owned(),
                     encrypted: Some(client.is_encrypted()),
                     engine_edition: None,
                 });

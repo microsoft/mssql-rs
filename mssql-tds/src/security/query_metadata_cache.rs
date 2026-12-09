@@ -61,6 +61,12 @@ impl QueryMetadataCache {
         }
     }
 
+    pub(crate) fn clear(&mut self) {
+        if self.entries.capacity() > 0 {
+            self.entries = HashMap::new();
+        }
+    }
+
     /// Builds the cache key from the current database and the query text.
     ///
     /// The database name's length is prefixed so that a database name containing

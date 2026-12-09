@@ -106,7 +106,7 @@ impl TdsClient {
         }
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         // Store timeout and cancel handle for this operation
@@ -175,6 +175,9 @@ impl TdsClient {
         }
         let database_collation = self.negotiated_settings.database_collation;
 
+        let _mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::Named(stored_procedure_name),
             positional_parameters,
@@ -189,6 +192,7 @@ impl TdsClient {
         let message = packet_writer.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(_mars_txn_guard);
 
         self.position_on_first_result().await
     }
@@ -252,7 +256,7 @@ impl TdsClient {
         };
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         // Store timeout and cancel handle for this operation
@@ -324,6 +328,9 @@ impl TdsClient {
         // sp_prepexec / sp_executesql). Forwarding `named_params` here causes the
         // server to surface "Procedure expects parameter '@options' of type 'int'."
         // for any non-int user parameter type.
+        let _mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::Prepare),
             positional_parameters,
@@ -338,6 +345,7 @@ impl TdsClient {
         let message = packet_writer.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(_mars_txn_guard);
 
         // Drain to completion to get output parameters and any server errors.
         let server_errors = self.drain_stream_or_retire().await?;
@@ -354,14 +362,13 @@ impl TdsClient {
             if let ColumnValues::Int(handle) = &returned_parameter.value {
                 let handle = *handle;
                 let statement_id = self.issue_statement_id();
-                let previous = self.prepared_handles.insert(statement_id, handle);
+                let previous = self.prepared_handle_insert(statement_id, handle);
                 debug_assert!(
                     previous.is_none(),
                     "prepared handle map overwrote a live entry for a reused StatementId"
                 );
                 if let Some(describe) = describe_for_cache {
-                    self.prepared_param_encryption
-                        .insert(statement_id, describe);
+                    self.prepared_param_encryption_insert(statement_id, describe);
                 }
                 Ok(statement_id)
             } else {
@@ -431,14 +438,14 @@ impl TdsClient {
         // Store timeout and cancel handle for this operation
         let budget = Self::deduct_timeout(timeout_sec, Duration::ZERO);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
         self.remaining_request_timeout = request_timeout;
         self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
 
         self.transport.reset_reader();
 
-        let Some(&handle) = self.prepared_handles.get(&statement_id) else {
+        let Some(handle) = self.prepared_handle_get(statement_id) else {
             return Ok(());
         };
 
@@ -451,6 +458,9 @@ impl TdsClient {
         let positional_parameters = Some(positional_parameters_vec);
 
         // Build the RPC request.
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::Unprepare),
             positional_parameters,
@@ -465,10 +475,11 @@ impl TdsClient {
         let message = packet_writer.suspend();
         drop(rpc);
         if message.send_attempted() {
-            self.prepared_handles.remove(&statement_id);
-            self.prepared_param_encryption.remove(&statement_id);
+            self.prepared_handle_remove(statement_id);
+            self.prepared_param_encryption_remove(statement_id);
         }
         self.finish_send(serialize_result, message).await?;
+        drop(mars_txn_guard);
 
         // Drain the result set. A successful unprepare returns no results,
         // but surface any server errors collected during the drain instead of
@@ -490,7 +501,7 @@ impl TdsClient {
         };
         let cancel = options.cancel;
         let result = self.execute_sp_unprepare(id, true, options).await;
-        if !self.prepared_handles.contains_key(&id) {
+        if !self.prepared_handle_contains(id) {
             *orphaned = None;
         }
         result?;

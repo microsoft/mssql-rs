@@ -5,10 +5,15 @@ use super::*;
 
 impl TdsClient {
     /// Number of `sp_describe_parameter_encryption` round-trips this connection
-    /// has sent to the server (query-metadata cache misses). Useful for
-    /// observability and for verifying the metadata cache is effective.
+    /// has sent to the server (query-metadata cache misses), by any of its
+    /// clients on a MARS connection. Useful for observability and for verifying
+    /// the metadata cache is effective.
     pub fn describe_round_trips(&self) -> u64 {
-        self.describe_round_trips
+        self.mars
+            .as_ref()
+            .map_or(self.describe_round_trips, |mars| {
+                mars.describe_round_trips()
+            })
     }
 
     /// Clones the `Arc` handles to the column-master-key provider registry and
@@ -22,15 +27,11 @@ impl TdsClient {
         std::sync::Arc<crate::security::keystore::CekCache>,
         Vec<String>,
     )> {
-        let client_context = self
-            .recovery_context
-            .client_context
-            .as_ref()
-            .ok_or_else(|| {
-                crate::error::Error::ColumnEncryptionError(
-                    "Cannot encrypt parameters without a client context".to_string(),
-                )
-            })?;
+        let client_context = self.login_context().ok_or_else(|| {
+            crate::error::Error::ColumnEncryptionError(
+                "Cannot encrypt parameters without a client context".to_string(),
+            )
+        })?;
         Ok((
             client_context.column_encryption_key_store_providers.clone(),
             client_context.cek_cache.clone(),
@@ -345,15 +346,11 @@ impl TdsClient {
             return Ok(decryptor.clone());
         }
 
-        let client_context = self
-            .recovery_context
-            .client_context
-            .as_ref()
-            .ok_or_else(|| {
-                crate::error::Error::ColumnEncryptionError(
-                    "Cannot decrypt encrypted columns without a client context".to_string(),
-                )
-            })?;
+        let client_context = self.login_context().ok_or_else(|| {
+            crate::error::Error::ColumnEncryptionError(
+                "Cannot decrypt encrypted columns without a client context".to_string(),
+            )
+        })?;
 
         let resolved = ResolvedCekDecryptor::resolve(
             &client_context.column_encryption_key_store_providers,

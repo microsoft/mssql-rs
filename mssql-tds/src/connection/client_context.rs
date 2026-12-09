@@ -331,7 +331,9 @@ pub struct ClientContext {
     pub ssrp_timeout_ms: u64,
     /// New password to set (separate from `change_password` flow).
     pub new_password: String,
-    /// TDS packet size in bytes. Valid range: 512–32768.
+    /// TDS packet size in bytes. Valid range: 512–32768. A MARS connection that
+    /// stays encrypted after login requests at most 16,368; the server reports
+    /// the size it grants.
     pub packet_size: u16,
     /// Password for SQL Server authentication.
     pub password: String,

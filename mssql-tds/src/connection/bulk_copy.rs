@@ -463,6 +463,18 @@ impl<'a> BulkCopy<'a> {
         }
     }
 
+    /// Supplies the destination metadata so a test server need not answer the
+    /// metadata query.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn with_destination_metadata_for_test(
+        mut self,
+        metadata: Vec<BulkCopyColumnMetadata>,
+    ) -> Self {
+        self.destination_metadata = Some(metadata);
+        self
+    }
+
     /// Set the batch size (number of rows per batch).
     ///
     /// Default: 0 (all rows in one batch)
@@ -642,6 +654,9 @@ impl<'a> BulkCopy<'a> {
     /// - If no transaction exists, SQL Server's autocommit mode applies
     ///
     /// **Note**: Cannot be used when the connection already has an active transaction.
+    /// On a MARS connection the transaction is shared by every session, so each
+    /// batch needs the connection to itself: the bulk copy fails with a usage error
+    /// while another request is active, and other requests fail while a batch runs.
     ///
     /// # Arguments
     ///
@@ -1264,6 +1279,37 @@ impl<'a> BulkCopy<'a> {
             // (if UseInternalTransaction is enabled)
             // This mirrors .NET SqlBulkCopy.CopyBatchesAsync behavior
             // ═══════════════════════════════════════════════════════════════════
+            // On MARS the transaction is connection-wide, so the batch holds the
+            // connection's claim until it commits or rolls back.
+            let _internal_txn = if use_internal_transaction {
+                let claim_deadline = crate::connection::mars::earliest_deadline(
+                    operation_deadline.map(tokio::time::Instant::from_std),
+                    crate::connection::mars::command_deadline(timeout_sec),
+                );
+                let claim = match self
+                    .client
+                    .claim_internal_mars_transaction(claim_deadline)
+                    .await
+                {
+                    Ok(claim) => claim,
+                    Err(error) => {
+                        self.client.extend_info_messages(accumulated_info);
+                        return Err(error);
+                    }
+                };
+                // Another session may have begun a transaction since the check
+                // before the awaited metadata lookup; none can once this is claimed.
+                // A single-session connection has no other session to race with.
+                if claim.is_some()
+                    && let Err(error) = self.validate_transaction_state()
+                {
+                    self.client.extend_info_messages(accumulated_info);
+                    return Err(error);
+                }
+                claim
+            } else {
+                None
+            };
             if use_internal_transaction {
                 let result = self
                     .client

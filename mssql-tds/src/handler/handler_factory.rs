@@ -15,7 +15,7 @@ use crate::io::token_stream::TdsTokenStreamReader;
 use crate::message::login::{
     EnvChangeProperties, Feature, FeatureExtension, FeaturesRequest, FedAuthTokenRequest,
     LoginRequest, LoginRequestModel, LoginResponse, LoginResponseModel, LoginResponseStatus,
-    SspiRequest,
+    SspiRequest, mars_tls_packet_size,
 };
 use crate::message::login_options::TdsVersion;
 use crate::message::messages::Request;
@@ -119,13 +119,14 @@ pub(crate) struct NegotiatedSettings {
     pub database_collation: SqlCollation,
     pub language: String,
     pub database: String,
-    /// The database / language / collation negotiated at login. Captured once at
-    /// construction and never mutated, so a connection reset (RESETCONNECTION)
-    /// can restore the current values back to these login defaults.
+    /// The database / language / collation / character set negotiated at login.
+    /// Captured once at construction and never mutated, so a connection reset
+    /// (RESETCONNECTION) can restore the current values back to these login defaults.
     login_database: String,
     login_language: String,
     login_database_collation: SqlCollation,
-    /// Character-set name from the login `CHARACTER_SET` `ENVCHANGE`, surfaced
+    login_char_set: Option<String>,
+    /// Character-set name from `CHARACTER_SET` `ENVCHANGE` (type 3), surfaced
     /// as `SQL_COLLATION_SEQ`. `None` when the server sends a `SQL_COLLATION`
     /// change instead, which modern servers do.
     pub char_set: Option<String>,
@@ -176,6 +177,7 @@ impl NegotiatedSettings {
             login_database: database.clone(),
             login_language: language.clone(),
             login_database_collation: database_collation,
+            login_char_set: char_set.clone(),
             language,
             database,
             char_set,
@@ -194,6 +196,7 @@ impl NegotiatedSettings {
         self.database = self.login_database.clone();
         self.language = self.login_language.clone();
         self.database_collation = self.login_database_collation;
+        self.char_set = self.login_char_set.clone();
         // Counted like a server-reported change: the session's database is
         // being replaced, so per-database caches must not survive it even when
         // the login default happens to be the database already in use.
@@ -224,6 +227,49 @@ impl NegotiatedSettings {
         self.session_settings.supported_features.iter().any(|f| {
             f.feature_identifier() == FeatureExtension::AlwaysEncrypted && f.is_acknowledged()
         })
+    }
+
+    pub(crate) fn clone_for_mars_session(&self) -> Self {
+        Self {
+            client_connection_id: self.client_connection_id,
+            session_settings: self.session_settings.clone_for_mars_session(),
+            database_collation: self.database_collation,
+            language: self.language.clone(),
+            database: self.database.clone(),
+            login_database: self.login_database.clone(),
+            login_language: self.login_language.clone(),
+            login_database_collation: self.login_database_collation,
+            login_char_set: self.login_char_set.clone(),
+            char_set: self.char_set.clone(),
+            login_ack_tds_version: self.login_ack_tds_version,
+            login_ack_server_version: self.login_ack_server_version,
+            server_reported_name: self.server_reported_name.clone(),
+            database_change_count: self.database_change_count,
+        }
+    }
+
+    /// Moves the settings out, leaving a stand-in that owns no allocations.
+    pub(crate) fn take(&mut self) -> Self {
+        let empty = SessionSettings {
+            packet_size: 0,
+            user_name: String::new(),
+            supported_features: Vec::new(),
+            mars_enabled: false,
+            pre_login_has_fedauth_supported: false,
+            negotiated_encryption_settings: NegotiatedEncryptionSetting::NoEncryption,
+        };
+        std::mem::replace(
+            self,
+            Self::new(
+                empty,
+                SqlCollation::default(),
+                String::new(),
+                String::new(),
+                None,
+                None,
+                None,
+            ),
+        )
     }
 }
 
@@ -258,6 +304,21 @@ impl SessionSettings {
         self.supported_features
             .iter()
             .find_map(|f| f.negotiated_data_classification_version())
+    }
+
+    pub(crate) fn clone_for_mars_session(&self) -> Self {
+        Self {
+            packet_size: self.packet_size,
+            user_name: self.user_name.clone(),
+            supported_features: self
+                .supported_features
+                .iter()
+                .map(|f| f.clone_box())
+                .collect(),
+            mars_enabled: self.mars_enabled,
+            pre_login_has_fedauth_supported: self.pre_login_has_fedauth_supported,
+            negotiated_encryption_settings: self.negotiated_encryption_settings,
+        }
     }
 
     // Note that this destructively consumes the features list.
@@ -308,6 +369,7 @@ pub(crate) fn create_test_negotiated_settings_internal() -> NegotiatedSettings {
         login_database: "master".to_string(),
         login_language: "us_english".to_string(),
         login_database_collation: database_collation,
+        login_char_set: None,
         char_set: None,
         login_ack_tds_version: None,
         login_ack_server_version: None,
@@ -524,6 +586,26 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
             None => (None, None),
         };
 
+        // MARS requires SQL Server 2005 (major >= 9) and TDS 7.2 or newer (MS-TDS Appendix A <72>).
+        if session_settings.mars_enabled {
+            if let Some(tds_ver) = login_ack_tds_version
+                && !tds_ver.supports_mars()
+            {
+                return Err(Error::ProtocolError(format!(
+                    "MARS requires TDS 7.2 (SQL Server 2005) or newer, but server negotiated TDS version 0x{:08X}",
+                    tds_ver.as_u32()
+                )));
+            }
+            if let Some(srv_ver) = login_ack_server_version
+                && srv_ver.major < 9
+            {
+                return Err(Error::ProtocolError(format!(
+                    "MARS requires SQL Server 2005 (version 9.0) or newer, but server reported version {}",
+                    srv_ver.major
+                )));
+            }
+        }
+
         let language = change_props.language.clone().unwrap_or_default();
 
         let mut settings = NegotiatedSettings::new(
@@ -591,6 +673,12 @@ impl PreloginHandler<'_> {
             return Err(Error::ProtocolError(
                 "Server does not support MARS (Multiple Active Result Sets)".to_string(),
             ));
+        }
+        if request_model.mars_enabled && response_model.server_version.major < 9 {
+            return Err(Error::ProtocolError(format!(
+                "MARS requires SQL Server 2005 (version 9.0) or newer, but server reported major version {}",
+                response_model.server_version.major
+            )));
         }
 
         if !response_model.dbinstance_valid {
@@ -980,6 +1068,11 @@ impl LoginHandler<'_> {
                 .features_request
                 .bind_dns_caching(resolution.clone());
         }
+        request.model.packet_size = mars_tls_packet_size(
+            request.model.packet_size,
+            context.mars_enabled,
+            reader_writer.get_encryption_setting(),
+        );
 
         // Note that the login process uses a timeout at a higher level than the request.
         let mut packet_writer = request.create_packet_writer(reader_writer, None, None);
@@ -1049,6 +1142,21 @@ mod tests {
             before.wrapping_add(1),
             "the session's database was replaced, so per-database state must not survive"
         );
+    }
+
+    /// A connection reset restores the login's character set, or none if the
+    /// login reported none.
+    #[test]
+    fn restoring_login_defaults_restores_the_character_set() {
+        for login in [Some("iso_1".to_string()), None] {
+            let mut ns = create_test_negotiated_settings_internal();
+            ns.login_char_set = login.clone();
+            ns.char_set = Some("cp850".to_string());
+
+            ns.restore_login_defaults();
+
+            assert_eq!(ns.char_set, login);
+        }
     }
 
     #[test]

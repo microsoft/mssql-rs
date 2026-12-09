@@ -21,14 +21,13 @@ impl TdsClient {
             // arms `pending_capture` only when the id was absent from the map, so
             // this never overwrites a live handle.
             self.pending_capture = None;
-            let previous = self.prepared_handles.insert(statement_id, *handle);
+            let previous = self.prepared_handle_insert(statement_id, *handle);
             debug_assert!(
                 previous.is_none(),
                 "prepared handle map overwrote a live entry for a reused StatementId"
             );
             if let Some(describe) = self.pending_prepared_param_encryption.take() {
-                self.prepared_param_encryption
-                    .insert(statement_id, describe);
+                self.prepared_param_encryption_insert(statement_id, describe);
             }
             return;
         }
@@ -139,6 +138,12 @@ impl TdsClient {
     ///
     /// See [`Self::drain_failure_lost_the_transport`] for the split.
     ///
+    /// Under MARS a request that never touched the shared transaction fails on
+    /// its own session: once its request lets the session go, the session is
+    /// closed if the server has finished the request, and the connection is
+    /// retired otherwise, since a `FIN` would leave the server session in the kill
+    /// state (spec-ambiguities.md, MC-SMP 3.1.4.4).
+    ///
     /// What this does not do: it does not close the socket. A caller reusing
     /// this `TdsClient` directly is still stopped by the known-dead gate in
     /// [`Self::check_and_reconnect`]: after a desync it returns
@@ -154,6 +159,11 @@ impl TdsClient {
             return;
         }
         self.transport.mark_known_dead();
+        if let Some(mars) = &self.mars
+            && !self.mars_failure_is_session_local()
+        {
+            mars.mark_unrecoverable();
+        }
         if !Self::drain_failure_lost_the_transport(error) {
             self.recovery_context.session_recovery_negotiated = false;
         }
@@ -346,15 +356,10 @@ impl TdsClient {
                 self.capture_info_message(&info_token);
             }
             Tokens::EnvChange(t1) => {
-                if t1.sub_type == EnvChangeTokenSubType::ResetConnection {
-                    self.on_reset_connection_ack();
-                }
-                self.execution_context
-                    .capture_change_property(&t1, &mut self.negotiated_settings)?;
+                self.apply_env_change_token(&t1)?;
             }
             Tokens::SessionState(session_state) => {
-                self.recovery_context
-                    .process_session_state(&session_state)?;
+                self.apply_session_state_token(&session_state)?;
             }
             Tokens::ReturnValue(return_value_token) => {
                 let return_value = self.finalize_return_value(return_value_token)?;
@@ -419,15 +424,10 @@ impl TdsClient {
             }
             Tokens::Info(info_token) => self.capture_info_message(&info_token),
             Tokens::EnvChange(env_change) => {
-                if env_change.sub_type == EnvChangeTokenSubType::ResetConnection {
-                    self.on_reset_connection_ack();
-                }
-                self.execution_context
-                    .capture_change_property(&env_change, &mut self.negotiated_settings)?;
+                self.apply_env_change_token(&env_change)?;
             }
             Tokens::SessionState(session_state) => {
-                self.recovery_context
-                    .process_session_state(&session_state)?;
+                self.apply_session_state_token(&session_state)?;
             }
             Tokens::ReturnValue(return_value)
                 if self.pending_capture.is_some()
@@ -724,15 +724,10 @@ impl TdsClient {
                 }
                 Tokens::EnvChange(env_change) => {
                     info!(?env_change);
-                    if env_change.sub_type == EnvChangeTokenSubType::ResetConnection {
-                        self.on_reset_connection_ack();
-                    }
-                    self.execution_context
-                        .capture_change_property(&env_change, &mut self.negotiated_settings)?;
+                    self.apply_env_change_token(&env_change)?;
                 }
                 Tokens::SessionState(session_state) => {
-                    self.recovery_context
-                        .process_session_state(&session_state)?;
+                    self.apply_session_state_token(&session_state)?;
                 }
                 Tokens::ReturnValue(return_value_token) => {
                     let return_value = self.finalize_return_value(return_value_token)?;
@@ -905,12 +900,15 @@ impl TdsClient {
                 // A no-row statement has zero columns; `has_open_batch` was set
                 // by `advance_to_result_boundary` based on the DONE MORE flag.
                 self.current_metadata = None;
+                self.release_mars_primary_session_if_clean();
                 StatementResult::NoRows { rows_affected }
             }
             ResultBoundaryKind::End => {
                 self.current_metadata = None;
                 self.execution_context.set_has_open_batch(false);
                 self.current_result_set_has_been_read_till_end = true;
+                self.commit_mars_batch_env_if_dirty();
+                self.release_mars_primary_session_if_clean();
                 StatementResult::End
             }
         }
@@ -1199,19 +1197,12 @@ impl TdsClient {
                     };
                 }
                 Tokens::EnvChange(env_change) => {
-                    if env_change.sub_type == EnvChangeTokenSubType::ResetConnection {
-                        self.on_reset_connection_ack();
-                    }
-                    if let Err(error) = self
-                        .execution_context
-                        .capture_change_property(&env_change, &mut self.negotiated_settings)
-                    {
+                    if let Err(error) = self.apply_env_change_token(&env_change) {
                         processing_error.get_or_insert(error);
                     }
                 }
                 Tokens::SessionState(session_state) => {
-                    if let Err(error) = self.recovery_context.process_session_state(&session_state)
-                    {
+                    if let Err(error) = self.apply_session_state_token(&session_state) {
                         processing_error.get_or_insert(error);
                     }
                 }
@@ -1385,6 +1376,7 @@ impl TdsClient {
         } else if self.failed_row_set_ended_in_procedure() {
             true
         } else {
+            self.release_mars_primary_session_if_clean();
             return Ok(self.has_open_batch());
         };
         match self
@@ -1392,7 +1384,10 @@ impl TdsClient {
             .await
         {
             Err(error) => Err(self.end_walk_on_read_error(error)),
-            ok => ok,
+            Ok(open) => {
+                self.release_mars_primary_session_if_clean();
+                Ok(open)
+            }
         }
     }
 
@@ -1476,15 +1471,10 @@ impl TdsClient {
                 // arrives; it reports no result.
                 Tokens::EnvChange(env_change) => {
                     info!(?env_change);
-                    if env_change.sub_type == EnvChangeTokenSubType::ResetConnection {
-                        self.on_reset_connection_ack();
-                    }
-                    self.execution_context
-                        .capture_change_property(&env_change, &mut self.negotiated_settings)?;
+                    self.apply_env_change_token(&env_change)?;
                 }
                 Tokens::SessionState(session_state) => {
-                    self.recovery_context
-                        .process_session_state(&session_state)?;
+                    self.apply_session_state_token(&session_state)?;
                 }
                 // A message after the procedure's DONEINPROC may start the next
                 // statement, which `advance` reports as a result of its own.
@@ -1635,11 +1625,17 @@ impl TdsClient {
 
         self.negotiated_settings.is_column_encryption_supported()
             && self
-                .recovery_context
-                .client_context
-                .as_ref()
-                .map(|c| c.column_encryption_setting == ColumnEncryptionSetting::Enabled)
-                .unwrap_or(false)
+                .login_context()
+                .is_some_and(|c| c.column_encryption_setting == ColumnEncryptionSetting::Enabled)
+    }
+
+    /// The login's settings: on a MARS connection the connection's, whichever
+    /// of its clients asks.
+    pub(super) fn login_context(&self) -> Option<&ClientContext> {
+        match &self.mars {
+            Some(mars) => mars.login_context(),
+            None => self.recovery_context.client_context.as_deref(),
+        }
     }
 
     /// Returns `true` when bulk copy row values should be encrypted: the server
@@ -1744,12 +1740,9 @@ impl TdsClient {
 
         match self.current_command_ce_setting {
             ExecutionColumnEncryptionSetting::UseConnectionSetting => {
-                let connection_enabled = self
-                    .recovery_context
-                    .client_context
-                    .as_ref()
-                    .map(|c| c.column_encryption_setting == ColumnEncryptionSetting::Enabled)
-                    .unwrap_or(false);
+                let connection_enabled = self.login_context().is_some_and(|c| {
+                    c.column_encryption_setting == ColumnEncryptionSetting::Enabled
+                });
                 if connection_enabled {
                     ExecutionColumnEncryptionSetting::Enabled
                 } else {
@@ -1770,7 +1763,7 @@ impl TdsClient {
         &mut self,
         tsql: &str,
         params_decl: &str,
-        timeout_sec: Option<u32>,
+        mut timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult>
     {
@@ -1780,7 +1773,10 @@ impl TdsClient {
 
         // Count every actual describe round-trip so callers/tests can confirm the
         // query-metadata cache is eliding repeats.
-        self.describe_round_trips = self.describe_round_trips.saturating_add(1);
+        match &self.mars {
+            Some(mars) => mars.count_describe_round_trip(),
+            None => self.describe_round_trips = self.describe_round_trips.saturating_add(1),
+        }
 
         self.transport.reset_reader();
         let database_collation = self.negotiated_settings.database_collation;
@@ -1796,6 +1792,9 @@ impl TdsClient {
             SqlType::NVarcharMax(Some(SqlString::from_utf8_string(params_decl.to_string()))),
         );
 
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::Named("sp_describe_parameter_encryption".to_string()),
             None,
@@ -1809,6 +1808,7 @@ impl TdsClient {
         let message = packet_writer.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(mars_txn_guard);
 
         let mut result = DescribeParameterEncryptionResult::new();
 
@@ -1935,17 +1935,38 @@ impl TdsClient {
         use crate::security::query_metadata_cache::QueryMetadataCache;
 
         let key = QueryMetadataCache::key(&self.negotiated_settings.database, sql);
-        if let Some(describe) = self.query_metadata_cache.get(&key) {
+        // On MARS, the environment epoch a fresh describe may be cached under.
+        let mut shared_epoch = None;
+        if let Some(mars) = &self.mars {
+            match mars.cached_describe(&self.negotiated_settings.database, &key) {
+                CachedDescribe::Hit(describe) => return Ok(describe),
+                CachedDescribe::Miss(epoch) => shared_epoch = Some(epoch),
+                CachedDescribe::Bypass => {}
+            }
+        } else if let Some(describe) = self.query_metadata_cache.get(&key) {
             return Ok(describe);
         }
 
-        let describe = std::sync::Arc::new(
-            self.describe_parameter_encryption(sql, params_decl, timeout_sec, cancel_handle)
-                .await?,
-        );
+        // The describe's response ends before the statement is sent: on a MARS
+        // primary that end must not give up the session and admission the
+        // statement is sent with.
+        let hold = self.hold_mars_primary_session();
+        let described = self
+            .describe_parameter_encryption(sql, params_decl, timeout_sec, cancel_handle)
+            .await;
+        drop(hold);
+        let describe = std::sync::Arc::new(described?);
         if !skip_cache {
-            self.query_metadata_cache
-                .insert(key, std::sync::Arc::clone(&describe));
+            match (&self.mars, shared_epoch) {
+                (Some(mars), Some(epoch)) => {
+                    let request = self.mars_state.as_ref().and_then(|s| s.request_interval);
+                    mars.cache_describe(request, epoch, key, Arc::clone(&describe));
+                }
+                (Some(_), None) => {}
+                (None, _) => self
+                    .query_metadata_cache
+                    .insert(key, std::sync::Arc::clone(&describe)),
+            }
         }
         Ok(describe)
     }

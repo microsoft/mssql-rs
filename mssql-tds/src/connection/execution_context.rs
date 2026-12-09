@@ -28,6 +28,10 @@ impl ExecutionContext {
         }
     }
 
+    pub(crate) fn reset_for_mars_reuse(&mut self) {
+        *self = Self::new();
+    }
+
     pub(crate) fn get_transaction_descriptor(&self) -> u64 {
         self.transaction_descriptor
     }
@@ -95,7 +99,8 @@ impl ExecutionContext {
             | EnvChangeTokenSubType::CommitTransaction
             | EnvChangeTokenSubType::RollbackTransaction
             | EnvChangeTokenSubType::EnlistDtcTransaction
-            | EnvChangeTokenSubType::DefectTransaction => {
+            | EnvChangeTokenSubType::DefectTransaction
+            | EnvChangeTokenSubType::TransactionEnded => {
                 if let EnvChangeContainer::UInt64(u64_change) = change_type {
                     self.transaction_descriptor = *u64_change.new_value();
                     Ok(())
@@ -150,10 +155,21 @@ impl ExecutionContext {
             EnvChangeTokenSubType::PacketSize => Err(crate::error::Error::ProtocolError(
                 "packet_size change unexpected".to_string(),
             )),
-            EnvChangeTokenSubType::CharacterSet => Err(crate::error::Error::UnimplementedFeature {
-                feature: "CharacterSet environment change".to_string(),
-                context: "capture_change_property".to_string(),
-            }),
+            EnvChangeTokenSubType::CharacterSet => {
+                if let EnvChangeContainer::String(string_change) = change_type {
+                    let new_char_set = string_change.new_value();
+                    negotiated_settings.char_set = if new_char_set.is_empty() {
+                        None
+                    } else {
+                        Some(new_char_set.clone())
+                    };
+                    Ok(())
+                } else {
+                    Err(crate::error::Error::ProtocolError(format!(
+                        "Expected String change container, but got: {change_token:?}",
+                    )))
+                }
+            }
             EnvChangeTokenSubType::UnicodeDataSortingLocalId => {
                 Err(crate::error::Error::UnimplementedFeature {
                     feature: "UnicodeDataSortingLocalId environment change".to_string(),
@@ -181,12 +197,6 @@ impl ExecutionContext {
             EnvChangeTokenSubType::TransactionManagerAddress => {
                 Err(crate::error::Error::UnimplementedFeature {
                     feature: "TransactionManagerAddress environment change".to_string(),
-                    context: "capture_change_property".to_string(),
-                })
-            }
-            EnvChangeTokenSubType::TransactionEnded => {
-                Err(crate::error::Error::UnimplementedFeature {
-                    feature: "TransactionEnded environment change".to_string(),
                     context: "capture_change_property".to_string(),
                 })
             }
@@ -519,6 +529,7 @@ mod tests {
             EnvChangeTokenSubType::RollbackTransaction,
             EnvChangeTokenSubType::EnlistDtcTransaction,
             EnvChangeTokenSubType::DefectTransaction,
+            EnvChangeTokenSubType::TransactionEnded,
         ] {
             let token = EnvChangeToken {
                 sub_type,
@@ -579,6 +590,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_character_set_env_change_updates_and_clears() {
+        let mut ctx = ExecutionContext::new();
+        let mut ns = new_ns();
+        let set_token = EnvChangeToken {
+            sub_type: EnvChangeTokenSubType::CharacterSet,
+            change_type: EnvChangeContainer::from((String::new(), "iso_1".to_string())),
+        };
+        ctx.capture_change_property(&set_token, &mut ns).unwrap();
+        assert_eq!(ns.char_set.as_deref(), Some("iso_1"));
+
+        let clear_token = EnvChangeToken {
+            sub_type: EnvChangeTokenSubType::CharacterSet,
+            change_type: EnvChangeContainer::from(("iso_1".to_string(), String::new())),
+        };
+        ctx.capture_change_property(&clear_token, &mut ns).unwrap();
+        assert_eq!(ns.char_set, None);
+    }
+
+    #[test]
+    fn test_transaction_ended_env_change_clears_descriptor() {
+        let mut ctx = ExecutionContext::new();
+        let mut ns = new_ns();
+        ctx.set_transaction_descriptor(0x1122_3344_5566_7788);
+        let token = EnvChangeToken {
+            sub_type: EnvChangeTokenSubType::TransactionEnded,
+            change_type: EnvChangeContainer::from((0x1122_3344_5566_7788_u64, 0_u64)),
+        };
+        ctx.capture_change_property(&token, &mut ns).unwrap();
+        assert_eq!(ctx.get_transaction_descriptor(), 0);
+    }
+
     // --- Unimplemented feature tests ---
 
     #[test]
@@ -586,13 +629,11 @@ mod tests {
         let mut ctx = ExecutionContext::new();
         let dummy = EnvChangeContainer::from((0_u64, 0_u64));
         let unimplemented_subtypes = [
-            EnvChangeTokenSubType::CharacterSet,
             EnvChangeTokenSubType::UnicodeDataSortingLocalId,
             EnvChangeTokenSubType::UnicodeDataSortingComparisonFlags,
             EnvChangeTokenSubType::DatabaseMirroringPartner,
             EnvChangeTokenSubType::PromoteTransaction,
             EnvChangeTokenSubType::TransactionManagerAddress,
-            EnvChangeTokenSubType::TransactionEnded,
             EnvChangeTokenSubType::UserInstanceName,
             EnvChangeTokenSubType::Routing,
             EnvChangeTokenSubType::EnhancedRouting,

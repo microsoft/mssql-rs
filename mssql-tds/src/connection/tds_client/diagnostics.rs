@@ -323,6 +323,13 @@ impl TdsClient {
         self.info_messages.extend(messages);
     }
 
+    /// Replaces the previous command's messages with the ones a transaction
+    /// request run on another session collected, as a command start would.
+    pub(super) fn replace_info_messages(&mut self, messages: Vec<SqlInfoMessage>) {
+        self.info_messages = messages;
+        self.next_diagnostic_ordinal = 0;
+    }
+
     /// Records that a streamed chunk was written with a substituted character.
     ///
     /// The materialized path detects this during serialization and carries it on
@@ -434,7 +441,7 @@ impl TdsClient {
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub fn prepared_handle_for_test(&self, statement_id: StatementId) -> Option<i32> {
-        self.prepared_handles.get(&statement_id).copied()
+        self.prepared_handle_get(statement_id)
     }
 
     pub(super) fn abort_pending_prepare_capture(&mut self) {

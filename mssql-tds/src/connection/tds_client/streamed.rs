@@ -94,9 +94,12 @@ impl TdsClient {
         let statement = RequestText::new(sql)?;
         let declaration = RequestText::new(params_list_as_string)?;
 
-        let (timeout_sec, _request_timeout, database_collation) =
+        let (mut timeout_sec, _request_timeout, database_collation) =
             self.prepare_rpc_command(timeout_sec, cancel_handle).await?;
         self.ensure_parameter_features_supported(params.in_order())?;
+        let txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = self.build_sp_executesql_rpc(
             statement,
             declaration,
@@ -110,6 +113,7 @@ impl TdsClient {
             timeout_sec,
             cancel_handle,
             database_collation,
+            txn_guard,
         )
         .await
     }
@@ -230,6 +234,7 @@ impl TdsClient {
 
     /// Sends the RPC prefix plus the first streamed parameter's header, then
     /// parks the half-written message so the caller can supply chunks.
+    /// `txn_guard` is the transaction stamp `rpc` was built under.
     pub(super) async fn start_streamed_rpc(
         &mut self,
         rpc: SqlRpc<'_>,
@@ -237,6 +242,7 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
         database_collation: SqlCollation,
+        txn_guard: Option<OwnedRwLockReadGuard<()>>,
     ) -> TdsResult<StreamedParamStatus> {
         self.output_names_by_ordinal = rpc.output_names_by_ordinal(&pending);
         let first = pending
@@ -295,6 +301,7 @@ impl TdsClient {
             timeout_sec,
             prepared: None,
             table: streamed_tvp::StreamedTableCursor::open(first),
+            txn_guard,
             awaiting_deferred: false,
         }));
 
@@ -376,6 +383,7 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            txn_guard,
             awaiting_deferred,
         } = *ctx;
         self.remaining_request_timeout = timeout_sec.map(|s| Duration::from_secs(u64::from(s)));
@@ -398,6 +406,7 @@ impl TdsClient {
                     timeout_sec,
                     prepared,
                     table,
+                    txn_guard,
                     awaiting_deferred,
                 }));
             return Err(UsageError(
@@ -422,6 +431,7 @@ impl TdsClient {
                     timeout_sec,
                     prepared,
                     table,
+                    txn_guard,
                     awaiting_deferred,
                 }));
             return Ok(());
@@ -453,6 +463,7 @@ impl TdsClient {
                         timeout_sec,
                         prepared,
                         table,
+                        txn_guard,
                         awaiting_deferred,
                     }));
                 return Ok(());
@@ -514,6 +525,7 @@ impl TdsClient {
                         timeout_sec,
                         prepared,
                         table,
+                        txn_guard,
                         awaiting_deferred,
                     }));
                 Ok(())
@@ -731,7 +743,7 @@ impl TdsClient {
             }
         }
 
-        self.rearm_withdrawn_reset(carried_reset);
+        let hand_back_reset = self.rearm_withdrawn_reset(carried_reset);
 
         // The server acknowledges an ignored message with a DONE. Leaving it
         // unread would desynchronize the next command.
@@ -758,7 +770,12 @@ impl TdsClient {
         self.cancel_handle = saved_cancel;
         self.remaining_request_timeout = saved_timeout;
         match drained {
-            Ok(_) => Withdrawal::Done,
+            Ok(_) => {
+                if hand_back_reset {
+                    self.hand_back_withdrawn_mars_reset();
+                }
+                Withdrawal::Done
+            }
             Err(error) => Withdrawal::Failed(error),
         }
     }
@@ -774,12 +791,35 @@ impl TdsClient {
     /// as the bit goes out (`SendPacket`, `tds/TdsSend.cpp`) and re-arms only on
     /// pooled reuse (`odbc/sqlcmisc.cpp`). It has the same hole and never
     /// notices, having no reset-acknowledgement check to break.
-    pub(super) fn rearm_withdrawn_reset(&mut self, carried_reset: ResetConnectionMode) {
+    ///
+    /// A MARS reset is re-armed on the connection, where any session's next
+    /// request can take it, so only once the server has answered the withdrawal:
+    /// returns `true` when [`Self::hand_back_withdrawn_mars_reset`] must follow
+    /// that answer.
+    pub(super) fn rearm_withdrawn_reset(&mut self, carried_reset: ResetConnectionMode) -> bool {
         if carried_reset == ResetConnectionMode::None {
-            return;
+            return false;
+        }
+        if self.mars_state.is_some() {
+            self.transport.as_writer().take_reset_dispatched();
+            self.reset_state = ResetAckState::Idle;
+            return true;
         }
         // Also clears the dispatch record packet 1 left behind.
         self.transport.as_writer().set_reset_mode(carried_reset);
+        false
+    }
+
+    /// Re-arms a MARS reset whose carrying message the server answered as
+    /// withdrawn, through its carrier guard. Arming this session instead would
+    /// hand the bit to whichever request checks the session out next.
+    fn hand_back_withdrawn_mars_reset(&mut self) {
+        if let Some(state) = self.mars_state.as_mut() {
+            match state.primary_reset_guard.take() {
+                Some(guard) => guard.release_withdrawn(),
+                None => state.reset_withdrawn = true,
+            }
+        }
     }
 
     /// Completes a send, retracting the half-sent message when serialization
@@ -886,6 +926,7 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            txn_guard,
             awaiting_deferred,
         } = *ctx;
 
@@ -902,6 +943,7 @@ impl TdsClient {
                     timeout_sec,
                     prepared,
                     table,
+                    txn_guard,
                     awaiting_deferred,
                 }));
             return Err(UsageError(
@@ -924,6 +966,7 @@ impl TdsClient {
                     timeout_sec,
                     prepared,
                     table,
+                    txn_guard,
                     awaiting_deferred,
                 }));
             return Err(UsageError(
@@ -942,6 +985,7 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            txn_guard,
             awaiting_deferred,
         }));
         Ok(())
@@ -1065,6 +1109,7 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            txn_guard,
             awaiting_deferred,
         } = *ctx;
         self.remaining_request_timeout = timeout_sec.map(|s| Duration::from_secs(u64::from(s)));
@@ -1178,8 +1223,8 @@ impl TdsClient {
                 (prepared.as_ref(), prepared_target)
         {
             if let Some(id) = prepared.orphaned {
-                self.prepared_handles.remove(&id);
-                self.prepared_param_encryption.remove(&id);
+                self.prepared_handle_remove(id);
+                self.prepared_param_encryption_remove(id);
                 *orphaned = None;
             }
             if let Some(id) = prepared.issued_id {
@@ -1206,6 +1251,7 @@ impl TdsClient {
                         timeout_sec,
                         prepared,
                         table,
+                        txn_guard,
                         awaiting_deferred,
                     }));
                 Ok(StreamedParamStatus::NeedData {
@@ -1222,6 +1268,7 @@ impl TdsClient {
                 // chunks report through `note_code_page_conversion_loss`.
                 self.code_page_conversion_loss |= message.code_page_conversion_loss();
                 drop(message);
+                drop(txn_guard);
                 match self.position_on_first_result().await {
                     Ok(result) => Ok(StreamedParamStatus::Complete(result)),
                     // The server's error tokens were read like any response,

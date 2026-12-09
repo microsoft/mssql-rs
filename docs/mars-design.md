@@ -25,6 +25,53 @@ Protocol references: [`docs/protocols/README.md`](./protocols/README.md) (`[MC-S
 
 ---
 
+## 2. Protocol Layering & Activation
+
+```mermaid
+flowchart TB
+    subgraph Consumers["Consumer Crates"]
+        ODBC["mssql-odbc<br/>(per-HSTMT MarsSessionLease)"]
+        RS["mssql-rs<br/>(&'a Client Request + deadpool)"]
+        PY["mssql-py-core<br/>(PoolKey + sync/async multi-cursor)"]
+        JS["mssql-js<br/>(MarsRequest + TS wrapper)"]
+    end
+
+    subgraph TdsApi["mssql-tds Public API (Option C)"]
+        CLIENT["TdsClient (single logical connection)"]
+        REQ["TdsRequest (concurrent owned handle)"]
+        CLIENT -->|"create_request / execute_request"| REQ
+    end
+
+    subgraph Internal["mssql-tds Internal Engine (Option A)"]
+        CORE["Session TdsClient<br/>(pooled & reset per command; row/PLP/DAE state, Box<MarsClientState>)"]
+        SHARED["Arc<MarsConnection><br/>ConnectionLifecycleState, TransactionState,<br/>SharedEnvState, SharedPreparedState, MarsSessionCache (cap 10)"]
+        SMP_IO["NetworkTransport (TransportIo::Smp)<br/>+ SmpSession"]
+        MUX["SmpMultiplexer + SmpDriver<br/>(single full-duplex task)"]
+        STREAM["Box<dyn Stream><br/>(TCP / TLS / Schannel / NwStream / NamedPipe)"]
+    end
+
+    Consumers --> TdsApi
+    CLIENT --> CORE
+    REQ --> CORE
+    CORE --> SHARED
+    CORE --> SMP_IO
+    SMP_IO --> MUX
+    MUX --> STREAM
+```
+
+### Handshake & Activation Sequence (`MS-TDS 2.2.6.5`, `3.2.5.1–3.2.5.10`)
+1. Connect transport (TCP, Named Pipe, Shared Memory; for TDS 8.0 Strict, perform TLS handshake first).
+2. `PRELOGIN` (`0x12`) sends `MARS = 0x01` (`0x04`) when `ClientContext::mars_enabled == true`.
+   - Reject with `Error::ProtocolError` if the server omits `MARS` or returns `0x00`, or reports `server_version.major < 9` (`SQL Server 2005+` required).
+3. TDS 7.x TLS handshake (if `Mandatory` or `LoginOnly`) runs in plain TDS `PRELOGIN` packets (no SMP).
+4. `LOGIN7` (+ `SSPI` / `FedAuthToken`) and server login response (`LOGINACK`, `ENVCHANGE`, `FEATUREEXTACK`, `SESSIONSTATE`, `DONE`) run in plain TDS (no SMP).
+   - For `LoginOnly`, `disable_ssl()` strips TLS after login before SMP starts.
+   - If `ENVCHANGE` Routing (20) or Enhanced Routing (21) arrives, drain the login response, close the socket, reconnect to the routed server, and repeat steps 1–4 before activating SMP.
+   - Verify negotiated `LOGINACK` TDS version `>= TdsVersion::V7_2` (reject older negotiated TDS versions with `Error::ProtocolError`).
+5. Immediately after final login succeeds, `NetworkTransport` transfers `Box<dyn Stream>` to `SmpMultiplexer::start(stream, recv_window)`, starting the single full-duplex `SmpDriver` task. The multiplexer reads frames from the stream's next byte, so activation fails rather than lose any bytes the transport already read past the login response. Sessions are opened lazily on demand (`SYN`, starting with `SID = 0`).
+
+---
+
 ## 3. `[MC-SMP]` Wire Framing, Flow Control & `SmpDriver`
 
 ### Wire Syntax (`MC-SMP 2.2.1–2.2.5`)
@@ -78,6 +125,38 @@ All multi-byte integers are **little-endian** (`MC-SMP 2`):
 - **Closing a session** (`NetworkTransport::close_transport`) drops it, which queues its `FIN` behind its committed `DATA` (`MC-SMP 3.1.4.4`) without waiting for the wire: a peer that stopped reading another session's frame cannot hold the close open. The server closes the session, and the SID is recycled, once the `FIN` goes out.
 - **Receive wakeups:** each session has a single reader, which parks in `recv_data` on a per-session `AtomicWaker` and re-checks `recv_queue` after registering, so a frame dispatched in between still wakes it.
 - **Driver-published liveness:** `SmpDriver` publishes transport liveness to `SmpShared::dead` (`AtomicBool`) and invokes the physical-failure hook, through which the connection learns of the failure. The driver task can fail before its caller registers the hook, so a hook registered after the failure was published runs at registration, once. `is_connection_dead()` NEVER peeks/reads the raw socket on a MARS connection (avoiding `TcpStream::is_connection_dead()` consuming a wire byte).
+
+---
+
+## 5. Lifecycle, Transactions, `ENVCHANGE`, Reset & Recovery
+
+### Unified `ConnectionLifecycleState`
+One short-locked state machine coordinates liveness, `active_requests` (user requests + dirty-drop cleanup tasks), `checkout_generation`, `ResetPhase`, and `SessionRecovery`:
+- `Live { active_requests: u32, reset: ResetPhase, generation: u64 }`
+- `BrokenIdle { generation: u64 }` — entered ONLY if physical failure occurs while `active_requests == 0 && !has_active_transaction() && reset is not InFlight && recovery_possible`. An armed reset no request has carried yet does not prevent it: the recovery login satisfies the reset.
+- `Recovering { generation: u64 }` — single caller under `reconnect_mutex` rebuilds `SmpMultiplexer`, clears `MarsSessionCache` + `prepared_handles`, bumps `generation` to `g + 1`, bumps `database_change_count`, and atomically rebinds ONLY the initiating `TdsRequest` (plus default session) to `g + 1` while revoking all sibling pre-reconnect handles. A caller that waited for `reconnect_mutex` while another caller recovered, or while a reset or recycle bumped the generation, re-evaluates its admission instead of being rebound, so a revoked handle fails as revoked. The login runs the plain connection's retry policy (`reconnect_with_policy`: `connect_retry_count` attempts within the rest of the admitting command's timeout, transient errors only, cancellable) and adopts session state the same way (`RecoveryContext::adopt_reconnection`). As on a plain connection, a recovery that fails, is cancelled, or is dropped returns to `BrokenIdle { g }` for a later request to retry; only a session that cannot be recovered becomes `BrokenUnrecoverable`, and a close during the login is never undone.
+- `BrokenUnrecoverable` — terminal; dropping in-flight handles never returns it to `BrokenIdle`.
+- Every lifecycle lock guard republishes the generation (`0` once `BrokenUnrecoverable`) to an `AtomicU64` before unlocking, so per-call generation checks and `is_dead()` never take the lock.
+- Graceful close first lets dirty-drop cleanup tasks settle for up to `DIRTY_DROP_SETTLEMENT_TIMEOUT` (5 s; each cleanup is bounded by it too), so their sessions end with a `FIN`, and aborts only the cleanups still running after that. It then waits at most `GRACEFUL_SHUTDOWN_TIMEOUT` (5 s) for `SmpDriver` to send `FIN`s and shut the stream down, then aborts the transport and returns `Error::TimeoutError`. The shutdown `FIN`s every session, including one whose request may still run. This is the one exception to the no-`FIN` rule in section 4: the lifecycle is closed for good before the `FIN`s, so no later request can find a server session in the kill state.
+
+### `RESETCONNECTION` Protocol (`MS-TDS 2.2.3.1.2`)
+- `try_prepare_reset_connection` atomically requires `active_requests == 0`, bumps `checkout_generation`, resets caches/`SessionStateTable`/defaults (including `char_set`)/`env_state_uncertain`, and sets `ResetPhase::Armed(mode)`, all under the lifecycle lock so no admission or recovery snapshot sees the new generation with the old session state. It also syncs the calling primary client's environment and transaction descriptor, which getters such as `database()` read. Infallible `prepare_reset_connection` delegates to it and fails closed (`BrokenUnrecoverable`) if active work exists.
+- On `BrokenIdle` the reset applies the same revocation and invalidation without arming anything: the next request's recovery login then asks to restore only `InitSessionRecoveryData`, which is the state an acknowledged reset leaves (`MS-TDS 2.2.6.4` SESSIONRECOVERY), as a plain connection treats a reset pending across a reconnect. During `Recovering` the reset is refused as busy.
+- `wait_for_mars_idle(timeout, cancel)` waits for other requests and dirty-drop cleanups to finish (waking on `idle_notify` and `reset_notify`), and refuses at once when the calling client's own command is unfinished. Pool recyclers call it before arming or revoking: ODBC `SQL_ATTR_RESET_CONNECTION` within `SQL_ATTR_CONNECTION_TIMEOUT`, then the fallible arm, whose failure marks the connection dead and is reported instead of `SQL_SUCCESS`; `mssql-rs` `reset_session` and `ping`.
+- First post-reset request transitions `Armed -> InFlight` under an RAII `ResetCarrierGuard` while siblings wait on `reset_notify`, within their command timeout and cancel handle. The guard settles as soon as the carrier reads the acknowledgement token, including when the carrier is the primary client with rows still to read.
+- Waiting for admission (behind a reset or a recovery), and the command's own environment re-sync, are charged to the command: a `TdsRequest` or primary-client command has only the rest of its timeout to run. `MarsHandle::acquire_session` is bounded by its own timeout and cancel handle but charges no command, because a lease runs several; its caller starts its clock first, as ODBC does with `SQL_ATTR_QUERY_TIMEOUT` (`SQL_ATTR_CONNECTION_TIMEOUT` for connection attributes). `mssql-py-core` bulk copy admits within the bulk copy's timeout, without holding the GIL.
+- Conservative dispatch boundary: once the carrying packet is committed to `SmpDriver`, the transport sets `reset_dispatched = true` and invokes `ResetCarrierGuard`'s `dispatched` hook (`AtomicBool`). Pre-enqueue cancellation re-arms `Armed(mode)`; post-enqueue cancellation or missing `ResetConnection` `ENVCHANGE` (type 18) fails closed (`BrokenUnrecoverable`).
+
+### Transactions & Standard `ENVCHANGE` (`MS-TDS 2.2.5.3.2`, `2.2.6.9`, `2.2.7.9`)
+- `TransactionState { descriptor: u64, epoch: u64 }` + `txn_barrier: Arc<tokio::sync::RwLock<()>>`: every request stamps its `ALL_HEADERS` descriptor through `TdsClient::stamp_mars_transaction`, whose owned read guard lasts until the request's EOM is committed to `SmpDriver` (a parked streamed RPC keeps it in its `StreamedWriteContext`; bulk load keeps it from the `INSERT BULK` preamble through its data message); `TM_BEGIN`/`TM_COMMIT`/`TM_ROLLBACK`/`TM_SAVE` hold the exclusive write guard, taken after admission (a reset carrier the request waits for still needs to stamp its request) and within the request's timeout and cancel handle. A transaction request holds it through its whole exchange, so a request stamping behind it waits within its own timeout and cancel handle (and a bulk copy's earlier deadline), and the wait is charged, in whole seconds, to the budget its send starts with.
+- A bulk copy's `UseInternalTransaction` batch claims the connection (`MarsConnection::claim_internal_transaction`): the claim fails while another request is active, and while it is held every other session's stamp and transaction request fails with a usage error instead of joining a transaction the bulk copy commits or rolls back per batch. The claim counts only admitted requests, so a request checks the claim again after admission, not just before: one that waited in admission while the claim was taken is refused rather than sending its `BEGIN` or `COMMIT` into the bulk copy's transaction. The claim first waits, within the bulk copy's deadline, for sessions still settling (below), which count as active.
+- Finished but not yet settled: a request whose final `DONE` was read can still owe the packet that ends its response (`SmpSettlement::Tail`), and SQL Server counts it as pending until that arrives, refusing `COMMIT` and `ROLLBACK` with error 3981 meanwhile (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.5.3.2`; modeled by the mock, not yet seen on a live server, which refuses a `BEGIN` outside a transaction beside a pending request with error 3988). So a `TdsRequest` read to its end hands its session to settlement there, as its other terminal paths do, keeping the result set's metadata and classification readable; the primary hands over its finished session before a transaction request; and a transaction request waits for every settlement in flight before it takes the write guard, checking again under it (`lock_txn_barrier_settled`), never waiting while holding it. One deadline, the earlier of its timeout's and the operation's, covers admission, that wait, the guard, the send and the response. A transaction request's own tail is settled like a request's on the shared path, and read before the write guard is released on a leased session, which keeps its session; either way within the settlement budget rather than the request's deadline, as the outcome is known by then, and a failure retires the connection without changing the outcome. Only work the application let go of is waited for: a request it still holds gets the server's error, as with msodbcsql.
+- `begin_transaction_if_none` checks for an active transaction under the write guard. Implicit begins use it (ODBC's manual-commit statement prologue, autocommit switch, isolation reopen and post-connect begin; `mssql-py-core`'s cursor begin): a check made first and a BEGIN sent after can begin one per session (`@@TRANCOUNT` 2, so one `COMMIT` leaves the work uncommitted). `TdsClient::last_transaction_request_began` reports whether the last transaction request began a transaction, judged under the guard, even if the request then failed (a BEGIN whose `ENVCHANGE` arrived before its timeout). ODBC's autocommit switch uses it to undo its own failed BEGIN: without MARS it rolls the transaction back; under MARS, where another session's statement can already run in it, it retires the connection instead.
+- `Commit`/`Rollback`/`Defect`/`TransactionEnded` clear `descriptor = 0` only when `old == current.descriptor` (CAS check). Ambiguous asynchronous `Begin` from a concurrent T-SQL batch fails closed (`BrokenUnrecoverable`).
+- Supported standard `ENVCHANGE` types: Database (1), Language (2), CharacterSet (3), SqlCollation (7), Begin/Commit/Rollback/EnlistDtc/Defect/TransactionEnded (8, 9, 10, 11, 12, 17), ResetConnection (18). Custom/out-of-spec TM enlistments remain rejected.
+- Batch Execution Environment Copying: SQL Server gives each MARS request a copy of the connection's environment when it starts and copies all of it back when the request ends, changed or not, with no `ENVCHANGE` for that overwrite; the request that ends last decides (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.7.9`). Mid-batch `Database`/`Language`/`CharacterSet`/`SqlCollation` updates stay with the batch's session until its final `DONE`, which publishes only the fields the batch changed: the rest of its copy may predate another request's change. Each request's interval, from admission to the end of its response (`ActiveRequestToken`), is stamped (`RequestInterval`). A change whose interval overlapped another request's (one running at its admission, or one admitted after it) may be undone by whichever ends last on the server, so it sets `env_state_uncertain`, bumps `database_change_count` and invalidates `query_metadata_cache`; the change read last stays published meanwhile, as msodbcsql reports it. A request whose response is abandoned unread (an interrupted request's or dropped primary command's session settled without parsing, or a dropped request's session its cleanup closes) sets it too, and disables session recovery for the connection. Only a command admitted while no other request runs re-syncs, with `SELECT DB_NAME(), @@LANGUAGE, CAST(NULL AS varchar(1))` (the cast's column metadata carries the database's default collation, the bytes `ENVCHANGE` type 7 reports), before it is sent, inside its timeout and cancel handle: while another request runs it may still copy an older environment back. Commands admitted beside others neither re-sync nor wait for one. The answer is published only if no environment change was in progress or finished while the query ran; otherwise, and after a timeout or cancellation, the state stays uncertain. Inside a transaction the state stays uncertain until a command after it, rather than re-syncing outside the transaction or retiring the connection.
+- Environment accessors: `current_database()`, `current_language()`, `current_char_set()`, `get_collation()` and `database_change_count()` read the connection's published environment. `database()`, `language()` and `char_set()` return the calling client's own copy: a session client's is the environment its batch runs in, and the primary's is synced when it is admitted, when its response ends and on reset. ODBC (`SQL_ATTR_CURRENT_CATALOG`, `SQL_COLLATION_SEQ`, the `SQL_USER_NAME` cache check) and `mssql-sqlcmd` report the connection's; ODBC's per-database lookups key their answers to the copy of the session client that ran the query.
+- `SESSIONSTATE` (`MS-TDS 2.2.7.21`): `SessionStateTable::update_state` enforces **unsigned monotonic** per-`state_id` ordering (`seq < existing.sequence` ignored; `u32::MAX` permanently sticky).
 
 ---
 
