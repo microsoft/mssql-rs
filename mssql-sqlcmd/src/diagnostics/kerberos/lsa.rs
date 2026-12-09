@@ -112,12 +112,12 @@ impl Drop for Returned {
 
 /// The Kerberos tickets cached in the process's logon session.
 fn tickets() -> Result<Vec<Listed>, Failure> {
-    let failed = |status: i32, call: &'static str| Failure::Lsa { status, call };
+    let failed = |status: i32| Failure::Lsa { status };
     let mut handle: HANDLE = null_mut();
     // SAFETY: `handle` receives a connection, closed by `Lsa`.
     let status = unsafe { LsaConnectUntrusted(&mut handle) };
     if status != 0 {
-        return Err(failed(status, "LsaConnectUntrusted"));
+        return Err(failed(status));
     }
     let lsa = Lsa(handle);
     let name = LSA_STRING {
@@ -129,7 +129,7 @@ fn tickets() -> Result<Vec<Listed>, Failure> {
     // SAFETY: `name` holds the package's name, which the LSA only reads.
     let status = unsafe { LsaLookupAuthenticationPackage(lsa.0, &name, &mut package) };
     if status != 0 {
-        return Err(failed(status, "LsaLookupAuthenticationPackage"));
+        return Err(failed(status));
     }
     // A zero logon session is the caller's own.
     let request = KERB_QUERY_TKT_CACHE_REQUEST {
@@ -157,10 +157,10 @@ fn tickets() -> Result<Vec<Listed>, Failure> {
     };
     let response = Returned(response);
     if status != 0 {
-        return Err(failed(status, "LsaCallAuthenticationPackage"));
+        return Err(failed(status));
     }
     if protocol != 0 {
-        return Err(failed(protocol, "KerbQueryTicketCacheEx2Message"));
+        return Err(failed(protocol));
     }
     if response.0.is_null() {
         return Ok(Vec::new());

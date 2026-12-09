@@ -31,7 +31,9 @@ mod spn_lookup;
 #[cfg(windows)]
 mod wldap;
 
-pub(super) use credentials::{Credentials, FIELD_KEYS, not_checked_fields, not_checked_limitation};
+pub(super) use credentials::{
+    Credentials, FIELD_KEYS, not_checked_fields, not_checked_limitation, value_words,
+};
 #[cfg(test)]
 pub(super) use credentials::{Failure, State, Store, Ticket};
 #[cfg(test)]

@@ -1883,6 +1883,12 @@ struct Diagnosis {
     credentials_lookup: Option<kerberos::CredentialsLookup>,
     /// The credentials as the connection attempt's evidence last read them.
     kerberos_credentials: Option<kerberos::Credentials>,
+    /// Whether the connection attempt's evidence last failed at login in the
+    /// client's own security package, without a code that explains it: only
+    /// such a failure is explained by credentials read after it. sqlcmd's
+    /// driver check takes its failed phase from that evidence, and this
+    /// with it.
+    unexplained_login_failure: bool,
     /// The SSPI/GSSAPI context the diagnostic client logs in with: None for
     /// the platform's; tests set their own.
     security_context_provider:
@@ -2102,6 +2108,7 @@ impl Diagnosis {
             windows: cfg!(windows),
             credentials_lookup: kerberos::CredentialsLookup::platform(),
             kerberos_credentials: None,
+            unexplained_login_failure: false,
             security_context_provider: None,
             // A test never searches this computer's directory.
             spn_directory: if cfg!(test) {
@@ -4780,12 +4787,17 @@ impl Diagnosis {
 
     /// sqlcmd's own driver runs in this process and uses the same Kerberos
     /// credentials. When the server answered none of its login and the
-    /// evidence login failed at its own login, a cache without a valid
+    /// evidence login failed at its own login, in its security package
+    /// without a code that explains it, a cache without a valid
     /// ticket-granting ticket explains the driver's failure too: a server
-    /// that answered was presented credentials, and a failure before the
-    /// login presented none.
+    /// that answered was presented credentials, a failure before the login
+    /// presented none, and a code, such as an SPN the KDC does not know,
+    /// says more.
     fn note_driver_credentials(&mut self, check: &Check, server_answered: bool) {
-        if server_answered || check.field("failedPhase") != Some(Stage::Login.name()) {
+        if server_answered
+            || !self.unexplained_login_failure
+            || check.field("failedPhase") != Some(Stage::Login.name())
+        {
             return;
         }
         if let Some(text) = self
@@ -6096,6 +6108,7 @@ impl Diagnosis {
         let mut check = Check::new(CheckId::ConnectionAttempt, Coverage::Passed);
         check.duration_ms = Some(attempt_ms);
         check.deadline_ms = Some(self.request.timeout_ms());
+        self.unexplained_login_failure = false;
         // The phases on the last transport: after a routing redirect, those
         // of the connection the client made where it was sent; after a
         // transport the protocol order moved past, the next one's.
@@ -6290,12 +6303,12 @@ impl Diagnosis {
                     error,
                     Error::Security(security) if kerberos::SecuritySignal::of(security).is_none()
                 );
+                self.unexplained_login_failure = unexplained && failed_phase == Some(Stage::Login);
                 self.checks.push(check);
                 // With sqlcmd's own driver, `note_driver_credentials` decides:
                 // it knows whether the server answered the driver's login.
                 if let Some(missing) = missing_ticket
-                    && unexplained
-                    && failed_phase == Some(Stage::Login)
+                    && self.unexplained_login_failure
                     && self.request.driver.is_none()
                 {
                     self.finding_once(Certainty::Confirmed, CheckId::ConnectionAttempt, missing);
@@ -19324,19 +19337,22 @@ pub(crate) mod tests {
 
     /// sqlcmd's own driver runs in this process and uses the same
     /// credentials: when the server answered none of its login and the
-    /// evidence login failed at its own, a cache without a ticket-granting
-    /// ticket explains the driver's failure. A server that answered was
-    /// presented credentials, a failure before the login presented none, and
-    /// a Windows logon session gets tickets when needed.
+    /// evidence login failed at its own, without a code that explains it, a
+    /// cache without a ticket-granting ticket explains the driver's failure.
+    /// A server that answered was presented credentials, a failure before the
+    /// login presented none, a code says more, and a Windows logon session
+    /// gets tickets when needed.
     #[test]
     fn a_driver_login_the_cache_left_without_credentials_is_a_finding() {
         let noted = |credentials: kerberos::Credentials,
                      failed_phase: Option<&str>,
-                     server_answered: bool| {
+                     server_answered: bool,
+                     unexplained: bool| {
             let mut integrated = request("tcp:db01,1433", Depth::ConnectionAttempt);
             integrated.authentication = Authentication::Integrated;
             let mut diagnosis = Diagnosis::new(integrated);
             diagnosis.kerberos_credentials = Some(credentials);
+            diagnosis.unexplained_login_failure = unexplained;
             let mut check = Check::new(CheckId::ConnectionAttempt, Coverage::Inconclusive);
             if let Some(phase) = failed_phase {
                 check.fields.push(Field::plain("failedPhase", phase));
@@ -19350,20 +19366,21 @@ pub(crate) mod tests {
         };
         let no_tgt = || cache_credentials(kerberos::State::NoTicket, false);
         assert_eq!(
-            noted(no_tgt(), Some("login"), false),
+            noted(no_tgt(), Some("login"), false, true),
             [(
                 Certainty::Confirmed,
                 Some("diagnose.finding.kerberos_no_tgt")
             )]
         );
-        assert!(noted(no_tgt(), Some("login"), true).is_empty());
-        assert!(noted(no_tgt(), Some("tls"), false).is_empty());
-        assert!(noted(no_tgt(), None, false).is_empty());
+        assert!(noted(no_tgt(), Some("login"), true, true).is_empty());
+        assert!(noted(no_tgt(), Some("login"), false, false).is_empty());
+        assert!(noted(no_tgt(), Some("tls"), false, true).is_empty());
+        assert!(noted(no_tgt(), None, false, true).is_empty());
         let logon_session = kerberos::Credentials::new(
             kerberos::Store::LogonSession(None),
             kerberos::State::NoTicket,
         );
-        assert!(noted(logon_session, Some("login"), false).is_empty());
+        assert!(noted(logon_session, Some("login"), false, true).is_empty());
 
         // A driver login the server refused gets the evidence, not the
         // finding.
@@ -22352,6 +22369,91 @@ pub(crate) mod tests {
                 .any(|f| f.text.id == Some("diagnose.finding.kerberos_no_tgt")),
             "{:#?}",
             report.findings
+        );
+    }
+
+    /// sqlcmd's driver failed without SQL Server answering its
+    /// ActiveDirectoryIntegrated login. As without the driver, a cache that is
+    /// not there explains that failure only when the evidence login failed in
+    /// its own security package without a code that explains it: not when its
+    /// code names a principal the KDC does not know.
+    #[test]
+    fn a_driver_login_lacks_credentials_only_when_nothing_else_explains_it() {
+        struct SpnUnknown;
+        impl mssql_tds::security::SecurityContextProvider for SpnUnknown {
+            fn create_context(
+                &self,
+                _config: &mssql_tds::security::IntegratedAuthConfig,
+                _server: &str,
+                _port: u16,
+            ) -> Result<
+                Box<dyn mssql_tds::security::SecurityContext>,
+                mssql_tds::security::SecurityError,
+            > {
+                let Error::Security(error) = spn_unknown_failure() else {
+                    unreachable!("the failure is the security package's")
+                };
+                Err(error)
+            }
+        }
+        struct Unexplained;
+        impl mssql_tds::security::SecurityContextProvider for Unexplained {
+            fn create_context(
+                &self,
+                _config: &mssql_tds::security::IntegratedAuthConfig,
+                _server: &str,
+                _port: u16,
+            ) -> Result<
+                Box<dyn mssql_tds::security::SecurityContext>,
+                mssql_tds::security::SecurityError,
+            > {
+                Err(mssql_tds::security::SecurityError::InternalError(
+                    "unexpected".to_string(),
+                ))
+            }
+        }
+        let run = |provider: std::sync::Arc<dyn mssql_tds::security::SecurityContextProvider>| {
+            let server = EntraServer::start();
+            let (hook, _) = fake_driver(driver_failure("HY000", 0, "Cannot generate SSPI context"));
+            let mut request =
+                server.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
+            request.driver = Some(hook);
+            run_with(request, |diagnosis| {
+                diagnosis.security_context_provider = Some(provider);
+                diagnosis.credentials_lookup = Some(cache_lookup(|_| {
+                    cache_credentials(kerberos::State::NoCache, false)
+                }));
+            })
+        };
+        let says_cache_not_found = |report: &Report| {
+            report
+                .findings
+                .iter()
+                .any(|f| f.text.id == Some("diagnose.finding.kerberos_cache_not_found"))
+        };
+
+        let explained = run(std::sync::Arc::new(SpnUnknown));
+        let attempt = checked(&explained, CheckId::ConnectionAttempt);
+        assert_eq!(
+            (
+                attempt.field("diagnosticClient"),
+                attempt.field("failedPhase")
+            ),
+            (Some("failed"), Some("login")),
+            "{explained:#?}"
+        );
+        assert_eq!(attempt.field("kerberosTicketCache"), Some("notFound"));
+        assert!(
+            !says_cache_not_found(&explained),
+            "{:#?}",
+            explained.findings
+        );
+
+        let unexplained = run(std::sync::Arc::new(Unexplained));
+        assert!(
+            says_cache_not_found(&unexplained),
+            "{:#?}",
+            unexplained.findings
         );
     }
 

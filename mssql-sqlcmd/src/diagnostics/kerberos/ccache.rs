@@ -215,28 +215,92 @@ mod mit {
     /// The default cache's credentials, or `None` where MIT krb5's library
     /// is not installed; `named`, the cache `KRB5CCNAME` names.
     pub(super) fn read(spn: Option<&str>, named: Option<&str>) -> Option<Credentials> {
-        read_cache(spn, named, |library, context, raw| {
+        let library = library()?;
+        Some(read_cache(library, spn, named, |library, context, raw| {
             // SAFETY: a live context; `raw` receives the default cache.
             unsafe { (library.cc_default)(context, raw) }
-        })
+        }))
     }
 
     /// The credentials of the cache `name` (`TYPE:residual`).
     #[cfg(test)]
     pub(super) fn read_named(spn: Option<&str>, name: &CStr) -> Option<Credentials> {
-        read_cache(spn, None, |library, context, raw| {
+        Some(read_named_with(library()?, spn, name))
+    }
+
+    /// The credentials of the cache `name`, read with a library that cannot
+    /// give the name `testuser@EXAMPLE.LOCAL`, as one out of memory cannot.
+    #[cfg(test)]
+    pub(super) fn read_named_unable_to_name(spn: Option<&str>, name: &CStr) -> Option<Credentials> {
+        /// `krb5_unparse_name`, out of memory for `testuser@EXAMPLE.LOCAL`.
+        ///
+        /// # Safety
+        ///
+        /// As for `krb5_unparse_name`.
+        unsafe extern "C" fn unparse_name(
+            context: Context,
+            principal: Principal,
+            name: *mut *mut c_char,
+        ) -> Code {
+            let Some(library) = library() else {
+                return libc::ENOMEM;
+            };
+            // SAFETY: the caller's arguments are krb5_unparse_name's.
+            let code = unsafe { (library.unparse_name)(context, principal, name) };
+            // SAFETY: on success, `*name` is the C string krb5 returned.
+            if code == 0 && unsafe { CStr::from_ptr(*name) } == c"testuser@EXAMPLE.LOCAL" {
+                // SAFETY: `*name` came from krb5_unparse_name; the caller
+                // gets none.
+                unsafe {
+                    (library.free_unparsed_name)(context, *name);
+                    *name = null_mut();
+                }
+                return libc::ENOMEM;
+            }
+            code
+        }
+        static UNABLE: OnceLock<Library> = OnceLock::new();
+        let library = library()?;
+        let unable = UNABLE.get_or_init(|| Library {
+            unparse_name,
+            ..*library
+        });
+        Some(read_named_with(unable, spn, name))
+    }
+
+    /// The credentials of the cache `name`, read with a library that cannot
+    /// list the cache's collection: it is not allowed to.
+    #[cfg(test)]
+    pub(super) fn read_named_unable_to_list(spn: Option<&str>, name: &CStr) -> Option<Credentials> {
+        /// `krb5_cccol_cursor_new`, refused.
+        extern "C" fn cccol_cursor_new(_context: Context, _cursor: *mut CollectionCursor) -> Code {
+            libc::EACCES
+        }
+        static UNABLE: OnceLock<Library> = OnceLock::new();
+        let library = library()?;
+        let unable = UNABLE.get_or_init(|| Library {
+            cccol_cursor_new,
+            ..*library
+        });
+        Some(read_named_with(unable, spn, name))
+    }
+
+    /// The credentials of the cache `name`, read with `library`.
+    #[cfg(test)]
+    fn read_named_with(library: &'static Library, spn: Option<&str>, name: &CStr) -> Credentials {
+        read_cache(library, spn, None, |library, context, raw| {
             // SAFETY: a live context and a C string; `raw` receives the cache.
             unsafe { (library.cc_resolve)(context, name.as_ptr(), raw) }
         })
     }
 
-    /// The credentials of the cache `open` gives.
+    /// The credentials of the cache `open` gives, read with `library`.
     fn read_cache(
+        library: &'static Library,
         spn: Option<&str>,
         named: Option<&str>,
         open: impl FnOnce(&Library, Context, &mut Ccache) -> Code,
-    ) -> Option<Credentials> {
-        let library = library()?;
+    ) -> Credentials {
         // Until the library resolves the cache, its name says what it is.
         let mut credentials = Credentials::new(named_store(named), State::Unreadable);
         let mut context: Context = null_mut();
@@ -247,7 +311,7 @@ mod mit {
                 code,
                 message: None,
             });
-            return Some(credentials);
+            return credentials;
         }
         let krb5 = Krb5 { library, context };
         let mut raw: Ccache = null_mut();
@@ -259,7 +323,7 @@ mod mit {
             } else {
                 credentials.failure = Some(krb5.failure(code));
             }
-            return Some(credentials);
+            return credentials;
         }
         let cache = Cache { krb5: &krb5, raw };
         let kind = cache.text(library.cc_get_type);
@@ -280,7 +344,15 @@ mod mit {
         let code = unsafe { (library.cc_get_principal)(context, raw, &mut principal) };
         match krb5.other_caches(&cache) {
             Ok(others) => credentials.other_caches = others,
-            Err(code) => credentials.collection_failure = Some(krb5.failure(code)),
+            // The library's words can name another cache of the collection,
+            // or its directory, which no field labels: a report would show
+            // that path as it is. The code alone is kept.
+            Err(code) => {
+                credentials.collection_failure = Some(Failure::Krb5 {
+                    code,
+                    message: None,
+                })
+            }
         }
         if code != 0 {
             if no_cache(code) {
@@ -288,16 +360,26 @@ mod mit {
             } else {
                 credentials.failure = Some(krb5.failure(code));
             }
-            return Some(credentials);
+            return credentials;
         }
-        credentials.principal = krb5.name(principal).ok();
+        let name = krb5.name(principal);
         // SAFETY: `principal` came from krb5_cc_get_principal.
         unsafe { (library.free_principal)(context, principal) };
+        // A principal the library cannot name is a read that failed, as an
+        // entry is: without its name, another client's tickets in the cache
+        // would pass for its own.
+        match name {
+            Ok(name) => credentials.principal = Some(name),
+            Err(code) => {
+                credentials.failure = Some(krb5.failure(code));
+                return credentials;
+            }
+        }
         match cache.tickets() {
             Ok(tickets) => credentials.read_tickets(&tickets, spn),
             Err(code) => credentials.failure = Some(krb5.failure(code)),
         }
-        Some(credentials)
+        credentials
     }
 
     /// A krb5 context, freed when dropped.
@@ -677,6 +759,89 @@ mod tests {
         assert!(
             !configured.usable_service_ticket_spn_unknown,
             "{configured:#?}"
+        );
+    }
+
+    /// A cache whose principal the library cannot name is a read that
+    /// failed, with the library's code, as one whose entry it cannot name is:
+    /// without the name, another client's valid ticket-granting ticket would
+    /// pass for the principal's, which has none. Where the library is not
+    /// installed, nothing is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_principal_the_library_cannot_name_fails_the_read() {
+        use super::super::credentials::Failure;
+
+        let now = u32::try_from(super::super::credentials::unix_now()).unwrap();
+        let bobs = (
+            "bob@EXAMPLE.LOCAL",
+            "krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL",
+            now + 3600,
+        );
+        let path = std::env::temp_dir().join(format!(
+            "sqlcmd-diagnose-ccache-{}-unnamed",
+            std::process::id()
+        ));
+        std::fs::write(&path, file_cache(0, "testuser@EXAMPLE.LOCAL", &[bobs])).unwrap();
+        let name = std::ffi::CString::new(format!("FILE:{}", path.display())).unwrap();
+        let read = mit::read_named_unable_to_name(None, &name);
+        std::fs::remove_file(&path).unwrap();
+        let Some(read) = read else {
+            return;
+        };
+        assert_eq!(read.state, State::Unreadable, "{read:#?}");
+        assert_eq!(read.principal, None, "{read:#?}");
+        assert!(read.tgt.is_none(), "{read:#?}");
+        assert!(
+            matches!(
+                read.failure,
+                Some(Failure::Krb5 {
+                    code: libc::ENOMEM,
+                    ..
+                })
+            ),
+            "{read:#?}"
+        );
+        assert!(read.missing_ticket_finding().is_none(), "{read:#?}");
+    }
+
+    /// A collection whose other caches cannot all be listed keeps the code
+    /// that stopped the listing, without the library's words: they can name
+    /// another cache of the collection, which no field labels, so a report
+    /// would show its path as it is. Where the library is not installed,
+    /// nothing is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_collection_that_cannot_be_listed_keeps_only_its_code() {
+        use super::super::credentials::Failure;
+
+        let now = u32::try_from(super::super::credentials::unix_now()).unwrap();
+        let own = (
+            "testuser@EXAMPLE.LOCAL",
+            "krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL",
+            now + 3600,
+        );
+        let path = std::env::temp_dir().join(format!(
+            "sqlcmd-diagnose-ccache-{}-unlisted",
+            std::process::id()
+        ));
+        std::fs::write(&path, file_cache(0, "testuser@EXAMPLE.LOCAL", &[own])).unwrap();
+        let name = std::ffi::CString::new(format!("FILE:{}", path.display())).unwrap();
+        let read = mit::read_named_unable_to_list(None, &name);
+        std::fs::remove_file(&path).unwrap();
+        let Some(read) = read else {
+            return;
+        };
+        assert_eq!(read.state, State::Valid, "{read:#?}");
+        assert!(
+            matches!(
+                read.collection_failure,
+                Some(Failure::Krb5 {
+                    code: libc::EACCES,
+                    message: None
+                })
+            ),
+            "{read:#?}"
         );
     }
 }
