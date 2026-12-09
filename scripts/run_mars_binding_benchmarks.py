@@ -107,6 +107,16 @@ def measure(binding, mode, directory, smoke, rust):
     return {name: None if smoke else statistics.median(values) for name, values in samples.items()}
 
 
+def measure_leg(server, contacts, binding, mode, directory, smoke, rust):
+    """measure(), recording (MARS negotiated, distinct SIDs) for each mock connection this leg opened."""
+    prior = {c.addr for c in server.get_connections()} if server is not None else set()
+    result = measure(binding, mode, directory, smoke, rust)
+    if server is not None:
+        contacts[mode] += sorted((c.mars_negotiated, len(set(c.opened_sids)))
+                                 for c in server.get_connections() if c.addr not in prior)
+    return result
+
+
 def summarize_pair(off, on, smoke):
     if not off or off.keys() != on.keys():
         raise ValueError("cannot compare empty or unmatched OFF/ON workload IDs")
@@ -214,20 +224,19 @@ def run(args, bindings, server):
         report["server_version"] = sql_version()
     rust = rust_binary() if "rust" in bindings else None
     for binding in bindings:
-        prior = {c.addr for c in server.get_connections()} if server is not None else set()
+        # Per leg, so sessions an ON leg opened one after another cannot stand in for the overlap.
+        contacts = {"off": [], "on": [], "overlap": []}
         pairs = []
         orders = [("off", "on")] if args.smoke else [("off", "on"), ("on", "off")]
         for index, order in enumerate(orders, start=1):
-            legs = {mode: measure(binding, mode, out / binding / f"pair{index}" / mode,
-                                  args.smoke, rust) for mode in order}
+            legs = {mode: measure_leg(server, contacts, binding, mode, out / binding / f"pair{index}" / mode,
+                                      args.smoke, rust) for mode in order}
             pairs.append({"order": order, "workloads": summarize_pair(legs["off"], legs["on"], args.smoke)})
-        overlap = measure(binding, "overlap", out / binding / "overlap", args.smoke, rust)
+        overlap = measure_leg(server, contacts, binding, "overlap", out / binding / "overlap", args.smoke, rust)
         report["bindings"][binding] = {"pairs": pairs, "overlap_seconds": overlap}
         if server is not None:
-            contacts = sorted((c.mars_negotiated, len(set(c.opened_sids)))
-                              for c in server.get_connections() if c.addr not in prior)
-            if (False, 0) not in contacts or (True, 1) not in contacts or not any(
-                enabled and distinct >= 2 for enabled, distinct in contacts
+            if (False, 0) not in contacts["off"] or (True, 1) not in contacts["on"] or not any(
+                enabled and distinct >= 2 for enabled, distinct in contacts["overlap"]
             ):
                 raise ValueError(f"{binding}: mock did not observe OFF, ON and distinct sessions: {contacts}")
             report["bindings"][binding]["mock_negotiated_and_distinct_sids"] = contacts

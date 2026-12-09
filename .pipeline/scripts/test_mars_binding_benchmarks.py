@@ -5,9 +5,12 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 
 path = Path(__file__).resolve().parents[2] / "scripts" / "run_mars_binding_benchmarks.py"
@@ -43,3 +46,46 @@ class BindingEvidenceTests(unittest.TestCase):
                 raw.write_text(json.dumps({"times": times, "iters": iters}), encoding="utf-8")
                 with self.subTest(times=times, iters=iters), self.assertRaisesRegex(ValueError, "invalid"):
                     runner.criterion_samples(root)
+
+
+class MockSmokeEvidenceTests(unittest.TestCase):
+    """Each mock check must be met by the connections of the leg it describes."""
+
+    def run_smoke(self, opened):
+        """Run one binding's mock smoke; opened maps each leg to its connections' (negotiated, SIDs)."""
+        server = SimpleNamespace(connections=[])
+        server.get_connections = lambda: list(server.connections)
+
+        def measure(binding, mode, directory, smoke, rust):
+            for negotiated, sids in opened[mode]:
+                server.connections.append(SimpleNamespace(
+                    addr=f"127.0.0.1:{50000 + len(server.connections)}",
+                    mars_negotiated=negotiated, opened_sids=sids))
+            return {"fetchone": None}
+
+        env = {"DB_HOST": "127.0.0.1", "DB_PORT": "1433", "DB_INTEGRATED_SECURITY": "false"}
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(runner, "measure", measure), \
+                mock.patch.dict(os.environ, env):
+            os.environ.pop("DB_NAMED_PIPE", None)
+            out = Path(temp) / "out"
+            runner.run(SimpleNamespace(out=out, smoke=True, fixture="mock"), ["python"], server)
+            return json.loads((out / "summary.json").read_text(encoding="utf-8"))
+
+    def test_each_check_needs_its_own_leg(self):
+        cases = {
+            # An ON connection that opened a second session after the first, and an overlap that never did.
+            "overlap": {"off": [(False, [])], "on": [(True, [0]), (True, [0, 1])], "overlap": [(True, [0])]},
+            # The only one-session MARS connection came from the overlap run.
+            "on": {"off": [(False, [])], "on": [(True, [0, 1])], "overlap": [(True, [0]), (True, [0, 1])]},
+            # The OFF leg negotiated MARS; the ON leg supplied the connection without it.
+            "off": {"off": [(True, [0])], "on": [(False, []), (True, [0])], "overlap": [(True, [0, 1])]},
+        }
+        for leg, opened in cases.items():
+            with self.subTest(leg=leg), self.assertRaisesRegex(ValueError, "did not observe"):
+                self.run_smoke(opened)
+
+    def test_contacts_are_reported_per_leg(self):
+        summary = self.run_smoke({"off": [(False, [])], "on": [(True, [0])], "overlap": [(True, [0, 1])]})
+        self.assertEqual(summary["status"], "smoke passed")
+        self.assertEqual(summary["bindings"]["python"]["mock_negotiated_and_distinct_sids"],
+                         {"off": [[False, 0]], "on": [[True, 1]], "overlap": [[True, 2]]})
