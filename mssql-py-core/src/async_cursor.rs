@@ -834,6 +834,11 @@ impl PyAsyncCursor {
         self.description_state.get(py)
     }
 
+    #[getter]
+    fn native_column_type_ids(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
+        self.description_state.native_type_ids(py)
+    }
+
     /// Number of rows affected by the most recent operation, or `-1` when unknown.
     #[getter]
     fn rowcount(&self) -> i64 {

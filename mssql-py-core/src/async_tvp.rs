@@ -1,0 +1,493 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use mssql_tds::datatypes::sql_string::SqlString;
+use mssql_tds::datatypes::sql_tvp::{TvpColumnDef, TvpTypeName};
+use mssql_tds::datatypes::sqltypes::SqlType;
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyIterator};
+use pyo3_async_runtimes::TaskLocals;
+use tokio::sync::oneshot;
+
+use crate::async_parameters::{
+    parse_input_sizes, parse_tvp_type_name, tvp_cell_sql_type, tvp_column_definition,
+    validate_tvp_cell_length, validate_tvp_cell_temporal_scale,
+};
+use crate::async_query_recovery::QueryControl;
+use crate::json::JsonSnapshot;
+use crate::types::ParameterHint;
+
+#[pyclass(name = "_StreamingTableValuedParameter", frozen)]
+pub(crate) struct PyStreamingTableValuedParameter {
+    pub(crate) type_name: TvpTypeName,
+    columns: Vec<TvpColumnDef>,
+    hints: Vec<ParameterHint>,
+    rows: Py<PyAny>,
+    started: AtomicBool,
+}
+
+#[pymethods]
+impl PyStreamingTableValuedParameter {
+    #[new]
+    fn new(type_name: String, columns: &Bound<'_, PyAny>, rows: Py<PyAny>) -> PyResult<Self> {
+        let type_name = parse_tvp_type_name(type_name, None)?;
+        let hints = parse_input_sizes(columns)?
+            .ok_or_else(|| PyValueError::new_err("A TVP must define at least one column"))?;
+        let columns = hints
+            .iter()
+            .map(|hint| {
+                if !hint.supports_tvp_column() {
+                    return Err(PyValueError::new_err(
+                        "TVP columns do not support UDT, TEXT, or NTEXT input types",
+                    ));
+                }
+                let column = tvp_column_definition(*hint)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?;
+                if matches!(column.column_type, SqlType::Json(_)) && !hint.supports_json_snapshot()
+                {
+                    return Err(PyValueError::new_err(
+                        "SQL_JSON requires zero size and scale",
+                    ));
+                }
+                Ok(column)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(Self {
+            type_name,
+            columns,
+            hints,
+            rows,
+            started: AtomicBool::new(false),
+        })
+    }
+}
+
+impl PyStreamingTableValuedParameter {
+    pub(crate) fn wire_columns(&self) -> Vec<TvpColumnDef> {
+        self.columns
+            .iter()
+            .map(|column| {
+                let mut column = column.clone();
+                if matches!(column.column_type, SqlType::Json(_)) {
+                    column.column_type = SqlType::NVarcharMax(None);
+                }
+                column
+            })
+            .collect()
+    }
+}
+
+pub(crate) struct StreamingTvp {
+    pub(crate) name: String,
+    pub(crate) source: Py<PyStreamingTableValuedParameter>,
+}
+
+pub(crate) struct StreamingExecution {
+    pub(crate) streams: Vec<StreamingTvp>,
+    pub(crate) locals: TaskLocals,
+    pub(crate) control: Arc<QueryControl>,
+}
+
+#[pyclass]
+struct RowProducer {
+    source: Py<PyStreamingTableValuedParameter>,
+    iterator: Option<Py<PyIterator>>,
+    row_index: usize,
+}
+
+impl RowProducer {
+    fn next(&mut self, py: Python<'_>) -> PyResult<Option<Vec<SqlType>>> {
+        let source = self.source.get();
+        if self.iterator.is_none() {
+            if source.started.swap(true, Ordering::AcqRel) {
+                return Err(PyRuntimeError::new_err(
+                    "A streaming TableValuedParameter row source cannot be replayed",
+                ));
+            }
+            self.iterator = Some(source.rows.bind(py).try_iter()?.unbind());
+        }
+        let Some(row) = self
+            .iterator
+            .as_ref()
+            .expect("iterator initialized")
+            .bind(py)
+            .clone()
+            .next()
+        else {
+            return Ok(None);
+        };
+        let row = row?;
+        let mut cells = row.try_iter()?;
+        let mut values = Vec::with_capacity(source.columns.len());
+        for (column_index, (column, hint)) in source.columns.iter().zip(&source.hints).enumerate() {
+            let cell = cells.next().transpose()?.ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "TVP row {} has fewer values than its {} declared columns",
+                    self.row_index,
+                    source.columns.len()
+                ))
+            })?;
+            let value = if cell.is_none() {
+                if matches!(column.column_type, SqlType::Json(_)) {
+                    SqlType::NVarcharMax(None)
+                } else {
+                    column.column_type.clone()
+                }
+            } else if matches!(column.column_type, SqlType::Json(_)) {
+                let snapshot = cell.cast::<JsonSnapshot>().map_err(|_| {
+                    PyTypeError::new_err(format!(
+                        "TVP row {} column {column_index} requires _JsonSnapshot or None",
+                        self.row_index
+                    ))
+                })?;
+                // Only this public streaming bridge uses Unicode text transport.
+                SqlType::NVarcharMax(Some(SqlString::from_utf8_string(
+                    snapshot.get().text.clone(),
+                )))
+            } else {
+                tvp_cell_sql_type(&cell, *hint, &column.column_type).map_err(|error| {
+                    PyTypeError::new_err(format!(
+                        "TVP row {} column {column_index}: {error}",
+                        self.row_index
+                    ))
+                })?
+            };
+            validate_tvp_cell_length(self.row_index, column_index, &column.column_type, &value)?;
+            validate_tvp_cell_temporal_scale(self.row_index, column_index, column, &value)?;
+            values.push(value);
+        }
+        if cells.next().transpose()?.is_some() {
+            return Err(PyValueError::new_err(format!(
+                "TVP row {} has more values than its {} declared columns",
+                self.row_index,
+                source.columns.len()
+            )));
+        }
+        self.row_index += 1;
+        Ok(Some(values))
+    }
+}
+
+#[pyclass]
+struct RowRequest {
+    producer: Py<RowProducer>,
+    sender: Option<oneshot::Sender<PyResult<Option<Vec<SqlType>>>>>,
+    control: Arc<QueryControl>,
+}
+
+#[pymethods]
+impl RowRequest {
+    fn __call__(&mut self, py: Python<'_>) {
+        let Some(sender) = self.sender.take() else {
+            return;
+        };
+        // A queued callback must not advance user code after cancellation.
+        if sender.is_closed() || self.control.is_cancelled() {
+            return;
+        }
+        let result = self.producer.borrow_mut(py).next(py);
+        let _ = sender.send(result);
+    }
+}
+
+pub(crate) struct RowStream {
+    producer: Py<RowProducer>,
+}
+
+impl RowStream {
+    pub(crate) fn new(source: Py<PyStreamingTableValuedParameter>) -> PyResult<Self> {
+        Python::attach(|py| {
+            Ok(Self {
+                producer: Py::new(
+                    py,
+                    RowProducer {
+                        source,
+                        iterator: None,
+                        row_index: 0,
+                    },
+                )?,
+            })
+        })
+    }
+}
+
+impl RowStream {
+    pub(crate) async fn next(
+        &self,
+        execution: &StreamingExecution,
+    ) -> PyResult<Option<Vec<SqlType>>> {
+        let (sender, receiver) = oneshot::channel();
+        Python::attach(|py| {
+            let request = Py::new(
+                py,
+                RowRequest {
+                    producer: self.producer.clone_ref(py),
+                    sender: Some(sender),
+                    control: execution.control.clone(),
+                },
+            )?;
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("context", execution.locals.context(py))?;
+            execution.locals.event_loop(py).call_method(
+                "call_soon_threadsafe",
+                (request,),
+                Some(&kwargs),
+            )?;
+            Ok::<_, PyErr>(())
+        })?;
+        tokio::select! {
+            biased;
+            () = execution.control.cancelled() => Err(PyRuntimeError::new_err("TVP sending was cancelled")),
+            result = receiver => result.map_err(|_| PyRuntimeError::new_err("TVP row dispatcher ended without a result"))?,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+
+    use pyo3::types::{PyModule, PyTuple};
+
+    use super::*;
+    use crate::async_parameters::{ParameterBindingPlan, bind_parameters};
+    use crate::async_session::AsyncConnectionState;
+
+    fn globals(py: Python<'_>) -> Bound<'_, PyDict> {
+        let globals = PyDict::new(py);
+        globals
+            .set_item("TVP", py.get_type::<PyStreamingTableValuedParameter>())
+            .unwrap();
+        globals
+            .set_item("Snapshot", py.get_type::<JsonSnapshot>())
+            .unwrap();
+        globals
+    }
+
+    #[test]
+    fn streaming_schema_and_binding_never_iterate_rows() {
+        Python::attach(|py| {
+            let globals = globals(py);
+            py.run(c"class Rows:\n def __iter__(self): raise AssertionError('consumed')\ntvp = TVP('dbo.T', [(4,0,0), (244,0,0)], Rows())", Some(&globals), None).unwrap();
+            let tvp = globals.get_item("tvp").unwrap().unwrap();
+            let parameters = PyTuple::new(py, [&tvp]).unwrap();
+            let mut streams = Vec::new();
+            bind_parameters("SELECT ?".into(), &parameters, None, &mut streams).unwrap();
+            assert_eq!(streams.len(), 1);
+            let plan = ParameterBindingPlan::new("SELECT ?", false).unwrap();
+            assert!(
+                plan.bind_row(parameters.as_any(), None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("executemany")
+            );
+            let hints = [ParameterHint::new(4, 0, 0).unwrap()];
+            assert!(
+                bind_parameters(
+                    "SELECT ?".into(),
+                    &parameters,
+                    Some(&hints),
+                    &mut Vec::new()
+                )
+                .is_err()
+            );
+            let repeated = PyTuple::new(py, [&tvp, &tvp]).unwrap();
+            assert!(
+                bind_parameters("SELECT ?, ?".into(), &repeated, None, &mut Vec::new()).is_err()
+            );
+            for hints in [
+                vec![],
+                vec![(-151, 0, 0)],
+                vec![(244, 1, 0)],
+                vec![(3, 4, 5)],
+            ] {
+                assert!(
+                    py.get_type::<PyStreamingTableValuedParameter>()
+                        .call1(("dbo.T", hints, py.None()))
+                        .is_err()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn streaming_rows_own_json_bytes_and_preserve_source_exceptions() {
+        Python::attach(|py| {
+            let globals = globals(py);
+            py.run(c"error = KeyboardInterrupt('original')\ndef rows():\n yield [Snapshot(' {\"a\":1,\"a\":2} '), None]\n raise error\ntvp = TVP('dbo.T', [244,244], rows())", Some(&globals), None).unwrap();
+            let source = globals.get_item("tvp").unwrap().unwrap().extract().unwrap();
+            let mut producer = RowProducer {
+                source,
+                iterator: None,
+                row_index: 0,
+            };
+            let values = producer.next(py).unwrap().unwrap();
+            let SqlType::NVarcharMax(Some(json)) = &values[0] else {
+                panic!("expected JSON's Unicode transport")
+            };
+            assert_eq!(json.to_utf8_string(), " {\"a\":1,\"a\":2} ");
+            assert!(matches!(values[1], SqlType::NVarcharMax(None)));
+            let error = producer.next(py).unwrap_err();
+            assert!(
+                error
+                    .value(py)
+                    .is(globals.get_item("error").unwrap().unwrap())
+            );
+            assert_eq!(json.to_utf8_string(), " {\"a\":1,\"a\":2} ");
+            let mut replay = RowProducer {
+                source: producer.source,
+                iterator: None,
+                row_index: 0,
+            };
+            assert!(
+                replay
+                    .next(py)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("replayed")
+            );
+        });
+    }
+
+    #[test]
+    fn unicode_json_transport_is_scoped_to_the_streaming_bridge() {
+        Python::attach(|py| {
+            let globals = globals(py);
+            globals
+                .set_item(
+                    "Eager",
+                    py.get_type::<crate::async_parameters::PyTableValuedParameter>(),
+                )
+                .unwrap();
+            py.run(
+                c"lazy = TVP('dbo.T', [244], [])\neager = Eager('dbo.T', [244], [[{'a': 1}]])\nscalar = Snapshot('{\"a\":1}')",
+                Some(&globals), None
+            ).unwrap();
+            let lazy = globals
+                .get_item("lazy")
+                .unwrap()
+                .unwrap()
+                .cast_into::<PyStreamingTableValuedParameter>()
+                .unwrap();
+            assert!(matches!(
+                lazy.get().columns[0].column_type,
+                SqlType::Json(None)
+            ));
+            assert!(matches!(
+                lazy.get().wire_columns()[0].column_type,
+                SqlType::NVarcharMax(None)
+            ));
+            for name in ["eager", "scalar"] {
+                let value = globals.get_item(name).unwrap().unwrap();
+                let args = PyTuple::new(py, [value]).unwrap();
+                let (_, parameters, _) =
+                    bind_parameters("SELECT ?".into(), &args, None, &mut Vec::new()).unwrap();
+                match parameters[0].get_value().unwrap() {
+                    SqlType::Table(_, Some(table)) => {
+                        assert!(matches!(table.columns[0].column_type, SqlType::Json(None)));
+                        assert!(matches!(table.rows[0][0], SqlType::Json(Some(_))));
+                    }
+                    SqlType::Json(Some(json)) => assert_eq!(json.bytes, b"{\"a\":1}"),
+                    other => panic!("unexpected parameter: {other:?}"),
+                }
+            }
+        });
+    }
+
+    #[pyfunction]
+    fn consume<'py>(
+        py: Python<'py>,
+        source: Py<PyStreamingTableValuedParameter>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let execution = StreamingExecution {
+            streams: Vec::new(),
+            locals: pyo3_async_runtimes::tokio::get_current_locals(py)?,
+            control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
+        };
+        let stream = RowStream::new(source)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let mut count = 0;
+            while let Some(row) = stream.next(&execution).await? {
+                assert!(
+                    matches!(&row[0], SqlType::NVarcharMax(Some(json)) if json.to_utf8_string() == "[1]")
+                );
+                count += 1;
+                tokio::task::yield_now().await;
+            }
+            Ok(count)
+        })
+    }
+
+    #[test]
+    fn row_dispatch_preserves_event_loop_thread_context_and_bounded_rows() {
+        crate::async_runtime::init();
+        Python::attach(|py| {
+            let globals = globals(py);
+            let module = PyModule::new(py, "_stream_test").unwrap();
+            module
+                .add_function(wrap_pyfunction!(consume, &module).unwrap())
+                .unwrap();
+            globals
+                .set_item("consume", module.getattr("consume").unwrap())
+                .unwrap();
+            let code = CString::new(
+                r#"
+import asyncio, contextvars, threading, weakref
+context = contextvars.ContextVar("tvp_context")
+class Row(list): pass
+async def run():
+    loop = asyncio.get_running_loop()
+    thread = threading.get_ident()
+    context.set("request")
+    calls = []
+    def rows():
+        previous = None
+        for index in range(100):
+            assert asyncio.get_running_loop() is loop
+            assert threading.get_ident() == thread
+            assert context.get() == "request"
+            assert previous is None or previous() is None
+            row = Row([Snapshot("[1]")])
+            previous = weakref.ref(row)
+            calls.append(index)
+            yield row
+            del row
+    source = TVP("dbo.T", [244], rows())
+    assert calls == []
+    assert await consume(source) == 100
+    assert len(calls) == 100
+asyncio.run(run())
+"#,
+            )
+            .unwrap();
+            py.run(&code, Some(&globals), None).unwrap();
+        });
+    }
+
+    #[test]
+    fn cancelled_queued_callback_does_not_consume_source() {
+        Python::attach(|py| {
+            let columns = PyTuple::new(py, [244]).unwrap();
+            let source = Py::new(
+                py,
+                PyStreamingTableValuedParameter::new("dbo.T".into(), columns.as_any(), py.None())
+                    .unwrap(),
+            )
+            .unwrap();
+            let stream = RowStream::new(source.clone_ref(py)).unwrap();
+            let (sender, receiver) = oneshot::channel();
+            drop(receiver);
+            RowRequest {
+                producer: stream.producer,
+                sender: Some(sender),
+                control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
+            }
+            .__call__(py);
+            assert!(!source.get().started.load(Ordering::Acquire));
+        });
+    }
+}

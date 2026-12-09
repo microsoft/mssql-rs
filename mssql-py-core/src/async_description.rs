@@ -14,14 +14,22 @@ use pyo3::types::{
 };
 
 /// Cursor-local Python snapshot of the current result-set metadata.
-pub(crate) struct DescriptionState(StdMutex<Option<Py<PyTuple>>>);
+pub(crate) struct DescriptionSnapshot {
+    description: Py<PyTuple>,
+    native_type_ids: Vec<u8>,
+}
+
+pub(crate) struct DescriptionState(StdMutex<Option<DescriptionSnapshot>>);
 
 impl DescriptionState {
     pub(crate) fn new() -> Self {
         Self(StdMutex::new(None))
     }
 
-    pub(crate) fn replace(&self, description: Option<Py<PyTuple>>) -> Option<Py<PyTuple>> {
+    pub(crate) fn replace(
+        &self,
+        description: Option<DescriptionSnapshot>,
+    ) -> Option<DescriptionSnapshot> {
         std::mem::replace(
             &mut self
                 .0
@@ -36,18 +44,35 @@ impl DescriptionState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(|description| description.clone_ref(py).into_bound(py))
+            .map(|snapshot| snapshot.description.clone_ref(py).into_bound(py))
+    }
+
+    pub(crate) fn native_type_ids(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|snapshot| PyTuple::new(py, &snapshot.native_type_ids).map(Bound::unbind))
+            .transpose()
     }
 }
 
 pub(crate) async fn materialize(
     metadata: Option<Vec<ColumnMetadata>>,
-) -> PyResult<Option<Py<PyTuple>>> {
+) -> PyResult<Option<DescriptionSnapshot>> {
     let Some(metadata) = metadata else {
         return Ok(None);
     };
     tokio::task::spawn_blocking(move || {
-        Python::attach(|py| Ok(Some(description_to_python(py, &metadata)?.unbind())))
+        Python::attach(|py| {
+            Ok(Some(DescriptionSnapshot {
+                description: description_to_python(py, &metadata)?.unbind(),
+                native_type_ids: metadata
+                    .iter()
+                    .map(|column| column.data_type as u8)
+                    .collect(),
+            }))
+        })
     })
     .await
     .map_err(|error| {
@@ -214,9 +239,44 @@ fn description_to_python<'py>(
 mod tests {
     use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
     use pyo3::Python;
-    use pyo3::types::{PyAnyMethods, PyList, PyString};
+    use pyo3::types::{PyAnyMethods, PyList, PyString, PyTupleMethods};
 
     use super::vector_python_type;
+
+    #[tokio::test]
+    async fn native_type_ids_follow_description_publication_and_clear() {
+        use super::{DescriptionState, materialize};
+        use mssql_tds::datatypes::sqldatatypes::TdsDataType;
+        use mssql_tds::test_client_support::int_columns;
+
+        let mut metadata = int_columns(2);
+        metadata[0].data_type = TdsDataType::Json;
+        metadata[1].data_type = TdsDataType::NVarChar;
+        let snapshot = materialize(Some(metadata)).await.unwrap();
+        Python::attach(|py| {
+            let state = DescriptionState::new();
+            state.replace(snapshot);
+            let ids = state.native_type_ids(py).unwrap().unwrap();
+            assert_eq!(ids.extract::<Vec<u8>>(py).unwrap(), [244, 231]);
+            let description = state.get(py).unwrap();
+            for column in description.iter() {
+                assert!(column.get_item(1).unwrap().is(py.get_type::<PyString>()));
+            }
+            let previous = state.replace(None);
+            assert!(state.get(py).is_none());
+            assert!(state.native_type_ids(py).unwrap().is_none());
+            state.replace(previous);
+            assert_eq!(
+                state
+                    .native_type_ids(py)
+                    .unwrap()
+                    .unwrap()
+                    .extract::<Vec<u8>>(py)
+                    .unwrap(),
+                [244, 231]
+            );
+        });
+    }
 
     #[test]
     fn vector_python_type_matches_row_conversion() {

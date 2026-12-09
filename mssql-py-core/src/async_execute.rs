@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Instant;
 
 use mssql_tds::connection::tds_client::{
-    ExecuteOptions, PreparedStatement, ResultSet, StatementId, StatementResult, TdsClient,
+    ExecuteOptions, PreparedStatement, ResultSet, StatementId, StatementResult,
+    StreamedParamStatus, TdsClient,
 };
 use mssql_tds::error::{Error, SqlInfoMessage};
 use mssql_tds::message::parameters::rpc_parameters::RpcParameter;
@@ -35,6 +36,7 @@ use crate::async_session::{
     AsyncConnectionState, CursorId, ExecuteClaim, OperationId, PreflightTask, SessionOperationGuard,
 };
 use crate::async_tracing::{in_cursor_operation_span, record_result_set_status};
+use crate::async_tvp::{RowStream, StreamingExecution};
 use crate::row_writer::PyRowWriter;
 use crate::types::ParameterHint;
 
@@ -153,6 +155,7 @@ struct ExecuteRequest<'a> {
     timeout: u32,
     autocommit: bool,
     drain_previous: bool,
+    streaming: Option<StreamingExecution>,
 }
 
 fn rowcount_from_rows_affected(rows_affected: Option<u64>) -> i64 {
@@ -268,6 +271,7 @@ impl ExecuteOutcome {
 struct ExecuteFailure {
     error: Error,
     break_connection: bool,
+    python_error: Option<Box<PyErr>>,
 }
 
 impl ExecuteFailure {
@@ -275,6 +279,7 @@ impl ExecuteFailure {
         Self {
             error,
             break_connection: true,
+            python_error: None,
         }
     }
 
@@ -282,6 +287,7 @@ impl ExecuteFailure {
         Self {
             error,
             break_connection: request_admitted && client.is_connection_dead(),
+            python_error: None,
         }
     }
 
@@ -295,6 +301,7 @@ impl From<Error> for ExecuteFailure {
         Self {
             error,
             break_connection: false,
+            python_error: None,
         }
     }
 }
@@ -330,6 +337,7 @@ async fn execute_on_client(
         timeout,
         autocommit,
         drain_previous,
+        mut streaming,
     } = request;
 
     if drain_previous {
@@ -362,6 +370,7 @@ async fn execute_on_client(
     }
 
     let requests_admitted = client.requests_admitted();
+    let mut python_error = None;
     let first = if use_prepare {
         // TODO(performance): Benchmark prepared-statement reuse independently
         // from placeholder scanning and scalar conversion.
@@ -386,29 +395,57 @@ async fn execute_on_client(
             parameter_signature: _,
             orphaned,
         } = &mut *state;
-        client
-            .execute_prepared(
-                statement
-                    .as_mut()
-                    .expect("prepared statement was initialized"),
-                rpc_parameters,
-                orphaned,
-                options,
-            )
-            .await
+        let statement = statement
+            .as_mut()
+            .expect("prepared statement was initialized");
+        if let Some(streaming) = streaming.as_mut() {
+            match client
+                .begin_execute_prepared(statement, rpc_parameters, orphaned, options)
+                .await
+            {
+                Ok(status) => {
+                    send_tvp_rows(
+                        client,
+                        status,
+                        streaming,
+                        Some((statement, orphaned)),
+                        &mut python_error,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            client
+                .execute_prepared(statement, rpc_parameters, orphaned, options)
+                .await
+        }
     } else if rpc_parameters.is_empty() {
         client.execute(operation.into_owned(), options).await
+    } else if let Some(streaming) = streaming.as_mut() {
+        match client
+            .begin_sp_executesql(operation.into_owned(), rpc_parameters, options)
+            .await
+        {
+            Ok(status) => send_tvp_rows(client, status, streaming, None, &mut python_error).await,
+            Err(error) => Err(error),
+        }
     } else {
         client
             .execute_sp_executesql(operation.into_owned(), rpc_parameters, options)
             .await
+    };
+    if first.is_err() && streaming.is_some() {
+        client.cancel_streamed_write().await;
     }
-    .map_err(|error| {
-        ExecuteFailure::after_request(
+    let first = first.map_err(|error| {
+        let mut failure = ExecuteFailure::after_request(
             client,
             error,
             client.requests_admitted() != requests_admitted,
-        )
+        );
+        failure.python_error = python_error.map(Box::new);
+        failure
     })?;
     Ok(match first {
         StatementResult::Rows => ExecuteOutcome::Rows(client.get_metadata().clone()),
@@ -420,6 +457,45 @@ async fn execute_on_client(
         }
         StatementResult::End => ExecuteOutcome::TerminalNoRows(-1),
     })
+}
+
+async fn send_tvp_rows(
+    client: &mut TdsClient,
+    mut status: StreamedParamStatus,
+    execution: &mut StreamingExecution,
+    mut prepared: Option<(&mut PreparedStatement, &mut Option<StatementId>)>,
+    python_error: &mut Option<PyErr>,
+) -> Result<StatementResult, Error> {
+    let mut preserve_error = |error| {
+        *python_error = Some(error);
+        Error::UsageError("Python TVP row producer failed".to_string())
+    };
+    loop {
+        let param_name = match status {
+            StreamedParamStatus::Complete(result) => return Ok(result),
+            StreamedParamStatus::NeedData { param_name } => param_name,
+        };
+        let position = execution
+            .streams
+            .iter()
+            .position(|stream| stream.name == param_name)
+            .ok_or_else(|| {
+                Error::UsageError("No Python row source for streamed TVP".to_string())
+            })?;
+        let stream = RowStream::new(execution.streams.remove(position).source)
+            .map_err(&mut preserve_error)?;
+        while let Some(values) = stream.next(execution).await.map_err(&mut preserve_error)? {
+            client.write_streamed_tvp_cells(&values).await?;
+        }
+        status = match prepared.as_mut() {
+            Some((statement, orphaned)) => {
+                client
+                    .end_execute_prepared_param(statement, orphaned)
+                    .await?
+            }
+            None => client.end_streamed_param().await?,
+        };
+    }
 }
 
 struct ExecuteManyRequest {
@@ -570,6 +646,7 @@ async fn execute_many_on_client(
                 timeout,
                 autocommit,
                 drain_previous: row_index == 0 && claim.drain_previous,
+                streaming: None,
             },
         )
         .await
@@ -821,12 +898,18 @@ pub(crate) fn execute<'py>(
         rowcount,
         buffered_results,
     } = resources;
+    let mut streams = Vec::new();
     let (operation, rpc_parameters, parameter_signature) =
-        bind_parameters(operation, parameters, input_sizes.as_deref())?;
+        bind_parameters(operation, parameters, input_sizes.as_deref(), &mut streams)?;
+    let locals = if streams.is_empty() {
+        None
+    } else {
+        Some(pyo3_async_runtimes::tokio::get_current_locals(py)?)
+    };
     let claim = session_state
         .claim_execute(cursor_id)
         .map_err(map_claim_error)?;
-    let request = ExecuteRequest {
+    let mut request = ExecuteRequest {
         operation: Cow::Owned(operation),
         rpc_parameters,
         parameter_signature,
@@ -835,6 +918,7 @@ pub(crate) fn execute<'py>(
         timeout,
         autocommit,
         drain_previous: claim.drain_previous,
+        streaming: None,
     };
     let operation_id = claim.operation_id;
     let future_state = session_state.clone();
@@ -856,6 +940,11 @@ pub(crate) fn execute<'py>(
     );
     query_control.register_execute(operation_id);
     let worker_control = query_control.clone();
+    request.streaming = locals.map(|locals| StreamingExecution {
+        streams,
+        locals,
+        control: worker_control.clone(),
+    });
 
     let future = async move {
         let mut operation_guard = SessionOperationGuard::new(future_state, operation_id);
@@ -959,7 +1048,10 @@ pub(crate) fn execute<'py>(
                 client.discard_on_error(&error.error);
                 operation_guard.settle(error.breaks_session(has_open_batch));
                 worker_control.complete_if_released();
-                Err(map_execute_error(error.error, info_messages))
+                Err(error
+                    .python_error
+                    .map(|error| *error)
+                    .unwrap_or_else(|| map_execute_error(error.error, info_messages)))
             }
         }
     };
@@ -1528,6 +1620,7 @@ def rows(snapshot):
                     timeout: 5,
                     autocommit: false,
                     drain_previous: false,
+                    streaming: None,
                 };
                 let initial = state.claim_execute(1).unwrap();
                 assert!(
@@ -1640,6 +1733,7 @@ def rows(snapshot):
                         timeout: 0,
                         autocommit: true,
                         drain_previous: true,
+                        streaming: None,
                     },
                 )
                 .await
@@ -1902,6 +1996,7 @@ asyncio.run(run())",
                     timeout: 0,
                     autocommit: false,
                     drain_previous: false,
+                    streaming: None,
                 },
             )
             .await;

@@ -47,6 +47,30 @@ For SDK authors integrating the native runtime:
   `None` retains its existing SQL NULL inference. Results remain text.
   This does not enable public Python APIs, TVPs, output parameters or bulk copy,
   or establish compatibility with older installed runtimes.
+- `_ASYNC_STREAMING_TVP_VERSION = 1` identifies the private
+  `_StreamingTableValuedParameter(type_name, columns, rows)` adapter for async
+  `execute`, including prepared execution and mixed scalar parameters. Columns
+  use native input-hint triples. Construction validates declarations without
+  iterating rows. After exclusive connection admission, synchronous producers run
+  on the initiating event-loop thread with its Python context; keep them
+  short-running. Only one converted row is retained across network waits, without
+  holding the GIL. JSON cells require `_JsonSnapshot` or SQL NULL (`None`).
+  This adapter's JSON columns use NVARCHAR(MAX) metadata and UTF-16LE cells on the wire,
+  retaining the declared server table type's JSON validation. Scalar JSON
+  remains native UTF-8; synchronous TVPs, eager native TVPs, and bulk copy are
+  unchanged. This mapping is selected
+  before sending, not a fallback or retry.
+  Sources are not replayed, and the same adapter cannot be bound twice.
+  `executemany` rejects this adapter; the existing eager `TableValuedParameter`
+  is unchanged. Producer exceptions are preserved after withdrawing the request
+  or retiring an unrecoverable connection. Cancellation uses the settlement hook
+  described below; partial transmission does not promise transaction rollback.
+- `_ASYNC_JSON_RESULT_VERSION = 1` identifies readonly async cursor
+  `native_column_type_ids`: a tuple of TDS type IDs aligned with `description`,
+  or `None` without result metadata. Native JSON is `244`, not inferred from a
+  Python `str` type. Execute, nextset, buffered results, and state clearing
+  publish both snapshots together. Native fetches still return JSON text;
+  SDKs own execution-scoped object decoding and converter policy.
 - Synchronous and asynchronous native cursor fetches share strict UTF-8
   decoding for strings and native JSON. Malformed UTF-8 raises
   `mssql_py_core.DataError` identifying the
