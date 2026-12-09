@@ -13,7 +13,7 @@
 use mssql_tds::security::SecurityError;
 
 use super::super::redact::Category;
-use super::super::{Certainty, CheckId, ErrorRecord, Field, LocalizedText};
+use super::super::{Certainty, CheckId, ErrorRecord, Field, LocalizedArg, LocalizedText};
 
 /// How much of the directory a completed search covered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,19 +190,25 @@ pub(crate) fn refusal(code: u32) -> bool {
 }
 
 impl Failure {
-    /// Its code, by name where it has one.
-    fn code_name(&self) -> String {
+    /// Its code, by name where it has one, or a system error labeled as the
+    /// report labels the operating system's; `None` for a failure that has
+    /// none (an I/O failure without a system error, such as a timeout).
+    fn code(&self) -> Option<LocalizedText> {
         match self {
-            Self::Ldap { code, .. } => {
-                ldap_code_name(*code).map_or_else(|| code.to_string(), str::to_string)
-            }
+            Self::Ldap { code, .. } => Some(LocalizedText::literal(
+                ldap_code_name(*code).map_or_else(|| code.to_string(), str::to_string),
+            )),
             Self::Security(error) => super::SecurityCodes::of(error)
                 .establishing()
-                .unwrap_or_else(|| "securityError".to_string()),
+                .map(LocalizedText::literal),
             Self::Os {
                 code: Some(code), ..
-            } => format!("errno {code}"),
-            Self::Os { code: None, .. } => "connectionFailed".to_string(),
+            } => Some(LocalizedText::new(
+                "diagnose.error_id.system_error",
+                format!("system error {code}"),
+                vec![("number", code.to_string())],
+            )),
+            Self::Os { code: None, .. } => None,
         }
     }
 
@@ -272,31 +278,22 @@ pub(crate) fn report(
         records: Vec::new(),
         completed: matches!(lookup, Some(Lookup::Searched { .. })),
     };
-    let not_evidence = |id, english: String, code: Option<String>| {
-        LocalizedText::new(
-            id,
-            english,
-            code.into_iter().map(|code| ("code", code)).collect(),
-        )
-    };
     let state = match lookup {
         None => {
-            reported.limitations.push(not_evidence(
+            reported.limitations.push(LocalizedText::new(
                 "diagnose.limitation.spn_lookup_not_checked",
                 "The SPN could not be looked up in the directory within the time limit; this is \
-                 not evidence that it is missing or registered more than once."
-                    .to_string(),
-                None,
+                 not evidence that it is missing or registered more than once.",
+                vec![],
             ));
             "notChecked"
         }
         Some(Lookup::NoDirectory(failure)) => {
-            reported.limitations.push(not_evidence(
+            reported.limitations.push(LocalizedText::new(
                 "diagnose.limitation.spn_lookup_no_directory",
                 "No directory was found to look the SPN up in: this computer is in no domain, or \
-                 no domain controller of the client's realm could be found or reached."
-                    .to_string(),
-                None,
+                 no domain controller of the client's realm could be found or reached.",
+                vec![],
             ));
             if let Some(failure) = failure {
                 reported.records = failure.records(check);
@@ -304,40 +301,45 @@ pub(crate) fn report(
             "noDirectory"
         }
         Some(Lookup::NoCredentials) => {
-            reported.limitations.push(not_evidence(
+            reported.limitations.push(LocalizedText::new(
                 "diagnose.limitation.spn_lookup_no_credentials",
                 "The SPN was not looked up: the client has no valid Kerberos credentials to \
-                 search the directory with."
-                    .to_string(),
-                None,
+                 search the directory with.",
+                vec![],
             ));
             "noCredentials"
         }
-        Some(Lookup::Refused(failure)) => {
-            let code = failure.code_name();
-            reported.limitations.push(not_evidence(
-                "diagnose.limitation.spn_lookup_refused",
-                format!(
-                    "The directory refused the SPN lookup ({code}); this is not evidence that \
-                     the SPN is missing or registered more than once."
+        Some(Lookup::Refused(failure)) | Some(Lookup::Failed(failure)) => {
+            let refused = matches!(lookup, Some(Lookup::Refused(_)));
+            reported.limitations.push(match failure.code() {
+                Some(code) if refused => LocalizedText::new_with_args(
+                    "diagnose.limitation.spn_lookup_refused",
+                    format!(
+                        "The directory refused the SPN lookup ({}); this is not evidence that \
+                         the SPN is missing or registered more than once.",
+                        code.render("en-US")
+                    ),
+                    vec![LocalizedArg::localized_text("code", &code)],
                 ),
-                Some(code),
-            ));
-            reported.records = failure.records(check);
-            "refused"
-        }
-        Some(Lookup::Failed(failure)) => {
-            let code = failure.code_name();
-            reported.limitations.push(not_evidence(
-                "diagnose.limitation.spn_lookup_failed",
-                format!(
-                    "The SPN lookup did not complete ({code}); this is not evidence that the SPN \
-                     is missing or registered more than once."
+                Some(code) => LocalizedText::new_with_args(
+                    "diagnose.limitation.spn_lookup_failed",
+                    format!(
+                        "The SPN lookup did not complete ({}); this is not evidence that the SPN \
+                         is missing or registered more than once.",
+                        code.render("en-US")
+                    ),
+                    vec![LocalizedArg::localized_text("code", &code)],
                 ),
-                Some(code),
-            ));
+                // A refusal always has the directory's code.
+                None => LocalizedText::new(
+                    "diagnose.limitation.spn_lookup_failed_unspecified",
+                    "The SPN lookup did not complete; this is not evidence that the SPN is \
+                     missing or registered more than once.",
+                    vec![],
+                ),
+            });
             reported.records = failure.records(check);
-            "failed"
+            if refused { "refused" } else { "failed" }
         }
         Some(Lookup::Searched { scope, accounts }) => {
             searched_report(&mut reported, *scope, accounts, requested, searched)
@@ -745,6 +747,26 @@ mod tests {
                 .message
                 .contains("00002028: integrity checking required")
         );
+
+        // A system error is labeled as the report labels the operating
+        // system's, in the locale's words; a failure without a code names
+        // none.
+        let os = |code| {
+            Lookup::Failed(Failure::Os {
+                code,
+                message: "timed out".to_string(),
+            })
+        };
+        let reported = report(Some(&os(Some(111))), SPN, SPN, CheckId::ConnectionAttempt);
+        let limitation = &reported.limitations[0];
+        assert!(limitation.contains("(system error 111)"), "{limitation:?}");
+        assert_eq!(limitation.render("qps-ploc").matches("[!!! ").count(), 2);
+        let reported = report(Some(&os(None)), SPN, SPN, CheckId::ConnectionAttempt);
+        assert_eq!(
+            ids(&reported.limitations),
+            ["diagnose.limitation.spn_lookup_failed_unspecified"]
+        );
+        assert!(!reported.limitations[0].contains("("));
     }
 
     #[test]

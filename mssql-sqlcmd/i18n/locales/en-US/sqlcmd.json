@@ -5625,6 +5625,12 @@
       "message": "Kerberos delegation is not inspected.",
       "translation": "Kerberos delegation is not inspected.",
       "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.spn_lookup_failed_unspecified",
+      "message": "The SPN lookup did not complete; this is not evidence that the SPN is missing or registered more than once.",
+      "translation": "The SPN lookup did not complete; this is not evidence that the SPN is missing or registered more than once.",
+      "placeholders": []
     }
   ]
 }
