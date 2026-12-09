@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -236,6 +237,92 @@ def test_scheduled_mars_targets_match_both_fuzz_manifests_and_have_seeds():
             assert any(p.is_file() for p in (_ROOT / directory / "seeds" / target).iterdir())
             expected.append((directory, target))
     assert sorted(registered) == sorted(expected)
+
+
+def _mars_fuzz_targets():
+    targets = []
+    for directory in ("mssql-tds/fuzz", "mssql-odbc/fuzz"):
+        manifest = (_ROOT / directory / "Cargo.toml").read_text(encoding="utf-8")
+        targets += [(directory, t) for t in re.findall(r'^name = "(fuzz_mars_[^"]+)"$', manifest, re.M)]
+    return targets
+
+
+def test_linux_pr_container_runs_every_test_of_every_mars_fuzz_target():
+    stages = yaml.safe_load((_ROOT / ".pipeline/templates/validation-stages.yml").read_text(encoding="utf-8"))
+    build = next(stage for stage in stages["stages"] if stage["stage"] == "Build")
+    linux = next(job for job in build["jobs"] if job.get("job") == "Build_Linux")
+    assert any(step.get("template") == "build-template-container.yml" for step in linux["steps"])
+    container = (_ROOT / ".pipeline/templates/build-template-container.yml").read_text(encoding="utf-8")
+    assert '-e IS_PR_BUILD="$IS_PR_BUILD"' in container and "containerized-build.sh" in container
+
+    script = (_ROOT / ".pipeline/scripts/containerized-build.sh").read_text(encoding="utf-8")
+    block = re.search(r'if \[ "\$IS_PR_BUILD" = "true" \]; then\n(.*?)\nfi', script, re.S).group(1)
+    replayed = []
+    for line in block.replace("\\\n", " ").splitlines():
+        if "cargo nextest run" not in line:
+            continue
+        words = line.split()
+        # A filter would leave the generated cases, or a renamed test, unrun.
+        assert "-E" not in words and "--no-tests=fail" in words, line
+        directory = words[words.index("--manifest-path") + 1].removesuffix("/Cargo.toml")
+        replayed += [(directory, words[i + 1]) for i, word in enumerate(words) if word == "--bin"]
+
+    targets = _mars_fuzz_targets()
+    assert len(targets) == 3 and sorted(replayed) == sorted(targets)
+    for directory, target in targets:
+        manifest = tomllib.loads((_ROOT / directory / "Cargo.toml").read_text(encoding="utf-8"))
+        entry = next(entry for entry in manifest["bin"] if entry["name"] == target)
+        assert entry.get("test") is True, f"{target} builds no tests"
+        source = (_ROOT / directory / "fuzz_targets" / f"{target}.rs").read_text(encoding="utf-8")
+        for kind in ("retained_", "generated_"):
+            assert re.search(rf"#\[test\]\s*fn {kind}\w+", source), f"{target} lacks a {kind} test"
+
+
+# Linux validation builds in containers, so build-template.yml's Linux branch never
+# runs. These steps predate MARS and are left to main; nothing may join them.
+_UNSELECTED_LEGACY_STEPS = {
+    "Install Fuzz Dependencies",
+    "Build Fuzz Targets",
+    "Build ODBC Fuzz Targets",
+    "Run Python Tests (mssql-py-core)",
+}
+
+
+def test_build_template_steps_sit_in_branches_a_caller_selects():
+    selected = set()
+
+    def callers(node):
+        if isinstance(node, dict):
+            if str(node.get("template", "")).rsplit("/", 1)[-1] == "build-template.yml":
+                selected.add((node.get("parameters") or {}).get("osType"))
+            for value in node.values():
+                callers(value)
+        elif isinstance(node, list):
+            for value in node:
+                callers(value)
+
+    for path in (_ROOT / ".pipeline").rglob("*.yml"):
+        callers(yaml.safe_load(path.read_text(encoding="utf-8")))
+
+    branches = {}
+
+    def steps(node, os_type):
+        if isinstance(node, list):
+            for value in node:
+                steps(value, os_type)
+        elif isinstance(node, dict):
+            for key, value in node.items():
+                if str(key).startswith("${{"):
+                    match = re.search(r"\beq\(parameters\.osType, '(\w+)'\)", key)
+                    steps(value, match.group(1) if match else os_type)
+            if os_type and "displayName" in node:
+                branches.setdefault(os_type, []).append(node["displayName"])
+
+    template = yaml.safe_load((_ROOT / ".pipeline/templates/build-template.yml").read_text(encoding="utf-8"))
+    steps(template["steps"], None)
+    assert selected & set(branches), (selected, sorted(branches))
+    unselected = {name for os_type, names in branches.items() if os_type not in selected for name in names}
+    assert unselected <= _UNSELECTED_LEGACY_STEPS, unselected - _UNSELECTED_LEGACY_STEPS
 
 
 def test_fixture_inputs_survive_launcher_environment_loss(run_script, tmp_path, monkeypatch):

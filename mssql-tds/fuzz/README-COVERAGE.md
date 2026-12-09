@@ -31,11 +31,12 @@ overlapping results, fetches on both, cleans up and runs another query. The
 keyword target generates up to 16 options but never connects. No installed
 SQL Server, ODBC driver manager, reference driver, or network listener is used.
 
-**PR validation:** the Linux container build runs all three retained-seed tests
-with nextest. The native fuzz build instead passes the individual seed files
-to libFuzzer, not corpus directories, so neither replay mutates the inputs.
-A failed build, missing seed set or failed oracle fails the job. For example,
-from `mssql-odbc/fuzz` in Bash:
+**PR validation:** the Linux container build runs every test of the three
+targets with nextest: the retained-seed tests and the generated cases. A failed
+build, missing seed set or failed oracle fails the job. To replay the seeds
+through libFuzzer instead, pass the individual seed files, not the corpus
+directory, so libFuzzer does not mutate them. For example, from
+`mssql-odbc/fuzz` in Bash:
 
 ```bash
 RUSTFLAGS="--cfg fuzzing" cargo +nightly fuzz run fuzz_mars_statements seeds/fuzz_mars_statements/* -- -runs=1 -timeout=10
