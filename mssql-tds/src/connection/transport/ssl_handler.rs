@@ -357,10 +357,31 @@ impl<S: Stream> AsyncRead for TlsOverTdsStream<S> {
                             // Got the whole packet header. Reset the packet header byte read counter.
                             self.bytes_of_packet_header_read = 0;
 
-                            // Get the packet size from the header and store it for possibly subsequent calls.
-                            self.remaining_read_packet_payload_length =
-                                BigEndian::read_u16(&packet_header_receive_bytes[2..4]) as usize
-                                    - PacketWriter::PACKET_HEADER_SIZE;
+                            // MS-TDS 2.2.3.1.3: Length counts the 8-byte header itself.
+                            let packet_length = usize::from(BigEndian::read_u16(
+                                &packet_header_receive_bytes[2..4],
+                            ));
+                            let Some(payload_length) =
+                                packet_length.checked_sub(PacketWriter::PACKET_HEADER_SIZE)
+                            else {
+                                let message = format!(
+                                    "Invalid TDS packet length {}: must be at least {} bytes (header size)",
+                                    packet_length,
+                                    PacketWriter::PACKET_HEADER_SIZE
+                                );
+                                error!("TLS handshake: {message}");
+                                break Poll::Ready(Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    crate::error::Error::ProtocolError(message),
+                                )));
+                            };
+                            if payload_length == 0 {
+                                // No TLS bytes, but not the end of the stream either.
+                                continue;
+                            }
+
+                            // Store the payload size for possibly subsequent calls.
+                            self.remaining_read_packet_payload_length = payload_length;
 
                             // Also return ownership of the packet header buffer so that it can be used for the next packet.
                             self.packet_header_receive_bytes = Some(packet_header_receive_bytes);
@@ -704,6 +725,7 @@ impl AsyncWrite for BufferedTdsStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
     fn default_options() -> EncryptionOptions {
         EncryptionOptions {
@@ -827,5 +849,57 @@ mod tests {
         assert!(config.use_alpn);
         assert!(config.accept_invalid_certs);
         assert!(config.accept_invalid_hostnames);
+    }
+
+    /// A TDS 7.x handshake stream whose peer sent `wire` and then closed.
+    async fn handshake_stream_after(wire: &[u8]) -> TlsOverTdsStream<DuplexStream> {
+        let (client, mut peer) = duplex(64);
+        peer.write_all(wire).await.unwrap();
+        let mut stream = TlsOverTdsStream::new(client);
+        stream.tls_handshake_starting();
+        stream
+    }
+
+    /// MS-TDS 2.2.3.1.3: Length counts the 8-byte header, so a shorter Length is malformed.
+    #[tokio::test]
+    async fn handshake_read_rejects_length_shorter_than_header() {
+        for (header, length) in [
+            ([0x12, 0x01, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00], 4),
+            ([0x12, 0x01, 0x00, 0x07, 0x00, 0x00, 0x01, 0x00], 7),
+        ] {
+            let mut stream = handshake_stream_after(&header).await;
+
+            let error = stream
+                .read(&mut [0; 32])
+                .await
+                .expect_err("a Length below the header size must fail the read");
+
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            let expected = format!(
+                "Invalid TDS packet length {length}: must be at least 8 bytes (header size)"
+            );
+            assert!(
+                matches!(
+                    error.get_ref().and_then(|e| e.downcast_ref::<crate::error::Error>()),
+                    Some(crate::error::Error::ProtocolError(message)) if *message == expected
+                ),
+                "Length {length}: {error:?}"
+            );
+        }
+    }
+
+    /// MS-TDS 2.2.3.1.3: Length 8 is a header with an empty payload, not the end of the stream.
+    #[tokio::test]
+    async fn handshake_read_skips_packet_with_empty_payload() {
+        let mut stream = handshake_stream_after(&[
+            0x12, 0x01, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00, // Length 8
+            0x12, 0x01, 0x00, 0x0B, 0x00, 0x00, 0x02, 0x00, 0x16, 0x03, 0x03,
+        ])
+        .await;
+
+        let mut tls_bytes = [0; 32];
+        let read = stream.read(&mut tls_bytes).await.unwrap();
+
+        assert_eq!(tls_bytes[..read], [0x16, 0x03, 0x03]);
     }
 }
