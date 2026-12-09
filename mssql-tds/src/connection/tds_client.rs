@@ -2231,14 +2231,19 @@ impl TdsClient {
     ///
     /// This is where the primary's response ends. It runs where a response ends
     /// without the transport being touched again (the last row set's DONE, a
-    /// final no-row result, the end of the batch, `close_query`), and between
-    /// commands (`try_prepare_reset_connection`, `wait_for_mars_idle`,
+    /// final no-row result, the end of the batch, the response a cursor RPC or
+    /// a bulk load reads itself, `close_query`, an acknowledged ATTENTION, a
+    /// cancelled streamed write), and between commands
+    /// (`try_prepare_reset_connection`, `wait_for_mars_idle`,
     /// `try_revoke_if_idle`, `close_connection`, and before the primary's next
     /// admission), which covers responses that ended through an error or an
     /// interruption and a command that failed before sending its request. A
     /// no-op without MARS, on session clients, while the batch is open, and
     /// while the command holds its session for its own request.
-    fn release_mars_primary_session_if_clean(&mut self) {
+    ///
+    /// An ATTENTION's acknowledgement and the DONE answering a withdrawn
+    /// request's `IGNORE` each end their request (`MS-TDS 2.2.1.7`).
+    pub(in crate::connection) fn release_mars_primary_session_if_clean(&mut self) {
         self.release_mars_primary_session(false);
     }
 

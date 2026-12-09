@@ -270,6 +270,11 @@ impl TdsClient {
             .await;
         self.consume_attention_settlement();
         self.normalize_after_attention();
+        // MS-TDS 2.2.1.7, 2.2.7.6: the acknowledgement, a DONE with DONE_ATTN,
+        // ends the cancelled response.
+        if matches!(result, Ok(true)) {
+            self.release_mars_primary_session_if_clean();
+        }
         result
     }
 }

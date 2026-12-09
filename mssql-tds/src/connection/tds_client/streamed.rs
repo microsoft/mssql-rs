@@ -590,7 +590,8 @@ impl TdsClient {
     /// - nothing sent yet: the parked message is dropped locally and no bytes
     ///   go to the server at all;
     /// - partially sent: the message is closed with an EOM | IGNORE packet so
-    ///   the server discards it, and the DONE it answers with is consumed.
+    ///   the server discards it, and the DONE it answers with is consumed
+    ///   (`MS-TDS 2.2.1.7`).
     ///
     /// Only if that handshake fails does the transport close, since the request
     /// is then neither complete nor retractable.
@@ -611,12 +612,14 @@ impl TdsClient {
             // does, keeping the pool's one-shot reset honest.
             context.message.abandon(self.transport.as_writer());
             self.execution_context.set_has_open_batch(false);
+            self.release_mars_primary_session_if_clean();
             return;
         }
 
         match self.withdraw_sent_message(context.message).await {
             Withdrawal::Done | Withdrawal::ConnectionAlreadyDead => {
                 self.execution_context.set_has_open_batch(false);
+                self.release_mars_primary_session_if_clean();
             }
             Withdrawal::Failed(error) => {
                 warn!(%error, "Failed to withdraw a cancelled streamed write");

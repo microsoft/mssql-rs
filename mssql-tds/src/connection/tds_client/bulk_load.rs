@@ -299,6 +299,8 @@ impl TdsClient {
         // Its returned count is informational only; callers receive the client-side
         // `rows_written` (see the `# Returns` doc and `consume_done_token`).
         self.consume_done_token().await?;
+        // MS-TDS 2.2.7.6: that DONE, without DONE_MORE, is the request's final one.
+        self.release_mars_primary_session_if_clean();
 
         Ok(rows_written)
     }

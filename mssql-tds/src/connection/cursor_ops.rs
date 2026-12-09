@@ -498,6 +498,7 @@ impl CursorClient for TdsClient {
         if metadata.is_none() {
             self.execution_context.set_has_open_batch(false);
             self.current_result_set_has_been_read_till_end = true;
+            self.release_mars_primary_session_if_clean();
         } else {
             self.current_metadata = metadata;
             self.current_result_set_has_been_read_till_end = false;
@@ -594,6 +595,7 @@ impl CursorClient for TdsClient {
 
         let server_errors = self.drain_stream_or_retire().await?;
         self.execution_context.set_has_open_batch(false);
+        self.release_mars_primary_session_if_clean();
         if !server_errors.is_empty() {
             return Err(crate::error::Error::from_sql_errors(server_errors));
         }
@@ -685,6 +687,7 @@ impl CursorClient for TdsClient {
 
         let server_errors = self.drain_stream_or_retire().await?;
         self.execution_context.set_has_open_batch(false);
+        self.release_mars_primary_session_if_clean();
         if !server_errors.is_empty() {
             return Err(crate::error::Error::from_sql_errors(server_errors));
         }
@@ -768,6 +771,7 @@ impl CursorClient for TdsClient {
 
         let server_errors = self.drain_stream_or_retire().await?;
         self.execution_context.set_has_open_batch(false);
+        self.release_mars_primary_session_if_clean();
         if !server_errors.is_empty() {
             return Err(crate::error::Error::from_sql_errors(server_errors));
         }
@@ -1128,6 +1132,7 @@ impl CursorClient for TdsClient {
 
         let server_errors = self.drain_stream_or_retire().await?;
         self.execution_context.set_has_open_batch(false);
+        self.release_mars_primary_session_if_clean();
         if !server_errors.is_empty() {
             return Err(crate::error::Error::from_sql_errors(server_errors));
         }
@@ -1198,9 +1203,11 @@ impl TdsClient {
     /// `sp_cursorexecute`, `sp_cursorprepexec`, `sp_cursorprepare`).
     ///
     /// Captures any schema `ColMetadata`, then eagerly drains the remaining
-    /// tokens (`ReturnValue`/`ReturnStatus`/`Done`), resets the batch state, and
-    /// surfaces any server errors. The OUTPUT parameters are left in
-    /// `self.return_values` for the caller to extract by ordinal.
+    /// tokens (`ReturnValue`/`ReturnStatus`/`Done`: `MS-TDS 2.2.7.19`,
+    /// `2.2.7.18`, `2.2.7.6`-`2.2.7.8`), resets the batch state, gives a MARS
+    /// primary's session back, and surfaces any server errors. The OUTPUT
+    /// parameters are left in `self.return_values` for the caller to extract by
+    /// ordinal.
     async fn drain_cursor_response(&mut self) -> TdsResult<()> {
         // Clear any stale metadata up-front so an error here cannot leak columns
         // from a previous result set through get_metadata().
@@ -1213,6 +1220,7 @@ impl TdsClient {
         let server_errors = self.drain_stream_or_retire().await?;
         self.execution_context.set_has_open_batch(false);
         self.current_result_set_has_been_read_till_end = true;
+        self.release_mars_primary_session_if_clean();
 
         if !server_errors.is_empty() {
             return Err(crate::error::Error::from_sql_errors(server_errors));

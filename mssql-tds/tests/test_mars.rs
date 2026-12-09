@@ -445,67 +445,147 @@ async fn request_count(
         .count()
 }
 
-/// The ways a command leaves a `TdsClient`, each driven as a caller would.
+/// Every public way to write to a MARS primary's session, each driven as a
+/// caller would: the `TdsClient`, `CursorClient` and primary `BulkCopy`
+/// methods whose code reaches a transport write (a request, `ATTENTION` or
+/// `EOM | IGNORE`, `MS-TDS 2.2.1.7`), and the calls that end a response by
+/// writing. Methods that only continue a row's command, or call a row's code
+/// with other arguments, are covered by that row (`docs/mars-test-plan.md`,
+/// *MARS primary admission*).
 #[derive(Debug, Clone, Copy)]
 enum SendEntryPoint {
     Execute,
     InitializeSession,
     SpExecuteSql,
     StreamedSpExecuteSql,
+    CancelUnsentStreamedWrite,
+    CancelSentStreamedWrite,
     StoredProcedure,
+    StoredProcedureOnConnection,
     Prepared,
     StreamedPrepared,
     PreparedBatch,
+    StreamedPreparedBatch,
     DtcAddress,
     Transaction,
     Savepoint,
+    SharedTransaction,
+    SharedSavepoint,
     Attention,
+    AttentionMidResponse,
+    CloseQuery,
+    CancelQuery,
+    AbandonQuery,
+    CursorOpen,
+    CursorOpenWithParams,
+    CursorFetch,
+    CursorPositioned,
+    CursorOption,
+    CursorClose,
+    CursorPrepExec,
+    CursorPrepare,
+    CursorExecute,
+    CursorUnprepare,
+    BulkCopy,
+    BulkCopyInternalTransaction,
     TestUtilPrepare,
     TestUtilPrepared,
     TestUtilPreparedBatch,
 }
 
 impl SendEntryPoint {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 37] = [
         Self::Execute,
         Self::InitializeSession,
         Self::SpExecuteSql,
         Self::StreamedSpExecuteSql,
+        Self::CancelUnsentStreamedWrite,
+        Self::CancelSentStreamedWrite,
         Self::StoredProcedure,
+        Self::StoredProcedureOnConnection,
         Self::Prepared,
         Self::StreamedPrepared,
         Self::PreparedBatch,
+        Self::StreamedPreparedBatch,
         Self::DtcAddress,
         Self::Transaction,
         Self::Savepoint,
+        Self::SharedTransaction,
+        Self::SharedSavepoint,
         Self::Attention,
+        Self::AttentionMidResponse,
+        Self::CloseQuery,
+        Self::CancelQuery,
+        Self::AbandonQuery,
+        Self::CursorOpen,
+        Self::CursorOpenWithParams,
+        Self::CursorFetch,
+        Self::CursorPositioned,
+        Self::CursorOption,
+        Self::CursorClose,
+        Self::CursorPrepExec,
+        Self::CursorPrepare,
+        Self::CursorExecute,
+        Self::CursorUnprepare,
+        Self::BulkCopy,
+        Self::BulkCopyInternalTransaction,
         Self::TestUtilPrepare,
         Self::TestUtilPrepared,
         Self::TestUtilPreparedBatch,
     ];
 
-    /// The packet type of the requests one call sends, and how many it sends.
+    /// The packet type (`MS-TDS 2.2.3.1.1`) of the requests one call sends, and
+    /// how many it sends.
     fn expected(self) -> (u8, usize) {
         match self {
-            Self::Execute | Self::InitializeSession => (0x01, 1),
+            Self::Execute
+            | Self::InitializeSession
+            | Self::CloseQuery
+            | Self::CancelQuery
+            | Self::AbandonQuery => (0x01, 1),
             Self::SpExecuteSql
             | Self::StreamedSpExecuteSql
+            | Self::CancelSentStreamedWrite
             | Self::StoredProcedure
+            | Self::StoredProcedureOnConnection
+            | Self::CursorOpen
+            | Self::CursorOpenWithParams
+            | Self::CursorFetch
+            | Self::CursorPositioned
+            | Self::CursorOption
+            | Self::CursorClose
+            | Self::CursorPrepExec
+            | Self::CursorPrepare
+            | Self::CursorExecute
+            | Self::CursorUnprepare
             | Self::TestUtilPrepare => (0x03, 1),
+            Self::CancelUnsentStreamedWrite => (0x03, 0),
             Self::StreamedPrepared => (0x03, 2),
             Self::Prepared
             | Self::PreparedBatch
+            | Self::StreamedPreparedBatch
             | Self::TestUtilPrepared
             | Self::TestUtilPreparedBatch => (0x03, 3),
             Self::DtcAddress => (0x0E, 1),
-            Self::Transaction => (0x0E, 2),
-            Self::Savepoint => (0x0E, 3),
+            Self::Transaction | Self::SharedTransaction | Self::BulkCopyInternalTransaction => {
+                (0x0E, 2)
+            }
+            Self::Savepoint | Self::SharedSavepoint => (0x0E, 3),
             Self::Attention => (0x06, 0),
+            Self::AttentionMidResponse => (0x06, 1),
+            Self::BulkCopy => (0x07, 1),
         }
     }
 
     async fn call(self, client: &mut TdsClient) -> mssql_tds::core::TdsResult<()> {
+        use mssql_tds::connection::cursor_ops::CursorClient;
         use mssql_tds::connection::tds_client::{PreparedStatement, StreamedParamStatus};
+        use mssql_tds::cursor::{
+            CursorConcurrency, CursorOperation, CursorOptionCode, CursorOptionValue,
+            CursorScrollOption, FetchDirection,
+        };
+        use mssql_tds::datatypes::sql_string::SqlString;
+        use mssql_tds::datatypes::sqltypes::SqlType;
         use mssql_tds::message::parameters::rpc_parameters::{
             RpcParameter, StatusFlags, StreamedSqlType,
         };
@@ -516,6 +596,24 @@ impl SendEntryPoint {
                 StreamedSqlType::NVarcharMax,
             )
         };
+        // The mock answers a cursor RPC with the registered query whose text it
+        // carries, or a lone DONE, never with the procedure's OUTPUT values
+        // (RETURNVALUE, `MS-TDS 2.2.7.19`), so the calls that return them fail
+        // once their response was read to the end.
+        fn without_outputs<T>(
+            result: mssql_tds::core::TdsResult<T>,
+        ) -> mssql_tds::core::TdsResult<()> {
+            match result {
+                Err(Error::ProtocolError(message)) if message.contains("Expected return value") => {
+                    Ok(())
+                }
+                other => other.map(|_| ()),
+            }
+        }
+        let (scroll, concurrency) = (
+            CursorScrollOption::FORWARD_ONLY,
+            CursorConcurrency::READONLY,
+        );
         let mut statement = PreparedStatement::new("SELECT 1");
         let mut orphaned = None;
         match self {
@@ -548,9 +646,38 @@ impl SendEntryPoint {
                 assert!(matches!(status, StreamedParamStatus::Complete(_)));
                 drain_results(client).await?;
             }
+            Self::CancelUnsentStreamedWrite | Self::CancelSentStreamedWrite => {
+                let status = client
+                    .begin_sp_executesql(
+                        "SELECT 1 WHERE @v IS NOT NULL".to_string(),
+                        vec![streamed()],
+                        (),
+                    )
+                    .await?;
+                assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+                if matches!(self, Self::CancelSentStreamedWrite) {
+                    // More than a packet, so part of the request is on the wire and
+                    // the cancel withdraws it with EOM | IGNORE (`MS-TDS 2.2.1.7`).
+                    client.write_streamed_chunk(&[0x41; 20_000]).await?;
+                }
+                client.cancel_streamed_write().await;
+            }
             Self::StoredProcedure => {
                 client
                     .execute_stored_procedure("dbo.p".to_string(), None, None, ())
+                    .await?;
+                drain_results(client).await?;
+            }
+            Self::StoredProcedureOnConnection => {
+                let connection = client.client_connection_id();
+                client
+                    .execute_stored_procedure_on_connection(
+                        "dbo.p".to_string(),
+                        None,
+                        None,
+                        (),
+                        connection,
+                    )
                     .await?;
                 drain_results(client).await?;
             }
@@ -595,6 +722,22 @@ impl SendEntryPoint {
                     .await?;
                 client.unprepare(statement.take_id().unwrap(), ()).await?;
             }
+            Self::StreamedPreparedBatch => {
+                client
+                    .execute_prepared(&mut statement, Vec::new(), &mut orphaned, ())
+                    .await?;
+                drain_results(client).await?;
+                client
+                    .begin_execute_prepared_batch(
+                        &mut statement,
+                        vec![Ok((0, Vec::new()))],
+                        &mut orphaned,
+                        (),
+                    )
+                    .await?;
+                drain_results(client).await?;
+                client.unprepare(statement.take_id().unwrap(), ()).await?;
+            }
             Self::DtcAddress => {
                 client.get_dtc_address().await?;
                 drain_results(client).await?;
@@ -618,12 +761,141 @@ impl SendEntryPoint {
                 client.save_transaction("sp".to_string()).await?;
                 client.rollback_transaction(None, None).await?;
             }
+            Self::SharedTransaction => {
+                client
+                    .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+                    .await?;
+                client.commit_transaction_shared(None, ()).await?;
+            }
+            Self::SharedSavepoint => {
+                client
+                    .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+                    .await?;
+                client.save_transaction_shared("sp".to_string()).await?;
+                client.rollback_transaction_shared(None, ()).await?;
+            }
             Self::Attention => {
                 assert!(
                     client
                         .send_attention_with_timeout(Duration::from_secs(2))
                         .await?
                 );
+            }
+            Self::AttentionMidResponse => {
+                client.execute("SELECT 1".to_string(), ()).await?;
+                assert!(
+                    client
+                        .send_attention_with_timeout(Duration::from_secs(2))
+                        .await?
+                );
+            }
+            Self::CloseQuery => {
+                client.execute("SELECT 1".to_string(), ()).await?;
+                client.close_query().await?;
+            }
+            Self::CancelQuery => {
+                client.execute("SELECT 1".to_string(), ()).await?;
+                client.cancel_query(0).await?;
+            }
+            Self::AbandonQuery => {
+                client.execute("SELECT 1".to_string(), ()).await?;
+                client.abandon_query(0).await?;
+            }
+            Self::CursorOpen => without_outputs(
+                client
+                    .cursor_open("SELECT 2", scroll, concurrency, 0, None, None)
+                    .await,
+            )?,
+            Self::CursorOpenWithParams => without_outputs(
+                client
+                    .cursor_open_with_params(
+                        "SELECT 2 WHERE @v = 1",
+                        vec![RpcParameter::new(
+                            Some("@v".to_string()),
+                            StatusFlags::NONE,
+                            SqlType::Int(Some(1)),
+                        )],
+                        scroll,
+                        concurrency,
+                        0,
+                        None,
+                        None,
+                    )
+                    .await,
+            )?,
+            Self::CursorFetch => {
+                client
+                    .cursor_fetch(1, FetchDirection::NEXT, 0, 1, None, None)
+                    .await?;
+                drain_results(client).await?;
+            }
+            Self::CursorPositioned => {
+                client
+                    .perform_cursor_operation(
+                        1,
+                        CursorOperation::empty(),
+                        1,
+                        "",
+                        Vec::new(),
+                        None,
+                        None,
+                    )
+                    .await?;
+            }
+            Self::CursorOption => {
+                client
+                    .set_cursor_option(
+                        1,
+                        CursorOptionCode::TextPtrOnly,
+                        CursorOptionValue::Int(1),
+                        None,
+                        None,
+                    )
+                    .await?;
+            }
+            Self::CursorClose => client.cursor_close(1, None, None).await?,
+            Self::CursorPrepExec => without_outputs(
+                client
+                    .cursor_prepexec("SELECT 2", Vec::new(), scroll, concurrency, 0, None, None)
+                    .await,
+            )?,
+            Self::CursorPrepare => without_outputs(
+                client
+                    .cursor_prepare("SELECT 2", "", scroll, concurrency, None, None)
+                    .await,
+            )?,
+            // `sp_cursorexecute` names no statement, so a value carries the one
+            // the mock answers.
+            Self::CursorExecute => without_outputs(
+                client
+                    .cursor_execute(
+                        1,
+                        vec![RpcParameter::new(
+                            Some("@v".to_string()),
+                            StatusFlags::NONE,
+                            SqlType::NVarchar(
+                                Some(SqlString::from_utf8_string("SELECT 2".to_string())),
+                                8,
+                            ),
+                        )],
+                        scroll,
+                        concurrency,
+                        0,
+                        None,
+                        None,
+                    )
+                    .await,
+            )?,
+            Self::CursorUnprepare => client.cursor_unprepare(1, None, None).await?,
+            Self::BulkCopy | Self::BulkCopyInternalTransaction => {
+                mssql_tds::connection::bulk_copy::BulkCopy::new(client, "dbo.t")
+                    .use_internal_transaction(matches!(self, Self::BulkCopyInternalTransaction))
+                    .with_destination_metadata_for_test(int_destination())
+                    .write_to_server_zerocopy([GatedIntRow {
+                        value: 1,
+                        gate: None,
+                    }])
+                    .await?;
             }
             Self::TestUtilPrepare => {
                 let prepared = client
@@ -685,10 +957,13 @@ async fn mock_mars_idle_primary_admits_every_send_entry_point() {
     for entry_point in SendEntryPoint::ALL {
         let (addr, registry, store, shutdown_tx, server_handle) =
             start_mars_server(SmpMockConfig::default()).await;
-        registry
-            .lock()
-            .await
-            .register("SELECT 1", int_rows_response("v", &[1]));
+        {
+            let mut registry = registry.lock().await;
+            registry.register("SELECT 1", int_rows_response("v", &[1]));
+            // A server cursor opens on its COLMETADATA (`MS-TDS 2.2.7.4`) without
+            // rows, as `consume_cursor_open_response` reads it.
+            registry.register("SELECT 2", int_rows_response("v", &[]));
+        }
         let mut client = connect_client(mars_context(addr), addr)
             .await
             .expect("MARS connect");
@@ -706,7 +981,12 @@ async fn mock_mars_idle_primary_admits_every_send_entry_point() {
                 }
             }
             let before = request_count(&store, packet_type).await;
-            let outcome = entry_point.call(&mut client).await;
+            let Ok(outcome) =
+                tokio::time::timeout(Duration::from_secs(10), entry_point.call(&mut client)).await
+            else {
+                failures.push(format!("{entry_point:?} {when}: did not return"));
+                break;
+            };
             let sent = request_count(&store, packet_type).await - before;
             let released = client.active_mars_request_count() == 0;
             let dead = client.is_connection_dead();
@@ -1982,6 +2262,45 @@ async fn mock_mars_bulk_copy_returning_with_its_transaction_open_retires_the_con
     );
 
     drop((sibling, client));
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A MARS primary gives its session back where a cursor RPC's response ends,
+/// so a request's bulk copy can then claim the connection for its internal
+/// transaction: a closed cursor leaves no request active.
+#[tokio::test]
+async fn mock_mars_request_bulk_copy_claims_the_connection_after_a_primary_cursor_close() {
+    use mssql_tds::connection::cursor_ops::CursorClient;
+
+    let (addr, _registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client.cursor_close(1, None, None).await.unwrap();
+
+    let mut request = client.create_request().unwrap();
+    let copied = request
+        .bulk_copy("dbo.t")
+        .await
+        .unwrap()
+        .use_internal_transaction(true)
+        .with_destination_metadata_for_test(int_destination())
+        .write_to_server_zerocopy([GatedIntRow {
+            value: 1,
+            gate: None,
+        }])
+        .await;
+    assert!(copied.is_ok(), "{copied:?}");
+    assert_eq!(
+        requests_in_a_transaction(&store).await,
+        [0x01, 0x0E],
+        "the batch's INSERT BULK and COMMIT run in its transaction"
+    );
+
+    drop(request);
+    client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
 }
