@@ -1890,40 +1890,53 @@ impl MarsConnection {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) =
             Self::clone_negotiated_settings(&new_settings);
-        *self.template.lock().unwrap_or_else(PoisonError::into_inner) = new_template;
-        Self::install_failure_hook(self, &new_mux);
-        *self
-            .multiplexer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Arc::clone(&new_mux);
-
-        let new_gen = expected_gen.wrapping_add(1).max(1);
-        // A close while the login ran must not be undone.
-        let live = {
-            let mut lc = self.lifecycle.lock();
-            let recovering_now = matches!(
-                *lc,
-                ConnectionLifecycleState::Recovering { generation } if generation == expected_gen
-            );
-            if recovering_now {
-                *lc = ConnectionLifecycleState::Live {
-                    active_requests: 0,
-                    reset: ResetPhase::Idle,
-                    generation: new_gen,
-                };
-            }
-            recovering_now
-        };
-        if !live {
+        let Some(new_gen) = self.publish_recovered(expected_gen, &new_mux, new_template) else {
             new_mux.abort();
             return Err(Error::ConnectionClosed(
                 "MARS connection was closed during recovery".to_string(),
             ));
-        }
+        };
         recovering.settled = true;
         self.reset_notify.notify_waiters();
         info!(new_gen, "MARS idle session recovery succeeded");
         Ok(Some(new_gen))
+    }
+
+    /// Installs a recovered connection's template and multiplexer and makes it
+    /// `Live` at the next generation, unless a close while the login ran left
+    /// `Recovering { expected_gen }`: `None` then. The failure hook goes in
+    /// last: a failure it runs for under `Recovering` would be ignored and the
+    /// connection would end `Live` on a dead transport, whereas one the
+    /// multiplexer published before the hook was installed runs it at once.
+    fn publish_recovered(
+        self: &Arc<Self>,
+        expected_gen: u64,
+        new_mux: &Arc<SmpMultiplexer>,
+        new_template: SmpTransportTemplate,
+    ) -> Option<u64> {
+        *self.template.lock().unwrap_or_else(PoisonError::into_inner) = new_template;
+        *self
+            .multiplexer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::clone(new_mux);
+
+        let new_gen = expected_gen.wrapping_add(1).max(1);
+        {
+            let mut lc = self.lifecycle.lock();
+            if !matches!(
+                *lc,
+                ConnectionLifecycleState::Recovering { generation } if generation == expected_gen
+            ) {
+                return None;
+            }
+            *lc = ConnectionLifecycleState::Live {
+                active_requests: 0,
+                reset: ResetPhase::Idle,
+                generation: new_gen,
+            };
+        }
+        Self::install_failure_hook(self, new_mux);
+        Some(new_gen)
     }
 
     /// Logs in again under [`reconnect_with_policy`] and starts the new
@@ -5354,6 +5367,84 @@ mod tests {
             *mars.lifecycle.lock(),
             ConnectionLifecycleState::BrokenUnrecoverable
         ));
+    }
+
+    /// Waits for a multiplexer's driver task to end, having published its failure.
+    async fn driver_ended(mux: &SmpMultiplexer) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mux.read_cell().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the driver task ends");
+        assert!(mux.is_dead());
+    }
+
+    /// The driver can publish an end of stream before `MarsConnection::new`
+    /// installs its failure hook. The failure still reaches the lifecycle: an
+    /// idle connection with recovery negotiated is `BrokenIdle`, so its next
+    /// request recovers it, rather than `Live` on a dead transport.
+    #[tokio::test]
+    async fn a_failure_published_before_activation_leaves_the_connection_broken_idle() {
+        let (client_stream, server_stream) = duplex(1024);
+        drop(server_stream);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        driver_ended(&mux).await;
+        let mut rec = RecoveryContext::new();
+        rec.session_recovery_negotiated = true;
+        rec.client_context = Some(Box::new(ClientContext {
+            connect_retry_count: 1,
+            ..Default::default()
+        }));
+        let mars = MarsConnection::new(
+            mux,
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            rec,
+        );
+        assert!(matches!(
+            *mars.lifecycle.lock(),
+            ConnectionLifecycleState::BrokenIdle { generation: 1 }
+        ));
+        assert!(mars.awaits_recovery());
+    }
+
+    /// Recovery makes the recovered connection `Live` before it installs the new
+    /// multiplexer's failure hook, so a failure that multiplexer published first
+    /// is taken from `Live`, not lost to `Recovering`, which ignores failures:
+    /// the connection is `BrokenIdle` at the new generation. A connection closed
+    /// while the login ran is not made `Live`.
+    #[tokio::test]
+    async fn a_recovered_multiplexer_that_already_failed_does_not_stay_live() {
+        let (mars, _server) = recoverable_mars();
+        mars.on_physical_transport_failure(&|| false);
+        *mars.lifecycle.lock() = ConnectionLifecycleState::Recovering { generation: 1 };
+        let (client_stream, server_stream) = duplex(1024);
+        drop(server_stream);
+        let failed = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        driver_ended(&failed).await;
+
+        assert_eq!(mars.publish_recovered(1, &failed, test_template()), Some(2));
+        let state = *mars.lifecycle.lock();
+        assert!(
+            matches!(
+                state,
+                ConnectionLifecycleState::BrokenIdle { generation: 2 }
+            ),
+            "{state:?}"
+        );
+        assert!(mars.awaits_recovery());
+
+        mars.mark_unrecoverable();
+        let (client_stream, _peer) = duplex(1024);
+        let live = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        assert_eq!(mars.publish_recovered(2, &live, test_template()), None);
+        assert!(matches!(
+            *mars.lifecycle.lock(),
+            ConnectionLifecycleState::BrokenUnrecoverable
+        ));
+        live.abort();
     }
 
     #[tokio::test]
