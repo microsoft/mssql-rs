@@ -1305,8 +1305,9 @@ struct SmpTransportIo {
     /// remaining space of `tds_read_buffer.working_buffer`.
     pending: bytes::Bytes,
     pending_offset: usize,
-    /// Optional one-shot hook fired synchronously when a TDS packet carrying
-    /// `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`.
+    /// Optional hook fired synchronously whenever a TDS packet carrying
+    /// `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`,
+    /// until `set_on_reset_enqueued` clears it.
     on_reset_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Packets of the current response framed so far without `EOM`.
     unended_packets: u32,
