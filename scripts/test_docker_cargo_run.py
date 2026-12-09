@@ -211,7 +211,7 @@ def test_recovery_container_does_not_mount_host_python(run_wrapper):
         ),
         ("build-template-alpine.yml", 1, {"Rust Alpine container build"}, set()),
         ("test-mssql-python-odbc-template.yml", 1, {"Build mssql-odbc driver"}, set()),
-        ("validation-stages.yml", 1, set(), set()),
+        ("validation-stages.yml", 2, {"Run mssql-tds-bench unit tests (Linux x64)"}, set()),
     ],
 )
 def test_pr_capable_callers_do_not_receive_feed_credentials(template, count, shared, non_pr):

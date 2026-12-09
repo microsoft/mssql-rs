@@ -1284,6 +1284,33 @@ def test_release_automation_bash_oracles_run_on_linux():
     assert not step.get("continueOnError", False)
 
 
+def test_linux_validation_runs_bench_unit_tests_on_every_build_reason():
+    stages = load_template("validation-stages.yml")["stages"]
+    build = next(stage for stage in stages if stage["stage"] == "Build")
+    linux = next(job for job in build["jobs"] if job.get("job") == "Build_Linux")
+    steps = linux["steps"]
+    step = next(
+        step for step in steps
+        if step.get("displayName") == "Run mssql-tds-bench unit tests (Linux x64)"
+    )
+    command = step["bash"]
+    assert "cargo nextest run --frozen -p mssql-tds-bench --all-features --no-tests=fail" in command
+    # The Criterion benches need SQL Server; a plain nextest run builds none of them.
+    assert "--all-targets" not in command and "--benches" not in command
+    # Manual validation runs skip every PR-only step.
+    assert "condition" not in step
+    assert not step.get("continueOnError", False)
+    # Reuses the debug build the container build leaves in target/.
+    container = next(s for s in steps if s.get("template") == "build-template-container.yml")
+    assert steps.index(container) < steps.index(step)
+    build_in_container = next(
+        s for s in load_template("build-template-container.yml")["steps"]
+        if s.get("displayName") == "Build in Container"
+    )
+    image = re.search(r'BUILD_IMAGE="([^"]+)"', build_in_container["script"]).group(1)
+    assert "docker-cargo-run.sh" in command and image in command
+
+
 @pytest.mark.parametrize(
     ("service", "ports"),
     [

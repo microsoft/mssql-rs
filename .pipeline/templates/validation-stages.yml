@@ -468,6 +468,24 @@ stages:
           sudo rm -rf "$(Build.SourcesDirectory)/target/llvm-cov-target" "$(Build.SourcesDirectory)/target/miri"
           df -h /
         displayName: Free disk space before the Alpine build
+      # mssql-tds-bench is in no driver test list or archive. Run its unit tests on every
+      # build reason, in the image whose debug build is in target/; without --all-targets,
+      # nextest builds none of the Criterion benches, which need SQL Server.
+      - bash: |
+          set -euo pipefail
+          bash .pipeline/scripts/docker-cargo-run.sh --rm \
+            -v "$PWD:/workspace" \
+            -v "$HOME/.cargo/registry:/root/.cargo/registry" \
+            -v "$HOME/.cargo/git:/root/.cargo/git" \
+            -w /workspace \
+            ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04 \
+            bash -lc 'source "$HOME/.cargo/env" && cargo nextest run --frozen -p mssql-tds-bench --all-features --no-tests=fail'
+        displayName: Run mssql-tds-bench unit tests (Linux x64)
+        env:
+          # PR code must not receive feed secrets, even outside the container wrapper.
+          ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
+            CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
+            CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
       - template: build-template-alpine.yml
         parameters:
           osType: Linux
