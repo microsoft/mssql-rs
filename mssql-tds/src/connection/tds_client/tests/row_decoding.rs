@@ -544,6 +544,73 @@ async fn try_finish_row_into_completes_a_fully_buffered_row() {
     ));
 }
 
+/// A row-wise cursor parks every row it reads, so each row is parked in the
+/// box the previous row finished in rather than costing an allocation and a
+/// free per row, whether the row was finished whole or column by column. A
+/// finished row lets go of its NBC bitmap, which keeps the transport reusing
+/// one bitmap buffer.
+#[tokio::test]
+async fn row_cursor_parks_each_row_in_the_previous_rows_box() {
+    let rows: [(u8, &[i32]); 3] = [(0b00, &[1, 2]), (0b10, &[3]), (0b01, &[6])];
+    let mut payload = vec![0xff];
+    for (bitmap, values) in rows {
+        payload.extend_from_slice(&[TokenType::NbcRow as u8, bitmap]);
+        payload.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+    }
+    let mut packet =
+        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut transport =
+        create_network_transport_with_data(&packet.append_bytes(&payload).build());
+    assert_eq!(transport.read_byte().await.unwrap(), 0xff);
+    let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
+    client.current_metadata = Some(int_column_metadata(2));
+    client.current_result_set_has_been_read_till_end = false;
+
+    let expected = [
+        [ColumnValues::Int(1), ColumnValues::Int(2)],
+        [ColumnValues::Int(3), ColumnValues::Null],
+        [ColumnValues::Null, ColumnValues::Int(6)],
+    ];
+    let (mut parked, mut bitmap) = (None, None);
+    for (index, row) in expected.into_iter().enumerate() {
+        assert_eq!(
+            client.try_next_row_cursor().unwrap(),
+            CursorPoll::Ready(true)
+        );
+        let ActiveRowReadState::RowPaused(state) = &client.active_row_read_state else {
+            panic!("row {index} was not parked");
+        };
+        let row_bitmap = state.nbc_null_bitmap.as_ref().unwrap().as_ptr();
+        let state: *const RowPauseState = &**state;
+        assert_eq!(*parked.get_or_insert(state), state, "row {index}");
+        assert_eq!(*bitmap.get_or_insert(row_bitmap), row_bitmap, "row {index}");
+        assert!(client.spare_row_pause.is_none(), "row {index}");
+
+        if index == 1 {
+            for (column, value) in row.into_iter().enumerate() {
+                assert_eq!(
+                    client.try_read_row_column(column).unwrap(),
+                    CursorPoll::Ready(CursorColumn::Value {
+                        value,
+                        variant_base: None,
+                    })
+                );
+            }
+        } else {
+            let mut writer = crate::datatypes::row_writer::DefaultRowWriter::new(2);
+            assert!(client.try_finish_row_into(&mut writer).unwrap());
+            assert_eq!(writer.take_row(), row);
+        }
+        assert!(matches!(
+            client.active_row_read_state,
+            ActiveRowReadState::Idle
+        ));
+        let spare = client.spare_row_pause.as_deref().unwrap();
+        assert_eq!(spare as *const RowPauseState, state, "row {index}");
+        assert!(spare.nbc_null_bitmap.is_none(), "row {index}");
+    }
+}
+
 #[tokio::test]
 async fn next_row_into_uses_buffered_dispatch() {
     let expected = [0x1234_5678_i32, -42_i32];
@@ -1335,4 +1402,358 @@ async fn advance_abandons_the_batch_when_a_tail_token_fails() {
     ));
     assert!(!client.command_is_busy());
     assert!(client.parked_token.is_none());
+}
+
+/// An int, an `nvarchar(max)` value as its PLP chunks, and an optional int.
+type PlpRow<'a> = (i32, &'a [&'a [u8]], Option<i32>);
+
+/// Frames a PLP value of known length as `chunks`.
+fn push_plp(payload: &mut Vec<u8>, chunks: &[&[u8]]) {
+    let total: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+    payload.extend_from_slice(&(total as u64).to_le_bytes());
+    for chunk in chunks {
+        payload.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        payload.extend_from_slice(chunk);
+    }
+    payload.extend_from_slice(&0_u32.to_le_bytes());
+}
+
+/// One ROW token per entry, the PLP value framed with its known length.
+fn plp_rows_payload(rows: &[PlpRow<'_>]) -> Vec<u8> {
+    let mut payload = vec![0xff];
+    for (lead, chunks, trail) in rows {
+        payload.push(TokenType::Row as u8);
+        payload.extend_from_slice(&lead.to_le_bytes());
+        push_plp(&mut payload, chunks);
+        if let Some(trail) = trail {
+            payload.extend_from_slice(&trail.to_le_bytes());
+        }
+    }
+    payload
+}
+
+async fn client_over_rows(payload: &[u8], metadata: Arc<ColMetadataToken>) -> TdsClient {
+    let mut packet =
+        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut transport = create_network_transport_with_data(&packet.append_bytes(payload).build());
+    assert_eq!(transport.read_byte().await.unwrap(), 0xff);
+    let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
+    client.current_metadata = Some(metadata);
+    client.current_result_set_has_been_read_till_end = false;
+    client
+}
+
+fn int_value(value: i32) -> CursorPoll<CursorColumn> {
+    CursorPoll::Ready(CursorColumn::Value {
+        value: ColumnValues::Int(value),
+        variant_base: None,
+    })
+}
+
+/// A PLP stream read to its end leaves nothing on the wire before the next
+/// column, so that column decodes from buffered bytes, and every row parks in
+/// the boxes the previous row's row and stream state used.
+#[tokio::test]
+async fn columns_after_a_finished_plp_stream_decode_without_async_io() {
+    let rows: [PlpRow<'_>; 3] = [
+        (1, &[b"o\0k\0"], Some(10)),
+        (2, &[b"h\0i\0"], Some(20)),
+        (3, &[b"y\0o\0"], Some(30)),
+    ];
+    let mut client = client_over_rows(
+        &plp_rows_payload(&rows),
+        mixed_lob_metadata_with_int_suffix(1, 1),
+    )
+    .await;
+    let (mut row_box, mut plp_box) = (None, None);
+    for (index, (lead, chunks, trail)) in rows.into_iter().enumerate() {
+        assert_eq!(
+            client.try_next_row_cursor().unwrap(),
+            CursorPoll::Ready(true),
+            "row {index}"
+        );
+        let ActiveRowReadState::RowPaused(state) = &client.active_row_read_state else {
+            panic!("row {index} was not parked");
+        };
+        let state: *const RowPauseState = &**state;
+        assert_eq!(*row_box.get_or_insert(state), state, "row {index}");
+        assert_eq!(client.try_read_row_column(0).unwrap(), int_value(lead));
+        assert!(matches!(
+            client.try_read_row_column(1).unwrap(),
+            CursorPoll::Ready(CursorColumn::PlpStreaming { .. })
+        ));
+        let ActiveRowReadState::PlpPaused(stream) = &client.active_row_read_state else {
+            panic!("row {index} did not open its stream");
+        };
+        let stream: *const PlpPauseState = &**stream;
+        assert_eq!(*plp_box.get_or_insert(stream), stream, "row {index}");
+        let mut out = [0_u8; 4];
+        let CursorPoll::Ready(chunk) = client.try_read_active_plp_chunk(&mut out).unwrap() else {
+            panic!("row {index}: the chunk was buffered");
+        };
+        assert!(chunk.reached_end);
+        assert_eq!(&out, chunks[0], "row {index}");
+
+        assert_eq!(
+            client.try_read_row_column(2).unwrap(),
+            int_value(trail.unwrap()),
+            "row {index}"
+        );
+        assert!(matches!(
+            client.active_row_read_state,
+            ActiveRowReadState::Idle
+        ));
+        assert_eq!(
+            client.spare_plp_pause.as_deref().map(|spare| spare as *const _),
+            Some(stream)
+        );
+    }
+}
+
+/// A row whose last column is a PLP value read to its end has nothing left to
+/// drain, so the next row is positioned from buffered bytes.
+#[tokio::test]
+async fn a_row_ending_in_a_finished_plp_stream_yields_to_the_next_row() {
+    let rows: [PlpRow<'_>; 2] =
+        [(1, &[b"a\0"], None), (2, &[b"b\0", b"c\0"], None)];
+    let mut client = client_over_rows(&plp_rows_payload(&rows), mixed_lob_metadata(1)).await;
+    let mut row_box = None;
+    for (index, (lead, chunks, _)) in rows.into_iter().enumerate() {
+        assert_eq!(
+            client.try_next_row_cursor().unwrap(),
+            CursorPoll::Ready(true),
+            "row {index}"
+        );
+        let ActiveRowReadState::RowPaused(state) = &client.active_row_read_state else {
+            panic!("row {index} was not parked");
+        };
+        let state: *const RowPauseState = &**state;
+        assert_eq!(*row_box.get_or_insert(state), state, "row {index}");
+        assert_eq!(client.try_read_row_column(0).unwrap(), int_value(lead));
+        assert!(matches!(
+            client.try_read_row_column(1).unwrap(),
+            CursorPoll::Ready(CursorColumn::PlpStreaming { .. })
+        ));
+        let mut text = Vec::new();
+        loop {
+            let mut out = [0_u8; 8];
+            let CursorPoll::Ready(chunk) = client.try_read_active_plp_chunk(&mut out).unwrap()
+            else {
+                panic!("row {index}: the value was buffered");
+            };
+            text.extend_from_slice(&out[..chunk.read]);
+            if chunk.reached_end {
+                break;
+            }
+        }
+        assert_eq!(text, chunks.concat(), "row {index}");
+    }
+    // Retired even though no further row is buffered: draining it reads nothing.
+    assert_eq!(client.try_next_row_cursor().unwrap(), CursorPoll::Pending);
+    assert!(matches!(
+        client.active_row_read_state,
+        ActiveRowReadState::Idle
+    ));
+}
+
+/// Until its stream reaches the end, a PLP column holds the cursor: the
+/// synchronous reads defer without touching it. After the end only the next
+/// column is read synchronously; anything else is left to the async path.
+#[tokio::test]
+async fn an_unfinished_plp_stream_keeps_synchronous_reads_pending() {
+    let rows: [PlpRow<'_>; 1] = [(7, &[b"o\0", b"k\0"], Some(70))];
+    let mut client = client_over_rows(
+        &plp_rows_payload(&rows),
+        mixed_lob_metadata_with_int_suffix(1, 1),
+    )
+    .await;
+    assert_eq!(client.try_next_row_cursor().unwrap(), CursorPoll::Ready(true));
+    assert_eq!(client.try_read_row_column(0).unwrap(), int_value(7));
+    assert!(matches!(
+        client.try_read_row_column(1).unwrap(),
+        CursorPoll::Ready(CursorColumn::PlpStreaming { .. })
+    ));
+    let mut out = [0_u8; 2];
+    let CursorPoll::Ready(chunk) = client.try_read_active_plp_chunk(&mut out).unwrap() else {
+        panic!("the first chunk was buffered");
+    };
+    assert!(!chunk.reached_end);
+
+    let mut writer = crate::datatypes::row_writer::DefaultRowWriter::new(1);
+    assert_eq!(
+        client.try_read_row_column_into(2, &mut writer).unwrap(),
+        CursorPoll::Pending
+    );
+    assert_eq!(client.try_next_row_cursor().unwrap(), CursorPoll::Pending);
+    assert_eq!(client.active_plp_total_read(), 2);
+
+    let CursorPoll::Ready(chunk) = client.try_read_active_plp_chunk(&mut out).unwrap() else {
+        panic!("the second chunk was buffered");
+    };
+    assert!(chunk.reached_end);
+    for target in [0, 1, 3] {
+        assert_eq!(
+            client.try_read_row_column_into(target, &mut writer).unwrap(),
+            CursorPoll::Pending,
+            "target {target}"
+        );
+    }
+    assert!(writer.take_row().is_empty());
+    assert!(matches!(
+        client.active_row_read_state,
+        ActiveRowReadState::PlpPaused(ref state)
+            if state.reached_end() && state.row_pause_state.next_column_index == 2
+    ));
+
+    assert_eq!(
+        client.try_read_row_column_into(2, &mut writer).unwrap(),
+        CursorPoll::Ready(ColumnRead::Written)
+    );
+    assert_eq!(writer.take_row(), vec![ColumnValues::Int(70)]);
+}
+
+/// A client positioned on column 1, an encrypted MAX column holding `value`
+/// (`None` for PLP_NULL), after reading column 0: an int, or a MAX value read
+/// to its end.
+async fn client_on_encrypted_plp(after_plp: bool, value: Option<&[u8]>) -> TdsClient {
+    use crate::datatypes::sqldatatypes::{TdsDataType, TypeInfo};
+    // Encrypted values travel as varbinary(max).
+    let secret = crate::query::metadata::ColumnMetadata {
+        user_type: 0,
+        flags: 0x0800,
+        type_info: TypeInfo::partial_len(TdsDataType::BigVarBinary, usize::from(u16::MAX), None)
+            .unwrap(),
+        data_type: TdsDataType::BigVarBinary,
+        column_name: "secret".to_string(),
+        multi_part_name: None,
+        crypto_metadata: Some(ae_crypto_metadata()),
+    };
+    let lead = if after_plp {
+        mixed_lob_metadata(0)
+    } else {
+        int_column_metadata(1)
+    };
+    let mut columns = lead.columns.clone();
+    columns.push(secret);
+    let metadata = Arc::new(ColMetadataToken {
+        column_count: 2,
+        columns,
+        cek_table: vec![],
+    });
+    let mut payload = vec![0xff, TokenType::Row as u8];
+    if after_plp {
+        push_plp(&mut payload, &[b"o\0k\0"]);
+    } else {
+        payload.extend_from_slice(&7_i32.to_le_bytes());
+    }
+    match value {
+        Some(ciphertext) => push_plp(&mut payload, &[ciphertext]),
+        None => payload.extend_from_slice(&[0xff; 8]),
+    }
+    let mut client = client_over_rows(&payload, metadata).await;
+    // A command reading encrypted columns without decrypting them.
+    client.current_command_ce_setting = ExecutionColumnEncryptionSetting::Disabled;
+    assert_eq!(client.try_next_row_cursor().unwrap(), CursorPoll::Pending);
+    assert!(client.next_row_cursor().await.unwrap());
+    if after_plp {
+        assert!(matches!(
+            client.try_read_row_column(0).unwrap(),
+            CursorPoll::Ready(CursorColumn::PlpStreaming { .. })
+        ));
+        let mut out = [0_u8; 4];
+        let CursorPoll::Ready(chunk) = client.try_read_active_plp_chunk(&mut out).unwrap() else {
+            panic!("the value was buffered");
+        };
+        assert!(chunk.reached_end);
+        assert_eq!(&out, b"o\0k\0");
+    } else {
+        assert_eq!(client.try_read_row_column(0).unwrap(), int_value(7));
+    }
+    client
+}
+
+/// An encrypted MAX value is never opened from buffered bytes, whether it
+/// follows an ordinary column or a MAX value read to its end. The async
+/// reader rejects streaming it rather than hand out its ciphertext. PLP_NULL
+/// is not encrypted, so a NULL is still read from buffered bytes.
+#[tokio::test]
+async fn encrypted_plp_values_are_left_to_the_async_reader() {
+    let mut out = [0_u8; 16];
+    for after_plp in [false, true] {
+        let mut client = client_on_encrypted_plp(after_plp, Some(&[0x01, 0xa5, 0x5a, 0xc3])).await;
+        assert_eq!(
+            client.try_read_row_column(1).unwrap(),
+            CursorPoll::Pending,
+            "after_plp {after_plp}"
+        );
+        assert_eq!(
+            client.try_read_row_plp_complete(1, &mut out).unwrap(),
+            CursorPoll::Pending,
+            "after_plp {after_plp}"
+        );
+        match client.read_row_column(1).await {
+            Err(crate::error::Error::UnimplementedFeature { feature, .. }) => {
+                assert_eq!(feature, "Always Encrypted paused PLP streaming");
+            }
+            other => panic!("after_plp {after_plp}: expected UnimplementedFeature, got {other:?}"),
+        }
+
+        let mut client = client_on_encrypted_plp(after_plp, None).await;
+        assert_eq!(
+            client.try_read_row_column(1).unwrap(),
+            CursorPoll::Ready(CursorColumn::Value {
+                value: ColumnValues::Null,
+                variant_base: None,
+            }),
+            "after_plp {after_plp}"
+        );
+        let mut client = client_on_encrypted_plp(after_plp, None).await;
+        assert_eq!(
+            client.try_read_row_plp_complete(1, &mut out).unwrap(),
+            CursorPoll::Ready(None),
+            "after_plp {after_plp}"
+        );
+    }
+}
+/// The async column read decodes into the caller's writer too, settling a
+/// PLP stream left unfinished, and keeps the stream's box.
+#[tokio::test]
+async fn read_row_column_into_settles_an_unfinished_stream() {
+    let rows: [PlpRow<'_>; 1] = [(7, &[b"o\0", b"k\0"], Some(70))];
+    let mut client = client_over_rows(
+        &plp_rows_payload(&rows),
+        mixed_lob_metadata_with_int_suffix(1, 1),
+    )
+    .await;
+    assert_eq!(client.try_next_row_cursor().unwrap(), CursorPoll::Ready(true));
+    assert!(matches!(
+        client.try_read_row_column(1).unwrap(),
+        CursorPoll::Pending
+    ));
+    let mut writer = crate::datatypes::row_writer::DefaultRowWriter::new(1);
+    assert!(matches!(
+        client.read_row_column_into(1, &mut writer).await.unwrap(),
+        ColumnRead::PlpStreaming { .. }
+    ));
+    let ActiveRowReadState::PlpPaused(stream) = &client.active_row_read_state else {
+        panic!("the stream was not opened");
+    };
+    let stream: *const PlpPauseState = &**stream;
+    let mut out = [0_u8; 2];
+    assert_eq!(client.read_active_plp_chunk(&mut out).await.unwrap().read, 2);
+    assert!(writer.take_row().is_empty());
+
+    assert_eq!(
+        client.read_row_column_into(2, &mut writer).await.unwrap(),
+        ColumnRead::Written
+    );
+    assert_eq!(writer.take_row(), vec![ColumnValues::Int(70)]);
+    assert!(matches!(
+        client.active_row_read_state,
+        ActiveRowReadState::Idle
+    ));
+    assert_eq!(
+        client.spare_plp_pause.as_deref().map(|spare| spare as *const _),
+        Some(stream)
+    );
 }

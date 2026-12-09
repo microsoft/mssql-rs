@@ -360,6 +360,102 @@ impl RowWriter for DiscardRowWriter {
     fn end_row(&mut self) {}
 }
 
+/// Captures the single value a pull-cursor column read decodes, for the owned
+/// `read_row_column` API.
+#[derive(Default)]
+pub(crate) struct ColumnCapture {
+    pub(crate) value: Option<ColumnValues>,
+    pub(crate) variant_base: Option<TdsDataType>,
+}
+
+impl ColumnCapture {
+    fn set(&mut self, value: ColumnValues) {
+        self.value = Some(value);
+    }
+}
+
+impl RowWriter for ColumnCapture {
+    fn write_null(&mut self, _col: usize) {
+        self.set(ColumnValues::Null);
+    }
+    fn write_variant_base_type(&mut self, _col: usize, base: TdsDataType) {
+        self.variant_base = Some(base);
+    }
+    fn write_bool(&mut self, _col: usize, val: bool) {
+        self.set(ColumnValues::Bit(val));
+    }
+    fn write_u8(&mut self, _col: usize, val: u8) {
+        self.set(ColumnValues::TinyInt(val));
+    }
+    fn write_i16(&mut self, _col: usize, val: i16) {
+        self.set(ColumnValues::SmallInt(val));
+    }
+    fn write_i32(&mut self, _col: usize, val: i32) {
+        self.set(ColumnValues::Int(val));
+    }
+    fn write_i64(&mut self, _col: usize, val: i64) {
+        self.set(ColumnValues::BigInt(val));
+    }
+    fn write_f32(&mut self, _col: usize, val: f32) {
+        self.set(ColumnValues::Real(val));
+    }
+    fn write_f64(&mut self, _col: usize, val: f64) {
+        self.set(ColumnValues::Float(val));
+    }
+    fn write_string(&mut self, _col: usize, bytes: Cow<'_, [u8]>, encoding_type: EncodingType) {
+        self.set(ColumnValues::String(SqlString::new(
+            bytes.into_owned(),
+            encoding_type,
+        )));
+    }
+    fn write_bytes(&mut self, _col: usize, bytes: Cow<'_, [u8]>) {
+        self.set(ColumnValues::Bytes(bytes.into_owned()));
+    }
+    fn write_decimal(&mut self, _col: usize, val: DecimalParts) {
+        self.set(ColumnValues::Decimal(val));
+    }
+    fn write_numeric(&mut self, _col: usize, val: DecimalParts) {
+        self.set(ColumnValues::Numeric(val));
+    }
+    fn write_date(&mut self, _col: usize, val: SqlDate) {
+        self.set(ColumnValues::Date(val));
+    }
+    fn write_time(&mut self, _col: usize, val: SqlTime) {
+        self.set(ColumnValues::Time(val));
+    }
+    fn write_datetime(&mut self, _col: usize, val: SqlDateTime) {
+        self.set(ColumnValues::DateTime(val));
+    }
+    fn write_smalldatetime(&mut self, _col: usize, val: SqlSmallDateTime) {
+        self.set(ColumnValues::SmallDateTime(val));
+    }
+    fn write_datetime2(&mut self, _col: usize, val: SqlDateTime2) {
+        self.set(ColumnValues::DateTime2(val));
+    }
+    fn write_datetimeoffset(&mut self, _col: usize, val: SqlDateTimeOffset) {
+        self.set(ColumnValues::DateTimeOffset(val));
+    }
+    fn write_money(&mut self, _col: usize, val: SqlMoney) {
+        self.set(ColumnValues::Money(val));
+    }
+    fn write_smallmoney(&mut self, _col: usize, val: SqlSmallMoney) {
+        self.set(ColumnValues::SmallMoney(val));
+    }
+    fn write_uuid(&mut self, _col: usize, val: Uuid) {
+        self.set(ColumnValues::Uuid(val));
+    }
+    fn write_xml(&mut self, _col: usize, val: SqlXml) {
+        self.set(ColumnValues::Xml(val));
+    }
+    fn write_json(&mut self, _col: usize, val: SqlJson) {
+        self.set(ColumnValues::Json(val));
+    }
+    fn write_vector(&mut self, _col: usize, val: SqlVector) {
+        self.set(ColumnValues::Vector(val));
+    }
+    fn end_row(&mut self) {}
+}
+
 /// Bridges a `ColumnValues` into a `RowWriter` call. Used as a fallback path
 /// when the decoder has already produced a `ColumnValues` (e.g. for rare types)
 /// and needs to forward it through a writer.

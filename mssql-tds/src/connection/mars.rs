@@ -13035,4 +13035,51 @@ mod tests {
             peer.abort();
         }
     }
+
+    /// `prepare_for_mars_cache` drops the prior query's column metadata while
+    /// preserving the `Box<RowPauseState>` allocation, shrinks oversized buffers
+    /// (> 16), and keeps small `count_map` capacity (<= 16).
+    #[tokio::test]
+    async fn prepare_for_mars_cache_releases_row_pause_metadata_and_caps_buffers() {
+        let (client_stream, _server_stream) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            mux,
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let handle = MarsHandle::new(Arc::clone(&mars));
+
+        let meta = Arc::new(crate::token::tokens::ColMetadataToken::default());
+        let weak_meta = Arc::downgrade(&meta);
+        let box_ptr = {
+            let mut lease = handle.try_acquire_session_now().unwrap().unwrap();
+            let ptr = lease.install_spare_row_pause_for_test(meta);
+            lease.push_dml_counts_for_test(32);
+            lease.insert_prepared_handles_for_test(32);
+            lease.insert_count_map_for_test();
+            assert!(lease.dml_counts_capacity_for_test() >= 32);
+            assert!(lease.prepared_handles_capacity_for_test() >= 32);
+            let (len, cap) = lease.count_map_stats_for_test();
+            assert_eq!(len, 1);
+            assert!(cap > 0 && cap <= 16);
+            lease.release();
+            ptr
+        };
+
+        assert!(
+            weak_meta.upgrade().is_none(),
+            "cached client must release prior query's ColMetadataToken"
+        );
+
+        let lease = handle.try_acquire_session_now().unwrap().unwrap();
+        assert_eq!(lease.spare_row_pause_ptr_for_test(), Some(box_ptr));
+        assert_eq!(lease.dml_counts_capacity_for_test(), 0);
+        assert_eq!(lease.prepared_handles_capacity_for_test(), 0);
+        let (len, cap) = lease.count_map_stats_for_test();
+        assert_eq!(len, 0);
+        assert!(cap > 0, "small count_map allocation should be retained");
+        lease.release();
+    }
 }

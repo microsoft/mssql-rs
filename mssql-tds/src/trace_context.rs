@@ -18,6 +18,7 @@ pub fn enable() {
     ENABLED.store(true, Ordering::Relaxed);
 }
 
+#[inline]
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }

@@ -311,6 +311,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   `default-features = false` restores native-tls throughout. Handshake failures
   surface as `Error::TlsHandshakeError` on every engine.
 
+- `mssql-tds`: `TdsClient::try_read_row_column_into` and
+  `TdsClient::read_row_column_into` read a pull-cursor column into the
+  caller's `RowWriter` and report a `ColumnRead`, so a caller that keeps its
+  own storage does not materialize each value.
+
+- `mssql-tds`: `ResolvedDecoder::restart_without_bom_handling` starts a new
+  stream in an existing decoder, keeping its `encoding_rs` allocation.
+
 - Initial public release of the mssql-rs workspace.
 
 ### Changed
@@ -421,6 +429,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   from for the life of the process; a rotated secret creates a new cache entry
   rather than replacing the old one.
 
+- `mssql-tds`: the row cursor parks each row it positions, through
+  `next_row_cursor`, `try_next_row_cursor` or a peek past the current row, in
+  the allocation the previous row finished with, so reading rows one at a
+  time no longer allocates per row.
+
+- `mssql-tds`: once a PLP value has been read to its end, the row's next
+  column, or the next row when the value was the row's last column, is read
+  from buffered bytes instead of through the async path, and a paused PLP
+  column reuses the previous one's allocation, so reading such rows one
+  column at a time no longer allocates per row.
+
 - `mssql-odbc`: on a MARS connection, each `SQLFetch` and `SQLGetData` call
   finds its statement's session with one lookup and without SipHash, which
   removed the per-call cost MARS added to single-row fetches and
@@ -437,6 +456,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   federated-auth flows.
 
 ### Fixed
+
+- `mssql-tds`: `try_read_row_column` and `try_read_row_plp_complete` no longer
+  open a non-NULL Always Encrypted `MAX` value from buffered bytes, which
+  returned its ciphertext. They now leave it to `read_row_column`, which
+  reports that streaming encrypted `MAX` values is not supported.
 
 - `mssql-tds`: a piggybacked prepexec orphan is now retained when cancellation,
   a timeout, or a serialization failure prevents any send, so its release can

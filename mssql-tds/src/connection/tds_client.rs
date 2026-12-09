@@ -397,6 +397,27 @@ pub enum CursorColumn {
     RowEnded,
 }
 
+/// Outcome of [`TdsClient::read_row_column_into`]: [`CursorColumn`] with the
+/// value delivered to the caller's [`RowWriter`] instead of returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnRead {
+    /// The value (or NULL) of `target` was written to the writer under its
+    /// column index, preceded by [`RowWriter::write_variant_base_type`] for a
+    /// `sql_variant` column.
+    Written,
+    /// `target` is a PLP column; nothing was written. Its bytes are streamed
+    /// via [`TdsClient::read_active_plp_chunk`], as for
+    /// [`CursorColumn::PlpStreaming`].
+    PlpStreaming {
+        /// Collation for the whole stream; `None` for binary PLP types.
+        collation: Option<SqlCollation>,
+    },
+    /// As [`CursorColumn::AlreadyConsumed`].
+    AlreadyConsumed,
+    /// As [`CursorColumn::RowEnded`].
+    RowEnded,
+}
+
 /// Result of a non-blocking pull-cursor attempt on concrete [`TdsClient`].
 ///
 /// This polling surface is not part of [`ResultSet`]; synchronous bindings use
@@ -1113,6 +1134,15 @@ pub struct TdsClient {
     // Active PLP stream state when row decoding paused at a PLP target column.
     active_row_read_state: ActiveRowReadState,
 
+    /// The box of the last row the cursor finished, kept for the next row it
+    /// parks: a row-wise fetch parks every row, and a fresh box per row costs
+    /// an allocation and a free each time.
+    spare_row_pause: Option<Box<RowPauseState>>,
+
+    /// The same for a row paused at a PLP column, whose state is boxed apart
+    /// from the row's.
+    spare_plp_pause: Option<Box<PlpPauseState>>,
+
     /// Set by [`peek_past_current_row`](Self::peek_past_current_row) when it
     /// finds another row: that row is fully positioned (its header has been
     /// read) but not yet exposed to a caller, so the *next*
@@ -1420,6 +1450,8 @@ impl TdsClient {
             discarding_response: false,
             empty_metadata: Vec::new(),
             active_row_read_state: ActiveRowReadState::Idle,
+            spare_row_pause: None,
+            spare_plp_pause: None,
             row_already_positioned: false,
             parked_token: None,
             #[cfg(test)]
@@ -1472,6 +1504,7 @@ impl TdsClient {
     }
 
     /// Returns `true` when MARS (`[MC-SMP]`) was negotiated and activated on this connection.
+    #[inline]
     pub fn is_mars_enabled(&self) -> bool {
         self.mars.is_some()
     }
@@ -2111,6 +2144,8 @@ impl TdsClient {
                 m.clear();
             }
         }
+        static EMPTY_METADATA: std::sync::OnceLock<Arc<ColMetadataToken>> =
+            std::sync::OnceLock::new();
 
         // Exhaustive destructuring ensures any field added to `TdsClient` must
         // be explicitly reset or justified for reuse.
@@ -2162,6 +2197,8 @@ impl TdsClient {
             discarding_response,
             empty_metadata,
             active_row_read_state,
+            spare_row_pause,
+            spare_plp_pause,
             row_already_positioned,
             parked_token,
             #[cfg(test)]
@@ -2221,6 +2258,19 @@ impl TdsClient {
         *discarding_response = false;
         debug_assert!(empty_metadata.is_empty());
         *active_row_read_state = ActiveRowReadState::Idle;
+        // Retain the `Box<RowPauseState>` allocation while releasing the prior
+        // query's column metadata and any CEK table it referenced.
+        if let Some(spare) = spare_row_pause.as_mut() {
+            let empty =
+                Arc::clone(EMPTY_METADATA.get_or_init(|| Arc::new(ColMetadataToken::default())));
+            **spare = RowPauseState {
+                next_column_index: 0,
+                metadata: empty,
+                nbc_null_bitmap: None,
+                decryptor: None,
+            };
+        }
+        *spare_plp_pause = None;
         *row_already_positioned = false;
         *parked_token = None;
         #[cfg(test)]
@@ -2345,6 +2395,62 @@ impl TdsClient {
     #[cfg(test)]
     pub(crate) fn trigger_reset_ack_for_test(&mut self) {
         self.on_reset_connection_ack();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_spare_row_pause_for_test(
+        &mut self,
+        metadata: Arc<ColMetadataToken>,
+    ) -> *const RowPauseState {
+        let boxed = Box::new(RowPauseState {
+            next_column_index: 1,
+            metadata,
+            nbc_null_bitmap: None,
+            decryptor: None,
+        });
+        let ptr = std::ptr::from_ref(boxed.as_ref());
+        self.spare_row_pause = Some(boxed);
+        ptr
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spare_row_pause_ptr_for_test(&self) -> Option<*const RowPauseState> {
+        self.spare_row_pause
+            .as_deref()
+            .map(std::ptr::from_ref::<RowPauseState>)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_dml_counts_for_test(&mut self, count: usize) {
+        self.dml_result_counts.extend(0..count as i64);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dml_counts_capacity_for_test(&self) -> usize {
+        self.dml_result_counts.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_count_map_for_test(&mut self) {
+        self.count_map.insert(CurrentCommand::Select, 1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_map_stats_for_test(&self) -> (usize, usize) {
+        (self.count_map.len(), self.count_map.capacity())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_prepared_handles_for_test(&mut self, count: usize) {
+        for i in 1..=count as u64 {
+            self.prepared_handles
+                .insert(StatementId::from_raw(i), i as i32);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepared_handles_capacity_for_test(&self) -> usize {
+        self.prepared_handles.capacity()
     }
 
     pub(crate) fn mars_lease_is_generation_current(&self) -> bool {
@@ -3365,6 +3471,7 @@ impl TdsClient {
     /// Data Classification version the server enabled at login, or `None` when
     /// it was not requested or the server declined it. Result sets carry
     /// classification only when this is `Some`.
+    #[inline]
     pub fn negotiated_data_classification_version(&self) -> Option<DataClassificationVersion> {
         if let Some(mars) = &self.mars {
             mars.with_negotiated(|ns| ns.session_settings.data_classification_version())
