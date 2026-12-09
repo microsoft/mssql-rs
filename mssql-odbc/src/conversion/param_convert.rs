@@ -428,8 +428,7 @@ unsafe fn bound_param_to_value_encoded(
             SqlType::Json(Some(SqlJson::new(bytes)))
         }
         (text @ (AppValue::NarrowText(_) | AppValue::WideText(_)), SqlFamily::Json) => {
-            let text = json_input_text(text, encoding, false)?;
-            SqlType::Json(Some(SqlJson::new(text.bytes)))
+            SqlType::Json(Some(SqlJson::new(json_input_text(text, encoding)?)))
         }
         (AppValue::Integer(v), SqlFamily::Integer) => convert_integer_sql(param.sql_type, v)?,
         (AppValue::NarrowText(bytes), SqlFamily::Character) => {
@@ -1320,21 +1319,9 @@ fn sql_family(sql_type: SqlSmallInt) -> Option<SqlFamily> {
 }
 
 /// Native JSON text conversion. Syntax validation belongs to SQL Server.
-pub(crate) fn json_input_text(
-    value: AppValue,
-    encoding: ClientEncoding,
-    wide: bool,
-) -> Result<SqlString, ParamBuildError> {
+fn json_input_text(value: AppValue, encoding: ClientEncoding) -> Result<Vec<u8>, ParamBuildError> {
     let text = match value {
-        AppValue::WideText(bytes) => {
-            if !bytes.len().is_multiple_of(2) {
-                return Err(ParamBuildError::InvalidBufferLength);
-            }
-            if wide {
-                return Ok(SqlString::new(bytes, EncodingType::Utf16));
-            }
-            decode_utf16le(&bytes)
-        }
+        AppValue::WideText(bytes) => decode_utf16le(&bytes),
         AppValue::NarrowText(bytes) => {
             if encoding
                 .prefix_len(&bytes, bytes.len())
@@ -1343,31 +1330,14 @@ pub(crate) fn json_input_text(
             {
                 return Err(ParamBuildError::Value(ConvError::InvalidCharacterValue));
             }
-            let text = encoding.decode(&bytes).map_err(ParamBuildError::Value)?;
-            if !wide && encoding.is_utf8() {
-                return Ok(SqlString::new(bytes, EncodingType::Utf8));
-            }
-            text.into_owned()
-        }
-        AppValue::Binary(bytes) => {
-            let text = ClientEncoding::UTF8
+            encoding
                 .decode(&bytes)
-                .map_err(ParamBuildError::Value)?;
-            if !wide {
-                return Ok(SqlString::new(bytes, EncodingType::Utf8));
-            }
-            text.into_owned()
+                .map_err(ParamBuildError::Value)?
+                .into_owned()
         }
         _ => return Err(ParamBuildError::ConversionNotImplemented),
     };
-    Ok(if wide {
-        SqlString::new(
-            text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
-            EncodingType::Utf16,
-        )
-    } else {
-        SqlString::new(text.into_bytes(), EncodingType::Utf8)
-    })
+    Ok(text.into_bytes())
 }
 
 /// Application text in the encoding its C type dictates.
