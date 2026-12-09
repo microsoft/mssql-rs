@@ -491,6 +491,40 @@ pub async fn run_smp_connection<S, F, Fut>(
     details: &mut SmpConnectionDetails,
     tx_headers: &mut Vec<(u64, u32)>,
     tm_requests: &mut Vec<(u16, Option<u8>)>,
+    on_update: F,
+) -> Result<(), ProtocolError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    F: FnMut(&SmpConnectionDetails, &[(u64, u32)], &[(u16, Option<u8>)]) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let result = serve_smp_connection(
+        socket,
+        query_registry,
+        config,
+        details,
+        tx_headers,
+        tm_requests,
+        on_update,
+    )
+    .await;
+    // Every protocol error is a client's violation and closes the connection,
+    // so recording them here keeps `protocol_violations` complete.
+    if let Err(ProtocolError::Protocol(message)) = &result {
+        warn!("Mock SMP: {message}");
+        details.protocol_violations.push(message.clone());
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_smp_connection<S, F, Fut>(
+    socket: S,
+    query_registry: Arc<Mutex<QueryRegistry>>,
+    config: SmpMockConfig,
+    details: &mut SmpConnectionDetails,
+    tx_headers: &mut Vec<(u64, u32)>,
+    tm_requests: &mut Vec<(u16, Option<u8>)>,
     mut on_update: F,
 ) -> Result<(), ProtocolError>
 where
@@ -589,13 +623,10 @@ where
                             // spec-ambiguities.md, MC-SMP 3.3.2.2.
                             let sid = u32::from(header.sid);
                             if sid > next_new_sid {
-                                return Err(record_violation(
-                                    details,
-                                    format!(
-                                        "SMP SYN for SID {sid} skips ahead of the next new SID \
-                                         {next_new_sid}"
-                                    ),
-                                ));
+                                return Err(ProtocolError::Protocol(format!(
+                                    "SMP SYN for SID {sid} skips ahead of the next new SID \
+                                     {next_new_sid}"
+                                )));
                             }
                             if sid == next_new_sid {
                                 next_new_sid += 1;
@@ -689,13 +720,10 @@ where
                             // MC-SMP 3.1.5.2: a sender stays within the last WNDW the
                             // receiver advertised, not the receiver's current high water.
                             if !seq_le(header.seqnum, session.last_high_water_for_recv) {
-                                return Err(record_violation(
-                                    details,
-                                    format!(
-                                        "SMP DATA beyond the advertised window on SID {}: SEQNUM {}, WNDW {}",
-                                        header.sid, header.seqnum, session.last_high_water_for_recv
-                                    ),
-                                ));
+                                return Err(ProtocolError::Protocol(format!(
+                                    "SMP DATA beyond the advertised window on SID {}: SEQNUM {}, WNDW {}",
+                                    header.sid, header.seqnum, session.last_high_water_for_recv
+                                )));
                             }
                             if !seq_ge(header.wndw, session.high_water_for_send) {
                                 return Err(ProtocolError::Protocol(format!(
@@ -836,13 +864,6 @@ async fn flush_all_outbound<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Records a client protocol violation and returns the error that closes the connection.
-fn record_violation(details: &mut SmpConnectionDetails, message: String) -> ProtocolError {
-    warn!("Mock SMP: {message}");
-    details.protocol_violations.push(message.clone());
-    ProtocolError::Protocol(message)
-}
-
 async fn write_smp_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     header: SmpHeader,
@@ -874,10 +895,10 @@ async fn process_session_tds_packets(
         let header = match PacketHeader::parse(&mut &session.tds_buffer[..]) {
             Ok(h) => h,
             Err(err) => {
-                return Err(record_violation(
-                    details,
-                    format!("Unsupported TDS packet on SID {}: {err}", session.sid),
-                ));
+                return Err(ProtocolError::Protocol(format!(
+                    "Unsupported TDS packet on SID {}: {err}",
+                    session.sid
+                )));
             }
         };
         let length = usize::from(header.length);
@@ -917,7 +938,7 @@ async fn process_session_tds_packets(
                     session.sid, session.pending_batch[0]
                 )
             };
-            return Err(record_violation(details, message));
+            return Err(ProtocolError::Protocol(message));
         }
 
         if first_of_message
@@ -1171,10 +1192,9 @@ async fn process_session_tds_packets(
                 );
             }
             other => {
-                return Err(record_violation(
-                    details,
-                    format!("Unexpected {other:?} packet on SMP SID {sid} after login"),
-                ));
+                return Err(ProtocolError::Protocol(format!(
+                    "Unexpected {other:?} packet on SMP SID {sid} after login"
+                )));
             }
         }
     }
@@ -1634,6 +1654,66 @@ mod tests {
         .await;
         let violation = single_violation(client_io, server_task).await;
         assert!(violation.contains("length 4"), "{violation}");
+    }
+
+    /// Every SMP protocol error closes the connection as a recorded violation,
+    /// so an empty `protocol_violations` means the client kept the protocol.
+    #[tokio::test]
+    async fn every_smp_protocol_error_is_recorded_as_a_violation() {
+        let syn = frame_bytes(SmpHeader::syn(0, 4), &[]);
+        let mut bad_smid = syn.clone();
+        bad_smid[0] = 0x54;
+        let mut bad_flags = syn.clone();
+        bad_flags[1] = 0x10;
+        let mut long_syn = syn.clone();
+        long_syn[4] = 20;
+        let batch = build_sql_batch_packet("SELECT 1");
+        let data = |sid, seqnum, wndw| {
+            frame_bytes(SmpHeader::data(sid, batch.len(), seqnum, wndw), &batch)
+        };
+        let cases = [
+            ("Invalid SMP SMID", vec![bad_smid]),
+            ("Invalid SMP control flags", vec![bad_flags]),
+            ("Invalid SMP Syn length", vec![long_syn]),
+            ("Duplicate SMP SYN", vec![syn.clone(), syn.clone()]),
+            (
+                "SMP ACK for unknown SID",
+                vec![frame_bytes(SmpHeader::ack(1, 0, 4), &[])],
+            ),
+            (
+                "SMP ACK SEQNUM mismatch",
+                vec![syn.clone(), frame_bytes(SmpHeader::ack(0, 5, 4), &[])],
+            ),
+            (
+                "SMP ACK WNDW regressed",
+                vec![syn.clone(), frame_bytes(SmpHeader::ack(0, 0, 3), &[])],
+            ),
+            (
+                "SMP FIN for unknown SID",
+                vec![frame_bytes(SmpHeader::fin(1, 0, 4), &[])],
+            ),
+            ("SMP DATA for unknown SID", vec![data(1, 1, 4)]),
+            ("SMP DATA SEQNUM error", vec![syn.clone(), data(0, 2, 4)]),
+            ("SMP DATA WNDW regressed", vec![syn.clone(), data(0, 1, 3)]),
+        ];
+        let mut unrecorded = Vec::new();
+        for (expected, frames) in cases {
+            let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+            client_io.write_all(&frames.concat()).await.unwrap();
+            let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("mock closed the connection")
+                .unwrap();
+            drop(client_io);
+            assert!(
+                matches!(&result, Err(ProtocolError::Protocol(message)) if message.contains(expected)),
+                "{expected}: {result:?}"
+            );
+            if !matches!(&details.protocol_violations[..], [only] if only.contains(expected)) {
+                unrecorded.push(format!("{expected}: {:?}", details.protocol_violations));
+            }
+        }
+        assert!(unrecorded.is_empty(), "{unrecorded:#?}");
     }
 
     #[tokio::test]
