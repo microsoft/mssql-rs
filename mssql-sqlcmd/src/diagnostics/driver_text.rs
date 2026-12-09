@@ -309,7 +309,7 @@ fn text(
             pipe_text("Shared Memory Provider: ", record)
         }
         ("os", _) if protocol.is_none_or(Protocol::uses_tcp) => tcp_code(record, windows).map(tcp),
-        ("tls", _) => tls_text(&record.message.render("en-US"), windows)
+        ("tls", _) => tls_text(record.library_text.as_deref()?, windows)
             .map(|t| driver(format!("SSL Provider: {t}"))),
         _ => None,
     }
@@ -563,7 +563,10 @@ mod tests {
     use super::*;
 
     fn record(source: &'static str, check: CheckId, message: &str) -> ErrorRecord {
-        ErrorRecord::new(source, check, message)
+        let mut record = ErrorRecord::new(source, check, message);
+        // A TLS record's driver wording is read from the library's text.
+        record.library_text = (source == "tls").then(|| message.to_string());
+        record
     }
 
     fn os(check: CheckId, code: &str, os_error: Option<i32>, message: &str) -> ErrorRecord {

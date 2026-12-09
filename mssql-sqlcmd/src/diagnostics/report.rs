@@ -1608,7 +1608,10 @@ pub fn text_in(report: &Report, locale: &str) -> String {
                     &[("number", &os)],
                 ));
             }
-            if let Some(code) = &error.code {
+            // A TLS record's code is the status its reason line already names.
+            if let Some(code) = &error.code
+                && error.source != "tls"
+            {
                 ids.push(code.clone());
             }
             // A security package's status, as its documentation writes it.
@@ -1625,11 +1628,9 @@ pub fn text_in(report: &Report, locale: &str) -> String {
                     ids.join(&tr(locale, "diagnose.list.semicolon_separator", &[]))
                 )
             };
-            // The client library's own text is for the JSON report: the text
-            // report has plain words, and the operating system's without
-            // Rust's wrappers.
-            let shown = error.plain.as_ref().unwrap_or(&error.message);
-            let shown = super::plain::strip_rust_wrappers(&render(shown, locale, &mut r));
+            // The text report has plain words, and the operating system's
+            // without Rust's wrappers.
+            let shown = super::plain::strip_rust_wrappers(&render(&error.message, locale, &mut r));
             format!("  {}{ids}: {}", error.source, shown.trim_end())
         };
         if !lines.contains(&line) {

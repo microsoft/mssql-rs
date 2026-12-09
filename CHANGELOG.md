@@ -21,9 +21,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   names). The Client line no longer names the driver, and neither does any
   JSON key (the `driver` field of the connection attempt is removed). No
   period is added after a URL a message ends with. The JSON keeps
-  `tlsFailure` and the phases, and the client library's text in the error
-  records for tools; `errors[].message` of an operating system error no
-  longer carries Rust's wrappers or its closing period.
+  `tlsFailure` and the phases; `errors[].message` of an operating system
+  error no longer carries Rust's wrappers or its closing period.
+
+- `mssql-sqlcmd`: sqlcmd diagnose's JSON report no longer carries the client
+  library's text. The `errors[].message` of a record of diagnose's own checks
+  (`tls`, `client`, `sspi` and `gssapi`, including the ones kept `superseded`)
+  is the plain wording the text report uses, for example "the server's
+  certificate chain was issued by an authority that is not trusted
+  (SEC_E_UNTRUSTED_ROOT)" instead of "TLS handshake failed for '127.0.0.1':
+  InitializeSecurityContextW failed: SEC_E_UNTRUSTED_ROOT
+  (status=0x80090325)", and a `tls` record's `code` is now the platform's
+  symbolic status (`SEC_E_UNTRUSTED_ROOT`) when the client gives one. A phase
+  of a transport sqlcmd moved past is worded the same way. Keys, values,
+  `superseded`, `fromMessageText` and `contractVersion` (`1.0`) are unchanged;
+  the driver's, SQL Server's and the operating system's own messages stay as
+  they are, and the text report is unchanged.
 
 - `mssql-sqlcmd`: in sqlcmd diagnose's text report, the Connection attempt row
   shows the phases of diagnose's own evidence login as an ordinary row does,

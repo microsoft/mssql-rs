@@ -2,15 +2,16 @@
 //!
 //! The client library's errors (`mssql_tds::error::Error`) are written for
 //! programmers: they name platform functions, hex statuses and Rust types.
-//! The text report says what happened in plain words instead, from the typed
+//! The reports say what happened in plain words instead, from the typed
 //! error and, for a TLS failure, from the stable symbolic status the library
 //! text carries (`SEC_E_UNTRUSTED_ROOT`). The library's own text is never
-//! echoed into the text report; the JSON report keeps it in its error records,
-//! where tools read it.
+//! echoed into either report: the JSON report's error records carry the same
+//! plain words, with the symbolic status in their `code`.
 
 use mssql_tds::error::Error;
 use mssql_tds::security::SecurityError;
 
+use super::stages::Stage;
 use super::{LocalizedArg, LocalizedText, kerberos};
 
 /// The words of the operating system's own error, without the wrappers Rust
@@ -114,7 +115,13 @@ impl TlsReason {
             Error::InvalidCertificateFormat { .. } => return Some(Self::CertificateFileInvalid),
             _ => {}
         }
-        match super::tls_category(error)? {
+        Self::of_text(&error.to_string())
+    }
+
+    /// The reason read from the library's text, for a failure only its text
+    /// is known of (a handshake phase the client recorded).
+    fn of_text(text: &str) -> Option<Self> {
+        match super::tls_category_of_text(text)? {
             "expired" => Some(Self::OutsideValidity),
             "trustChain" => Some(Self::UntrustedChain),
             "hostnameMismatch" => Some(Self::NameMismatch),
@@ -211,8 +218,13 @@ pub(super) fn tls_row_phrase(category: &str) -> Option<LocalizedText> {
 /// names it: the reason, with the symbolic status in parentheses when the
 /// library's text carries one; without a reason, the plain statement.
 pub(super) fn tls_error_text(error: &Error) -> LocalizedText {
-    let status = symbolic_status(&error.to_string());
-    match (TlsReason::of(error), status) {
+    tls_words(TlsReason::of(error), symbolic_status(&error.to_string()))
+}
+
+/// What a failed TLS handshake says: the `reason`, with the symbolic `status`
+/// in parentheses when there is one.
+fn tls_words(reason: Option<TlsReason>, status: Option<String>) -> LocalizedText {
+    match (reason, status) {
         (Some(reason), Some(status)) => {
             let reason = reason.text();
             LocalizedText::new_with_args(
@@ -370,12 +382,27 @@ pub(super) fn error_text(error: &Error) -> LocalizedText {
     }
 }
 
-/// Text from the client library or the platform that must not reach the text
+/// A failed connection phase in plain words, from the text the client
+/// recorded for it (no typed error is known): a handshake's reason, the
+/// operating system's words without Rust's wrappers, or the phase's name when
+/// the text names the library's internals.
+pub(super) fn phase_words(stage: Stage, text: &str) -> LocalizedText {
+    if stage == Stage::Tls {
+        return tls_words(TlsReason::of_text(text), symbolic_status(text));
+    }
+    let words = os_text(text);
+    if leaks(&words).is_empty() {
+        LocalizedText::literal(words)
+    } else {
+        LocalizedText::new(stage.title_id(), stage.title_english(), vec![])
+    }
+}
+
+/// Text from the client library or the platform that must not reach a
 /// report.
-#[cfg(test)]
 const INTERNALS: [&str; 11] = [
     "InitializeSecurityContext",
-    "AcquireCredentialsHandle",
+    "AcquireCredentials",
     "QueryContextAttributes",
     "gss_",
     "status=0x",
@@ -389,7 +416,6 @@ const INTERNALS: [&str; 11] = [
 
 /// What of the library's internals `text` shows: function names such as
 /// `FooW failed`, hex statuses, Rust wrappers and type names.
-#[cfg(test)]
 pub(super) fn leaks(text: &str) -> Vec<String> {
     let mut found: Vec<String> = INTERNALS
         .iter()
@@ -432,6 +458,31 @@ mod tests {
         ] {
             assert_eq!(strip_rust_wrappers(raw), expected, "{raw}");
         }
+    }
+
+    /// A phase the client recorded with the library's text only is worded
+    /// plainly, never with the platform's function names or hex statuses.
+    #[test]
+    fn a_failed_phase_is_in_plain_words() {
+        let raw = "TLS handshake failed for '127.0.0.1': InitializeSecurityContextW failed: \
+                   SEC_E_UNTRUSTED_ROOT (status=0x80090325)";
+        let words = phase_words(Stage::Tls, raw);
+        assert_eq!(
+            words.render("en-US"),
+            "the server's certificate chain was issued by an authority that is not trusted \
+             (SEC_E_UNTRUSTED_ROOT)"
+        );
+        assert_eq!(
+            phase_words(Stage::Tls, "something odd inside Some(x)").render("en-US"),
+            "the TLS handshake failed"
+        );
+        assert_eq!(
+            phase_words(Stage::Login, "IO error: refused (os error 10061)").render("en-US"),
+            "refused"
+        );
+        let login = phase_words(Stage::Login, "Err(InitializeSecurityContextW failed)");
+        assert_eq!(login.render("en-US"), Stage::Login.title_english());
+        assert!(!login.is_literal());
     }
 
     #[test]

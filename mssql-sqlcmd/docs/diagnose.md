@@ -214,10 +214,12 @@ system's own message is shown without Rust's `IO error:` and `(os error N)`
 wrappers (the number is in the record's `osError` and the Errors line's
 `system error`); no platform function name, hex status or type name reaches
 the text report. The JSON report keeps `tlsFailure` and its `phases` as they
-are and, in `errors[].message`, the client library's own text for failures
-that are not the operating system's or the server's, for tools to read;
-`findings[].text` has the plain wording. A period is never added after a URL
-a message ends with.
+are, and its `errors[].message` has the same plain wording for the records of
+diagnose's own checks (`tls`, `client`, `sspi`, `gssapi`, `superseded` ones
+included), with the platform's symbolic status of a TLS failure, when the
+library gives one, in the record's `code` (`SEC_E_UNTRUSTED_ROOT`); no string
+anywhere in the JSON carries the library's text. A period is never added after
+a URL a message ends with.
 
 Both limitations are stated once the checks they concern are asked for (the
 connection attempt, or with strict encryption the network checks), in the
@@ -537,10 +539,11 @@ Both reports follow sqlcmd's locale (see [localization](localization.md)). In
 JSON only sqlcmd's own prose is translated: `sharingWarning`,
 `exitCategory.meaning`, `checks[].detail`, `findings[].text`, `limitations`, `reviewBeforeSharing`,
 `specialistDomain.note`, `client.osVersion`'s wording and sqlcmd's own
-`errors[].message`. Keys, ids, names, codes, statuses, exit codes and
+`errors[].message` (which includes the plain wording of diagnose's own TLS,
+client and security errors). Keys, ids, names, codes, statuses, exit codes and
 `contractVersion` are the same in every locale, as are texts sqlcmd does not
-own: SQL Server's, the operating system's and `mssql-tds`'s messages as
-received, and the driver's wording in `errors[].text`.
+own: SQL Server's and the operating system's messages as received, and the
+driver's wording in `errors[].text`.
 
 FR-097 observations are separate from required checks. After an observed
 session transport loss, `outOfScopeObservations` identifies recurrence/source
