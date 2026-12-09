@@ -283,9 +283,13 @@ fn phase_status(phase: &Step, failed_phase: Option<&str>) -> &'static str {
     }
 }
 
-fn phases_text(phases: &[Step], failed_phase: Option<&str>, locale: &str) -> String {
+fn phases_text<'a>(
+    phases: impl IntoIterator<Item = &'a Step>,
+    failed_phase: Option<&str>,
+    locale: &str,
+) -> String {
     phases
-        .iter()
+        .into_iter()
         .map(|p| {
             let stage = p.stage.detail_title_in(locale);
             let duration = ms_text(p.duration_ms, locale);
@@ -931,27 +935,28 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
             // Each detail is a message of its own, joined with the locale's
             // separator, so none depends on another one leading it.
             let mut parts = Vec::new();
-            let phases = phases_text(&check.subphases, check.field("failedPhase"), locale);
+            let all_phases = || phases_text(&check.subphases, check.field("failedPhase"), locale);
             // When diagnose's own attempt, made for evidence after sqlcmd's
             // own connection failed, gave the phases, they read as an
             // ordinary row's, whatever its outcome (the Limitations say whose
             // they are). A connected one shows its pre-login and TLS times
             // as a connected driver's; its login time is in the JSON.
             let phases = if check.field("diagnosticClient") == Some("connected") {
-                let handshake: Vec<Step> = check
-                    .subphases
-                    .iter()
-                    .filter(|s| matches!(s.stage, Stage::Prelogin | Stage::Tls))
-                    .cloned()
-                    .collect();
-                let handshake = phases_text(&handshake, None, locale);
+                let handshake = phases_text(
+                    check
+                        .subphases
+                        .iter()
+                        .filter(|s| matches!(s.stage, Stage::Prelogin | Stage::Tls)),
+                    None,
+                    locale,
+                );
                 if handshake.is_empty() {
-                    phases
+                    all_phases()
                 } else {
                     handshake
                 }
             } else {
-                phases
+                all_phases()
             };
             if !phases.is_empty() {
                 parts.push(phases);

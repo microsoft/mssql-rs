@@ -990,11 +990,10 @@ const MODELED_METHOD_NAMES: [&str; 3] = [
     "ActiveDirectoryIntegrated",
 ];
 
-/// Whether `name` is a method from outside the modeled ones, as
-/// [`MSSQL_SQLCMD_AUTH_OTHER`] requires: its trimmed name is none of
-/// [`MODELED_METHOD_NAMES`], whatever the case.
+/// Whether `name`, already trimmed, is a method from outside the modeled ones,
+/// as [`MSSQL_SQLCMD_AUTH_OTHER`] requires: none of [`MODELED_METHOD_NAMES`],
+/// whatever the case.
 fn is_unmodeled_method_name(name: &str) -> bool {
-    let name = name.trim();
     !MODELED_METHOD_NAMES
         .iter()
         .any(|modeled| name.eq_ignore_ascii_case(modeled))
@@ -1260,7 +1259,9 @@ pub unsafe extern "C" fn mssql_sqlcmd_diagnostics_run(
         return MSSQL_SQLCMD_INVALID_ARGUMENT;
     };
     // SAFETY: the text follows the caller's guarantees.
-    let authentication_name = unsafe { read_optional_text(request.authentication_name) };
+    let authentication_name = unsafe { read_optional_text(request.authentication_name) }
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
     if authentication == AuthKind::Other
         && !authentication_name
             .as_deref()
@@ -1268,6 +1269,8 @@ pub unsafe extern "C" fn mssql_sqlcmd_diagnostics_run(
     {
         return MSSQL_SQLCMD_INVALID_ARGUMENT;
     }
+    // Only the other kind has a name; it is ignored for the rest.
+    let authentication_name = authentication_name.filter(|_| authentication == AuthKind::Other);
     let valid = matches!(
         request.encrypt,
         MSSQL_SQLCMD_ENCRYPT_OPTIONAL
@@ -3425,6 +3428,18 @@ mod tests {
             assert_eq!(status, MSSQL_SQLCMD_OK, "{name}: {rendered}");
             assert!(rendered.contains(name), "{name}: {rendered}");
         }
+        // The name is kept trimmed.
+        let padded = utf16("  ActiveDirectoryMsi ");
+        let mut request = diagnostics_request(&server, &user, &password);
+        request.authentication = MSSQL_SQLCMD_AUTH_OTHER;
+        request.authentication_name = text(&padded);
+        request.depth = MSSQL_SQLCMD_DEPTH_CONNECTION_ATTEMPT;
+        let (status, rendered, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
+        assert_eq!(status, MSSQL_SQLCMD_OK, "{rendered}");
+        assert!(
+            rendered.contains("The login method is ActiveDirectoryMsi. diagnose"),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -3445,6 +3460,12 @@ mod tests {
         let mut bad = diagnostics_request(&server, &user, &password);
         bad.authentication = MSSQL_SQLCMD_AUTH_OTHER;
         bad.authentication_name = text(&empty);
+        cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_INVALID_ARGUMENT));
+        // A name of only whitespace is no name.
+        let blank = utf16("   ");
+        let mut bad = diagnostics_request(&server, &user, &password);
+        bad.authentication = MSSQL_SQLCMD_AUTH_OTHER;
+        bad.authentication_name = text(&blank);
         cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_INVALID_ARGUMENT));
         // The modeled methods are their own `authentication` values, not names
         // for AUTH_OTHER, whatever the case or the spaces around the name.

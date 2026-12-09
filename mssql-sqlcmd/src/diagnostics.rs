@@ -1943,11 +1943,10 @@ struct Diagnosis {
     /// not apply to (shared memory, or loopback over TCP), decided with the
     /// connection attempt: no SPN, ticket cache or KDC is then involved.
     local_endpoint: bool,
-    /// Tests reach their mock servers on the loopback; set, the endpoint is
-    /// treated as a remote one, where Kerberos applies, unless a routing
-    /// redirect names another.
-    #[cfg(test)]
-    treat_as_remote: bool,
+    /// How the login's endpoint is classified as local or not (see
+    /// [`classify_endpoint`]); tests, whose mock servers are on the loopback,
+    /// set their own.
+    endpoint_classifier: EndpointClassifier,
     /// What the diagnostic client's security context reported at login.
     login_security: Option<kerberos::LoginSecurity>,
     /// The transport the run ended on, for wording its errors: the last one
@@ -2154,8 +2153,7 @@ impl Diagnosis {
             spn: None,
             spn_source: SPN_REQUESTED,
             local_endpoint: false,
-            #[cfg(test)]
-            treat_as_remote: false,
+            endpoint_classifier: classify_endpoint,
             login_security: None,
             transport: None,
             own_failure: None,
@@ -2306,23 +2304,19 @@ impl Diagnosis {
         }
     }
 
-    /// A finding that quotes `quoted` (see [`Diagnosis::finding_quoting`]),
-    /// unless it is a TLS failure in plain words, which quotes nothing.
+    /// A finding for a classified failure, flagged for review when
+    /// `quotes_error` (see [`Classified::quotes_error`]).
     fn classified_finding(
         &mut self,
         certainty: Certainty,
         check: CheckId,
         finding: LocalizedText,
-        quoted: &LocalizedText,
+        quotes_error: bool,
     ) {
-        let plain_tls = finding
-            .id
-            .is_some_and(|id| id.starts_with("diagnose.finding.tls_handshake_failed_"))
-            && finding.id != Some("diagnose.finding.tls_handshake_failed_with_category");
-        if plain_tls {
-            self.finding(certainty, check, finding);
+        if quotes_error {
+            self.quoting_finding(certainty, check, finding);
         } else {
-            self.finding_quoting(certainty, check, finding, quoted);
+            self.finding(certainty, check, finding);
         }
     }
 
@@ -2956,7 +2950,12 @@ impl Diagnosis {
         if carrier == CheckId::ConnectionAttempt {
             self.authentication = Some(classified.auth);
         }
-        self.classified_finding(Certainty::Confirmed, carrier, classified.finding, &text);
+        self.classified_finding(
+            Certainty::Confirmed,
+            carrier,
+            classified.finding,
+            classified.quotes_error,
+        );
         self.errors
             .extend(classified.errors.into_iter().map(|mut record| {
                 record.check = carrier;
@@ -4744,10 +4743,7 @@ impl Diagnosis {
             self.transport = transport;
             // The evidence login's own attempt classified its endpoint, which
             // is another one than the driver's only after a routing redirect.
-            let redirected = {
-                let steps = self.recorder.steps();
-                !redirect_hops(&steps.iter().collect::<Vec<_>>()).is_empty()
-            };
+            let redirected = last_redirect_host(self.recorder.steps().iter()).is_some();
             if !redirected {
                 self.local_endpoint = local_before && !self.login_used_spn();
             }
@@ -4957,40 +4953,7 @@ impl Diagnosis {
     /// computer's own name is local only for shared memory: over TCP it is an
     /// ordinary host and Kerberos can apply.
     fn endpoint_is_local(&self, reported: Option<&str>, preliminary: &[&Step]) -> bool {
-        #[cfg(test)]
-        if self.treat_as_remote && redirect_hops(preliminary).is_empty() {
-            return false;
-        }
-        let Some(target) = &self.target else {
-            return false;
-        };
-        if let Some(hop) = redirect_hops(preliminary).last() {
-            return self.windows
-                && hop
-                    .rsplit_once(':')
-                    .is_some_and(|(host, _)| target::is_loopback_host(host));
-        }
-        let used = reported
-            .filter(|transport| *transport != "other")
-            .or_else(|| {
-                transports(preliminary)
-                    .last()
-                    .map(|transport| transport.protocol().name())
-            });
-        match used {
-            Some("sharedMemory") => true,
-            Some("tcp") => self.windows && target.is_loopback(),
-            Some(_) => false,
-            None => {
-                expected_pipe(target, self.windows) == Some(Protocol::SharedMemory)
-                    || (self.windows
-                        && matches!(
-                            target.protocol,
-                            Protocol::Default | Protocol::Tcp | Protocol::Admin
-                        )
-                        && target.is_loopback())
-            }
-        }
+        (self.endpoint_classifier)(self.windows, self.target.as_ref(), reported, preliminary)
     }
 
     /// Whether the diagnostic connection's own login negotiated with the SPN
@@ -5056,17 +5019,13 @@ impl Diagnosis {
         endpoint: Option<&(String, u16)>,
         budget: Duration,
     ) {
-        if !self.logs_in_with_sspi() {
+        // Where Kerberos does not apply (a local endpoint) no SPN is
+        // requested and no ticket cache or KDC is involved: nothing to add.
+        if !self.logs_in_with_sspi() || self.local_endpoint {
             return;
         }
         // The callback's result is already stored if optional evidence is canceled.
         let mut check = self.checks[index].clone();
-        if self.local_endpoint {
-            // No SPN is requested and no ticket cache or KDC is involved.
-            self.kerberos_evidence(&mut check, budget).await;
-            self.checks[index] = check;
-            return;
-        }
         if let Some(spn) = &self.request.server_spn {
             // The driver is given the SPN as written; it is not rebuilt.
             self.spn = Some(spn.clone());
@@ -6549,7 +6508,7 @@ impl Diagnosis {
                     Certainty::Confirmed,
                     CheckId::ConnectionAttempt,
                     classified.finding,
-                    &text,
+                    classified.quotes_error,
                 );
                 let mut errors = classified.errors;
                 // A pipe open the time limit abandoned, before any phase: the
@@ -7575,6 +7534,62 @@ fn last_redirect_end<'a>(steps: impl IntoIterator<Item = &'a Step>) -> Option<In
         .max()
 }
 
+/// The host the latest routing redirect named, when it named a host and a
+/// port: the endpoint the login ended on.
+fn last_redirect_host<'a>(steps: impl IntoIterator<Item = &'a Step>) -> Option<&'a str> {
+    steps
+        .into_iter()
+        .filter(|s| is_redirected_login(s) && s.detail(connect_stage::PORT).is_some())
+        .filter_map(|s| Some((s.ended, s.detail(connect_stage::HOST)?)))
+        .max_by_key(|(ended, _)| *ended)
+        .map(|(_, host)| host)
+}
+
+/// How the login's endpoint is classified: from whether the platform is
+/// Windows, the target, the transport the driver reported and the steps the
+/// preliminary attempt recorded; `true` when Kerberos does not apply to it
+/// (see [`Diagnosis::endpoint_is_local`]).
+type EndpointClassifier = fn(bool, Option<&Target>, Option<&str>, &[&Step]) -> bool;
+
+/// The real classifier of the login's endpoint, a pure function of its
+/// inputs.
+fn classify_endpoint(
+    windows: bool,
+    target: Option<&Target>,
+    reported: Option<&str>,
+    preliminary: &[&Step],
+) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    // A redirect that names a host without a port is no redirect here, as
+    // `redirect_hops` has it.
+    if let Some(host) = last_redirect_host(preliminary.iter().copied()) {
+        return windows && target::is_loopback_host(host);
+    }
+    let used = reported
+        .filter(|transport| *transport != "other")
+        .or_else(|| {
+            transports(preliminary)
+                .last()
+                .map(|transport| transport.protocol().name())
+        });
+    match used {
+        Some("sharedMemory") => true,
+        Some("tcp") => windows && target.is_loopback(),
+        Some(_) => false,
+        None => {
+            expected_pipe(target, windows) == Some(Protocol::SharedMemory)
+                || (windows
+                    && matches!(
+                        target.protocol,
+                        Protocol::Default | Protocol::Tcp | Protocol::Admin
+                    )
+                    && target.is_loopback())
+        }
+    }
+}
+
 /// The host and port each routing redirect named (`host:port`), in the order
 /// the client followed them.
 fn redirect_hops(steps: &[&Step]) -> Vec<String> {
@@ -7773,6 +7788,10 @@ struct Classified {
     tls_category: Option<&'static str>,
     from_message_text: bool,
     finding: LocalizedText,
+    /// The finding quotes the error's own words (the operating system's or
+    /// the server's), which may hold names sqlcmd cannot recognize: it is
+    /// flagged for review. A TLS failure in plain words quotes nothing.
+    quotes_error: bool,
     errors: Vec<ErrorRecord>,
     /// What the evidence does not establish.
     limitations: Vec<LocalizedText>,
@@ -7786,6 +7805,7 @@ fn classify_connection_error(
     choice: Option<IntegratedChoice>,
 ) -> Classified {
     let errors = error_records(error, text, CheckId::ConnectionAttempt);
+    let quotes_error = text.quotes_outside_text();
     let auth_domains = authentication_domains(authentication, choice);
     let reached_login = phase == Some(Stage::Login);
 
@@ -7823,6 +7843,7 @@ fn classify_connection_error(
             tls_category: None,
             from_message_text: false,
             limitations,
+            quotes_error,
             finding: match identifiers {
                 Some((state, class)) => LocalizedText::new_with_args(
                     "diagnose.finding.server_ended_login_with_identifiers",
@@ -7873,6 +7894,7 @@ fn classify_connection_error(
                     auth: AuthOutcome::Failed,
                     tls_category: None,
                     from_message_text: false,
+                    quotes_error,
                     finding: signal.finding(&code),
                     errors,
                     limitations: Vec::new(),
@@ -7884,6 +7906,7 @@ fn classify_connection_error(
                 auth: AuthOutcome::Failed,
                 tls_category: None,
                 from_message_text: false,
+                quotes_error,
                 finding: LocalizedText::new_with_args(
                     "diagnose.finding.integrated_auth_client_failed",
                     format!("Integrated authentication failed on the client: {text}"),
@@ -7923,13 +7946,16 @@ fn classify_connection_error(
         for record in &mut errors {
             record.from_message_text |= from_message_text;
         }
+        let plain_failure = is_tls_error(error) || plain::TlsReason::of(error).is_some();
         return Classified {
             coverage,
             domain,
             auth: AuthOutcome::NotEvaluated,
             tls_category: category,
             from_message_text,
-            finding: if is_tls_error(error) || plain::TlsReason::of(error).is_some() {
+            // A handshake failure in plain words quotes nothing.
+            quotes_error: quotes_error && !plain_failure,
+            finding: if plain_failure {
                 plain::tls_finding(error)
             } else {
                 // The handshake ended for another reason, such as the time
@@ -7962,6 +7988,7 @@ fn classify_connection_error(
         },
         tls_category: None,
         from_message_text: false,
+        quotes_error,
         finding: match phase {
             Some(phase) => LocalizedText::new_with_args(
                 "diagnose.finding.connection_attempt_failed_during_phase",
@@ -8340,6 +8367,19 @@ pub(crate) mod tests {
             authentication,
             None,
         )
+    }
+
+    /// The endpoint classifier of tests, whose mock servers are on the
+    /// loopback: every endpoint is a remote one, where Kerberos applies,
+    /// unless a routing redirect names another.
+    fn remote_unless_redirected(
+        windows: bool,
+        target: Option<&Target>,
+        reported: Option<&str>,
+        steps: &[&Step],
+    ) -> bool {
+        last_redirect_host(steps.iter().copied()).is_some()
+            && classify_endpoint(windows, target, reported, steps)
     }
 
     pub(crate) fn request(server: &str, depth: Depth) -> Request {
@@ -10270,7 +10310,7 @@ pub(crate) mod tests {
             let mut input = request("tcp:127.0.0.1,1433", Depth::SessionValidation);
             input.authentication = Authentication::Integrated;
             let mut diagnosis = Diagnosis::new(input);
-            diagnosis.treat_as_remote = true;
+            diagnosis.endpoint_classifier = remote_unless_redirected;
             let target = self::input(&mut diagnosis).unwrap();
             diagnosis.ticket_cache = Some(delayed_cache);
             let mut outcome = driver_failure("28000", 18456, "Login failed");
@@ -19964,7 +20004,7 @@ pub(crate) mod tests {
             request.driver = Some(hook);
             request.server_spn = Some("MSSQLSvc/alias.contoso.com:1433".to_string());
             let report = run_with(request, |diagnosis| {
-                diagnosis.treat_as_remote = true;
+                diagnosis.endpoint_classifier = remote_unless_redirected;
                 diagnosis.security_context_provider = Some(std::sync::Arc::new(MockCredentials));
             });
             assert_eq!(
@@ -21124,7 +21164,7 @@ pub(crate) mod tests {
         let mut given = server.request(Depth::SessionValidation, Authentication::Integrated);
         given.driver = Some(hook);
         let report = run_with(given, |diagnosis| {
-            diagnosis.treat_as_remote = true;
+            diagnosis.endpoint_classifier = remote_unless_redirected;
             diagnosis.ticket_cache = Some(|| ("found", "KRB5CCNAME".to_string()));
         });
         let attempt = checked(&report, CheckId::ConnectionAttempt);
@@ -21189,11 +21229,43 @@ pub(crate) mod tests {
             diagnosis.windows = windows;
             input(&mut diagnosis).unwrap();
             assert_eq!(
-                diagnosis.endpoint_is_local(reported, &[]),
+                classify_endpoint(diagnosis.windows, diagnosis.target.as_ref(), reported, &[]),
                 local,
                 "{server} windows={windows} reported={reported:?}"
             );
         }
+    }
+
+    /// The host of the latest redirect that named a host and a port is the
+    /// last of `redirect_hops`; a redirect without a port is none.
+    #[test]
+    fn the_last_redirect_host_is_the_last_hop_named() {
+        let stages = Stages::new()
+            .add(
+                Stage::Login,
+                Some(true),
+                0,
+                2,
+                &[(cs::REDIRECTED, "true"), (cs::HOST, "a"), (cs::PORT, "1")],
+            )
+            .add(
+                Stage::Login,
+                Some(true),
+                2,
+                4,
+                &[(cs::REDIRECTED, "true"), (cs::HOST, "b"), (cs::PORT, "2")],
+            )
+            .add(
+                Stage::Login,
+                Some(true),
+                4,
+                6,
+                &[(cs::REDIRECTED, "true"), (cs::HOST, "no-port")],
+            );
+        let all: Vec<&Step> = stages.list.iter().collect();
+        assert_eq!(redirect_hops(&all), ["a:1", "b:2"]);
+        assert_eq!(last_redirect_host(stages.list.iter()), Some("b"));
+        assert_eq!(last_redirect_host(std::iter::empty()), None);
     }
 
     /// After a routing redirect the login is of the endpoint the redirect
@@ -21238,10 +21310,32 @@ pub(crate) mod tests {
             diagnosis.windows = windows;
             input(&mut diagnosis).unwrap();
             assert_eq!(
-                diagnosis.endpoint_is_local(Some("tcp"), &all),
+                classify_endpoint(
+                    diagnosis.windows,
+                    diagnosis.target.as_ref(),
+                    Some("tcp"),
+                    &all
+                ),
                 local,
                 "{server} -> {to} windows={windows}"
             );
+            // The test classifier is the real one once a redirect names the
+            // endpoint, and a remote one before.
+            assert_eq!(
+                remote_unless_redirected(
+                    diagnosis.windows,
+                    diagnosis.target.as_ref(),
+                    Some("tcp"),
+                    &all
+                ),
+                local
+            );
+            assert!(!remote_unless_redirected(
+                diagnosis.windows,
+                diagnosis.target.as_ref(),
+                Some("tcp"),
+                &[]
+            ));
         }
 
         // The Kerberos evidence of the redirected login is kept.
@@ -21317,7 +21411,7 @@ pub(crate) mod tests {
         let report = run_with(given, |diagnosis| {
             prepare(diagnosis);
             diagnosis.security_context_provider = Some(std::sync::Arc::new(NtlmFallback));
-            diagnosis.treat_as_remote = true;
+            diagnosis.endpoint_classifier = remote_unless_redirected;
         });
         let attempt = checked(&report, CheckId::ConnectionAttempt);
         assert_eq!(attempt.field("redirected"), Some("true"), "{report:#?}");
@@ -21520,7 +21614,7 @@ pub(crate) mod tests {
             given.server_spn = Some("MSSQLSvc/alias.contoso.com:1433".to_string());
             let report = run_with(given, |diagnosis| {
                 diagnosis.windows = true;
-                diagnosis.treat_as_remote = true;
+                diagnosis.endpoint_classifier = remote_unless_redirected;
             });
             let attempt = checked(&report, CheckId::ConnectionAttempt);
             assert!(attempt.field("diagnosticClient").is_some(), "{name}");
@@ -22937,7 +23031,7 @@ pub(crate) mod tests {
         let mut request = server.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
         request.driver = Some(hook);
         let report = run_with(request, |diagnosis| {
-            diagnosis.treat_as_remote = true;
+            diagnosis.endpoint_classifier = remote_unless_redirected;
             diagnosis.security_context_provider = Some(std::sync::Arc::new(NoCredentials));
         });
         let attempt = checked(&report, CheckId::ConnectionAttempt);
@@ -23271,7 +23365,7 @@ pub(crate) mod tests {
         let mut request = server.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
         request.driver = Some(hook);
         let report = run_with(request, |diagnosis| {
-            diagnosis.treat_as_remote = true;
+            diagnosis.endpoint_classifier = remote_unless_redirected;
             diagnosis.security_context_provider = Some(std::sync::Arc::new(MockCredentials));
         });
         let attempt = checked(&report, CheckId::ConnectionAttempt);
@@ -23324,7 +23418,7 @@ pub(crate) mod tests {
                 server.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
             request.driver = Some(hook);
             let report = run_with(request, |diagnosis| {
-                diagnosis.treat_as_remote = true;
+                diagnosis.endpoint_classifier = remote_unless_redirected;
                 diagnosis.security_context_provider = Some(provider);
                 diagnosis.ticket_cache = Some(lookup);
             });

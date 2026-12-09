@@ -110,15 +110,19 @@ impl TlsReason {
     /// The reason a TLS failure shows: the typed error first, then the
     /// category read from the library's text (see `tls_category`).
     pub(super) fn of(error: &Error) -> Option<Self> {
+        Self::typed(error).or_else(|| Self::of_text(&error.to_string()))
+    }
+
+    /// The reason a typed error names by itself.
+    fn typed(error: &Error) -> Option<Self> {
         match error {
-            Error::CertificateExpired => return Some(Self::CertificateExpired),
-            Error::CertificateMismatch => return Some(Self::PinnedCertificateDiffers),
-            Error::NoServerCertificate => return Some(Self::NoCertificate),
-            Error::CertificateNotFound { .. } => return Some(Self::CertificateFileNotFound),
-            Error::InvalidCertificateFormat { .. } => return Some(Self::CertificateFileInvalid),
-            _ => {}
+            Error::CertificateExpired => Some(Self::CertificateExpired),
+            Error::CertificateMismatch => Some(Self::PinnedCertificateDiffers),
+            Error::NoServerCertificate => Some(Self::NoCertificate),
+            Error::CertificateNotFound { .. } => Some(Self::CertificateFileNotFound),
+            Error::InvalidCertificateFormat { .. } => Some(Self::CertificateFileInvalid),
+            _ => None,
         }
-        Self::of_text(&error.to_string())
     }
 
     /// The reason read from the library's text, for a failure only its text
@@ -246,7 +250,16 @@ pub(super) fn tls_row_reason(error: &Error) -> Option<&'static str> {
 /// names it: the reason, with the symbolic status in parentheses when the
 /// library's text carries one; without a reason, the plain statement.
 pub(super) fn tls_error_text(error: &Error) -> LocalizedText {
-    tls_words(TlsReason::of(error), symbolic_status(&error.to_string()))
+    let (reason, status) = reason_and_status(error);
+    tls_words(reason, status)
+}
+
+/// The reason and the symbolic status of a TLS failure, reading the error's
+/// text once.
+fn reason_and_status(error: &Error) -> (Option<TlsReason>, Option<String>) {
+    let text = error.to_string();
+    let reason = TlsReason::typed(error).or_else(|| TlsReason::of_text(&text));
+    (reason, symbolic_status(&text))
 }
 
 /// What a failed TLS handshake says: the `reason`, with the symbolic `status`
@@ -281,10 +294,9 @@ fn tls_words(reason: Option<TlsReason>, status: Option<String>) -> LocalizedText
 /// The finding for a TLS handshake that failed: starts with the plain
 /// statement, then the reason in words.
 pub(super) fn tls_finding(error: &Error) -> LocalizedText {
-    let status = symbolic_status(&error.to_string());
-    match (TlsReason::of(error), status) {
-        (Some(_), _) => {
-            let reason = tls_error_text(error);
+    match reason_and_status(error) {
+        (Some(reason), status) => {
+            let reason = tls_words(Some(reason), status);
             LocalizedText::new_with_args(
                 "diagnose.finding.tls_handshake_failed_with_reason",
                 format!("The TLS handshake failed: {reason}."),
@@ -308,12 +320,6 @@ pub(super) fn tls_finding(error: &Error) -> LocalizedText {
 /// words: no function names or hex statuses, only the symbolic status name
 /// the platform documents when it has one.
 pub(super) fn security_text(error: &SecurityError) -> LocalizedText {
-    let codes = kerberos::SecurityCodes::of(error);
-    let name = codes
-        .sspi
-        .and_then(kerberos::sspi_status_name)
-        .or_else(|| codes.gss_major.and_then(kerberos::gss_major_name))
-        .or_else(|| codes.gss_minor.and_then(kerberos::krb5_error_name));
     let (id, english) = match error {
         SecurityError::LoadLibraryFailed(_) => (
             "diagnose.error.security_library_not_loaded",
@@ -356,6 +362,12 @@ pub(super) fn security_text(error: &SecurityError) -> LocalizedText {
             "integrated authentication failed inside the client",
         ),
         _ => {
+            let codes = kerberos::SecurityCodes::of(error);
+            let name = codes
+                .sspi
+                .and_then(kerberos::sspi_status_name)
+                .or_else(|| codes.gss_major.and_then(kerberos::gss_major_name))
+                .or_else(|| codes.gss_minor.and_then(kerberos::krb5_error_name));
             return match name {
                 Some(name) => LocalizedText::new(
                     "diagnose.error.security_failed_with_status",
@@ -546,8 +558,7 @@ mod tests {
     #[test]
     fn every_tls_reason_is_a_plain_sentence_reached_from_its_error() {
         let ids: Vec<_> = TlsReason::ALL.iter().map(|r| r.text().id).collect();
-        let mut unique = ids.clone();
-        unique.dedup();
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
         assert_eq!(ids.len(), unique.len(), "{ids:?}");
         for reason in TlsReason::ALL {
             let sentence = reason.text().render("en-US");
