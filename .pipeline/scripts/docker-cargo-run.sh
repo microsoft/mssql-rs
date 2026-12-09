@@ -50,4 +50,8 @@ DOCKER_ROOT=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo "/va
 check_and_prune "root (/)" "/"
 check_and_prune "Docker data-root ($DOCKER_ROOT)" "$DOCKER_ROOT"
 
-exec docker run "${cargo_env[@]}" "$@"
+# Each container's ~/.cargo/.global-cache comes from the image, dated when the image
+# ran `cargo install`. Once those dates are three months old, Cargo's automatic
+# cleanup in every container deletes the crates they name from the registry the
+# callers mount from the host, and a later --frozen step cannot find them.
+exec docker run "${cargo_env[@]}" -e CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never "$@"
