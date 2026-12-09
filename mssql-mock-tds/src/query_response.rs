@@ -621,7 +621,9 @@ impl QueryRegistry {
 
     /// Register a response of several result sets, each with optional raw
     /// DATACLASSIFICATION token bytes, sent in order with `DONE_MORE` between
-    /// them. Applies to both SQL batch and RPC responses.
+    /// them. A set with a [`QueryResponse::terminal_error`] ends the response:
+    /// the sets after it are not sent. Only the first set's `delay` and
+    /// `leading_error` apply. Applies to both SQL batch and RPC responses.
     ///
     /// Like [`register`](Self::register), this replaces any previous
     /// registration for `query`.

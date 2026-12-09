@@ -1289,9 +1289,9 @@ pub fn build_query_result_with_extras(
 /// after it, every DONE but the last carrying `DONE_MORE`. `trailing_info`
 /// follows the last set's rows.
 ///
-/// Only the first set's `leading_error` is honoured. A `following` entry with
-/// `terminal_error` emits its `info_tokens`, the ERROR token, any
-/// `trailing_info`, and a `DONE` carrying `DONE_ERROR`.
+/// Only the first set's `leading_error` is honoured. A set with
+/// `terminal_error` emits its `info_tokens`, the ERROR token, `trailing_info`
+/// and a `DONE` carrying `DONE_ERROR`, and ends the response.
 pub fn build_query_results(
     response: &crate::query_response::QueryResponse,
     data_classification: &[u8],
@@ -1299,17 +1299,6 @@ pub fn build_query_results(
     trailing_info: &[crate::query_response::InfoMessage],
 ) -> BytesMut {
     let mut result = BytesMut::new();
-
-    // A terminal error replaces the result set entirely: no ColMetadata, no
-    // rows, no trailing DONE — the error's own DONE ends the batch.
-    if let Some(terminal_error) = &response.terminal_error {
-        for info in &response.info_tokens {
-            result.extend_from_slice(&build_info_token(info));
-        }
-        result.extend_from_slice(&build_terminal_error_tokens(terminal_error));
-        return frame_message(PacketType::TabularResult, result);
-    }
-
     append_result_sets(
         &mut result,
         response,
@@ -1326,7 +1315,8 @@ pub fn build_query_results(
 /// (MS-TDS 2.2.2.5-2.2.2.7): its result sets as [`build_query_results`] sends
 /// them but each closed by DONEINPROC, then the procedure's RETURNSTATUS,
 /// `sp_prepexec`'s `@handle` output parameter when `handle` is given, and
-/// DONEPROC. A terminal error is answered as by [`build_query_results`].
+/// DONEPROC. A terminal error in the first set is answered as by
+/// [`build_query_results`]; one in a later set is the last set sent.
 pub fn build_procedure_results(
     response: &crate::query_response::QueryResponse,
     data_classification: &[u8],
@@ -1379,8 +1369,10 @@ fn append_procedure_end(result: &mut BytesMut, handle: Option<i32>) {
 }
 
 /// Appends `response`'s result set, preceded by its leading error, and each of
-/// `following`. Every set is closed by `done`, which carries `DONE_MORE`
-/// unless it closes the last set and `more_after_last` is false.
+/// `following` up to the first set with a terminal error: that error ends the
+/// batch, so its set takes `trailing_info` and nothing follows it. Every set
+/// is closed by `done`, which carries `DONE_MORE` unless it closes the last
+/// set and `more_after_last` is false.
 fn append_result_sets(
     result: &mut BytesMut,
     response: &crate::query_response::QueryResponse,
@@ -1392,7 +1384,10 @@ fn append_result_sets(
 ) {
     // A statement-scoped error preceding the result set: emit the ERROR token
     // and its DONE (MORE) before the ColMetadata so the row set still streams.
-    if let Some(leading_error) = &response.leading_error {
+    // A terminal error takes precedence over it.
+    if let Some(leading_error) = &response.leading_error
+        && response.terminal_error.is_none()
+    {
         result.extend_from_slice(&build_leading_error_tokens(leading_error));
     }
 
@@ -1401,8 +1396,11 @@ fn append_result_sets(
             .iter()
             .map(|set| (&set.response, set.data_classification.as_slice())),
     );
-    let last = following.len();
-    for (index, (set, data_classification)) in sets.enumerate() {
+    let last = sets
+        .clone()
+        .position(|(set, _)| set.terminal_error.is_some())
+        .unwrap_or(following.len());
+    for (index, (set, data_classification)) in sets.take(last + 1).enumerate() {
         let is_last = index == last;
         append_result_set(
             result,
@@ -2677,6 +2675,94 @@ mod tests {
             u16::from_le_bytes([payload[first_done_start + 1], payload[first_done_start + 2]]),
             DONE_MORE
         );
+    }
+
+    /// A terminal error ends the response wherever it is: the sets after it
+    /// are not sent, and it takes the trailing INFO and the flags of the last
+    /// set's DONE, in a batch and in a procedure. It also takes precedence
+    /// over its set's leading error.
+    #[test]
+    fn a_terminal_error_ends_the_response_where_it_is() {
+        use crate::query_response::{
+            InfoMessage, LeadingError, QueryResponse, ResultSetResponse, TerminalError,
+        };
+
+        let empty = QueryResponse::new(Vec::new(), Vec::new());
+        let failing = |number| {
+            QueryResponse::error_only(TerminalError::new(number, 16, "boom"))
+                .with_info_tokens(vec![InfoMessage::new(50001, 10, "note")])
+        };
+        let trailing = [InfoMessage::new(50002, 10, "after")];
+        // TokenType, Status, CurCmd and DoneRowCount (MS-TDS 2.2.7.5-2.2.7.7).
+        let done = |token: TokenType, status: u16, cur_cmd: u16| {
+            let mut bytes = vec![token as u8];
+            bytes.extend(status.to_le_bytes());
+            bytes.extend(cur_cmd.to_le_bytes());
+            bytes.extend([0; 8]);
+            bytes
+        };
+        // COLMETADATA of no columns (MS-TDS 2.2.7.4), closed with DONE_MORE.
+        let empty_set = |token| {
+            let mut bytes = vec![TokenType::ColMetadata as u8, 0, 0];
+            bytes.extend(done(token, DONE_MORE, 0xC1));
+            bytes
+        };
+        let mut error = build_info_token(&InfoMessage::new(50001, 10, "note")).to_vec();
+        error.extend_from_slice(&build_error_token(50000, 16, "boom"));
+        error.extend_from_slice(&build_info_token(&trailing[0]));
+        // RETURNSTATUS 0 (MS-TDS 2.2.7.18) and DONEPROC.
+        let mut procedure_end = vec![TokenType::ReturnStatus as u8, 0, 0, 0, 0];
+        procedure_end.extend(done(TokenType::DoneProc, 0, 0xE0));
+
+        for (case, sets, sent_before) in [
+            ("first", [failing(50000), empty.clone(), empty.clone()], 0),
+            (
+                "first, over a leading error",
+                [
+                    failing(50000).with_leading_error(LeadingError::new(50004, 16, "lead")),
+                    empty.clone(),
+                    empty.clone(),
+                ],
+                0,
+            ),
+            ("middle", [empty.clone(), failing(50000), empty.clone()], 1),
+            ("last", [empty.clone(), empty.clone(), failing(50000)], 2),
+            (
+                "first of two",
+                [empty.clone(), failing(50000), failing(50003)],
+                1,
+            ),
+        ] {
+            let following: Vec<_> = sets[1..]
+                .iter()
+                .map(|set| ResultSetResponse::new(set.clone(), Vec::new()))
+                .collect();
+            let mut batch = empty_set(TokenType::Done).repeat(sent_before);
+            batch.extend_from_slice(&error);
+            batch.extend(done(TokenType::Done, DONE_ERROR, 0xC1));
+            assert_eq!(
+                &build_query_results(&sets[0], &[], &following, &trailing)[PACKET_HEADER_SIZE..],
+                batch.as_slice(),
+                "batch, {case}"
+            );
+
+            // A procedure answers a terminal first set as a batch does.
+            let procedure = if sent_before == 0 {
+                batch
+            } else {
+                let mut bytes = empty_set(TokenType::DoneInProc).repeat(sent_before);
+                bytes.extend_from_slice(&error);
+                bytes.extend(done(TokenType::DoneInProc, DONE_ERROR | DONE_MORE, 0xC1));
+                bytes.extend_from_slice(&procedure_end);
+                bytes
+            };
+            assert_eq!(
+                &build_procedure_results(&sets[0], &[], &following, &trailing, None)
+                    [PACKET_HEADER_SIZE..],
+                procedure.as_slice(),
+                "procedure, {case}"
+            );
+        }
     }
 
     /// Builds the ALL_HEADERS bytes a real client sends: a total-length DWORD

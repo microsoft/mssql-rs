@@ -445,6 +445,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   packet panicked the connection task, so the closed transport went
   unrecorded, or the mock answered or waited on the same bytes forever.
 
+- `mssql-mock-tds`: a terminal error (`QueryResponse::error_only`) now ends the
+  response in whichever result set of `register_result_sets` it is, with the
+  set's own INFO before the ERROR and the trailing INFO of
+  `register_with_trailing_info` after it. Before, a terminal error in a later
+  set was ignored, and one in the first set dropped both kinds of INFO.
+
 - `mssql-tds`: a parallel TCP connect now aborts its remaining attempts when it is cancelled
   or the login deadline expires. Before, those attempts kept their sockets
   open until the OS connect timeout (AB#49293).
