@@ -1043,7 +1043,7 @@ async fn process_session_tds_packets(
                 let mut pkt = BytesMut::with_capacity(total as usize);
                 PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
                 pkt.extend_from_slice(&done);
-                session.enqueue_tds_response(pkt, config);
+                session.finish_response(pkt, AfterResponse::Nothing, config);
                 continue;
             }
             if !header.status.is_end_of_message() {
@@ -1166,8 +1166,21 @@ async fn process_session_tds_packets(
                     }
                     Err(err) => {
                         warn!("Mock SMP failed to parse SQL batch on SID {sid}: {err}");
-                        let resp = build_error_response(&format!("Parse error: {err}"));
-                        session.enqueue_tds_response(resp, config);
+                        let mut resp = build_error_response(&format!("Parse error: {err}"));
+                        // The reset comes before the batch is processed (MS-TDS
+                        // 2.2.3.1.2), so a batch that fails to parse acknowledges it too.
+                        if wants_reset_ack {
+                            resp = prepend_reset_connection_ack(resp);
+                        }
+                        dispatch_response(
+                            session,
+                            resp_tx,
+                            config,
+                            sid,
+                            None,
+                            resp,
+                            AfterResponse::Nothing,
+                        );
                     }
                 }
             }
@@ -3021,5 +3034,91 @@ mod tests {
             "{:?}",
             details.protocol_violations
         );
+    }
+
+    /// A SQL batch, RPC or transaction manager request may carry
+    /// RESETCONNECTION or RESETCONNECTIONSKIPTRAN (MS-TDS 2.2.3.1.2), and its
+    /// response leads with the acknowledgment, ENVCHANGE type 18 (MS-TDS
+    /// 2.2.7.9), whatever the response is, an error included.
+    #[tokio::test]
+    async fn every_reset_carrying_request_is_acknowledged_first() {
+        // ENVCHANGE (0xE3), Length 3, Type 18, empty new and old values.
+        const RESET_ACK: [u8; 6] = [0xE3, 0x03, 0x00, 0x12, 0x00, 0x00];
+        let headers = tm_body(0, 0)[..22].to_vec();
+        // An odd byte count is no UTF-16 text (MS-TDS 2.2.6.7).
+        let unparsable = [&headers[..], b"S\0E"].concat();
+        // RPC by ProcID 10 (sp_executesql) without parameters (MS-TDS 2.2.6.6).
+        let rpc = [&headers[..], &[0xFF, 0xFF, 10, 0, 0, 0]].concat();
+        let batch = build_sql_batch_packet("UPDATE T SET A = 1")[PACKET_HEADER_SIZE..].to_vec();
+        let kinds = [
+            ("batch", 0x01, batch, vec!["ENVCHANGE 18", "DONE"]),
+            (
+                "unparsable batch",
+                0x01,
+                unparsable,
+                vec!["ENVCHANGE 18", "ERROR 50000", "DONE"],
+            ),
+            ("RPC", 0x03, rpc, vec!["ENVCHANGE 18", "DONE"]),
+            (
+                "BEGIN",
+                0x0E,
+                tm_body(TM_BEGIN_XACT, 0),
+                vec!["ENVCHANGE 18", "ENVCHANGE 8", "DONE"],
+            ),
+        ];
+        for (kind, packet_type, body, tokens) in kinds {
+            for (reset, status) in [("RESETCONNECTION", 0x09), ("RESETCONNECTIONSKIPTRAN", 0x11)] {
+                let (mut client_io, _server_task) = spawn_mock(SmpMockConfig::default());
+                let mut wndw = 4;
+                write_frame(&mut client_io, SmpHeader::syn(0, wndw), &[]).await;
+                let packet = tds_packet(packet_type, status, &body);
+                let hdr = SmpHeader::data(0, packet.len(), 1, wndw);
+                write_frame(&mut client_io, hdr, &packet).await;
+                let mut wire = Vec::new();
+                read_messages(&mut client_io, 1, &mut wndw, &mut wire, 1).await;
+
+                let payload = message_payload(&wire);
+                assert_eq!(&payload[..6], RESET_ACK, "{kind} with {reset}");
+                assert_eq!(token_names(&payload), tokens, "{kind} with {reset}");
+            }
+        }
+    }
+
+    /// An unparsable or ignored batch gets a response like any other, so
+    /// `server_fin_after_response_on_sid` sends `FIN` after it too.
+    #[tokio::test]
+    async fn every_response_on_a_fin_after_response_sid_is_followed_by_fin() {
+        let unparsable = [&tm_body(0, 0)[..22], b"S\0E"].concat();
+        let batch = build_sql_batch_packet("SELECT 1");
+        let cases = [
+            ("batch", batch.to_vec(), 0x81),
+            (
+                "unparsable batch",
+                tds_packet(0x01, 0x01, &unparsable),
+                0xAA,
+            ),
+            // EOM | IGNORE withdraws the batch; the server answers with one
+            // DONE_ERROR (MS-TDS 2.2.1.7).
+            (
+                "ignored batch",
+                tds_packet(0x01, 0x03, &batch[PACKET_HEADER_SIZE..]),
+                0xFD,
+            ),
+        ];
+        for (case, packet, first_token) in cases {
+            let config = SmpMockConfig {
+                server_fin_after_response_on_sid: Some(0),
+                ..Default::default()
+            };
+            let (mut client_io, _server_task) = spawn_mock(config);
+            write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+            let hdr = SmpHeader::data(0, packet.len(), 1, 4);
+            write_frame(&mut client_io, hdr, &packet).await;
+            assert_eq!(
+                frames_on(&mut client_io, 0, Duration::from_millis(300)).await,
+                [(SmpFlags::Data, Some(first_token)), (SmpFlags::Fin, None)],
+                "{case}"
+            );
+        }
     }
 }

@@ -2366,4 +2366,73 @@ mod tests {
             (13, 0xFD, 0x0020)
         );
     }
+
+    /// A SQL batch, RPC or transaction manager request may carry
+    /// RESETCONNECTION or RESETCONNECTIONSKIPTRAN (MS-TDS 2.2.3.1.2), and its
+    /// response leads with the acknowledgment, ENVCHANGE type 18 (MS-TDS
+    /// 2.2.7.9), whatever the response is, an error included.
+    #[tokio::test]
+    async fn every_reset_carrying_request_is_acknowledged_first() {
+        use crate::protocol::TM_BEGIN_XACT;
+        use crate::protocol::test_oracle::{message_payload, token_names};
+
+        // ENVCHANGE (0xE3), Length 3, Type 18, empty new and old values.
+        const RESET_ACK: [u8; 6] = [0xE3, 0x03, 0x00, 0x12, 0x00, 0x00];
+        // An odd byte count is no UTF-16 text (MS-TDS 2.2.6.7).
+        let unparsable = [&4u32.to_le_bytes()[..], b"S\0E"].concat();
+        // RPC by ProcID 10 (sp_executesql) without parameters (MS-TDS 2.2.6.6).
+        let rpc = [&autocommit_all_headers()[..], &[0xFF, 0xFF, 10, 0, 0, 0]].concat();
+        let begin = [
+            &autocommit_all_headers()[..],
+            &TM_BEGIN_XACT.to_le_bytes(),
+            &[0, 0],
+        ]
+        .concat();
+        let kinds = [
+            (
+                "batch",
+                PacketType::SqlBatch,
+                batch_body("UPDATE T SET A = 1"),
+                vec!["ENVCHANGE 18", "DONE"],
+            ),
+            (
+                "unparsable batch",
+                PacketType::SqlBatch,
+                unparsable,
+                vec!["ENVCHANGE 18", "ERROR 50000", "DONE"],
+            ),
+            (
+                "RPC",
+                PacketType::RpcRequest,
+                rpc,
+                vec!["ENVCHANGE 18", "DONE"],
+            ),
+            (
+                "BEGIN",
+                PacketType::TransactionManager,
+                begin,
+                vec!["ENVCHANGE 18", "ENVCHANGE 8", "DONE"],
+            ),
+        ];
+        for (kind, packet_type, body, tokens) in kinds {
+            for (reset, status) in [("RESETCONNECTION", 0x09), ("RESETCONNECTIONSKIPTRAN", 0x11)] {
+                let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+                let mut processor =
+                    ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+                processor.is_authenticated = true;
+                processor
+                    .buffer_mut()
+                    .extend_from_slice(&packet(packet_type, status, &body));
+                let response = processor
+                    .process_packet(&mut tokio::io::empty())
+                    .await
+                    .unwrap()
+                    .unwrap();
+
+                let payload = message_payload(&response);
+                assert_eq!(&payload[..6], RESET_ACK, "{kind} with {reset}");
+                assert_eq!(token_names(&payload), tokens, "{kind} with {reset}");
+            }
+        }
+    }
 }
