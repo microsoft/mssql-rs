@@ -19,6 +19,12 @@ pub mod fuzz_support;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+// Miri on Windows runs `System`'s own over-aligned `dealloc`, which reads its
+// header outside the Box's Stacked Borrows range and fails every test at exit.
+#[cfg(all(test, not(miri)))]
+#[global_allocator]
+static ALLOCATOR: test_support::CountingAllocator = test_support::CountingAllocator;
+
 pub(crate) use tracing_init::init_tracing;
 
 /// Initializes tracing and wraps an FFI entry-point body in `catch_unwind` so

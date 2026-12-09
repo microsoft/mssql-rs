@@ -1274,6 +1274,9 @@ impl AppText {
                 // `SqlString`'s UTF-8 decode now replaces invalid sequences too,
                 // so this repair is redundant; AB#47576 removes it with the other
                 // narrow-text copies. Valid input keeps its allocation to the wire.
+                if bytes.is_ascii() {
+                    return Self::Utf8(bytes);
+                }
                 match String::from_utf8(bytes) {
                     Ok(text) => Self::Utf8(text.into_bytes()),
                     Err(e) => Self::Utf8(
@@ -1312,6 +1315,7 @@ impl AppText {
     fn len_in_utf16_units(&self) -> usize {
         match self {
             Self::Utf16(bytes) => bytes.len() / size_of::<u16>(),
+            Self::Utf8(bytes) if bytes.is_ascii() => bytes.len(),
             // `from_utf8_lossy` borrows on the valid path, so this allocates
             // only to repair malformed input.
             Self::Utf8(bytes) => String::from_utf8_lossy(bytes).encode_utf16().count(),

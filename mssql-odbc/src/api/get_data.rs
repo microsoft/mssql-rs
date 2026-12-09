@@ -23,8 +23,8 @@ use crate::api::fetch_scroll::{element_stride, typed_plp_chunk_fits};
 use crate::api::odbc_types::SqlWChar;
 use crate::api::type_rules::{canonical_c_type, is_valid_c_type, resolve_default_c_type};
 use crate::api::util::{
-    copy_cp1252_with_nul, copy_utf16le_with_nul, copy_with_nul, is_cp1252, is_high_surrogate,
-    write_if_some,
+    StackText, copy_cp1252_with_nul, copy_utf16_from_with_nul, copy_utf16le_with_nul,
+    copy_with_nul, is_cp1252, is_high_surrogate, utf16_len, write_if_some,
 };
 use crate::error::{free_errors, post_sql_error};
 use crate::handles::stmt::{ActivePlpStream, CapturedPlpWire, STMT_STATE_CURSOR_OPEN, StmtState};
@@ -40,6 +40,7 @@ use crate::conversion::fetch_convert::{
     TextOutput, convert_datetime_c, convert_float_c, convert_guid_c, convert_integer_c, date_parts,
     datetime2_parts, datetimeoffset_parts, extract_datetime_parts, format_datetime_parts,
     is_float_c_target, is_integer_c_target, is_typed_c_target, money_scaled, time_parts,
+    write_datetime_parts,
 };
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::datatypes::decoder::DECIMAL_STR_LEN;
@@ -624,7 +625,7 @@ fn captured_can_copy_narrow(state: &mut StmtState) -> bool {
     direct
 }
 
-fn is_utf16_ascii(bytes: &[u8]) -> bool {
+pub(crate) fn is_utf16_ascii(bytes: &[u8]) -> bool {
     bytes.len().is_multiple_of(2)
         && bytes
             .as_chunks::<2>()
@@ -763,14 +764,7 @@ unsafe fn try_write_complete_buffered_decimal(
         _ => return false,
     };
     let mut formatted = [0_u8; DECIMAL_STR_LEN];
-    let rendered = parts.format_into(&mut formatted).as_bytes();
-    let (prefix, rest): (&[u8], &[u8]) = if let Some(rest) = rendered.strip_prefix(b"0.") {
-        (b".", rest)
-    } else if let Some(rest) = rendered.strip_prefix(b"-0.") {
-        (b"-.", rest)
-    } else {
-        (b"", rendered)
-    };
+    let (prefix, rest) = split_sub_one_leading_zero(parts.format_into(&mut formatted).as_bytes());
     let Some(rendered_len) = prefix.len().checked_add(rest.len()) else {
         return false;
     };
@@ -1495,33 +1489,41 @@ fn write_captured_column(
     stmt_state.direct_text_target = None;
 
     let hex_rendered = matches!(value, ColumnValues::Bytes(_));
-    let as_text = match column_value_to_text(value) {
-        Ok(t) => t,
-        Err(TextError::Malformed) => {
-            // Leave the value resident so the column stays re-readable. A caller
-            // that wants the undecodable bytes can re-read the column as
-            // SQL_C_BINARY, which delivers them verbatim.
-            // `trace!`, not `error!`: this is a per-value failure on a path
-            // called once per column per row, so malformed data in a large
-            // result set would emit it for every row at the default level.
-            // `post_diag` below is the bounded, caller-facing channel.
-            trace!("SQLGetData: column payload could not be decoded as text");
-            post_diag(stmt_state, ERR_INVALID_CHARACTER_VALUE);
-            return SQL_ERROR;
-        }
-        Err(TextError::Unsupported) => {
-            // Unconvertible *column* type: HYC00 is a soft failure. Leave the value
-            // in place (do not consume) so a retry with another C type can work.
-            post_sql_error(
-                stmt_state,
-                SQLSTATE_HYC00,
-                0,
-                "Column type conversion not yet implemented",
-            );
-            return SQL_ERROR;
+    let mut short_text = StackText::new();
+    let rendered;
+    let as_text = match render_short_text(value, &mut short_text) {
+        Some(text) => text,
+        None => {
+            rendered = match column_value_to_text(value) {
+                Ok(t) => t,
+                Err(TextError::Malformed) => {
+                    // Leave the value resident so the column stays re-readable. A caller
+                    // that wants the undecodable bytes can re-read the column as
+                    // SQL_C_BINARY, which delivers them verbatim.
+                    // `trace!`, not `error!`: this is a per-value failure on a path
+                    // called once per column per row, so malformed data in a large
+                    // result set would emit it for every row at the default level.
+                    // `post_diag` below is the bounded, caller-facing channel.
+                    trace!("SQLGetData: column payload could not be decoded as text");
+                    post_diag(stmt_state, ERR_INVALID_CHARACTER_VALUE);
+                    return SQL_ERROR;
+                }
+                Err(TextError::Unsupported) => {
+                    // Unconvertible *column* type: HYC00 is a soft failure. Leave the value
+                    // in place (do not consume) so a retry with another C type can work.
+                    post_sql_error(
+                        stmt_state,
+                        SQLSTATE_HYC00,
+                        0,
+                        "Column type conversion not yet implemented",
+                    );
+                    return SQL_ERROR;
+                }
+            };
+            rendered.as_str()
         }
     };
-    // `value` borrow ends here — `as_text` is owned.
+    // `value` borrow ends here — `as_text` lives in `short_text` or `rendered`.
 
     let buf_elements = if hex_rendered && target_type == SQL_C_CHAR {
         let pair_bytes = match stmt_state.text_output.encoding.encode("00") {
@@ -1546,18 +1548,19 @@ fn write_captured_column(
     // offset unit matches the target C type (bytes for CHAR, UTF-16 code units
     // for WCHAR); a single column's chunk loop uses one target type throughout.
     let (rc, consumed, remaining) = if target_type == SQL_C_WCHAR {
-        let utf16: Vec<u16> = as_text.encode_utf16().skip(offset).collect();
-        let consumed = buf_elements.saturating_sub(1).min(utf16.len());
-        let rc = write_string_result(
+        let remaining = utf16_len(as_text).saturating_sub(offset);
+        let consumed = buf_elements.saturating_sub(1).min(remaining);
+        let rc = write_utf16_text_result(
             stmt_state,
-            &utf16,
+            as_text,
+            offset,
             target_value_ptr as *mut SqlWChar,
             buf_elements,
             strlen_or_ind_ptr,
         );
-        (rc, consumed, utf16.len())
+        (rc, consumed, remaining)
     } else {
-        let encoded = match stmt_state.text_output.encoding.encode(&as_text) {
+        let encoded = match stmt_state.text_output.encoding.encode(as_text) {
             Ok(encoded) => encoded,
             Err(diag) => {
                 post_diag(stmt_state, diag.into());
@@ -1577,7 +1580,7 @@ fn write_captured_column(
         if encoded.had_loss && stmt_state.text_output.warn_on_loss && rc == SQL_SUCCESS_WITH_INFO {
             match stmt_state
                 .text_output
-                .range_has_loss(&as_text, offset, consumed)
+                .range_has_loss(as_text, offset, consumed)
             {
                 Ok(true) => post_diag(stmt_state, WARN_CODE_PAGE_CONVERSION_LOSS),
                 Ok(false) => {}
@@ -3872,6 +3875,32 @@ fn write_string_result<T: Copy + Default>(
     }
 }
 
+/// [`write_string_result`] for `text` as UTF-16 from its `skip`-th code unit,
+/// encoded straight into the application buffer.
+fn write_utf16_text_result(
+    stmt_state: &mut crate::handles::stmt::StmtState,
+    text: &str,
+    skip: usize,
+    target_value_ptr: *mut SqlWChar,
+    buf_elements: usize,
+    strlen_or_ind_ptr: *mut SqlLen,
+) -> SqlReturn {
+    let byte_len = utf16_len(text).saturating_sub(skip).saturating_mul(2);
+    unsafe {
+        write_if_some(
+            strlen_or_ind_ptr,
+            SqlLen::try_from(byte_len).unwrap_or(SqlLen::MAX),
+        )
+    };
+    let truncated = unsafe { copy_utf16_from_with_nul(target_value_ptr, buf_elements, text, skip) };
+    if truncated {
+        post_diag(stmt_state, WARN_STRING_TRUNCATION);
+        SQL_SUCCESS_WITH_INFO
+    } else {
+        SQL_SUCCESS
+    }
+}
+
 /// Why a column value could not be rendered as text.
 // Shared with the bound fetch path in `fetch_scroll`.
 pub(crate) enum TextError {
@@ -4137,11 +4166,19 @@ fn finish_typed_conv(
 /// 10^4) as a fixed 4-decimal string, without the precision loss of an
 /// intermediate `f64`.
 fn money_scaled_to_string(scaled: i64) -> String {
-    let neg = scaled < 0;
+    let mut text = String::new();
+    // Writing into a `String` cannot fail.
+    let _ = write_money_scaled(&mut text, scaled);
+    text
+}
+
+/// The text [`money_scaled_to_string`] produces, written into `out`.
+fn write_money_scaled(out: &mut impl std::fmt::Write, scaled: i64) -> std::fmt::Result {
     let abs = scaled.unsigned_abs();
-    format!(
+    write!(
+        out,
         "{}{}.{:04}",
-        if neg { "-" } else { "" },
+        if scaled < 0 { "-" } else { "" },
         abs / 10_000,
         abs % 10_000
     )
@@ -4212,6 +4249,19 @@ fn strip_sub_one_leading_zero(s: String) -> String {
     }
 }
 
+/// [`strip_sub_one_leading_zero`] over rendered bytes, as the prefix to write
+/// before the rest, so a caller rendering into a stack buffer stays
+/// allocation-free.
+pub(crate) fn split_sub_one_leading_zero(rendered: &[u8]) -> (&'static [u8], &[u8]) {
+    if let Some(rest) = rendered.strip_prefix(b"0.") {
+        (b".", rest)
+    } else if let Some(rest) = rendered.strip_prefix(b"-0.") {
+        (b"-.", rest)
+    } else {
+        (b"", rendered)
+    }
+}
+
 /// Capacity including the terminator, rounded down to preserve whole hex pairs.
 pub(crate) fn hex_buffer_elements(buf_elements: usize) -> usize {
     if buf_elements == 0 {
@@ -4232,7 +4282,7 @@ pub(crate) fn hex_pair(byte: u8) -> [u8; 2] {
 
 /// Upper-case hex, two characters per byte and no `0x` prefix, matching what
 /// msodbcsql renders for a binary column read as characters.
-fn bytes_to_hex(bytes: &[u8]) -> String {
+pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         let pair = hex_pair(*b);
@@ -4241,6 +4291,85 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
         out.push(char::from(pair[1]));
     }
     out
+}
+
+/// [`copy_with_nul`] over the [`bytes_to_hex`] text of `bytes`, written
+/// straight into `dst` as `u8` or UTF-16 units instead of through a `String`.
+///
+/// # Safety
+/// - `dst`, if non-null, must be writable for `buf_len` `T`s.
+/// - `dst` and `bytes` must not overlap.
+pub(crate) unsafe fn copy_hex_with_nul<T: Copy + Default + From<u8>>(
+    dst: *mut T,
+    buf_len: usize,
+    bytes: &[u8],
+) -> bool {
+    if dst.is_null() {
+        return false;
+    }
+    let chars = bytes.len().saturating_mul(2);
+    if buf_len == 0 {
+        return chars != 0;
+    }
+    let copy_len = chars.min(buf_len - 1);
+    for (index, digit) in bytes
+        .iter()
+        .flat_map(|&byte| hex_pair(byte))
+        .take(copy_len)
+        .enumerate()
+    {
+        // SAFETY: `index < copy_len <= buf_len - 1` and `dst` is writable for
+        // `buf_len` units; application buffers need not be aligned.
+        unsafe { dst.add(index).write_unaligned(T::from(digit)) };
+    }
+    // SAFETY: as above; the terminator lands within the buffer even when the
+    // text was truncated.
+    unsafe { dst.add(copy_len).write_unaligned(T::default()) };
+    copy_len < chars
+}
+
+/// [`column_value_to_text`] for the column types whose text is short ASCII,
+/// written into `out` instead of a new `String`. A bound or `SQLGetData`
+/// character read of such a column then converts every row without touching
+/// the heap.
+///
+/// `None` for every other type, for a temporal value with no text rendering,
+/// and for text longer than `out` holds; [`column_value_to_text`] then renders
+/// the same text or reports the error.
+pub(crate) fn render_short_text<'a>(v: &ColumnValues, out: &'a mut StackText) -> Option<&'a str> {
+    use std::fmt::Write as _;
+    let written = match v {
+        ColumnValues::TinyInt(x) => write!(out, "{x}"),
+        ColumnValues::SmallInt(x) => write!(out, "{x}"),
+        ColumnValues::Int(x) => write!(out, "{x}"),
+        ColumnValues::BigInt(x) => write!(out, "{x}"),
+        ColumnValues::Real(x) => write!(out, "{x}"),
+        ColumnValues::Float(x) => write!(out, "{x}"),
+        ColumnValues::Bit(x) => out.write_str(if *x { "1" } else { "0" }),
+        ColumnValues::Decimal(d) | ColumnValues::Numeric(d) => out
+            .write_str(d.format_into(&mut [0; DECIMAL_STR_LEN]))
+            .map(|()| out.strip_sub_one_leading_zero()),
+        ColumnValues::Money(m) => write_money_scaled(out, money_scaled(m.lsb_part, m.msb_part))
+            .map(|()| out.strip_sub_one_leading_zero()),
+        ColumnValues::SmallMoney(m) => {
+            write_money_scaled(out, i64::from(m.int_val)).map(|()| out.strip_sub_one_leading_zero())
+        }
+        ColumnValues::Uuid(u) => out.write_str(
+            u.hyphenated()
+                .encode_upper(&mut uuid::Uuid::encode_buffer()),
+        ),
+        ColumnValues::Date(_)
+        | ColumnValues::Time(_)
+        | ColumnValues::DateTime(_)
+        | ColumnValues::DateTime2(_)
+        | ColumnValues::DateTimeOffset(_)
+        | ColumnValues::SmallDateTime(_) => {
+            write_datetime_parts(out, &extract_datetime_parts(v).ok()?)
+        }
+        _ => return None,
+    };
+    written.ok()?;
+    Some(out.as_str())
 }
 
 pub(crate) fn column_value_to_text(v: &ColumnValues) -> Result<String, TextError> {
@@ -5765,6 +5894,44 @@ mod tests {
         );
     }
 
+    /// `render_short_text` is the allocation-free form of `column_value_to_text`
+    /// for the types it serves: it must produce the same text, and decline only
+    /// text with no rendering or too long for its buffer.
+    #[test]
+    fn short_text_renders_what_column_value_to_text_renders() {
+        use crate::api::util::STACK_TEXT_CAPACITY;
+        use crate::test_support::short_text_sample_values;
+        use mssql_tds::datatypes::sql_string::SqlString;
+
+        let values = short_text_sample_values();
+        let mut declined = Vec::new();
+        for value in &values {
+            let expected = column_value_to_text(value).ok();
+            match render_short_text(value, &mut StackText::new()) {
+                Some(text) => assert_eq!(Some(text), expected.as_deref(), "{value:?}"),
+                None => {
+                    assert!(
+                        expected
+                            .as_ref()
+                            .is_none_or(|text| text.len() > STACK_TEXT_CAPACITY),
+                        "{value:?} declined {expected:?}"
+                    );
+                    declined.push(value);
+                }
+            }
+        }
+        // f64::MAX, f64::MIN_POSITIVE, 5e-324, and the time past midnight.
+        assert_eq!(declined.len(), 4, "{declined:?}");
+
+        for value in [
+            ColumnValues::Null,
+            ColumnValues::Bytes(vec![1]),
+            ColumnValues::String(SqlString::from_utf8_string("1".into())),
+        ] {
+            assert_eq!(render_short_text(&value, &mut StackText::new()), None);
+        }
+    }
+
     /// Seeds a statement as positioned on a row with `value` already captured
     /// for column 1, which is the state `SQLGetData` sees after the row decoder
     /// has resumed to that column.
@@ -7019,6 +7186,110 @@ mod tests {
                         );
                         assert_eq!(output, [0xAAAA; 2]);
                         assert_eq!(indicator, -99);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A non-string value read as text is rendered into a stack buffer again on
+    /// every call, so a chunked read must resume at the right unit of the same
+    /// text, narrow or wide, from a captured or a buffered row.
+    #[test]
+    fn get_data_resumes_rendered_text_in_narrow_and_wide_chunks() {
+        use mssql_tds::datatypes::column_values::{
+            SqlDateTime2, SqlDateTimeOffset, SqlMoney, SqlTime,
+        };
+        // SELECT CAST('2023-01-01 12:34:56.1234567 +05:30' AS datetimeoffset(7))
+        let utc_ticks = (7 * 3600 + 4 * 60 + 56) * 10_000_000 + 1_234_567;
+        let cases = [
+            (
+                ColumnValues::DateTimeOffset(SqlDateTimeOffset {
+                    datetime2: SqlDateTime2 {
+                        days: 738_520,
+                        time: SqlTime {
+                            time_nanoseconds: utc_ticks,
+                            scale: 7,
+                        },
+                    },
+                    offset: 330,
+                }),
+                "2023-01-01 12:34:56.1234567 +05:30",
+            ),
+            (
+                ColumnValues::Money(SqlMoney {
+                    lsb_part: -1,
+                    msb_part: -1,
+                }),
+                "-.0001",
+            ),
+            (ColumnValues::Float(1e-7), "0.0000001"),
+        ];
+        for (value, text) in &cases {
+            for (target, unit) in [(SQL_C_CHAR, 1), (SQL_C_WCHAR, 2)] {
+                for columns in [0, 2] {
+                    for capacity in [2, 5, text.len() + 1, text.len() + 2] {
+                        let h = TestHandles::with_env_dbc_stmt();
+                        if columns > 0 {
+                            let mut values = vec![ColumnValues::Null; columns];
+                            values[0] = value.clone();
+                            stmt_with_buffered_values(&h, values);
+                        } else {
+                            stmt_with_captured(&h, value.clone());
+                        }
+                        let mut delivered = String::new();
+                        loop {
+                            let mut output = vec![0xAA_u8; (capacity + 1) * unit];
+                            let mut indicator = -99;
+                            let rc = unsafe {
+                                sql_get_data(
+                                    h.stmt,
+                                    1,
+                                    target,
+                                    output.as_mut_ptr().cast(),
+                                    (capacity * unit) as SqlLen,
+                                    &mut indicator,
+                                )
+                            };
+                            let remaining = text.len() - delivered.len();
+                            let consumed = remaining.min(capacity - 1);
+                            assert_eq!(indicator, (remaining * unit) as SqlLen, "{text} {target}");
+                            let (chunk, rest) = output.split_at(consumed * unit);
+                            let chunk = if unit == 2 {
+                                let units: Vec<u16> = chunk
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .map(|pair| u16::from_le_bytes(*pair))
+                                    .collect();
+                                String::from_utf16(&units).unwrap()
+                            } else {
+                                String::from_utf8(chunk.to_vec()).unwrap()
+                            };
+                            delivered.push_str(&chunk);
+                            assert!(rest[..unit].iter().all(|byte| *byte == 0));
+                            assert!(rest[unit..].iter().all(|byte| *byte == 0xAA));
+                            if consumed == remaining {
+                                assert_eq!(rc, SQL_SUCCESS);
+                                break;
+                            }
+                            assert_eq!(rc, SQL_SUCCESS_WITH_INFO);
+                        }
+                        assert_eq!(delivered, *text, "{target} into {capacity}");
+                        let mut output = [0xAA_u8; 4];
+                        assert_eq!(
+                            unsafe {
+                                sql_get_data(
+                                    h.stmt,
+                                    1,
+                                    target,
+                                    output.as_mut_ptr().cast(),
+                                    4,
+                                    std::ptr::null_mut(),
+                                )
+                            },
+                            SQL_NO_DATA
+                        );
                     }
                 }
             }

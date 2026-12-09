@@ -10,10 +10,11 @@ use crate::api::odbc_types::{
 };
 use crate::api::sqlstate::{WARN_STRING_TRUNCATION, post_diag};
 use crate::error::HasDiagnostics;
-use mssql_tds::datatypes::sql_string::EncodingType;
-use mssql_tds::encoding_rs::{CoderResult, WINDOWS_1252};
+use mssql_tds::datatypes::sql_string::{EncodingType, ResolvedDecoder, ResolvedEncoding};
+use mssql_tds::encoding_rs::{CoderResult, Decoder, WINDOWS_1252};
 
 const CP1252_SCRATCH_UNITS: usize = 256;
+const DECODE_SCRATCH_UNITS: usize = 256;
 const UTF16_READ_CHUNK_UNITS: usize = 64;
 
 /// Resolve only when delivery can proceed: unknown LCIDs use the shared
@@ -57,6 +58,115 @@ pub(crate) unsafe fn copy_cp1252_with_nul(
     }
     unsafe { dst.add(copied).write_unaligned(0) };
     copied < bytes.len()
+}
+
+/// A streaming decoder for a string's wire encoding that, unlike
+/// [`ResolvedEncoding::try_new_decoder_without_bom_handling`], keeps the
+/// `encoding_rs` state on the stack. The OEM tables carry no state to box.
+pub(crate) enum StackDecoder {
+    EncodingRs(Decoder),
+    Oem(ResolvedDecoder),
+}
+
+impl StackDecoder {
+    pub(crate) fn new(encoding: ResolvedEncoding) -> Option<Self> {
+        match encoding.as_encoding_rs() {
+            Some(encoding) => Some(Self::EncodingRs(
+                encoding.new_decoder_without_bom_handling(),
+            )),
+            None => encoding
+                .try_new_decoder_without_bom_handling()
+                .map(Self::Oem),
+        }
+    }
+}
+
+/// A unit of decoded text: a UTF-8 byte or a UTF-16 code unit.
+pub(crate) trait DecodedUnit: Copy + Default {
+    /// Decodes `src` as the end of the input, with `encoding_rs`'s result
+    /// convention.
+    fn decode_last(
+        decoder: &mut StackDecoder,
+        src: &[u8],
+        dst: &mut [Self],
+    ) -> (CoderResult, usize, usize, bool);
+}
+
+impl DecodedUnit for u8 {
+    fn decode_last(
+        decoder: &mut StackDecoder,
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> (CoderResult, usize, usize, bool) {
+        match decoder {
+            StackDecoder::EncodingRs(decoder) => decoder.decode_to_utf8(src, dst, true),
+            StackDecoder::Oem(decoder) => decoder.decode_to_utf8(src, dst, true),
+        }
+    }
+}
+
+impl DecodedUnit for u16 {
+    fn decode_last(
+        decoder: &mut StackDecoder,
+        src: &[u8],
+        dst: &mut [u16],
+    ) -> (CoderResult, usize, usize, bool) {
+        match decoder {
+            StackDecoder::EncodingRs(decoder) => decoder.decode_to_utf16(src, dst, true),
+            StackDecoder::Oem(decoder) => decoder.decode_to_utf16(src, dst, true),
+        }
+    }
+}
+
+/// Decodes all of `bytes` into a caller buffer of `buf_len` UTF-8 bytes or
+/// UTF-16 units, leaving what decoding them to a `String` and copying that
+/// with [`copy_with_nul`] or [`copy_utf16_with_nul`] would: malformed input
+/// replaced, the prefix that fits, and a NUL. The text passes through a stack
+/// buffer instead. Returns the decoded length in units, whether it was
+/// truncated, and whether the input was malformed.
+///
+/// # Safety
+/// - `dst`, if non-null, must be writable for `buf_len` elements of `T`.
+/// - `dst` and `bytes` must not overlap.
+pub(crate) unsafe fn decode_with_nul<T: DecodedUnit>(
+    dst: *mut T,
+    buf_len: usize,
+    mut bytes: &[u8],
+    decoder: &mut StackDecoder,
+) -> (usize, bool, bool) {
+    let payload = buf_len.saturating_sub(1);
+    let mut scratch = [T::default(); DECODE_SCRATCH_UNITS];
+    let (mut decoded, mut malformed) = (0_usize, false);
+    loop {
+        let (result, read, written, errors) = T::decode_last(decoder, bytes, &mut scratch);
+        malformed |= errors;
+        let take = written.min(payload.saturating_sub(decoded));
+        if take > 0 && !dst.is_null() {
+            // SAFETY: `decoded + take <= payload < buf_len`, inside the
+            // caller's buffer. Byte copying permits an unaligned pointer.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    scratch.as_ptr().cast::<u8>(),
+                    dst.add(decoded).cast::<u8>(),
+                    take * size_of::<T>(),
+                );
+            }
+        }
+        decoded += written;
+        bytes = &bytes[read..];
+        if result == CoderResult::InputEmpty {
+            break;
+        }
+    }
+    if dst.is_null() {
+        return (decoded, false, malformed);
+    }
+    if buf_len == 0 {
+        return (decoded, decoded != 0, malformed);
+    }
+    // SAFETY: `min(decoded, payload) < buf_len`.
+    unsafe { dst.add(decoded.min(payload)).write_unaligned(T::default()) };
+    (decoded, decoded > payload, malformed)
 }
 
 /// Bit 0 of the COLMETADATA flags word marks a column nullable (`fNullable`).
@@ -134,6 +244,38 @@ pub(crate) unsafe fn copy_utf16le_with_nul(
     copied < units
 }
 
+/// Narrows ASCII-only UTF-16LE code units into bytes, one per unit. Capacity
+/// and truncation follow [`copy_with_nul`], in bytes.
+///
+/// # Safety
+/// - `dst`, if non-null, must be writable for `buf_len` bytes.
+/// - `dst` and `bytes` must not overlap.
+/// - `bytes` must hold whole UTF-16LE units, each an ASCII code point.
+pub(crate) unsafe fn copy_narrowed_utf16le_with_nul(
+    dst: *mut u8,
+    buf_len: usize,
+    bytes: &[u8],
+) -> bool {
+    debug_assert!(bytes.len().is_multiple_of(2));
+    if dst.is_null() {
+        return false;
+    }
+    let units = bytes.len() / 2;
+    if buf_len == 0 {
+        return units != 0;
+    }
+    let copied = units.min(buf_len - 1);
+    for (index, &[low, _]) in bytes.as_chunks::<2>().0.iter().take(copied).enumerate() {
+        // SAFETY: `index < copied <= buf_len - 1` and `dst` is writable for
+        // `buf_len` bytes.
+        unsafe { dst.add(index).write(low) };
+    }
+    // SAFETY: as above; the terminator lands within the buffer even when the
+    // text was truncated.
+    unsafe { dst.add(copied).write(0) };
+    copied < units
+}
+
 /// Copies `src` into a caller buffer, NUL-terminating within the buffer.
 /// Returns `true` if `src` was truncated (i.e., did not fit including the NUL
 /// terminator). A null `dst` reports no truncation - callers use it to query
@@ -186,17 +328,31 @@ pub(crate) unsafe fn copy_with_nul<T: Copy + Default>(
 /// # Safety
 /// - `dst`, if non-null, must be writable for `buf_len` `SqlWChar`s.
 pub(crate) unsafe fn copy_utf16_with_nul(dst: *mut SqlWChar, buf_len: usize, src: &str) -> bool {
+    unsafe { copy_utf16_from_with_nul(dst, buf_len, src, 0) }
+}
+
+/// [`copy_utf16_with_nul`] from the `skip`-th UTF-16 unit of `src`, so a
+/// chunked read resumes mid-text without collecting the text into a `Vec`.
+///
+/// # Safety
+/// - `dst`, if non-null, must be writable for `buf_len` `SqlWChar`s.
+pub(crate) unsafe fn copy_utf16_from_with_nul(
+    dst: *mut SqlWChar,
+    buf_len: usize,
+    src: &str,
+    skip: usize,
+) -> bool {
     if dst.is_null() {
         return false;
     }
 
-    let src_len = src.encode_utf16().count();
+    let src_len = utf16_len(src).saturating_sub(skip);
     if buf_len == 0 {
         return src_len != 0;
     }
 
     let copy_len = src_len.min(buf_len - 1);
-    for (index, unit) in src.encode_utf16().take(copy_len).enumerate() {
+    for (index, unit) in src.encode_utf16().skip(skip).take(copy_len).enumerate() {
         // SAFETY: `dst` is non-null and writable for `buf_len` units per the
         // contract, and `index < copy_len <= buf_len - 1`.
         unsafe { dst.add(index).write_unaligned(unit) };
@@ -205,6 +361,77 @@ pub(crate) unsafe fn copy_utf16_with_nul(dst: *mut SqlWChar, buf_len: usize, src
     // within the buffer even when the value was truncated.
     unsafe { dst.add(copy_len).write_unaligned(0) };
     copy_len < src_len
+}
+
+/// Length of `text` in UTF-16 code units.
+pub(crate) fn utf16_len(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    }
+}
+
+/// Bytes a [`StackText`] holds: room for any `decimal`, `money`, GUID,
+/// date/time or integer text, and for every `float` short of a huge exponent.
+pub(crate) const STACK_TEXT_CAPACITY: usize = 64;
+
+/// A [`std::fmt::Write`] sink on the stack, for the character forms that are
+/// short enough to render without a heap allocation. A write past its capacity
+/// fails, so text that does not fit is never silently cut: the caller renders
+/// it through a `String` instead.
+pub(crate) struct StackText {
+    buf: [u8; STACK_TEXT_CAPACITY],
+    len: usize,
+}
+
+impl StackText {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: [0; STACK_TEXT_CAPACITY],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        let bytes = self.buf.get(..self.len).unwrap_or_default();
+        debug_assert!(std::str::from_utf8(bytes).is_ok());
+        // SAFETY: `buf[..len]` is valid UTF-8: `write_str` only appends whole
+        // `&str`s, and `strip_sub_one_leading_zero` only removes the ASCII `0`
+        // of a leading `0.` or `-0.`, which cannot split a multi-byte sequence.
+        // Validating it again cost a bound fetch of `decimal` text about 2% of
+        // its instructions.
+        unsafe { std::str::from_utf8_unchecked(bytes) }
+    }
+
+    /// Removes the zero before the decimal point of a value below one, as
+    /// [`split_sub_one_leading_zero`](crate::api::get_data::split_sub_one_leading_zero)
+    /// describes: `0.5000` becomes `.5000`, `-0.0001` becomes `-.0001`.
+    pub(crate) fn strip_sub_one_leading_zero(&mut self) {
+        let text = self.buf.get(..self.len).unwrap_or_default();
+        let (prefix, _) = crate::api::get_data::split_sub_one_leading_zero(text);
+        // The prefix is `.` or `-.`; the zero it replaces sits just before the point.
+        if let Some(zero) = prefix.len().checked_sub(1) {
+            self.buf.copy_within(zero + 1..self.len, zero);
+            self.len -= 1;
+        }
+    }
+}
+
+impl std::fmt::Write for StackText {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self
+            .len
+            .checked_add(s.len())
+            .filter(|&end| end <= STACK_TEXT_CAPACITY)
+            .ok_or(std::fmt::Error)?;
+        self.buf
+            .get_mut(self.len..end)
+            .ok_or(std::fmt::Error)?
+            .copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
 }
 
 /// Read a UTF-16 string from a raw pointer and an explicit or NUL-terminated length.

@@ -6,11 +6,43 @@
 //! does not retain streaming state or alter the process locale.
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
+
+use mssql_tds::datatypes::sql_string::ResolvedEncoding;
+use mssql_tds::encoding_rs;
 
 use super::error::ConvError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClientEncoding(u32);
+
+/// The single-byte code pages a SQL Server collation can select.
+const SINGLE_BYTE_CODE_PAGES: [u32; 12] = [
+    437, 850, 874, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258,
+];
+
+/// The single-byte code page a column's `encoding` decodes.
+fn single_byte_code_page(encoding: ResolvedEncoding) -> Option<u32> {
+    let encoding = match encoding {
+        ResolvedEncoding::Oem437 => return Some(437),
+        ResolvedEncoding::Oem850 => return Some(850),
+        ResolvedEncoding::EncodingRs(encoding) => encoding,
+    };
+    [
+        (encoding_rs::WINDOWS_874, 874),
+        (encoding_rs::WINDOWS_1250, 1250),
+        (encoding_rs::WINDOWS_1251, 1251),
+        (encoding_rs::WINDOWS_1252, 1252),
+        (encoding_rs::WINDOWS_1253, 1253),
+        (encoding_rs::WINDOWS_1254, 1254),
+        (encoding_rs::WINDOWS_1255, 1255),
+        (encoding_rs::WINDOWS_1256, 1256),
+        (encoding_rs::WINDOWS_1257, 1257),
+        (encoding_rs::WINDOWS_1258, 1258),
+    ]
+    .into_iter()
+    .find_map(|(candidate, code_page)| (candidate == encoding).then_some(code_page))
+}
 
 #[cfg(any(test, feature = "e2e-test-client-code-page"))]
 const E2E_TEST_CLIENT_CODE_PAGE: &str = "MSSQL_ODBC_TEST_CLIENT_CODE_PAGE";
@@ -220,6 +252,40 @@ mod tests {
         assert_eq!(&*encoded.bytes, b"A");
         assert!(!encoded.had_loss);
     }
+
+    /// Multiple transliterated or unmappable characters inside a 32-character
+    /// batch must encode identically to encoding each scalar on its own (guards
+    /// against Apple's macOS 14/15 Citrus libiconv `do_conv` `off += total` bug).
+    #[test]
+    fn translit_batches_match_single_character_encoding() {
+        let samples = [
+            "ää_ä__ä___ä____ä_____ä______ä______________________".to_string(),
+            "Gr\u{fc}\u{df}e \u{2713} \u{1F600} ".repeat(40),
+        ];
+        for code_page in [1252, 1251, 932] {
+            let encoding = ClientEncoding::for_code_page(code_page).unwrap();
+            for sample in &samples {
+                let whole = encoding.encode(sample).unwrap();
+                let mut per_char = Vec::new();
+                let mut per_char_loss = false;
+                let mut scalar = [0; 4];
+                for ch in sample.chars() {
+                    let piece = encoding.encode(ch.encode_utf8(&mut scalar)).unwrap();
+                    per_char.extend_from_slice(&piece.bytes);
+                    per_char_loss |= piece.had_loss;
+                }
+                assert_eq!(
+                    whole.bytes.as_ref(),
+                    per_char.as_slice(),
+                    "code page {code_page}, sample {sample:?}"
+                );
+                assert_eq!(
+                    whole.had_loss, per_char_loss,
+                    "loss flag mismatch on code page {code_page}"
+                );
+            }
+        }
+    }
 }
 
 impl ClientEncoding {
@@ -342,6 +408,39 @@ impl ClientEncoding {
         #[cfg(test)]
         test_support::check(test_support::Call::Prefix)?;
         platform::prefix_len(self, bytes, capacity)
+    }
+
+    /// Whether `bytes` from a column that `column` decodes come back unchanged,
+    /// and without loss, from decoding and re-encoding them for this client.
+    /// Only a column in this same single-byte code page can, and only through
+    /// bytes whose own round trip does. Those are found once per code page by
+    /// running the codecs themselves, so the answer holds whatever the platform
+    /// converter does.
+    pub(crate) fn passes_through(self, column: ResolvedEncoding, bytes: &[u8]) -> bool {
+        static ROUND_TRIPS: [OnceLock<[u64; 4]>; SINGLE_BYTE_CODE_PAGES.len()] =
+            [const { OnceLock::new() }; SINGLE_BYTE_CODE_PAGES.len()];
+        let Some(index) = SINGLE_BYTE_CODE_PAGES.iter().position(|&cp| cp == self.0) else {
+            return false;
+        };
+        if single_byte_code_page(column) != Some(self.0) {
+            return false;
+        }
+        let round_trips = ROUND_TRIPS[index].get_or_init(|| {
+            let mut set = [0_u64; 4];
+            for byte in 0..=u8::MAX {
+                let source = [byte];
+                let (text, _) = column.decode_without_bom_handling(&source);
+                if platform::encode(self, &text)
+                    .is_ok_and(|(encoded, had_loss)| !had_loss && encoded == source)
+                {
+                    set[usize::from(byte / 64)] |= 1 << (byte % 64);
+                }
+            }
+            set
+        });
+        bytes
+            .iter()
+            .all(|&byte| round_trips[usize::from(byte / 64)] & (1 << (byte % 64)) != 0)
     }
 
     #[cfg(any(test, feature = "e2e-test-client-code-page"))]
@@ -594,6 +693,19 @@ mod platform {
                 error: (result == usize::MAX).then(std::io::Error::last_os_error),
             }
         }
+
+        fn reset(&mut self) {
+            // SAFETY: Passing NULL buffers resets shift state per POSIX iconv(3).
+            unsafe {
+                iconv(
+                    self.0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
     }
 
     impl Drop for Converter {
@@ -620,7 +732,18 @@ mod platform {
             let mut written = 0;
             let mut loss = false;
             loop {
-                let remaining = input.get(read..).ok_or(ConvError::Internal)?;
+                let mut remaining = input.get(read..).ok_or(ConvError::Internal)?;
+                if cfg!(target_os = "macos")
+                    && let Some(text) = source_text
+                    && let Some(ch) = text.get(read..).and_then(|s| s.chars().next())
+                {
+                    // Apple's macOS 14/15 Citrus libiconv (`citrus_iconv_std.c` `do_conv`)
+                    // advances `off += total` instead of `off = total` when `//TRANSLIT`
+                    // maps more than one character in a 32-character batch, corrupting
+                    // output and reading past `csid[32]`/`idx[32]`. Feeding one scalar
+                    // at a time keeps `*cnt == 1` so the loop exits after one iteration.
+                    remaining = &remaining[..ch.len_utf8()];
+                }
                 let tail = output.get_mut(written..).ok_or(ConvError::Internal)?;
                 let converted = converter.convert(Some(remaining), tail);
                 read += converted.read;
@@ -653,6 +776,7 @@ mod platform {
                             .fill(b'?');
                         written += replacements;
                         read += ch.len_utf8();
+                        converter.reset();
                         loss = true;
                         tracing::trace!(%error, ?to, offset = read, "Substituting unrepresentable client character");
                         continue;
@@ -662,6 +786,9 @@ mod platform {
                         Some(libc::EILSEQ | libc::EINVAL) => ConvError::InvalidCharacterValue,
                         _ => ConvError::Internal,
                     });
+                }
+                if read < input.len() && converted.read > 0 {
+                    continue;
                 }
                 break;
             }

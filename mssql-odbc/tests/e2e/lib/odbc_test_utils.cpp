@@ -78,11 +78,34 @@ std::string ConvertNativeTestText(const std::string& utf8, const std::string& en
         bool attemptUsedDefault = false;
         bool retry = false;
         while (inputLeft != 0) {
+#ifdef __APPLE__
+            // Apple's macOS 14/15 Citrus libiconv (citrus_iconv_std.c do_conv)
+            // advances off += total instead of off = total when //TRANSLIT maps
+            // multiple characters in a 32-character batch, corrupting or dropping
+            // output. Feed one UTF-8 scalar at a time so *cnt == 1.
+            const unsigned char leadByte = static_cast<unsigned char>(*input);
+            const size_t scalarBytes =
+                leadByte < 0x80 ? 1 : leadByte < 0xE0 ? 2 : leadByte < 0xF0 ? 3 : 4;
+            size_t chunkLeft = scalarBytes < inputLeft ? scalarBytes : inputLeft;
+            char* chunkIn = input;
+            const size_t converted =
+                iconv(converter.value, &chunkIn, &chunkLeft, &output, &outputLeft);
+            const size_t consumed = static_cast<size_t>(chunkIn - input);
+            input = chunkIn;
+            inputLeft -= consumed;
+            if (converted != static_cast<size_t>(-1)) {
+                if (consumed == 0) {
+                    throw std::runtime_error("iconv native test conversion made no progress");
+                }
+                continue;
+            }
+#else
             const size_t converted =
                 iconv(converter.value, &input, &inputLeft, &output, &outputLeft);
             if (converted != static_cast<size_t>(-1)) {
                 break;
             }
+#endif
             if (errno == E2BIG) {
                 if (result.size() > result.max_size() / 2) {
                     throw std::length_error("native test conversion output exceeds buffer limit");
@@ -109,6 +132,7 @@ std::string ConvertNativeTestText(const std::string& utf8, const std::string& en
             inputLeft -= sourceBytes;
             output += replacements;
             outputLeft -= replacements;
+            (void)iconv(converter.value, nullptr, nullptr, nullptr, nullptr);
             attemptUsedDefault = true;
         }
         if (retry) {

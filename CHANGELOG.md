@@ -429,6 +429,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   from for the life of the process; a rotated secret creates a new cache entry
   rather than replacing the old one.
 
+- `mssql-odbc`: integer, float, `bit`, `decimal`, `money`, GUID and date/time
+  values read as character data, through bound columns or `SQLGetData`, binary
+  bound to a binary or character buffer, and bound strings read as
+  `SQL_C_WCHAR`, or as `SQL_C_CHAR` when they are ASCII, already in the
+  client's single-byte code page, or the client code page is UTF-8, are
+  delivered without a heap allocation per value. On Windows that per-row
+  allocation could make the heap re-initialize memory on every row once
+  another thread shared it, roughly doubling bound fetch time with MARS on.
+
 - `mssql-tds`: the row cursor parks each row it positions, through
   `next_row_cursor`, `try_next_row_cursor` or a peek past the current row, in
   the allocation the previous row finished with, so reading rows one at a
