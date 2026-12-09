@@ -160,15 +160,18 @@ pub(crate) unsafe fn read_null_shape(
     }
     // SAFETY: the caller supplies a readable struct; the length check precedes the read.
     let header = unsafe { ptr.cast::<SqlSsVectorLayout>().read_unaligned() };
-    let dimensions = usize::try_from(header.dimensions).map_err(|_| VectorError::BufferSize)?;
+    // msodbcsql compares the size before the dimension, so a negative dimension
+    // with an element array is a size mismatch (22027) and without one is a
+    // bad dimension (22028).
     let expected = if header.data.is_null() {
-        size_of::<SqlSsVectorLayout>()
+        Some(size_of::<SqlSsVectorLayout>())
     } else {
-        buffer_size(dimensions)
+        usize::try_from(header.dimensions).ok().map(buffer_size)
     };
-    if usize::try_from(buffer_length) != Ok(expected) {
+    if expected.is_none() || usize::try_from(buffer_length).ok() != expected {
         return Err(VectorError::BufferSize);
     }
+    let dimensions = usize::try_from(header.dimensions).map_err(|_| VectorError::Dimension)?;
     if dimensions == 0 {
         return Err(VectorError::Dimension);
     }

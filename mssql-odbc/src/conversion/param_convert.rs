@@ -8413,7 +8413,20 @@ mod tests {
             shape(declare(&param(size_of::<SqlSsVectorLayout>()))),
             Err(VectorError::Dimension)
         );
+        unsafe { (*header_ptr).dimensions = -1 };
+        assert_eq!(
+            shape(declare(&param(size_of::<SqlSsVectorLayout>()))),
+            Err(VectorError::Dimension),
+            "without an element array, msodbcsql's size check passes and the dimension fails"
+        );
+        unsafe { (*header_ptr).data = values.as_mut_ptr() };
+        assert_eq!(
+            shape(declare(&param(buffer_size(4)))),
+            Err(VectorError::BufferSize),
+            "with an element array, msodbcsql's size check fails first"
+        );
         unsafe {
+            (*header_ptr).data = std::ptr::null_mut();
             (*header_ptr).dimensions = 4;
             (*header_ptr).base_type = 7;
         }
