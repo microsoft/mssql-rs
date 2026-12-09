@@ -5455,8 +5455,8 @@
     },
     {
       "id": "diagnose.error.localdb_path_too_long",
-      "message": "the path of the LocalDB instance's folder is too long; use a shorter path",
-      "translation": "the path of the LocalDB instance's folder is too long; use a shorter path",
+      "message": "the path of the LocalDB instance's folder in the user profile is too long; use a shorter instance name",
+      "translation": "the path of the LocalDB instance's folder in the user profile is too long; use a shorter instance name",
       "placeholders": []
     }
   ]

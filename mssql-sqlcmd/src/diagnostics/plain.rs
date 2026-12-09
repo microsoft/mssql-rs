@@ -153,13 +153,14 @@ const LOCALDB_STATUSES: [LocalDbStatus; 9] = [
         code: 0x89C5_0104,
         name: "LOCALDB_ERROR_INSTANCE_FOLDER_PATH_TOO_LONG",
         id: "diagnose.error.localdb_path_too_long",
-        english: "the path of the LocalDB instance's folder is too long; use a shorter path",
+        english: "the path of the LocalDB instance's folder in the user profile is too long; use \
+                  a shorter instance name",
     },
 ];
 
-/// The documented status a LocalDB start or query failure's text carries
-/// (`... with error code: 0x89C50107`), when it is one of
-/// [`LOCALDB_STATUSES`].
+/// The status in [`LOCALDB_STATUSES`] a LocalDB start or query failure's text
+/// carries (`... with error code: 0x89C50107`); other statuses, documented or
+/// not, are not mapped.
 fn localdb_status(text: &str) -> Option<&'static LocalDbStatus> {
     if !(text.starts_with("LocalDBStartInstance failed")
         || text.starts_with("LocalDBGetInstanceInfo failed"))
@@ -181,8 +182,8 @@ pub(super) fn localdb_status_name(text: &str) -> Option<&'static str> {
 /// The words for an I/O error the client library builds itself (LocalDB's
 /// start, query and load failures), which are not the operating system's:
 /// they name library functions and hex codes. A start or query failure with a
-/// documented status says what it means; the instance is named in the
-/// check's fields.
+/// status in [`LOCALDB_STATUSES`] says what it means; the instance is named in
+/// the check's fields.
 fn tds_io_words(text: &str) -> Option<LocalizedText> {
     if let Some(status) = localdb_status(text) {
         return Some(LocalizedText::new(status.id, status.english, vec![]));

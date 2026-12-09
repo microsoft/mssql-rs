@@ -228,11 +228,12 @@ operating system, is worded plainly too ("the LocalDB instance could not be
 started", "LocalDB could not be loaded on this computer", or, for any other
 text that names a library function or a hex code, "an input or output operation
 failed"); no platform function name, hex status or type name reaches
-the text report. A LocalDB start or query failure with a documented status
-gets that status's sentence instead ("the LocalDB instance does not exist;
-check the instance name"), and the JSON record's `code` is the status's name
-(`LOCALDB_ERROR_UNKNOWN_INSTANCE`). The JSON report keeps `tlsFailure` and its
-`phases` as they
+the text report. A LocalDB start or query failure with a documented status a
+user can act on gets that status's sentence instead ("the LocalDB instance
+does not exist; check the instance name"), and the JSON record's `code` is the
+status's name (`LOCALDB_ERROR_UNKNOWN_INSTANCE`); other statuses keep the
+generic sentence and the connect result as `code`. The JSON report keeps
+`tlsFailure` and its `phases` as they
 are, and its `errors[].message` has the same plain wording for the records of
 diagnose's own checks (`tls`, `client`, `sspi`, `gssapi`), with the platform's symbolic status of a TLS failure, when the
 library gives one, in the record's `code` (`SEC_E_UNTRUSTED_ROOT`); no string
