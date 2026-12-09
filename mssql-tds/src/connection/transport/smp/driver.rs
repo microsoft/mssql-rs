@@ -1506,6 +1506,7 @@ mod tests {
         MAX_LOCAL_INFLIGHT_SENDS_PER_SID, SmpRecvGrowthPool, SmpRecvWindow,
     };
     use crate::core::CancelHandle;
+    use crate::error::TimeoutErrorType;
 
     async fn read_smp_frame(stream: &mut DuplexStream) -> (SmpHeader, Vec<u8>) {
         let mut raw_hdr = [0u8; SMP_HEADER_SIZE];
@@ -1873,6 +1874,110 @@ mod tests {
         assert_eq!(body5, b"fifth");
     }
 
+    /// A send cancelled, or past its deadline, before it starts fails without
+    /// writing or queueing its frame, though the writer is idle and credit free:
+    /// written inline, the request would reach the server after all.
+    #[tokio::test]
+    async fn a_send_cancelled_or_late_before_it_starts_writes_nothing() {
+        let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let s = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+
+        let cancel = CancelHandle::new();
+        cancel.cancel();
+        let sent = s.send_data(b"cancelled", None, Some(&cancel)).await;
+        assert!(
+            matches!(&sent, Err(Error::OperationCancelledError(m))
+                if m == "SMP send cancelled before window credit acquired"),
+            "{sent:?}"
+        );
+        let sent = s.send_data(b"late", Some(Instant::now()), None).await;
+        assert!(
+            matches!(&sent, Err(Error::TimeoutError(TimeoutErrorType::String(m)))
+                if m == "Timed out waiting for SMP send window"),
+            "{sent:?}"
+        );
+        assert_eq!(
+            mux.data_frame_paths(),
+            (0, 0),
+            "nothing was written or queued"
+        );
+    }
+
+    /// Cancels `cancel` as it accepts the first bytes after the SYN.
+    struct CancelOnData {
+        inner: DuplexStream,
+        cancel: CancelHandle,
+        accepted: usize,
+    }
+
+    impl AsyncRead for CancelOnData {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for CancelOnData {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.accepted >= SMP_HEADER_SIZE {
+                self.cancel.cancel();
+            }
+            let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = polled {
+                self.accepted += n;
+            }
+            polled
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    impl Stream for CancelOnData {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+    }
+
+    /// A cancel that lands while its frame is written inline wins, as for a
+    /// queued frame found written: the frame is on the wire, and the sender
+    /// hears that the request was cancelled after it was sent.
+    #[tokio::test]
+    async fn a_cancel_landing_during_an_inline_write_wins() {
+        let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+        let cancel = CancelHandle::new();
+        let child = cancel.child_handle();
+        let stream = CancelOnData {
+            inner: client_io,
+            cancel,
+            accepted: 0,
+        };
+        let mux = SmpMultiplexer::start(Box::new(stream), INITIAL_SMP_WINDOW);
+        let s = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+
+        let sent = s.send_data(b"raced", None, Some(&child)).await;
+        assert!(
+            matches!(&sent, Err(Error::OperationCancelledError(m))
+                if m == "SMP send cancelled while flushing frame"),
+            "{sent:?}"
+        );
+        assert_eq!(mux.data_frame_paths(), (1, 0), "written inline");
+        let (hdr, body) = read_smp_frame(&mut server_io).await;
+        assert_eq!((hdr.seqnum, body.as_slice()), (1, &b"raced"[..]));
+    }
+
     #[tokio::test]
     async fn zero_byte_data_and_coalesced_over_32k_and_split_payloads() {
         let (client_io, mut server_io) = tokio::io::duplex(512 * 1024);
@@ -1950,14 +2055,18 @@ mod tests {
 
     #[tokio::test]
     async fn client_rejects_server_syn_and_unknown_sid() {
-        // Case 1: Server sends SYN (MC-SMP 3.3.3.1)
+        // Case 1: Server sends SYN (MC-SMP 3.3.3.1), on an open session's SID, so
+        // only the SYN check rejects it.
         let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
         let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let s0 = mux.open_session().unwrap();
         let _ = read_smp_frame(&mut server_io).await;
-        write_smp_frame(&mut server_io, SmpHeader::syn(9, 4), &[]).await;
+        write_smp_frame(&mut server_io, SmpHeader::syn(0, 4), &[]).await;
         let error = s0.recv_data().await.unwrap_err();
-        assert!(matches!(error, Error::ProtocolError(_)));
+        assert!(
+            matches!(&error, Error::ProtocolError(m) if m.contains("unexpected SMP SYN")),
+            "{error}"
+        );
         assert_eq!(
             error.to_string().matches("Protocol Error").count(),
             1,
@@ -1977,7 +2086,7 @@ mod tests {
 
     #[tokio::test]
     async fn transport_eof_fires_failure_hook_and_wakes_all_sessions() {
-        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
         let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let hook_fired = Arc::new(AtomicUsize::new(0));
         let hook_clone = Arc::clone(&hook_fired);
@@ -1987,14 +2096,17 @@ mod tests {
 
         let s0 = mux.open_session().unwrap();
         let s1 = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN 0
+        let _ = read_smp_frame(&mut server_io).await; // SYN 1
         drop(server_io);
 
-        // The queued SYNs meet the closed peer as a write error or an end of
-        // stream, whichever the driver reaches first.
+        // With nothing left to write, the driver task's read finds the end of
+        // stream: queued frames would meet the closed peer as a write error first.
         for session in [&s0, &s1] {
             let error = session.recv_data().await;
             assert!(
-                matches!(error, Err(Error::ConnectionClosed(_) | Error::Io(_))),
+                matches!(&error, Err(Error::ConnectionClosed(m))
+                    if m == "Connection closed by server while reading SMP header"),
                 "{error:?}"
             );
         }
@@ -2004,16 +2116,17 @@ mod tests {
 
     /// A session that retires the connection, because its request may still run,
     /// keeps it from recovering however the failure is published (here by the
-    /// peer's end of stream): the failure hook's probe answers that it was
-    /// retired, also when the retirement lands after the failure was published,
-    /// while the hook decides. A retirement requested first is also the failure
-    /// reported.
+    /// driver task, for the retirement's abort or the peer's end of stream): the
+    /// failure hook's probe answers that it was retired, also when the retirement
+    /// lands after the failure was published, while the hook decides. A
+    /// retirement requested first is also the failure reported.
     #[tokio::test]
     async fn a_requested_retirement_is_the_failure_reported() {
         for retired_first in [true, false] {
-            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
             let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
             let s0 = Arc::new(mux.open_session().unwrap());
+            let _ = read_smp_frame(&mut server_io).await; // SYN
             let reported = Arc::new(std::sync::Mutex::new(None));
             let (slot, session) = (Arc::clone(&reported), Arc::clone(&s0));
             mux.set_on_physical_failure(move |retired| {
@@ -2026,9 +2139,7 @@ mod tests {
                 assert!(mux.is_dead(), "dead as soon as the retirement is requested");
             }
             drop(server_io);
-            mux.shared.mark_dead(FatalSmpError::Closed(
-                "the peer ended the stream".to_string(),
-            ));
+            driver_ended(&mux).await;
             assert_eq!(
                 *reported.lock().unwrap(),
                 Some(true),
@@ -2449,6 +2560,7 @@ mod tests {
             "{sent:?}"
         );
         assert!(session.is_dead());
+        assert_eq!(mux.data_frame_paths(), (1, 0), "written inline");
     }
 
     /// A reader writes its session's ACK itself when nothing else writes, sparing
@@ -3141,7 +3253,7 @@ mod tests {
         let sessions: Vec<_> = (0..4).map(|_| mux.open_session().unwrap()).collect();
 
         // Polled together before the driver first runs, all four sends queue behind
-        // their sessions' SYNs, which are not yet stamped.
+        // their sessions' SYNs, still queued for the driver task.
         let payloads: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 100 + usize::from(i)]).collect();
         let sends = sessions
             .iter()
@@ -3697,21 +3809,110 @@ mod tests {
         assert!(s0.ended_by_peer());
     }
 
-    #[tokio::test]
+    /// A sender whose driver task ends between its liveness check and queueing
+    /// its frame, as a task on another thread can, finds the queue closed with
+    /// the frame's credit reserved. It gives the credit back and reports the
+    /// connection's failure, without the credit's guard locking the session the
+    /// sender holds, which would deadlock it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn abort_and_enqueue_failure_rolls_back_without_deadlock() {
-        let (client_io, _server_io) = tokio::io::duplex(16 * 1024);
+        let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
         let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
-        let _ = mux.runtime_handle();
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        let ended = Arc::new(AtomicBool::new(false));
+        let (ending, flag) = (Arc::clone(&mux), Arc::clone(&ended));
+        mux.shared.set_before_data_queued(move || {
+            ending.abort();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !ending.cmd_tx.is_closed() {
+                assert!(std::time::Instant::now() < deadline, "the driver task ends");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            flag.store(true, Ordering::SeqCst);
+        });
+
+        // Sent from a plain thread, so a deadlock fails the wait below.
+        let (sent_tx, sent_rx) = oneshot::channel();
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let _ = sent_tx.send(runtime.block_on(queue_data(&session, b"too late")));
+        });
+        let sent = tokio::time::timeout(Duration::from_secs(10), sent_rx)
+            .await
+            .expect("the failed enqueue returns instead of deadlocking")
+            .expect("the sender finished");
+
+        assert!(
+            ended.load(Ordering::SeqCst),
+            "the queue closed after the reservation"
+        );
+        assert!(
+            matches!(&sent, Err(Error::ConnectionClosed(m)) if m == "SMP transport connection aborted"),
+            "{sent:?}"
+        );
+        let entry = mux.shared.get_session(0).unwrap();
+        assert_eq!(
+            entry.core.lock().unwrap().reserved_sends,
+            0,
+            "the credit is given back"
+        );
+        assert!(
+            !mux.shared.has_queued_cmds(),
+            "the failed queueing is not counted"
+        );
+        assert_eq!(mux.data_frame_paths(), (0, 0));
+    }
+
+    /// A send right after `abort` fails with the abort's error before it reserves
+    /// credit: the inline write and the queue both check liveness first.
+    #[tokio::test]
+    async fn a_send_after_abort_fails_before_reserving_credit() {
+        let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let s = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        let reserved = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&reserved);
+        mux.shared
+            .set_before_data_queued(move || flag.store(true, Ordering::SeqCst));
         mux.abort();
-        // Yield so driver exits and drops cmd_rx, forcing cmd_tx.send failure path.
-        for _ in 0..5 {
-            tokio::task::yield_now().await;
-        }
-        assert!(matches!(
-            s.send_data(b"after-abort", None, None).await,
-            Err(Error::ConnectionClosed(_))
-        ));
+
+        let sent = s.send_data(b"after-abort", None, None).await;
+        assert!(
+            matches!(&sent, Err(Error::ConnectionClosed(m)) if m == "SMP transport connection aborted"),
+            "{sent:?}"
+        );
+        assert!(!reserved.load(Ordering::SeqCst), "no credit was reserved");
+        assert_eq!(
+            mux.data_frame_paths(),
+            (0, 0),
+            "nothing was written or queued"
+        );
+    }
+
+    /// A send on a session the peer closed fails at once: out of `Established`,
+    /// the session can reserve no credit, so a sender waiting for one would hang.
+    #[tokio::test]
+    async fn a_send_on_a_session_the_peer_closed_fails_at_once() {
+        let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let s = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        write_smp_frame(&mut server_io, SmpHeader::fin(0, 0, 4), &[]).await;
+        assert!(
+            s.recv_data().await.unwrap().is_none(),
+            "the peer's FIN arrived"
+        );
+
+        let sent = tokio::time::timeout(Duration::from_secs(5), s.send_data(b"late", None, None))
+            .await
+            .expect("fails instead of waiting for credit");
+        assert!(
+            matches!(&sent, Err(Error::ConnectionClosed(m)) if m == "SMP session 0 is closing or closed"),
+            "{sent:?}"
+        );
+        assert_eq!(mux.data_frame_paths(), (0, 0));
     }
 
     /// While a response streams, the driver leaves packets nobody waits for on the
@@ -3920,12 +4121,27 @@ mod tests {
         s0.set_streaming(true);
         drop(server_io);
 
-        for session in [&s0, &s1] {
-            let error = tokio::time::timeout(Duration::from_secs(2), session.recv_data())
-                .await
-                .expect("the failure reaches every session");
+        // The reader finds the end of stream on its first poll, before the driver
+        // task runs, and leaves the failure for the task to publish.
+        let first = s0.recv_data();
+        tokio::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        let cell = mux.read_cell().expect("the driver task has not run");
+        assert!(
+            cell.io.lock().unwrap().fatal.is_some(),
+            "found by the reader"
+        );
+        drop(cell);
+
+        let errors = [
+            tokio::time::timeout(Duration::from_secs(2), first).await,
+            tokio::time::timeout(Duration::from_secs(2), s1.recv_data()).await,
+        ];
+        for error in errors {
+            let error = error.expect("the failure reaches every session");
             assert!(
-                matches!(error, Err(Error::ConnectionClosed(_) | Error::Io(_))),
+                matches!(&error, Err(Error::ConnectionClosed(m))
+                    if m == "Connection closed by server while reading SMP header"),
                 "{error:?}"
             );
         }

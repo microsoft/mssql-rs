@@ -227,6 +227,11 @@ pub(crate) struct SmpShared {
     inline_data_frames: AtomicUsize,
     #[cfg(test)]
     queued_data_frames: AtomicUsize,
+    /// Runs once a `DATA` frame's send credit is reserved and before the frame is
+    /// queued, with its session locked: when a driver task ending on another
+    /// thread leaves the sender a closed queue.
+    #[cfg(test)]
+    before_data_queued: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Bits of [`SmpShared::stream_state`] counting streaming sessions, more than
@@ -267,6 +272,8 @@ impl SmpShared {
             inline_data_frames: AtomicUsize::new(0),
             #[cfg(test)]
             queued_data_frames: AtomicUsize::new(0),
+            #[cfg(test)]
+            before_data_queued: Mutex::new(None),
         }
     }
 
@@ -359,6 +366,21 @@ impl SmpShared {
             &self.queued_data_frames
         };
         frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Sets the hook run between a `DATA` frame's credit reservation and its
+    /// queueing.
+    #[cfg(test)]
+    pub(crate) fn set_before_data_queued(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_data_queued.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_before_data_queued(&self) {
+        let hook = self.before_data_queued.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// Frames that arrived while a response streamed may still be unread: a
@@ -1100,6 +1122,8 @@ impl SmpSession {
             credit: SendCreditGuard::new(Arc::clone(&self.entry)),
             done_tx,
         };
+        #[cfg(test)]
+        self.mux.shared.run_before_data_queued();
         if let Err(send_err) = self.mux.send_cmd(cmd) {
             // Release credit while holding the lock and disarm guard to avoid
             // re-entrant mutex lock on SendCreditGuard::drop.

@@ -935,6 +935,38 @@ mod tests {
         assert_eq!(s.state, SmpSessionState::Closed);
     }
 
+    /// A frame reserved before the peer's `FIN` arrived is not stamped after it
+    /// (`MC-SMP 3.1.5.1.3`): it gives up its reservation and uses no `SEQNUM`.
+    #[test]
+    fn a_frame_reserved_before_the_peer_fin_is_not_stamped_after_it() {
+        let mut s = SmpSessionCore::fixed(5, INITIAL_SMP_WINDOW);
+        assert!(s.try_reserve_send());
+        s.on_recv_fin(&SmpHeader::fin(5, 0, 4)).unwrap();
+        assert!(matches!(
+            s.stamp_data(3),
+            Err(Error::ConnectionClosed(m)) if m.contains("FinReceived")
+        ));
+        assert_eq!((s.reserved_sends, s.seq_num_for_send), (0, 0));
+    }
+
+    /// No `ACK` is stamped once the session left `Established`, though one was
+    /// due: the peer may already have recycled the SID.
+    #[test]
+    fn no_ack_is_stamped_after_the_peer_fin() {
+        let mut s = SmpSessionCore::fixed(6, INITIAL_SMP_WINDOW);
+        for seq in 1..=2u32 {
+            let hdr = SmpHeader::data(6, 1, seq, 4).unwrap();
+            s.on_recv_data(&hdr, b"x").unwrap();
+        }
+        assert!(!s.consume_recv_packet(Instant::now).unwrap().1);
+        assert!(
+            s.consume_recv_packet(Instant::now).unwrap().1,
+            "an ACK is due"
+        );
+        s.on_recv_fin(&SmpHeader::fin(6, 0, 4)).unwrap();
+        assert_eq!(s.stamp_ack_if_needed(), None);
+    }
+
     #[test]
     fn local_send_quota_bounds_large_peer_window() {
         let mut s = SmpSessionCore::fixed(7, INITIAL_SMP_WINDOW);
