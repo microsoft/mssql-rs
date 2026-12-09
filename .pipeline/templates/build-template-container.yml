@@ -533,6 +533,32 @@ steps:
     failTaskOnFailedTests: false
     publishRunAttachments: true
 
+# Microsoft.Data.SqlClient, an independent TDS and MC-SMP client, reads plain,
+# typed, error and MARS responses from mssql-mock-tds over loopback, so this
+# needs neither SQL Server nor the test network. The script installs .NET.
+- script: |
+    BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
+
+    bash .pipeline/scripts/docker-cargo-run.sh --rm \
+      -v $PWD:/workspace \
+      -v $HOME/.cargo/registry:/root/.cargo/registry \
+      -v $HOME/.cargo/git:/root/.cargo/git \
+      -w /workspace \
+      $BUILD_IMAGE \
+      bash /workspace/.pipeline/scripts/containerized-sqlclient-reference.sh
+  displayName: Run SqlClient reference check (mssql-mock-tds)
+  condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'), ne('${{ parameters.architecture }}', 'ARM64'))
+
+- task: PublishTestResults@2
+  condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'), ne('${{ parameters.architecture }}', 'ARM64'))
+  displayName: Publish SqlClient reference check results (mssql-mock-tds)
+  inputs:
+    testResultsFormat: JUnit
+    testResultsFiles: $(Build.SourcesDirectory)/target/nextest/sqlclient-reference/junit.xml
+    testRunTitle: $(System.PhaseName)-SqlClient-Reference
+    failTaskOnFailedTests: false
+    publishRunAttachments: true
+
 - ${{ if eq(parameters.runRecoveryAuthTests, true) }}:
   - script: |
       set -euo pipefail

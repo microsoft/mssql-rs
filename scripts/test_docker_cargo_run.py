@@ -201,7 +201,7 @@ def test_recovery_container_does_not_mount_host_python(run_wrapper):
     ("template", "count", "shared", "non_pr"),
     [
         (
-            "build-template-container.yml", 13,
+            "build-template-container.yml", 14,
             {
                 "Build in Container",
                 "Build JavaScript bindings",

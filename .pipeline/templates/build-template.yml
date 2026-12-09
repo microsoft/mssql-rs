@@ -202,7 +202,7 @@ steps:
   # `none()` builds and lists every test binary without running any. With
   # --no-report, cargo-llvm-cov keeps the build for the run step.
   - ${{ if eq(parameters.prebuildTests, true) }}:
-    - script: cargo llvm-cov nextest -E 'none()' --no-tests=pass --frozen --no-report --all-targets --package mssql-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --features mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time --profile ci
+    - script: cargo llvm-cov nextest -E 'none()' --no-tests=pass --frozen --no-report --all-targets --package mssql-tds --package mssql-mock-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --features mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time --profile ci
       displayName: Build tests (Rust workspace driver packages)
       condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
@@ -210,7 +210,7 @@ steps:
 
   - script: |
         export CERT_HOST_NAME="sql1"
-        cargo llvm-cov nextest ${{ parameters.testFilter }} --frozen --no-report --all-targets --package mssql-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --features mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time --no-fail-fast --profile ci --success-output immediate
+        cargo llvm-cov nextest ${{ parameters.testFilter }} --frozen --no-report --all-targets --package mssql-tds --package mssql-mock-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --features mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time --no-fail-fast --profile ci --success-output immediate
     displayName: Run tests (Rust workspace driver packages)
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
@@ -309,7 +309,7 @@ steps:
   # `test-util` feature) used to drive a `TdsClient` from scripted tokens in
   # unit tests; it is not product code, so it is excluded from coverage.
   - ${{ if eq(parameters.backgroundCoverageReport, false) }}:
-    - script: cargo llvm-cov report --package mssql-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --ignore-filename-regex 'test_client_support\.rs' --cobertura --output-path "$(Build.SourcesDirectory)/target/cobertura.xml"
+    - script: cargo llvm-cov report --package mssql-tds --package mssql-mock-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --ignore-filename-regex 'test_client_support\.rs' --cobertura --output-path "$(Build.SourcesDirectory)/target/cobertura.xml"
       condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
       workingDirectory: "$(Build.SourcesDirectory)"
       displayName: Save Rust coverage in Cobertura format
@@ -322,7 +322,7 @@ steps:
         artifactName: "CoberturaCoverageRust_${{ parameters.osType }}_$(coverageAttempt.value)"
 
   - ${{ if eq(parameters.backgroundCoverageReport, true) }}:
-    - script: bash .pipeline/scripts/background-step.sh start "$(Agent.TempDirectory)/rust-cobertura" cargo llvm-cov report --package mssql-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --ignore-filename-regex 'test_client_support\.rs' --cobertura --output-path "$(Build.SourcesDirectory)/target/cobertura.xml"
+    - script: bash .pipeline/scripts/background-step.sh start "$(Agent.TempDirectory)/rust-cobertura" cargo llvm-cov report --package mssql-tds --package mssql-mock-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --ignore-filename-regex 'test_client_support\.rs' --cobertura --output-path "$(Build.SourcesDirectory)/target/cobertura.xml"
       condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
       workingDirectory: "$(Build.SourcesDirectory)"
       displayName: Start Rust coverage report in the background

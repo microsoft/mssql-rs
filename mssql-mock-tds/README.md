@@ -28,6 +28,13 @@ not as a database or authentication service.
   `nvarchar(max)`, `varchar(max)`, and `varbinary(max)` values, including NULLs.
 - **Fault injection:** response delays, informational messages, errors, and
   raw data-classification tokens through the library API.
+- **MARS:** concurrent SMP sessions, flow control, cancellation, and
+  configurable frame splitting or stalls. Each connection records its SMP
+  `SYN` windows, client `ACK`s, per-session TDS packet log (type, status
+  bits, ALL_HEADERS transaction descriptor), and RPC calls by `ProcID` and
+  handle. A client that sends past the
+  advertised window, interrupts a request with ATTENTION, or sends an unknown
+  or malformed packet is disconnected, and the violation is recorded.
 - **Redirection:** plain and enhanced login routing through the library API.
 - **Test lifecycle:** concurrent connections, connection inspection, and
   shutdown signalling.
@@ -66,7 +73,8 @@ Run `mssql-mock-tds --help` for all options.
 | `-v, --verbose...` | `-v` for debug logging, `-vv` for trace | Info |
 | `-h, --help` | Show help | - |
 
-TLS modes require either `--pfx` or both `--cert` and `--key`. The CLI ignores
+Like SQL Server, the TDS 7.4 listener negotiates at most TLS 1.2; use the TDS 8.0
+strict listener for TLS 1.3. TLS modes require either `--pfx` or both `--cert` and `--key`. The CLI ignores
 redirection options in TLS modes. `RUST_LOG`, when set to a valid filter,
 overrides the verbosity flags.
 
@@ -114,9 +122,13 @@ The registry includes `SELECT 1` and `SELECT CAST(1 AS BIGINT), 2, 3` by default
 Registering the same query again replaces its response.
 
 Use `QueryResponse::with_delay` with `TM_BEGIN_DELAY_KEY`, `TM_COMMIT_DELAY_KEY`,
-or `TM_ROLLBACK_DELAY_KEY` to delay transaction responses. `ATTENTION_DELAY_KEY`
+or `TM_ROLLBACK_DELAY_KEY` to delay transaction responses.
+`TM_BEGIN_COMPLETION_DELAY_KEY` sends a BEGIN's transaction `ENVCHANGE` at once
+and holds back its DONE, so a timeout or cancellation lands after the
+transaction began. `ATTENTION_DELAY_KEY`
 delays cancellation acknowledgements, including those interrupting a delayed
-query, so tests can exercise unresponsive-peer cleanup.
+query, so tests can exercise unresponsive-peer cleanup. The `info_tokens` of a
+response registered under `TM_INFO_KEY` precede every transaction response.
 
 ### Supported data types
 
@@ -248,7 +260,17 @@ transaction-begin replies respectively.
 set's metadata. `set_data_classification_ack` (`DataClassificationAck`) controls
 how Login7's Data Classification request is acknowledged; with
 `set_session_recovery` and `close_connection_after`, tests can drive session
-recovery.
+recovery. Under MARS, `fin_session_after` closes the session that answered a
+SQL batch with a server `FIN` once its response is sent. A request carrying
+`RESETCONNECTION` is acknowledged with its `ENVCHANGE` (type 18), with or
+without MARS, unless `SmpMockConfig::omit_reset_connection_ack` is set.
+`set_database_change` and `set_language_change` start a SQL batch's
+answer with a Database or Language `ENVCHANGE`, as `USE` and `SET LANGUAGE` do,
+whether or not the batch is registered.
+`set_update_count` answers a SQL batch like a DML statement: no result set,
+only a final DONE reporting the rows updated. `ConnectionStore::login_details`
+reports whether a Login7 was a session-recovery reconnect and, if so, which
+database its recovery data asked to return to.
 
 ## Current limitations
 
@@ -257,9 +279,9 @@ recovery.
 | SQL execution | No SQL engine or persistent data. Batch matching is case-insensitive and exact after parsing; no regex or wildcard matching. |
 | Unregistered requests | Unmatched SQL batches and RPCs return an empty DONE response, not an unknown-query error. Register expected responses explicitly. |
 | RPC | Matches registered text as uppercase UTF-16LE bytes within the raw request; send uppercase SQL on this path. `sp_prepexec`, `sp_execute`, and `sp_unprepare` share the connection's handles; a handle the mock did not issue is matched by text like any other RPC. No general parameter decoder, stored-procedure execution, or cursor engine. |
-| Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Isolation and data changes are not enforced. |
-| Types and metadata | Only the types above are exposed; metadata is simplified, not a full SQL Server schema model. |
-| Packet sizes | Responses are not fragmented. Keep each complete response within the advertised 4096-byte packet size, including the 8-byte header and all tokens; clients such as `TdsClient` reject larger packets. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
+| Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Under MARS, as in SQL Server, a commit or rollback fails with error 3981, and a begin outside a transaction with error 3988, while another request still runs or has output it could not send. `SmpMockConfig::empty_eom_after_response` with `empty_eom_delay` holds back the packet ending each response, keeping a request that read its final DONE pending meanwhile; `SmpConnectionDetails::tm_requests_beside_pending` records every transaction request received while another request was pending. Isolation and data changes are not enforced. |
+| Types and metadata | Only the types above are exposed, and every column is reported as nullable; metadata is simplified, not a full SQL Server schema model. |
+| Packet sizes | Query results are split across the advertised 4096-byte TDS packets, including under MARS. SQL batch requests spanning several packets are reassembled before matching; under MARS, RPC and bulk-load requests are reassembled too. Bulk-load rows are not stored; the mock answers with DONE. |
 | Authentication | Login flows and token inspection are test aids, not credential verification. |
 | TLS redirection | CLI redirection is ignored in TLS modes; public constructors do not combine TLS with redirection. |
 
@@ -268,13 +290,27 @@ recovery.
 From the repository root:
 
 ```sh
-cargo nextest run --frozen -p mssql-mock-tds --lib
+cargo nextest run --frozen -p mssql-mock-tds
 cargo nextest run --frozen -p mssql-tds --test test_mock_server
+cargo nextest run --frozen -p mssql-tds --test test_mars
 ```
 
+The mock crate includes fixed-byte TDS cases and a raw SMP peer independent of
+the mock's SMP encoder/decoder; no platform-specific database driver is needed.
 TLS tests in this integration target and `test_mock_server_tls` require
 [test certificates](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/tests/test_certificates/README.md).
 No live SQL Server is needed for the mock-server tests.
+
+`tests/sqlclient_reference.rs` also runs an independent client,
+[Microsoft.Data.SqlClient](https://www.nuget.org/packages/Microsoft.Data.SqlClient),
+through plain, typed, error, and MARS scenarios. It forces SqlClient's managed
+networking, so every OS runs the same client code. The test needs the
+[.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) and NuGet
+access, so it is ignored by default; CI runs it on Linux x64 pull requests:
+
+```sh
+cargo nextest run --frozen -p mssql-mock-tds --test sqlclient_reference --run-ignored only
+```
 
 | Module | Responsibility |
 |---|---|

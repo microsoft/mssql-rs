@@ -1,0 +1,192 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Microsoft.Data.SqlClient, an independent TDS and MC-SMP implementation, reads
+//! the mock's plain, typed, error and MARS responses through `tests/sqlclient`.
+//! The client forces SqlClient's managed networking, so every OS runs the same
+//! client code. Needs the .NET 10 SDK and NuGet access:
+//! `cargo nextest run -p mssql-mock-tds --test sqlclient_reference --run-ignored only`.
+
+use std::process::Output;
+use std::time::Duration;
+
+use mssql_mock_tds::{
+    ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SqlDataType, TerminalError,
+};
+use tokio::process::Command;
+use tokio::sync::oneshot;
+
+const PROJECT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/sqlclient/SqlClientReference.csproj"
+);
+
+fn ints(values: &[i32]) -> QueryResponse {
+    QueryResponse::new(
+        vec![ColumnDefinition::new("v", SqlDataType::Int)],
+        values
+            .iter()
+            .map(|&value| Row::new(vec![ColumnValue::Int(value)]))
+            .collect(),
+    )
+}
+
+// Every value shape the mock documents, plus empty and NULL variants.
+fn types() -> QueryResponse {
+    let columns = [
+        ("tiny", SqlDataType::TinyInt),
+        ("small", SqlDataType::SmallInt),
+        ("big", SqlDataType::BigInt),
+        ("n\u{e9}v\u{1f600}", SqlDataType::NVarChar),
+        ("plp", SqlDataType::NVarCharMax),
+        ("nul", SqlDataType::Int),
+        ("bin", SqlDataType::VarBinaryMax),
+        ("txt", SqlDataType::VarCharMax),
+    ]
+    .map(|(name, data_type)| ColumnDefinition::new(name, data_type));
+    let smiley: Vec<u16> = "\u{1f600}".encode_utf16().collect();
+    QueryResponse::new(
+        columns.to_vec(),
+        vec![
+            Row::new(vec![
+                ColumnValue::TinyInt(255),
+                ColumnValue::SmallInt(-2),
+                ColumnValue::BigInt(-9_007_199_254_740_993),
+                ColumnValue::NVarChar("\u{e9}\u{1f600}".into()),
+                // The surrogate pair straddles a PLP chunk boundary.
+                ColumnValue::NVarCharMax(vec![vec![u16::from(b'a'), smiley[0]], vec![smiley[1]]]),
+                ColumnValue::Null,
+                ColumnValue::VarBinaryMax(vec![vec![1, 2], vec![3]]),
+                // 0xE9 is "é" in code page 1252, used by SQL_Latin1_General_CP1_CI_AS.
+                ColumnValue::VarCharMax(vec![b"caf".to_vec(), vec![0xe9]]),
+            ]),
+            Row::new(vec![
+                ColumnValue::TinyInt(0),
+                ColumnValue::SmallInt(i16::MAX),
+                ColumnValue::BigInt(1),
+                ColumnValue::NVarChar(String::new()),
+                ColumnValue::NVarCharMaxNull,
+                ColumnValue::Int(7),
+                ColumnValue::VarBinaryMax(Vec::new()),
+                ColumnValue::VarCharMax(Vec::new()),
+            ]),
+        ],
+    )
+}
+
+async fn dotnet(args: &[&str], limit: Duration) -> Output {
+    let output = tokio::time::timeout(
+        limit,
+        Command::new("dotnet")
+            .args(args)
+            .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+            .env("DOTNET_NOLOGO", "1")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("dotnet {args:?} timed out"))
+    .expect("failed to start dotnet; install the .NET 10 SDK");
+    assert!(
+        output.status.success(),
+        "dotnet {args:?} failed ({}):\n{}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    output
+}
+
+#[tokio::test]
+#[ignore = "needs the .NET 10 SDK and NuGet access; run with --run-ignored only"]
+async fn sqlclient_reads_plain_typed_error_and_mars_responses() {
+    // On failure, nextest prints the mock's side of the exchange.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("mssql_mock_tds=debug")
+        .with_test_writer()
+        .try_init();
+    dotnet(
+        &["build", PROJECT, "--configuration", "Release"],
+        Duration::from_secs(480),
+    )
+    .await;
+
+    let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().port().to_string();
+    {
+        let registry = server.query_registry();
+        let mut registry = registry.lock().await;
+        registry.register("SELECT A", ints(&[11, 12]));
+        registry.register("SELECT B", ints(&[21, 22]));
+        registry.register("SELECT TYPES", types());
+        registry.register(
+            "SELECT ERR",
+            QueryResponse::error_only(TerminalError::new(
+                50001,
+                16,
+                "mock failure \u{e9}\u{1f600}",
+            )),
+        );
+    }
+    let store = server.connection_store();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+
+    let output = dotnet(
+        &[
+            "run",
+            "--project",
+            PROJECT,
+            "--configuration",
+            "Release",
+            "--no-build",
+            "--",
+            &port,
+        ],
+        Duration::from_secs(60),
+    )
+    .await;
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            "plain: [v:int] 11 | 12",
+            "types: [tiny:tinyint small:smallint big:bigint n\u{e9}v\u{1f600}:nvarchar \
+             plp:nvarchar nul:int bin:varbinary txt:varchar] \
+             255,-2,-9007199254740993,'\u{e9}\u{1f600}','a\u{1f600}',NULL,0x010203,'caf\u{e9}' \
+             | 0,32767,1,'',NULL,7,0x,''",
+            "error: 50001 16 1 1 mock failure \u{e9}\u{1f600}",
+            "after error: [v:int] 21 | 22",
+            "mars: A=11 B=21 A=12 B=22",
+        ]
+    );
+
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let store = store.lock().await;
+    let ids: Vec<u64> = store.all().keys().copied().collect();
+    assert_eq!(ids.len(), 2, "expected one plain and one MARS connection");
+    let server_name = format!("tcp:127.0.0.1,{port}");
+    // MS-TDS 2.2.5.3.2: autocommit descriptors. Under MARS SqlClient sends its
+    // count of open results (TdsParser.WriteMarsHeaderData), so 2 for reader B.
+    for (&id, headers) in ids.iter().zip([vec![(0, 1); 4], vec![(0, 1), (0, 2)]]) {
+        let info = store.get(id).unwrap();
+        assert_eq!(
+            info.received_server_name.as_deref(),
+            Some(server_name.as_str())
+        );
+        assert_eq!(info.transaction_descriptor_headers, headers);
+    }
+    let plain = store.smp_details(ids[0]).unwrap();
+    assert!(!plain.mars_negotiated);
+    assert!(plain.opened_sids.is_empty());
+    let mars = store.smp_details(ids[1]).unwrap();
+    assert!(mars.mars_negotiated);
+    // SqlClient opens a default MARS session (SID 0) after login, then a pooled
+    // session per open reader (TdsParser.EnableMars and GetSession).
+    assert_eq!(mars.opened_sids, [0, 1, 2]);
+}

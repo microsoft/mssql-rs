@@ -171,7 +171,7 @@ impl ColumnDefinition {
         Self {
             name: name.into(),
             data_type,
-            collation: [0x09, 0x04, 0xD0, 0x00, 0x34], // SQL_Latin1_General_CP1_CI_AS
+            collation: crate::protocol::DEFAULT_COLLATION,
         }
     }
 }
@@ -394,6 +394,16 @@ pub const TM_COMMIT_DELAY_KEY: &str = "__MOCK_TDS_TM_COMMIT_DELAY__";
 /// Delays a transaction rollback response, using only [`QueryResponse::delay`].
 pub const TM_ROLLBACK_DELAY_KEY: &str = "__MOCK_TDS_TM_ROLLBACK_DELAY__";
 
+/// Makes a transaction commit fail with SQL Server's error 3902 instead of
+/// committing; only the key's presence is consulted.
+pub const TM_COMMIT_ERROR_KEY: &str = "__MOCK_TDS_TM_COMMIT_ERROR__";
+
+/// Makes the mock server send the registered response's
+/// [`QueryResponse::info_tokens`] ahead of every transaction manager response
+/// (begin, commit, rollback, save), failed or not. Nothing else in the
+/// registered response is consulted.
+pub const TM_INFO_KEY: &str = "__MOCK_TDS_TM_INFO__";
+
 /// Delays ATTENTION acknowledgement to exercise cancellation settlement limits.
 pub const ATTENTION_DELAY_KEY: &str = "__MOCK_TDS_ATTENTION_DELAY__";
 /// Reserved [`QueryRegistry`] key that delays the mock server's answer to an
@@ -432,6 +442,14 @@ pub struct QueryRegistry {
     following_result_sets: HashMap<String, Vec<ResultSetResponse>>,
     /// Queries after whose response the server closes the connection.
     closing_queries: HashSet<String>,
+    /// Queries after whose response the server closes their `[MC-SMP]` session.
+    fin_queries: HashSet<String>,
+    /// Database each listed SQL batch changes to (see [`Self::set_database_change`]).
+    database_changes: HashMap<String, String>,
+    /// Language each listed SQL batch changes to (see [`Self::set_language_change`]).
+    language_changes: HashMap<String, String>,
+    /// Rows each listed SQL batch reports as updated (see [`Self::set_update_count`]).
+    update_counts: HashMap<String, u64>,
     /// Whether Login7's session-recovery request (feature `0x01`) is acknowledged.
     session_recovery: bool,
     data_classification_ack: DataClassificationAck,
@@ -459,6 +477,10 @@ impl QueryRegistry {
             data_classification: HashMap::new(),
             following_result_sets: HashMap::new(),
             closing_queries: HashSet::new(),
+            fin_queries: HashSet::new(),
+            database_changes: HashMap::new(),
+            language_changes: HashMap::new(),
+            update_counts: HashMap::new(),
             session_recovery: false,
             data_classification_ack: DataClassificationAck::default(),
             json_ack: None,
@@ -486,6 +508,10 @@ impl QueryRegistry {
         self.data_classification.remove(&query);
         self.following_result_sets.remove(&query);
         self.closing_queries.remove(&query);
+        self.fin_queries.remove(&query);
+        self.database_changes.remove(&query);
+        self.language_changes.remove(&query);
+        self.update_counts.remove(&query);
     }
 
     /// Closes the connection after answering `query`, which must be registered.
@@ -499,6 +525,58 @@ impl QueryRegistry {
     /// Whether the connection closes after answering `query`.
     pub fn closes_connection_after(&self, query: &str) -> bool {
         self.closing_queries.contains(&query.to_uppercase())
+    }
+
+    /// Under MARS, closes the session that ran `query` with a server `FIN`
+    /// (`MC-SMP 3.1.5.1.3`) once its response is sent. Applies to SQL batches.
+    pub fn fin_session_after(&mut self, query: impl Into<String>) {
+        self.fin_queries.insert(query.into().to_uppercase());
+    }
+
+    /// Whether the session that ran `query` is closed after its response.
+    pub fn fins_session_after(&self, query: &str) -> bool {
+        self.fin_queries.contains(&query.to_uppercase())
+    }
+
+    /// Makes the answer to the SQL batch `query` start with a Database `ENVCHANGE`
+    /// (`MS-TDS 2.2.7.9`) to `database`, as a batch running `USE database` does.
+    pub fn set_database_change(&mut self, query: impl Into<String>, database: impl Into<String>) {
+        self.database_changes
+            .insert(query.into().to_uppercase(), database.into());
+    }
+
+    /// The database the answer to `query` changes to, if any.
+    pub fn database_change(&self, query: &str) -> Option<&str> {
+        self.database_changes
+            .get(&query.to_uppercase())
+            .map(String::as_str)
+    }
+
+    /// Makes the answer to the SQL batch `query` start with a Language
+    /// `ENVCHANGE` (`MS-TDS 2.2.7.9`) to `language`, as a batch running
+    /// `SET LANGUAGE` does; it follows the Database `ENVCHANGE` when both are set.
+    pub fn set_language_change(&mut self, query: impl Into<String>, language: impl Into<String>) {
+        self.language_changes
+            .insert(query.into().to_uppercase(), language.into());
+    }
+
+    /// The language the answer to `query` changes to, if any.
+    pub fn language_change(&self, query: &str) -> Option<&str> {
+        self.language_changes
+            .get(&query.to_uppercase())
+            .map(String::as_str)
+    }
+
+    /// Answers the SQL batch `query` like a DML statement: no result set, only
+    /// a final DONE reporting `rows` rows updated (see
+    /// [`build_update_count_response`](crate::protocol::build_update_count_response)).
+    pub fn set_update_count(&mut self, query: impl Into<String>, rows: u64) {
+        self.update_counts.insert(query.into().to_uppercase(), rows);
+    }
+
+    /// The rows the answer to `query` reports as updated, if set.
+    pub fn update_count(&self, query: &str) -> Option<u64> {
+        self.update_counts.get(&query.to_uppercase()).copied()
     }
 
     /// Acknowledge Login7's session-recovery request so clients can reconnect.
@@ -747,6 +825,49 @@ mod tests {
         assert_eq!(int_val.data_type(), SqlDataType::Int);
         int_val.write_to_buffer(&mut buf);
         assert_eq!(&buf[..], &[4, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn scalar_and_plp_values_have_fixed_wire_bytes() {
+        // MS-TDS 2.2.5.4.4, 2.2.5.5 and 2.2.7.20.
+        let cases: Vec<(ColumnValue, &[u8])> = vec![
+            (ColumnValue::TinyInt(255), &[1, 0xff]),
+            (ColumnValue::SmallInt(-12345), &[2, 0xc7, 0xcf]),
+            (ColumnValue::Int(0x1234_5678), &[4, 0x78, 0x56, 0x34, 0x12]),
+            (
+                ColumnValue::BigInt(0x0102_0304_0506_0708),
+                &[8, 8, 7, 6, 5, 4, 3, 2, 1],
+            ),
+            (ColumnValue::Null, &[0]),
+            (ColumnValue::NVarChar(String::new()), &[0, 0]),
+            (
+                ColumnValue::NVarChar("A\u{1f642}".to_string()),
+                &[6, 0, 0x41, 0, 0x3d, 0xd8, 0x42, 0xde],
+            ),
+            (
+                ColumnValue::NVarCharMax(Vec::new()),
+                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            (ColumnValue::NVarCharMaxNull, &[0xff; 8]),
+            (
+                ColumnValue::NVarCharMax(vec![vec![0x41, 0xd83d], vec![0xde42]]),
+                &[
+                    6, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0x41, 0, 0x3d, 0xd8, 2, 0, 0, 0, 0x42,
+                    0xde, 0, 0, 0, 0,
+                ],
+            ),
+            (
+                ColumnValue::VarBinaryMax(vec![vec![1, 2], vec![0xff]]),
+                &[
+                    3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0xff, 0, 0, 0, 0,
+                ],
+            ),
+        ];
+        for (value, expected) in cases {
+            let mut actual = BytesMut::new();
+            value.write_to_buffer(&mut actual);
+            assert_eq!(actual.as_ref(), expected, "{value:?}");
+        }
     }
 
     #[test]

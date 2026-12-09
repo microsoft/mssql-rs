@@ -26,6 +26,31 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
+| `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
+
+## MS-TDS 2.2.5.4.3 / 2.2.7.4 — `INTNTYPE` columns without `fNullable`
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.5.4.3` gives `INTNTYPE` (`0x26`) values a
+length byte and says nullable values use it, while `2.2.5.4.2` returns non-nullable values with
+fixed-length types such as `INT4TYPE`. Neither section nor the `COLMETADATA` `fNullable` flag in
+`2.2.7.4` says how a client reads an `INTNTYPE` column whose `fNullable` is `0`.
+
+**What really happens.** `Microsoft.Data.SqlClient` derives each column's row encoding from
+`fNullable` and reads a non-nullable `INTNTYPE` column as its fixed-length counterpart. It then
+takes the length byte as data — an `int` value of `1` arrives as `260` — and fails on the leftover
+byte with "Internal connection fatal error. Error state: 15, Token : 0".
+
+**Resolution (what we do).** `mssql-mock-tds` sets `fNullable` on every column it describes: each
+uses a length-prefixed type and can carry `NULL`.
+
+**Authoritative source.** `Microsoft.Data.SqlClient` (`TdsParser.cs`:
+`col.TdsType = col.IsNullable ? col.MetaType.NullableType : col.MetaType.TDSType`), observed with
+`Microsoft.Data.SqlClient` 8.0.0 against `mssql-mock-tds`.
+
+**Pinned by.** `mssql-mock-tds/src/protocol.rs` + `test_select_one_result`,
+`string_column_metadata_carries_the_sql_latin1_collation`;
+`mssql-mock-tds/tests/sqlclient_reference.rs` +
+`sqlclient_reads_plain_typed_error_and_mars_responses`.
 
 ## Entry template
 
