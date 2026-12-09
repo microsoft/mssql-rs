@@ -1986,6 +1986,143 @@ async fn mock_mars_bulk_copy_returning_with_its_transaction_open_retires_the_con
     let _ = server_handle.await;
 }
 
+/// A command sent by each path that waits for the transaction lock.
+#[derive(Debug, Clone, Copy)]
+enum LockedCommand {
+    Batch,
+    SpExecuteSql,
+    StoredProcedure,
+    PreparedBatch,
+}
+
+/// Runs `command` on the primary client with a two-second timeout while a
+/// request's BEGIN holds the transaction lock for one second; the command's
+/// response arrives `response_delay` after its request. Returns the command's
+/// outcome and how long it took.
+async fn command_behind_a_transaction_request(
+    command: LockedCommand,
+    response_delay: Duration,
+) -> (mssql_tds::core::TdsResult<()>, Duration) {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            "SELECT LOCKED",
+            int_rows_response("v", &[1]).with_delay(response_delay),
+        );
+        reg.register(
+            mssql_mock_tds::RPC_DELAY_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(response_delay),
+        );
+        reg.register(
+            mssql_mock_tds::TM_BEGIN_DELAY_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(1)),
+        );
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut statement = mssql_tds::connection::tds_client::PreparedStatement::new("SELECT LOCKED");
+    let mut orphaned = None;
+    if matches!(command, LockedCommand::PreparedBatch) {
+        client
+            .execute_prepared(&mut statement, Vec::new(), &mut orphaned, ())
+            .await
+            .unwrap();
+        drain_results(&mut client).await.unwrap();
+    }
+    let mut holder = client.create_request().unwrap();
+    let begin = tokio::spawn(async move {
+        holder
+            .begin_transaction_with_options(TransactionIsolationLevel::ReadCommitted, None, ())
+            .await
+    });
+    wait_for_smp_details(&store, |smp| {
+        smp.tds_packets.iter().any(|p| p.packet_type == 0x0E)
+    })
+    .await;
+
+    let options = ExecuteOptions {
+        timeout: Some(2),
+        ..Default::default()
+    };
+    let started = std::time::Instant::now();
+    let outcome = match command {
+        LockedCommand::Batch => client
+            .execute("SELECT LOCKED".to_string(), options)
+            .await
+            .map(|_| ()),
+        LockedCommand::SpExecuteSql => client
+            .execute_sp_executesql("SELECT LOCKED".to_string(), Vec::new(), options)
+            .await
+            .map(|_| ()),
+        LockedCommand::StoredProcedure => client
+            .execute_stored_procedure("dbo.locked".to_string(), None, None, options)
+            .await
+            .map(|_| ()),
+        LockedCommand::PreparedBatch => client
+            .execute_prepared_batch(
+                &mut statement,
+                vec![Ok((0, Vec::new()))],
+                &mut orphaned,
+                options,
+            )
+            .await
+            .map(|_| ()),
+    };
+    let took = started.elapsed();
+    let _ = client.close_query().await;
+    begin.await.unwrap().unwrap();
+    let _ = client.close_connection().await;
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    (outcome, took)
+}
+
+/// A request that waits for the transaction lock, held by a transaction manager
+/// request on another session, waits within its command timeout, and the wait
+/// counts against its response's budget too: the command ends within its
+/// timeout whichever path sends it, rather than waiting its full timeout again
+/// for the response. A response that arrives within what is left is read, so
+/// the paths that measure their send themselves (the batch, the prepared batch)
+/// are not charged twice.
+#[tokio::test]
+async fn mock_mars_transaction_lock_wait_counts_against_the_response_timeout() {
+    let fits = Duration::from_millis(400);
+    let overruns = Duration::from_millis(1400);
+    let rows = [
+        (LockedCommand::Batch, fits),
+        (LockedCommand::Batch, overruns),
+        (LockedCommand::SpExecuteSql, fits),
+        (LockedCommand::SpExecuteSql, overruns),
+        (LockedCommand::StoredProcedure, fits),
+        (LockedCommand::StoredProcedure, overruns),
+        (LockedCommand::PreparedBatch, fits),
+        (LockedCommand::PreparedBatch, overruns),
+    ];
+    let outcomes = futures::future::join_all(
+        rows.map(|(command, delay)| command_behind_a_transaction_request(command, delay)),
+    )
+    .await;
+    let mut failures = Vec::new();
+    for ((command, delay), (outcome, took)) in rows.into_iter().zip(outcomes) {
+        let timed_out = matches!(outcome, Err(Error::TimeoutError(_)));
+        let expected = delay == overruns;
+        if timed_out != expected || (!timed_out && outcome.is_err()) {
+            failures.push(format!(
+                "{command:?}, response after {delay:?}: {outcome:?} after {took:?}"
+            ));
+        }
+        if took < Duration::from_millis(900) {
+            failures.push(format!(
+                "{command:?}, response after {delay:?}: did not wait for the BEGIN ({took:?})"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// A response whose final DONE arrives in a packet without EOM, followed by a
 /// packet carrying only EOM, has ended when that DONE is read: its outputs are
 /// kept and its session is cached once the last packet is read, with no

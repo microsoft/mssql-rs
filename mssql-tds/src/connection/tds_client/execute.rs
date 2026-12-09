@@ -236,8 +236,8 @@ impl TdsClient {
         self.cancel_handle = cancel.map(|handle| handle.child_handle());
 
         self.transport.reset_reader();
-        let send_started = self.request_timeout_start();
         let _mars_txn_guard = self.stamp_mars_transaction(&mut timeout, cancel).await?;
+        let send_started = self.request_timeout_start();
         let batch = SqlBatch::new(sql_command, &self.execution_context);
         let mut packet_writer =
             batch.create_packet_writer(self.transport.as_writer(), timeout, cancel);
@@ -371,10 +371,10 @@ impl TdsClient {
 
         let database_collation = self.negotiated_settings.database_collation;
         let vector_version = self.negotiated_settings.vector_version();
-        let send_started = self.request_timeout_start();
         let mars_txn_guard = self
             .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
             .await?;
+        let send_started = self.request_timeout_start();
         let rows = rows.into_iter();
         let mut packet_writer = PacketType::RpcRequest.create_packet_writer(
             self.transport.as_writer(),

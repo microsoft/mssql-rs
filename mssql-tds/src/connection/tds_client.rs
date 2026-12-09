@@ -1692,8 +1692,10 @@ impl TdsClient {
     /// second read lock on the same task waits behind a queued writer.
     ///
     /// The wait for a transaction manager request holding the barrier is bounded
-    /// by `send_timeout` and `cancel`, and charged to `send_timeout`, the budget
-    /// the request's packet writer starts with afterwards.
+    /// by `send_timeout` and `cancel`, and charged both to `send_timeout`, the
+    /// budget the request's packet writer starts with afterwards, and to the
+    /// response's `remaining_request_timeout`: a caller that measures its send
+    /// against that budget starts measuring after this returns.
     pub(crate) async fn stamp_mars_transaction(
         &mut self,
         send_timeout: &mut Option<u32>,
@@ -1719,25 +1721,23 @@ impl TdsClient {
             "a MARS primary command must be admitted before it sends"
         );
         mars.check_internal_transaction(self.internal_txn_owner())?;
-        let started_and_budget = send_timeout.and_then(NonZeroU32::new).map(|seconds| {
-            let started = tokio::time::Instant::now();
-            (
-                started,
-                started + Duration::from_secs(u64::from(seconds.get())),
-            )
-        });
-        let wait_deadline = match (
-            started_and_budget.map(|(_, budget)| budget),
-            deadline.map(tokio::time::Instant::from_std),
-        ) {
+        let started = tokio::time::Instant::now();
+        let budget = send_timeout
+            .and_then(NonZeroU32::new)
+            .map(|seconds| started + Duration::from_secs(u64::from(seconds.get())));
+        let wait_deadline = match (budget, deadline.map(tokio::time::Instant::from_std)) {
             (Some(budget), Some(deadline)) => Some(budget.min(deadline)),
             (budget, deadline) => budget.or(deadline),
         };
         let guard = mars.read_txn_barrier(wait_deadline, cancel).await?;
-        if let Some((started, _)) = started_and_budget {
-            *send_timeout = Self::deduct_timeout(*send_timeout, started.elapsed())
+        let waited = started.elapsed();
+        if budget.is_some() {
+            *send_timeout = Self::deduct_timeout(*send_timeout, waited)
                 .into_timeout()?
                 .seconds();
+        }
+        if let Some(remaining) = self.remaining_request_timeout.as_mut() {
+            *remaining = remaining.saturating_sub(waited);
         }
         self.execution_context
             .set_transaction_descriptor(mars.current_transaction_descriptor());
