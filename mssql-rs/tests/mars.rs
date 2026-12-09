@@ -5,16 +5,21 @@
 
 use std::time::Duration;
 
+use async_trait::async_trait;
 use futures_util::StreamExt;
 use mssql_mock_tds::{
-    ATTENTION_DELAY_KEY, ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row,
-    SmpMockConfig, SqlDataType,
+    ATTENTION_DELAY_KEY, ColumnDefinition, ColumnValue, ConnectionStore, MockTdsServer,
+    QueryRegistry, QueryResponse, ResultSetResponse, Row, SmpMockConfig, SqlDataType,
+    TM_COMMIT_ERROR_KEY,
 };
 use mssql_rs::{
-    AuthMethod, Client, Config, EncryptionLevel, RecyclingMethod, TdsManager,
+    AuthMethod, BulkLoadRow, Client, Config, EncryptionLevel, RecyclingMethod, TdsManager,
     TransactionIsolationLevel,
 };
-use tokio::sync::oneshot;
+use mssql_tds::core::TdsResult;
+use mssql_tds::datatypes::column_values::ColumnValues;
+use mssql_tds::message::bulk_load::StreamingBulkLoadWriter;
+use tokio::sync::{Mutex, Notify, oneshot};
 
 fn mars_config(addr: std::net::SocketAddr) -> Config {
     let mut cfg = Config::new();
@@ -449,4 +454,219 @@ async fn mars_commit_waits_for_a_finished_streams_response_end() {
             .expect("join mock server")
             .expect("mock server exited cleanly");
     }
+}
+
+/// The batch a bulk copy sends to read `dbo.t`'s destination metadata
+/// (`mssql-tds` `metadata_retriever.rs`, `build_table_metadata_query`).
+const DBO_T_METADATA_QUERY: &str = r#"SELECT @@TRANCOUNT;
+
+DECLARE @Column_Names NVARCHAR(MAX) = NULL;
+DECLARE @object_id INT = OBJECT_ID(N'[dbo].[t]');
+DECLARE @sql NVARCHAR(MAX);
+SET @sql = N'SELECT @CN = COALESCE(@CN + N'', '', N'''') + QUOTENAME([name]) FROM sys.all_columns WHERE [object_id] = @ObjId';
+IF EXISTS (SELECT TOP 1 * FROM sys.all_columns WHERE [object_id] = OBJECT_ID('sys.all_columns') AND [name] = 'graph_type')
+    SET @sql = @sql + N' AND COALESCE([graph_type], 0) NOT IN (1, 3, 4, 6, 7)';
+SET @sql = @sql + N' ORDER BY [column_id] ASC';
+EXEC sp_executesql @sql, N'@CN NVARCHAR(MAX) OUTPUT, @ObjId INT', @CN = @Column_Names OUTPUT, @ObjId = @object_id;
+
+SELECT @Column_Names = COALESCE(@Column_Names, '*');
+
+SET FMTONLY ON;
+EXEC(N'SELECT ' + @Column_Names + N' FROM [dbo].[t]');
+SET FMTONLY OFF;
+
+EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
+
+/// Answers `dbo.t`'s metadata lookup: `@@TRANCOUNT` 0, then one `INT` column
+/// `id`, which has no collation.
+async fn register_dbo_t(registry: &Mutex<QueryRegistry>) {
+    registry.lock().await.register_result_sets(
+        DBO_T_METADATA_QUERY,
+        vec![
+            ResultSetResponse::new(int_rows("", &[0]), Vec::new()),
+            ResultSetResponse::new(int_rows("id", &[]), Vec::new()),
+            ResultSetResponse::new(int_rows("colid", &[]), Vec::new()),
+        ],
+    );
+}
+
+/// A one-column `INT` bulk row. A held row signals once it is being written and
+/// never finishes, keeping its batch's transaction open.
+struct IntRow<'a> {
+    held: Option<&'a Notify>,
+}
+
+#[async_trait]
+impl BulkLoadRow for IntRow<'_> {
+    async fn write_to_packet(
+        &self,
+        writer: &mut StreamingBulkLoadWriter<'_>,
+        column_index: &mut usize,
+    ) -> TdsResult<()> {
+        if let Some(entered) = self.held {
+            entered.notify_one();
+            return std::future::pending().await;
+        }
+        writer
+            .write_column_value(*column_index, &ColumnValues::Int(1))
+            .await?;
+        *column_index += 1;
+        Ok(())
+    }
+}
+
+async fn copy_one_row_in_a_transaction(
+    client: &mut Client,
+    held: Option<&Notify>,
+) -> mssql_rs::Result<()> {
+    client
+        .bulk_insert("dbo.t")
+        .use_internal_transaction(true)
+        .send([IntRow { held }])
+        .await
+        .map(drop)
+}
+
+/// Packet types of the requests whose `ALL_HEADERS` carried a transaction
+/// descriptor other than 0 (`MS-TDS 2.2.5.3.2`), in arrival order.
+async fn requests_in_a_transaction(store: &Mutex<ConnectionStore>) -> Vec<u8> {
+    let store = store.lock().await;
+    let &conn_id = store.all().keys().next().expect("stored connection");
+    store
+        .smp_details(conn_id)
+        .expect("SMP details")
+        .tds_packets
+        .iter()
+        .filter(|p| p.transaction_descriptor.is_some_and(|(d, _)| d != 0))
+        .map(|p| p.packet_type)
+        .collect()
+}
+
+/// A bulk insert's internal transaction is connection-wide under MARS. Dropping
+/// its `send` once the batch's transaction is open retires the connection, so
+/// no later request runs inside a transaction no one will finish.
+#[tokio::test]
+async fn mars_dropped_bulk_insert_retires_the_connection_its_transaction_holds() {
+    let server = MockTdsServer::new("127.0.0.1:0")
+        .await
+        .expect("bind mock server")
+        .with_smp_config(SmpMockConfig::default());
+    let addr = server.local_addr();
+    let store = server.connection_store();
+    register_dbo_t(&server.query_registry()).await;
+    let (tx, rx) = oneshot::channel();
+    let handle = tokio::spawn(async move { server.run_with_shutdown(rx).await });
+
+    let mut client = Client::connect(&mars_config(addr))
+        .await
+        .expect("MARS connect");
+    let entered = Notify::new();
+    let finished = tokio::select! {
+        copied = copy_one_row_in_a_transaction(&mut client, Some(&entered)) => Some(copied),
+        () = entered.notified() => None,
+    };
+    assert!(finished.is_none(), "the row is held: {finished:?}");
+
+    let next = client.request().map(drop);
+    assert!(
+        matches!(
+            &next,
+            Err(mssql_rs::Error::Tds(
+                mssql_tds::error::Error::ConnectionClosed(_)
+            ))
+        ),
+        "{next:?}"
+    );
+    assert!(client.is_connection_dead());
+    assert_eq!(
+        requests_in_a_transaction(&store).await,
+        [0x01],
+        "the INSERT BULK ran in the batch's transaction, and nothing after it"
+    );
+
+    drop(client);
+    tx.send(()).expect("shutdown mock server");
+    handle
+        .await
+        .expect("join mock server")
+        .expect("mock server exited cleanly");
+}
+
+/// A batch that commits ends its claim on the connection, and the next request
+/// runs outside any transaction. A batch whose COMMIT fails without ending the
+/// transaction returns with it open: `send` completes, so mssql-rs marks
+/// nothing, and no rollback is sent without an operation deadline. The claim
+/// then retires the connection rather than let the next request run inside it.
+#[tokio::test]
+async fn mars_bulk_insert_returning_with_its_transaction_open_retires_the_connection() {
+    let server = MockTdsServer::new("127.0.0.1:0")
+        .await
+        .expect("bind mock server")
+        .with_smp_config(SmpMockConfig::default());
+    let addr = server.local_addr();
+    let store = server.connection_store();
+    let registry = server.query_registry();
+    register_dbo_t(&registry).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 1", int_rows("v", &[1]));
+    let (tx, rx) = oneshot::channel();
+    let handle = tokio::spawn(async move { server.run_with_shutdown(rx).await });
+
+    let mut client = Client::connect(&mars_config(addr))
+        .await
+        .expect("MARS connect");
+    copy_one_row_in_a_transaction(&mut client, None)
+        .await
+        .expect("a batch that commits");
+    let rows = client
+        .request()
+        .expect("a committed batch keeps the connection")
+        .simple_query("SELECT 1")
+        .await
+        .expect("the next request runs")
+        .into_first_result();
+    assert_eq!(rows.len(), 1);
+
+    registry.lock().await.register(
+        TM_COMMIT_ERROR_KEY,
+        QueryResponse::new(Vec::new(), Vec::new()),
+    );
+    let copied = copy_one_row_in_a_transaction(&mut client, None).await;
+    assert!(
+        matches!(
+            &copied,
+            Err(mssql_rs::Error::Tds(mssql_tds::error::Error::SqlServerError { diagnostics }))
+                if diagnostics.errors.iter().any(|e| e.number == 3902)
+        ),
+        "{copied:?}"
+    );
+    let ran = match client.request() {
+        Ok(mut next) => next.simple_query("SELECT 1").await.map(drop),
+        Err(error) => Err(error),
+    };
+    let in_a_transaction = requests_in_a_transaction(&store).await;
+    assert!(
+        matches!(
+            &ran,
+            Err(mssql_rs::Error::Tds(
+                mssql_tds::error::Error::ConnectionClosed(_)
+            ))
+        ),
+        "{ran:?}; requests in a transaction: {in_a_transaction:02x?}"
+    );
+    assert!(client.is_connection_dead());
+    assert_eq!(
+        in_a_transaction,
+        [0x01, 0x0E, 0x01, 0x0E],
+        "only each batch's INSERT BULK and COMMIT ran in its transaction"
+    );
+
+    drop(client);
+    tx.send(()).expect("shutdown mock server");
+    handle
+        .await
+        .expect("join mock server")
+        .expect("mock server exited cleanly");
 }
