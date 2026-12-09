@@ -421,6 +421,17 @@ on; these guarantees were verified against msodbcsql's behavior.
   `ConnectionWire::register_async_mars_lease` refuses sessions from a replaced
   connection. Tests must perform a real reconnect *between* the off-lock
   acquisition and that adoption point, not only after it.
+- **Trust the connection's database under MARS only while it is known**: SQL
+  Server copies each MARS request's whole environment back when it ends, with no
+  ENVCHANGE, so after a change that overlapped another request
+  `TdsClient::current_database()` and `database_change_count()` can name a
+  database the server has left
+  ([MS-TDS 2.2.7.9 under MARS](../../docs/protocols/spec-ambiguities.md)). Gate
+  any same-value shortcut or cache hit keyed on them with
+  `TdsClient::is_environment_known()`, as `SQL_ATTR_CURRENT_CATALOG` and
+  `secondary_lookup::cache_is_current` do, and test it inside that window
+  (`test_support::mars_switch_undone_by_a_sibling`), not only after the next
+  statement's resync.
 - **APD before IPD**: `SQLBindParameter`'s `bind_param_records` and
   `exec_common::snapshot_bound_params` are the only places in this crate that
   hold two DESC locks at once. Both lock APD before IPD, and that must stay the

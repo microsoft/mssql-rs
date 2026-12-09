@@ -1685,7 +1685,15 @@ msodbcsql build is measured.
     asking the server (`Sql/Ntdbms/sqlncli/odbc/sqlcmisc.cpp`). This driver
     marks the environment uncertain once changes overlap a running batch, and
     the next request admitted alone asks the server, so the attribute reports
-    the database later statements run in.
+    the database later statements run in. Until then this driver treats the
+    database as unknown. Setting the attribute to the name it still reports
+    sends `USE`; msodbcsql compares the name with `conninfo.DataBase` and skips
+    the round trip (`Sql/Ntdbms/sqlncli/odbc/sqlcconn.cpp`, `ChangeDatabase`),
+    so the server stays on the database the batch copied back. `SQL_USER_NAME`,
+    `SQL_DATA_SOURCE_READ_ONLY` and alias type names are read again rather than
+    served for the database last seen; msodbcsql refreshes those on an
+    `ENV_DATABASE` token (`sqlctokn.cpp`, `case ENV_DATABASE`), which the
+    copy-back does not send.
 
     **Evidence level: measured, plus a source reading of the msodbcsql
     catalog path** (the source shows the field is only written by ENVCHANGE and
@@ -1700,5 +1708,11 @@ msodbcsql build is measured.
     (`attributes_test.cpp`, variation 20c) asserts each leg's value on every
     comparison run, and
     `a_mars_switch_beside_a_running_batch_gives_way_to_the_server_once_it_ends`
-    (`mssql-odbc/src/api/current_catalog.rs`) pins this driver's side.
+    (`mssql-odbc/src/api/current_catalog.rs`) pins this driver's side. The
+    skipped `USE` is a source reading of `ChangeDatabase` on that measured field;
+    `SetCurrentCatalogAgainAfterMarsCopyBack` (variation 20d) asserts each leg's
+    `DB_NAME()` after the re-set and has not yet been run against msodbcsql by the
+    change author. The three lookups are a source reading (`sqlctokn.cpp`,
+    `case ENV_DATABASE`; `sqlcinfo.cpp`, `SQL_DATA_SOURCE_READ_ONLY`). The
+    `*_after_a_mars_copy_back` unit tests pin this driver's side of both.
     Recorded by the change author; maintainer sign-off is pending review.

@@ -560,6 +560,21 @@ impl MockServer {
         })
     }
 
+    /// SQL batch messages received over MARS sessions, counted from the mock's
+    /// own wire record: packets of type SQL batch whose status carries end of
+    /// message (`MS-TDS 2.2.3.1.2`).
+    pub(crate) fn mars_sql_batch_count(&self) -> usize {
+        const END_OF_MESSAGE: u8 = 0x01;
+        self.smp_details()
+            .iter()
+            .flat_map(|smp| smp.tds_packets.iter())
+            .filter(|packet| {
+                packet.packet_type == mssql_mock_tds::protocol::PacketType::SqlBatch as u8
+                    && packet.status & END_OF_MESSAGE != 0
+            })
+            .count()
+    }
+
     /// The ALL_HEADERS transaction descriptor of every batch and RPC.
     pub(crate) fn request_transaction_descriptors(&self) -> Vec<u64> {
         self.server_runtime.block_on(async {
@@ -840,6 +855,92 @@ pub(crate) fn mars_dbc_awaiting_env_resync(
         "the overlapped USE must leave the environment awaiting a resync"
     );
     (h, server)
+}
+
+/// The query [`mars_switch_undone_by_a_sibling`] leaves rows of pending while
+/// the catalog switches; it answers 1, 2 and 3.
+pub(crate) const MARS_SIBLING_QUERY: &str = "SELECT n FROM sibling";
+
+/// Connects `h` with MARS to `server` and leaves it naming a database the
+/// server has left. `SQL_ATTR_CURRENT_CATALOG` switches to `tempdb` while a
+/// statement running [`MARS_SIBLING_QUERY`] has rows pending, `while_switched`
+/// runs, and closing that statement ends a batch that copies its own database,
+/// `master`, back with no ENVCHANGE (`docs/protocols/spec-ambiguities.md`,
+/// MS-TDS 2.2.7.9 under MARS). The driver still names `tempdb`, with the
+/// environment uncertain, and the resync a request admitted alone sends answers
+/// `master`.
+pub(crate) fn mars_switch_undone_by_a_sibling(
+    h: &mut TestHandles,
+    server: &MockServer,
+    while_switched: impl FnOnce(&mut TestHandles),
+) {
+    use crate::api::odbc_types::{SQL_ATTR_CURRENT_CATALOG, SQL_NTS, SqlInteger, SqlPointer};
+    use crate::api::{SQLCloseCursor, SQLExecDirectW, SQLFetch, SQLSetConnectAttrW};
+    use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+    server.set_database_change("USE [tempdb]", "tempdb");
+    server.register_query(
+        MARS_SIBLING_QUERY,
+        QueryResponse::new(
+            vec![ColumnDefinition::new("n", SqlDataType::Int)],
+            (1..=3)
+                .map(|n| Row::new(vec![ColumnValue::Int(n)]))
+                .collect(),
+        ),
+    );
+    server.register_query(
+        "SELECT DB_NAME(), @@LANGUAGE, CAST(NULL AS varchar(1))",
+        QueryResponse::new(
+            vec![
+                ColumnDefinition::new("", SqlDataType::NVarChar),
+                ColumnDefinition::new("", SqlDataType::NVarChar),
+                ColumnDefinition::new("", SqlDataType::NVarChar),
+            ],
+            vec![Row::new(vec![
+                ColumnValue::NVarChar("master".to_string()),
+                ColumnValue::NVarChar("us_english".to_string()),
+                ColumnValue::NVarChar(String::new()),
+            ])],
+        ),
+    );
+    assert_eq!(
+        connect_to_mock_with(h, server, ";MARS_Connection=Yes"),
+        SQL_SUCCESS
+    );
+    let sibling = h.alloc_extra_stmt();
+    let sql: Vec<SqlWChar> = MARS_SIBLING_QUERY.encode_utf16().collect();
+    let len = SqlInteger::try_from(sql.len()).unwrap();
+    assert_eq!(
+        unsafe { SQLExecDirectW(sibling, sql.as_ptr(), len) },
+        SQL_SUCCESS
+    );
+    assert_eq!(unsafe { SQLFetch(sibling) }, SQL_SUCCESS);
+    let catalog: Vec<SqlWChar> = "tempdb\0".encode_utf16().collect();
+    assert_eq!(
+        unsafe {
+            SQLSetConnectAttrW(
+                h.dbc,
+                SQL_ATTR_CURRENT_CATALOG,
+                catalog.as_ptr() as SqlPointer,
+                SqlInteger::from(SQL_NTS),
+            )
+        },
+        SQL_SUCCESS
+    );
+    while_switched(h);
+    assert_eq!(unsafe { SQLCloseCursor(sibling) }, SQL_SUCCESS);
+
+    let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+    let state = dbc.inner.lock().unwrap();
+    let client = state.wire.client().expect("the primary client is parked");
+    assert_eq!(client.current_database(), "tempdb");
+    assert_eq!(
+        client
+            .mars_env_uncertain_and_recovery_disabled()
+            .map(|(uncertain, _)| uncertain),
+        Some(true),
+        "the switch overlapped a running batch"
+    );
 }
 
 /// [`connect_mock_server`], with info tokens emitted after the response's last

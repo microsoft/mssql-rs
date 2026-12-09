@@ -37,6 +37,9 @@
 //   20c.SetCurrentCatalogUnderMarsKeepsPendingRows - rows still fetch; the
 //                                            attribute after the batch's
 //                                            copy-back is parity-deviations 49
+//   20d.SetCurrentCatalogAgainAfterMarsCopyBack - setting the name still
+//                                            reported after the copy-back
+//                                            sends USE here (parity-deviations 49)
 //   21. SetCurrentCatalogKeepsTransaction  - @@TRANCOUNT survives the switch
 //   22. SetCurrentCatalogQuotesIdentifier  - injection attempt stays one name
 //   23. PreConnectDefaultCatalogIsNotASentinel - "(Default)" only means
@@ -985,6 +988,63 @@ ODBC_TEST_F(AttributesTest, SetCurrentCatalogUnderMarsKeepsPendingRows) {
     const bool msodbcsql = leg && std::string(leg) == "msodbcsql";
     EXPECT_TRUE(EqualsIgnoreCase(msodbcsql ? target : before,
                                  ODBCTestUtils::ToNarrow(SqlTString(catalog))));
+}
+
+// -------------------------------------------------------------------
+// Variation 20d - after the copy-back of 20c, and before anything asks the
+// server, setting the catalog to the name both drivers still report. msodbcsql
+// compares it with the database it last saw change and skips the USE
+// (sqlcconn.cpp, ChangeDatabase), so the server stays on the old database.
+// This driver knows the name is uncertain and sends the USE
+// (parity-deviations entry 49).
+// -------------------------------------------------------------------
+ODBC_TEST_F(AttributesTest, SetCurrentCatalogAgainAfterMarsCopyBack) {
+    const std::string before = DbName();
+    const std::string target = OtherDatabase();
+
+    AccessModeConnection mars;
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &mars.dbc),
+                  SQL_HANDLE_ENV, env_);
+    auto connstr = ODBCTestUtils::ToSqlTStr("MARS_Connection=Yes;") +
+                   ODBCTestUtils::BuildConnectionString();
+    ASSERT_SQL_OK(SQLDriverConnect(mars.dbc, nullptr, connstr.data(), SQL_NTS,
+                                   nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT),
+                  SQL_HANDLE_DBC, mars.dbc);
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, mars.dbc, &mars.stmt),
+                  SQL_HANDLE_DBC, mars.dbc);
+
+    // As in 20c: the batch is still running on the server when the switch ends.
+    SqlTString sql = ODBCTestUtils::ToSqlTStr(
+        "SELECT TOP 200000 a.object_id FROM sys.all_objects a "
+        "CROSS JOIN sys.all_objects b");
+    ASSERT_SQL_OK(SQLExecDirect(mars.stmt, sql.data(), SQL_NTS),
+                  SQL_HANDLE_STMT, mars.stmt);
+    ASSERT_SQL_OK(SQLFetch(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+
+    SqlTString name = ODBCTestUtils::ToSqlTStr(target);
+    ASSERT_SQL_OK(SQLSetConnectAttr(mars.dbc, SQL_ATTR_CURRENT_CATALOG,
+                                    name.data(), SQL_NTS),
+                  SQL_HANDLE_DBC, mars.dbc);
+    ASSERT_SQL_OK(SQLCloseCursor(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+    ASSERT_SQL_OK(SQLSetConnectAttr(mars.dbc, SQL_ATTR_CURRENT_CATALOG,
+                                    name.data(), SQL_NTS),
+                  SQL_HANDLE_DBC, mars.dbc);
+
+    SqlTString probe = ODBCTestUtils::ToSqlTStr("SELECT DB_NAME()");
+    ASSERT_SQL_OK(SQLExecDirect(mars.stmt, probe.data(), SQL_NTS),
+                  SQL_HANDLE_STMT, mars.stmt);
+    ASSERT_SQL_OK(SQLFetch(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+    SQLTCHAR server[256] = {};
+    SQLLEN indicator = 0;
+    ASSERT_SQL_OK(SQLGetData(mars.stmt, 1, SQL_C_TCHAR, server, sizeof(server),
+                             &indicator),
+                  SQL_HANDLE_STMT, mars.stmt);
+    SQLCloseCursor(mars.stmt);
+
+    const char* leg = std::getenv("ODBC_TEST_TARGET");
+    const bool msodbcsql = leg && std::string(leg) == "msodbcsql";
+    EXPECT_TRUE(EqualsIgnoreCase(msodbcsql ? before : target,
+                                 ODBCTestUtils::ToNarrow(SqlTString(server))));
 }
 
 // -------------------------------------------------------------------

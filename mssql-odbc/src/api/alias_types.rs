@@ -313,7 +313,7 @@ mod tests {
     use crate::handles::stmt::STMT_STATE_EXEC_CONTEXT;
     use crate::test_support::{
         MockServer, TestHandles, connect_mock_server, connect_to_mock_with,
-        mars_dbc_awaiting_env_resync,
+        mars_dbc_awaiting_env_resync, mars_switch_undone_by_a_sibling,
     };
 
     /// `ALIAS_TYPE_QUERY`'s result: one `(usertype, name)` row per alias type.
@@ -656,6 +656,33 @@ mod tests {
             Some("phone_number")
         );
         assert!(state.wire.owner().is_none());
+    }
+
+    /// Alias names are database-scoped: names read while a MARS switch held
+    /// are not reported once a batch that overlapped the switch copied
+    /// `master` back, where the same `UserType` names another type.
+    #[test]
+    fn alias_names_are_read_again_after_a_mars_copy_back() {
+        let server = MockServer::start();
+        server.register_query(ALIAS_TYPE_QUERY, lookup_response(&[(257, "tempdb_type")]));
+        let mut h = TestHandles::with_env_dbc_stmt();
+        mars_switch_undone_by_a_sibling(&mut h, &server, |h| {
+            refresh_alias_types(dbc(h));
+            let state = dbc(h).inner.lock().unwrap();
+            let cache = state
+                .alias_types
+                .as_ref()
+                .expect("names read while switched");
+            assert_eq!(cache.catalog, "tempdb");
+            assert_eq!(
+                cache.names.get(&257).map(String::as_str),
+                Some("tempdb_type")
+            );
+        });
+        server.register_query(ALIAS_TYPE_QUERY, lookup_response(&[(257, "master_type")]));
+        describe_columns(&h, &[257]);
+
+        assert_eq!(type_name(&h, 1, SQL_DESC_TYPE_NAME), "master_type");
     }
 
     #[test]

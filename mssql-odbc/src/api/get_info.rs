@@ -1308,10 +1308,12 @@ fn database_user_name(dbc: &DbcHandle) -> String {
             // case-sensitive instance can hold both `Sales` and `sales`.
             //
             // While another statement holds the client neither can be read, so
-            // the entry is taken as current.
+            // the entry is taken as current. Under MARS the key is only evidence
+            // while the environment is known (see `secondary_lookup::cache_is_current`).
             Some(cached)
                 if state.wire.client().is_none_or(|client| {
-                    client.current_database() == cached.catalog
+                    client.is_environment_known()
+                        && client.current_database() == cached.catalog
                         && client.database_change_count() == cached.database_change_count
                 }) =>
             {
@@ -2826,6 +2828,27 @@ mod tests {
         assert_eq!(
             get_wide_str(h.dbc, SQL_USER_NAME),
             (SQL_SUCCESS, "report_reader".to_string(), 26)
+        );
+    }
+
+    /// The value is database-scoped, so an answer read while a MARS switch held
+    /// is not reported once a batch that overlapped the switch copied `master`
+    /// back: the cache key still names `tempdb`.
+    #[test]
+    fn user_name_is_read_again_after_a_mars_copy_back() {
+        use crate::test_support::{MockServer, mars_switch_undone_by_a_sibling};
+
+        let server = MockServer::start();
+        server.register_query(DATABASE_USER_NAME_QUERY, user_name_row("tempdb_user"));
+        let mut h = TestHandles::with_env_dbc();
+        mars_switch_undone_by_a_sibling(&mut h, &server, |h| {
+            assert_eq!(get_wide_str(h.dbc, SQL_USER_NAME).1, "tempdb_user");
+        });
+        server.register_query(DATABASE_USER_NAME_QUERY, user_name_row("master_user"));
+
+        assert_eq!(
+            get_wide_str(h.dbc, SQL_USER_NAME),
+            (SQL_SUCCESS, "master_user".to_string(), 22)
         );
     }
 

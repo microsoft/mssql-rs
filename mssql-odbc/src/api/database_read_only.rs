@@ -14,7 +14,9 @@ use super::odbc_types::{
     SQL_ERROR, SQL_MODE_READ_ONLY, SQL_MODE_READ_WRITE, SQL_SUCCESS, SqlInteger, SqlPointer,
     SqlReturn,
 };
-use super::secondary_lookup::{Route, cache_is_current, read_on_secondary, select_route};
+use super::secondary_lookup::{
+    Route, cache_is_current, cache_key_matches, read_on_secondary, select_route,
+};
 use super::sqlstate::{
     ERR_CONNECTION_BUSY, ERR_FUNCTION_SEQUENCE, ERR_INVALID_ATTRIBUTE_VALUE, SQLSTATE_08S01,
     SQLSTATE_HY000, post_diag, post_tds_error,
@@ -231,11 +233,12 @@ fn publish(
     }
     match lookup {
         Ok(cache) => {
-            if !state
-                .wire
-                .client()
-                .is_some_and(|client| is_current(&cache, client))
-            {
+            // Refuses an answer a database change overtook while it ran. An
+            // uncertain MARS environment is not such a change: the answer is
+            // reported, and `is_current` keeps it from being served again.
+            if !state.wire.client().is_some_and(|client| {
+                cache_key_matches(&cache.catalog, cache.database_change_count, client)
+            }) {
                 post_diag(&mut state, ERR_FUNCTION_SEQUENCE);
                 return Err(SQL_ERROR);
             }
@@ -310,7 +313,7 @@ mod tests {
     use crate::handles::wire::{ClaimPolicy, WireOwner};
     use crate::test_support::{
         MockServer, TestHandles, connect_mock_server, connect_to_mock_with,
-        mars_dbc_awaiting_env_resync,
+        mars_dbc_awaiting_env_resync, mars_switch_undone_by_a_sibling,
     };
 
     fn response(value: &str) -> QueryResponse {
@@ -951,6 +954,23 @@ mod tests {
         let state = dbc(&h).inner.lock().unwrap();
         assert!(state.database_read_only.is_none());
         assert!(state.wire.owner().is_none());
+    }
+
+    /// Updateability is database-scoped. An answer read while a MARS switch
+    /// held is still reported then, but not once a batch that overlapped the
+    /// switch copied `master` back: the cache key still names `tempdb`.
+    #[test]
+    fn read_only_is_read_again_after_a_mars_copy_back() {
+        let server = MockServer::start();
+        server.register_query(READ_ONLY_QUERY, response("Y"));
+        let mut h = TestHandles::with_env_dbc();
+        mars_switch_undone_by_a_sibling(&mut h, &server, |h| {
+            assert_eq!(info(h.dbc), (SQL_SUCCESS, "Y".to_string(), 2));
+        });
+        server.register_query(READ_ONLY_QUERY, response("N"));
+
+        assert_eq!(info(h.dbc), (SQL_SUCCESS, "N".to_string(), 2));
+        assert_eq!(mode(h.dbc), (SQL_SUCCESS, SQL_MODE_READ_WRITE, 4));
     }
 
     /// Delays `READ_ONLY_QUERY` itself on a MARS connection so the lookup times

@@ -174,11 +174,13 @@ fn decide(dbc: &DbcHandle, name: &str) -> Result<CatalogAction, SqlReturn> {
     // Neither the database already in use nor the `(Default)` sentinel costs a
     // round trip (`sqlcconn.cpp:4990`). Comparing case-insensitively matters:
     // SQL Server database names are usually case-insensitive, so `MASTER` and
-    // `master` must not produce a needless `USE`.
-    let unchanged = state
-        .wire
-        .client()
-        .is_some_and(|c| c.current_database().eq_ignore_ascii_case(name));
+    // `master` must not produce a needless `USE`. Under MARS the name is only
+    // evidence while the environment is known: a batch that overlapped the last
+    // switch may have copied another database back when it ended
+    // (parity-deviations.md, 49).
+    let unchanged = state.wire.client().is_some_and(|c| {
+        c.is_environment_known() && c.current_database().eq_ignore_ascii_case(name)
+    });
     if unchanged || name.eq_ignore_ascii_case(DEFAULT_CATALOG) {
         debug!(name, "{SET_OP}: already current");
         return Ok(CatalogAction::Done);
@@ -710,6 +712,34 @@ mod tests {
         let rc = unsafe { crate::api::SQLExecDirectW(next, sql.as_ptr(), SQL_NTS as SqlInteger) };
         assert_eq!(rc, SQL_SUCCESS);
         assert_eq!(get_catalog(h.dbc, 64).1, "master");
+    }
+
+    /// The driver still names `tempdb` after a batch that overlapped the switch
+    /// copied `master` back, so setting `tempdb` again must send `USE` rather
+    /// than trust the name (parity-deviations.md, 49).
+    #[test]
+    fn setting_the_named_catalog_after_a_mars_copy_back_sends_use() {
+        use crate::test_support::{
+            MARS_SIBLING_QUERY, MockServer, mars_switch_undone_by_a_sibling,
+        };
+
+        let server = MockServer::start();
+        let mut h = TestHandles::with_env_dbc();
+        mars_switch_undone_by_a_sibling(&mut h, &server, |_| {});
+        let sent = server.mars_sql_batch_count();
+
+        assert_eq!(set_catalog(h.dbc, "tempdb"), SQL_SUCCESS);
+        assert!(
+            server.mars_sql_batch_count() > sent,
+            "the set sent nothing while the server was in master"
+        );
+        // Admitted alone, the next statement resyncs, and would find `master`
+        // had the switch not been sent again.
+        let next = h.alloc_extra_stmt();
+        let sql = wide(MARS_SIBLING_QUERY);
+        let rc = unsafe { crate::api::SQLExecDirectW(next, sql.as_ptr(), SQL_NTS as SqlInteger) };
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(get_catalog(h.dbc, 64).1, "tempdb");
     }
 
     #[test]
