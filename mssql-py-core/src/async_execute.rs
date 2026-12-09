@@ -1284,6 +1284,88 @@ mod tests {
         AsyncConnectionState, ClaimError, ConnectionLifecycle, SessionOperationGuard,
     };
 
+    #[tokio::test]
+    async fn json_snapshot_batch_owns_values_across_binding_awaits() {
+        use crate::json::JsonSnapshot;
+        use crate::types::ParameterHint;
+        use mssql_tds::datatypes::sqltypes::SqlType;
+        use pyo3::prelude::*;
+        use pyo3::types::{PyList, PyTuple};
+
+        let rows = Python::attach(|py| {
+            let snapshot = py.get_type::<JsonSnapshot>().call1((" [null] ",)).unwrap();
+            let row = PyTuple::new(py, [&snapshot]).unwrap();
+            let null_row = PyTuple::new(py, [py.None()]).unwrap();
+            PyList::new(py, [row, null_row])
+                .unwrap()
+                .into_any()
+                .unbind()
+        });
+        let (_, sets) = super::bind_parameter_sets(
+            "SELECT ?".into(),
+            rows,
+            Some(vec![ParameterHint::new(244, 0, 0).unwrap()]),
+        )
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        let SqlType::Json(Some(json)) = sets[0].0[0].get_value().unwrap() else {
+            panic!("snapshot must bind native JSON");
+        };
+        assert_eq!(json.bytes, b" [null] ");
+        assert_eq!(sets[1].0[0].get_value().unwrap(), &SqlType::Json(None));
+        assert_eq!(sets[0].1, sets[1].1);
+    }
+
+    #[tokio::test]
+    async fn json_snapshot_batch_preserves_producer_exception_and_stops_consumption() {
+        use crate::json::JsonSnapshot;
+        use pyo3::prelude::*;
+        use pyo3::types::PyModule;
+
+        let (rows, module, original) = Python::attach(|py| {
+            let module = PyModule::from_code(
+                py,
+                cr"
+pulled = []
+error = RuntimeError('producer failed')
+def rows(snapshot):
+    try:
+        pulled.append(1)
+        yield (snapshot,)
+        raise error
+        pulled.append(2)
+    finally:
+        pulled.append('closed')
+",
+                c"snapshot_producer.py",
+                c"snapshot_producer",
+            )
+            .unwrap();
+            let snapshot = py.get_type::<JsonSnapshot>().call1(("{}",)).unwrap();
+            let rows = module.getattr("rows").unwrap().call1((snapshot,)).unwrap();
+            let original = module.getattr("error").unwrap().unbind();
+            (rows.unbind(), module.unbind(), original)
+        });
+        let error = super::bind_parameter_sets("SELECT ?".into(), rows, None)
+            .await
+            .unwrap_err();
+        Python::attach(|py| {
+            assert!(error.value(py).is(original.bind(py)));
+            assert_eq!(
+                module
+                    .bind(py)
+                    .getattr("pulled")
+                    .unwrap()
+                    .repr()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "[1, 'closed']"
+            );
+        });
+    }
+
     #[test]
     fn pre_submission_failures_preserve_idle_recovery_but_not_an_open_batch() {
         let (mut client, _) = tds_client_from_tokens_capturing(Vec::new());

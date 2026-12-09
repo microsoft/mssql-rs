@@ -26,6 +26,33 @@ def test_async_types_registered_on_module():
     assert hasattr(mssql_py_core, "PyAsyncCursor")
 
 
+@pytest.mark.parametrize("text", [
+    ' {"a":1,"a":2,"s":"\U0001f600\\u0000","n":null} ',
+    "null",
+    "not valid JSON",
+    '["' + "\U0001f600" * 20_000 + '"]',
+], ids=["object", "null", "invalid", "large-unicode"])
+def test_json_snapshot_attributes_are_read_only(text):
+    assert mssql_py_core._ASYNC_JSON_SNAPSHOT_VERSION == 1
+    snapshot = mssql_py_core._JsonSnapshot(text)
+    with pytest.raises(AttributeError):
+        snapshot.text = "replacement"
+    with pytest.raises(AttributeError):
+        snapshot._text = "replacement"
+
+
+@pytest.mark.parametrize("value", [None, {}, [], b"{}", 1])
+def test_json_snapshot_requires_text(value):
+    with pytest.raises(TypeError):
+        mssql_py_core._JsonSnapshot(value)
+
+
+@pytest.mark.parametrize("text", ["\ud800", "\udfff", '{"x":"\ud800"}'])
+def test_json_snapshot_rejects_isolated_surrogates(text):
+    with pytest.raises(UnicodeEncodeError):
+        mssql_py_core._JsonSnapshot(text)
+
+
 def test_asyncio_run_bridges_into_shared_runtime():
     """asyncio.run() + a trivial Rust awaitable resolves without runtime error."""
     async def noop():
