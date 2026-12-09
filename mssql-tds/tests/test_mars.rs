@@ -1146,6 +1146,7 @@ async fn mock_mars_interrupted_execute_settles_its_session_with_attention() {
         client.mars_env_uncertain_and_recovery_disabled(),
         Some((true, true))
     );
+    assert!(!client.is_environment_known());
     client.wait_for_mars_idle(Some(5), None).await.unwrap();
     assert_eq!(client.mars_cached_session_count(), 1);
 
@@ -1157,6 +1158,7 @@ async fn mock_mars_interrupted_execute_settles_its_session_with_attention() {
     request.close_query().await.unwrap();
     assert!(!client.is_connection_dead());
     assert_eq!(client.current_database(), "tempdb");
+    assert!(client.is_environment_known());
     let settled = client.mars_unparsed_settlements().unwrap();
     assert_eq!((settled.attentions, settled.withdrawals), (1, 0));
 

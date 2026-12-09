@@ -1596,6 +1596,8 @@ impl TdsClient {
     /// Returns the connection's current database: on a MARS connection, what the
     /// requests that have ended left it in, as far as their responses show (see
     /// `docs/mars-design.md`); otherwise the same as [`database`](Self::database).
+    /// [`is_environment_known`](Self::is_environment_known) says whether it is
+    /// known to be the server's.
     pub fn current_database(&self) -> Cow<'_, str> {
         if let Some(mars) = &self.mars {
             Cow::Owned(mars.with_env(|env| env.database.clone()))
@@ -1625,6 +1627,20 @@ impl TdsClient {
                 .as_deref()
                 .map(Cow::Borrowed)
         }
+    }
+
+    /// Whether [`current_database`](Self::current_database),
+    /// [`current_language`](Self::current_language) and
+    /// [`current_char_set`](Self::current_char_set) are known to be the server's.
+    /// Always without MARS. On a MARS connection, `false` after a change that
+    /// overlapped another request, or a response abandoned unread, until a request
+    /// admitted alone asks the server, because SQL Server copies a request's whole
+    /// environment back when it ends (`docs/protocols/spec-ambiguities.md`,
+    /// `MS-TDS 2.2.7.9` under MARS).
+    pub fn is_environment_known(&self) -> bool {
+        self.mars
+            .as_ref()
+            .is_none_or(|mars| !mars.is_env_state_uncertain())
     }
 
     pub(crate) fn arm_mars_reset_carrier(
