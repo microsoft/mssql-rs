@@ -4,6 +4,7 @@
 """Benchmark ref handling, executed with mocked network and build commands."""
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -161,6 +162,29 @@ Invoke-NativePerf pairs full 'results with spaces'
     assert args == ["pairs", "full", "results with spaces"]
     bench, = output("cargo", "run", "--quiet", "--profile", "bench", "--bin", "native-perf")
     assert not Path(launcher).samefile(bench), f"the nested benchmark build would replace {launcher}"
+
+
+def test_scheduled_mars_targets_match_both_fuzz_manifests_and_have_seeds():
+    stages = yaml.safe_load((_ROOT / ".pipeline/templates/validation-stages.yml").read_text(encoding="utf-8"))
+    fuzz = next(stage for stage in stages["stages"] if stage["displayName"] == "Fuzz Testing Stage")
+    registered = []
+    for job in fuzz["jobs"]:
+        for step in job["steps"]:
+            args = step.get("parameters", {})
+            target = args.get("fuzzTarget", "")
+            if target.startswith("fuzz_mars_"):
+                assert step["template"] == "fuzz-template.yml" and args["retainedSeeds"] is True
+                assert args["fuzzDurationSeconds"] > 0
+                registered.append((args["fuzzDir"], target))
+    expected = []
+    for directory in ("mssql-tds/fuzz", "mssql-odbc/fuzz"):
+        manifest = (_ROOT / directory / "Cargo.toml").read_text(encoding="utf-8")
+        targets = re.findall(r'^name = "(fuzz_mars_[^"]+)"$', manifest, re.MULTILINE)
+        assert targets, directory
+        for target in targets:
+            assert any(p.is_file() for p in (_ROOT / directory / "seeds" / target).iterdir())
+            expected.append((directory, target))
+    assert sorted(registered) == sorted(expected)
 
 
 def test_fixture_inputs_survive_launcher_environment_loss(run_script, tmp_path, monkeypatch):

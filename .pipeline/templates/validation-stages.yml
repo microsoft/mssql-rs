@@ -836,6 +836,13 @@ stages:
           osType: Linux
           fuzzDurationSeconds: 300
           fuzzTarget: fuzz_data_classification
+      - template: fuzz-template.yml
+        parameters:
+          osType: Linux
+          fuzzDir: mssql-tds/fuzz
+          fuzzTarget: fuzz_mars_sessions
+          fuzzDurationSeconds: 300
+          retainedSeeds: true
 
   - job: Fuzz_Odbc_Ffi_Linux
     displayName: Fuzz Test ODBC FFI Execute Linux (30 min)
@@ -918,6 +925,20 @@ stages:
           fuzzDurationSeconds: 300
           fuzzTarget: fuzz_bound_param
           fuzzDir: mssql-odbc/fuzz
+      - template: fuzz-template.yml
+        parameters:
+          osType: Linux
+          fuzzDir: mssql-odbc/fuzz
+          fuzzTarget: fuzz_mars_keyword
+          fuzzDurationSeconds: 300
+          retainedSeeds: true
+      - template: fuzz-template.yml
+        parameters:
+          osType: Linux
+          fuzzDir: mssql-odbc/fuzz
+          fuzzTarget: fuzz_mars_statements
+          fuzzDurationSeconds: 300
+          retainedSeeds: true
 
 - stage: Build_mssql_python
   dependsOn:

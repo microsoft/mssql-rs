@@ -8,12 +8,16 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
-echo -e "${GREEN}=== MSSQL-TDS Fuzz Coverage Analysis ===${NC}"
+echo -e "${GREEN}=== Fuzz Coverage Analysis ===${NC}"
 echo ""
 
 # Check if we're in the fuzz directory
-if [ ! -f "Cargo.toml" ] || [ ! -d "corpus" ]; then
-    echo -e "${RED}Error: This script must be run from the mssql-tds/fuzz directory${NC}"
+if [ -f fuzz_targets/fuzz_mars_sessions.rs ]; then
+    FUZZ_TARGETS=("fuzz_token_stream" "fuzz_tds_client" "fuzz_mars_sessions")
+elif [ -f fuzz_targets/fuzz_mars_statements.rs ]; then
+    FUZZ_TARGETS=("fuzz_mars_keyword" "fuzz_mars_statements")
+else
+    echo -e "${RED}Error: Run from mssql-tds/fuzz or mssql-odbc/fuzz${NC}"
     exit 1
 fi
 
@@ -38,9 +42,6 @@ if ! cargo +nightly fuzz --version &> /dev/null; then
 else
     echo -e "${GREEN}✓ cargo-fuzz installed${NC}"
 fi
-
-# List available fuzz targets
-FUZZ_TARGETS=("fuzz_token_stream" "fuzz_tds_client")
 
 echo ""
 echo -e "${BLUE}=== Running Coverage Analysis ===${NC}"
@@ -68,6 +69,10 @@ for TARGET in "${FUZZ_TARGETS[@]}"; do
     
     # Check if corpus exists
     CORPUS_DIR="corpus/$TARGET"
+    if [ -d "seeds/$TARGET" ]; then
+        mkdir -p "$CORPUS_DIR"
+        cp "seeds/$TARGET/"* "$CORPUS_DIR/"
+    fi
     if [ ! -d "$CORPUS_DIR" ] || [ -z "$(ls -A $CORPUS_DIR 2>/dev/null)" ]; then
         echo -e "${YELLOW}  ⚠ No corpus found for $TARGET, skipping coverage${NC}"
         echo ""
@@ -79,7 +84,7 @@ for TARGET in "${FUZZ_TARGETS[@]}"; do
     
     # Run coverage for this target
     echo -e "  Running coverage analysis..."
-    cargo +nightly fuzz coverage "$TARGET" 2>&1 | grep -v "^Compiling\|^Finished\|^Running" || true
+    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg fuzzing" cargo +nightly fuzz coverage "$TARGET"
     
     # Check if coverage data was generated
     COV_DIR="coverage/$TARGET"
