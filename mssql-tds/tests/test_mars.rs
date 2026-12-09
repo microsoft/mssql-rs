@@ -10374,6 +10374,62 @@ async fn mock_mars_begin_beside_a_held_pending_result_fails_with_3988() {
     let _ = server_handle.await;
 }
 
+/// A transaction request the server refuses because a held request still has
+/// output pending (3988) keeps the INFO the server sent with the refusal, as
+/// any failed transaction request does.
+#[tokio::test]
+async fn mock_mars_refused_transaction_request_keeps_its_info_messages() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let rows: Vec<i32> = (0..100_000).collect();
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT BIG", int_rows_response("n", &rows));
+        reg.register(
+            mssql_mock_tds::TM_INFO_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_info_tokens(vec![
+                mssql_mock_tds::InfoMessage::new(50001, 10, "on refused begin"),
+            ]),
+        );
+    }
+    let client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut held = client.create_request().unwrap();
+    held.execute("SELECT BIG".to_string(), ()).await.unwrap();
+    assert!(held.next_row().await.unwrap().is_some());
+
+    let mut request = client.create_request().unwrap();
+    let begin = request
+        .begin_transaction_with_options(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await;
+    match &begin {
+        Err(Error::SqlServerError { diagnostics }) => assert_eq!(
+            diagnostics
+                .errors
+                .iter()
+                .map(|e| e.number)
+                .collect::<Vec<_>>(),
+            [3988]
+        ),
+        other => panic!("expected error 3988, got {other:?}"),
+    }
+    assert!(!client.has_active_transaction());
+    let messages: Vec<_> = request
+        .info_messages()
+        .iter()
+        .map(|info| info.message.clone())
+        .collect();
+    assert_eq!(messages, ["on refused begin"]);
+
+    held.abandon_query(10).await.unwrap();
+    drop((held, request));
+    let mut client = client;
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 /// A transaction manager response whose final DONE arrives before the packet
 /// ending its message keeps its session: the tail is read and the session
 /// cached, as for a request, instead of being closed with a `FIN`.
