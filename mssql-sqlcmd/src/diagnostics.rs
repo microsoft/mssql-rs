@@ -47,6 +47,7 @@ pub mod driver;
 pub mod driver_text;
 pub mod entra;
 mod kerberos;
+mod plain;
 pub mod redact;
 pub mod report;
 pub mod stages;
@@ -1395,6 +1396,9 @@ pub struct ErrorRecord {
     /// A stable symbolic identifier, e.g. `refused` or `invalidPort`.
     pub code: Option<String>,
     pub message: LocalizedText,
+    /// The text report's words for an error of the client library, in place
+    /// of `message`, which keeps the library's own text for the JSON report.
+    pub plain: Option<LocalizedText>,
     /// What a normal sqlcmd run prints for the same event, in the ODBC
     /// driver's wording (see [`driver_text`]); `None` when it has no equivalent.
     pub text: Option<LocalizedText>,
@@ -1423,6 +1427,7 @@ impl ErrorRecord {
             os_error: None,
             code: None,
             message: LocalizedText::literal(message.into()),
+            plain: None,
             text: None,
             sql_state: None,
             printed: None,
@@ -1858,10 +1863,11 @@ fn run_prepared(
                 }),
                 Err(error) => {
                     diagnosis.status = ExecutionStatus::Failed;
+                    let words = plain::os_text(&error.to_string());
                     diagnosis.limitation_text(LocalizedText::new(
                         "diagnose.limitation.async_runtime",
-                        format!("The diagnosis could not start its async runtime: {error}."),
-                        vec![("error", error.to_string())],
+                        format!("The diagnosis could not start its async runtime: {words}."),
+                        vec![("error", words)],
                     ));
                 }
             }
@@ -2148,9 +2154,11 @@ impl Diagnosis {
         }
     }
 
-    /// The words for `error`: sqlcmd's own, from the catalog, when it is the
-    /// time limit sqlcmd itself found ran out (see [`own_timeout`]); else the
-    /// client's, operating system's or server's, as they are.
+    /// The words for `error` in the text report: sqlcmd's own, from the
+    /// catalog, when it is the time limit sqlcmd itself found ran out (see
+    /// [`own_timeout`]); else plain words from its type (see [`plain`]), with
+    /// the operating system's and the server's messages as they are. The
+    /// client library's own text is [`Diagnosis::raw_failure_text`].
     fn failure_text(&self, error: &Error) -> LocalizedText {
         match &self.own_failure {
             Some(text)
@@ -2159,7 +2167,25 @@ impl Diagnosis {
             {
                 text.clone()
             }
-            _ => LocalizedText::literal(error.to_string()),
+            _ => plain::error_text(error),
+        }
+    }
+
+    /// The words for `error` as the JSON report's error records keep them:
+    /// the client library's own text, or sqlcmd's when it is its own time
+    /// limit.
+    fn raw_failure_text(&self, error: &Error) -> LocalizedText {
+        match &self.own_failure {
+            Some(text)
+                if matches!(error, Error::TimeoutError(_))
+                    && error.to_string() == own_timeout(text).to_string() =>
+            {
+                text.clone()
+            }
+            _ => match error {
+                Error::Io(io) => plain::os_words(&io.to_string()),
+                _ => LocalizedText::literal(error.to_string()),
+            },
         }
     }
 
@@ -2280,6 +2306,26 @@ impl Diagnosis {
             self.quoting_finding(certainty, check, text);
         } else {
             self.finding(certainty, check, text);
+        }
+    }
+
+    /// A finding that quotes `quoted` (see [`Diagnosis::finding_quoting`]),
+    /// unless it is a TLS failure in plain words, which quotes nothing.
+    fn classified_finding(
+        &mut self,
+        certainty: Certainty,
+        check: CheckId,
+        finding: LocalizedText,
+        quoted: &LocalizedText,
+    ) {
+        let plain_tls = finding
+            .id
+            .is_some_and(|id| id.starts_with("diagnose.finding.tls_handshake_failed_"))
+            && finding.id != Some("diagnose.finding.tls_handshake_failed_with_category");
+        if plain_tls {
+            self.finding(certainty, check, finding);
+        } else {
+            self.finding_quoting(certainty, check, finding, quoted);
         }
     }
 
@@ -2836,9 +2882,10 @@ impl Diagnosis {
                 Check::skipped(id, not_tcp_skip())
             });
         }
-        let text = self.failure_text(error);
+        let (raw, text) = (self.raw_failure_text(error), self.failure_text(error));
         let classified = classify_connection_error(
             error,
+            &raw,
             &text,
             None,
             &self.request.authentication,
@@ -2913,7 +2960,7 @@ impl Diagnosis {
         if carrier == CheckId::ConnectionAttempt {
             self.authentication = Some(classified.auth);
         }
-        self.finding_quoting(Certainty::Confirmed, carrier, classified.finding, &text);
+        self.classified_finding(Certainty::Confirmed, carrier, classified.finding, &text);
         self.errors
             .extend(classified.errors.into_iter().map(|mut record| {
                 record.check = carrier;
@@ -3031,7 +3078,7 @@ impl Diagnosis {
                             vec![("ms", deadline_ms.to_string())],
                         )
                     },
-                    |text| LocalizedText::literal(text.trim_end_matches('.')),
+                    |text| plain::os_words(text.trim_end_matches('.')),
                 ),
             )
         } else {
@@ -3546,9 +3593,8 @@ impl Diagnosis {
                         step.detail(connect_stage::IO_KIND),
                         step.os_error(),
                     );
-                    let message = LocalizedText::literal(
-                        step.detail(connect_stage::ERROR).unwrap_or(result.name()),
-                    );
+                    let message =
+                        plain::os_words(step.detail(connect_stage::ERROR).unwrap_or(result.name()));
                     (result, step.os_error(), Some(message))
                 }
                 // Abandoned: the attempt's time limit dropped it before it
@@ -3855,7 +3901,7 @@ impl Diagnosis {
         // reports that nothing it tried worked, as a protocol error, not as a
         // timeout: the time the attempt took says which it was.
         let spent;
-        let (error, text) = if matches!(error, Error::ProtocolError(_))
+        let (error, raw, text) = if matches!(error, Error::ProtocolError(_))
             && attempt_ms >= self.request.timeout_ms()
         {
             let seconds = self.request.timeout().as_secs();
@@ -3865,12 +3911,17 @@ impl Diagnosis {
                 vec![("seconds", seconds.to_string())],
             );
             spent = own_timeout(&text);
-            (&spent, text)
+            (&spent, text.clone(), text)
         } else {
-            (error, self.failure_text(error))
+            (
+                error,
+                self.raw_failure_text(error),
+                self.failure_text(error),
+            )
         };
         let classified = classify_connection_error(
             error,
+            &raw,
             &text,
             None,
             &self.request.authentication,
@@ -3957,7 +4008,7 @@ impl Diagnosis {
             )
         } else {
             match (pipe.detail(connect_stage::ERROR), ended) {
-                (Some(error), _) => LocalizedText::literal(error),
+                (Some(error), _) => plain::os_words(error),
                 (None, Ended::Failed(error)) => self.failure_text(error),
                 (None, _) => {
                     LocalizedText::new("diagnose.error.not_opened", "it was not opened", vec![])
@@ -4059,7 +4110,7 @@ impl Diagnosis {
         for step in group.tcp.iter().filter(|s| s.ok != Some(true)) {
             let address = step.detail(connect_stage::ADDRESS).unwrap_or_default();
             let message = match step.detail(connect_stage::ERROR) {
-                Some(error) => LocalizedText::literal(error),
+                Some(error) => plain::os_words(error),
                 None => {
                     LocalizedText::new("diagnose.error.not_connected", "it did not connect", vec![])
                 }
@@ -4155,7 +4206,7 @@ impl Diagnosis {
             match group.pipe {
                 Some(pipe) if !group.opened() => {
                     let reason = match pipe.detail(connect_stage::ERROR) {
-                        Some(error) => LocalizedText::literal(error),
+                        Some(error) => plain::os_words(error),
                         None => LocalizedText::new(
                             "diagnose.error.not_opened",
                             "it was not opened",
@@ -4251,7 +4302,7 @@ impl Diagnosis {
                         })
                         .collect();
                     let phase_message = |step: &Step| match step.detail(connect_stage::ERROR) {
-                        Some(error) => LocalizedText::literal(error),
+                        Some(error) => plain::os_words(error),
                         None => LocalizedText::new(
                             step.stage.title_id(),
                             step.stage.title_english(),
@@ -4399,9 +4450,6 @@ impl Diagnosis {
         let mut check = Check::new(CheckId::ConnectionAttempt, Coverage::Passed);
         check.duration_ms = Some(outcome.connect_ms.min(millis(started)));
         check.deadline_ms = Some(self.request.timeout_ms());
-        if let Some(name) = &outcome.driver_name {
-            check.fields.push(Field::plain("driver", name.clone()));
-        }
         self.local_endpoint = self.endpoint_is_local(
             outcome
                 .cell(driver::column::TRANSPORT)
@@ -5171,17 +5219,17 @@ impl Diagnosis {
         let reason = match &attempt {
             Ok(Ok(_)) => return,
             Err(_) | Ok(Err(Error::TimeoutError(_))) => None,
-            Ok(Err(error)) => Some(error.to_string()),
+            Ok(Err(error)) => Some(plain::error_text(error)),
         };
         self.own_handshake_failed(reason);
     }
 
     /// Says that the TLS handshake diagnose made itself did not complete, for
-    /// `reason` (the client's own words, quoted) or, with none, within the
-    /// time limit. It claims no cause and the driver's result stands. Not
-    /// said twice: the connection attempt may already have a finding of a
-    /// failed handshake.
-    fn own_handshake_failed(&mut self, reason: Option<String>) {
+    /// `reason` (in plain words; the operating system's own are quoted) or,
+    /// with none, within the time limit. It claims no cause and the driver's
+    /// result stands. Not said twice: the connection attempt may already have
+    /// a finding of a failed handshake.
+    fn own_handshake_failed(&mut self, reason: Option<LocalizedText>) {
         let said = |id: Option<&str>| {
             id.is_some_and(|id| id.starts_with("diagnose.finding.tls_handshake_failed"))
         };
@@ -5194,17 +5242,22 @@ impl Diagnosis {
         }
         match reason {
             Some(reason) => {
-                let reason = reason.trim_end_matches(['.', ' ']).to_string();
-                self.quoting_finding(
+                // The operating system's sentence ends with its own period.
+                let reason = if reason.is_literal() {
+                    LocalizedText::literal(reason.render("en-US").trim_end_matches(['.', ' ']))
+                } else {
+                    reason
+                };
+                let finding = LocalizedText::new_with_args(
+                    "diagnose.finding.tls_handshake_of_diagnose_failed",
+                    format!("A TLS handshake made by diagnose itself did not complete: {reason}."),
+                    vec![LocalizedArg::localized_text("reason", &reason)],
+                );
+                self.finding_quoting(
                     Certainty::Informational,
                     CheckId::ConnectionAttempt,
-                    LocalizedText::new(
-                        "diagnose.finding.tls_handshake_of_diagnose_failed",
-                        format!(
-                            "A TLS handshake made by diagnose itself did not complete: {reason}."
-                        ),
-                        vec![("reason", reason)],
-                    ),
+                    finding,
+                    &reason,
                 );
             }
             None => self.finding(
@@ -5736,11 +5789,12 @@ impl Diagnosis {
             }
             entra::TokenFileError::Unreadable(io) => {
                 record.os_error = io.raw_os_error();
+                let words = plain::strip_rust_wrappers(&io.to_string());
                 (
                     LocalizedText::new(
                         "diagnose.finding.access_token_file_unreadable",
-                        format!("The access token file given with -P could not be read: {io}"),
-                        vec![("error", io.to_string())],
+                        format!("The access token file given with -P could not be read: {words}"),
+                        vec![("error", words)],
                     ),
                     true,
                 )
@@ -6426,9 +6480,10 @@ impl Diagnosis {
             }
             (Ended::Failed(error), _) => {
                 let failed_phase = failed_stage(&check.subphases, ended.timed_out());
-                let text = self.failure_text(error);
+                let (raw, text) = (self.raw_failure_text(error), self.failure_text(error));
                 let classified = classify_connection_error(
                     error,
+                    &raw,
                     &text,
                     failed_phase,
                     &self.request.authentication,
@@ -6488,7 +6543,7 @@ impl Diagnosis {
                     );
                 }
                 self.authentication = Some(classified.auth);
-                self.finding_quoting(
+                self.classified_finding(
                     Certainty::Confirmed,
                     CheckId::ConnectionAttempt,
                     classified.finding,
@@ -6504,6 +6559,7 @@ impl Diagnosis {
                         if record.source == "client" && record.code.as_deref() == Some("timedOut") {
                             let seconds = self.request.timeout().as_secs();
                             record.source = "os";
+                            record.plain = None;
                             record.message = LocalizedText::new(
                                 "diagnose.error.no_answer_time_limit",
                                 format!("no answer within the {seconds} s time limit"),
@@ -6823,8 +6879,11 @@ impl Diagnosis {
         // quoting it is flagged for review. The time-limit text is sqlcmd's.
         let (finding, quotes) = match error {
             Some(error) => {
-                let mut records =
-                    error_records(&error, &LocalizedText::literal(error.to_string()), id);
+                let (raw, plain) = (
+                    LocalizedText::literal(error.to_string()),
+                    plain::error_text(&error),
+                );
+                let mut records = error_records(&error, &raw, &plain, id);
                 let lost = TransportLoss::from_error(&error);
                 // SQL Server's own error is about the server; a lost
                 // connection is the network's or the server's, which nothing
@@ -6863,14 +6922,14 @@ impl Diagnosis {
                     None => {
                         self.errors.extend(records);
                         (
-                            LocalizedText::new(
+                            LocalizedText::new_with_args(
                                 "diagnose.finding.session_query_failed",
                                 format!(
-                                    "The session was opened but a minimal query failed: {error}."
+                                    "The session was opened but a minimal query failed: {plain}."
                                 ),
-                                vec![("error", error.to_string())],
+                                vec![LocalizedArg::localized_text("error", &plain)],
                             ),
-                            true,
+                            plain.is_literal(),
                         )
                     }
                 }
@@ -7136,7 +7195,7 @@ fn resolver_failure(step: &Step) -> (&'static str, bool, LocalizedText) {
     } else {
         let text = error.unwrap_or_default();
         let (code, from_text) = dns_result_from(step.os_error(), text);
-        (code, from_text, LocalizedText::literal(text))
+        (code, from_text, plain::os_words(text))
     }
 }
 
@@ -7655,12 +7714,20 @@ fn driver_records_for_check(
 }
 
 /// Errors from the client, as error-chain records, every server error kept.
-/// `text` words the error (see `Diagnosis::failure_text`); the operating
-/// system's and the server's errors keep their own words.
-fn error_records(error: &Error, text: &LocalizedText, check: CheckId) -> Vec<ErrorRecord> {
+/// `text` is the words the JSON report keeps for the error (see
+/// `Diagnosis::raw_failure_text`) and `plain` the text report's (see
+/// `Diagnosis::failure_text`); the operating system's and the server's
+/// errors keep their own words.
+fn error_records(
+    error: &Error,
+    text: &LocalizedText,
+    plain: &LocalizedText,
+    check: CheckId,
+) -> Vec<ErrorRecord> {
     let worded = |source, code: Option<&str>| {
         let mut record = ErrorRecord::new(source, check, String::new());
         record.message = text.clone();
+        record.plain = Some(plain.clone());
         record.code = code.map(str::to_string);
         vec![record]
     };
@@ -7677,12 +7744,24 @@ fn error_records(error: &Error, text: &LocalizedText, check: CheckId) -> Vec<Err
             })
             .collect(),
         Error::Io(io) => {
-            let mut record = ErrorRecord::new("os", check, io.to_string());
+            // The operating system's words; its code is in `os_error`.
+            let mut record = ErrorRecord::new("os", check, plain::os_text(&io.to_string()));
             record.os_error = io.raw_os_error();
             record.code = Some(TcpResult::from_io(io).name().to_string());
             vec![record]
         }
-        Error::Security(security) => kerberos::security_records(security, text, check),
+        Error::Security(security) => {
+            let mut records = kerberos::security_records(security, text, check);
+            // The Kerberos library's own error keeps its words, which the
+            // library gives for people; the package's records are in plain
+            // words.
+            for record in &mut records {
+                if matches!(record.source, "sspi" | "gssapi" | "client") {
+                    record.plain = Some(plain.clone());
+                }
+            }
+            records
+        }
         _ if is_tls_error(error) => worded("tls", None),
         // The server closed the connection: a read that found its end.
         Error::ConnectionClosed(_) => worded("client", Some("connectionClosed")),
@@ -7712,12 +7791,13 @@ struct Classified {
 
 fn classify_connection_error(
     error: &Error,
+    raw: &LocalizedText,
     text: &LocalizedText,
     phase: Option<Stage>,
     authentication: &Authentication,
     choice: Option<IntegratedChoice>,
 ) -> Classified {
-    let errors = error_records(error, text, CheckId::ConnectionAttempt);
+    let errors = error_records(error, raw, text, CheckId::ConnectionAttempt);
     let auth_domains = authentication_domains(authentication, choice);
     let reached_login = phase == Some(Stage::Login);
 
@@ -7816,10 +7896,10 @@ fn classify_connection_error(
                 auth: AuthOutcome::Failed,
                 tls_category: None,
                 from_message_text: false,
-                finding: LocalizedText::new(
+                finding: LocalizedText::new_with_args(
                     "diagnose.finding.integrated_auth_client_failed",
-                    format!("Integrated authentication failed on the client: {security}"),
-                    vec![("error", security.to_string())],
+                    format!("Integrated authentication failed on the client: {text}"),
+                    vec![LocalizedArg::localized_text("error", text)],
                 ),
                 errors,
                 limitations: vec![kerberos::generic_failure_limitation()],
@@ -7861,20 +7941,16 @@ fn classify_connection_error(
             auth: AuthOutcome::NotEvaluated,
             tls_category: category,
             from_message_text,
-            finding: match category {
-                Some(category) => LocalizedText::new_with_args(
-                    "diagnose.finding.tls_handshake_failed_with_category",
-                    format!("The TLS handshake failed ({category}): {text}"),
-                    vec![
-                        LocalizedArg::text("category", category.to_string()),
-                        LocalizedArg::localized_text("error", text),
-                    ],
-                ),
-                None => LocalizedText::new_with_args(
+            finding: if is_tls_error(error) || plain::TlsReason::of(error).is_some() {
+                plain::tls_finding(error)
+            } else {
+                // The handshake ended for another reason, such as the time
+                // limit: that reason, in plain words.
+                LocalizedText::new_with_args(
                     "diagnose.finding.tls_handshake_failed",
                     format!("The TLS handshake failed: {text}"),
                     vec![LocalizedArg::localized_text("error", text)],
-                ),
+                )
             },
             errors,
             limitations: Vec::new(),
@@ -8100,6 +8176,10 @@ fn ssrp_local_failure(code: &str, os_error: Option<i32>) -> bool {
 /// the underlying error's text (`detail`), as evidence only: the client's
 /// own message also says what to do about it, and names the server.
 fn ssrp_problem_text(code: &str, detail: Option<&str>) -> LocalizedText {
+    // The underlying error's text is the operating system's, without Rust's
+    // wrappers.
+    let detail = detail.map(plain::os_text);
+    let detail = detail.as_deref();
     // A message with the underlying error's text, or without it.
     let detailed = |with: &'static str, english: &str, plain: &'static str| match detail {
         Some(detail) => LocalizedText::new(
@@ -8263,6 +8343,7 @@ pub(crate) mod tests {
         classify_connection_error(
             error,
             &LocalizedText::literal(error.to_string()),
+            &plain::error_text(error),
             phase,
             authentication,
             None,
@@ -8480,12 +8561,13 @@ pub(crate) mod tests {
             untrusted.domain,
             Domain::specific("security.tlsCertificate")
         );
-        let qps_with_category = untrusted.finding.render("qps-ploc");
-        assert!(
-            qps_with_category.contains("(trustChain)"),
-            "{qps_with_category}"
+        let qps = untrusted.finding.render("qps-ploc");
+        assert!(qps.contains("[!!!"), "{qps}");
+        assert_eq!(
+            untrusted.finding.render("en-US"),
+            "The TLS handshake failed: the server's certificate chain was issued by an \
+             authority that is not trusted (SEC_E_UNTRUSTED_ROOT)."
         );
-        assert!(qps_with_category.contains("[!!!"), "{qps_with_category}");
         assert!(untrusted.from_message_text);
         assert!(untrusted.errors.iter().all(|e| e.from_message_text));
         assert_eq!(untrusted.auth, AuthOutcome::NotEvaluated);
@@ -10615,10 +10697,8 @@ pub(crate) mod tests {
             .iter()
             .find(|c| c.id == CheckId::ConnectionAttempt)
             .unwrap();
-        assert_eq!(
-            attempt.field("driver"),
-            Some("Microsoft ODBC Driver 18 for SQL Server")
-        );
+        // The driver's product name is in no field of the report.
+        assert_eq!(attempt.field("driver"), None);
         assert_eq!(attempt.field("transport"), Some("tcp"));
         let session = report
             .checks
@@ -12346,7 +12426,7 @@ pub(crate) mod tests {
                 not_found(),
                 failed(),
                 "nameResolutionFailed",
-                "the server name did not resolve: No such host is known. (os error 11001)",
+                "the server name did not resolve: No such host is known",
                 false,
             ),
             (
@@ -12632,7 +12712,7 @@ pub(crate) mod tests {
         for (stages, reason) in [
             (
                 unresolved_default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1500")]),
-                "No such host is known. (os error 11001)",
+                "No such host is known",
             ),
             (
                 cached_default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1500")]),
@@ -14705,7 +14785,7 @@ pub(crate) mod tests {
         assert!(
             report.findings.iter().any(|f| f.text.render("en-US")
                 == "Shared memory to this computer opened, but the connection attempt over it \
-                    failed (The pipe is being closed.); without a protocol prefix sqlcmd then \
+                    failed (The pipe is being closed); without a protocol prefix sqlcmd then \
                     tries TCP, checked below."),
             "{:#?}",
             report.findings
@@ -14716,7 +14796,7 @@ pub(crate) mod tests {
             .find(|e| e.os_error == Some(232))
             .unwrap();
         assert!(phase.superseded, "{phase:#?}");
-        assert_eq!(phase.message.render("en-US"), "The pipe is being closed.");
+        assert_eq!(phase.message.render("en-US"), "The pipe is being closed");
         let attempt = checked(&report, CheckId::ConnectionAttempt);
         assert_eq!(attempt.field("transport"), None, "{attempt:#?}");
         assert_eq!(report.outcome, DiagnosticOutcome::Passed);
@@ -17225,7 +17305,11 @@ pub(crate) mod tests {
                 assert_eq!(errors.len(), 1, "{server}: {:#?}", report.errors);
                 assert_eq!(errors[0].check, id, "{server}");
                 assert_eq!(errors[0].code.as_deref(), Some("timedOut"), "{server}");
-                assert_eq!(errors[0].message.render("en-US"), error, "{server}");
+                assert_eq!(
+                    errors[0].message.render("en-US"),
+                    plain::os_text(error),
+                    "{server}"
+                );
                 // Worded as the driver words a pipe that did not open in
                 // time, as for the abandoned pipe: SNI's error 40 with
                 // `WaitNamedPipe`'s 121, `Login timeout expired` and the
@@ -17255,7 +17339,10 @@ pub(crate) mod tests {
                     report.errors
                 );
                 assert!(
-                    report.findings.iter().any(|f| f.text.contains(error)),
+                    report
+                        .findings
+                        .iter()
+                        .any(|f| f.text.contains(&plain::os_text(error))),
                     "{server}: {:#?}",
                     report.findings
                 );
@@ -18547,9 +18634,7 @@ pub(crate) mod tests {
                 serde_json::from_str(&report::json(report).unwrap()).unwrap();
             value["reviewBeforeSharing"].clone()
         };
-        let report = failed(Some(Error::ProtocolError(
-            "the server on db01 closed the session".to_string(),
-        )));
+        let report = failed(Some(server_error(207, "Invalid column name 'sales'.")));
         let finding = report
             .findings
             .iter()
@@ -19119,6 +19204,195 @@ pub(crate) mod tests {
         assert_eq!(attempt.field("tlsFailure"), Some("trustChain"));
         assert_eq!(attempt.field("certificateValidity"), Some("valid"));
         assert!(!unavailable(&pinned), "{:#?}", pinned.limitations);
+    }
+
+    /// The text report of a TLS failure whose certificate chain is not
+    /// trusted is in plain words: no function name, status value or contract
+    /// token, in the Connection attempt row, the finding or the errors; the
+    /// JSON keeps its `tlsFailure` token and the library's text in the record.
+    #[test]
+    fn an_untrusted_chain_is_reported_in_plain_words() {
+        let raw = "TLS handshake failed for '127.0.0.1': InitializeSecurityContextW failed: \
+                   SEC_E_UNTRUSTED_ROOT (status=0x80090325)";
+        let stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "127.0.0.1"), (cs::ADDRESSES, "127.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                2,
+                &[(cs::ADDRESS, "127.0.0.1"), (cs::PORT, "1433")],
+            )
+            .add(Stage::Prelogin, Some(true), 2, 3, &[])
+            .add(Stage::Tls, Some(false), 3, 8, &[(cs::ERROR, raw)]);
+        let report = observed(
+            request("tcp:127.0.0.1,1433", Depth::ConnectionAttempt),
+            stages,
+            Ended::Failed(Error::TlsHandshakeError {
+                source:
+                    "InitializeSecurityContextW failed: SEC_E_UNTRUSTED_ROOT (status=0x80090325)"
+                        .into(),
+                expected_host: "127.0.0.1".to_string(),
+            }),
+        );
+        let text = report::text(&report);
+        assert!(
+            text.contains("TLS failure: untrusted certificate chain"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "[confirmed] The TLS handshake failed: the server's certificate chain was \
+                 issued by an authority that is not trusted (SEC_E_UNTRUSTED_ROOT)."
+            ),
+            "{text}"
+        );
+        assert!(plain::leaks(&text).is_empty(), "{text}");
+        assert!(!text.contains("trustChain"), "{text}");
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.text.contains("The TLS handshake failed"))
+            .unwrap();
+        assert!(!finding.quotes_message, "{finding:#?}");
+        // Classification is unchanged.
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.coverage, Coverage::Classified);
+        assert_eq!(attempt.field("tlsFailure"), Some("trustChain"));
+        // The JSON keeps the token and the library's own text for tools.
+        let json = report::json(&report).unwrap();
+        assert!(json.contains("\"tlsFailure\": \"trustChain\""), "{json}");
+        assert!(json.contains("InitializeSecurityContextW"), "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let texts: Vec<&str> = value["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["text"].as_str())
+            .collect();
+        assert!(
+            texts.iter().all(|t| plain::leaks(t).is_empty()),
+            "{texts:?}"
+        );
+        eprintln!("{text}");
+    }
+
+    /// No text report of a failure of diagnose's own checks shows the client
+    /// library's internals, whatever the error: platform function names, hex
+    /// statuses, Rust wrappers and type names.
+    #[test]
+    fn no_client_failure_leaks_internals_into_the_text_report() {
+        use mssql_tds::error::TimeoutErrorType;
+        use mssql_tds::security::SecurityError;
+        let tls = |text: &str| Error::TlsHandshakeError {
+            source: text.into(),
+            expected_host: "db01".to_string(),
+        };
+        let path = std::path::PathBuf::from("server.pem");
+        let errors: Vec<Error> = vec![
+            tls("InitializeSecurityContextW failed: SEC_E_UNTRUSTED_ROOT (status=0x80090325)"),
+            tls("InitializeSecurityContextW failed: SEC_E_WRONG_PRINCIPAL (status=0x80090322)"),
+            tls("InitializeSecurityContextW failed: CERT_E_EXPIRED (status=0x800B0101)"),
+            tls("InitializeSecurityContextW failed: unsupported protocol"),
+            tls("InitializeSecurityContextW failed: SEC_E_ALGORITHM_MISMATCH (status=0x80090331)"),
+            tls("InitializeSecurityContextW failed: peer closed connection"),
+            tls("InitializeSecurityContextW failed: SEC_E_INTERNAL_ERROR (status=0x80090304)"),
+            tls("something odd inside Some(x)"),
+            Error::CertificateExpired,
+            Error::CertificateMismatch,
+            Error::NoServerCertificate,
+            Error::CertificateNotFound { path: path.clone() },
+            Error::InvalidCertificateFormat { path },
+            Error::Io(std::io::Error::from_raw_os_error(if cfg!(windows) {
+                10054
+            } else {
+                104
+            })),
+            Error::TimeoutError(TimeoutErrorType::String("deadline has elapsed".into())),
+            Error::ConnectionClosed("Some(unexpected EOF)".into()),
+            Error::ConnectionError("Err(refused) Error::Odd".into()),
+            Error::ProtocolError("Error::Odd".into()),
+            Error::UsageError("Some(x)".into()),
+            Error::Security(SecurityError::AcquireCredentialsFailed {
+                code: 0x8009_030E,
+                message:
+                    "AcquireCredentialsHandleW failed: SEC_E_NO_CREDENTIALS (status=0x8009030E)"
+                        .into(),
+            }),
+            Error::Security(SecurityError::InitContextFailed {
+                code: 0x8009_0325,
+                message: "InitializeSecurityContextW failed (status=0x80090325)".into(),
+            }),
+            Error::Security(SecurityError::LoadLibraryFailed("secur32.dll".into())),
+            Error::Security(SecurityError::InternalError("gss_init_sec_context".into())),
+            Error::Security(SecurityError::InvalidToken),
+        ];
+        for error in errors {
+            let label = format!("{error:?}");
+            let tls_failed = is_tls_error(&error) || tls_category(&error).is_some();
+            let mut stages = Stages::new()
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    0,
+                    1,
+                    &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+                )
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    1,
+                    2,
+                    &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+                )
+                .add(Stage::Prelogin, Some(true), 2, 3, &[]);
+            stages = if tls_failed {
+                stages.add(
+                    Stage::Tls,
+                    Some(false),
+                    3,
+                    8,
+                    &[(cs::ERROR, "x (os error 10054)")],
+                )
+            } else {
+                stages.add(Stage::Tls, Some(true), 3, 5, &[]).add(
+                    Stage::Login,
+                    Some(false),
+                    5,
+                    6,
+                    &[(cs::ERROR, "IO error: x (os error 1)")],
+                )
+            };
+            let report = observed(
+                request("tcp:db01,1433", Depth::ConnectionAttempt),
+                stages,
+                Ended::Failed(error),
+            );
+            let text = report::text(&report);
+            assert!(plain::leaks(&text).is_empty(), "{label}: {text}");
+            for token in [
+                "trustChain",
+                "hostnameMismatch",
+                "notEvaluated",
+                "issueDetected",
+            ] {
+                assert!(!text.contains(token), "{label}: {token}\n{text}");
+            }
+            let json = report::json(&report).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            for key in ["findings", "limitations"] {
+                for entry in value[key].as_array().unwrap() {
+                    let prose = entry.as_str().or_else(|| entry["text"].as_str()).unwrap();
+                    assert!(plain::leaks(prose).is_empty(), "{label}: {key}: {prose}");
+                }
+            }
+        }
     }
 
     /// The data source's ServerSPN, AttachDBFileName, ServerCertificate and
@@ -20368,7 +20642,7 @@ pub(crate) mod tests {
                 vec![LocalizedArg::text("error", "reset".to_string())],
             ),
         );
-        diagnosis.own_handshake_failed(Some("reset".to_string()));
+        diagnosis.own_handshake_failed(Some(LocalizedText::literal("reset")));
         diagnosis.own_handshake_failed(None);
         assert_eq!(diagnosis.findings.len(), 1, "{:#?}", diagnosis.findings);
     }

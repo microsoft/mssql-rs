@@ -5024,6 +5024,335 @@
       "message": "A TLS handshake made by diagnose itself did not complete within the time limit.",
       "translation": "A TLS handshake made by diagnose itself did not complete within the time limit.",
       "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_reason.certificate_expired",
+      "message": "the server's certificate has expired",
+      "translation": "the server's certificate has expired",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_reason.outside_validity",
+      "message": "the server's certificate is outside its validity period (it has expired or is not yet valid)",
+      "translation": "the server's certificate is outside its validity period (it has expired or is not yet valid)",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_reason.untrusted_chain",
+      "message": "the server's certificate chain was issued by an authority that is not trusted",
+      "translation": "the server's certificate chain was issued by an authority that is not trusted",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_reason.name_mismatch",
+      "message": "the server's certificate does not name the host that was connected to",
+      "translation": "the server's certificate does not name the host that was connected to",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_reason.protocol",
+      "message": "the client and the server could not agree on a TLS protocol version",
+      "translation": "the client and the server could not agree on a TLS protocol version",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_reason.cipher",
+      "message": "the client and the server share no TLS cipher suite",
+      "translation": "the client and the server share no TLS cipher suite",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_reason.connection_ended",
+      "message": "the connection was ended during the handshake",
+      "translation": "the connection was ended during the handshake",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_reason.pinned_certificate_differs",
+      "message": "the server's certificate is not the one in the certificate file that was given",
+      "translation": "the server's certificate is not the one in the certificate file that was given",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_reason.no_certificate",
+      "message": "the server did not present a certificate",
+      "translation": "the server did not present a certificate",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_reason.certificate_file_not_found",
+      "message": "the server certificate file that was given was not found",
+      "translation": "the server certificate file that was given was not found",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_reason.certificate_file_invalid",
+      "message": "the server certificate file that was given is not a valid certificate",
+      "translation": "the server certificate file that was given is not a valid certificate",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_failure.outside_validity",
+      "message": "certificate expired or not yet valid",
+      "translation": "certificate expired or not yet valid",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_failure.untrusted_chain",
+      "message": "untrusted certificate chain",
+      "translation": "untrusted certificate chain",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_failure.name_mismatch",
+      "message": "certificate does not name the host",
+      "translation": "certificate does not name the host",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_failure.protocol",
+      "message": "no common protocol version",
+      "translation": "no common protocol version",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_failure.cipher",
+      "message": "no common cipher suite",
+      "translation": "no common cipher suite",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_failure.connection_ended",
+      "message": "connection ended during the handshake",
+      "translation": "connection ended during the handshake",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.detail.tls_failure_plain",
+      "message": "TLS failure: {reason}",
+      "translation": "TLS failure: {reason}",
+      "placeholders": [
+        {
+          "id": "reason",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "reason"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.detail.tls_failure_unspecified",
+      "message": "TLS failure",
+      "translation": "TLS failure",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.tls_reason_with_status",
+      "message": "{reason} ({status})",
+      "translation": "{reason} ({status})",
+      "placeholders": [
+        {
+          "id": "reason",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "reason"
+        },
+        {
+          "id": "status",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "status"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.error.tls_failed",
+      "message": "the TLS handshake failed",
+      "translation": "the TLS handshake failed",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.tls_failed_with_status",
+      "message": "the TLS handshake failed ({status})",
+      "translation": "the TLS handshake failed ({status})",
+      "placeholders": [
+        {
+          "id": "status",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "status"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.tls_handshake_failed_with_reason",
+      "message": "The TLS handshake failed: {reason}.",
+      "translation": "The TLS handshake failed: {reason}.",
+      "placeholders": [
+        {
+          "id": "reason",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "reason"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.tls_handshake_failed_unspecified",
+      "message": "The TLS handshake failed.",
+      "translation": "The TLS handshake failed.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.tls_handshake_failed_unspecified_with_status",
+      "message": "The TLS handshake failed ({status}).",
+      "translation": "The TLS handshake failed ({status}).",
+      "placeholders": [
+        {
+          "id": "status",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "status"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.error.security_failed",
+      "message": "the integrated login's security package reported an error",
+      "translation": "the integrated login's security package reported an error",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.security_failed_with_status",
+      "message": "the integrated login's security package reported an error ({status})",
+      "translation": "the integrated login's security package reported an error ({status})",
+      "placeholders": [
+        {
+          "id": "status",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "status"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.error.security_library_not_loaded",
+      "message": "the security library for integrated authentication could not be loaded",
+      "translation": "the security library for integrated authentication could not be loaded",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.security_invalid_token",
+      "message": "the server's security token was not valid",
+      "translation": "the server's security token was not valid",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.security_target_unknown",
+      "message": "the SPN of the target is not known to the security package",
+      "translation": "the SPN of the target is not known to the security package",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.security_invalid_spn",
+      "message": "the SPN is not in a valid format",
+      "translation": "the SPN is not in a valid format",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.security_timed_out",
+      "message": "the security package did not answer in time",
+      "translation": "the security package did not answer in time",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.security_credentials_expired",
+      "message": "the credentials have expired",
+      "translation": "the credentials have expired",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.security_no_credentials",
+      "message": "no credentials are available for integrated authentication",
+      "translation": "no credentials are available for integrated authentication",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.security_denied",
+      "message": "the server denied the authentication",
+      "translation": "the server denied the authentication",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.security_not_supported",
+      "message": "integrated authentication is not supported in this configuration",
+      "translation": "integrated authentication is not supported in this configuration",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.security_internal",
+      "message": "integrated authentication failed inside the client",
+      "translation": "integrated authentication failed inside the client",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.client_timed_out",
+      "message": "the operation did not finish within the time limit",
+      "translation": "the operation did not finish within the time limit",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.client_connection_closed",
+      "message": "the connection was closed before the operation finished",
+      "translation": "the connection was closed before the operation finished",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.client_connection_failed",
+      "message": "the connection could not be established",
+      "translation": "the connection could not be established",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.client_failed",
+      "message": "the check could not be completed",
+      "translation": "the check could not be completed",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.client_protocol",
+      "message": "the server's response was not what the client expected",
+      "translation": "the server's response was not what the client expected",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error_id.system_error",
+      "message": "system error {number}",
+      "translation": "system error {number}",
+      "placeholders": [
+        {
+          "id": "number",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "number"
+        }
+      ]
     }
   ]
 }

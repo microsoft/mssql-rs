@@ -308,10 +308,19 @@ fn ends_sentence(text: &str) -> bool {
     text.ends_with(['.', '!', '?'])
 }
 
+/// Whether the text ends with a URL (a last token that starts with
+/// `http://` or `https://`): a period after it would join the link.
+fn ends_with_url(text: &str) -> bool {
+    text.trim_end()
+        .rsplit(char::is_whitespace)
+        .next()
+        .is_some_and(|token| token.starts_with("http://") || token.starts_with("https://"))
+}
+
 /// A line sqlcmd printed for a driver error, which appends a period to the
-/// driver's text: one period, none after a text that already ends a sentence,
-/// no whitespace before it, and without the driver's name, as sqlcmd's own
-/// connection prints it (`Sqlcmd: Error: <text>`).
+/// driver's text: one period, none after a text that already ends a sentence
+/// or a URL, no whitespace before it, and without the driver's name, as
+/// sqlcmd's own connection prints it (`Sqlcmd: Error: <text>`).
 fn printed_line(line: &str) -> String {
     let line = line.trim_end();
     let line = match line
@@ -325,7 +334,7 @@ fn printed_line(line: &str) -> String {
         return line;
     };
     let body = body.trim_end();
-    if ends_sentence(body) {
+    if ends_sentence(body) || ends_with_url(body) {
         body.to_string()
     } else {
         format!("{body}.")
@@ -333,17 +342,23 @@ fn printed_line(line: &str) -> String {
 }
 
 /// An error line for driver text sqlcmd does not print itself: the catalog's
-/// line ends the sentence with a period, which the text may already have.
+/// line ends the sentence with a period, which the text may already have, or
+/// which would join a URL the text ends with.
 fn error_line(locale: &str, text: &str) -> String {
     let text = text.trim();
     let client: &dyn std::fmt::Display = &super::driver_text::CLIENT;
     match text.strip_suffix('.') {
+        Some(body) if ends_with_url(body) => tr(
+            locale,
+            "diagnose.errors.sqlcmd_line_ended",
+            &[("client", client), ("text", &body.trim_end())],
+        ),
         Some(body) => tr(
             locale,
             "diagnose.errors.sqlcmd_line",
             &[("client", client), ("text", &body.trim_end())],
         ),
-        None if ends_sentence(text) => tr(
+        None if ends_sentence(text) || ends_with_url(text) => tr(
             locale,
             "diagnose.errors.sqlcmd_line_ended",
             &[("client", client), ("text", &text)],
@@ -357,14 +372,14 @@ fn error_line(locale: &str, text: &str) -> String {
 }
 
 /// A finding that quotes the driver's failure ends in one period, after the
-/// driver's text without trailing whitespace.
+/// driver's text without trailing whitespace, and none after a URL.
 fn finding_line(finding: &Finding, text: String) -> String {
     let text = text.trim_end();
     match finding.text.id {
         Some(
             "diagnose.finding.connection_to_server_failed"
             | "diagnose.finding.driver_connection_failed_unnamed",
-        ) if !ends_sentence(text) => format!("{text}."),
+        ) if !ends_sentence(text) && !ends_with_url(text) => format!("{text}."),
         _ => text.to_string(),
     }
 }
@@ -1065,7 +1080,14 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                 ));
             }
             if let Some(tls) = check.field("tlsFailure") {
-                parts.push(tr(locale, "diagnose.detail.tls_failure", &[("tls", &tls)]));
+                parts.push(match super::plain::tls_row_phrase(tls) {
+                    Some(phrase) => tr(
+                        locale,
+                        "diagnose.detail.tls_failure_plain",
+                        &[("reason", &phrase.render(locale))],
+                    ),
+                    None => tr(locale, "diagnose.detail.tls_failure_unspecified", &[]),
+                });
             }
             let spn = named(r, "spn");
             if !spn.is_empty() {
@@ -1346,18 +1368,6 @@ pub fn text_in(report: &Report, locale: &str) -> String {
                 &[("version", version)],
             ));
         }
-        if let Some(driver) = report
-            .checks
-            .iter()
-            .find(|c| c.id == super::CheckId::ConnectionAttempt)
-            .and_then(|c| c.field("driver"))
-        {
-            client.push_str(&tr(
-                locale,
-                "diagnose.client.driver",
-                &[("driver", &driver)],
-            ));
-        }
         let _ = writeln!(out, "{client}");
         // The line says how database and user names are shown: only when the
         // run has one.
@@ -1602,7 +1612,11 @@ pub fn text_in(report: &Report, locale: &str) -> String {
                 ));
             }
             if let Some(os) = error.os_error {
-                ids.push(tr(locale, "diagnose.error_id.os_error", &[("number", &os)]));
+                ids.push(tr(
+                    locale,
+                    "diagnose.error_id.system_error",
+                    &[("number", &os)],
+                ));
             }
             if let Some(code) = &error.code {
                 ids.push(code.clone());
@@ -1621,11 +1635,12 @@ pub fn text_in(report: &Report, locale: &str) -> String {
                     ids.join(&tr(locale, "diagnose.list.semicolon_separator", &[]))
                 )
             };
-            format!(
-                "  {}{ids}: {}",
-                error.source,
-                render(&error.message, locale, &mut r).trim_end()
-            )
+            // The client library's own text is for the JSON report: the text
+            // report has plain words, and the operating system's without
+            // Rust's wrappers.
+            let shown = error.plain.as_ref().unwrap_or(&error.message);
+            let shown = super::plain::strip_rust_wrappers(&render(shown, locale, &mut r));
+            format!("  {}{ids}: {}", error.source, shown.trim_end())
         };
         if !lines.contains(&line) {
             lines.push(line);
@@ -2561,6 +2576,21 @@ mod tests {
         let text = text_in(&report, "en-US");
         let client = text.lines().find(|l| l.starts_with("Client:")).unwrap();
         assert!(client.ends_with("; sqlcmd 18.7.0002.1"), "{client}");
+        // The text names no driver, and no JSON field carries its name.
+        assert!(
+            !client.contains("driver") && !client.contains("ODBC"),
+            "{client}"
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&json_in(&report, "en-US").unwrap()).unwrap();
+        assert!(
+            value["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c.get("driver").is_none()),
+            "{value:#}"
+        );
         // The JSON takes the same version from the report.
         let value: serde_json::Value =
             serde_json::from_str(&json_in(&report, "en-US").unwrap()).unwrap();
@@ -3116,7 +3146,7 @@ Limitations:
         );
         assert!(
             text.contains(
-                "  os [os error 10061; refused]: 10.0.0.1:1433: connection refused by db01\n"
+                "  os [system error 10061; refused]: 10.0.0.1:1433: connection refused by db01\n"
             ),
             "{text}"
         );
@@ -3668,6 +3698,90 @@ Limitations:
         assert_eq!(printed_line(server_line), server_line);
     }
 
+    /// No period joins a URL a message ends with, so the link can be copied
+    /// as it is: not in the Errors list, whether sqlcmd's line or the
+    /// catalog's, nor in the finding that quotes the driver. Other texts end
+    /// in one period; the JSON texts are as they came.
+    #[test]
+    fn no_period_is_added_after_a_url() {
+        let url = "https://go.microsoft.com/fwlink/?linkid=2226722";
+        let encryption = format!(
+            "Client unable to establish connection. For solutions related to encryption \
+             errors, see {url}"
+        );
+        // sqlcmd's own connection prints its period after the driver's text.
+        let driver =
+            format!("Sqlcmd: Error: Microsoft ODBC Driver 18 for SQL Server : {encryption}.");
+        assert_eq!(
+            printed_line(&driver),
+            format!("Sqlcmd: Error: {encryption}")
+        );
+        assert_eq!(
+            printed_line(
+                "Sqlcmd: Error: Microsoft ODBC Driver 18 for SQL Server : Login timeout expired."
+            ),
+            "Sqlcmd: Error: Login timeout expired."
+        );
+        assert_eq!(
+            printed_line("Sqlcmd: Error: Driver : Login failed for user 'sa'.."),
+            "Sqlcmd: Error: Login failed for user 'sa'."
+        );
+        for text in [encryption.clone(), format!("{encryption}.")] {
+            assert_eq!(
+                error_line("en-US", &text),
+                format!("Sqlcmd: Error: sqlcmd diagnose : {encryption}")
+            );
+        }
+        assert_eq!(
+            error_line("en-US", "TCP Provider: refused"),
+            "Sqlcmd: Error: sqlcmd diagnose : TCP Provider: refused."
+        );
+        assert_eq!(
+            error_line("en-US", "TCP Provider: refused."),
+            "Sqlcmd: Error: sqlcmd diagnose : TCP Provider: refused."
+        );
+        let finding = |text: &str| Finding {
+            certainty: Certainty::Confirmed,
+            check: CheckId::ConnectionAttempt,
+            text: LocalizedText::new(
+                "diagnose.finding.connection_to_server_failed",
+                format!("sqlcmd's connection to the server failed: {text}"),
+                vec![("error", text.to_string())],
+            ),
+            quotes_message: true,
+        };
+        let line = |text: &str| {
+            let finding = finding(text);
+            let rendered = finding.text.render("en-US");
+            finding_line(&finding, rendered)
+        };
+        assert_eq!(
+            line(&encryption),
+            format!("sqlcmd's connection to the server failed: {encryption}")
+        );
+        assert_eq!(
+            line("Login timeout expired"),
+            "sqlcmd's connection to the server failed: Login timeout expired."
+        );
+        assert_eq!(
+            line("Login timeout expired."),
+            "sqlcmd's connection to the server failed: Login timeout expired."
+        );
+
+        // The JSON keeps the record's text as it came.
+        let mut report = failing_report();
+        let mut record = ErrorRecord::new("driver", CheckId::ConnectionAttempt, encryption.clone());
+        record.printed = Some(driver);
+        report.errors = vec![record];
+        let rendered = text(&report);
+        assert!(
+            rendered.contains(&format!("\n  Sqlcmd: Error: {encryption}\n")),
+            "{rendered}"
+        );
+        let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
+        assert_eq!(value["errors"][0]["message"], encryption.as_str());
+    }
+
     #[test]
     fn a_superseded_error_is_kept_in_json_and_not_printed() {
         let mut report = failing_report();
@@ -3999,7 +4113,7 @@ Limitations:
         let text = text(&failing_report());
         assert!(
             text.contains(
-                "  os [os error 10061; refused]: 10.0.0.1:1433: connection refused by db01"
+                "  os [system error 10061; refused]: 10.0.0.1:1433: connection refused by db01"
             ),
             "{text}"
         );

@@ -203,7 +203,21 @@ connection" is the connection sqlcmd makes for a query (made through the ODBC
 driver), and "diagnose's own check" or "a separate connection made by
 diagnose" is the extra evidence connection (made with `mssql-tds`); the
 two stay distinguishable, as the specification requires, without naming the
-components. A driver's or a server's own error text is quoted as it is.
+components. A driver's or a server's own error text is quoted as it is. A
+failure of diagnose's own checks is worded from its type, never from the
+client library's text: a TLS failure reads "The TLS handshake failed: the
+server's certificate chain was issued by an authority that is not trusted
+(SEC_E_UNTRUSTED_ROOT)." (one sentence per kind of failure, and the platform's
+symbolic status, when the library gives one, in parentheses); the Connection
+attempt row says "TLS failure: untrusted certificate chain"; the operating
+system's own message is shown without Rust's `IO error:` and `(os error N)`
+wrappers (the number is in the record's `osError` and the Errors line's
+`system error`); no platform function name, hex status or type name reaches
+the text report. The JSON report keeps `tlsFailure` and its `phases` as they
+are and, in `errors[].message`, the client library's own text for failures
+that are not the operating system's or the server's, for tools to read;
+`findings[].text` has the plain wording. A period is never added after a URL
+a message ends with.
 
 Both limitations are stated once the checks they concern are asked for (the
 connection attempt, or with strict encryption the network checks), in the
@@ -650,9 +664,11 @@ operation to finish before freeing its handles or callback state. A driver
 that does not honor statement cancellation may still wait for its configured
 timeout. Checks that have finished are retained; checks not started are marked
 canceled.
-`connectionAttempt.driver` names the ODBC driver. When a diagnostic evidence
+When a diagnostic evidence
 login was necessary, `connectionAttempt.diagnosticClient` says whether it
-connected or failed; it never replaces the authoritative ODBC result. In the
+connected or failed; it never replaces the authoritative ODBC result. No JSON
+key and no line of the text report carries the driver's product name (the
+driver's own messages, quoted as they are, can). In the
 text report, when that evidence login connected, the Connection attempt row
 shows its pre-login and TLS times as an ordinary row does ("pre-login 4 ms,
 TLS 14 ms; certificate valid until ..."), without a "diagnose's own check"

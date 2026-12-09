@@ -8,6 +8,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-sqlcmd`: sqlcmd diagnose shows TLS and client failures in plain
+  words. A TLS failure reads "The TLS handshake failed: the server's
+  certificate chain was issued by an authority that is not trusted
+  (SEC_E_UNTRUSTED_ROOT)." instead of echoing the client library's text (a
+  Windows function name, the hex status and `for 'host'`), with one sentence
+  per kind of failure; the Connection attempt row says "TLS failure: untrusted
+  certificate chain" instead of the `trustChain` token; the finding that a TLS
+  handshake of diagnose's own did not complete, and every other failure of
+  diagnose's own checks, is worded from its type (the operating system's own
+  message without Rust's `IO error:` and `(os error N)`, no platform function
+  names). The Client line no longer names the driver, and neither does any
+  JSON key (the `driver` field of the connection attempt is removed). No
+  period is added after a URL a message ends with. The JSON keeps
+  `tlsFailure` and the phases, and the client library's text in the error
+  records for tools; `errors[].message` of an operating system error no
+  longer carries Rust's wrappers or its closing period.
+
 - `mssql-sqlcmd`: in sqlcmd diagnose's text report, when diagnose's own
   evidence login connected, the Connection attempt row shows its pre-login and
   TLS times as an ordinary row does, without the "diagnose's own check:

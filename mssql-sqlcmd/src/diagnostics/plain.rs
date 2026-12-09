@@ -1,0 +1,628 @@
+//! End-user wording for failures of diagnose's own checks.
+//!
+//! The client library's errors (`mssql_tds::error::Error`) are written for
+//! programmers: they name platform functions, hex statuses and Rust types.
+//! The text report says what happened in plain words instead, from the typed
+//! error and, for a TLS failure, from the stable symbolic status the library
+//! text carries (`SEC_E_UNTRUSTED_ROOT`). The library's own text is never
+//! echoed into the text report; the JSON report keeps it in its error records,
+//! where tools read it.
+
+use mssql_tds::error::Error;
+use mssql_tds::security::SecurityError;
+
+use super::{LocalizedArg, LocalizedText, kerberos};
+
+/// The words of the operating system's own error, without the wrappers Rust
+/// puts around them: a leading `IO error:` and the `(os error N)` suffix
+/// (the number is in the record's `osError`).
+pub(super) fn strip_rust_wrappers(text: &str) -> String {
+    let mut text = text.trim().to_string();
+    if let Some(rest) = text.strip_prefix("IO error:") {
+        text = rest.trim_start().to_string();
+    }
+    while let Some(at) = text.rfind(" (os error ") {
+        let tail = &text[at + " (os error ".len()..];
+        let digits = tail.chars().take_while(char::is_ascii_digit).count();
+        if digits == 0 || !tail[digits..].starts_with(')') {
+            break;
+        }
+        let rest = tail[digits + 1..].to_string();
+        text.truncate(at);
+        text.push_str(&rest);
+    }
+    text
+}
+
+/// The operating system's words for a failure, as the system gave them
+/// without Rust's wrappers or the period they end with: sqlcmd's own sentence
+/// adds the punctuation.
+pub(super) fn os_text(text: &str) -> String {
+    strip_rust_wrappers(text)
+        .trim_end_matches(['.', ' '])
+        .to_string()
+}
+
+/// The operating system's words for a failure, as the system gave them.
+pub(super) fn os_words(text: &str) -> LocalizedText {
+    LocalizedText::literal(os_text(text))
+}
+
+/// The stable symbolic status a library text carries (`SEC_E_UNTRUSTED_ROOT`),
+/// as the platform documents it, without the function that returned it or the
+/// hex value.
+pub(super) fn symbolic_status(text: &str) -> Option<String> {
+    const PREFIXES: [&str; 5] = ["SEC_E_", "SEC_I_", "CERT_E_", "TRUST_E_", "CRYPT_E_"];
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|token| {
+            PREFIXES.iter().any(|prefix| {
+                token.strip_prefix(prefix).is_some_and(|rest| {
+                    !rest.is_empty()
+                        && rest
+                            .chars()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                })
+            })
+        })
+        .map(str::to_string)
+}
+
+/// Why a TLS handshake failed, in the words the report uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TlsReason {
+    /// The client's own check: the certificate has expired.
+    CertificateExpired,
+    /// Read from the library's text: expired or not yet valid.
+    OutsideValidity,
+    UntrustedChain,
+    NameMismatch,
+    Protocol,
+    Cipher,
+    ConnectionEnded,
+    /// The pinned certificate file is not the one the server presented.
+    PinnedCertificateDiffers,
+    NoCertificate,
+    CertificateFileNotFound,
+    CertificateFileInvalid,
+}
+
+impl TlsReason {
+    /// Every reason, for tests.
+    #[cfg(test)]
+    pub(super) const ALL: [Self; 11] = [
+        Self::CertificateExpired,
+        Self::OutsideValidity,
+        Self::UntrustedChain,
+        Self::NameMismatch,
+        Self::Protocol,
+        Self::Cipher,
+        Self::ConnectionEnded,
+        Self::PinnedCertificateDiffers,
+        Self::NoCertificate,
+        Self::CertificateFileNotFound,
+        Self::CertificateFileInvalid,
+    ];
+
+    /// The reason a TLS failure shows: the typed error first, then the
+    /// category read from the library's text (see `tls_category`).
+    pub(super) fn of(error: &Error) -> Option<Self> {
+        match error {
+            Error::CertificateExpired => return Some(Self::CertificateExpired),
+            Error::CertificateMismatch => return Some(Self::PinnedCertificateDiffers),
+            Error::NoServerCertificate => return Some(Self::NoCertificate),
+            Error::CertificateNotFound { .. } => return Some(Self::CertificateFileNotFound),
+            Error::InvalidCertificateFormat { .. } => return Some(Self::CertificateFileInvalid),
+            _ => {}
+        }
+        match super::tls_category(error)? {
+            "expired" => Some(Self::OutsideValidity),
+            "trustChain" => Some(Self::UntrustedChain),
+            "hostnameMismatch" => Some(Self::NameMismatch),
+            "protocol" => Some(Self::Protocol),
+            "cipher" => Some(Self::Cipher),
+            "reset" => Some(Self::ConnectionEnded),
+            _ => None,
+        }
+    }
+
+    pub(super) fn text(self) -> LocalizedText {
+        let (id, english) = match self {
+            Self::CertificateExpired => (
+                "diagnose.tls_reason.certificate_expired",
+                "the server's certificate has expired",
+            ),
+            Self::OutsideValidity => (
+                "diagnose.tls_reason.outside_validity",
+                "the server's certificate is outside its validity period (it has expired or is \
+                 not yet valid)",
+            ),
+            Self::UntrustedChain => (
+                "diagnose.tls_reason.untrusted_chain",
+                "the server's certificate chain was issued by an authority that is not trusted",
+            ),
+            Self::NameMismatch => (
+                "diagnose.tls_reason.name_mismatch",
+                "the server's certificate does not name the host that was connected to",
+            ),
+            Self::Protocol => (
+                "diagnose.tls_reason.protocol",
+                "the client and the server could not agree on a TLS protocol version",
+            ),
+            Self::Cipher => (
+                "diagnose.tls_reason.cipher",
+                "the client and the server share no TLS cipher suite",
+            ),
+            Self::ConnectionEnded => (
+                "diagnose.tls_reason.connection_ended",
+                "the connection was ended during the handshake",
+            ),
+            Self::PinnedCertificateDiffers => (
+                "diagnose.tls_reason.pinned_certificate_differs",
+                "the server's certificate is not the one in the certificate file that was given",
+            ),
+            Self::NoCertificate => (
+                "diagnose.tls_reason.no_certificate",
+                "the server did not present a certificate",
+            ),
+            Self::CertificateFileNotFound => (
+                "diagnose.tls_reason.certificate_file_not_found",
+                "the server certificate file that was given was not found",
+            ),
+            Self::CertificateFileInvalid => (
+                "diagnose.tls_reason.certificate_file_invalid",
+                "the server certificate file that was given is not a valid certificate",
+            ),
+        };
+        LocalizedText::new(id, english, vec![])
+    }
+}
+
+/// The short phrase for the Connection attempt row's TLS failure, from the
+/// category token the JSON keeps (`tlsFailure`).
+pub(super) fn tls_row_phrase(category: &str) -> Option<LocalizedText> {
+    let (id, english) = match category {
+        "expired" => (
+            "diagnose.tls_failure.outside_validity",
+            "certificate expired or not yet valid",
+        ),
+        "trustChain" => (
+            "diagnose.tls_failure.untrusted_chain",
+            "untrusted certificate chain",
+        ),
+        "hostnameMismatch" => (
+            "diagnose.tls_failure.name_mismatch",
+            "certificate does not name the host",
+        ),
+        "protocol" => (
+            "diagnose.tls_failure.protocol",
+            "no common protocol version",
+        ),
+        "cipher" => ("diagnose.tls_failure.cipher", "no common cipher suite"),
+        "reset" => (
+            "diagnose.tls_failure.connection_ended",
+            "connection ended during the handshake",
+        ),
+        _ => return None,
+    };
+    Some(LocalizedText::new(id, english, vec![]))
+}
+
+/// What a failed TLS handshake says in the error chain and where the text
+/// names it: the reason, with the symbolic status in parentheses when the
+/// library's text carries one; without a reason, the plain statement.
+pub(super) fn tls_error_text(error: &Error) -> LocalizedText {
+    let status = symbolic_status(&error.to_string());
+    match (TlsReason::of(error), status) {
+        (Some(reason), Some(status)) => {
+            let reason = reason.text();
+            LocalizedText::new_with_args(
+                "diagnose.error.tls_reason_with_status",
+                format!("{reason} ({status})"),
+                vec![
+                    LocalizedArg::localized_text("reason", &reason),
+                    LocalizedArg::text("status", status),
+                ],
+            )
+        }
+        (Some(reason), None) => reason.text(),
+        (None, Some(status)) => LocalizedText::new(
+            "diagnose.error.tls_failed_with_status",
+            format!("the TLS handshake failed ({status})"),
+            vec![("status", status)],
+        ),
+        (None, None) => LocalizedText::new(
+            "diagnose.error.tls_failed",
+            "the TLS handshake failed",
+            vec![],
+        ),
+    }
+}
+
+/// The finding for a TLS handshake that failed: starts with the plain
+/// statement, then the reason in words.
+pub(super) fn tls_finding(error: &Error) -> LocalizedText {
+    let status = symbolic_status(&error.to_string());
+    match (TlsReason::of(error), status) {
+        (Some(_), _) => {
+            let reason = tls_error_text(error);
+            LocalizedText::new_with_args(
+                "diagnose.finding.tls_handshake_failed_with_reason",
+                format!("The TLS handshake failed: {reason}."),
+                vec![LocalizedArg::localized_text("reason", &reason)],
+            )
+        }
+        (None, Some(status)) => LocalizedText::new(
+            "diagnose.finding.tls_handshake_failed_unspecified_with_status",
+            format!("The TLS handshake failed ({status})."),
+            vec![("status", status)],
+        ),
+        (None, None) => LocalizedText::new(
+            "diagnose.finding.tls_handshake_failed_unspecified",
+            "The TLS handshake failed.",
+            vec![],
+        ),
+    }
+}
+
+/// A failure of the security package for integrated authentication, in plain
+/// words: no function names or hex statuses, only the symbolic status name
+/// the platform documents when it has one.
+pub(super) fn security_text(error: &SecurityError) -> LocalizedText {
+    let codes = kerberos::SecurityCodes::of(error);
+    let name = codes
+        .sspi
+        .and_then(kerberos::sspi_status_name)
+        .or_else(|| codes.gss_major.and_then(kerberos::gss_major_name))
+        .or_else(|| codes.gss_minor.and_then(kerberos::krb5_error_name));
+    let (id, english) = match error {
+        SecurityError::LoadLibraryFailed(_) => (
+            "diagnose.error.security_library_not_loaded",
+            "the security library for integrated authentication could not be loaded",
+        ),
+        SecurityError::InvalidToken => (
+            "diagnose.error.security_invalid_token",
+            "the server's security token was not valid",
+        ),
+        SecurityError::TargetUnknown(_) => (
+            "diagnose.error.security_target_unknown",
+            "the SPN of the target is not known to the security package",
+        ),
+        SecurityError::InvalidSpnFormat(_) => (
+            "diagnose.error.security_invalid_spn",
+            "the SPN is not in a valid format",
+        ),
+        SecurityError::Timeout => (
+            "diagnose.error.security_timed_out",
+            "the security package did not answer in time",
+        ),
+        SecurityError::CredentialsExpired => (
+            "diagnose.error.security_credentials_expired",
+            "the credentials have expired",
+        ),
+        SecurityError::NoCredentials => (
+            "diagnose.error.security_no_credentials",
+            "no credentials are available for integrated authentication",
+        ),
+        SecurityError::AuthenticationDenied(_) => (
+            "diagnose.error.security_denied",
+            "the server denied the authentication",
+        ),
+        SecurityError::NotSupported(_) => (
+            "diagnose.error.security_not_supported",
+            "integrated authentication is not supported in this configuration",
+        ),
+        SecurityError::InternalError(_) => (
+            "diagnose.error.security_internal",
+            "integrated authentication failed inside the client",
+        ),
+        _ => {
+            return match name {
+                Some(name) => LocalizedText::new(
+                    "diagnose.error.security_failed_with_status",
+                    format!("the integrated login's security package reported an error ({name})"),
+                    vec![("status", name.to_string())],
+                ),
+                None => LocalizedText::new(
+                    "diagnose.error.security_failed",
+                    "the integrated login's security package reported an error",
+                    vec![],
+                ),
+            };
+        }
+    };
+    LocalizedText::new(id, english, vec![])
+}
+
+/// A client failure in plain words, from its type. The operating system's and
+/// SQL Server's own messages stay as they are (without Rust's wrappers); the
+/// client library's text is never echoed.
+pub(super) fn error_text(error: &Error) -> LocalizedText {
+    match error {
+        Error::Io(io) => os_words(&io.to_string()),
+        Error::SqlServerError { .. } => LocalizedText::literal(error.to_string()),
+        Error::Security(security) => security_text(security),
+        Error::TimeoutError(_) => LocalizedText::new(
+            "diagnose.error.client_timed_out",
+            "the operation did not finish within the time limit",
+            vec![],
+        ),
+        Error::ConnectionClosed(_) => LocalizedText::new(
+            "diagnose.error.client_connection_closed",
+            "the connection was closed before the operation finished",
+            vec![],
+        ),
+        _ if super::is_tls_error(error) => tls_error_text(error),
+        Error::ConnectionError(_) => LocalizedText::new(
+            "diagnose.error.client_connection_failed",
+            "the connection could not be established",
+            vec![],
+        ),
+        Error::ProtocolError(_) => LocalizedText::new(
+            "diagnose.error.client_protocol",
+            "the server's response was not what the client expected",
+            vec![],
+        ),
+        _ => LocalizedText::new(
+            "diagnose.error.client_failed",
+            "the check could not be completed",
+            vec![],
+        ),
+    }
+}
+
+/// Text from the client library or the platform that must not reach the text
+/// report.
+#[cfg(test)]
+const INTERNALS: [&str; 11] = [
+    "InitializeSecurityContext",
+    "AcquireCredentialsHandle",
+    "QueryContextAttributes",
+    "gss_",
+    "status=0x",
+    "os error",
+    "IO error",
+    "Error::",
+    "Some(",
+    "Err(",
+    "mssql-tds",
+];
+
+/// What of the library's internals `text` shows: function names such as
+/// `FooW failed`, hex statuses, Rust wrappers and type names.
+#[cfg(test)]
+pub(super) fn leaks(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = INTERNALS
+        .iter()
+        .filter(|pattern| text.contains(*pattern))
+        .map(|pattern| pattern.to_string())
+        .collect();
+    let bytes = text.as_bytes();
+    for (at, _) in text.match_indices("W failed") {
+        if at > 0 && bytes[at - 1].is_ascii_alphabetic() {
+            found.push("a function name ending in W failed".to_string());
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tls_error(text: &str) -> Error {
+        Error::TlsHandshakeError {
+            source: text.into(),
+            expected_host: "127.0.0.1".to_string(),
+        }
+    }
+
+    #[test]
+    fn wrappers_are_stripped_from_the_operating_systems_words() {
+        for (raw, expected) in [
+            (
+                "An existing connection was forcibly closed by the remote host. (os error 10054)",
+                "An existing connection was forcibly closed by the remote host.",
+            ),
+            (
+                "IO error: No such host is known. (os error 11001)",
+                "No such host is known.",
+            ),
+            ("refused", "refused"),
+            ("odd (os error x)", "odd (os error x)"),
+        ] {
+            assert_eq!(strip_rust_wrappers(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_symbolic_status_is_found_without_its_function_or_hex_value() {
+        assert_eq!(
+            symbolic_status(
+                "TLS handshake failed for '127.0.0.1': InitializeSecurityContextW failed: \
+                 SEC_E_UNTRUSTED_ROOT (status=0x80090325)"
+            )
+            .as_deref(),
+            Some("SEC_E_UNTRUSTED_ROOT")
+        );
+        assert_eq!(symbolic_status("certificate verify failed"), None);
+        assert_eq!(symbolic_status("SEC_E_"), None);
+    }
+
+    /// Every reason a TLS failure can have is one plain sentence of its own,
+    /// reached from the typed error or the category read from the text.
+    #[test]
+    fn every_tls_reason_is_a_plain_sentence_reached_from_its_error() {
+        let ids: Vec<_> = TlsReason::ALL.iter().map(|r| r.text().id).collect();
+        let mut unique = ids.clone();
+        unique.dedup();
+        assert_eq!(ids.len(), unique.len(), "{ids:?}");
+        for reason in TlsReason::ALL {
+            let sentence = reason.text().render("en-US");
+            assert!(sentence.starts_with("the "), "{sentence}");
+            assert!(!sentence.ends_with('.'), "{sentence}");
+            assert!(leaks(&sentence).is_empty(), "{sentence}");
+        }
+        let path = std::path::PathBuf::from("server.pem");
+        for (error, reason) in [
+            (Error::CertificateExpired, TlsReason::CertificateExpired),
+            (
+                Error::CertificateMismatch,
+                TlsReason::PinnedCertificateDiffers,
+            ),
+            (Error::NoServerCertificate, TlsReason::NoCertificate),
+            (
+                Error::CertificateNotFound { path: path.clone() },
+                TlsReason::CertificateFileNotFound,
+            ),
+            (
+                Error::InvalidCertificateFormat { path },
+                TlsReason::CertificateFileInvalid,
+            ),
+            (tls_error("SEC_E_CERT_EXPIRED"), TlsReason::OutsideValidity),
+            (tls_error("SEC_E_UNTRUSTED_ROOT"), TlsReason::UntrustedChain),
+            (tls_error("SEC_E_WRONG_PRINCIPAL"), TlsReason::NameMismatch),
+            (tls_error("unsupported protocol"), TlsReason::Protocol),
+            (tls_error("SEC_E_ALGORITHM_MISMATCH"), TlsReason::Cipher),
+            (
+                tls_error("peer closed connection"),
+                TlsReason::ConnectionEnded,
+            ),
+        ] {
+            assert_eq!(TlsReason::of(&error), Some(reason), "{error}");
+        }
+        assert_eq!(TlsReason::of(&tls_error("something odd")), None);
+    }
+
+    #[test]
+    fn a_tls_finding_starts_with_the_plain_statement_and_names_the_status_last() {
+        let finding = tls_finding(&tls_error(
+            "InitializeSecurityContextW failed: SEC_E_UNTRUSTED_ROOT (status=0x80090325)",
+        ));
+        assert_eq!(
+            finding.render("en-US"),
+            "The TLS handshake failed: the server's certificate chain was issued by an \
+             authority that is not trusted (SEC_E_UNTRUSTED_ROOT)."
+        );
+        assert_eq!(
+            tls_finding(&Error::CertificateExpired).render("en-US"),
+            "The TLS handshake failed: the server's certificate has expired."
+        );
+        // No reason, with and without a status.
+        assert_eq!(
+            tls_finding(&tls_error("something odd")).render("en-US"),
+            "The TLS handshake failed."
+        );
+        assert_eq!(
+            tls_finding(&tls_error(
+                "InitializeSecurityContextW failed: SEC_E_INTERNAL_ERROR"
+            ))
+            .render("en-US"),
+            "The TLS handshake failed (SEC_E_INTERNAL_ERROR)."
+        );
+        for category in [
+            "expired",
+            "trustChain",
+            "hostnameMismatch",
+            "protocol",
+            "cipher",
+            "reset",
+        ] {
+            let phrase = tls_row_phrase(category).unwrap().render("en-US");
+            assert!(!phrase.is_empty() && leaks(&phrase).is_empty(), "{phrase}");
+            assert!(
+                !phrase.contains("trustChain") && !phrase.contains("hostnameMismatch"),
+                "{phrase}"
+            );
+        }
+        assert!(tls_row_phrase("other").is_none());
+    }
+
+    /// A client failure is worded from its type, never from the library's
+    /// text; the operating system's own words stay, without Rust's wrappers.
+    #[test]
+    fn a_client_failure_is_in_plain_words() {
+        use mssql_tds::error::TimeoutErrorType;
+        let io = std::io::Error::from_raw_os_error(if cfg!(windows) { 10054 } else { 104 });
+        let os = error_text(&Error::Io(io));
+        assert!(os.is_literal());
+        assert!(leaks(&os.render("en-US")).is_empty(), "{os}");
+        assert!(!os.render("en-US").is_empty());
+        for (error, expected) in [
+            (
+                Error::TimeoutError(TimeoutErrorType::String("deadline has elapsed".into())),
+                "the operation did not finish within the time limit",
+            ),
+            (
+                Error::ConnectionClosed("Some(unexpected EOF)".into()),
+                "the connection was closed before the operation finished",
+            ),
+            (
+                Error::ConnectionError("Err(refused)".into()),
+                "the connection could not be established",
+            ),
+            (
+                Error::ProtocolError("Error::Odd".into()),
+                "the server's response was not what the client expected",
+            ),
+            (
+                Error::UsageError("Some(x)".into()),
+                "the check could not be completed",
+            ),
+            (
+                Error::Security(SecurityError::InvalidToken),
+                "the server's security token was not valid",
+            ),
+            (
+                Error::Security(SecurityError::InternalError("gss_init_sec_context".into())),
+                "integrated authentication failed inside the client",
+            ),
+        ] {
+            let text = error_text(&error);
+            assert!(!text.is_literal(), "{error}");
+            assert_eq!(text.render("en-US"), expected, "{error}");
+        }
+        // SQL Server's own message is its words.
+        let server = Error::SqlServerError {
+            diagnostics: mssql_tds::error::SqlServerDiagnostics::new(
+                vec![mssql_tds::error::SqlErrorInfo {
+                    message: "Login failed for user 'sa'.".to_string(),
+                    number: 18456,
+                    ..Default::default()
+                }],
+                vec![],
+            ),
+        };
+        assert!(error_text(&server).is_literal());
+    }
+
+    #[test]
+    fn every_security_failure_is_in_plain_words() {
+        for error in [
+            SecurityError::LoadLibraryFailed("secur32.dll".into()),
+            SecurityError::AcquireCredentialsFailed {
+                code: 0x8009_030E,
+                message: "AcquireCredentialsHandleW failed (status=0x8009030E)".into(),
+            },
+            SecurityError::InitContextFailed {
+                code: 0x8009_0325,
+                message: "InitializeSecurityContextW failed".into(),
+            },
+            SecurityError::InvalidToken,
+            SecurityError::TargetUnknown("MSSQLSvc/x".into()),
+            SecurityError::InvalidSpnFormat("x".into()),
+            SecurityError::Timeout,
+            SecurityError::CredentialsExpired,
+            SecurityError::NoCredentials,
+            SecurityError::AuthenticationDenied("x".into()),
+            SecurityError::NotSupported("x".into()),
+            SecurityError::InternalError("gss_init_sec_context".into()),
+        ] {
+            let text = security_text(&error).render("en-US");
+            assert!(
+                !text.is_empty() && leaks(&text).is_empty(),
+                "{error}: {text}"
+            );
+            assert!(!text.contains("0x"), "{error}: {text}");
+        }
+    }
+}
