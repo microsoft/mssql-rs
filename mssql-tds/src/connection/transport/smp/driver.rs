@@ -1747,6 +1747,110 @@ mod tests {
         assert_eq!(drain_acks(&mut server_io).await.last(), Some(&320));
     }
 
+    /// A reader acknowledges what it retrieves alike whether the driver task reads
+    /// the stream for it or, while a response streams, the reader reads it itself
+    /// (`MC-SMP 3.1.5.2.3`): a fixed window two packets at a time, a grown one once
+    /// the reader keeps up. A peer holding to its window would otherwise stall a
+    /// streamed response.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_acknowledges_what_it_retrieves_whoever_reads_the_stream() {
+        for streaming in [false, true] {
+            let read_by_driver = |sent: usize| if streaming { 0 } else { sent };
+            let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+            let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+            let session = mux.open_session().unwrap();
+            let _ = read_smp_frame(&mut server_io).await; // SYN
+            session.set_streaming(streaming);
+            write_data_frames(&mut server_io, 1..=4, 8).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(
+                session.recv_queue_len(),
+                read_by_driver(4),
+                "streaming: {streaming}"
+            );
+            for _ in 0..4 {
+                session.recv_data().await.unwrap().unwrap();
+            }
+            assert_eq!(
+                drain_acks(&mut server_io).await,
+                [6, 8],
+                "streaming: {streaming}"
+            );
+
+            let (client_io, mut server_io) = tokio::io::duplex(4 * 1024 * 1024);
+            let mux = SmpMultiplexer::start(Box::new(client_io), GROWING);
+            let session = mux.open_session().unwrap();
+            let _ = read_smp_frame(&mut server_io).await; // SYN
+            session.set_streaming(streaming);
+            write_data_frames(&mut server_io, 1..=64, 8000).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(
+                session.recv_queue_len(),
+                read_by_driver(64),
+                "streaming: {streaming}"
+            );
+            for _ in 0..64 {
+                session.recv_data().await.unwrap().unwrap();
+            }
+            assert_eq!(
+                drain_acks(&mut server_io).await.last(),
+                Some(&320),
+                "streaming: {streaming}"
+            );
+        }
+    }
+
+    /// A reader that finds the stream held as it acknowledges leaves its ACK to the
+    /// driver task, which writes it once the stream is free, whoever reads the
+    /// stream: dropped, it would leave the peer waiting on its window for good.
+    #[tokio::test]
+    async fn a_reader_leaves_its_ack_to_the_driver_while_the_stream_is_held() {
+        for streaming in [false, true] {
+            let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+            let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+            let session = mux.open_session().unwrap();
+            let _ = read_smp_frame(&mut server_io).await; // SYN
+            write_data_frames(&mut server_io, 1..=2, 8).await;
+            wait_queued(&session, 2).await;
+            session.set_streaming(streaming);
+            // Held on another thread, as another session's reader there holds it.
+            let cell = mux.read_cell().unwrap();
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn(move || {
+                let _held = cell.io.lock().unwrap();
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            held_rx.recv().unwrap();
+
+            // Two packets retrieved reach the ACK threshold of a 4-packet window.
+            for _ in 0..2 {
+                session.try_recv_data().unwrap().unwrap();
+            }
+            assert!(
+                mux.shared.has_queued_cmds(),
+                "streaming: {streaming}: the ACK is queued for the driver task"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), read_smp_frame(&mut server_io))
+                    .await
+                    .is_err(),
+                "streaming: {streaming}: nothing is written while the stream is held"
+            );
+
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            mux.shared.wake_driver();
+            let (ack, _) =
+                tokio::time::timeout(Duration::from_secs(5), read_smp_frame(&mut server_io))
+                    .await
+                    .expect("the driver task writes the ACK");
+            assert_eq!(ack, SmpHeader::ack(0, 0, 6), "streaming: {streaming}");
+            assert!(!mux.shared.has_queued_cmds());
+        }
+    }
+
     #[tokio::test]
     async fn data_piggybacks_wndw_and_elides_redundant_ack() {
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
@@ -3299,6 +3403,118 @@ mod tests {
             .await
             .expect("shutdown after abort returns at once")
             .unwrap();
+    }
+
+    /// Each wait of a send ends at the send's one deadline: for credit, for a frame
+    /// queued behind one another send left wedged mid-write, and for its own frame
+    /// written inline that the stream took only in part. A frame cut mid-write leaves
+    /// no framing to recover, so the stall watchdog then aborts the connection; a
+    /// send that fits its deadline is not cut short.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_ends_at_its_deadline_in_every_wait() {
+        const BUDGET: Duration = Duration::from_millis(100);
+        for wait in ["credit", "behind a wedged frame", "written in part", "fits"] {
+            let aborted = Arc::new(AtomicBool::new(false));
+            let (mux, mut server_io) = if matches!(wait, "credit" | "fits") {
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+                (mux, Some(server_io))
+            } else {
+                let wedge = WedgeAfter {
+                    accepted: 0,
+                    limit: SMP_HEADER_SIZE + 10,
+                    aborted: Arc::clone(&aborted),
+                };
+                (
+                    SmpMultiplexer::start(Box::new(wedge), INITIAL_SMP_WINDOW),
+                    None,
+                )
+            };
+            let session = Arc::new(mux.open_session().unwrap());
+            if let Some(server_io) = server_io.as_mut() {
+                let _ = read_smp_frame(server_io).await; // SYN
+                for i in 1..=4u8 {
+                    session.send_data(&[i; 8], None, None).await.unwrap();
+                    let _ = read_smp_frame(server_io).await;
+                }
+            } else if wait == "behind a wedged frame" {
+                session
+                    .send_data_with_hook(&[7; 64], None, None, false, false, || {})
+                    .await
+                    .unwrap();
+            }
+            // The driver task writes what was queued: the SYN, and the frame it wedges on.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let paths = mux.data_frame_paths();
+
+            let started = Instant::now();
+            let send = tokio::spawn({
+                let session = Arc::clone(&session);
+                async move {
+                    session
+                        .send_data(&[9; 64], Some(started + BUDGET), None)
+                        .await
+                }
+            });
+            if let (Some(server_io), "fits") = (server_io.as_mut(), wait) {
+                tokio::time::sleep(BUDGET / 2).await;
+                write_smp_frame(server_io, SmpHeader::ack(0, 0, 6), &[]).await;
+            }
+            let sent = within_10s(send).await.unwrap();
+            let elapsed = started.elapsed();
+            let outcome = match &sent {
+                Ok(()) => "sent",
+                Err(Error::TimeoutError(TimeoutErrorType::String(m))) => m.as_str(),
+                other => panic!("{wait}: {other:?}"),
+            };
+            let (expected, after, path, dead) = match wait {
+                "credit" => (
+                    "Timed out waiting for SMP send window",
+                    BUDGET,
+                    (0, 0),
+                    false,
+                ),
+                "behind a wedged frame" => (
+                    "Timed out waiting for SMP frame write completion",
+                    BUDGET,
+                    (0, 1),
+                    false,
+                ),
+                "written in part" => (
+                    "Timed out waiting for SMP frame write completion",
+                    BUDGET,
+                    (1, 0),
+                    true,
+                ),
+                _ => ("sent", BUDGET / 2, (1, 0), false),
+            };
+            assert_eq!(outcome, expected, "{wait}");
+            assert!(
+                elapsed >= after && elapsed <= after + Duration::from_millis(1),
+                "{wait}: {elapsed:?}"
+            );
+            let (inline, queued) = mux.data_frame_paths();
+            assert_eq!(
+                (inline - paths.0, queued - paths.1),
+                path,
+                "{wait}: (inline, queued)"
+            );
+            if dead {
+                // The watchdog fires at the same deadline as the sender's own wait.
+                within_10s(async {
+                    while !mux.is_dead() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await;
+                assert!(
+                    started.elapsed() <= BUDGET + Duration::from_millis(1),
+                    "{wait}"
+                );
+            }
+            assert_eq!(mux.is_dead(), dead, "{wait}");
+            assert_eq!(aborted.load(Ordering::SeqCst), dead, "{wait}");
+        }
     }
 
     /// Delegates to a duplex stream, counting reads that delivered bytes and
@@ -4888,6 +5104,214 @@ mod tests {
         assert!(!mux.shared.has_read_waiters());
     }
 
+    /// Awaits `fut`, failing the test if it is still pending after 10 s, virtual
+    /// time included.
+    async fn within_10s<F: Future>(fut: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(10), fut)
+            .await
+            .expect("finishes within 10 s")
+    }
+
+    /// Waits until a session reader or a sender waiting for credit counts as
+    /// reading, as one that waits does.
+    async fn wait_for_read_demand(mux: &SmpMultiplexer) {
+        within_10s(async {
+            while !mux.shared.has_read_waiters() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+    }
+
+    /// After a waiter is gone, a streamed response's next packet, which nobody
+    /// waits for, is left on the stream until its reader asks for it, then read.
+    async fn assert_read_only_when_asked(
+        streaming: &SmpSession,
+        server_io: &mut DuplexStream,
+        seq: u32,
+        exit: impl std::fmt::Debug,
+    ) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let sid = streaming.sid();
+        write_smp_frame(server_io, SmpHeader::data(sid, 4, seq, 4).unwrap(), b"next").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(streaming.recv_queue_len(), 0, "{exit:?}: read unasked");
+        let next = within_10s(streaming.recv_data()).await.unwrap().unwrap();
+        assert_eq!(next.as_ref(), b"next", "{exit:?}");
+    }
+
+    /// However a send waiting for credit ends, it stops counting as a reader:
+    /// otherwise the driver task reads on for it, and a streamed response's next
+    /// packet is read with nobody asking for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_credit_wait_stops_counting_as_a_reader_on_every_exit() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Exit {
+            Credit,
+            PeerFin,
+            Closed,
+            Cancelled,
+            PastDeadline,
+            Dropped,
+            ConnectionLost,
+        }
+        for exit in [
+            Exit::Credit,
+            Exit::PeerFin,
+            Exit::Closed,
+            Exit::Cancelled,
+            Exit::PastDeadline,
+            Exit::Dropped,
+            Exit::ConnectionLost,
+        ] {
+            let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+            let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+            let sender = Arc::new(mux.open_session().unwrap());
+            let streaming = mux.open_session().unwrap();
+            let _ = read_smp_frame(&mut server_io).await; // SYN 0
+            let _ = read_smp_frame(&mut server_io).await; // SYN 1
+            streaming.set_streaming(true);
+            for i in 1..=4u32 {
+                sender.send_data(&[i as u8; 8], None, None).await.unwrap();
+                let _ = read_smp_frame(&mut server_io).await;
+            }
+            let cancel = CancelHandle::new();
+            let deadline = Instant::now() + Duration::from_millis(100);
+            let blocked = tokio::spawn({
+                let sender = Arc::clone(&sender);
+                let child = cancel.child_handle();
+                async move {
+                    let deadline = (exit == Exit::PastDeadline).then_some(deadline);
+                    sender.send_data(b"fifth", deadline, Some(&child)).await
+                }
+            });
+            wait_for_read_demand(&mux).await;
+
+            match exit {
+                Exit::Credit => write_smp_frame(&mut server_io, SmpHeader::ack(0, 0, 6), &[]).await,
+                Exit::PeerFin => {
+                    write_smp_frame(&mut server_io, SmpHeader::fin(0, 0, 4), &[]).await
+                }
+                Exit::Closed => drop(sender.enqueue_fin()),
+                Exit::Cancelled => cancel.cancel(),
+                Exit::PastDeadline => {}
+                Exit::Dropped => blocked.abort(),
+                Exit::ConnectionLost => mux.abort(),
+            }
+            let sent = within_10s(blocked).await;
+            let outcome = match &sent {
+                Ok(Ok(())) => "sent".to_string(),
+                Ok(Err(Error::ConnectionClosed(m))) => format!("closed: {m}"),
+                Ok(Err(Error::OperationCancelledError(m))) => format!("cancelled: {m}"),
+                Ok(Err(Error::TimeoutError(TimeoutErrorType::String(m)))) => {
+                    format!("timed out: {m}")
+                }
+                Err(join) if join.is_cancelled() => "dropped".to_string(),
+                other => panic!("{exit:?}: {other:?}"),
+            };
+            let expected = match exit {
+                Exit::Credit => "sent",
+                Exit::PeerFin | Exit::Closed => "closed: SMP session 0 is closing or closed",
+                Exit::Cancelled => "cancelled: SMP send cancelled while waiting for send window",
+                Exit::PastDeadline => "timed out: Timed out waiting for SMP send window",
+                Exit::Dropped => "dropped",
+                Exit::ConnectionLost => "closed: SMP transport connection aborted",
+            };
+            assert_eq!(outcome, expected, "{exit:?}");
+            if exit == Exit::PastDeadline {
+                assert_eq!(Instant::now(), deadline, "the wait ends at its deadline");
+            }
+            assert!(!mux.shared.has_read_waiters(), "{exit:?}");
+            if exit != Exit::ConnectionLost {
+                assert_read_only_when_asked(&streaming, &mut server_io, 1, exit).await;
+            }
+        }
+    }
+
+    /// However a session reader's wait ends, it stops counting as a reader: as its
+    /// data or its session's end is queued for it, before it even runs; as it finds
+    /// the connection failed; or once the read is abandoned (what `SmpReadWait`
+    /// does) or the session dropped. The driver task would otherwise read on for a
+    /// reader that is gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_wait_stops_counting_on_every_exit() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Exit {
+            Data,
+            PeerFin,
+            ConnectionLost,
+            Abandoned,
+            SessionDropped,
+        }
+        for exit in [
+            Exit::Data,
+            Exit::PeerFin,
+            Exit::ConnectionLost,
+            Exit::Abandoned,
+            Exit::SessionDropped,
+        ] {
+            let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+            let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+            let mut reader = Some(mux.open_session().unwrap());
+            let streaming = mux.open_session().unwrap();
+            let _ = read_smp_frame(&mut server_io).await; // SYN 0
+            let _ = read_smp_frame(&mut server_io).await; // SYN 1
+            streaming.set_streaming(true);
+            let wakes = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&waker);
+            let poll = |reader: &SmpSession, cx: &mut Context<'_>| reader.poll_recv_data(cx, true);
+            assert!(poll(reader.as_ref().unwrap(), &mut cx).is_pending());
+            assert!(mux.shared.has_read_waiters(), "{exit:?}: the reader waits");
+
+            match exit {
+                Exit::Data => {
+                    write_smp_frame(
+                        &mut server_io,
+                        SmpHeader::data(0, 4, 1, 4).unwrap(),
+                        b"data",
+                    )
+                    .await
+                }
+                Exit::PeerFin => {
+                    write_smp_frame(&mut server_io, SmpHeader::fin(0, 0, 4), &[]).await
+                }
+                Exit::ConnectionLost => mux.abort(),
+                Exit::Abandoned => reader.as_ref().unwrap().end_read_wait(),
+                Exit::SessionDropped => drop(reader.take()),
+            }
+            if matches!(exit, Exit::Data | Exit::PeerFin | Exit::ConnectionLost) {
+                within_10s(async {
+                    while wakes.count() == 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await;
+                assert_eq!(
+                    mux.shared.has_read_waiters(),
+                    exit == Exit::ConnectionLost,
+                    "{exit:?}: ended as it was queued, before the reader ran"
+                );
+                let ended = match poll(reader.as_ref().unwrap(), &mut cx) {
+                    Poll::Ready(Ok(Some(data))) => format!("data: {:?}", data.as_ref()),
+                    Poll::Ready(Ok(None)) => "end".to_string(),
+                    Poll::Ready(Err(Error::ConnectionClosed(m))) => format!("closed: {m}"),
+                    other => panic!("{exit:?}: {other:?}"),
+                };
+                let expected = match exit {
+                    Exit::Data => "data: [100, 97, 116, 97]",
+                    Exit::PeerFin => "end",
+                    _ => "closed: SMP transport connection aborted",
+                };
+                assert_eq!(ended, expected, "{exit:?}");
+            }
+            assert!(!mux.shared.has_read_waiters(), "{exit:?}");
+            if exit != Exit::ConnectionLost {
+                assert_read_only_when_asked(&streaming, &mut server_io, 1, exit).await;
+            }
+        }
+    }
+
     /// An end of stream a reader finds while a response streams fails every
     /// session, and runs the failure hook once, as one the driver finds does.
     #[tokio::test]
@@ -5033,6 +5457,10 @@ mod tests {
             .unwrap();
         assert!(seen);
         assert!(!mux.shared.idle_catch_up_pending());
+        assert!(
+            !mux.shared.has_read_waiters(),
+            "a catch-up that ended stops counting as a reader"
+        );
     }
 
     /// However many frames arrived before an end of stream, a catch-up reads on
@@ -5095,6 +5523,7 @@ mod tests {
             .expect("the waiting catch-up ends")
             .unwrap();
         assert_eq!((before, after), (false, false));
+        assert!(!mux.shared.has_read_waiters(), "neither counts as a reader");
         release_tx.send(()).unwrap();
         holder.join().unwrap();
     }

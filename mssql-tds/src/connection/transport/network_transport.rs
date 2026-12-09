@@ -6776,22 +6776,77 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    /// A lookahead that gives up on its deadline, or the synchronous probe, leaves
-    /// no read demand behind: the connection would otherwise keep reading for a
-    /// reader that is gone.
+    /// However a read that waited is abandoned, at its deadline, cancelled while it
+    /// waits, or dropped, it leaves no read demand behind, nor does a probe, which
+    /// never waits. The connection would otherwise read on for a reader that is
+    /// gone: a streamed response's next packet would be read with nobody asking.
     #[tokio::test]
     async fn an_abandoned_smp_read_leaves_no_read_demand() {
-        let (mut transport, _server) = create_smp_network_transport(512).await;
-        let mux = transport.smp_session().unwrap().multiplexer();
-        assert!(!transport.try_read_tds_packet().unwrap());
-        assert!(!mux.shared.has_read_waiters());
+        use crate::connection::transport::smp::SmpHeader;
+        for abandon in [
+            "probe",
+            "lookahead past its deadline",
+            "cancelled lookahead",
+            "dropped read",
+        ] {
+            let (mut transport, mut server) = create_smp_network_transport(512).await;
+            let mux = transport.smp_session().unwrap().multiplexer();
+            frame_unended_packets(&mut transport, &mut server, STREAMED_RESPONSE_PACKETS).await;
+            assert!(mux.shared.demand_mode());
+            let counted = || async {
+                while !mux.shared.has_read_waiters() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            match abandon {
+                "probe" => assert!(!transport.try_read_tds_packet().unwrap()),
+                "lookahead past its deadline" => assert!(
+                    !transport
+                        .wanted_token_within(Duration::from_millis(20), None, |_| true)
+                        .await
+                        .unwrap()
+                ),
+                "cancelled lookahead" => {
+                    let canceller = CancelHandle::new();
+                    let cancel = canceller.child_handle();
+                    let lookahead = transport.wanted_token_within(
+                        Duration::from_secs(10),
+                        Some(&cancel),
+                        |_| true,
+                    );
+                    let (wanted, ()) = tokio::join!(lookahead, async {
+                        timeout(Duration::from_secs(5), counted())
+                            .await
+                            .expect("the lookahead waits");
+                        canceller.cancel();
+                    });
+                    assert!(!wanted.unwrap());
+                }
+                _ => tokio::select! {
+                    read = transport.get_new_tds_packet() => panic!("nothing arrives: {read:?}"),
+                    () = counted() => {}
+                },
+            }
+            assert!(!mux.shared.has_read_waiters(), "{abandon}");
 
-        let wanted = transport
-            .wanted_token_within(Duration::from_millis(20), None, |_| true)
-            .await
-            .unwrap();
-        assert!(!wanted);
-        assert!(!mux.shared.has_read_waiters());
+            let packet = tabular_packet(&[0xCD; 8], false);
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, packet.len(), STREAMED_RESPONSE_PACKETS + 1, 4).unwrap(),
+                &packet,
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                transport.smp_session().unwrap().recv_queue_len(),
+                0,
+                "{abandon}: read with nobody asking"
+            );
+            timeout(Duration::from_secs(5), transport.get_new_tds_packet())
+                .await
+                .expect("read when asked")
+                .unwrap();
+        }
     }
 
     /// A packet arriving after an SMP-backed wait began ends the wait: the poll
@@ -7260,6 +7315,201 @@ pub(crate) mod tests {
         assert!(!transport.try_read_tds_packet().unwrap());
     }
 
+    /// Settling a session ends at its one deadline in every wait it makes: for the
+    /// answer to its ATTENTION, and for the send credit to write an ATTENTION or a
+    /// withdrawal (MS-TDS 2.2.1.7). The session then counts as dead; a settlement
+    /// answered in time is not cut short.
+    #[tokio::test(start_paused = true)]
+    async fn settling_a_smp_session_ends_at_its_deadline_in_every_wait() {
+        use crate::connection::transport::smp::SmpHeader;
+        use crate::connection::transport::tds_transport::TdsTransport;
+        const BUDGET: Duration = Duration::from_millis(300);
+        for wait in [
+            "reading the response",
+            "sending the attention packet",
+            "sending the withdrawal packet",
+            "nothing: answered in time",
+        ] {
+            let (mut transport, mut server) = create_smp_network_transport(512).await;
+            // Unacknowledged, four packets spend the session's initial send credit.
+            let spent = wait.starts_with("sending");
+            let withdrawn = wait == "sending the withdrawal packet";
+            let packets = if spent { 4 } else { 1 };
+            for packet in 1..=packets {
+                let eom = packet == packets && !withdrawn;
+                transport
+                    .send(&tabular_packet(b"request", eom))
+                    .await
+                    .unwrap();
+            }
+            let started = Instant::now();
+            let settle = tokio::spawn(async move {
+                let result = transport.settle_smp_session(started + BUDGET).await;
+                (transport, result)
+            });
+            if !spent {
+                let _request = read_peer_frame(&mut server).await.unwrap();
+                let (_, attention) = read_peer_frame(&mut server).await.unwrap();
+                assert_eq!(attention[0], PacketType::Attention as u8, "{wait}");
+                if wait.starts_with("nothing") {
+                    tokio::time::sleep(BUDGET / 2).await;
+                    let ack = tabular_packet(&done_token(0x0020), true);
+                    write_smp_frame(
+                        &mut server,
+                        SmpHeader::data(0, ack.len(), 1, 4).unwrap(),
+                        &ack,
+                    )
+                    .await;
+                }
+            }
+            let (transport, result) = timeout(Duration::from_secs(10), settle)
+                .await
+                .expect("settling ends")
+                .unwrap();
+            let elapsed = started.elapsed();
+            match &result {
+                Ok(()) => {
+                    assert!(wait.starts_with("nothing"), "{wait}");
+                    assert!(
+                        elapsed <= BUDGET / 2 + Duration::from_millis(1),
+                        "{elapsed:?}"
+                    );
+                    assert!(transport.is_smp_clean());
+                }
+                Err(TimeoutError(TimeoutErrorType::String(m))) => {
+                    assert_eq!(m, &format!("Timed out {wait} to settle a MARS session"));
+                    assert!(
+                        elapsed >= BUDGET && elapsed <= BUDGET + Duration::from_millis(1),
+                        "{wait}: {elapsed:?}"
+                    );
+                    assert!(TdsTransport::is_connection_dead(&transport), "{wait}");
+                }
+                other => panic!("{wait}: {other:?}"),
+            }
+        }
+    }
+
+    /// A settlement's drain stops at its deadline even while the server keeps
+    /// packets ready, as rows of a cancelled response arriving as fast as they are
+    /// read within the receive window: a ready read never parks, so no read timeout
+    /// would ever fire.
+    #[tokio::test]
+    async fn a_settlement_drain_ends_at_its_deadline_while_packets_keep_coming() {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpHeader};
+        const WINDOW: u32 = 64;
+        let (mut transport, mut server) =
+            create_smp_network_transport_with_window(512, WINDOW).await;
+        transport
+            .send(&tabular_packet(b"request", true))
+            .await
+            .unwrap();
+        // Sends frames of 32 packets of rows as long as the client's window allows,
+        // reading the window from each frame the client sends.
+        let flood = tokio::spawn(async move {
+            let rows = tabular_packet(&[0xAB; 64], false).repeat(32);
+            let (mut seqnum, mut window) = (0u32, WINDOW);
+            loop {
+                while seqnum < window {
+                    seqnum += 1;
+                    let mut frame = [0u8; SMP_HEADER_SIZE];
+                    SmpHeader::data(0, rows.len(), seqnum, 4)
+                        .unwrap()
+                        .encode(&mut frame);
+                    if server
+                        .write_all(&[&frame[..], &rows].concat())
+                        .await
+                        .is_err()
+                    {
+                        return seqnum;
+                    }
+                }
+                let mut raw = [0u8; SMP_HEADER_SIZE];
+                if server.read_exact(&mut raw).await.is_err() {
+                    return seqnum;
+                }
+                let header = SmpHeader::decode(&raw).unwrap();
+                let mut payload = vec![0u8; header.length as usize - SMP_HEADER_SIZE];
+                if server.read_exact(&mut payload).await.is_err() {
+                    return seqnum;
+                }
+                window = window.max(header.wndw);
+            }
+        });
+
+        let started = Instant::now();
+        let result = timeout(
+            Duration::from_secs(3),
+            transport.settle_smp_session(started + Duration::from_millis(300)),
+        )
+        .await
+        .expect("the drain stops at its deadline");
+        assert!(
+            matches!(&result, Err(TimeoutError(TimeoutErrorType::String(m)))
+                if m == "Timed out reading the response to settle a MARS session"),
+            "{result:?}"
+        );
+        drop(transport);
+        let frames = timeout(Duration::from_secs(5), flood)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            frames > 2 * WINDOW,
+            "frames kept coming past the window: {frames}"
+        );
+    }
+
+    /// The packets still framing a response whose final DONE was read are read
+    /// before the session's next message, within the attention timeout since the
+    /// request's outcome is known: a server that never sends them fails that
+    /// message then, and the session counts as dead.
+    #[tokio::test(start_paused = true)]
+    async fn a_framing_tail_that_never_comes_fails_the_next_message_at_the_attention_timeout() {
+        use crate::connection::transport::smp::SmpHeader;
+        use crate::connection::transport::tds_transport::TdsTransport;
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        transport
+            .send(&tabular_packet(b"first", true))
+            .await
+            .unwrap();
+        let last_done = tabular_packet(&done_token(0x0000), false);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, last_done.len(), 1, 4).unwrap(),
+            &last_done,
+        )
+        .await;
+        transport.read_tds_packet().await.unwrap();
+        assert!(matches!(
+            transport
+                .receive_token(&ParserContext::None(()), None, None)
+                .await
+                .unwrap(),
+            Tokens::Done(_)
+        ));
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Tail);
+
+        let started = Instant::now();
+        let sent = timeout(
+            Duration::from_secs(10),
+            transport.send(&tabular_packet(b"second", true)),
+        )
+        .await
+        .expect("the send ends");
+        assert!(
+            matches!(&sent, Err(TimeoutError(TimeoutErrorType::String(m)))
+                if m == "Timed out reading the response to settle a MARS session"),
+            "{sent:?}"
+        );
+        let budget = Duration::from_secs(ATTENTION_TIMEOUT_SECONDS);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= budget && elapsed <= budget + Duration::from_millis(1),
+            "{elapsed:?}"
+        );
+        assert!(TdsTransport::is_connection_dead(&transport));
+    }
+
     /// SQL Server 2025's answer to a withdrawn bulk load's data (BulkLoad, 0x07),
     /// captured live: INFO 3621 "The statement has been terminated." from `sql1`,
     /// then a DONE with DONE_ERROR (spec-ambiguities.md, MS-TDS 2.2.1.7).
@@ -7718,6 +7968,137 @@ pub(crate) mod tests {
             13,
             "the first packet read is the second response's"
         );
+    }
+
+    /// A request starts from none of the facts its session's previous request left,
+    /// however that one ended: its final DONE read and its framing, its message
+    /// withdrawn and answered, or its ATTENTION acknowledged. While its own response
+    /// is owed it may still run, so a session dropped then is cancelled with an
+    /// ATTENTION, neither closed with a FIN nor cached (spec-ambiguities.md,
+    /// MC-SMP 3.1.4.4).
+    #[tokio::test]
+    async fn a_smp_request_starts_from_none_of_the_previous_requests_facts() {
+        use crate::connection::transport::smp::SmpHeader;
+        for previous in ["final DONE read", "withdrawn", "cancelled"] {
+            let (mut transport, mut server) = create_smp_network_transport(512).await;
+            match previous {
+                "final DONE read" => {
+                    transport
+                        .send(&tabular_packet(b"first", true))
+                        .await
+                        .unwrap();
+                    for (seqnum, packet) in (1..).zip([
+                        tabular_packet(&done_token(0x0000), false),
+                        tabular_packet(&[], true),
+                    ]) {
+                        write_smp_frame(
+                            &mut server,
+                            SmpHeader::data(0, packet.len(), seqnum, 4).unwrap(),
+                            &packet,
+                        )
+                        .await;
+                    }
+                    transport.read_tds_packet().await.unwrap();
+                    assert!(matches!(
+                        transport
+                            .receive_token(&ParserContext::None(()), None, None)
+                            .await
+                            .unwrap(),
+                        Tokens::Done(_)
+                    ));
+                    assert_eq!(transport.smp_settlement(), SmpSettlement::Tail);
+                    transport
+                        .settle_smp_session(Instant::now() + Duration::from_secs(5))
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    let withdrawn = previous == "withdrawn";
+                    transport
+                        .send(&tabular_packet(b"first", !withdrawn))
+                        .await
+                        .unwrap();
+                    let settle = settle_in_background(transport).await;
+                    let _request = read_peer_frame(&mut server).await.unwrap();
+                    let (_, sent) = read_peer_frame(&mut server).await.unwrap();
+                    let (kind, answer) = if withdrawn {
+                        (PacketType::TabularResult, done_token(0x0002))
+                    } else {
+                        (PacketType::Attention, done_token(0x0020))
+                    };
+                    assert_eq!(sent[0], kind as u8, "{previous}");
+                    let answer = tabular_packet(&answer, true);
+                    write_smp_frame(
+                        &mut server,
+                        SmpHeader::data(0, answer.len(), 1, 4).unwrap(),
+                        &answer,
+                    )
+                    .await;
+                    let (settled, result) = settle.await.unwrap();
+                    result.unwrap();
+                    transport = settled;
+                }
+            }
+            assert!(transport.is_smp_clean(), "{previous}");
+
+            transport
+                .send(&tabular_packet(b"next", true))
+                .await
+                .unwrap();
+            assert_eq!(
+                transport.smp_settlement(),
+                SmpSettlement::Attention,
+                "{previous}: the next request may run until its own final DONE"
+            );
+        }
+    }
+
+    /// Each response streams from its own sixteenth packet without EOM, whatever
+    /// response came before it on the session: none, a short one, or one that
+    /// streamed (`MS-TDS 2.2.3.1.2`).
+    #[tokio::test]
+    async fn each_smp_response_streams_from_its_own_sixteenth_unended_packet() {
+        use crate::connection::transport::smp::SmpHeader;
+        for previous in [None, Some(5), Some(STREAMED_RESPONSE_PACKETS)] {
+            let (mut transport, mut server) = create_smp_network_transport(512).await;
+            let mux = transport.smp_session().unwrap().multiplexer();
+            let responses = previous
+                .into_iter()
+                .chain([STREAMED_RESPONSE_PACKETS])
+                .map(|unended| unended + 1);
+            let mut seqnum = 0;
+            let mut streamed_at = Vec::new();
+            for packets in responses {
+                for packet in 1..=packets {
+                    seqnum += 1;
+                    let tds = tabular_packet(&[0xAB; 8], packet == packets);
+                    write_smp_frame(
+                        &mut server,
+                        SmpHeader::data(0, tds.len(), seqnum, 4).unwrap(),
+                        &tds,
+                    )
+                    .await;
+                    timeout(Duration::from_secs(5), transport.get_new_tds_packet())
+                        .await
+                        .expect("the packet is read")
+                        .unwrap();
+                    transport.tds_read_buffer.reset_to_length(0);
+                    if mux.shared.demand_mode() {
+                        streamed_at.push(packet);
+                    }
+                }
+            }
+            let last = vec![STREAMED_RESPONSE_PACKETS];
+            let expected = if previous == Some(STREAMED_RESPONSE_PACKETS) {
+                [last.clone(), last].concat()
+            } else {
+                last
+            };
+            assert_eq!(
+                streamed_at, expected,
+                "after {previous:?} packets without EOM"
+            );
+        }
     }
 
     /// An ATTENTION's acknowledgement may end before the packets carrying it do:
