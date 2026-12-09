@@ -502,7 +502,7 @@ enum AfterResponse {
 /// Runs the post-login server-side `[MC-SMP]` multiplexing loop over `socket`.
 ///
 /// Updates `details`, `tx_headers`, and `tm_requests` and notifies `on_update`
-/// whenever connection state changes.
+/// after each client frame it accepts.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_smp_connection<S, F, Fut>(
     socket: S,
@@ -683,6 +683,7 @@ where
                                 )));
                             }
                             session.high_water_for_send = header.wndw;
+                            on_update(details, tx_headers, tm_requests).await;
                         }
                         SmpFlags::Fin => {
                             let Some(mut session) = sessions.remove(&header.sid) else {
@@ -1740,6 +1741,71 @@ mod tests {
             }
         }
         assert!(unrecorded.is_empty(), "{unrecorded:#?}");
+    }
+
+    /// Each client frame the mock accepts is published through `on_update`
+    /// before the mock waits for the next one, so a test sees it on an
+    /// otherwise idle connection.
+    #[tokio::test]
+    async fn every_accepted_client_frame_is_published() {
+        let published = Arc::new(std::sync::Mutex::new(Vec::<SmpConnectionDetails>::new()));
+        let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let snapshots = Arc::clone(&published);
+        let _server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails::default();
+            let (mut tx, mut tm) = (Vec::new(), Vec::new());
+            run_smp_connection(
+                server_io,
+                Arc::new(Mutex::new(QueryRegistry::new())),
+                SmpMockConfig::default(),
+                &mut details,
+                &mut tx,
+                &mut tm,
+                move |details, _, _| {
+                    snapshots.lock().unwrap().push(details.clone());
+                    async {}
+                },
+            )
+            .await
+        });
+        let batch = build_sql_batch_packet("SELECT 1");
+        type Shows = fn(&SmpConnectionDetails) -> bool;
+        let frames: [(&str, Vec<u8>, Shows); 4] = [
+            ("SYN", frame_bytes(SmpHeader::syn(0, 4), &[]), |details| {
+                details.opened_sids == [0]
+            }),
+            (
+                "DATA",
+                frame_bytes(SmpHeader::data(0, batch.len(), 1, 4), &batch),
+                |details| details.tds_packets.len() == 1,
+            ),
+            (
+                "ACK",
+                frame_bytes(SmpHeader::ack(0, 1, 5), &[]),
+                |details| details.client_acks == [(0, 1, 5)],
+            ),
+            (
+                "FIN",
+                frame_bytes(SmpHeader::fin(0, 1, 5), &[]),
+                |details| details.fin_sids == [0],
+            ),
+        ];
+        for (frame, bytes, shows) in frames {
+            client_io.write_all(&bytes).await.unwrap();
+            let mut seen = false;
+            for _ in 0..100 {
+                if published.lock().unwrap().last().is_some_and(shows) {
+                    seen = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                seen,
+                "{frame} unpublished: {:?}",
+                published.lock().unwrap().last()
+            );
+        }
     }
 
     #[tokio::test]
