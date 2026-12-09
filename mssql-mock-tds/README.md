@@ -264,7 +264,10 @@ recovery. Under MARS, `fin_session_after` closes the session that answered a
 SQL batch with a server `FIN` once its response is sent. A request sent before
 the response to the previous one ended waits for that response, as MS-TDS
 3.3.5.9 asks of a server; under MARS it is also recorded in
-`SmpConnectionDetails::protocol_violations`. A request carrying
+`SmpConnectionDetails::protocol_violations`. Under MARS from TDS 7.3 on, a
+request packet that does not end its message but is shorter than the packet
+size (MS-TDS 2.2.3.1.3) is recorded there too; the mock still answers the
+request. A request carrying
 `RESETCONNECTION` is acknowledged with its `ENVCHANGE` (type 18), with or
 without MARS, unless `SmpMockConfig::omit_reset_connection_ack` is set.
 `set_database_change` and `set_language_change` start a SQL batch's
@@ -289,7 +292,7 @@ database its recovery data asked to return to.
 | RPC | Matches registered text as uppercase UTF-16LE bytes within the raw request; send uppercase SQL on this path. `sp_prepexec`, `sp_execute`, and `sp_unprepare` share the connection's handles; a handle the mock did not issue is matched by text like any other RPC. No general parameter decoder, stored-procedure execution, or cursor engine. |
 | Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Under MARS, as in SQL Server, a commit or rollback fails with error 3981, and a begin outside a transaction with error 3988, while another request still runs or has output it could not send. `SmpMockConfig::empty_eom_after_response` with `empty_eom_delay` holds back the packet ending each response, keeping a request that read its final DONE pending meanwhile; `SmpConnectionDetails::tm_requests_beside_pending` records every transaction request received while another request was pending. Isolation and data changes are not enforced. |
 | Types and metadata | Only the types above are exposed, and every column is reported as nullable; metadata is simplified, not a full SQL Server schema model. |
-| Packet sizes | Query results are split across the advertised 4096-byte TDS packets, including under MARS. A client packet whose header Length is longer than 4096 bytes, or shorter than the 8-byte header, closes the connection. SQL batch requests spanning several packets are reassembled before matching; under MARS, RPC and bulk-load requests are reassembled too. Under MARS, bulk-load rows are not stored and the mock answers with DONE; without MARS, it does not answer a bulk load. |
+| Packet sizes | Query results are split across the advertised 4096-byte TDS packets, including under MARS. A client packet whose header Length is longer than 4096 bytes, or shorter than the 8-byte header, closes the connection. Without MARS, a shorter packet that does not end its request is not checked. SQL batch requests spanning several packets are reassembled before matching; under MARS, RPC and bulk-load requests are reassembled too. Under MARS, bulk-load rows are not stored and the mock answers with DONE; without MARS, it does not answer a bulk load. |
 | Authentication | Login flows and token inspection are test aids, not credential verification. |
 | TLS redirection | CLI redirection is ignored in TLS modes; public constructors do not combine TLS with redirection. |
 

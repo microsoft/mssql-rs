@@ -41,23 +41,27 @@ using (var connection = Open(port, mars: false))
 
 using (var connection = Open(port, mars: true))
 {
-    // Two open readers on one connection require MARS.
-    using var a = new SqlCommand("SELECT A", connection).ExecuteReader();
-    using var b = new SqlCommand("SELECT B", connection).ExecuteReader();
     var reads = new List<string>();
-    bool moreA = true, moreB = true;
-    while (moreA || moreB)
+    // Two open readers on one connection require MARS.
+    using (var a = new SqlCommand("SELECT A", connection).ExecuteReader())
+    using (var b = new SqlCommand("SELECT B", connection).ExecuteReader())
     {
-        if (moreA && (moreA = a.Read()))
+        bool moreA = true, moreB = true;
+        while (moreA || moreB)
         {
-            reads.Add($"A={a.GetInt32(0)}");
-        }
-        if (moreB && (moreB = b.Read()))
-        {
-            reads.Add($"B={b.GetInt32(0)}");
+            if (moreA && (moreA = a.Read()))
+            {
+                reads.Add($"A={a.GetInt32(0)}");
+            }
+            if (moreB && (moreB = b.Read()))
+            {
+                reads.Add($"B={b.GetInt32(0)}");
+            }
         }
     }
     output.WriteLine($"mars: {string.Join(' ', reads)}");
+    // A batch longer than a packet, sent in several.
+    output.WriteLine($"mars long: {Read(connection, "SELECT A /*" + new string('-', 5000) + "*/")}");
 }
 
 return 0;

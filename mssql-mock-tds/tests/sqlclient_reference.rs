@@ -31,6 +31,11 @@ fn ints(values: &[i32]) -> QueryResponse {
     )
 }
 
+/// The batch `Program.cs` sends in several packets over MARS.
+fn long_batch() -> String {
+    format!("SELECT A /*{}*/", "-".repeat(5000))
+}
+
 // Every value shape the mock documents, plus empty and NULL variants.
 fn types() -> QueryResponse {
     let columns = [
@@ -117,6 +122,7 @@ async fn sqlclient_reads_plain_typed_error_and_mars_responses() {
         let registry = server.query_registry();
         let mut registry = registry.lock().await;
         registry.register("SELECT A", ints(&[11, 12]));
+        registry.register(long_batch(), ints(&[11, 12]));
         registry.register("SELECT B", ints(&[21, 22]));
         registry.register("SELECT TYPES", types());
         registry.register(
@@ -158,6 +164,7 @@ async fn sqlclient_reads_plain_typed_error_and_mars_responses() {
             "error: 50001 16 1 1 mock failure \u{e9}\u{1f600}",
             "after error: [v:int] 21 | 22",
             "mars: A=11 B=21 A=12 B=22",
+            "mars long: [v:int] 11 | 12",
         ]
     );
 
@@ -172,8 +179,10 @@ async fn sqlclient_reads_plain_typed_error_and_mars_responses() {
     assert_eq!(ids.len(), 2, "expected one plain and one MARS connection");
     let server_name = format!("tcp:127.0.0.1,{port}");
     // MS-TDS 2.2.5.3.2: autocommit descriptors. Under MARS SqlClient sends its
-    // count of open results (TdsParser.WriteMarsHeaderData), so 2 for reader B.
-    for (&id, headers) in ids.iter().zip([vec![(0, 1); 4], vec![(0, 1), (0, 2)]]) {
+    // count of open results (TdsParser.WriteMarsHeaderData), so 2 for reader B,
+    // and 1 for the long batch, sent once both readers are closed.
+    let mars_headers = vec![(0, 1), (0, 2), (0, 1)];
+    for (&id, headers) in ids.iter().zip([vec![(0, 1); 4], mars_headers]) {
         let info = store.get(id).unwrap();
         assert_eq!(
             info.received_server_name.as_deref(),
@@ -189,4 +198,19 @@ async fn sqlclient_reads_plain_typed_error_and_mars_responses() {
     // SqlClient opens a default MARS session (SID 0) after login, then a pooled
     // session per open reader (TdsParser.EnableMars and GetSession).
     assert_eq!(mars.opened_sids, [0, 1, 2]);
+    // A production client fills every packet that does not end its request to
+    // the 4096 bytes the mock negotiates (MS-TDS 2.2.3.1.3), so the mock
+    // records no violation of it, or of anything else.
+    let unfinished: Vec<_> = mars
+        .tds_packets
+        .iter()
+        .filter(|packet| packet.status & 0x01 == 0)
+        .map(|packet| packet.length)
+        .collect();
+    assert_eq!(unfinished, [4096, 4096]);
+    assert!(
+        mars.protocol_violations.is_empty(),
+        "{:?}",
+        mars.protocol_violations
+    );
 }

@@ -17,13 +17,13 @@ use tracing::{debug, warn};
 
 use crate::prepared::{PreparedPlans, RpcProcCall};
 use crate::protocol::{
-    PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError, TM_BEGIN_XACT, TM_COMMIT_XACT,
-    TM_ROLLBACK_XACT, answer_transaction_manager_request, build_attention_ack_packet,
-    build_done_token, build_done_token_with_status, build_error_response, build_query_results,
-    build_reset_connection_envchange_token, build_update_count_response, debug_assert_packets_fit,
-    frame_message, frame_packets, parse_sql_batch, parse_transaction_descriptor_header,
-    parse_transaction_manager_flags, parse_transaction_manager_request, prepend_env_changes,
-    prepend_reset_connection_ack,
+    MAX_PACKET_SIZE, PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError, TM_BEGIN_XACT,
+    TM_COMMIT_XACT, TM_ROLLBACK_XACT, answer_transaction_manager_request,
+    build_attention_ack_packet, build_done_token, build_done_token_with_status,
+    build_error_response, build_query_results, build_reset_connection_envchange_token,
+    build_update_count_response, debug_assert_packets_fit, frame_message, frame_packets,
+    parse_sql_batch, parse_transaction_descriptor_header, parse_transaction_manager_flags,
+    parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
 };
 use crate::query_response::{ATTENTION_DELAY_KEY, QueryRegistry, TerminalError};
 
@@ -244,8 +244,11 @@ pub struct SmpConnectionDetails {
     /// `(SID, SEQNUM, WNDW)` of each client `ACK`, in arrival order.
     pub client_acks: Vec<(u16, u32, u32)>,
     /// Client protocol violations. The mock closes the connection on each but
-    /// one: a request sent on a session before the response to its previous
-    /// request ended, which it queues instead (MS-TDS 3.3.5.9).
+    /// two, which it records and tolerates: a request sent on a session before
+    /// the response to its previous request ended, which it queues (MS-TDS
+    /// 3.3.5.9), and, from TDS 7.3 on, a request packet that does not end its
+    /// message but is shorter than the packet size (MS-TDS 2.2.3.1.3), once
+    /// per message.
     pub protocol_violations: Vec<String>,
     /// `(SID, call)` of each RPC request calling a procedure by `ProcID`, in
     /// arrival order (MS-TDS 2.2.6.6), such as `sp_prepexec`, `sp_execute` or
@@ -312,6 +315,9 @@ struct ServerSmpSession {
     /// A request at the front of `tds_buffer` waits for the response to the
     /// one before it, and its violation is recorded.
     request_queued: bool,
+    /// A packet of the current request message was shorter than the packet
+    /// size without ending the message, and its violation is recorded.
+    short_packet_recorded: bool,
     /// A response's last packet, as the frames it goes out in, held until the
     /// instant, per `empty_eom_delay`.
     held_eom: Option<(Vec<Bytes>, tokio::time::Instant)>,
@@ -365,6 +371,7 @@ impl ServerSmpSession {
             in_flight: None,
             fin_sent: false,
             request_queued: false,
+            short_packet_recorded: false,
             held_eom: None,
             closes_connection: false,
         }
@@ -933,6 +940,14 @@ async fn write_smp_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Whether the TDS version a LOGINACK names requires a client packet that does
+/// not end its request to have the negotiated size: from TDS 7.3 on (MS-TDS
+/// 2.2.3.1.3). LOGINACK names TDS 7.0 to 7.2 with a leading byte of 0x07, 0x71
+/// or 0x72 (MS-TDS 2.2.7.14).
+fn requires_full_packets(login_ack_tds_version: u32) -> bool {
+    !matches!(login_ack_tds_version >> 24, 0x07 | 0x71 | 0x72)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_session_tds_packets(
     session: &mut ServerSmpSession,
@@ -1047,6 +1062,25 @@ async fn process_session_tds_packets(
                 continue;
             }
             if !header.status.is_end_of_message() {
+                if first_of_message {
+                    session.short_packet_recorded = false;
+                }
+                // From TDS 7.3 on, a client packet that does not end its
+                // request has the negotiated packet size (MS-TDS 2.2.3.1.3).
+                // SQL Server's reaction is unverified, so the mock reassembles
+                // the request as before and only records the violation.
+                if length != MAX_PACKET_SIZE
+                    && !session.short_packet_recorded
+                    && requires_full_packets(config.login_ack_tds_version)
+                {
+                    session.short_packet_recorded = true;
+                    details.protocol_violations.push(format!(
+                        "{packet_type:?} packet of {length} bytes on SID {} does not end its \
+                         message but is shorter than the {MAX_PACKET_SIZE}-byte packet size \
+                         (MS-TDS 2.2.3.1.3)",
+                        session.sid
+                    ));
+                }
                 if session.pending_batch.is_empty() {
                     session.pending_batch.extend_from_slice(&packet_data);
                 } else {
@@ -1680,7 +1714,9 @@ mod tests {
         };
         let (mut client_io, server_task) = spawn_mock(cfg);
         write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
-        let partial = tds_packet(0x01, 0x00, &[0; 8]);
+        // Full packets that do not end their message (MS-TDS 2.2.3.1.3), so
+        // the mock answers none of them.
+        let partial = tds_packet(0x01, 0x00, &[0; MAX_PACKET_SIZE - PACKET_HEADER_SIZE]);
         for seqnum in 1..=5 {
             write_frame(
                 &mut client_io,
@@ -1710,7 +1746,7 @@ mod tests {
     async fn attention_in_the_middle_of_a_request_is_rejected() {
         let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
         write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
-        let partial = tds_packet(0x01, 0x00, &[0; 8]);
+        let partial = tds_packet(0x01, 0x00, &[0; MAX_PACKET_SIZE - PACKET_HEADER_SIZE]);
         let attention = tds_packet(0x06, 0x01, &[]);
         write_frame(
             &mut client_io,
@@ -2930,8 +2966,10 @@ mod tests {
         // DONE with DONE_COUNT, CurCmd 0xC5 (UPDATE) and DoneRowCount 1 (MS-TDS 2.2.7.6).
         let done_count_1 = vec![0xFD, 0x10, 0x00, 0xC5, 0x00, 1, 0, 0, 0, 0, 0, 0, 0];
         let batch = build_sql_batch_packet("SELECT 2");
+        // The first packet of a batch in two is full (MS-TDS 2.2.3.1.3).
+        let long = build_sql_batch_packet(&format!("SELECT 2{}", " ".repeat(2040)));
         let (head, tail) =
-            batch[PACKET_HEADER_SIZE..].split_at((batch.len() - PACKET_HEADER_SIZE) / 2);
+            long[PACKET_HEADER_SIZE..].split_at(MAX_PACKET_SIZE - PACKET_HEADER_SIZE);
         // RPC by ProcID 10 (sp_executesql) without parameters (MS-TDS 2.2.6.6).
         let mut rpc = tm_body(0, 0)[..22].to_vec();
         rpc.extend_from_slice(&[0xFF, 0xFF, 10, 0, 0, 0]);
@@ -3119,6 +3157,137 @@ mod tests {
                 [(SmpFlags::Data, Some(first_token)), (SmpFlags::Fin, None)],
                 "{case}"
             );
+        }
+    }
+
+    /// LOGINACK's TDS version values (MS-TDS 2.2.7.14, product behavior note
+    /// 72) before TDS 7.3 exempt a client from sending full packets
+    /// (MS-TDS 2.2.3.1.3); TDS 8.0 is 0x08000000.
+    #[test]
+    fn tds_versions_from_7_3_on_require_full_packets() {
+        for (version, required) in [
+            (0x0700_0000, false),
+            (0x0701_0000, false),
+            (0x7100_0001, false),
+            (0x7209_0002, false),
+            (0x730A_0003, true),
+            (0x730B_0003, true),
+            (0x7400_0004, true),
+            (0x0800_0000, true),
+        ] {
+            assert_eq!(requires_full_packets(version), required, "0x{version:08X}");
+        }
+    }
+
+    /// From TDS 7.3 on, a request packet that does not end its message has the
+    /// negotiated packet size (MS-TDS 2.2.3.1.3). The mock answers a request
+    /// sent in shorter packets as before and records it once per message.
+    #[tokio::test]
+    async fn a_request_packet_that_does_not_end_its_message_has_the_packet_size() {
+        const TDS_7_2: u32 = 0x7209_0002;
+        const TDS_7_4: u32 = 0x7400_0004;
+        let headers = &tm_body(0, 0)[..22];
+        let select = build_sql_batch_packet("SELECT 1")[PACKET_HEADER_SIZE..].to_vec();
+        // 4,100 bytes: a full first packet and a 20-byte last one.
+        let long = build_sql_batch_packet(&format!("SELECT 1{}", " ".repeat(2031)))
+            [PACKET_HEADER_SIZE..]
+            .to_vec();
+        assert_eq!(long.len(), 4100);
+        // RPC by ProcID 10 (sp_executesql) without parameters (MS-TDS 2.2.6.6).
+        let rpc = [headers, &[0xFF, 0xFF, 10, 0, 0, 0]].concat();
+        let begin = tm_body(TM_BEGIN_XACT, 0);
+        // `body` cut into packets at `cuts`; only the last ends the message.
+        let message = |packet_type: u8, body: &[u8], cuts: &[usize]| {
+            let bounds = [&[0][..], cuts, &[body.len()]].concat();
+            bounds
+                .windows(2)
+                .enumerate()
+                .map(|(i, w)| {
+                    let status = if i + 2 == bounds.len() { 0x01 } else { 0x00 };
+                    tds_packet(packet_type, status, &body[w[0]..w[1]])
+                })
+                .collect::<Vec<_>>()
+        };
+        let short = |kind: &str, length: usize| {
+            format!(
+                "{kind} packet of {length} bytes on SID 0 does not end its message but is \
+                 shorter than the 4096-byte packet size (MS-TDS 2.2.3.1.3)"
+            )
+        };
+        let cases = [
+            (
+                "SqlBatch in 3 short packets",
+                TDS_7_4,
+                vec![message(0x01, &select, &[10, 20])],
+                vec![short("SqlBatch", 18)],
+            ),
+            (
+                "SqlBatch in a full and a short packet",
+                TDS_7_4,
+                vec![message(0x01, &long, &[4088])],
+                vec![],
+            ),
+            (
+                "SqlBatch in 1 packet",
+                TDS_7_4,
+                vec![message(0x01, &select, &[])],
+                vec![],
+            ),
+            (
+                "SqlBatch in 2 short packets under TDS 7.2",
+                TDS_7_2,
+                vec![message(0x01, &select, &[10])],
+                vec![],
+            ),
+            (
+                "RpcRequest in 2 short packets",
+                TDS_7_4,
+                vec![message(0x03, &rpc, &[10])],
+                vec![short("RpcRequest", 18)],
+            ),
+            (
+                "TransactionManager in 2 short packets",
+                TDS_7_4,
+                vec![message(0x0E, &begin, &[10])],
+                vec![short("TransactionManager", 18)],
+            ),
+            (
+                "BulkLoad in 2 short packets",
+                TDS_7_4,
+                vec![message(0x07, b"rows", &[2])],
+                vec![short("BulkLoad", 10)],
+            ),
+            (
+                "2 SqlBatches in 2 short packets each",
+                TDS_7_4,
+                vec![message(0x01, &select, &[10]), message(0x01, &select, &[10])],
+                vec![short("SqlBatch", 18), short("SqlBatch", 18)],
+            ),
+        ];
+        for (case, login_ack_tds_version, messages, expected) in cases {
+            let config = SmpMockConfig {
+                login_ack_tds_version,
+                ..Default::default()
+            };
+            let (mut client_io, server_task) = spawn_mock(config);
+            let mut wndw = 4;
+            write_frame(&mut client_io, SmpHeader::syn(0, wndw), &[]).await;
+            let (mut seq, mut wire) = (0, Vec::new());
+            for (answered, packets) in messages.iter().enumerate() {
+                for packet in packets {
+                    seq += 1;
+                    let hdr = SmpHeader::data(0, packet.len(), seq, wndw);
+                    write_frame(&mut client_io, hdr, packet).await;
+                }
+                read_messages(&mut client_io, seq, &mut wndw, &mut wire, answered + 1).await;
+            }
+            drop(client_io);
+            let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("the mock ends with its connection")
+                .unwrap();
+            assert!(result.is_ok(), "{case}: {result:?}");
+            assert_eq!(details.protocol_violations, expected, "{case}");
         }
     }
 }
