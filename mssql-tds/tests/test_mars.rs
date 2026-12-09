@@ -6889,11 +6889,14 @@ async fn mock_mars_server_fin_after_response_opens_fresh_sid() {
         .await
         .unwrap();
     assert_eq!(expect_int(&r1.next_row().await.unwrap().unwrap()), 1);
+    // The FIN follows the response's last packet.
+    wait_until(|| r1.session_closed_by_server(), "the server's FIN").await;
     r1.close_query().await.unwrap();
-
-    // No client API reports a processed server FIN, and the client cannot
-    // avoid reusing a session whose FIN is still in flight; let it arrive.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        client.mars_cached_session_count(),
+        0,
+        "a session the server closed is not cached"
+    );
 
     let (mut r2, _) = client
         .execute_request("SELECT 1".to_string(), ())
@@ -7039,6 +7042,11 @@ async fn mock_mars_server_fin_after_a_request_read_its_response_closes_cleanly()
         let request = if dropped {
             // Read to its end, then dropped without ending the response.
             assert!(request.next_row().await.unwrap().is_none());
+            assert_eq!(
+                request.requests_admitted(),
+                0,
+                "the response's end gave the session back"
+            );
             drop(request);
             None
         } else {
@@ -7069,11 +7077,14 @@ async fn mock_mars_server_fin_after_a_primary_command_read_its_response_closes_c
 
 #[tokio::test]
 async fn mock_mars_per_sid_cancel_preserves_sibling_requests() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
+    // More than the receive window, so the server is still sending when r1 is
+    // abandoned and only ATTENTION stops it.
+    let rows: Vec<i32> = (1..=100_000).collect();
     {
         let mut reg = registry.lock().await;
-        reg.register("SELECT A", int_rows_response("v", &[1, 2, 3, 4]));
+        reg.register("SELECT A", int_rows_response("v", &rows));
         reg.register("SELECT B", int_rows_response("v", &[10, 20, 30]));
     }
 
@@ -7105,6 +7116,18 @@ async fn mock_mars_per_sid_cancel_preserves_sibling_requests() {
     assert!(r2.next_row().await.unwrap().is_none());
     r2.close_query().await.unwrap();
 
+    let smp = first_smp_details(&store).await;
+    let attentions: Vec<u16> = smp
+        .tds_packets
+        .iter()
+        .filter(|packet| packet.packet_type == 0x06)
+        .map(|packet| packet.sid)
+        .collect();
+    assert_eq!(
+        attentions,
+        [smp.opened_sids[0]],
+        "one ATTENTION, on r1's session"
+    );
     assert!(!client.is_connection_dead());
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
@@ -7493,7 +7516,7 @@ async fn mock_mars_transaction_request_admits_before_locking_out_a_reset_carrier
 /// a request on the same task runs while the primary's batch is still open.
 #[tokio::test]
 async fn mock_mars_primary_acknowledges_its_reset_before_draining() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     {
         let mut reg = registry.lock().await;
@@ -7518,6 +7541,18 @@ async fn mock_mars_primary_acknowledges_its_reset_before_draining() {
     request.close_query().await.unwrap();
     client.close_query().await.unwrap();
     assert!(!client.reset_pending());
+    let smp = first_smp_details(&store).await;
+    let batch_reset_bits: Vec<u8> = smp
+        .tds_packets
+        .iter()
+        .filter(|packet| packet.packet_type == 0x01)
+        .map(|packet| packet.status & 0x18)
+        .collect();
+    assert_eq!(
+        batch_reset_bits,
+        [0x08, 0x00],
+        "the primary's batch carried the reset"
+    );
 
     drop(request);
     client.close_connection().await.unwrap();
@@ -7650,6 +7685,11 @@ async fn mock_mars_primary_transaction_requests_keep_their_info_messages() {
         .await
         .unwrap();
     assert_eq!(messages(&client), ["on begin"]);
+    assert_eq!(
+        client.active_mars_request_count(),
+        0,
+        "BEGIN's session went back"
+    );
 
     {
         let mut reg = registry.lock().await;
@@ -7666,6 +7706,11 @@ async fn mock_mars_primary_transaction_requests_keep_their_info_messages() {
         "{error:?}"
     );
     assert_eq!(messages(&client), ["on failed commit"]);
+    assert_eq!(
+        client.active_mars_request_count(),
+        0,
+        "COMMIT's session went back"
+    );
 
     registry.lock().await.register(
         mssql_mock_tds::TM_INFO_KEY,
@@ -7673,6 +7718,11 @@ async fn mock_mars_primary_transaction_requests_keep_their_info_messages() {
     );
     client.rollback_transaction(None, None).await.unwrap();
     assert!(messages(&client).is_empty(), "{:?}", messages(&client));
+    assert_eq!(
+        client.active_mars_request_count(),
+        0,
+        "ROLLBACK's session went back"
+    );
 
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
@@ -7685,16 +7735,29 @@ async fn mock_mars_primary_transaction_requests_keep_their_info_messages() {
 async fn mock_mars_request_begin_transaction_keeps_its_info_messages() {
     let (addr, registry, _store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
-    registry.lock().await.register(
-        mssql_mock_tds::TM_INFO_KEY,
-        QueryResponse::new(Vec::new(), Vec::new()).with_info_tokens(vec![
-            mssql_mock_tds::InfoMessage::new(50001, 10, "on begin"),
-        ]),
-    );
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            mssql_mock_tds::TM_INFO_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_info_tokens(vec![
+                mssql_mock_tds::InfoMessage::new(50001, 10, "on begin"),
+            ]),
+        );
+        reg.register(
+            "SELECT 1",
+            int_rows_response("v", &[1]).with_info_tokens(vec![mssql_mock_tds::InfoMessage::new(
+                50002,
+                10,
+                "from statement",
+            )]),
+        );
+    }
     let client = connect_client(mars_context(addr), addr)
         .await
         .expect("MARS connect");
     let mut request = client.create_request().unwrap();
+    request.execute("SELECT 1".to_string(), ()).await.unwrap();
+    request.close_query().await.unwrap();
 
     request
         .begin_transaction_with_options(TransactionIsolationLevel::ReadCommitted, None, ())
@@ -7705,7 +7768,7 @@ async fn mock_mars_request_begin_transaction_keeps_its_info_messages() {
         .iter()
         .map(|info| info.message.clone())
         .collect();
-    assert_eq!(messages, ["on begin"]);
+    assert_eq!(messages, ["from statement", "on begin"]);
     assert!(client.has_active_transaction());
 
     drop(request);
@@ -7899,7 +7962,7 @@ async fn mock_mars_transaction_request_dropped_before_send_keeps_the_connection(
 /// are charged in whole elapsed seconds.
 #[tokio::test]
 async fn mock_mars_admission_wait_is_charged_to_the_command_timeout() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     {
         let mut reg = registry.lock().await;
@@ -7936,7 +7999,15 @@ async fn mock_mars_admission_wait_is_charged_to_the_command_timeout() {
     carried.unwrap();
     let (result, elapsed) = waited;
     assert!(matches!(result, Err(Error::TimeoutError(_))), "{result:?}");
-    assert!(elapsed < Duration::from_millis(3800), "{elapsed:?}");
+    assert!(
+        elapsed >= Duration::from_millis(2900) && elapsed < Duration::from_millis(3800),
+        "{elapsed:?}"
+    );
+    assert_eq!(
+        sql_batches(&first_smp_details(&store).await),
+        2,
+        "the late query was sent once admitted"
+    );
 
     carrier.close_query().await.unwrap();
     drop((carrier, late));
@@ -8058,13 +8129,22 @@ async fn mock_mars_environment_resync_is_bounded_by_the_command() {
         env_probe_response("A_DB", "us_english").with_delay(Duration::from_secs(3)),
     );
 
+    let batches = sql_batches(&first_smp_details(&store).await);
     let started = std::time::Instant::now();
     let result = client
         .execute("SELECT 2".to_string(), timeout_after(1))
         .await;
     let elapsed = started.elapsed();
     assert!(matches!(result, Err(Error::TimeoutError(_))), "{result:?}");
-    assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+    assert!(
+        elapsed >= Duration::from_secs(1) && elapsed < Duration::from_millis(2500),
+        "{elapsed:?}"
+    );
+    assert_eq!(
+        sql_batches(&first_smp_details(&store).await),
+        batches + 1,
+        "only the resync's query was sent"
+    );
 
     let handle = client.mars_handle().unwrap();
     let mut probing = client.create_request().unwrap();
@@ -8230,44 +8310,50 @@ async fn mock_mars_change_beside_a_running_request_is_resynced_once_alone() {
 }
 
 /// A batch publishes only the settings it changed: the rest of its copy of
-/// the environment predates a change another request published meanwhile.
+/// the environment predates a change another request published meanwhile,
+/// whichever of the two ends first.
 #[tokio::test]
 async fn mock_mars_batch_publishes_only_the_settings_it_changed() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
-        start_mars_server(SmpMockConfig::default()).await;
     let set_language = "SET LANGUAGE Deutsch; SELECT 1";
-    {
-        let mut reg = registry.lock().await;
-        reg.register(set_language, int_rows_response("v", &[1]));
-        reg.set_language_change(set_language, "Deutsch");
-        reg.set_database_change("USE tempdb", "tempdb");
-    }
-    let mut client = connect_client(mars_context(addr), addr)
-        .await
-        .expect("MARS connect");
-
-    let mut language = client.create_request().unwrap();
-    assert_eq!(
-        language
-            .execute(set_language.to_string(), ())
+    let use_tempdb = "USE tempdb; SELECT 1";
+    for language_ends_first in [false, true] {
+        let (addr, registry, _store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        {
+            let mut reg = registry.lock().await;
+            reg.register(set_language, int_rows_response("v", &[1]));
+            reg.set_language_change(set_language, "Deutsch");
+            reg.register(use_tempdb, int_rows_response("v", &[1]));
+            reg.set_database_change(use_tempdb, "tempdb");
+        }
+        let mut client = connect_client(mars_context(addr), addr)
             .await
-            .unwrap(),
-        StatementResult::Rows
-    );
-    let mut database = client.create_request().unwrap();
-    database
-        .execute("USE tempdb".to_string(), ())
-        .await
-        .unwrap();
-    database.close_query().await.unwrap();
-    language.close_query().await.unwrap();
-    assert_eq!(client.current_database(), "tempdb");
-    assert_eq!(client.current_language(), "Deutsch");
+            .expect("MARS connect");
 
-    drop((language, database));
-    client.close_connection().await.unwrap();
-    let _ = shutdown_tx.send(());
-    let _ = server_handle.await;
+        let mut language = client.create_request().unwrap();
+        let mut database = client.create_request().unwrap();
+        for (request, sql) in [(&mut language, set_language), (&mut database, use_tempdb)] {
+            assert_eq!(
+                request.execute(sql.to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+        }
+        if language_ends_first {
+            language.close_query().await.unwrap();
+            database.close_query().await.unwrap();
+        } else {
+            database.close_query().await.unwrap();
+            language.close_query().await.unwrap();
+        }
+        let case = format!("language ends first: {language_ends_first}");
+        assert_eq!(client.current_database(), "tempdb", "{case}");
+        assert_eq!(client.current_language(), "Deutsch", "{case}");
+
+        drop((language, database));
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+    }
 }
 
 /// A change no other request overlapped is final, however its request was
@@ -8291,11 +8377,13 @@ async fn mock_mars_isolated_changes_are_final() {
     client.execute("USE A_DB".to_string(), ()).await.unwrap();
     client.close_query().await.unwrap();
     assert_eq!(client.current_database(), "A_DB");
+    assert!(client.is_environment_known());
 
     let mut request = client.create_request().unwrap();
     request.execute("USE B_DB".to_string(), ()).await.unwrap();
     request.close_query().await.unwrap();
     assert_eq!(client.current_database(), "B_DB");
+    assert!(client.is_environment_known());
 
     let mut lease = handle
         .try_acquire_session_now()
@@ -8305,12 +8393,14 @@ async fn mock_mars_isolated_changes_are_final() {
     lease.close_query().await.unwrap();
     lease.release();
     assert_eq!(client.current_database(), "C_DB");
+    assert!(client.is_environment_known());
 
     let mut lease = handle.acquire_session(false, None, None).await.unwrap();
     lease.execute("USE D_DB".to_string(), ()).await.unwrap();
     lease.close_query().await.unwrap();
     lease.release();
     assert_eq!(client.current_database(), "D_DB");
+    assert!(client.is_environment_known());
 
     // Admitted as the carrier of an armed reset.
     client.try_prepare_reset_connection(false).unwrap();
@@ -8321,8 +8411,21 @@ async fn mock_mars_isolated_changes_are_final() {
         .unwrap();
     after_reset.close_query().await.unwrap();
     assert_eq!(client.current_database(), "E_DB");
+    assert!(client.is_environment_known());
 
-    assert_eq!(sql_batches(&first_smp_details(&store).await), 5);
+    let smp = first_smp_details(&store).await;
+    assert_eq!(sql_batches(&smp), 5);
+    let batch_reset_bits: Vec<u8> = smp
+        .tds_packets
+        .iter()
+        .filter(|packet| packet.packet_type == 0x01)
+        .map(|packet| packet.status & 0x18)
+        .collect();
+    assert_eq!(
+        batch_reset_bits,
+        [0, 0, 0, 0, 0x08],
+        "USE E_DB carried the reset"
+    );
 
     drop((request, after_reset));
     client.close_connection().await.unwrap();
@@ -8887,8 +8990,9 @@ fn batch_packets(smp: &mssql_mock_tds::SmpConnectionDetails, sid: u16) -> Vec<(u
 
 #[tokio::test]
 async fn mock_mars_multi_packet_request_waits_for_send_window() {
+    const STALL: Duration = Duration::from_millis(300);
     let (addr, registry, store, shutdown_tx, server_handle) =
-        start_mars_server(SmpMockConfig::default()).await;
+        start_mars_server(stalled_first_session(STALL)).await;
     // Six packets: more than the initial window of four (MC-SMP 3.1.3.1).
     let sql = long_batch(5 * MOCK_PACKET_PAYLOAD / 2);
     registry
@@ -8899,11 +9003,14 @@ async fn mock_mars_multi_packet_request_waits_for_send_window() {
     let mut client = connect_client(mars_context(addr), addr)
         .await
         .expect("MARS connect");
+    let started = std::time::Instant::now();
     let (mut request, result) =
         tokio::time::timeout(Duration::from_secs(10), client.execute_request(sql, ()))
             .await
             .expect("the window opens as the mock ACKs")
             .unwrap();
+    // Packets 5 and 6 waited for the ACK the mock holds back.
+    assert!(started.elapsed() >= STALL, "{:?}", started.elapsed());
     assert_eq!(result, StatementResult::Rows);
     assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 7);
     request.close_query().await.unwrap();
@@ -10110,6 +10217,8 @@ async fn mock_mars_transaction_requests_wait_for_finished_responses() {
                 Vec::<u16>::new(),
                 "{op:?}, closed {closed}"
             );
+            let fins = first_smp_details(&store).await.fins_on_active_requests;
+            assert!(fins.is_empty(), "{op:?}, closed {closed}: FIN on {fins:?}");
 
             drop(request);
             client.close_connection().await.unwrap();
@@ -10149,6 +10258,8 @@ async fn mock_mars_session_lease_commit_waits_for_a_siblings_finished_response()
 
     lease.commit_transaction(None, None).await.unwrap();
     assert_eq!(tm_requests_beside_pending(&store).await, Vec::<u16>::new());
+    let fins = first_smp_details(&store).await.fins_on_active_requests;
+    assert!(fins.is_empty(), "FIN on {fins:?}");
 
     lease.release();
     drop(sibling);
@@ -10205,6 +10316,7 @@ async fn mock_mars_session_lease_transaction_outcome_stands_when_its_response_en
         .await
         .unwrap();
 
+    let started = std::time::Instant::now();
     let committed = lease
         .commit_transaction_with_options(
             None,
@@ -10216,6 +10328,9 @@ async fn mock_mars_session_lease_transaction_outcome_stands_when_its_response_en
         )
         .await;
     assert!(committed.is_ok(), "{committed:?}");
+    // The packet ending the response came 900 ms after the 400 ms DONE.
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(1200), "{elapsed:?}");
     assert!(!client.has_active_transaction());
     assert!(!client.is_connection_dead());
 
@@ -10233,9 +10348,18 @@ async fn mock_mars_session_lease_transaction_outcome_stands_when_its_response_en
 #[tokio::test]
 async fn mock_mars_begin_failing_after_it_began_a_transaction_reports_it() {
     for leased in [false, true] {
-        for began in [false, true] {
+        for (began, beside_active) in [(false, false), (true, false), (false, true)] {
             let (addr, registry, _store, shutdown_tx, server_handle) =
                 start_mars_server(SmpMockConfig::default()).await;
+            let mut client = connect_client(mars_context(addr), addr)
+                .await
+                .expect("MARS connect");
+            if beside_active {
+                client
+                    .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+                    .await
+                    .unwrap();
+            }
             registry.lock().await.register(
                 if began {
                     mssql_mock_tds::TM_BEGIN_COMPLETION_DELAY_KEY
@@ -10244,9 +10368,6 @@ async fn mock_mars_begin_failing_after_it_began_a_transaction_reports_it() {
                 },
                 QueryResponse::select_one().with_delay(Duration::from_secs(3)),
             );
-            let mut client = connect_client(mars_context(addr), addr)
-                .await
-                .expect("MARS connect");
             let options = ExecuteOptions {
                 timeout: Some(1),
                 ..Default::default()
@@ -10274,13 +10395,17 @@ async fn mock_mars_begin_failing_after_it_began_a_transaction_reports_it() {
                     .await;
                 (result, client.last_transaction_request_began())
             };
-            let case = format!("leased {leased}, began {began}");
+            let case = format!("leased {leased}, began {began}, beside_active {beside_active}");
             assert!(
                 matches!(result, Err(Error::TimeoutError(_))),
                 "{case}: {result:?}"
             );
             assert_eq!(reported, began, "{case}");
-            assert_eq!(client.has_active_transaction(), began, "{case}");
+            assert_eq!(
+                client.has_active_transaction(),
+                began || beside_active,
+                "{case}"
+            );
             assert!(!client.is_connection_dead(), "{case}");
 
             let _ = client.close_connection().await;
@@ -10493,6 +10618,8 @@ async fn mock_mars_internal_bulk_transaction_waits_for_a_finished_siblings_tail(
         .await
         .unwrap();
     assert_eq!(tm_requests_beside_pending(&store).await, Vec::<u16>::new());
+    let fins = first_smp_details(&store).await.fins_on_active_requests;
+    assert!(fins.is_empty(), "FIN on {fins:?}");
 
     drop((open, bulk));
     client.close_connection().await.unwrap();
@@ -10526,6 +10653,8 @@ async fn mock_mars_primary_internal_bulk_transaction_waits_for_its_own_tail() {
         .await
         .unwrap();
     assert_eq!(tm_requests_beside_pending(&store).await, Vec::<u16>::new());
+    let fins = first_smp_details(&store).await.fins_on_active_requests;
+    assert!(fins.is_empty(), "FIN on {fins:?}");
 
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
