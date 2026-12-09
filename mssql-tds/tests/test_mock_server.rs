@@ -1466,6 +1466,120 @@ mod mock_server_tests {
         Ok(())
     }
 
+    /// `begin_transaction_if_none` sends a `BEGIN` only when no transaction is
+    /// active.
+    #[tokio::test]
+    async fn test_begin_transaction_if_none_begins_only_without_a_transaction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use mssql_mock_tds::protocol::TM_BEGIN_XACT;
+        use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+
+        let server = MockTdsServer::new("127.0.0.1:0").await?;
+        let server_addr = server.local_addr();
+        let store = server.connection_store();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_handle =
+            tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+        let datasource = format!("tcp:{},{}", server_addr.ip(), server_addr.port());
+        let mut context = ClientContext::default();
+        context.user_name = "sa".to_string();
+        context.password = generate_test_password();
+        context.database = "master".to_string();
+        context.encryption_options = EncryptionOptions {
+            mode: EncryptionSetting::PreferOff,
+            trust_server_certificate: true,
+            host_name_in_cert: None,
+            server_certificate: None,
+        };
+        let mut client = TdsConnectionProvider {}
+            .create_client(context, &datasource, None)
+            .await?;
+
+        assert!(
+            client
+                .begin_transaction_if_none(TransactionIsolationLevel::ReadCommitted, None, ())
+                .await?
+        );
+        assert!(
+            !client
+                .begin_transaction_if_none(TransactionIsolationLevel::ReadCommitted, None, ())
+                .await?
+        );
+        assert!(client.has_active_transaction());
+        client.commit_transaction(None, None).await?;
+        let begins = store
+            .lock()
+            .await
+            .all()
+            .values()
+            .flat_map(|info| info.transaction_manager_requests.iter())
+            .filter(|(kind, _)| *kind == TM_BEGIN_XACT)
+            .count();
+        assert_eq!(begins, 1);
+
+        drop(client);
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
+        Ok(())
+    }
+
+    /// A request carrying RESETCONNECTION on a plain (non-MARS) connection is
+    /// acknowledged (MS-TDS 2.2.3.1.2), so pooled reuse can be tested against the
+    /// mock; `omit_reset_connection_ack` drops the acknowledgement, which the
+    /// client verifies and fails.
+    #[tokio::test]
+    async fn test_plain_reset_connection_is_acknowledged_unless_omitted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for omit in [false, true] {
+            let server = MockTdsServer::new("127.0.0.1:0").await?.with_smp_config(
+                mssql_mock_tds::SmpMockConfig {
+                    omit_reset_connection_ack: omit,
+                    ..Default::default()
+                },
+            );
+            let server_addr = server.local_addr();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let server_handle =
+                tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+            let datasource = format!("tcp:{},{}", server_addr.ip(), server_addr.port());
+            let mut context = ClientContext::default();
+            context.user_name = "sa".to_string();
+            context.password = generate_test_password();
+            context.database = "master".to_string();
+            context.encryption_options = EncryptionOptions {
+                mode: EncryptionSetting::PreferOff,
+                trust_server_certificate: true,
+                host_name_in_cert: None,
+                server_certificate: None,
+            };
+            let mut client = TdsConnectionProvider {}
+                .create_client(context, &datasource, None)
+                .await?;
+
+            client.prepare_reset_connection(false);
+            let carried = client.execute("SELECT 1".to_string(), ()).await;
+            if omit {
+                assert!(
+                    matches!(
+                        carried,
+                        Err(mssql_tds::error::Error::ConnectionResetNotAcknowledged)
+                    ),
+                    "{carried:?}"
+                );
+                assert!(client.is_connection_dead());
+            } else {
+                carried?;
+                client.close_query().await?;
+                assert!(!client.reset_pending());
+            }
+
+            drop(client);
+            let _ = shutdown_tx.send(());
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_transaction_completion_zero_and_none_wait_for_delayed_response()
     -> Result<(), Box<dyn std::error::Error>> {

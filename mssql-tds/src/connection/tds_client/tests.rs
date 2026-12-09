@@ -15,6 +15,8 @@ include!("tests/response_drain.rs");
 include!("tests/streamed_write.rs");
 include!("tests/streamed_execution.rs");
 
+#[path = "tests/mars_always_encrypted.rs"]
+mod mars_always_encrypted;
 #[path = "tests/mars_transaction_stamp.rs"]
 mod mars_transaction_stamp;
 #[path = "tests/request_text.rs"]

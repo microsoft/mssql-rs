@@ -8868,11 +8868,718 @@ async fn mock_mars_reset_connection_gates_sibling_until_ack() {
     let _ = server_handle.await;
 }
 
+/// The mock negotiates 4096-byte packets (README): 4088 payload bytes each.
+const MOCK_PACKET_PAYLOAD: usize = 4096 - 8;
+
+fn long_batch(chars: usize) -> String {
+    let prefix = "SELECT 7 --";
+    format!("{prefix}{}", "x".repeat(chars - prefix.len()))
+}
+
+/// `(status, length)` of the SQL batch packets the mock received on `sid`.
+fn batch_packets(smp: &mssql_mock_tds::SmpConnectionDetails, sid: u16) -> Vec<(u8, u16)> {
+    smp.tds_packets
+        .iter()
+        .filter(|packet| packet.sid == sid && packet.packet_type == 0x01)
+        .map(|packet| (packet.status, packet.length))
+        .collect()
+}
+
+#[tokio::test]
+async fn mock_mars_multi_packet_request_waits_for_send_window() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    // Six packets: more than the initial window of four (MC-SMP 3.1.3.1).
+    let sql = long_batch(5 * MOCK_PACKET_PAYLOAD / 2);
+    registry
+        .lock()
+        .await
+        .register(sql.clone(), int_rows_response("v", &[7]));
+
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let (mut request, result) =
+        tokio::time::timeout(Duration::from_secs(10), client.execute_request(sql, ()))
+            .await
+            .expect("the window opens as the mock ACKs")
+            .unwrap();
+    assert_eq!(result, StatementResult::Rows);
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 7);
+    request.close_query().await.unwrap();
+
+    let smp = first_smp_details(&store).await;
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    let sid = smp.opened_sids[0];
+    let statuses: Vec<u8> = batch_packets(&smp, sid).iter().map(|p| p.0).collect();
+    assert_eq!(statuses, vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x01]);
+
+    drop(request);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_request_ending_on_packet_boundary_sends_empty_eom() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    // The ALL_HEADERS size is the client's choice; learn it from a probe.
+    let probe = "SELECT 1";
+    let (mut request, _) = client.execute_request(probe.to_string(), ()).await.unwrap();
+    request.close_query().await.unwrap();
+    let smp = first_smp_details(&store).await;
+    let (_, probe_length) = *batch_packets(&smp, smp.opened_sids[0]).last().unwrap();
+    let all_headers = usize::from(probe_length) - 8 - 2 * probe.len();
+
+    // Five exactly full packets, then the EOM packet with no payload (issue #73).
+    let sql = long_batch((5 * MOCK_PACKET_PAYLOAD - all_headers) / 2);
+    assert_eq!((all_headers + 2 * sql.len()) % MOCK_PACKET_PAYLOAD, 0);
+    registry
+        .lock()
+        .await
+        .register(sql.clone(), int_rows_response("v", &[8]));
+    let result = tokio::time::timeout(Duration::from_secs(10), request.execute(sql, ()))
+        .await
+        .expect("the mock answers only after the EOM packet")
+        .unwrap();
+    assert_eq!(result, StatementResult::Rows);
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 8);
+    request.close_query().await.unwrap();
+
+    let smp = first_smp_details(&store).await;
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    let packets = batch_packets(&smp, smp.opened_sids[0]);
+    assert_eq!(
+        packets[1..],
+        [
+            (0x00, 4096),
+            (0x00, 4096),
+            (0x00, 4096),
+            (0x00, 4096),
+            (0x00, 4096),
+            (0x01, 8)
+        ]
+    );
+
+    drop(request);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// No ACKs on the first session until `release` after its first DATA frame.
+fn stalled_first_session(release: Duration) -> SmpMockConfig {
+    SmpMockConfig {
+        stall_ack_on_sid: Some(0),
+        stall_ack_release_after: Some(release),
+        ..Default::default()
+    }
+}
+
 fn timeout_after(seconds: u32) -> ExecuteOptions<'static> {
     ExecuteOptions {
         timeout: Some(seconds),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn mock_mars_request_timed_out_on_stalled_window_is_withdrawn() {
+    // Only the initial window of four packets goes out before the request
+    // times out waiting for credit. An `[MC-SMP]` frame is never torn, so the
+    // request is withdrawn with EOM | IGNORE once credit returns, and its
+    // session stays in use.
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(stalled_first_session(Duration::from_secs(2))).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 9", int_rows_response("v", &[9]));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    let mut request = client.create_request().unwrap();
+    let started = std::time::Instant::now();
+    let err = request
+        .execute(long_batch(5 * MOCK_PACKET_PAYLOAD / 2), timeout_after(1))
+        .await
+        .expect_err("a stalled window must time out");
+    assert!(matches!(err, Error::TimeoutError(_)), "{err:?}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    assert_eq!(
+        request.execute("SELECT 9".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 9);
+    request.close_query().await.unwrap();
+
+    let smp = first_smp_details(&store).await;
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    assert_eq!(smp.opened_sids, vec![0]);
+    let statuses: Vec<u8> = batch_packets(&smp, 0).iter().map(|p| p.0).collect();
+    assert_eq!(statuses, vec![0x00, 0x00, 0x00, 0x00, 0x03, 0x01]);
+
+    drop(request);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_withdrawn_reset_carrier_rearms_the_reset() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(stalled_first_session(Duration::from_secs(2))).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 9", int_rows_response("v", &[9]));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client.try_prepare_reset_connection(false).unwrap();
+
+    let mut carrier = client.create_request().unwrap();
+    let err = carrier
+        .execute(long_batch(5 * MOCK_PACKET_PAYLOAD / 2), timeout_after(1))
+        .await
+        .expect_err("a stalled window must time out");
+    assert!(matches!(err, Error::TimeoutError(_)), "{err:?}");
+    // The server discarded the ignored message with the reset bit in it.
+    assert!(client.reset_pending());
+
+    assert_eq!(
+        carrier.execute("SELECT 9".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&carrier.next_row().await.unwrap().unwrap()), 9);
+    carrier.close_query().await.unwrap();
+    assert!(!client.reset_pending());
+
+    let smp = first_smp_details(&store).await;
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    let statuses: Vec<u8> = batch_packets(&smp, 0).iter().map(|p| p.0).collect();
+    assert_eq!(statuses, vec![0x08, 0x00, 0x00, 0x00, 0x03, 0x09]);
+
+    drop(carrier);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A request dropped partway through sending its message: the server holds part
+/// of it, so the session is not closed (that leaves the server session in the
+/// kill state) and no ATTENTION may follow (MS-TDS 2.2.1.7). A packet with
+/// IGNORE and EOM and no payload withdraws the message once send credit
+/// returns. The reset bit it carried is handed back only after the server's
+/// DONE_ERROR shows the message was discarded, so the next request carries the
+/// reset on the same session.
+#[tokio::test]
+async fn mock_mars_request_dropped_mid_send_is_withdrawn() {
+    // ACKs on the first session resume 2 s after its first frame: the
+    // carrier's first four packets go out and its future is dropped waiting
+    // for credit for the fifth.
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(stalled_first_session(Duration::from_secs(2))).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 9", int_rows_response("v", &[9]));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client.try_prepare_reset_connection(false).unwrap();
+
+    let mut carrier = client.create_request().unwrap();
+    let interrupted = tokio::time::timeout(
+        Duration::from_millis(500),
+        carrier.execute(long_batch(5 * MOCK_PACKET_PAYLOAD / 2), ()),
+    )
+    .await;
+    assert!(interrupted.is_err(), "the fifth packet has no credit");
+    drop(carrier);
+    assert!(!client.is_connection_dead());
+
+    // Admitted only once the reset is handed back, after the DONE_ERROR: by
+    // then the withdrawn session is cached again and carries the reset.
+    let (mut fresh, res) = client
+        .execute_request("SELECT 9".to_string(), ())
+        .await
+        .unwrap();
+    assert_eq!(res, StatementResult::Rows);
+    assert_eq!(expect_int(&fresh.next_row().await.unwrap().unwrap()), 9);
+    fresh.close_query().await.unwrap();
+    assert!(!client.reset_pending());
+    assert_eq!(client.mars_unparsed_settlements().unwrap().withdrawals, 1);
+
+    let smp = first_smp_details(&store).await;
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    assert!(smp.fin_sids.is_empty(), "{smp:?}");
+    assert!(
+        smp.tds_packets.iter().all(|p| p.packet_type != 0x06),
+        "{smp:?}"
+    );
+    assert_eq!(smp.opened_sids, vec![0]);
+    let packets = batch_packets(&smp, 0);
+    let statuses: Vec<u8> = packets.iter().map(|p| p.0).collect();
+    assert_eq!(statuses, vec![0x08, 0x00, 0x00, 0x00, 0x03, 0x09]);
+    assert_eq!(packets[4].1, 8, "the withdrawal carries no payload");
+
+    drop(fresh);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mock_mars_request_blocked_before_its_first_packet_sends_nothing() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(stalled_first_session(Duration::from_secs(2))).await;
+    // Four packets: the whole initial window (MC-SMP 3.1.3.1), none returned.
+    let fill = long_batch(7 * MOCK_PACKET_PAYLOAD / 4);
+    {
+        let mut reg = registry.lock().await;
+        reg.register(fill.clone(), int_rows_response("v", &[1]));
+        reg.register("SELECT 9", int_rows_response("v", &[9]));
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+
+    let mut request = client.create_request().unwrap();
+    assert_eq!(
+        request.execute(fill, ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 1);
+    request.close_query().await.unwrap();
+    drop(request);
+
+    client.try_prepare_reset_connection(false).unwrap();
+    // The arm revokes earlier handles; this one carries the reset.
+    let mut request = client.create_request().unwrap();
+    let err = request
+        .execute("SELECT 9".to_string(), timeout_after(1))
+        .await
+        .expect_err("no credit is left for the first packet");
+    assert!(matches!(err, Error::TimeoutError(_)), "{err:?}");
+    assert!(client.reset_pending());
+
+    assert_eq!(
+        request.execute("SELECT 9".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 9);
+    request.close_query().await.unwrap();
+    assert!(!client.reset_pending());
+
+    let smp = first_smp_details(&store).await;
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    assert_eq!(smp.opened_sids, vec![0]);
+    let statuses: Vec<u8> = batch_packets(&smp, 0).iter().map(|p| p.0).collect();
+    assert_eq!(statuses, vec![0x00, 0x00, 0x00, 0x01, 0x09]);
+
+    drop(request);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// 20,000 bytes in three uneven PLP chunks: the value spans several 4096-byte
+/// TDS packets and its chunk headers fall at arbitrary packet offsets.
+fn plp_bytes() -> Vec<u8> {
+    (0..20_000u32).map(|i| (i % 251) as u8).collect()
+}
+
+fn plp_response() -> QueryResponse {
+    let bytes = plp_bytes();
+    let text: Vec<u16> = "plp text ".repeat(900).encode_utf16().collect();
+    QueryResponse::new(
+        vec![
+            ColumnDefinition::new("b", SqlDataType::VarBinaryMax),
+            ColumnDefinition::new("t", SqlDataType::NVarCharMax),
+        ],
+        vec![Row::new(vec![
+            ColumnValue::VarBinaryMax(vec![
+                bytes[..7_000].to_vec(),
+                bytes[7_000..15_001].to_vec(),
+                bytes[15_001..].to_vec(),
+            ]),
+            ColumnValue::NVarCharMax(vec![text[..4_001].to_vec(), text[4_001..].to_vec()]),
+        ])],
+    )
+}
+
+async fn read_all_rows(client: &mut TdsClient, sql: &str) -> Vec<Vec<ColumnValues>> {
+    let result = client.execute(sql.to_string(), ()).await.unwrap();
+    assert_eq!(result, StatementResult::Rows);
+    let mut rows = Vec::new();
+    while let Some(row) = client.next_row().await.unwrap() {
+        rows.push(row);
+    }
+    client.close_query().await.unwrap();
+    rows
+}
+
+#[tokio::test]
+async fn mock_mars_reads_match_registered_data_across_frame_layouts() {
+    let ints: Vec<i32> = (1..=400).collect();
+    // Direct TDS, then SMP with one packet per frame, several packets per frame
+    // (frames end mid-packet), and packets split across many frames.
+    for (mars, split) in [
+        (false, None),
+        (true, None),
+        (true, Some(10_000)),
+        (true, Some(1_000)),
+    ] {
+        let cfg = SmpMockConfig {
+            split_smp_data_chunk_size: split,
+            ..Default::default()
+        };
+        let (addr, registry, store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+        {
+            let mut reg = registry.lock().await;
+            reg.register("SELECT INTS", int_rows_response("n", &ints));
+            reg.register("SELECT PLP", plp_response());
+        }
+        let mut ctx = mars_context(addr);
+        ctx.mars_enabled = mars;
+        let mut client = connect_client(ctx, addr).await.expect("connect");
+        assert_eq!(client.is_mars_enabled(), mars);
+
+        let got: Vec<i32> = read_all_rows(&mut client, "SELECT INTS")
+            .await
+            .iter()
+            .map(|row| expect_int(row))
+            .collect();
+        assert_eq!(got, ints, "mars={mars} split={split:?}");
+
+        let rows = read_all_rows(&mut client, "SELECT PLP").await;
+        assert_eq!(rows.len(), 1);
+        match &rows[0][..] {
+            [ColumnValues::Bytes(bytes), ColumnValues::String(text)] => {
+                assert!(*bytes == plp_bytes(), "mars={mars} split={split:?}");
+                assert_eq!(text.to_utf8_string(), "plp text ".repeat(900));
+            }
+            other => panic!("mars={mars} split={split:?}: {other:?}"),
+        }
+
+        if mars {
+            let smp = first_smp_details(&store).await;
+            assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+        }
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+    }
+}
+
+#[tokio::test]
+async fn mock_mars_requests_carry_shared_transaction_descriptor() {
+    let (addr, _registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut request = client.create_request().unwrap();
+
+    // MS-TDS 2.2.5.3.2: every request names the transaction it runs in.
+    let descriptors = |smp: &mssql_mock_tds::SmpConnectionDetails| -> Vec<(u8, u64)> {
+        smp.tds_packets
+            .iter()
+            .filter_map(|p| p.transaction_descriptor.map(|(d, _)| (p.packet_type, d)))
+            .collect()
+    };
+    request.execute("SELECT 1".to_string(), ()).await.unwrap();
+    request.close_query().await.unwrap();
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    request.execute("SELECT 1".to_string(), ()).await.unwrap();
+    request.close_query().await.unwrap();
+    request
+        .execute_sp_executesql("SELECT 1".to_string(), Vec::new(), ())
+        .await
+        .unwrap();
+    request.close_query().await.unwrap();
+    client.commit_transaction_shared(None, ()).await.unwrap();
+    request.execute("SELECT 1".to_string(), ()).await.unwrap();
+    request.close_query().await.unwrap();
+
+    let smp = first_smp_details(&store).await;
+    let seen = descriptors(&smp);
+    // Batch, BEGIN, batch, RPC, COMMIT, batch.
+    let types: Vec<u8> = seen.iter().map(|(t, _)| *t).collect();
+    assert_eq!(types, vec![0x01, 0x0E, 0x01, 0x03, 0x0E, 0x01]);
+    let transaction = seen[2].1;
+    assert_ne!(transaction, 0);
+    assert_eq!(seen[0].1, 0, "autocommit before BEGIN");
+    assert_eq!(seen[1].1, 0, "BEGIN runs outside a transaction");
+    assert_eq!(seen[3].1, transaction, "RPC inside the transaction");
+    assert_eq!(seen[4].1, transaction, "COMMIT names the transaction");
+    assert_eq!(seen[5].1, 0, "autocommit after COMMIT");
+
+    drop(request);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+struct BulkIntRow {
+    value: i32,
+    /// Notified when the row is reached, then waited on before writing it.
+    gate: Option<(
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    )>,
+}
+
+#[async_trait::async_trait]
+impl mssql_tds::connection::bulk_copy::BulkLoadRow for BulkIntRow {
+    async fn write_to_packet(
+        &self,
+        writer: &mut mssql_tds::message::bulk_load::StreamingBulkLoadWriter<'_>,
+        column_index: &mut usize,
+    ) -> mssql_tds::core::TdsResult<()> {
+        if let Some((reached, release)) = &self.gate {
+            reached.notify_one();
+            release.notified().await;
+        }
+        writer
+            .write_column_value(*column_index, &ColumnValues::Int(self.value))
+            .await?;
+        *column_index += 1;
+        Ok(())
+    }
+}
+
+fn bulk_int_destination() -> Vec<mssql_tds::datatypes::bulk_copy_metadata::BulkCopyColumnMetadata> {
+    use mssql_tds::datatypes::bulk_copy_metadata::{BulkCopyColumnMetadata, SqlDbType};
+    vec![BulkCopyColumnMetadata::new(
+        "id",
+        SqlDbType::Int,
+        SqlDbType::Int.to_tds_type(),
+    )]
+}
+
+/// A transaction begun on one MARS session is shared by all, so a bulk copy's
+/// internal transaction needs the connection to itself: with another request
+/// active it is refused before anything is sent.
+#[tokio::test]
+async fn mock_mars_internal_bulk_transaction_requires_exclusive_use() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 1", int_rows_response("v", &[1, 2]));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut open = client.create_request().unwrap();
+    open.execute("SELECT 1".to_string(), ()).await.unwrap();
+    let mut bulk = client.create_request().unwrap();
+
+    let error = bulk
+        .bulk_copy("dbo.t")
+        .await
+        .unwrap()
+        .use_internal_transaction(true)
+        .with_destination_metadata_for_test(bulk_int_destination())
+        .write_to_server_zerocopy([BulkIntRow {
+            value: 1,
+            gate: None,
+        }])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::UsageError(message) if message.contains("exclusive use")),
+        "{error:?}"
+    );
+    let smp = first_smp_details(&store).await;
+    assert!(
+        smp.tds_packets.iter().all(|p| p.packet_type != 0x0E),
+        "no BEGIN was sent: {:?}",
+        smp.tds_packets
+    );
+
+    open.close_query().await.unwrap();
+    bulk.bulk_copy("dbo.t")
+        .await
+        .unwrap()
+        .use_internal_transaction(true)
+        .with_destination_metadata_for_test(bulk_int_destination())
+        .write_to_server_zerocopy([BulkIntRow {
+            value: 1,
+            gate: None,
+        }])
+        .await
+        .unwrap();
+
+    let seen = stamped_descriptors(&first_smp_details(&store).await);
+    let types: Vec<u8> = seen.iter().map(|(t, _)| *t).collect();
+    assert_eq!(
+        types,
+        [0x01, 0x0E, 0x01, 0x0E],
+        "SELECT, BEGIN, INSERT BULK, COMMIT"
+    );
+    assert_ne!(seen[2].1, 0, "INSERT BULK runs in the internal transaction");
+    assert_eq!(seen[3].1, seen[2].1);
+
+    drop((open, bulk));
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// Looks up the destination while another session begins a transaction.
+struct BeginsTransactionDuringLookup;
+
+#[async_trait::async_trait]
+impl mssql_tds::test_client_support::MetadataRetriever for BeginsTransactionDuringLookup {
+    async fn retrieve_metadata(
+        &mut self,
+        client: &mut mssql_tds::connection::tds_client::TdsClient,
+        _table_name: &str,
+        _timeout_sec: u32,
+    ) -> mssql_tds::core::TdsResult<
+        Vec<mssql_tds::datatypes::bulk_copy_metadata::BulkCopyColumnMetadata>,
+    > {
+        client
+            .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+            .await?;
+        Ok(bulk_int_destination())
+    }
+}
+
+/// A transaction another session begins after the bulk copy's up-front check,
+/// while it looks up the destination, still refuses the internal transaction
+/// rather than sending a second BEGIN.
+#[tokio::test]
+async fn mock_mars_internal_bulk_transaction_rejects_a_transaction_begun_during_the_lookup() {
+    let (addr, _registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut bulk = client.create_request().unwrap();
+    let session = bulk.acquire_session_mut(true, None, None).await.unwrap();
+
+    let error = mssql_tds::connection::bulk_copy::BulkCopy::with_retriever(
+        session,
+        "dbo.t",
+        Box::new(BeginsTransactionDuringLookup),
+    )
+    .use_internal_transaction(true)
+    .write_to_server_zerocopy([BulkIntRow {
+        value: 1,
+        gate: None,
+    }])
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, Error::UsageError(message) if message.contains("active transaction")),
+        "{error:?}"
+    );
+
+    let seen = stamped_descriptors(&first_smp_details(&store).await);
+    let types: Vec<u8> = seen.iter().map(|(t, _)| *t).collect();
+    assert_eq!(types, [0x0E], "only the other session's BEGIN was sent");
+
+    // A claim left behind would refuse this with "internal transaction is open".
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        client.commit_transaction_shared(None, ()),
+    )
+    .await
+    .expect("COMMIT did not settle")
+    .expect("the refused bulk copy released its claim");
+
+    drop(bulk);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// While a bulk copy's internal transaction is open, requests from other
+/// sessions are refused rather than run inside a transaction the bulk copy
+/// commits or rolls back on its own.
+#[tokio::test]
+async fn mock_mars_internal_bulk_transaction_refuses_other_sessions() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 1", int_rows_response("v", &[1, 2]));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut bulk = client.create_request().unwrap();
+    let mut sibling = client.create_request().unwrap();
+
+    let copy = async {
+        bulk.bulk_copy("dbo.t")
+            .await?
+            .use_internal_transaction(true)
+            .with_destination_metadata_for_test(bulk_int_destination())
+            .write_to_server_zerocopy([BulkIntRow {
+                value: 1,
+                gate: Some((Arc::clone(&reached), Arc::clone(&release))),
+            }])
+            .await
+    };
+    let others = async {
+        reached.notified().await;
+        let statement = sibling.execute("SELECT 1".to_string(), ()).await;
+        // Unrefused, the COMMIT would wait on the bulk copy's stamp, which the gate holds.
+        let commit = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.commit_transaction_shared(None, ()),
+        )
+        .await;
+        release.notify_one();
+        (statement, commit)
+    };
+    let (copied, (statement, commit)) = tokio::join!(copy, others);
+    copied.unwrap();
+    assert!(
+        matches!(&statement, Err(Error::UsageError(message))
+            if message.contains("internal transaction is open")),
+        "{statement:?}"
+    );
+    assert!(
+        matches!(&commit, Ok(Err(Error::UsageError(message)))
+            if message.contains("internal transaction is open")),
+        "COMMIT: {commit:?}"
+    );
+
+    sibling.execute("SELECT 1".to_string(), ()).await.unwrap();
+    sibling.close_query().await.unwrap();
+    let seen = stamped_descriptors(&first_smp_details(&store).await);
+    let types: Vec<u8> = seen.iter().map(|(t, _)| *t).collect();
+    assert_eq!(
+        types,
+        [0x0E, 0x01, 0x0E, 0x01],
+        "BEGIN, INSERT BULK, COMMIT, then the sibling's SELECT"
+    );
+    assert_eq!(seen[3].1, 0, "the sibling ran after the commit");
+
+    drop((bulk, sibling));
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
 }
 
 /// `(packet type, transaction descriptor)` of every request's `ALL_HEADERS`, in order.
@@ -8881,6 +9588,442 @@ fn stamped_descriptors(smp: &mssql_mock_tds::SmpConnectionDetails) -> Vec<(u8, u
         .iter()
         .filter_map(|p| p.transaction_descriptor.map(|(d, _)| (p.packet_type, d)))
         .collect()
+}
+
+/// A leased session client outlives transaction changes made on other
+/// sessions, so each request family stamps the transaction current when it is
+/// sent (`MS-TDS 2.2.5.3.2`), not the one the client was created with.
+#[tokio::test]
+async fn mock_mars_leased_requests_carry_the_current_transaction() {
+    use mssql_tds::connection::cursor_ops::CursorClient;
+    use mssql_tds::connection::tds_client::StreamedParamStatus;
+    use mssql_tds::message::parameters::rpc_parameters::{
+        RpcParameter, StatusFlags, StreamedSqlType,
+    };
+
+    let (addr, _registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let handle = client.mars_handle().unwrap();
+    let mut leases = Vec::new();
+    for _ in 0..7 {
+        leases.push(handle.acquire_session(false, None, None).await.unwrap());
+    }
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    // The mock answers several of these with a bare DONE; only what was sent matters.
+    let within = Duration::from_secs(5);
+
+    let mut batch = leases.pop().unwrap();
+    batch.execute("SELECT 1".to_string(), ()).await.unwrap();
+    batch.close_query().await.unwrap();
+
+    let mut unprepare = leases.pop().unwrap();
+    let id = unprepare.register_prepared_handle_for_test(7);
+    unprepare.unprepare(id, ()).await.unwrap();
+
+    let mut prepared_batch = leases.pop().unwrap();
+    let id = prepared_batch.register_prepared_handle_for_test(8);
+    let rows = [Ok((0, Vec::new()))];
+    let _ = tokio::time::timeout(
+        within,
+        prepared_batch.execute_sp_execute_batch_for_test(id, rows),
+    )
+    .await
+    .expect("sp_execute batch did not settle");
+
+    let mut streamed = leases.pop().unwrap();
+    let value = RpcParameter::data_at_exec(
+        Some("@v".to_string()),
+        StatusFlags::NONE,
+        StreamedSqlType::VarBinaryMax,
+    );
+    let status = streamed
+        .begin_sp_executesql("SELECT @v".to_string(), vec![value], ())
+        .await
+        .unwrap();
+    assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+    streamed.write_streamed_chunk(&[1, 2, 3]).await.unwrap();
+    let _ = tokio::time::timeout(within, streamed.end_streamed_param())
+        .await
+        .expect("streamed sp_executesql did not settle");
+
+    let mut cursor = leases.pop().unwrap();
+    cursor.cursor_close(-1, None, None).await.unwrap();
+
+    let mut dtc = leases.pop().unwrap();
+    let _ = tokio::time::timeout(within, dtc.get_dtc_address())
+        .await
+        .expect("GetDtcAddress did not settle");
+
+    let mut save = leases.pop().unwrap();
+    save.save_transaction("sp1".to_string()).await.unwrap();
+
+    let seen = stamped_descriptors(&first_smp_details(&store).await);
+    let types: Vec<u8> = seen.iter().map(|(t, _)| *t).collect();
+    // BEGIN, batch, sp_unprepare, sp_execute batch, streamed RPC, sp_cursorclose,
+    // GetDtcAddress and SAVE.
+    assert_eq!(types, [0x0E, 0x01, 0x03, 0x03, 0x03, 0x03, 0x0E, 0x0E]);
+    assert_eq!(seen[0].1, 0, "BEGIN runs outside a transaction");
+    let transaction = seen[1].1;
+    assert_ne!(transaction, 0);
+    let stale: Vec<usize> = (1..seen.len())
+        .filter(|&index| seen[index].1 != transaction)
+        .collect();
+    assert!(stale.is_empty(), "stale descriptors on requests {stale:?}");
+
+    drop((
+        batch,
+        unprepare,
+        prepared_batch,
+        streamed,
+        cursor,
+        dtc,
+        save,
+    ));
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A streamed request keeps its transaction stamp until its end-of-message is
+/// sent, so a transaction manager request on another session cannot end the
+/// transaction it names while it is parked between chunks.
+#[tokio::test]
+async fn mock_mars_commit_waits_for_a_parked_streamed_request() {
+    use mssql_tds::connection::tds_client::StreamedParamStatus;
+    use mssql_tds::message::parameters::rpc_parameters::{
+        RpcParameter, StatusFlags, StreamedSqlType,
+    };
+
+    let (addr, _registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    let mut request = client.create_request().unwrap();
+    let value = RpcParameter::data_at_exec(
+        Some("@v".to_string()),
+        StatusFlags::NONE,
+        StreamedSqlType::VarBinaryMax,
+    );
+    let status = request
+        .begin_sp_executesql("SELECT @v".to_string(), vec![value], ())
+        .await
+        .unwrap();
+    assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+
+    {
+        let commit = client.commit_transaction_shared(None, ());
+        tokio::pin!(commit);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut commit)
+                .await
+                .is_err(),
+            "COMMIT must wait for the parked request's end-of-message"
+        );
+        request.write_streamed_chunk(&[1, 2, 3]).await.unwrap();
+        request.end_streamed_param().await.unwrap();
+        commit.await.unwrap();
+    }
+
+    let smp = first_smp_details(&store).await;
+    let seen = stamped_descriptors(&smp);
+    let types: Vec<u8> = seen.iter().map(|(t, _)| *t).collect();
+    assert_eq!(types, [0x0E, 0x03, 0x0E], "BEGIN, streamed RPC, COMMIT");
+    assert_ne!(seen[1].1, 0);
+    assert_eq!(seen[2].1, seen[1].1, "COMMIT names the RPC's transaction");
+    let rpc_eom = smp
+        .tds_packets
+        .iter()
+        .position(|p| p.packet_type == 0x03 && p.status & 0x01 != 0)
+        .expect("RPC end-of-message");
+    let commit_at = smp
+        .tds_packets
+        .iter()
+        .rposition(|p| p.packet_type == 0x0E)
+        .unwrap();
+    assert!(rpc_eom < commit_at, "{:?}", smp.tds_packets);
+
+    drop(request);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A bulk copy in the connection's transaction keeps it stamped until its rows'
+/// end-of-message is sent, so a COMMIT from another session cannot end the
+/// transaction between INSERT BULK and the rows it announced.
+#[tokio::test]
+async fn mock_mars_commit_waits_for_a_bulk_copy_to_send_its_rows() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let (addr, _registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut bulk = client.create_request().unwrap();
+
+    let copy = async {
+        bulk.bulk_copy("dbo.t")
+            .await?
+            .with_destination_metadata_for_test(bulk_int_destination())
+            .write_to_server_zerocopy([BulkIntRow {
+                value: 1,
+                gate: Some((Arc::clone(&reached), Arc::clone(&release))),
+            }])
+            .await
+    };
+    let commit = async {
+        reached.notified().await;
+        let commit = client.commit_transaction_shared(None, ());
+        tokio::pin!(commit);
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut commit)
+            .await
+            .is_ok();
+        release.notify_one();
+        (early, commit.await)
+    };
+    let (copied, (early, committed)) = tokio::join!(copy, commit);
+    copied.unwrap();
+    assert!(!early, "COMMIT must wait for the bulk copy's rows");
+    committed.unwrap();
+
+    let smp = first_smp_details(&store).await;
+    let seen = stamped_descriptors(&smp);
+    let types: Vec<u8> = seen.iter().map(|(t, _)| *t).collect();
+    assert_eq!(types, [0x0E, 0x01, 0x0E], "BEGIN, INSERT BULK, COMMIT");
+    assert_ne!(seen[1].1, 0);
+    assert_eq!(
+        seen[2].1, seen[1].1,
+        "COMMIT names the bulk copy's transaction"
+    );
+    let rows_eom = smp
+        .tds_packets
+        .iter()
+        .position(|p| p.packet_type == 0x07 && p.status & 0x01 != 0)
+        .expect("bulk load end-of-message");
+    let commit_at = smp
+        .tds_packets
+        .iter()
+        .rposition(|p| p.packet_type == 0x0E)
+        .unwrap();
+    assert!(rows_eom < commit_at, "{:?}", smp.tds_packets);
+
+    drop(bulk);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A bulk copy whose timeout started early stamps its batch within that
+/// operation's deadline: its wait behind another session's transaction request
+/// ends there, not after a fresh per-batch budget.
+#[tokio::test]
+async fn mock_mars_bulk_copy_waits_for_a_transaction_request_only_until_its_deadline() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry.lock().await.register(
+        mssql_mock_tds::TM_BEGIN_DELAY_KEY,
+        QueryResponse::select_one().with_delay(Duration::from_secs(2)),
+    );
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut bulk = client.create_request().unwrap();
+
+    let begin = client.begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ());
+    let copy = async {
+        // The BEGIN holds the transaction lock until its delayed response.
+        wait_for_smp_details(&store, |smp| {
+            smp.tds_packets.iter().any(|p| p.packet_type == 0x0E)
+        })
+        .await;
+        let mut copy = bulk
+            .bulk_copy("dbo.t")
+            .await?
+            .timeout(Duration::from_secs(2))
+            .with_destination_metadata_for_test(bulk_int_destination());
+        // 1.2 s of the 2 s timeout are spent, so its deadline is 0.8 s away.
+        copy.start_timeout_at(std::time::Instant::now() - Duration::from_millis(1200));
+        let started = std::time::Instant::now();
+        let copied = copy
+            .write_to_server_zerocopy([BulkIntRow {
+                value: 1,
+                gate: None,
+            }])
+            .await;
+        Ok::<_, Error>((copied, started.elapsed()))
+    };
+    let (begun, copied) = tokio::join!(begin, copy);
+    begun.unwrap();
+    let (copied, elapsed) = copied.unwrap();
+    assert!(
+        matches!(
+            &copied,
+            Err(Error::TimeoutError(mssql_tds::error::TimeoutErrorType::String(message)))
+                if message.contains("waiting for a MARS transaction request")
+        ),
+        "{copied:?}"
+    );
+    assert!(
+        (Duration::from_millis(700)..Duration::from_millis(1400)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+    let smp = first_smp_details(&store).await;
+    let sent: Vec<u8> = smp.tds_packets.iter().map(|p| p.packet_type).collect();
+    assert_eq!(sent, [0x0E], "only the BEGIN; no INSERT BULK or rows");
+
+    drop(bulk);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+fn int_param(
+    name: &str,
+    value: i32,
+) -> Vec<mssql_tds::message::parameters::rpc_parameters::RpcParameter> {
+    use mssql_tds::datatypes::sqltypes::SqlType;
+    use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
+    vec![RpcParameter::new(
+        Some(name.to_string()),
+        StatusFlags::NONE,
+        SqlType::Int(Some(value)),
+    )]
+}
+
+/// Prepared handles belong to the connection (MS-TDS 2.2.6.6), so a statement
+/// prepared on one MARS session runs and is freed on another through its
+/// handle, without being prepared again.
+#[tokio::test]
+async fn mock_mars_sessions_share_prepared_statement_handles() {
+    use mssql_mock_tds::{RpcProcCall, SP_EXECUTE, SP_PREPEXEC, SP_UNPREPARE};
+    use mssql_tds::connection::tds_client::PreparedStatement;
+
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut registry = registry.lock().await;
+        registry.register("SELECT @A + 1", int_rows_response("a", &[11]));
+        registry.register("SELECT @B * 2", int_rows_response("b", &[42]));
+        registry.register("SELECT 1", int_rows_response("v", &[1]));
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut r1 = client.create_request().unwrap();
+    let mut r2 = client.create_request().unwrap();
+    let mut r3 = client.create_request().unwrap();
+    let mut a = PreparedStatement::new("SELECT @A + 1");
+    let mut b = PreparedStatement::new("SELECT @B * 2");
+    let (mut orphan_a, mut orphan_b) = (None, None);
+
+    // Prepared while both are open, so on two sessions.
+    r1.execute_prepared(&mut a, int_param("@A", 10), &mut orphan_a, ())
+        .await
+        .unwrap();
+    r2.execute_prepared(&mut b, int_param("@B", 21), &mut orphan_b, ())
+        .await
+        .unwrap();
+    assert_eq!(expect_int(&r1.next_row().await.unwrap().unwrap()), 11);
+    assert_eq!(expect_int(&r2.next_row().await.unwrap().unwrap()), 42);
+    r1.close_query().await.unwrap();
+    r2.close_query().await.unwrap();
+    // Those two sessions are busy again, so r3 runs on a third.
+    r1.execute("SELECT 1".to_string(), ()).await.unwrap();
+    r2.execute("SELECT 1".to_string(), ()).await.unwrap();
+
+    r3.execute_prepared(&mut a, int_param("@A", 1), &mut orphan_a, ())
+        .await
+        .unwrap();
+    assert_eq!(expect_int(&r3.next_row().await.unwrap().unwrap()), 11);
+    r3.close_query().await.unwrap();
+    r3.execute_prepared(&mut b, int_param("@B", 3), &mut orphan_b, ())
+        .await
+        .unwrap();
+    assert_eq!(expect_int(&r3.next_row().await.unwrap().unwrap()), 42);
+    r3.close_query().await.unwrap();
+    r3.unprepare(a.take_id().unwrap(), ()).await.unwrap();
+
+    let smp = wait_for_smp_details(&store, |smp| smp.rpc_calls.len() >= 5).await;
+    let call = |proc_id, first_int| RpcProcCall { proc_id, first_int };
+    let (sids, calls): (Vec<u16>, Vec<RpcProcCall>) = smp.rpc_calls.iter().copied().unzip();
+    assert_eq!(
+        calls,
+        [
+            call(SP_PREPEXEC, None),
+            call(SP_PREPEXEC, None),
+            call(SP_EXECUTE, Some(1)),
+            call(SP_EXECUTE, Some(2)),
+            call(SP_UNPREPARE, Some(1)),
+        ]
+    );
+    assert_ne!(sids[0], sids[1], "prepared on two sessions");
+    assert!(
+        sids[2..].iter().all(|sid| !sids[..2].contains(sid)),
+        "run and freed on a session that prepared neither: {sids:?}"
+    );
+
+    r1.close_query().await.unwrap();
+    r2.close_query().await.unwrap();
+    drop((r1, r2, r3));
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// Without MARS the mock runs a prepared statement by its handle too: the
+/// second execution reuses the handle the first one's `@handle` returned.
+#[tokio::test]
+async fn mock_prepared_statement_runs_by_its_handle_without_mars() {
+    use mssql_tds::connection::tds_client::PreparedStatement;
+
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT @A + 1", int_rows_response("a", &[11]));
+    let mut context = mars_context(addr);
+    context.mars_enabled = false;
+    let mut client = connect_client(context, addr).await.expect("connect");
+    let mut statement = PreparedStatement::new("SELECT @A + 1");
+    let mut orphan = None;
+
+    for value in [10, 1] {
+        client
+            .execute_prepared(&mut statement, int_param("@A", value), &mut orphan, ())
+            .await
+            .unwrap();
+        assert_eq!(expect_int(&client.next_row().await.unwrap().unwrap()), 11);
+        client.close_query().await.unwrap();
+        let id = statement.id().unwrap();
+        assert_eq!(client.prepared_handle_for_test(id), Some(1), "run {value}");
+    }
+    client
+        .unprepare(statement.take_id().unwrap(), ())
+        .await
+        .unwrap();
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
 }
 
 /// Responses whose final DONE arrives in a packet without EOM, the server
@@ -8900,4 +10043,506 @@ async fn tm_requests_beside_pending(
     store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
 ) -> Vec<u16> {
     first_smp_details(store).await.tm_requests_beside_pending
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TransactionOp {
+    Begin,
+    Commit,
+    Rollback,
+    Save,
+}
+
+async fn send_transaction_op(
+    client: &TdsClient,
+    op: TransactionOp,
+) -> mssql_tds::core::TdsResult<()> {
+    match op {
+        TransactionOp::Begin => {
+            client
+                .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+                .await
+        }
+        TransactionOp::Commit => client.commit_transaction_shared(None, ()).await,
+        TransactionOp::Rollback => client.rollback_transaction_shared(None, ()).await,
+        TransactionOp::Save => client.save_transaction_shared("sp1".to_string()).await,
+    }
+}
+
+/// A transaction manager request waits until a finished request's response is
+/// complete server-side. SQL Server counts a request whose response's last
+/// packet it still owes as pending, and refuses COMMIT and ROLLBACK then with
+/// error 3981 (spec-ambiguities.md, MS-TDS 2.2.5.3.2). That holds whether the
+/// request let its session go (closed) or kept it after reading to the end.
+#[tokio::test]
+async fn mock_mars_transaction_requests_wait_for_finished_responses() {
+    use TransactionOp::*;
+    for op in [Begin, Commit, Rollback, Save] {
+        for closed in [true, false] {
+            let (addr, registry, store, shutdown_tx, server_handle) =
+                start_mars_server(delayed_tail(Duration::from_millis(200))).await;
+            registry
+                .lock()
+                .await
+                .register("SELECT 1", int_rows_response("v", &[1]));
+            let mut client = connect_client(mars_context(addr), addr)
+                .await
+                .expect("MARS connect");
+            if !matches!(op, Begin) {
+                client
+                    .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+                    .await
+                    .unwrap();
+            }
+            let mut request = client.create_request().unwrap();
+            request.execute("SELECT 1".to_string(), ()).await.unwrap();
+            assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 1);
+            assert!(request.next_row().await.unwrap().is_none());
+            if closed {
+                request.close_query().await.unwrap();
+            }
+
+            send_transaction_op(&client, op)
+                .await
+                .unwrap_or_else(|error| panic!("{op:?}, closed {closed}: {error:?}"));
+            assert_eq!(
+                tm_requests_beside_pending(&store).await,
+                Vec::<u16>::new(),
+                "{op:?}, closed {closed}"
+            );
+
+            drop(request);
+            client.close_connection().await.unwrap();
+            let _ = shutdown_tx.send(());
+            let _ = server_handle.await;
+        }
+    }
+}
+
+/// The same holds for a transaction request a leased session client sends on
+/// its own session (`MarsSessionLease`, as `mssql-odbc` statements use).
+#[tokio::test]
+async fn mock_mars_session_lease_commit_waits_for_a_siblings_finished_response() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(delayed_tail(Duration::from_millis(200))).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 1", int_rows_response("v", &[1]));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let handle = client.mars_handle().unwrap();
+    let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+    lease
+        .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+        .await
+        .unwrap();
+    // The lease reads its BEGIN's last packet before its next message; let it
+    // arrive, so only the sibling's response is still pending at the COMMIT.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut sibling = client.create_request().unwrap();
+    sibling.execute("SELECT 1".to_string(), ()).await.unwrap();
+    assert_eq!(expect_int(&sibling.next_row().await.unwrap().unwrap()), 1);
+    assert!(sibling.next_row().await.unwrap().is_none());
+    sibling.close_query().await.unwrap();
+
+    lease.commit_transaction(None, None).await.unwrap();
+    assert_eq!(tm_requests_beside_pending(&store).await, Vec::<u16>::new());
+
+    lease.release();
+    drop(sibling);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A leased session's own transaction request reads the packet that ends its
+/// response before it returns: the lease keeps the session, so nothing else
+/// would, and another transaction request sent meanwhile would find it pending.
+#[tokio::test]
+async fn mock_mars_session_lease_transaction_request_reads_its_response_end() {
+    let (addr, _registry, store, shutdown_tx, server_handle) =
+        start_mars_server(delayed_tail(Duration::from_millis(200))).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let handle = client.mars_handle().unwrap();
+    let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+    lease
+        .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+        .await
+        .unwrap();
+
+    client.commit_transaction_shared(None, ()).await.unwrap();
+    assert_eq!(tm_requests_beside_pending(&store).await, Vec::<u16>::new());
+
+    lease.release();
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A leased session's transaction request whose final DONE arrives within
+/// its timeout, but the packet ending its response only after, keeps its
+/// outcome and the connection: that packet is read as a settlement reads it,
+/// within its own budget, once the outcome is known.
+#[tokio::test]
+async fn mock_mars_session_lease_transaction_outcome_stands_when_its_response_ends_late() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(delayed_tail(Duration::from_millis(900))).await;
+    registry.lock().await.register(
+        mssql_mock_tds::TM_COMMIT_DELAY_KEY,
+        QueryResponse::select_one().with_delay(Duration::from_millis(400)),
+    );
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let handle = client.mars_handle().unwrap();
+    let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+    lease
+        .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+        .await
+        .unwrap();
+
+    let committed = lease
+        .commit_transaction_with_options(
+            None,
+            None,
+            ExecuteOptions {
+                timeout: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(committed.is_ok(), "{committed:?}");
+    assert!(!client.has_active_transaction());
+    assert!(!client.is_connection_dead());
+
+    lease.release();
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A BEGIN that times out after its response began the transaction (its
+/// ENVCHANGE came before the ATTENTION) reports that it began one; one that
+/// times out before anything began does not. Under MARS a caller undoing its
+/// failed BEGIN needs this, as another session may have begun the active
+/// transaction meanwhile. On the primary's path and a leased session's.
+#[tokio::test]
+async fn mock_mars_begin_failing_after_it_began_a_transaction_reports_it() {
+    for leased in [false, true] {
+        for began in [false, true] {
+            let (addr, registry, _store, shutdown_tx, server_handle) =
+                start_mars_server(SmpMockConfig::default()).await;
+            registry.lock().await.register(
+                if began {
+                    mssql_mock_tds::TM_BEGIN_COMPLETION_DELAY_KEY
+                } else {
+                    mssql_mock_tds::TM_BEGIN_DELAY_KEY
+                },
+                QueryResponse::select_one().with_delay(Duration::from_secs(3)),
+            );
+            let mut client = connect_client(mars_context(addr), addr)
+                .await
+                .expect("MARS connect");
+            let options = ExecuteOptions {
+                timeout: Some(1),
+                ..Default::default()
+            };
+            let (result, reported) = if leased {
+                let handle = client.mars_handle().unwrap();
+                let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+                let result = lease
+                    .begin_transaction_with_options(
+                        TransactionIsolationLevel::ReadCommitted,
+                        None,
+                        options,
+                    )
+                    .await;
+                let reported = lease.last_transaction_request_began();
+                lease.release();
+                (result, reported)
+            } else {
+                let result = client
+                    .begin_transaction_with_options(
+                        TransactionIsolationLevel::ReadCommitted,
+                        None,
+                        options,
+                    )
+                    .await;
+                (result, client.last_transaction_request_began())
+            };
+            let case = format!("leased {leased}, began {began}");
+            assert!(
+                matches!(result, Err(Error::TimeoutError(_))),
+                "{case}: {result:?}"
+            );
+            assert_eq!(reported, began, "{case}");
+            assert_eq!(client.has_active_transaction(), began, "{case}");
+            assert!(!client.is_connection_dead(), "{case}");
+
+            let _ = client.close_connection().await;
+            let _ = shutdown_tx.send(());
+            let _ = server_handle.await;
+        }
+    }
+}
+
+/// A transaction call refused while a command runs reports that it began
+/// nothing, not the transaction an earlier call began.
+#[tokio::test]
+async fn mock_mars_refused_transaction_call_reports_no_transaction_began() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 1", int_rows_response("v", &[1]));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    assert!(
+        client
+            .begin_transaction_if_none(TransactionIsolationLevel::ReadCommitted, None, ())
+            .await
+            .unwrap()
+    );
+    assert!(client.last_transaction_request_began());
+
+    client.execute("SELECT 1".to_string(), ()).await.unwrap();
+    let refused = client
+        .begin_transaction_if_none(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await;
+    assert!(matches!(refused, Err(Error::UsageError(_))), "{refused:?}");
+    assert!(!client.last_transaction_request_began());
+
+    client.close_query().await.unwrap();
+    client.rollback_transaction(None, None).await.unwrap();
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A BEGIN outside a transaction while a request the application still holds
+/// has output pending fails with SQL Server's error 3988 and begins nothing,
+/// as measured on SQL Server 2025 (spec-ambiguities.md, MS-TDS 2.2.5.3.2):
+/// only requests the application let go of are waited for.
+#[tokio::test]
+async fn mock_mars_begin_beside_a_held_pending_result_fails_with_3988() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let rows: Vec<i32> = (0..100_000).collect();
+    registry
+        .lock()
+        .await
+        .register("SELECT BIG", int_rows_response("n", &rows));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut held = client.create_request().unwrap();
+    held.execute("SELECT BIG".to_string(), ()).await.unwrap();
+    assert!(held.next_row().await.unwrap().is_some());
+
+    let begin = client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await;
+    match &begin {
+        Err(Error::SqlServerError { diagnostics }) => assert_eq!(
+            diagnostics
+                .errors
+                .iter()
+                .map(|e| e.number)
+                .collect::<Vec<_>>(),
+            [3988]
+        ),
+        other => panic!("expected error 3988, got {other:?}"),
+    }
+    assert!(!client.has_active_transaction());
+    assert!(!client.is_connection_dead());
+
+    held.abandon_query(10).await.unwrap();
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    client.rollback_transaction_shared(None, ()).await.unwrap();
+    drop(held);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A transaction manager response whose final DONE arrives before the packet
+/// ending its message keeps its session: the tail is read and the session
+/// cached, as for a request, instead of being closed with a `FIN`.
+#[tokio::test]
+async fn mock_mars_transaction_response_tail_keeps_its_session() {
+    let (addr, _registry, store, shutdown_tx, server_handle) = start_mars_server(SmpMockConfig {
+        empty_eom_after_response: true,
+        ..Default::default()
+    })
+    .await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    client.commit_transaction_shared(None, ()).await.unwrap();
+    client.wait_for_mars_idle(Some(5), None).await.unwrap();
+    assert_eq!(client.mars_cached_session_count(), 1);
+
+    let smp = first_smp_details(&store).await;
+    assert_eq!(smp.opened_sids, vec![0], "{smp:?}");
+    assert!(smp.fin_sids.is_empty(), "{smp:?}");
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A bulk copy's internal transaction needs the connection to itself, but a
+/// sibling that finished its response only has its session settling: the claim
+/// waits for that instead of refusing.
+#[tokio::test]
+async fn mock_mars_internal_bulk_transaction_waits_for_a_finished_siblings_tail() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(delayed_tail(Duration::from_millis(200))).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 1", int_rows_response("v", &[1]));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut open = client.create_request().unwrap();
+    open.execute("SELECT 1".to_string(), ()).await.unwrap();
+    assert_eq!(expect_int(&open.next_row().await.unwrap().unwrap()), 1);
+    assert!(open.next_row().await.unwrap().is_none());
+    open.close_query().await.unwrap();
+
+    let mut bulk = client.create_request().unwrap();
+    bulk.bulk_copy("dbo.t")
+        .await
+        .unwrap()
+        .use_internal_transaction(true)
+        .with_destination_metadata_for_test(bulk_int_destination())
+        .write_to_server_zerocopy([BulkIntRow {
+            value: 1,
+            gate: None,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(tm_requests_beside_pending(&store).await, Vec::<u16>::new());
+
+    drop((open, bulk));
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// A bulk copy on the primary client commits its internal transaction only once
+/// its own bulk load's response is complete server-side, over two batches.
+#[tokio::test]
+async fn mock_mars_primary_internal_bulk_transaction_waits_for_its_own_tail() {
+    let (addr, _registry, store, shutdown_tx, server_handle) =
+        start_mars_server(delayed_tail(Duration::from_millis(200))).await;
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    mssql_tds::connection::bulk_copy::BulkCopy::new(&mut client, "dbo.t")
+        .use_internal_transaction(true)
+        .batch_size(1)
+        .with_destination_metadata_for_test(bulk_int_destination())
+        .write_to_server_zerocopy([
+            BulkIntRow {
+                value: 1,
+                gate: None,
+            },
+            BulkIntRow {
+                value: 2,
+                gate: None,
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(tm_requests_beside_pending(&store).await, Vec::<u16>::new());
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// The wait for finished requests' responses counts against a transaction
+/// request's own timeout: a wait and a response each within it, but not
+/// together, time out, on the primary's path and on a leased session's.
+#[tokio::test]
+async fn mock_mars_transaction_request_timeout_covers_its_settlement_wait() {
+    for leased in [false, true] {
+        let tail = Duration::from_millis(1200);
+        let (addr, registry, _store, shutdown_tx, server_handle) =
+            start_mars_server(delayed_tail(tail)).await;
+        {
+            let mut registry = registry.lock().await;
+            registry.register("SELECT 1", int_rows_response("v", &[1]));
+            registry.register(
+                mssql_mock_tds::TM_COMMIT_DELAY_KEY,
+                QueryResponse::select_one().with_delay(tail),
+            );
+        }
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        let handle = client.mars_handle().unwrap();
+        let mut lease = if leased {
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            lease
+                .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+                .await
+                .unwrap();
+            Some(lease)
+        } else {
+            client
+                .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+                .await
+                .unwrap();
+            None
+        };
+        // Lets the BEGIN's own response end first.
+        tokio::time::sleep(tail + Duration::from_millis(200)).await;
+        let mut sibling = client.create_request().unwrap();
+        sibling.execute("SELECT 1".to_string(), ()).await.unwrap();
+        assert!(sibling.next_row().await.unwrap().is_some());
+        assert!(sibling.next_row().await.unwrap().is_none());
+        sibling.close_query().await.unwrap();
+
+        let options = ExecuteOptions {
+            timeout: Some(2),
+            ..Default::default()
+        };
+        let committed = match lease.as_mut() {
+            Some(lease) => {
+                lease
+                    .commit_transaction_with_options(None, None, options)
+                    .await
+            }
+            None => client.commit_transaction_shared(None, options).await,
+        };
+        // With the timeout restarting after the wait, the COMMIT would succeed.
+        assert!(
+            matches!(committed, Err(Error::TimeoutError(_))),
+            "leased {leased}: {committed:?}"
+        );
+
+        if let Some(lease) = lease {
+            drop(lease);
+        }
+        drop(sibling);
+        let _ = client.close_connection().await;
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+    }
 }

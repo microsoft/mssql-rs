@@ -36,7 +36,7 @@ mod always_encrypted {
     use mssql_tds::connection::client_context::{
         ColumnEncryptionSetting, ExecutionColumnEncryptionSetting,
     };
-    use mssql_tds::connection::tds_client::{ResultSet, TdsClient};
+    use mssql_tds::connection::tds_client::{ExecuteOptions, ResultSet, TdsClient, TdsRequest};
     use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
     use mssql_tds::core::TdsResult;
     use mssql_tds::datatypes::column_values::{
@@ -83,8 +83,13 @@ mod always_encrypted {
     /// Connects with Always Encrypted enabled and the supplied certificate
     /// provider registered under the certificate-store provider name.
     async fn connect_enabled(provider: Arc<RsaKeyStoreProvider>) -> TdsClient {
+        connect_enabled_with(provider, false).await
+    }
+
+    async fn connect_enabled_with(provider: Arc<RsaKeyStoreProvider>, mars: bool) -> TdsClient {
         let mut context = create_context();
         context.column_encryption_setting = ColumnEncryptionSetting::Enabled;
+        context.mars_enabled = mars;
         context.register_column_encryption_key_store_provider(KEY_STORE_PROVIDER_NAME, provider);
 
         TdsConnectionProvider {}
@@ -124,12 +129,14 @@ mod always_encrypted {
         table_seq: u32,
         created_tables: Vec<String>,
         created_procs: Vec<String>,
+        created_synonyms: Vec<String>,
     }
 
     impl AeHarness {
-        /// Provisions a throwaway CMK + CEK for this test run. The RSA master key
-        /// and the CEK are both generated fresh in memory and never persisted.
-        async fn setup() -> AeHarness {
+        /// Provisions a throwaway CMK + CEK for this test run, over a MARS
+        /// connection when `mars` is set. The RSA master key and the CEK are both
+        /// generated fresh in memory and never persisted.
+        async fn setup(mars: bool) -> AeHarness {
             init_tracing();
 
             let suffix = Uuid::new_v4().simple().to_string();
@@ -153,7 +160,7 @@ mod always_encrypted {
                 .expect("wrap CEK with master key");
             let encrypted_cek_hex = hex(&encrypted_cek);
 
-            let mut client = connect_enabled(provider).await;
+            let mut client = connect_enabled_with(provider, mars).await;
 
             run_statement(
                 &mut client,
@@ -184,6 +191,7 @@ mod always_encrypted {
                 table_seq: 0,
                 created_tables: Vec::new(),
                 created_procs: Vec::new(),
+                created_synonyms: Vec::new(),
             }
         }
 
@@ -333,6 +341,13 @@ mod always_encrypted {
         /// Drops every object this run created, ignoring errors so cleanup is
         /// best-effort even if the connection is unhealthy.
         async fn teardown(mut self) {
+            for synonym in self.created_synonyms.clone() {
+                let _ = run_statement(
+                    &mut self.client,
+                    &format!("IF OBJECT_ID('{synonym}','SN') IS NOT NULL DROP SYNONYM {synonym};"),
+                )
+                .await;
+            }
             for proc in self.created_procs.clone() {
                 let _ = run_statement(
                     &mut self.client,
@@ -368,11 +383,18 @@ mod always_encrypted {
         }
     }
 
-    /// Runs an AE test body with a fresh [`AeHarness`], guaranteeing teardown
-    /// even if the body panics (so failed assertions never leak CMK/CEK/tables).
+    /// Runs an AE test body with a fresh [`AeHarness`], over a MARS connection
+    /// with `mars`, guaranteeing teardown even if the body panics (so failed
+    /// assertions never leak CMK/CEK/tables).
     macro_rules! ae_test {
-        (|$h:ident| $body:block) => {{
-            let mut $h = AeHarness::setup().await;
+        (|$h:ident| $body:block) => {
+            ae_test!(@run false, |$h| $body)
+        };
+        (mars |$h:ident| $body:block) => {
+            ae_test!(@run true, |$h| $body)
+        };
+        (@run $mars:expr, |$h:ident| $body:block) => {{
+            let mut $h = AeHarness::setup($mars).await;
             let outcome = AssertUnwindSafe(async { $body }).catch_unwind().await;
             $h.teardown().await;
             if let Err(panic) = outcome {
@@ -2122,6 +2144,203 @@ mod always_encrypted {
                 "bulk copy must fail when the CEK cannot be unwrapped, got {result:?}"
             );
         });
+    }
+
+    // ----- MARS -----
+
+    fn int_param(value: i32) -> RpcParameter {
+        RpcParameter::new(
+            Some("@val".to_string()),
+            StatusFlags::NONE,
+            SqlType::Int(Some(value)),
+        )
+    }
+
+    /// Reads the single column of every row `select_sql` returns on a request.
+    async fn request_vals(request: &mut TdsRequest, select_sql: &str) -> Vec<ColumnValues> {
+        request
+            .execute(select_sql.to_string(), ())
+            .await
+            .expect("select on a request");
+        let mut vals = Vec::new();
+        while let Some(row) = request.next_row().await.expect("read row") {
+            vals.push(row.into_iter().next().expect("one column"));
+        }
+        request.close_query().await.unwrap();
+        vals
+    }
+
+    /// Every client of a MARS connection uses the login's Always Encrypted
+    /// settings: the primary, and a request with the connection's setting or an
+    /// explicit one, encrypt the parameters they send and decrypt what they read.
+    #[tokio::test]
+    async fn mars_clients_encrypt_and_decrypt() {
+        ae_test!(
+            mars | h | {
+                let table = h.create_encrypted_table("INT", "DETERMINISTIC").await;
+                let insert = format!("INSERT INTO {table} (val) VALUES (@val);");
+                let select = format!("SELECT val FROM {table} ORDER BY id;");
+                h.insert_encrypted(&table, SqlType::Int(Some(1))).await;
+
+                let mut request = h.client.create_request().unwrap();
+                request
+                    .execute_sp_executesql(insert.clone(), vec![int_param(2)], ())
+                    .await
+                    .expect("encrypted insert on a request");
+                request.close_query().await.unwrap();
+                request
+                    .execute_sp_executesql(
+                        insert,
+                        vec![int_param(3)],
+                        ExecuteOptions::new()
+                            .column_encryption(ExecutionColumnEncryptionSetting::Enabled),
+                    )
+                    .await
+                    .expect("encrypted insert with an explicit setting on a request");
+                request.close_query().await.unwrap();
+
+                let expected = [1, 2, 3].map(ColumnValues::Int);
+                assert_eq!(request_vals(&mut request, &select).await, expected);
+                let on_primary: Vec<_> = h
+                    .query_rows(&select, 1)
+                    .await
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                assert_eq!(on_primary, expected);
+            }
+        );
+    }
+
+    /// Each command on a request runs on a fresh session client, yet the
+    /// connection describes a statement once for all of its clients.
+    #[tokio::test]
+    async fn mars_clients_share_the_connections_describes() {
+        ae_test!(
+            mars | h | {
+                let table = h.create_encrypted_table("INT", "DETERMINISTIC").await;
+                let insert = format!("INSERT INTO {table} (val) VALUES (@val);");
+                let before = h.client.describe_round_trips();
+
+                let mut first = h.client.create_request().unwrap();
+                let mut second = h.client.create_request().unwrap();
+                for (request, value) in [(&mut first, 1), (&mut second, 2)] {
+                    request
+                        .execute_sp_executesql(insert.clone(), vec![int_param(value)], ())
+                        .await
+                        .expect("encrypted insert on a request");
+                    request.close_query().await.unwrap();
+                }
+                h.insert_encrypted(&table, SqlType::Int(Some(3))).await;
+
+                let describes = h.client.describe_round_trips() - before;
+                assert_eq!(describes, 1, "three clients described {describes} times");
+            }
+        );
+    }
+
+    /// Bulk copy on a MARS connection, on the primary or a request, encrypts the
+    /// values it writes to encrypted columns.
+    #[tokio::test]
+    async fn mars_bulk_copy_encrypts_values() {
+        ae_test!(
+            mars | h | {
+                let on_primary = h
+                    .bulk_copy_vals(
+                        "INT",
+                        "DETERMINISTIC",
+                        "NOT NULL",
+                        vec![ColumnValues::Int(111)],
+                    )
+                    .await;
+                let enc = h.enc_clause("DETERMINISTIC");
+                let on_request = h
+                    .create_table(&format!("id INT NOT NULL, val INT {enc} NOT NULL"))
+                    .await;
+                let mut request = h.client.create_request().unwrap();
+                let rows = vec![GenericBulkRow {
+                    values: vec![ColumnValues::Int(1), ColumnValues::Int(222)],
+                }];
+                let result = request
+                    .bulk_copy(on_request.as_str())
+                    .await
+                    .expect("bulk copy on a request")
+                    .batch_size(100)
+                    .write_to_server_zerocopy(rows)
+                    .await
+                    .expect("bulk copy into an encrypted column on a request");
+                assert_eq!(result.rows_affected, 1);
+
+                for (table, value) in [(on_primary, 111), (on_request, 222)] {
+                    let vals =
+                        request_vals(&mut request, &format!("SELECT val FROM {table};")).await;
+                    assert_eq!(vals, [ColumnValues::Int(value)]);
+                }
+            }
+        );
+    }
+
+    /// A describe that no longer fits its statement fails the statement with
+    /// Msg 206 (operand type clash) instead of storing values its column's key
+    /// cannot decrypt: SQL Server checks each parameter's key and scheme against
+    /// the column it is written to. A MARS statement can meet such a describe
+    /// when a sibling switches the database between the statement's describe
+    /// and its execution, which run as two batches; here the cached describe
+    /// outlives a change of the statement's target instead.
+    #[tokio::test]
+    async fn a_describe_that_no_longer_fits_its_statement_fails_it() {
+        ae_test!(
+            mars | h | {
+                let deterministic = h.create_encrypted_table("INT", "DETERMINISTIC").await;
+                let randomized = h.create_encrypted_table("INT", "RANDOMIZED").await;
+                let plain = h
+                    .create_table("id INT IDENTITY(1,1) PRIMARY KEY, val INT NULL")
+                    .await;
+                let synonym = format!("dbo.ae_s_{}", h.suffix);
+                h.created_synonyms.push(synonym.clone());
+
+                for (pair, (described, executed)) in [
+                    (&deterministic, &randomized),
+                    (&deterministic, &plain),
+                    (&plain, &deterministic),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let insert = format!("INSERT INTO {synonym} (val) VALUES (@val); -- {pair}");
+                    for (target, value) in [(described, 1), (executed, 2)] {
+                        run_statement(
+                        &mut h.client,
+                        &format!(
+                            "IF OBJECT_ID('{synonym}','SN') IS NOT NULL DROP SYNONYM {synonym}; \
+                             CREATE SYNONYM {synonym} FOR {target};"
+                        ),
+                    )
+                    .await
+                    .expect("point the synonym");
+                        let result = h
+                            .client
+                            .execute_sp_executesql(insert.clone(), vec![int_param(value)], ())
+                            .await;
+                        let _ = h.client.close_query().await;
+                        if target == described {
+                            result.expect("insert through a fresh describe");
+                            continue;
+                        }
+                        match result {
+                            Err(mssql_tds::error::Error::SqlServerError { diagnostics }) => {
+                                let numbers: Vec<_> =
+                                    diagnostics.errors.iter().map(|e| e.number).collect();
+                                assert_eq!(numbers, [206], "{described} -> {executed}");
+                            }
+                            other => panic!(
+                                "a describe for {described} executed against {executed}: {other:?}"
+                            ),
+                        }
+                    }
+                }
+            }
+        );
     }
 
     // ----- AE-off behavior -----
