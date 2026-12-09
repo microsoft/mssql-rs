@@ -377,8 +377,11 @@ impl ConnectionProcessor {
 
     /// Waits out `delay` (if any) before a registered response is sent,
     /// interruptibly: races the delay against reading more bytes from
-    /// `socket`, so a client-sent `Attention` arriving mid-delay is answered
-    /// immediately instead of sitting unread until the delay elapses.
+    /// `socket`, so a client-sent `Attention`, buffered with the request or
+    /// arriving mid-delay, is answered immediately instead of sitting unread
+    /// until the delay elapses (MS-TDS 3.3.5.9). A request that arrives
+    /// meanwhile stays buffered, so it is answered after this response, as
+    /// that section also asks.
     ///
     /// See [`DelayOutcome`] for what each caller must do with the result.
     async fn wait_out_delay_or_attention<S>(
@@ -396,20 +399,18 @@ impl ConnectionProcessor {
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
         loop {
+            if let Some(ack) = self.try_take_attention()? {
+                debug!("Attention arrived during delay; abandoning the delayed response");
+                self.delay_attention_ack().await;
+                return Ok(DelayOutcome::Attention(ack));
+            }
             tokio::select! {
                 () = &mut sleep => return Ok(DelayOutcome::Elapsed),
                 read_result = socket.read_buf(&mut self.buffer) => {
-                    let n = read_result?;
-                    if n == 0 {
+                    if read_result? == 0 {
                         debug!("Connection closed while a response was delayed");
                         return Ok(DelayOutcome::Closed);
                     }
-                    if let Some(ack) = self.try_take_attention()? {
-                        debug!("Attention arrived during delay; abandoning the delayed response");
-                        self.delay_attention_ack().await;
-                        return Ok(DelayOutcome::Attention(ack));
-                    }
-                    // Not a (complete) Attention — keep waiting out the remaining delay.
                 }
             }
         }
@@ -894,8 +895,9 @@ impl ConnectionProcessor {
     }
 
     /// Checks whether a complete `Attention` (0x06) packet is now sitting at
-    /// the front of the buffer — having arrived while [`process_packet`]
-    /// was racing a delayed response against further reads — and, if so,
+    /// the front of the buffer — read with the request, or while
+    /// [`process_packet`] was racing a delayed response against further
+    /// reads — and, if so,
     /// consumes it and returns its acknowledgment packet. Returns `Ok(None)`
     /// without consuming anything when the buffer holds an incomplete packet
     /// or a packet of any other type, leaving it for the next ordinary
@@ -2268,5 +2270,98 @@ mod tests {
             );
             assert_eq!(processor.close_requested(), closes, "{case}");
         }
+    }
+
+    /// A batch sent while the response to the previous one is still delayed
+    /// waits for that response, as MS-TDS 3.3.5.9 asks of a server.
+    #[tokio::test]
+    async fn a_batch_sent_during_a_delayed_response_waits_for_it() {
+        use crate::protocol::test_oracle::message_payload;
+        use crate::query_response::QueryResponse;
+
+        const FIRST: &str = "UPDATE T SET A = 1";
+        const SECOND: &str = "UPDATE T SET A = 2";
+        // DONE with DONE_COUNT, CurCmd 0xC5 (UPDATE) and DoneRowCount (MS-TDS 2.2.7.6).
+        let done_count = |rows: u8| vec![0xFD, 0x10, 0x00, 0xC5, 0x00, rows, 0, 0, 0, 0, 0, 0, 0];
+        let delay = Duration::from_millis(200);
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut registry = registry.lock().await;
+            registry.register(FIRST, QueryResponse::select_one().with_delay(delay));
+            registry.set_update_count(FIRST, 1);
+            registry.set_update_count(SECOND, 2);
+        }
+        let mut processor =
+            ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+        processor.is_authenticated = true;
+        processor.buffer_mut().extend_from_slice(&packet(
+            PacketType::SqlBatch,
+            0x01,
+            &batch_body(FIRST),
+        ));
+        let (mut client, mut socket) = tokio::io::duplex(1024);
+        client
+            .write_all(&packet(PacketType::SqlBatch, 0x01, &batch_body(SECOND)))
+            .await
+            .unwrap();
+
+        let sent = tokio::time::Instant::now();
+        let first = processor
+            .process_packet(&mut socket)
+            .await
+            .unwrap()
+            .unwrap();
+        let waited = sent.elapsed();
+        let second = processor
+            .process_packet(&mut socket)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            [message_payload(&first), message_payload(&second)],
+            [done_count(1), done_count(2)]
+        );
+        assert!(waited >= delay, "answered after {waited:?}");
+    }
+
+    /// An ATTENTION that reached the mock in the same read as its request
+    /// cancels the request's delayed response at once (MS-TDS 3.3.5.9).
+    #[tokio::test]
+    async fn an_attention_read_with_its_request_cancels_the_delay() {
+        use crate::protocol::test_oracle::message_payload;
+        use crate::query_response::QueryResponse;
+
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        registry.lock().await.register(
+            "SELECT 1",
+            QueryResponse::select_one().with_delay(Duration::from_secs(30)),
+        );
+        let mut processor =
+            ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+        processor.is_authenticated = true;
+        processor.buffer_mut().extend_from_slice(&packet(
+            PacketType::SqlBatch,
+            0x01,
+            &batch_body("SELECT 1"),
+        ));
+        processor
+            .buffer_mut()
+            .extend_from_slice(&packet(PacketType::Attention, 0x01, &[]));
+        let (_client, mut socket) = tokio::io::duplex(1024);
+
+        let ack = tokio::time::timeout(
+            Duration::from_secs(5),
+            processor.process_packet(&mut socket),
+        )
+        .await
+        .expect("the ATTENTION ends the delay")
+        .unwrap()
+        .unwrap();
+        // A lone DONE with DONE_ATTN (MS-TDS 2.2.1.7, 2.2.7.6).
+        let done = message_payload(&ack);
+        assert_eq!(
+            (done.len(), done[0], u16::from_le_bytes([done[1], done[2]])),
+            (13, 0xFD, 0x0020)
+        );
     }
 }
