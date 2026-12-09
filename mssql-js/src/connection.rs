@@ -3,7 +3,7 @@
 
 use std::{
     fmt::{Debug, Display},
-    sync::{Arc, Weak},
+    sync::{Arc, PoisonError, Weak},
 };
 
 use mssql_tds::{
@@ -55,8 +55,39 @@ pub struct ChunkResult {
     pub has_more: bool,
 }
 
-pub(crate) type MarsRequestSlot = Arc<Mutex<Option<TdsRequest>>>;
-pub(crate) type MarsRequestRegistry = Arc<std::sync::Mutex<Vec<Weak<Mutex<Option<TdsRequest>>>>>>;
+type MarsRequestCell = Mutex<Option<TdsRequest>>;
+pub(crate) type MarsRequestSlot = Arc<MarsRequestCell>;
+
+/// The MARS requests a connection created, which `close()` revokes. Closing
+/// takes the list, and a request created after that is refused rather than
+/// left running on the connection being closed.
+pub(crate) struct MarsRequestRegistry(std::sync::Mutex<Option<Vec<Weak<MarsRequestCell>>>>);
+
+impl MarsRequestRegistry {
+    pub(crate) fn new() -> Self {
+        Self(std::sync::Mutex::new(Some(Vec::new())))
+    }
+
+    /// `false` once `close()` took the list.
+    fn register(&self, slot: &MarsRequestSlot) -> bool {
+        let mut list = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(list) = list.as_mut() else {
+            return false;
+        };
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Arc::downgrade(slot));
+        true
+    }
+
+    /// The requests still alive; none can register afterwards.
+    fn close(&self) -> Vec<MarsRequestSlot> {
+        let list = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        list.unwrap_or_default()
+            .into_iter()
+            .filter_map(|w| w.upgrade())
+            .collect()
+    }
+}
 
 #[napi]
 pub struct Connection {
@@ -459,9 +490,8 @@ impl Connection {
             })?
         };
         let inner = Arc::new(Mutex::new(Some(request)));
-        if let Ok(mut list) = self.mars_requests.lock() {
-            list.retain(|w| w.strong_count() > 0);
-            list.push(Arc::downgrade(&inner));
+        if !self.mars_requests.register(&inner) {
+            return Err(napi::Error::from_reason("Connection is closed"));
         }
         Ok(MarsRequest { inner })
     }
@@ -567,12 +597,7 @@ impl Connection {
     #[napi]
     pub async fn close(&self) -> napi::Result<()> {
         // Revoke any tracked MarsRequest wrappers before tearing down the physical connection.
-        let live_requests: Vec<Arc<Mutex<Option<TdsRequest>>>> = self
-            .mars_requests
-            .lock()
-            .map(|mut list| list.drain(..).filter_map(|w| w.upgrade()).collect())
-            .unwrap_or_default();
-        for req_arc in live_requests {
+        for req_arc in self.mars_requests.close() {
             let mut guard = req_arc.lock().await;
             let _ = guard.take();
         }
@@ -662,5 +687,27 @@ impl From<NapiIsolationLevel> for TransactionIsolationLevel {
             NapiIsolationLevel::Serializable => TransactionIsolationLevel::Serializable,
             NapiIsolationLevel::Snapshot => TransactionIsolationLevel::Snapshot,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request created while `close()` revokes the others is refused instead
+    /// of running on the connection being closed.
+    #[test]
+    fn a_request_registered_after_close_began_is_refused() {
+        let registry = MarsRequestRegistry::new();
+        let before: MarsRequestSlot = Arc::new(Mutex::new(None));
+        assert!(registry.register(&before));
+
+        let revoked = registry.close();
+        assert_eq!(revoked.len(), 1);
+        assert!(Arc::ptr_eq(&revoked[0], &before));
+
+        let after: MarsRequestSlot = Arc::new(Mutex::new(None));
+        assert!(!registry.register(&after));
+        assert!(registry.close().is_empty());
     }
 }
