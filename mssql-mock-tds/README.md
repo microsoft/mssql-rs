@@ -32,9 +32,13 @@ not as a database or authentication service.
   configurable frame splitting or stalls. Each connection records its SMP
   `SYN` windows, client `ACK`s, per-session TDS packet log (type, status
   bits, ALL_HEADERS transaction descriptor), and RPC calls by `ProcID` and
-  handle. A client that sends past the
-  advertised window, interrupts a request with ATTENTION, or sends an unknown
-  or malformed packet is disconnected, and the violation is recorded.
+  handle. A client that breaks an MC-SMP receive rule the spec makes
+  mandatory (such as an unknown SID, a regressed WNDW, or a SEQNUM out of
+  sequence or beyond the advertised window, on any packet type), interrupts a
+  request with ATTENTION, or sends an unknown or malformed packet is
+  disconnected, and the violation is recorded. Deviations a server may tolerate,
+  such as a SYN SEQNUM other than 0 or a FIN SEQNUM other than the last DATA's,
+  are recorded without disconnecting.
 - **Redirection:** plain and enhanced login routing through the library API.
 - **Test lifecycle:** concurrent connections, connection inspection, and
   shutdown signalling.

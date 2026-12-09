@@ -393,54 +393,527 @@ async fn raw_peer_cancels_one_sid_without_interrupting_another() {
     result.unwrap();
 }
 
+/// A frame the mock sent: FLAGS, SID, SEQNUM, WNDW and payload length.
+type Sent = (u8, u16, u32, u32, usize);
+
+/// How the mock answers a row of `raw_peer_frames_follow_every_mc_smp_receive_rule`.
+#[derive(Clone, Copy, Debug)]
+enum Outcome {
+    /// It closes the connection and records this violation of a MUST.
+    Closed(&'static str),
+    /// It accepts every frame.
+    Accepted,
+    /// It records this deviation, which a server may tolerate, and keeps the
+    /// connection.
+    Recorded(&'static str),
+}
+
+// MC-SMP 2.2.1: a header whose LENGTH is given, not derived from a payload.
+fn header(flags: u8, sid: u16, length: u32, seq: u32, window: u32) -> Vec<u8> {
+    let mut bytes = vec![0x53, flags];
+    bytes.extend_from_slice(&sid.to_le_bytes());
+    bytes.extend_from_slice(&length.to_le_bytes());
+    bytes.extend_from_slice(&seq.to_le_bytes());
+    bytes.extend_from_slice(&window.to_le_bytes());
+    bytes
+}
+
+/// Every frame the mock sends until it closes its end of the connection.
+async fn sent_frames(client: &mut DuplexStream) -> Vec<Sent> {
+    let mut bytes = Vec::new();
+    tokio::time::timeout(WAIT, client.read_to_end(&mut bytes))
+        .await
+        .expect("the mock closes its end")
+        .unwrap();
+    let mut frames = Vec::new();
+    let mut rest = &bytes[..];
+    while let Some(head) = rest.first_chunk::<16>() {
+        let word = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().unwrap());
+        let length = word(4) as usize;
+        let sid = u16::from_le_bytes([head[2], head[3]]);
+        frames.push((head[1], sid, word(8), word(12), length - 16));
+        rest = &rest[length..];
+    }
+    assert!(rest.is_empty(), "a partial frame: {rest:02x?}");
+    frames
+}
+
+/// MC-SMP's receive rules (2.2.1-2.2.5, 3.1.5.1-3.1.5.2, 3.2.4.1), one row per
+/// cell: a packet type against SID, SEQNUM, WNDW, LENGTH, FLAGS and session
+/// state, with every frame the mock sends in answer.
+///
+/// A MUST, or a packet that section 2 forbids (3.1.7), closes the connection
+/// and is recorded. A deviation the spec lets a server tolerate is recorded and
+/// the connection kept. The mock answers a client FIN at once (3.1.4.4), so no
+/// session stays in FIN RECEIVED, and the cells that SHOULD close there are the
+/// unknown-SID MUST. A frame cut short by the end of the stream is a disconnect
+/// (3.1.7), not a packet, so it is not recorded.
 #[tokio::test]
-async fn raw_peer_protocol_errors_close_the_transport() {
-    let cases = [
-        (frame(8, 99, 1, 4, &[]), "SMP DATA for unknown SID 99"),
+async fn raw_peer_frames_follow_every_mc_smp_receive_rule() {
+    use Outcome::{Accepted, Closed, Recorded};
+    const SYN: u8 = 1;
+    const ACK: u8 = 2;
+    const FIN: u8 = 4;
+    const DATA: u8 = 8;
+    let plain = SmpMockConfig::default;
+    let fin_after = || SmpMockConfig {
+        server_fin_after_response_on_sid: Some(0),
+        ..SmpMockConfig::default()
+    };
+    let stalled = |fin| SmpMockConfig {
+        stall_ack_on_sid: Some(0),
+        server_fin_after_response_on_sid: fin,
+        ..SmpMockConfig::default()
+    };
+    let then = |setup: &[u8], frames: &[Vec<u8>]| [setup, frames.concat().as_slice()].concat();
+    let empty_data = |seqs: std::ops::RangeInclusive<u32>, window| {
+        seqs.map(|seq| frame(DATA, 0, seq, window, &[]))
+            .collect::<Vec<_>>()
+    };
+
+    // SID 0 open (SESSION ESTABLISHED).
+    let open = frame(SYN, 0, 0, 4, &[]);
+    // With `fin_after`, the mock answers BATCH_A and then sends FIN (FIN SENT):
+    // its receive window is 5 once it has read one DATA.
+    let fin_sent = then(&open, &[frame(DATA, 0, 1, 4, &BATCH_A)]);
+    let answered: Vec<Sent> = vec![(DATA, 0, 1, 5, 47), (FIN, 0, 1, 5, 0)];
+    // Both sides sent FIN: the mock answers the client's and recycles SID 0.
+    let closed = then(&open, &[frame(FIN, 0, 0, 4, &[])]);
+    let fin_reply: Sent = (FIN, 0, 0, 4, 0);
+    let mut bad_smid = open.clone();
+    bad_smid[0] = 0x52;
+
+    let rows: Vec<(&str, SmpMockConfig, Vec<u8>, Vec<Sent>, Outcome)> = vec![
+        // Header.
         (
-            frame(1, 1, 0, 4, &[]),
-            "SMP SYN for SID 1 skips ahead of the next new SID 0",
+            "2.2.1 MUST: SMID is 0x53",
+            plain(),
+            bad_smid,
+            vec![],
+            Closed("Invalid SMP SMID: 0x52"),
         ),
         (
-            [frame(1, 0, 0, 4, &[]), frame(8, 0, 2, 4, &[])].concat(),
-            "SMP DATA SEQNUM error on SID 0: expected 1, got 2",
+            "2.2.1.1: FLAGS names a packet type",
+            plain(),
+            frame(0x00, 0, 0, 4, &[]),
+            vec![],
+            Closed("Invalid SMP control flags: 0x00"),
         ),
         (
-            [frame(1, 0, 0, 4, &[]), frame(2, 0, 0, 3, &[])].concat(),
-            "SMP ACK WNDW regressed on SID 0",
+            "2.2.1.1 MUST NOT: SYN with ACK",
+            plain(),
+            frame(0x03, 0, 0, 4, &[]),
+            vec![],
+            Closed("Invalid SMP control flags: 0x03"),
         ),
         (
-            [frame(1, 0, 0, 4, &[]), frame(1, 0, 0, 4, &[])].concat(),
-            "Duplicate SMP SYN for active SID 0",
+            "2.2.1.1 MUST NOT: ACK with FIN",
+            plain(),
+            frame(0x06, 0, 0, 4, &[]),
+            vec![],
+            Closed("Invalid SMP control flags: 0x06"),
         ),
-        // MS-TDS 2.2.3.1.3: past the 4,096 bytes the login granted.
         (
+            "2.2.1.1 MUST NOT: FIN with DATA",
+            plain(),
+            frame(0x0C, 0, 0, 4, &[]),
+            vec![],
+            Closed("Invalid SMP control flags: 0x0c"),
+        ),
+        (
+            "2.2.1.1: an undefined flag",
+            plain(),
+            frame(0x80, 0, 0, 4, &[]),
+            vec![],
+            Closed("Invalid SMP control flags: 0x80"),
+        ),
+        (
+            "2.2.2 MUST: SYN LENGTH is 16",
+            plain(),
+            header(SYN, 0, 17, 0, 4),
+            vec![],
+            Closed("Invalid SMP Syn length: 17"),
+        ),
+        (
+            "2.2.3 MUST: ACK LENGTH is 16",
+            plain(),
+            header(ACK, 0, 15, 0, 4),
+            vec![],
+            Closed("Invalid SMP Ack length: 15"),
+        ),
+        (
+            "2.2.4 MUST: FIN LENGTH is 16",
+            plain(),
+            header(FIN, 0, 32, 0, 4),
+            vec![],
+            Closed("Invalid SMP Fin length: 32"),
+        ),
+        (
+            "2.2.5 MUST: DATA LENGTH is at least 16",
+            plain(),
+            header(DATA, 0, 15, 1, 4),
+            vec![],
+            Closed("Invalid SMP DATA length: 15"),
+        ),
+        (
+            "2.2.5: an empty DATA",
+            plain(),
+            then(&open, &[frame(DATA, 0, 1, 4, &[])]),
+            vec![],
+            Accepted,
+        ),
+        (
+            "3.1.7: a header cut short by the end of the stream",
+            plain(),
+            then(&open, &[frame(DATA, 0, 1, 4, &BATCH_A)[..10].to_vec()]),
+            vec![],
+            Accepted,
+        ),
+        (
+            "3.1.7: a payload cut short by the end of the stream",
+            plain(),
+            then(&open, &[frame(DATA, 0, 1, 4, &BATCH_A)[..30].to_vec()]),
+            vec![],
+            Accepted,
+        ),
+        // SYN.
+        (
+            "3.2.4.1, 3.1.5.1.1: SYN opens a session, and DATA in sequence is answered",
+            plain(),
+            then(&open, &[frame(DATA, 0, 1, 4, &BATCH_A)]),
+            vec![(DATA, 0, 1, 5, 47)],
+            Accepted,
+        ),
+        (
+            "SQL Server parity (3.3.2.2): a SYN that skips ahead of the next new SID",
+            plain(),
+            frame(SYN, 1, 0, 4, &[]),
+            vec![],
+            Closed("SMP SYN for SID 1 skips ahead of the next new SID 0"),
+        ),
+        (
+            "3.1.5.1 MUST: SYN for an established session",
+            plain(),
+            then(&open, &[open.clone()]),
+            vec![],
+            Closed("Duplicate SMP SYN for active SID 0"),
+        ),
+        (
+            "3.1.5.1 MUST: SYN for a session in FIN SENT",
+            fin_after(),
+            then(&fin_sent, &[open.clone()]),
+            answered.clone(),
+            Closed("Duplicate SMP SYN for active SID 0"),
+        ),
+        (
+            "3.1.4.4: SYN reopens a SID both sides closed",
+            plain(),
+            then(&closed, &[open.clone(), frame(DATA, 0, 1, 4, &BATCH_A)]),
+            vec![fin_reply, (DATA, 0, 1, 5, 47)],
+            Accepted,
+        ),
+        (
+            "2.2.2 SHOULD, 3.2.4.1 MAY: SYN SEQNUM other than 0",
+            plain(),
+            frame(SYN, 0, 1, 4, &[]),
+            vec![],
+            Recorded("SMP SYN SEQNUM 1 on SID 0 is not 0 (MC-SMP 2.2.2, 3.2.4.1)"),
+        ),
+        (
+            "3.1.5.2.1: SYN WNDW 0 grants no DATA",
+            plain(),
+            [frame(SYN, 0, 0, 0, &[]), frame(DATA, 0, 1, 0, &BATCH_A)].concat(),
+            vec![],
+            Accepted,
+        ),
+        (
+            "3.1.5.2.1: after SYN WNDW 0, an ACK grants the DATA",
+            plain(),
             [
-                frame(1, 0, 0, 4, &[]),
-                frame(
-                    8,
+                frame(SYN, 0, 0, 0, &[]),
+                frame(DATA, 0, 1, 0, &BATCH_A),
+                frame(ACK, 0, 1, 1, &[]),
+            ]
+            .concat(),
+            vec![(DATA, 0, 1, 5, 47)],
+            Accepted,
+        ),
+        // ACK.
+        (
+            "3.1.5.1 MUST: ACK for an unknown SID",
+            plain(),
+            frame(ACK, 1, 0, 4, &[]),
+            vec![],
+            Closed("SMP ACK for unknown SID 1"),
+        ),
+        (
+            "3.1.5.1.2: ACK with the last DATA SEQNUM and a wider WNDW",
+            plain(),
+            then(&open, &[frame(ACK, 0, 0, 6, &[])]),
+            vec![],
+            Accepted,
+        ),
+        (
+            "3.1.5.1.2 MUST: ACK SEQNUM other than the last DATA's",
+            plain(),
+            then(&open, &[frame(ACK, 0, 5, 4, &[])]),
+            vec![],
+            Closed("SMP ACK SEQNUM mismatch on SID 0: expected 0, got 5"),
+        ),
+        (
+            "3.1.5.1 MUST: ACK WNDW below the window the peer granted",
+            plain(),
+            then(&open, &[frame(ACK, 0, 0, 3, &[])]),
+            vec![],
+            Closed("SMP ACK WNDW regressed on SID 0"),
+        ),
+        (
+            "3.1.5.1.2: ACK in FIN SENT",
+            fin_after(),
+            then(&fin_sent, &[frame(ACK, 0, 1, 6, &[])]),
+            answered.clone(),
+            Accepted,
+        ),
+        (
+            "3.1.5.2.2: ACK in FIN SENT after DATA the mock ignored",
+            fin_after(),
+            then(
+                &fin_sent,
+                &[frame(DATA, 0, 2, 5, &BATCH_B), frame(ACK, 0, 2, 5, &[])],
+            ),
+            answered.clone(),
+            Accepted,
+        ),
+        (
+            "3.1.5.2.1: DATA the mock ignored still sets the peer's window",
+            fin_after(),
+            then(
+                &fin_sent,
+                &[frame(DATA, 0, 2, 6, &[]), frame(ACK, 0, 2, 5, &[])],
+            ),
+            answered.clone(),
+            Closed("SMP ACK WNDW regressed on SID 0"),
+        ),
+        (
+            "3.1.5.1 MUST: ACK WNDW regressed in FIN SENT",
+            fin_after(),
+            then(&fin_sent, &[frame(ACK, 0, 1, 3, &[])]),
+            answered.clone(),
+            Closed("SMP ACK WNDW regressed on SID 0"),
+        ),
+        (
+            "3.1.5.1 MUST, 3.1.5.1.2 SHOULD: ACK after both sides' FIN",
+            plain(),
+            then(&closed, &[frame(ACK, 0, 0, 4, &[])]),
+            vec![fin_reply],
+            Closed("SMP ACK for unknown SID 0"),
+        ),
+        // FIN.
+        (
+            "3.1.5.1 MUST: FIN for an unknown SID",
+            plain(),
+            frame(FIN, 1, 0, 4, &[]),
+            vec![],
+            Closed("SMP FIN for unknown SID 1"),
+        ),
+        (
+            "3.1.5.1.3: FIN closes an established session and is answered",
+            plain(),
+            closed.clone(),
+            vec![fin_reply],
+            Accepted,
+        ),
+        (
+            "3.1.5.1 MUST: FIN SEQNUM beyond the window (SYN WNDW 4, FIN SEQNUM 5 WNDW 3)",
+            plain(),
+            then(&open, &[frame(FIN, 0, 5, 3, &[])]),
+            vec![],
+            Closed("SMP FIN beyond the advertised window on SID 0: SEQNUM 5, WNDW 4"),
+        ),
+        (
+            "3.1.5.1 MUST: FIN WNDW below the window the peer granted",
+            plain(),
+            then(&open, &[frame(FIN, 0, 0, 3, &[])]),
+            vec![],
+            Closed("SMP FIN WNDW regressed on SID 0"),
+        ),
+        (
+            "2.2.1 SHOULD, 3.1.5.1.3 MAY: FIN SEQNUM other than the last DATA's still closes",
+            plain(),
+            then(&open, &[frame(FIN, 0, 2, 4, &[]), open.clone()]),
+            vec![fin_reply],
+            Recorded(
+                "SMP FIN SEQNUM 2 on SID 0 is not the last DATA SEQNUM 0 (MC-SMP 2.2.1, 3.1.5.1.3)",
+            ),
+        ),
+        (
+            "3.1.5.1.3: FIN in FIN SENT recycles the session unanswered",
+            fin_after(),
+            then(&fin_sent, &[frame(FIN, 0, 1, 5, &[]), open.clone()]),
+            answered.clone(),
+            Accepted,
+        ),
+        (
+            "3.1.5.1 MUST: FIN SEQNUM beyond the window in FIN SENT",
+            fin_after(),
+            then(&fin_sent, &[frame(FIN, 0, 6, 5, &[])]),
+            answered.clone(),
+            Closed("SMP FIN beyond the advertised window on SID 0: SEQNUM 6, WNDW 5"),
+        ),
+        (
+            "3.1.5.1 MUST: FIN WNDW regressed in FIN SENT",
+            fin_after(),
+            then(&fin_sent, &[frame(FIN, 0, 1, 3, &[])]),
+            answered.clone(),
+            Closed("SMP FIN WNDW regressed on SID 0"),
+        ),
+        (
+            "3.1.5.2.2: FIN after DATA the mock ignored carries that DATA's SEQNUM",
+            fin_after(),
+            then(
+                &fin_sent,
+                &[frame(DATA, 0, 2, 5, &[]), frame(FIN, 0, 2, 5, &[])],
+            ),
+            answered.clone(),
+            Accepted,
+        ),
+        (
+            "2.2.1: FIN at the window's edge, after ignored DATA used all of it",
+            fin_after(),
+            then(
+                &fin_sent,
+                &[empty_data(2..=5, 5).concat(), frame(FIN, 0, 5, 5, &[])],
+            ),
+            answered.clone(),
+            Accepted,
+        ),
+        (
+            "3.1.5.1 MUST, 3.1.5.1.3 SHOULD: FIN after both sides' FIN",
+            plain(),
+            then(&closed, &[frame(FIN, 0, 0, 4, &[])]),
+            vec![fin_reply],
+            Closed("SMP FIN for unknown SID 0"),
+        ),
+        (
+            "2.2.1: the mock's FIN grants no more window than a stall leaves",
+            stalled(Some(0)),
+            then(&fin_sent, &[frame(FIN, 0, 1, 4, &[])]),
+            vec![(DATA, 0, 1, 4, 47), (FIN, 0, 1, 4, 0)],
+            Accepted,
+        ),
+        // DATA.
+        (
+            "3.1.5.1 MUST: DATA for an unknown SID",
+            plain(),
+            frame(DATA, 99, 1, 4, &[]),
+            vec![],
+            Closed("SMP DATA for unknown SID 99"),
+        ),
+        (
+            "3.1.5.1.1 MUST: DATA SEQNUM other than the last plus one",
+            plain(),
+            then(&open, &[frame(DATA, 0, 2, 4, &[])]),
+            vec![],
+            Closed("SMP DATA SEQNUM error on SID 0: expected 1, got 2"),
+        ),
+        (
+            "3.1.5.1 MUST: DATA WNDW below the window the peer granted",
+            plain(),
+            then(&open, &[frame(DATA, 0, 1, 3, &[])]),
+            vec![],
+            Closed("SMP DATA WNDW regressed on SID 0"),
+        ),
+        (
+            "3.1.5.1 MUST: DATA beyond the window the mock advertised",
+            stalled(None),
+            then(&open, &empty_data(1..=5, 4)),
+            vec![],
+            Closed("SMP DATA beyond the advertised window on SID 0: SEQNUM 5, WNDW 4"),
+        ),
+        (
+            "3.1.5.1.1: DATA in FIN SENT is ignored",
+            fin_after(),
+            then(&fin_sent, &[frame(DATA, 0, 2, 5, &BATCH_B)]),
+            answered.clone(),
+            Accepted,
+        ),
+        (
+            "2.2.1 MUST, 3.1.7: DATA out of sequence in FIN SENT",
+            fin_after(),
+            then(&fin_sent, &[frame(DATA, 0, 3, 5, &[])]),
+            answered.clone(),
+            Closed("SMP DATA SEQNUM error on SID 0: expected 2, got 3"),
+        ),
+        (
+            "3.1.5.1 MUST: DATA WNDW regressed in FIN SENT",
+            fin_after(),
+            then(&fin_sent, &[frame(DATA, 0, 2, 3, &[])]),
+            answered.clone(),
+            Closed("SMP DATA WNDW regressed on SID 0"),
+        ),
+        (
+            "3.1.5.1 MUST: DATA beyond the window in FIN SENT",
+            fin_after(),
+            then(&fin_sent, &empty_data(2..=6, 5)),
+            answered.clone(),
+            Closed("SMP DATA beyond the advertised window on SID 0: SEQNUM 6, WNDW 5"),
+        ),
+        (
+            "3.1.5.1 MUST, 3.1.5.1.1 SHOULD: DATA after both sides' FIN",
+            plain(),
+            then(&closed, &[frame(DATA, 0, 1, 4, &[])]),
+            vec![fin_reply],
+            Closed("SMP DATA for unknown SID 0"),
+        ),
+        (
+            "MS-TDS 2.2.3.1.3: a TDS packet longer than the 4,096 bytes the mock negotiates",
+            plain(),
+            then(
+                &open,
+                &[frame(
+                    DATA,
                     0,
                     1,
                     4,
                     &batch_packet(0x01, &batch_body(&padded_query(2485))),
-                ),
-            ]
-            .concat(),
-            "Unsupported TDS packet on SID 0: Protocol error: TDS packet length 5000 is longer \
-             than the 4096 bytes the mock negotiates",
+                )],
+            ),
+            vec![],
+            Closed(
+                "Unsupported TDS packet on SID 0: Protocol error: TDS packet length 5000 is \
+                 longer than the 4096 bytes the mock negotiates",
+            ),
         ),
     ];
-    for (bytes, expected) in cases {
-        let (mut client, task) = start_engine(SmpMockConfig::default(), registry());
+
+    let mut failures = Vec::new();
+    for (rule, config, bytes, sent, outcome) in rows {
+        let (mut client, task) = start_engine(config, registry());
         client.write_all(&bytes).await.unwrap();
-        let (result, _) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
-        assert!(
-            matches!(result, Err(ProtocolError::Protocol(ref message)) if message == expected),
-            "wrong rejection for {expected}: {result:?}"
+        // The end of the stream follows every row, so a mock that wrongly keeps
+        // the connection open still ends, and the row reports it.
+        client.shutdown().await.unwrap();
+        let (result, details) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+        let observed = (
+            result.err().map(|error| match error {
+                ProtocolError::Protocol(message) => message,
+                other => format!("{other:?}"),
+            }),
+            details.protocol_violations,
+            sent_frames(&mut client).await,
         );
-        let mut byte = [0];
-        assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+        let expected = match outcome {
+            Closed(message) => (Some(message.to_string()), vec![message.to_string()], sent),
+            Accepted => (None, vec![], sent),
+            Recorded(message) => (None, vec![message.to_string()], sent),
+        };
+        if observed != expected {
+            failures.push(format!(
+                "{rule}\n  expected {expected:?}\n  observed {observed:?}"
+            ));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A DATA frame may carry several TDS packets (MC-SMP 2.2.1): a batch sent as a

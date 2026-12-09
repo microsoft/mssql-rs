@@ -244,11 +244,12 @@ pub struct SmpConnectionDetails {
     /// `(SID, SEQNUM, WNDW)` of each client `ACK`, in arrival order.
     pub client_acks: Vec<(u16, u32, u32)>,
     /// Client protocol violations. The mock closes the connection on each but
-    /// two, which it records and tolerates: a request sent on a session before
-    /// the response to its previous request ended, which it queues (MS-TDS
-    /// 3.3.5.9), and, from TDS 7.3 on, a request packet that does not end its
-    /// message but is shorter than the packet size (MS-TDS 2.2.3.1.3), once
-    /// per message.
+    /// these, which it records and tolerates as a server may: a request sent on
+    /// a session before the response to its previous request ended, which it
+    /// queues (MS-TDS 3.3.5.9); from TDS 7.3 on, a request packet that does not
+    /// end its message but is shorter than the packet size (MS-TDS 2.2.3.1.3),
+    /// once per message; a SYN whose SEQNUM is not 0 (MC-SMP 2.2.2, 3.2.4.1);
+    /// and a FIN whose SEQNUM is not the last DATA's (MC-SMP 2.2.1, 3.1.5.1.3).
     pub protocol_violations: Vec<String>,
     /// `(SID, call)` of each RPC request calling a procedure by `ProcID`, in
     /// arrival order (MS-TDS 2.2.6.6), such as `sp_prepexec`, `sp_execute` or
@@ -698,6 +699,14 @@ where
                             details.smp_syn_count += 1;
                             details.opened_sids.push(header.sid);
                             details.syn_windows.push((header.sid, header.wndw));
+                            // A SYN's SEQNUM SHOULD be 0 (MC-SMP 2.2.2), and a server
+                            // MAY close the connection otherwise (3.2.4.1).
+                            if header.seqnum != 0 {
+                                details.protocol_violations.push(format!(
+                                    "SMP SYN SEQNUM {} on SID {} is not 0 (MC-SMP 2.2.2, 3.2.4.1)",
+                                    header.seqnum, header.sid
+                                ));
+                            }
                             sessions.insert(
                                 header.sid,
                                 ServerSmpSession::new(header.sid, header.wndw),
@@ -736,6 +745,30 @@ where
                                     header.sid
                                 )));
                             };
+                            // MC-SMP 3.1.5.1: a FIN, like every packet on a session, stays
+                            // within the window last advertised (2.2.1) and keeps WNDW from
+                            // regressing.
+                            if !seq_le(header.seqnum, session.last_high_water_for_recv) {
+                                return Err(ProtocolError::Protocol(format!(
+                                    "SMP FIN beyond the advertised window on SID {}: SEQNUM {}, WNDW {}",
+                                    header.sid, header.seqnum, session.last_high_water_for_recv
+                                )));
+                            }
+                            if !seq_ge(header.wndw, session.high_water_for_send) {
+                                return Err(ProtocolError::Protocol(format!(
+                                    "SMP FIN WNDW regressed on SID {}",
+                                    header.sid
+                                )));
+                            }
+                            // A FIN's SEQNUM SHOULD stay the last DATA's (MC-SMP 2.2.1), and
+                            // a server MAY close the connection otherwise (3.1.5.1.3).
+                            if header.seqnum != session.seq_num_for_recv {
+                                details.protocol_violations.push(format!(
+                                    "SMP FIN SEQNUM {} on SID {} is not the last DATA SEQNUM {} \
+                                     (MC-SMP 2.2.1, 3.1.5.1.3)",
+                                    header.seqnum, header.sid, session.seq_num_for_recv
+                                ));
+                            }
                             let active =
                                 session.request_pending() || session.holds_partial_message();
                             session.abort_in_flight();
@@ -771,10 +804,7 @@ where
                                     header.sid
                                 ))
                             })?;
-                            // MC-SMP 3.1.5.1.1: DATA in FIN SENT is ignored.
-                            if session.fin_sent {
-                                continue;
-                            }
+                            // DATA SEQNUMs rise by one (MC-SMP 2.2.1) in every state.
                             let expected = session.seq_num_for_recv.wrapping_add(1);
                             if header.seqnum != expected {
                                 return Err(ProtocolError::Protocol(format!(
@@ -798,6 +828,12 @@ where
                             }
                             session.seq_num_for_recv = header.seqnum;
                             session.high_water_for_send = header.wndw;
+                            // MC-SMP 3.1.5.1.1: DATA in FIN SENT is ignored, once it has
+                            // passed the checks every packet gets (3.1.5.1) and moved the
+                            // sequence and window the session tracks (3.1.5.2).
+                            if session.fin_sent {
+                                continue;
+                            }
                             session.tds_buffer.extend_from_slice(payload);
 
                             // Higher layer immediately consumes the DATA frame into TDS buffer;
@@ -914,10 +950,15 @@ async fn flush_all_outbound<W: AsyncWrite + Unpin>(
         {
             session.pending_server_fin = false;
             session.fin_sent = true;
+            // A FIN's WNDW grants credit like any packet's (MC-SMP 2.2.1), so it is
+            // stamped, and remembered, as DATA's is.
+            if stalled != Some(sid) {
+                session.last_high_water_for_recv = session.high_water_for_recv;
+            }
             let fin = SmpHeader::fin(
                 session.sid,
                 session.seq_num_for_send,
-                session.high_water_for_recv,
+                session.last_high_water_for_recv,
             );
             write_smp_frame(writer, fin, &[]).await?;
         }
@@ -1706,30 +1747,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn data_beyond_the_advertised_window_is_rejected() {
-        // Without ACKs the client may send SEQNUM 1..=4 only (MC-SMP 3.1.3.1).
-        let cfg = SmpMockConfig {
-            stall_ack_on_sid: Some(0),
-            ..Default::default()
-        };
-        let (mut client_io, server_task) = spawn_mock(cfg);
-        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
-        // Full packets that do not end their message (MS-TDS 2.2.3.1.3), so
-        // the mock answers none of them.
-        let partial = tds_packet(0x01, 0x00, &[0; MAX_PACKET_SIZE - PACKET_HEADER_SIZE]);
-        for seqnum in 1..=5 {
-            write_frame(
-                &mut client_io,
-                SmpHeader::data(0, partial.len(), seqnum, 4),
-                &partial,
-            )
-            .await;
-        }
-        let violation = single_violation(client_io, server_task).await;
-        assert!(violation.contains("SEQNUM 5, WNDW 4"), "{violation}");
-    }
-
-    #[tokio::test]
     async fn syn_skipping_ahead_of_the_next_new_sid_is_rejected() {
         let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
         for sid in [0, 1, 3] {
@@ -1792,83 +1809,6 @@ mod tests {
         .await;
         let violation = single_violation(client_io, server_task).await;
         assert!(violation.contains("length 4"), "{violation}");
-    }
-
-    /// Every SMP protocol error closes the connection as a recorded violation,
-    /// so an empty `protocol_violations` means the client kept the protocol.
-    #[tokio::test]
-    async fn every_smp_protocol_error_is_recorded_as_a_violation() {
-        let syn = frame_bytes(SmpHeader::syn(0, 4), &[]);
-        let mut bad_smid = syn.clone();
-        bad_smid[0] = 0x54;
-        let mut bad_flags = syn.clone();
-        bad_flags[1] = 0x10;
-        let mut long_syn = syn.clone();
-        long_syn[4] = 20;
-        let batch = build_sql_batch_packet("SELECT 1");
-        let data = |sid, seqnum, wndw| {
-            frame_bytes(SmpHeader::data(sid, batch.len(), seqnum, wndw), &batch)
-        };
-        // A 5,000-byte SQL batch packet, past the 4,096 bytes the login
-        // granted (MS-TDS 2.2.3.1.3).
-        let mut padded = tm_body(0, 0)[..22].to_vec();
-        padded.extend(
-            format!("SELECT 1{}", " ".repeat(2477))
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes),
-        );
-        let oversized = tds_packet(0x01, 0x01, &padded);
-        assert_eq!(oversized.len(), 5000);
-        let cases = [
-            ("Invalid SMP SMID", vec![bad_smid]),
-            ("Invalid SMP control flags", vec![bad_flags]),
-            ("Invalid SMP Syn length", vec![long_syn]),
-            ("Duplicate SMP SYN", vec![syn.clone(), syn.clone()]),
-            (
-                "SMP ACK for unknown SID",
-                vec![frame_bytes(SmpHeader::ack(1, 0, 4), &[])],
-            ),
-            (
-                "SMP ACK SEQNUM mismatch",
-                vec![syn.clone(), frame_bytes(SmpHeader::ack(0, 5, 4), &[])],
-            ),
-            (
-                "SMP ACK WNDW regressed",
-                vec![syn.clone(), frame_bytes(SmpHeader::ack(0, 0, 3), &[])],
-            ),
-            (
-                "SMP FIN for unknown SID",
-                vec![frame_bytes(SmpHeader::fin(1, 0, 4), &[])],
-            ),
-            ("SMP DATA for unknown SID", vec![data(1, 1, 4)]),
-            ("SMP DATA SEQNUM error", vec![syn.clone(), data(0, 2, 4)]),
-            ("SMP DATA WNDW regressed", vec![syn.clone(), data(0, 1, 3)]),
-            (
-                "longer than the 4096 bytes",
-                vec![
-                    syn.clone(),
-                    frame_bytes(SmpHeader::data(0, oversized.len(), 1, 4), &oversized),
-                ],
-            ),
-        ];
-        let mut unrecorded = Vec::new();
-        for (expected, frames) in cases {
-            let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
-            client_io.write_all(&frames.concat()).await.unwrap();
-            let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
-                .await
-                .expect("mock closed the connection")
-                .unwrap();
-            drop(client_io);
-            assert!(
-                matches!(&result, Err(ProtocolError::Protocol(message)) if message.contains(expected)),
-                "{expected}: {result:?}"
-            );
-            if !matches!(&details.protocol_violations[..], [only] if only.contains(expected)) {
-                unrecorded.push(format!("{expected}: {:?}", details.protocol_violations));
-            }
-        }
-        assert!(unrecorded.is_empty(), "{unrecorded:#?}");
     }
 
     /// Each client frame the mock accepts is published through `on_update`
@@ -3289,5 +3229,16 @@ mod tests {
             assert!(result.is_ok(), "{case}: {result:?}");
             assert_eq!(details.protocol_violations, expected, "{case}");
         }
+    }
+
+    /// SEQNUM and WNDW are serial numbers that wrap at 2^32 (MC-SMP 2.2.1), so
+    /// the window checks hold across the wrap, and a value more than 2^31 ahead
+    /// reads as behind.
+    #[test]
+    fn sequence_numbers_compare_across_the_wrap() {
+        assert!(seq_lt(u32::MAX, 0) && seq_le(u32::MAX, 2) && seq_ge(1, u32::MAX - 1));
+        assert!(seq_le(5, 5) && seq_ge(5, 5) && !seq_lt(5, 5));
+        assert!(!seq_le(3, u32::MAX) && !seq_ge(u32::MAX, 3));
+        assert!(seq_lt(0, 0x8000_0000) && !seq_lt(0, 0x8000_0001));
     }
 }
