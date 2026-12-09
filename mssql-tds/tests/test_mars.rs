@@ -1762,6 +1762,57 @@ async fn mock_mars_lease_dropped_awaiting_its_cancel_retires_the_connection() {
     assert!(smp.fin_sids.is_empty(), "{smp:?}");
 }
 
+/// A leased session's BEGIN dropped after it went out and before its response
+/// was read may have begun the connection-wide transaction unseen: settling
+/// the session skips the response, so the client would go on with no
+/// transaction while the server runs the next requests inside one. The
+/// connection is retired before the transaction lock is released, as on the
+/// shared path, so a sibling's request fails instead of reaching the server.
+#[tokio::test]
+async fn mock_mars_leased_begin_dropped_before_its_response_retires_the_connection() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 1", int_rows_response("v", &[1]));
+        reg.register(ENV_PROBE, env_probe_response("master", "us_english"));
+        reg.register(
+            mssql_mock_tds::TM_BEGIN_DELAY_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_millis(500)),
+        );
+    }
+    let client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut sibling = client.create_request().unwrap();
+    let handle = client.mars_handle().unwrap();
+    let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+    let begin_sent = wait_for_smp_details(&store, |smp| {
+        smp.tds_packets.iter().any(|p| p.packet_type == 0x0E)
+    });
+    tokio::select! {
+        begun = lease.begin_transaction(TransactionIsolationLevel::ReadCommitted, None) => {
+            panic!("the BEGIN's response is delayed: {begun:?}")
+        }
+        _ = begin_sent => {}
+    }
+    lease.release();
+
+    let ran = sibling.execute("SELECT 1".to_string(), ()).await;
+    assert!(matches!(ran, Err(Error::ConnectionClosed(_))), "{ran:?}");
+    assert!(client.is_connection_dead());
+    let smp = first_smp_details(&store).await;
+    assert!(
+        smp.tds_packets.iter().all(|p| p.packet_type != 0x01),
+        "a request reached the server after the BEGIN: {:?}",
+        smp.tds_packets
+    );
+
+    drop(sibling);
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 /// A response whose final DONE arrives in a packet without EOM, followed by a
 /// packet carrying only EOM, has ended when that DONE is read: its outputs are
 /// kept and its session is cached once the last packet is read, with no

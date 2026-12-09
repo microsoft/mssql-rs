@@ -3056,9 +3056,11 @@ pub(crate) struct SharedTransactionOutcome {
 /// Retires the connection when a transaction manager request is dropped after it
 /// may have reached the server but before its response was read: the server can
 /// have changed the connection-wide transaction without the client seeing it.
-struct TmRequestInFlight<'a> {
-    mars: &'a MarsConnection,
-    armed: bool,
+/// Declared after the `txn_barrier` write guard, it drops first, so the
+/// connection is retired before the barrier is released.
+pub(crate) struct TmRequestInFlight<'a> {
+    pub(crate) mars: &'a MarsConnection,
+    pub(crate) armed: bool,
 }
 
 impl Drop for TmRequestInFlight<'_> {

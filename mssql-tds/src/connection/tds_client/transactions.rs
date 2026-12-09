@@ -317,6 +317,14 @@ impl TdsClient {
                 return Ok(false);
             }
             let begin = matches!(transaction_params, TransactionManagementType::Begin(_));
+            // A future dropped between the send and the response's end leaves a
+            // change to the connection-wide transaction unseen, which the
+            // dropped session's settlement cannot tell: retire the connection,
+            // as the shared path does.
+            let mut in_flight = crate::connection::mars::TmRequestInFlight {
+                mars: &mars,
+                armed: true,
+            };
             if let Some(state) = self.mars_state.as_mut() {
                 state.in_tm_request = true;
             }
@@ -328,6 +336,7 @@ impl TdsClient {
                     deadline.map(tokio::time::Instant::into_std),
                 )
                 .await;
+            in_flight.armed = false;
             if let Some(state) = self.mars_state.as_mut() {
                 state.in_tm_request = false;
             }
