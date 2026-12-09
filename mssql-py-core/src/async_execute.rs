@@ -36,7 +36,7 @@ use crate::async_session::{
     AsyncConnectionState, CursorId, ExecuteClaim, OperationId, PreflightTask, SessionOperationGuard,
 };
 use crate::async_tracing::{in_cursor_operation_span, record_result_set_status};
-use crate::async_tvp::{StreamingExecution, prepare_streams};
+use crate::async_tvp::{RowStreamError, StreamingExecution, prepare_streams};
 use crate::row_writer::PyRowWriter;
 use crate::types::ParameterHint;
 
@@ -483,7 +483,12 @@ async fn send_tvp_rows(
                 Error::UsageError("No Python row source for streamed TVP".to_string())
             })?;
         let (_, stream) = execution.streams.remove(position);
-        while let Some(values) = stream.next(execution).await.map_err(&mut preserve_error)? {
+        while let Some(values) = stream.next(execution).await.map_err(|error| match error {
+            RowStreamError::Cancelled => {
+                Error::OperationCancelledError("Async query was cancelled".to_string())
+            }
+            RowStreamError::Python(error) => preserve_error(error),
+        })? {
             client.write_streamed_tvp_cells(&values).await?;
         }
         status = match prepared.as_mut() {
@@ -2010,6 +2015,161 @@ asyncio.run(run())",
                 _ => (),
             }
         }
+    }
+
+    #[pyo3::pyfunction]
+    fn execute_streaming_mock<'py>(
+        py: pyo3::Python<'py>,
+        parameters: &pyo3::Bound<'py, pyo3::PyAny>,
+        use_prepare: bool,
+        expect_abort: bool,
+    ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::PyAny>> {
+        use mssql_tds::datatypes::column_values::ColumnValues;
+        use mssql_tds::query::result::ReturnValue;
+        use mssql_tds::test_client_support::{done_no_more, int_columns, return_value};
+        use mssql_tds::token::tokenitems::ReturnValueStatus;
+        use pyo3::prelude::*;
+        use pyo3::types::{PyCFunction, PyTuple};
+
+        let state = Arc::new(AsyncConnectionState::new());
+        let claim = state.claim_execute(1).unwrap();
+        let control = QueryControl::new(state, "execute");
+        control.register_execute(claim.operation_id);
+        let cancel_control = control.clone();
+        let cancel = PyCFunction::new_closure(py, None, None, move |_, _| {
+            cancel_control.cancel();
+            Ok::<_, PyErr>(())
+        })?;
+        let parameters = parameters.call1((cancel,))?.cast_into::<PyTuple>()?;
+        let mut streams = Vec::new();
+        let (operation, rpc_parameters, parameter_signature) =
+            super::bind_parameters("SELECT ?, ?".into(), &parameters, None, &mut streams)?;
+        let streaming = super::StreamingExecution {
+            streams: super::prepare_streams(py, streams)?,
+            control,
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let mut tokens = Vec::new();
+            if use_prepare && !expect_abort {
+                tokens.push(return_value(ReturnValue {
+                    param_ordinal: 0,
+                    param_name: "@handle".into(),
+                    value: ColumnValues::Int(17),
+                    column_metadata: Box::new(int_columns(1).remove(0)),
+                    status: ReturnValueStatus::OutputParam,
+                }));
+            }
+            tokens.extend([done_no_more(), done_no_more()]);
+            let (mut client, sent) = tds_client_from_tokens_capturing(tokens);
+            let prepared = tokio::sync::Mutex::new(PreparedState::default());
+            let result = super::execute_on_client(
+                &mut client,
+                &prepared,
+                &claim,
+                super::ExecuteRequest {
+                    operation: operation.into(),
+                    rpc_parameters,
+                    parameter_signature,
+                    use_prepare,
+                    reset_cursor: false,
+                    timeout: 0,
+                    autocommit: true,
+                    drain_previous: false,
+                    streaming: Some(streaming),
+                },
+            )
+            .await;
+            assert_eq!(result.is_err(), expect_abort);
+            {
+                let wire = sent.lock().unwrap();
+                assert!(wire.len() > 4096, "The row must flush multiple packets");
+                assert_eq!(wire[0], 0x03, "Expected an RPC request");
+                if expect_abort {
+                    assert_eq!(
+                        &wire[wire.len() - 7..wire.len() - 4],
+                        &[0x03, 0x00, 0x08],
+                        "Withdrawal must end with an empty EOM | IGNORE packet"
+                    );
+                }
+            }
+            assert!(!client.has_open_batch());
+            assert!(!client.is_connection_dead());
+            assert!(client.execute("SELECT 1".into(), ()).await.is_ok());
+            match result {
+                Ok(_) => Ok(()),
+                Err(failure) => Err(failure
+                    .python_error
+                    .map(|error| *error)
+                    .unwrap_or_else(|| super::map_execute_error(failure.error, Vec::new()))),
+            }
+        })
+    }
+
+    #[test]
+    fn streaming_execute_preserves_producer_errors_withdrawal_and_cancellation_type() {
+        use pyo3::prelude::*;
+        use pyo3::types::{PyDict, PyModule};
+
+        crate::async_runtime::init();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            let module = PyModule::new(py, "_stream_execute_test").unwrap();
+            module
+                .add_function(pyo3::wrap_pyfunction!(execute_streaming_mock, &module).unwrap())
+                .unwrap();
+            globals
+                .set_item("execute", module.getattr("execute_streaming_mock").unwrap())
+                .unwrap();
+            globals
+                .set_item(
+                    "TVP",
+                    py.get_type::<crate::async_tvp::PyStreamingTableValuedParameter>(),
+                )
+                .unwrap();
+            globals
+                .set_item("Snapshot", py.get_type::<crate::json::JsonSnapshot>())
+                .unwrap();
+            globals
+                .set_item(
+                    "OperationalError",
+                    py.get_type::<crate::async_errors::OperationalError>(),
+                )
+                .unwrap();
+            py.run(
+                c"
+import asyncio
+async def run():
+    for prepared in [False, True]:
+        for mode in ['success', 'producer_error', 'cancel']:
+            original = RuntimeError('original producer error')
+            calls = []
+            def parameters(cancel):
+                def rows():
+                    calls.append(0)
+                    yield [Snapshot('[\"' + 'x' * 12000 + '\"]')]
+                    calls.append(1)
+                    if mode == 'producer_error':
+                        raise original
+                    if mode == 'cancel':
+                        cancel()
+                    yield [None]
+                return (TVP('dbo.T', [244], rows()), 7)
+            try:
+                await asyncio.wait_for(execute(parameters, prepared, mode != 'success'), 10)
+            except OperationalError as error:
+                assert mode == 'cancel' and 'cancel' in str(error).lower()
+            except RuntimeError as error:
+                assert mode == 'producer_error' and error is original, (mode, error)
+            else:
+                assert mode == 'success'
+            assert calls == [0, 1], calls
+asyncio.run(run())
+",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
     }
 
     #[test]

@@ -226,6 +226,18 @@ pub(crate) struct RowStream {
     context_kwargs: Py<PyDict>,
 }
 
+#[derive(Debug)]
+pub(crate) enum RowStreamError {
+    Cancelled,
+    Python(PyErr),
+}
+
+impl From<PyErr> for RowStreamError {
+    fn from(error: PyErr) -> Self {
+        Self::Python(error)
+    }
+}
+
 impl RowStream {
     pub(crate) fn new(
         source: Py<PyStreamingTableValuedParameter>,
@@ -252,7 +264,7 @@ impl RowStream {
     pub(crate) async fn next(
         &self,
         execution: &StreamingExecution,
-    ) -> PyResult<Option<Vec<SqlType>>> {
+    ) -> Result<Option<Vec<SqlType>>, RowStreamError> {
         let (sender, receiver) = oneshot::channel();
         Python::attach(|py| {
             let request = Py::new(
@@ -272,8 +284,10 @@ impl RowStream {
         })?;
         tokio::select! {
             biased;
-            () = execution.control.cancelled() => Err(PyRuntimeError::new_err("TVP sending was cancelled")),
-            result = receiver => result.map_err(|_| PyRuntimeError::new_err("TVP row dispatcher ended without a result"))?,
+            () = execution.control.cancelled() => Err(RowStreamError::Cancelled),
+            result = receiver => result
+                .map_err(|_| PyRuntimeError::new_err("TVP row dispatcher ended without a result"))?
+                .map_err(RowStreamError::Python),
         }
     }
 }
@@ -305,6 +319,13 @@ mod tests {
     use super::*;
     use crate::async_parameters::{ParameterBindingPlan, bind_parameters};
     use crate::async_session::AsyncConnectionState;
+
+    fn producer_error(error: RowStreamError) -> PyErr {
+        match error {
+            RowStreamError::Python(error) => error,
+            RowStreamError::Cancelled => panic!("unexpected cancellation"),
+        }
+    }
 
     fn globals(py: Python<'_>) -> Bound<'_, PyDict> {
         let globals = PyDict::new(py);
@@ -460,7 +481,7 @@ mod tests {
         let stream = RowStream::new(source, &locals)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut count = 0;
-            while let Some(row) = stream.next(&execution).await? {
+            while let Some(row) = stream.next(&execution).await.map_err(producer_error)? {
                 assert!(
                     matches!(&row[0], SqlType::NVarcharMax(Some(json)) if json.to_utf8_string() == "[1]")
                 );
@@ -562,10 +583,13 @@ asyncio.run(run())
         let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
         let stream = RowStream::new(source, &locals)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            stream.next(&execution).await?;
+            stream.next(&execution).await.map_err(producer_error)?;
             if cancel {
                 execution.control.cancel();
-                assert!(stream.next(&execution).await.is_err());
+                assert!(matches!(
+                    stream.next(&execution).await,
+                    Err(RowStreamError::Cancelled)
+                ));
             }
             drop(stream);
             Python::attach(|_| {});
@@ -665,7 +689,7 @@ asyncio.run(run())
             let stream = RowStream::new(source.clone_ref(py), &locals).unwrap();
             (stream, execution, source)
         });
-        let error = stream.next(&execution).await.unwrap_err();
+        let error = producer_error(stream.next(&execution).await.unwrap_err());
         drop(stream);
         assert!(!source.get().started.load(Ordering::Acquire));
         Python::attach(|py| {
@@ -697,7 +721,11 @@ asyncio.run(run())
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let result = if pull_first {
                 let (_, stream) = execution.streams.remove(0);
-                stream.next(&execution).await.map(|_| ())
+                stream
+                    .next(&execution)
+                    .await
+                    .map(|_| ())
+                    .map_err(producer_error)
             } else {
                 Ok(())
             };

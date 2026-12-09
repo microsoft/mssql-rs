@@ -66,8 +66,10 @@ For SDK authors integrating the native runtime:
   Sources are not replayed, and the same adapter cannot be bound twice.
   `executemany` rejects this adapter; the existing eager `TableValuedParameter`
   is unchanged. Producer exceptions are preserved after withdrawing the request
-  or retiring an unrecoverable connection. Cancellation uses the settlement hook
-  described below; partial transmission does not promise transaction rollback.
+  or retiring an unrecoverable connection. Driver cancellation maps to
+  `OperationalError`, including while waiting for a row producer. Cancellation
+  uses the settlement hook described below; partial transmission does not promise
+  transaction rollback.
 - `_ASYNC_JSON_RESULT_VERSION = 1` identifies readonly async cursor
   `native_column_type_ids`: a tuple of TDS type IDs aligned with `description`,
   or `None` without result metadata. Native JSON is `244`, not inferred from a

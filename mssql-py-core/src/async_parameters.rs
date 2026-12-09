@@ -715,10 +715,7 @@ fn validate_hint_count(hints: Option<&[ParameterHint]>, parameter_count: usize) 
     Ok(())
 }
 
-/// Converts one Python value into an RPC parameter and its declaration metadata.
-///
-/// TVPs reject `setinputsizes()` hints and use the default-value status for a
-/// NULL table. Scalar conversion failures are exposed as Python type errors.
+/// Binds streaming TVPs without consuming rows; delegates other parameter values.
 fn execute_parameter(
     name: String,
     value: &Bound<'_, PyAny>,
@@ -754,6 +751,10 @@ fn execute_parameter(
     }
 }
 
+/// Converts one Python value into an RPC parameter and its declaration metadata.
+///
+/// TVPs reject `setinputsizes()` hints and use the default-value status for a
+/// NULL table. Scalar conversion failures are exposed as Python type errors.
 fn rpc_parameter(
     name: String,
     value: &Bound<'_, PyAny>,
