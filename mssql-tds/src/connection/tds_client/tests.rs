@@ -15,6 +15,8 @@ include!("tests/response_drain.rs");
 include!("tests/streamed_write.rs");
 include!("tests/streamed_execution.rs");
 
+#[path = "tests/mars_transaction_stamp.rs"]
+mod mars_transaction_stamp;
 #[path = "tests/request_text.rs"]
 mod request_text;
 #[path = "tests/streamed_tvp.rs"]
