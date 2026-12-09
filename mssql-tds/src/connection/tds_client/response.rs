@@ -1295,6 +1295,10 @@ impl TdsClient {
     /// still open; call `advance` again to move past it.
     #[instrument(skip(self), level = "info")]
     pub async fn advance(&mut self) -> TdsResult<StatementResult> {
+        self.primary_call().advance_impl().await
+    }
+
+    pub(super) async fn advance_impl(&mut self) -> TdsResult<StatementResult> {
         // Moving on ends the previous row set's count and classification, on
         // every path below; the next COLMETADATA brings its own.
         self.last_result_row_count = None;
@@ -1336,8 +1340,12 @@ impl TdsClient {
     /// per-statement counts — the equivalent of ADO.NET's `NextResult`.
     #[instrument(skip(self), level = "info")]
     pub async fn advance_to_rows(&mut self) -> TdsResult<bool> {
+        self.primary_call().advance_to_rows_impl().await
+    }
+
+    pub(super) async fn advance_to_rows_impl(&mut self) -> TdsResult<bool> {
         loop {
-            match self.advance().await? {
+            match self.advance_impl().await? {
                 StatementResult::Rows => return Ok(true),
                 StatementResult::NoRows { .. } => continue,
                 StatementResult::End => return Ok(false),
@@ -1371,6 +1379,10 @@ impl TdsClient {
     /// left to the caller, as msodbcsql returns the error and settles the
     /// cancellation afterwards.
     pub async fn complete_failed_statement(&mut self) -> TdsResult<bool> {
+        self.primary_call().complete_failed_statement_impl().await
+    }
+
+    pub(super) async fn complete_failed_statement_impl(&mut self) -> TdsResult<bool> {
         let in_procedure_tail = if self.failed_statement_done_pending {
             false
         } else if self.failed_row_set_ended_in_procedure() {
@@ -1535,6 +1547,10 @@ impl TdsClient {
     ///
     /// Returns `true` only when the batch is fully exhausted.
     pub async fn complete_current_result(&mut self) -> TdsResult<bool> {
+        self.primary_call().complete_current_result_impl().await
+    }
+
+    pub(super) async fn complete_current_result_impl(&mut self) -> TdsResult<bool> {
         if !self.current_result_set_has_been_read_till_end {
             return Ok(false);
         }
@@ -1561,13 +1577,17 @@ impl TdsClient {
     // Not instrumented: the span pushes ResultSet::next_row over the 4 KiB
     // hot-path future budget. Successful rows still emit `Row Received`.
     pub(crate) async fn get_next_row(&mut self) -> TdsResult<Option<Vec<ColumnValues>>> {
+        self.primary_call().get_next_row_impl().await
+    }
+
+    pub(super) async fn get_next_row_impl(&mut self) -> TdsResult<Option<Vec<ColumnValues>>> {
         let col_count = self
             .current_metadata
             .as_ref()
             .map(|m| m.columns.len())
             .unwrap_or(0);
         let mut writer = DefaultRowWriter::new(col_count);
-        if self.next_row_into(&mut writer).await? {
+        if self.next_row_into_impl(&mut writer).await? {
             Ok(Some(writer.take_row()))
         } else {
             Ok(None)
@@ -1828,18 +1848,18 @@ impl TdsClient {
                 ));
             }
         }
-        while let Some(row) = self.get_next_row().await? {
+        while let Some(row) = self.get_next_row_impl().await? {
             accumulate_cek_entry(&mut result.cek_entries, &row)?;
         }
 
         // Result set 2: per-parameter encryption info.
-        if self.advance_to_rows().await? {
-            while let Some(row) = self.get_next_row().await? {
+        if self.advance_to_rows_impl().await? {
+            while let Some(row) = self.get_next_row_impl().await? {
                 result.parameters.push(parse_parameter_info(&row)?);
             }
         }
 
-        self.close_query().await?;
+        self.close_query_impl().await?;
         Ok(result)
     }
 

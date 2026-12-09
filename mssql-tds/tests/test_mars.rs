@@ -2574,6 +2574,661 @@ async fn mock_mars_primary_has_run_alone_until_another_request_overlaps_its_comm
     let _ = server_handle.await;
 }
 
+/// How a call on a MARS primary fails once it was admitted: the error-exit
+/// column of [`SendEntryPoint`]'s sweep.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ErrorExit {
+    /// The server answers with an error, which the call returns once it has
+    /// read the response's final DONE (`MS-TDS 2.2.7.6`).
+    ServerErrorAfterFinalDone,
+    /// A bulk copy's `INSERT BULK` preamble is answered with an error.
+    RejectedPreamble,
+    /// Part of the request was on the wire when it failed, so it was withdrawn
+    /// with `EOM | IGNORE`, which the server answered (`MS-TDS 2.2.1.7`).
+    CompletedWithdrawal,
+    /// The call fails after its admission and before it sends anything: its
+    /// wait for the transaction lock, which a request's BEGIN holds, times out.
+    FailureBeforeTheSend,
+    /// The response does not arrive within the command's timeout, so the call
+    /// cancels it with `ATTENTION` and returns once it is acknowledged.
+    ResponseTimeout,
+    /// The caller's cancel handle fires while the call waits for its response.
+    Cancelled,
+    /// The caller drops the call's future while it waits for the transaction lock.
+    DroppedBeforeTheSend,
+    /// The caller drops the call's future while it waits for its response.
+    DroppedAwaitingTheResponse,
+}
+
+impl ErrorExit {
+    fn failed_this_way(self, error: &Error) -> bool {
+        match self {
+            Self::ServerErrorAfterFinalDone | Self::RejectedPreamble => {
+                matches!(error, Error::SqlServerError { .. })
+            }
+            Self::CompletedWithdrawal => matches!(
+                error,
+                Error::OperationCancelledError(_) | Error::UsageError(_)
+            ),
+            Self::FailureBeforeTheSend | Self::ResponseTimeout => {
+                matches!(error, Error::TimeoutError(_))
+            }
+            Self::Cancelled => matches!(error, Error::OperationCancelledError(_)),
+            Self::DroppedBeforeTheSend | Self::DroppedAwaitingTheResponse => false,
+        }
+    }
+
+    fn drops_the_call(self) -> bool {
+        matches!(
+            self,
+            Self::DroppedBeforeTheSend | Self::DroppedAwaitingTheResponse
+        )
+    }
+
+    fn holds_the_transaction_lock(self) -> bool {
+        matches!(
+            self,
+            Self::FailureBeforeTheSend | Self::DroppedBeforeTheSend
+        )
+    }
+}
+
+/// Each way an entry point of the sweep fails once admitted that the mock can
+/// make happen: a server error on every entry point whose request carries the
+/// statement it runs, a withdrawal on each path that can withdraw a request
+/// mid-message, and a timeout on each path that takes the transaction lock.
+const ERROR_EXITS: [(SendEntryPoint, ErrorExit); 42] = [
+    (
+        SendEntryPoint::Execute,
+        ErrorExit::ServerErrorAfterFinalDone,
+    ),
+    (
+        SendEntryPoint::InitializeSession,
+        ErrorExit::ServerErrorAfterFinalDone,
+    ),
+    (
+        SendEntryPoint::SpExecuteSql,
+        ErrorExit::ServerErrorAfterFinalDone,
+    ),
+    (
+        SendEntryPoint::StreamedSpExecuteSql,
+        ErrorExit::ServerErrorAfterFinalDone,
+    ),
+    (
+        SendEntryPoint::StoredProcedure,
+        ErrorExit::ServerErrorAfterFinalDone,
+    ),
+    (
+        SendEntryPoint::Prepared,
+        ErrorExit::ServerErrorAfterFinalDone,
+    ),
+    (
+        SendEntryPoint::CursorOpen,
+        ErrorExit::ServerErrorAfterFinalDone,
+    ),
+    (
+        SendEntryPoint::CursorPrepExec,
+        ErrorExit::ServerErrorAfterFinalDone,
+    ),
+    (
+        SendEntryPoint::CursorPrepare,
+        ErrorExit::ServerErrorAfterFinalDone,
+    ),
+    (
+        SendEntryPoint::CursorExecute,
+        ErrorExit::ServerErrorAfterFinalDone,
+    ),
+    (
+        SendEntryPoint::TestUtilPrepare,
+        ErrorExit::ServerErrorAfterFinalDone,
+    ),
+    (SendEntryPoint::BulkCopy, ErrorExit::RejectedPreamble),
+    (
+        SendEntryPoint::BulkCopyInternalTransaction,
+        ErrorExit::RejectedPreamble,
+    ),
+    (SendEntryPoint::BulkCopy, ErrorExit::CompletedWithdrawal),
+    (
+        SendEntryPoint::BulkCopyInternalTransaction,
+        ErrorExit::CompletedWithdrawal,
+    ),
+    (
+        SendEntryPoint::StreamedSpExecuteSql,
+        ErrorExit::CompletedWithdrawal,
+    ),
+    (
+        SendEntryPoint::StreamedPrepared,
+        ErrorExit::CompletedWithdrawal,
+    ),
+    (SendEntryPoint::Execute, ErrorExit::FailureBeforeTheSend),
+    (
+        SendEntryPoint::SpExecuteSql,
+        ErrorExit::FailureBeforeTheSend,
+    ),
+    (
+        SendEntryPoint::StreamedSpExecuteSql,
+        ErrorExit::FailureBeforeTheSend,
+    ),
+    (
+        SendEntryPoint::StoredProcedure,
+        ErrorExit::FailureBeforeTheSend,
+    ),
+    (SendEntryPoint::Prepared, ErrorExit::FailureBeforeTheSend),
+    (SendEntryPoint::CursorOpen, ErrorExit::FailureBeforeTheSend),
+    (SendEntryPoint::CursorFetch, ErrorExit::FailureBeforeTheSend),
+    (SendEntryPoint::CursorClose, ErrorExit::FailureBeforeTheSend),
+    (SendEntryPoint::BulkCopy, ErrorExit::FailureBeforeTheSend),
+    (
+        SendEntryPoint::TestUtilPrepare,
+        ErrorExit::FailureBeforeTheSend,
+    ),
+    (SendEntryPoint::Execute, ErrorExit::ResponseTimeout),
+    (SendEntryPoint::SpExecuteSql, ErrorExit::ResponseTimeout),
+    (SendEntryPoint::StoredProcedure, ErrorExit::ResponseTimeout),
+    (SendEntryPoint::Prepared, ErrorExit::ResponseTimeout),
+    (SendEntryPoint::CursorOpen, ErrorExit::ResponseTimeout),
+    (SendEntryPoint::Execute, ErrorExit::Cancelled),
+    (SendEntryPoint::SpExecuteSql, ErrorExit::Cancelled),
+    (SendEntryPoint::CursorOpen, ErrorExit::Cancelled),
+    (SendEntryPoint::Execute, ErrorExit::DroppedBeforeTheSend),
+    (
+        SendEntryPoint::SpExecuteSql,
+        ErrorExit::DroppedBeforeTheSend,
+    ),
+    (SendEntryPoint::CursorOpen, ErrorExit::DroppedBeforeTheSend),
+    (SendEntryPoint::BulkCopy, ErrorExit::DroppedBeforeTheSend),
+    (
+        SendEntryPoint::Execute,
+        ErrorExit::DroppedAwaitingTheResponse,
+    ),
+    (
+        SendEntryPoint::SpExecuteSql,
+        ErrorExit::DroppedAwaitingTheResponse,
+    ),
+    (
+        SendEntryPoint::CursorOpen,
+        ErrorExit::DroppedAwaitingTheResponse,
+    ),
+];
+
+impl SendEntryPoint {
+    /// Calls this entry point so that it fails through `exit`, as a caller would.
+    async fn fail_through(
+        self,
+        exit: ErrorExit,
+        client: &mut TdsClient,
+    ) -> mssql_tds::core::TdsResult<()> {
+        use mssql_tds::connection::bulk_copy::BulkCopy;
+        use mssql_tds::connection::cursor_ops::CursorClient;
+        use mssql_tds::connection::tds_client::{PreparedStatement, StreamedParamStatus};
+        use mssql_tds::cursor::{CursorConcurrency, CursorScrollOption, FetchDirection};
+        use mssql_tds::datatypes::sql_string::SqlString;
+        use mssql_tds::datatypes::sqltypes::SqlType;
+        use mssql_tds::message::parameters::rpc_parameters::{
+            RpcParameter, StatusFlags, StreamedSqlType,
+        };
+        let streamed = || {
+            RpcParameter::data_at_exec(
+                Some("@v".to_string()),
+                StatusFlags::NONE,
+                StreamedSqlType::NVarcharMax,
+            )
+        };
+        // Shorter than the BEGIN holding the transaction lock.
+        let short = || ExecuteOptions {
+            timeout: Some(1),
+            ..Default::default()
+        };
+        let (scroll, concurrency) = (
+            CursorScrollOption::FORWARD_ONLY,
+            CursorConcurrency::READONLY,
+        );
+        let mut cancel = CancelHandle::new();
+        // A configured budget is what lets a cancelled write withdraw the
+        // request, rather than only stop waiting for it.
+        cancel.set_cancel_timeout_secs(5);
+        let cancellable = || ExecuteOptions {
+            cancel: Some(&cancel),
+            ..Default::default()
+        };
+        // Fires 300 ms into the call, while it waits for a "SLOW" response.
+        let trigger = CancelHandle::new();
+        let cancel_soon = trigger.child_handle();
+        if exit == ErrorExit::Cancelled {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                trigger.cancel();
+            });
+        }
+        let cancelled_soon = || ExecuteOptions {
+            cancel: Some(&cancel_soon),
+            ..Default::default()
+        };
+        let mut orphaned = None;
+        let one_row = || {
+            [GatedIntRow {
+                value: 1,
+                gate: None,
+            }]
+        };
+        fn bulk_copy(client: &mut TdsClient, internal: bool) -> BulkCopy<'_> {
+            BulkCopy::new(client, "dbo.t")
+                .use_internal_transaction(internal)
+                .with_destination_metadata_for_test(int_destination())
+        }
+        let internal = matches!(self, Self::BulkCopyInternalTransaction);
+        match (self, exit) {
+            // The error ends the batch's second result, which the read path reaches.
+            (Self::Execute, ErrorExit::ServerErrorAfterFinalDone) => {
+                client
+                    .execute("SELECT 1; SELECT FAIL".to_string(), ())
+                    .await?;
+                drain_results(client).await
+            }
+            (Self::InitializeSession, ErrorExit::ServerErrorAfterFinalDone) => {
+                client
+                    .initialize_session(TransactionIsolationLevel::ReadCommitted, ())
+                    .await
+            }
+            (Self::SpExecuteSql, ErrorExit::ServerErrorAfterFinalDone) => {
+                client
+                    .execute_sp_executesql("SELECT FAIL".to_string(), Vec::new(), ())
+                    .await?;
+                drain_results(client).await
+            }
+            (Self::StreamedSpExecuteSql, ErrorExit::ServerErrorAfterFinalDone) => {
+                client
+                    .begin_sp_executesql(
+                        "SELECT FAIL WHERE @v IS NOT NULL".to_string(),
+                        vec![streamed()],
+                        (),
+                    )
+                    .await?;
+                client.write_streamed_chunk(&[0x41, 0x00]).await?;
+                client.end_streamed_param().await?;
+                drain_results(client).await
+            }
+            (Self::StoredProcedure, ErrorExit::ServerErrorAfterFinalDone) => {
+                client
+                    .execute_stored_procedure("DBO.FAIL".to_string(), None, None, ())
+                    .await?;
+                drain_results(client).await
+            }
+            (Self::Prepared, ErrorExit::ServerErrorAfterFinalDone) => {
+                let mut statement = PreparedStatement::new("SELECT FAIL");
+                client
+                    .execute_prepared(&mut statement, Vec::new(), &mut orphaned, ())
+                    .await?;
+                drain_results(client).await
+            }
+            (Self::CursorOpen, ErrorExit::ServerErrorAfterFinalDone) => client
+                .cursor_open("SELECT FAIL", scroll, concurrency, 0, None, None)
+                .await
+                .map(|_| ()),
+            (Self::CursorPrepExec, ErrorExit::ServerErrorAfterFinalDone) => client
+                .cursor_prepexec(
+                    "SELECT FAIL",
+                    Vec::new(),
+                    scroll,
+                    concurrency,
+                    0,
+                    None,
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            (Self::CursorPrepare, ErrorExit::ServerErrorAfterFinalDone) => client
+                .cursor_prepare("SELECT FAIL", "", scroll, concurrency, None, None)
+                .await
+                .map(|_| ()),
+            (Self::CursorExecute, ErrorExit::ServerErrorAfterFinalDone) => client
+                .cursor_execute(
+                    1,
+                    vec![RpcParameter::new(
+                        Some("@v".to_string()),
+                        StatusFlags::NONE,
+                        SqlType::NVarchar(
+                            Some(SqlString::from_utf8_string("SELECT FAIL".to_string())),
+                            11,
+                        ),
+                    )],
+                    scroll,
+                    concurrency,
+                    0,
+                    None,
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            (Self::TestUtilPrepare, ErrorExit::ServerErrorAfterFinalDone) => client
+                .execute_sp_prepare_for_test("SELECT FAIL".to_string(), Vec::new(), ())
+                .await
+                .map(|_| ()),
+            (Self::BulkCopy | Self::BulkCopyInternalTransaction, ErrorExit::RejectedPreamble) => {
+                bulk_copy(client, internal)
+                    .write_to_server_zerocopy(one_row())
+                    .await
+                    .map(|_| ())
+            }
+            // Rows filling more than a packet, then a failing row source.
+            (
+                Self::BulkCopy | Self::BulkCopyInternalTransaction,
+                ErrorExit::CompletedWithdrawal,
+            ) => {
+                let rows = (0..2_000)
+                    .map(|value| Ok(GatedIntRow { value, gate: None }))
+                    .chain(std::iter::once(Err(Error::UsageError(
+                        "the row source failed".to_string(),
+                    ))));
+                bulk_copy(client, internal)
+                    .try_write_to_server_zerocopy(rows)
+                    .await
+                    .map(|_| ())
+            }
+            // More than a packet of the value is on the wire when the write is cancelled.
+            (
+                Self::StreamedSpExecuteSql | Self::StreamedPrepared,
+                ErrorExit::CompletedWithdrawal,
+            ) => {
+                let sql = "SELECT 1 WHERE @v IS NOT NULL";
+                let mut statement = PreparedStatement::new(sql);
+                let status = if matches!(self, Self::StreamedPrepared) {
+                    client
+                        .begin_execute_prepared(
+                            &mut statement,
+                            vec![streamed()],
+                            &mut orphaned,
+                            cancellable(),
+                        )
+                        .await?
+                } else {
+                    client
+                        .begin_sp_executesql(sql.to_string(), vec![streamed()], cancellable())
+                        .await?
+                };
+                assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+                client.write_streamed_chunk(&[0x41; 20_000]).await?;
+                cancel.cancel();
+                client.write_streamed_chunk(&[0x41, 0x00]).await
+            }
+            (Self::Execute, ErrorExit::FailureBeforeTheSend) => {
+                client.execute("SELECT 1".to_string(), short()).await?;
+                drain_results(client).await
+            }
+            (Self::SpExecuteSql, ErrorExit::FailureBeforeTheSend) => {
+                client
+                    .execute_sp_executesql("SELECT 1".to_string(), Vec::new(), short())
+                    .await?;
+                drain_results(client).await
+            }
+            (Self::StreamedSpExecuteSql, ErrorExit::FailureBeforeTheSend) => client
+                .begin_sp_executesql(
+                    "SELECT 1 WHERE @v IS NOT NULL".to_string(),
+                    vec![streamed()],
+                    short(),
+                )
+                .await
+                .map(|_| ()),
+            (Self::StoredProcedure, ErrorExit::FailureBeforeTheSend) => {
+                client
+                    .execute_stored_procedure("dbo.p".to_string(), None, None, short())
+                    .await?;
+                drain_results(client).await
+            }
+            (Self::Prepared, ErrorExit::FailureBeforeTheSend) => {
+                let mut statement = PreparedStatement::new("SELECT 1");
+                client
+                    .execute_prepared(&mut statement, Vec::new(), &mut orphaned, short())
+                    .await?;
+                drain_results(client).await
+            }
+            (Self::CursorOpen, ErrorExit::FailureBeforeTheSend) => client
+                .cursor_open("SELECT 2", scroll, concurrency, 0, Some(1), None)
+                .await
+                .map(|_| ()),
+            (Self::CursorFetch, ErrorExit::FailureBeforeTheSend) => client
+                .cursor_fetch(1, FetchDirection::NEXT, 0, 1, Some(1), None)
+                .await
+                .map(|_| ()),
+            (Self::CursorClose, ErrorExit::FailureBeforeTheSend) => {
+                client.cursor_close(1, Some(1), None).await
+            }
+            (Self::BulkCopy, ErrorExit::FailureBeforeTheSend) => bulk_copy(client, internal)
+                .timeout(Duration::from_secs(1))
+                .write_to_server_zerocopy(one_row())
+                .await
+                .map(|_| ()),
+            (Self::TestUtilPrepare, ErrorExit::FailureBeforeTheSend) => client
+                .execute_sp_prepare_for_test("SELECT 2".to_string(), Vec::new(), short())
+                .await
+                .map(|_| ()),
+            // "SLOW" statements are answered after three seconds; a timed-out or
+            // cancelled call sends ATTENTION, and a dropped one just goes away.
+            (
+                Self::Execute,
+                ErrorExit::ResponseTimeout
+                | ErrorExit::Cancelled
+                | ErrorExit::DroppedBeforeTheSend
+                | ErrorExit::DroppedAwaitingTheResponse,
+            ) => {
+                let options = match exit {
+                    ErrorExit::ResponseTimeout => short(),
+                    ErrorExit::Cancelled => cancelled_soon(),
+                    _ => ExecuteOptions::default(),
+                };
+                client.execute("SELECT SLOW".to_string(), options).await?;
+                drain_results(client).await
+            }
+            (
+                Self::SpExecuteSql,
+                ErrorExit::ResponseTimeout
+                | ErrorExit::Cancelled
+                | ErrorExit::DroppedBeforeTheSend
+                | ErrorExit::DroppedAwaitingTheResponse,
+            ) => {
+                let options = match exit {
+                    ErrorExit::ResponseTimeout => short(),
+                    ErrorExit::Cancelled => cancelled_soon(),
+                    _ => ExecuteOptions::default(),
+                };
+                client
+                    .execute_sp_executesql("SELECT SLOW".to_string(), Vec::new(), options)
+                    .await?;
+                drain_results(client).await
+            }
+            (Self::StoredProcedure, ErrorExit::ResponseTimeout) => {
+                client
+                    .execute_stored_procedure("DBO.SLOW".to_string(), None, None, short())
+                    .await?;
+                drain_results(client).await
+            }
+            (Self::Prepared, ErrorExit::ResponseTimeout) => {
+                let mut statement = PreparedStatement::new("SELECT SLOW");
+                client
+                    .execute_prepared(&mut statement, Vec::new(), &mut orphaned, short())
+                    .await?;
+                drain_results(client).await
+            }
+            (
+                Self::CursorOpen,
+                ErrorExit::ResponseTimeout
+                | ErrorExit::Cancelled
+                | ErrorExit::DroppedBeforeTheSend
+                | ErrorExit::DroppedAwaitingTheResponse,
+            ) => {
+                let timeout = (exit == ErrorExit::ResponseTimeout).then_some(1);
+                let handle = (exit == ErrorExit::Cancelled).then(|| cancel_soon.child_handle());
+                client
+                    .cursor_open(
+                        "SELECT SLOW",
+                        scroll,
+                        concurrency,
+                        0,
+                        timeout,
+                        handle.as_ref(),
+                    )
+                    .await
+                    .map(|_| ())
+            }
+            (Self::BulkCopy, ErrorExit::DroppedBeforeTheSend) => bulk_copy(client, internal)
+                .write_to_server_zerocopy(one_row())
+                .await
+                .map(|_| ()),
+            (entry_point, exit) => panic!("no {exit:?} exit is driven for {entry_point:?}"),
+        }
+    }
+}
+
+/// Runs one row of [`ERROR_EXITS`] on a connection of its own and returns what
+/// went wrong, if anything: the call must fail through its exit, give the
+/// primary's session back by the time it returns, and leave the connection
+/// usable.
+async fn primary_error_exit(entry_point: SendEntryPoint, exit: ErrorExit) -> Option<String> {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let fail = || {
+            QueryResponse::error_only(mssql_mock_tds::TerminalError::new(
+                50000,
+                16,
+                "failed on purpose",
+            ))
+        };
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 1", int_rows_response("v", &[1]));
+        reg.register("SELECT 2", int_rows_response("v", &[]));
+        reg.register("SELECT FAIL", fail());
+        // Answers the environment resync that a session settled with its
+        // response unread calls for.
+        reg.register(ENV_PROBE, env_probe_response("master", "us_english"));
+        reg.register("SELECT FAIL WHERE @v IS NOT NULL", fail());
+        reg.register("DBO.FAIL", fail());
+        reg.register("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", fail());
+        reg.register_result_sets(
+            "SELECT 1; SELECT FAIL",
+            vec![
+                mssql_mock_tds::ResultSetResponse::new(int_rows_response("a", &[1]), Vec::new()),
+                mssql_mock_tds::ResultSetResponse::new(fail(), Vec::new()),
+            ],
+        );
+        if exit == ErrorExit::RejectedPreamble {
+            reg.register("INSERT BULK [dbo].[t] ([id] int)", fail());
+        }
+        reg.register(
+            "SELECT SLOW",
+            int_rows_response("v", &[1]).with_delay(Duration::from_secs(3)),
+        );
+        reg.register(
+            "DBO.SLOW",
+            int_rows_response("v", &[1]).with_delay(Duration::from_secs(3)),
+        );
+        if exit.holds_the_transaction_lock() {
+            reg.register(
+                mssql_mock_tds::TM_BEGIN_DELAY_KEY,
+                QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(3)),
+            );
+        }
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let holder = if exit.holds_the_transaction_lock() {
+        let mut holder = client.create_request().unwrap();
+        let begin = tokio::spawn(async move {
+            holder
+                .begin_transaction_with_options(TransactionIsolationLevel::ReadCommitted, None, ())
+                .await
+                .map(|()| holder)
+        });
+        wait_for_smp_details(&store, |smp| {
+            smp.tds_packets.iter().any(|p| p.packet_type == 0x0E)
+        })
+        .await;
+        Some(begin)
+    } else {
+        None
+    };
+    // A dropped call is dropped half a second in, while it still waits.
+    let bound = if exit.drops_the_call() {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(10)
+    };
+    let outcome = tokio::time::timeout(bound, entry_point.fail_through(exit, &mut client))
+        .await
+        .ok();
+    if outcome.is_none() && !exit.drops_the_call() {
+        return Some(format!("{entry_point:?}, {exit:?}: did not return"));
+    }
+    // The lock holder's BEGIN ends and gives its session back, so a session
+    // still active belongs to the primary. Nothing in between releases it.
+    let holder = match holder {
+        Some(begin) => Some(begin.await.unwrap().expect("the lock holder's BEGIN")),
+        None => None,
+    };
+    // A call dropped while the server still runs its request gets the session
+    // back only once that request is cancelled: the settlement sends ATTENTION
+    // and caches the session at its acknowledgement (`MS-TDS 2.2.1.7`), in the
+    // background, with no further call on the client.
+    if exit == ErrorExit::DroppedAwaitingTheResponse {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while client.active_mars_request_count() != 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let attentions = request_count(&store, 0x06).await;
+    let seen = (
+        match &outcome {
+            None => exit.drops_the_call(),
+            Some(Err(error)) => exit.failed_this_way(error),
+            Some(Ok(())) => false,
+        },
+        client.active_mars_request_count(),
+        client.is_connection_dead(),
+    );
+    let next = async {
+        client.execute("SELECT 1".to_string(), ()).await?;
+        drain_results(&mut client).await
+    }
+    .await;
+    drop(holder);
+    let _ = client.close_connection().await;
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    let cancelled = exit != ErrorExit::DroppedAwaitingTheResponse || attentions > 0;
+    (seen != (true, 0, false) || !cancelled || next.is_err()).then(|| {
+        format!(
+            "{entry_point:?}, {exit:?}: (failed through the exit, active, dead) = {seen:?} \
+             after {outcome:?}, {attentions} ATTENTION; next command: {next:?}"
+        )
+    })
+}
+
+/// The error-exit column of [`mock_mars_idle_primary_admits_every_send_entry_point`]:
+/// a primary call that fails once it was admitted gives its session back by the
+/// time it returns, as one that succeeds does, through a server error read to the
+/// response's final DONE, a rejected `INSERT BULK` preamble, a completed
+/// withdrawal, a failure before it sent anything, a response timeout or a
+/// cancellation, and when its future is dropped before it sends. Dropped while
+/// the server still runs its request, it gets the session back once the request
+/// is cancelled, without another call on the client. Otherwise its admission
+/// outlives the call, and a request's internal-transaction bulk copy is refused
+/// as non-exclusive until the primary's next command.
+#[tokio::test]
+async fn mock_mars_primary_gives_its_session_back_on_every_error_exit() {
+    // Each row's future is large; boxed one at a time, the rows never sit on the stack together.
+    let failures: Vec<String> = futures::future::join_all(
+        ERROR_EXITS
+            .iter()
+            .map(|&(entry_point, exit)| Box::pin(primary_error_exit(entry_point, exit))),
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// A command sent by each path that waits for the transaction lock.
 #[derive(Debug, Clone, Copy)]
 enum LockedCommand {

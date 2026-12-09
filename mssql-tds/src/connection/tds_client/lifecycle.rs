@@ -9,6 +9,10 @@ impl TdsClient {
     /// `timeout_secs` bounds cancellation settlement, not the original query.
     /// Zero uses the transport's default settlement timeout.
     pub async fn cancel_query(&mut self, timeout_secs: u32) -> TdsResult<()> {
+        self.primary_call().cancel_query_impl(timeout_secs).await
+    }
+
+    pub(super) async fn cancel_query_impl(&mut self, timeout_secs: u32) -> TdsResult<()> {
         if !self.has_open_batch() {
             return Ok(());
         }
@@ -16,7 +20,7 @@ impl TdsClient {
         cancel.set_cancel_timeout_secs(timeout_secs);
         self.cancel_handle = Some(cancel.child_handle());
         cancel.cancel();
-        match self.close_query().await {
+        match self.close_query_impl().await {
             Err(crate::error::Error::OperationCancelledError(_))
                 if !self.transport.connection_known_dead() =>
             {
@@ -37,12 +41,16 @@ impl TdsClient {
     /// [`cancel_query`](Self::cancel_query); `timeout_secs` bounds that
     /// settlement.
     pub async fn abandon_query(&mut self, timeout_secs: u32) -> TdsResult<()> {
+        self.primary_call().abandon_query_impl(timeout_secs).await
+    }
+
+    pub(super) async fn abandon_query_impl(&mut self, timeout_secs: u32) -> TdsResult<()> {
         let reported = self.info_messages.len();
         self.discarding_response = true;
         let result = if !self.has_open_batch() || self.transport.response_fully_received() {
-            self.close_query().await
+            self.close_query_impl().await
         } else {
-            self.cancel_query(timeout_secs).await
+            self.cancel_query_impl(timeout_secs).await
         };
         self.discarding_response = false;
         self.info_messages.truncate(reported);
@@ -91,6 +99,10 @@ impl TdsClient {
     /// [MARS lifecycle design](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-design.md).
     #[instrument(skip(self), level = "info")]
     pub async fn close_query(&mut self) -> TdsResult<()> {
+        self.primary_call().close_query_impl().await
+    }
+
+    pub(super) async fn close_query_impl(&mut self) -> TdsResult<()> {
         self.interrupted_read_settled = false;
         if !self.has_open_batch() {
             // The request is over even when the walk already reached its end.
@@ -108,7 +120,7 @@ impl TdsClient {
         let mut skipped = SkippedErrors::default();
         // call next row to consume any remaining tokens
         let drain_result = loop {
-            match self.advance_to_rows().await {
+            match self.advance_to_rows_impl().await {
                 Ok(true) => continue,
                 Ok(false) => break Ok(()),
                 // Under `Continue` a statement error leaves the batch open with
@@ -253,6 +265,15 @@ impl TdsClient {
     /// * `Err(_)` - Error sending attention or reading response
     #[instrument(skip(self), level = "info")]
     pub async fn send_attention_with_timeout(&mut self, timeout: Duration) -> TdsResult<bool> {
+        self.primary_call()
+            .send_attention_with_timeout_impl(timeout)
+            .await
+    }
+
+    pub(super) async fn send_attention_with_timeout_impl(
+        &mut self,
+        timeout: Duration,
+    ) -> TdsResult<bool> {
         self.interrupted_read_settled = false;
         if self.mars_primary_idle() && !self.is_connection_dead() {
             self.normalize_after_attention();

@@ -65,7 +65,8 @@ impl TdsClient {
         isolation_level: TransactionIsolationLevel,
         name: Option<String>,
     ) -> TdsResult<()> {
-        self.begin_transaction_with_options(isolation_level, name, ())
+        self.primary_call()
+            .begin_transaction_with_options(isolation_level, name, ())
             .await
     }
 
@@ -85,8 +86,19 @@ impl TdsClient {
         name: Option<String>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
+        self.primary_call()
+            .begin_transaction_with_options_impl(isolation_level, name, options)
+            .await
+    }
+
+    pub(super) async fn begin_transaction_with_options_impl<'a>(
+        &mut self,
+        isolation_level: TransactionIsolationLevel,
+        name: Option<String>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<()> {
         self.start_transaction_request("begin transaction")?;
-        self.execute_transaction_request(
+        self.execute_transaction_request_impl(
             TransactionManagementType::Begin(CreateTxnParams {
                 level: isolation_level,
                 name,
@@ -111,6 +123,17 @@ impl TdsClient {
         name: Option<String>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<bool> {
+        self.primary_call()
+            .begin_transaction_if_none_impl(isolation_level, name, options)
+            .await
+    }
+
+    pub(super) async fn begin_transaction_if_none_impl<'a>(
+        &mut self,
+        isolation_level: TransactionIsolationLevel,
+        name: Option<String>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<bool> {
         self.start_transaction_request("begin transaction")?;
         self.send_transaction_request(
             TransactionManagementType::Begin(CreateTxnParams {
@@ -130,8 +153,12 @@ impl TdsClient {
     /// [`rollback_transaction`](Self::rollback_transaction) to partially undo work.
     #[instrument(skip(self), level = "info")]
     pub async fn save_transaction(&mut self, name: String) -> TdsResult<()> {
+        self.primary_call().save_transaction_impl(name).await
+    }
+
+    pub(super) async fn save_transaction_impl(&mut self, name: String) -> TdsResult<()> {
         self.start_transaction_request("save transaction")?;
-        self.execute_transaction_request(
+        self.execute_transaction_request_impl(
             TransactionManagementType::Save(name),
             ExecuteOptions::default(),
             None,
@@ -151,7 +178,8 @@ impl TdsClient {
         name: Option<String>,
         create_txn_params: Option<CreateTxnParams>,
     ) -> TdsResult<()> {
-        self.commit_transaction_with_options(name, create_txn_params, ())
+        self.primary_call()
+            .commit_transaction_with_options(name, create_txn_params, ())
             .await
     }
 
@@ -163,8 +191,19 @@ impl TdsClient {
         create_txn_params: Option<CreateTxnParams>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
+        self.primary_call()
+            .commit_transaction_with_options_impl(name, create_txn_params, options)
+            .await
+    }
+
+    pub(super) async fn commit_transaction_with_options_impl<'a>(
+        &mut self,
+        name: Option<String>,
+        create_txn_params: Option<CreateTxnParams>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<()> {
         self.start_transaction_request("commit transaction")?;
-        self.execute_transaction_request(
+        self.execute_transaction_request_impl(
             TransactionManagementType::Commit {
                 name,
                 create_txn_params,
@@ -187,7 +226,8 @@ impl TdsClient {
         name: Option<String>,
         create_txn_params: Option<CreateTxnParams>,
     ) -> TdsResult<()> {
-        self.rollback_transaction_with_options(name, create_txn_params, ())
+        self.primary_call()
+            .rollback_transaction_with_options(name, create_txn_params, ())
             .await
     }
 
@@ -199,8 +239,19 @@ impl TdsClient {
         create_txn_params: Option<CreateTxnParams>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
+        self.primary_call()
+            .rollback_transaction_with_options_impl(name, create_txn_params, options)
+            .await
+    }
+
+    pub(super) async fn rollback_transaction_with_options_impl<'a>(
+        &mut self,
+        name: Option<String>,
+        create_txn_params: Option<CreateTxnParams>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<()> {
         self.start_transaction_request("rollback transaction")?;
-        self.execute_transaction_request(
+        self.execute_transaction_request_impl(
             TransactionManagementType::Rollback {
                 name,
                 create_txn_params,
@@ -212,6 +263,17 @@ impl TdsClient {
     }
 
     pub(in crate::connection) async fn execute_transaction_request(
+        &mut self,
+        transaction_params: TransactionManagementType,
+        options: ExecuteOptions<'_>,
+        operation_deadline: Option<Instant>,
+    ) -> TdsResult<()> {
+        self.primary_call()
+            .execute_transaction_request_impl(transaction_params, options, operation_deadline)
+            .await
+    }
+
+    pub(super) async fn execute_transaction_request_impl(
         &mut self,
         transaction_params: TransactionManagementType,
         options: ExecuteOptions<'_>,
@@ -453,6 +515,10 @@ impl TdsClient {
     /// Returns a result set that can be iterated with the normal row-reading API.
     #[instrument(skip(self), level = "info")]
     pub async fn get_dtc_address(&mut self) -> TdsResult<()> {
+        self.primary_call().get_dtc_address_impl().await
+    }
+
+    pub(super) async fn get_dtc_address_impl(&mut self) -> TdsResult<()> {
         if self.command_is_busy() {
             return Err(UsageError(
                 "Cannot get DTC address while another batch is executing.".to_string(),

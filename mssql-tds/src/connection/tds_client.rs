@@ -796,6 +796,44 @@ impl Drop for PrimarySessionHold {
     }
 }
 
+/// One public call on a client, which gives a MARS primary's session back when
+/// the call returns, however it returns: with its result, through an error from
+/// any exit, or by its future being dropped.
+///
+/// Every public method that can admit the primary or read its response runs its
+/// body through one, as `self.primary_call().<method>_impl(..)`, so a response
+/// that ends on an error exit is given back where the call returns, as on its
+/// success path, rather than at the primary's next command (see
+/// [`TdsClient::release_mars_primary_session_if_clean`]). Without MARS, on a
+/// session client and between commands this is one branch; on a primary
+/// mid-response, a few field checks and two relaxed loads. It takes no lock and
+/// adds no await.
+pub(in crate::connection) struct PrimaryCall<'a>(&'a mut TdsClient);
+
+impl std::ops::Deref for PrimaryCall<'_> {
+    type Target = TdsClient;
+
+    fn deref(&self) -> &TdsClient {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for PrimaryCall<'_> {
+    fn deref_mut(&mut self) -> &mut TdsClient {
+        self.0
+    }
+}
+
+impl Drop for PrimaryCall<'_> {
+    fn drop(&mut self) {
+        // While unwinding the client's state may be mid-change; the client's own
+        // drop settles the session then.
+        if self.0.mars_primary_admitted() && !std::thread::panicking() {
+            self.0.release_mars_primary_session_if_clean();
+        }
+    }
+}
+
 /// Active TDS connection to a SQL Server instance.
 ///
 /// Created by [`TdsConnectionProvider::create_client()`](crate::connection_provider::tds_connection_provider::TdsConnectionProvider::create_client).
@@ -2222,6 +2260,12 @@ impl TdsClient {
             .is_some_and(|s| !s.is_child_session && s.primary_token.is_some())
     }
 
+    /// Starts a public call that gives the primary's session back when it
+    /// returns (see [`PrimaryCall`]).
+    pub(in crate::connection) fn primary_call(&mut self) -> PrimaryCall<'_> {
+        PrimaryCall(self)
+    }
+
     /// Whether this is a MARS primary between commands: its transport is a
     /// parked placeholder, and a command must be admitted to get a session.
     fn mars_primary_idle(&self) -> bool {
@@ -2253,13 +2297,14 @@ impl TdsClient {
     /// without the transport being touched again (the last row set's DONE, a
     /// final no-row result, the end of the batch, the response a cursor RPC or
     /// a bulk load reads itself, `close_query`, an acknowledged ATTENTION, a
-    /// cancelled streamed write), and between commands
+    /// cancelled streamed write); where each public call returns or its future
+    /// is dropped (see [`PrimaryCall`]), which covers a response read to its end
+    /// through an error, a completed withdrawal, and a command that failed or
+    /// was dropped before sending its request; and between commands
     /// (`try_prepare_reset_connection`, `wait_for_mars_idle`,
     /// `try_revoke_if_idle`, `close_connection`, and before the primary's next
-    /// admission), which covers responses that ended through an error or an
-    /// interruption and a command that failed before sending its request. A
-    /// no-op without MARS, on session clients, while the batch is open, and
-    /// while the command holds its session for its own request.
+    /// admission). A no-op without MARS, on session clients, while the batch is
+    /// open, and while the command holds its session for its own request.
     ///
     /// An ATTENTION's acknowledgement and the DONE answering a withdrawn
     /// request's `IGNORE` each end their request (`MS-TDS 2.2.1.7`).
@@ -2277,9 +2322,6 @@ impl TdsClient {
     /// inside a transaction the connection is retired: the unread response may
     /// have changed the transaction.
     fn release_mars_primary_session(&mut self, dropping: bool) {
-        let Some(mars) = self.mars.clone() else {
-            return;
-        };
         if !self.mars_primary_admitted() || (!dropping && self.mars_primary_session_held()) {
             return;
         }
@@ -2287,6 +2329,9 @@ impl TdsClient {
         if open && !dropping {
             return;
         }
+        let Some(mars) = self.mars.clone() else {
+            return;
+        };
         let settlement = self.smp_settlement();
         let finished = !open
             && matches!(
@@ -3339,7 +3384,9 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<Duration> {
-        self.check_and_reconnect(timeout_sec, cancel_handle).await
+        self.primary_call()
+            .check_and_reconnect(timeout_sec, cancel_handle)
+            .await
     }
 
     /// Charges whole elapsed seconds against a command-timeout budget.

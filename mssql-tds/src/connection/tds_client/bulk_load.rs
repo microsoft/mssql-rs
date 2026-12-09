@@ -83,6 +83,35 @@ impl TdsClient {
     where
         R: BulkLoadRow,
     {
+        self.primary_call()
+            .try_execute_bulk_load_streaming_zerocopy_impl(
+                table_name,
+                column_metadata,
+                options,
+                timeout_sec,
+                operation_deadline,
+                cancel_handle,
+                rows,
+                resolved_mappings,
+            )
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn try_execute_bulk_load_streaming_zerocopy_impl<R>(
+        &mut self,
+        table_name: String,
+        column_metadata: Vec<BulkCopyColumnMetadata>,
+        options: BulkCopyOptions,
+        timeout_sec: Option<u32>,
+        operation_deadline: Option<Instant>,
+        cancel_handle: Option<&CancelHandle>,
+        rows: impl Iterator<Item = TdsResult<R>>,
+        resolved_mappings: &[ResolvedColumnMapping],
+    ) -> TdsResult<u64>
+    where
+        R: BulkLoadRow,
+    {
         if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
@@ -284,7 +313,9 @@ impl TdsClient {
                 } else {
                     drop(message);
                     let attention_timeout = Duration::from_secs(ATTENTION_TIMEOUT_SECONDS);
-                    let _ = self.send_attention_with_timeout(attention_timeout).await;
+                    let _ = self
+                        .send_attention_with_timeout_impl(attention_timeout)
+                        .await;
                 }
                 return Err(original_error);
             }

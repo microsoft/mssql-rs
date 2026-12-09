@@ -38,6 +38,18 @@ impl TdsClient {
         orphaned: &mut Option<StatementId>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
+        self.primary_call()
+            .execute_prepared_impl(statement, named_params, orphaned, options)
+            .await
+    }
+
+    pub(super) async fn execute_prepared_impl<'a>(
+        &mut self,
+        statement: &mut PreparedStatement,
+        named_params: Vec<RpcParameter>,
+        orphaned: &mut Option<StatementId>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<StatementResult> {
         if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
@@ -108,7 +120,8 @@ impl TdsClient {
     where
         I: IntoIterator<Item = TdsResult<(usize, Vec<RpcParameter>)>>,
     {
-        self.execute_prepared_batch_inner(statement, rows, orphaned, options, false)
+        self.primary_call()
+            .execute_prepared_batch_inner(statement, rows, orphaned, options, false)
             .await
     }
 
@@ -125,7 +138,8 @@ impl TdsClient {
     where
         I: IntoIterator<Item = TdsResult<(usize, Vec<RpcParameter>)>>,
     {
-        self.execute_prepared_batch_inner(statement, rows, orphaned, options, true)
+        self.primary_call()
+            .execute_prepared_batch_inner(statement, rows, orphaned, options, true)
             .await
     }
 
@@ -268,6 +282,18 @@ impl TdsClient {
         orphaned: &mut Option<StatementId>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StreamedParamStatus> {
+        self.primary_call()
+            .begin_execute_prepared_impl(statement, named_params, orphaned, options)
+            .await
+    }
+
+    pub(super) async fn begin_execute_prepared_impl<'a>(
+        &mut self,
+        statement: &mut PreparedStatement,
+        named_params: Vec<RpcParameter>,
+        orphaned: &mut Option<StatementId>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<StreamedParamStatus> {
         if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
@@ -283,7 +309,7 @@ impl TdsClient {
 
         if params.trailing.is_empty() {
             let result = self
-                .execute_prepared(statement, params.leading, orphaned, opts)
+                .execute_prepared_impl(statement, params.leading, orphaned, opts)
                 .await?;
             return Ok(StreamedParamStatus::Complete(result));
         }
@@ -512,6 +538,16 @@ impl TdsClient {
     /// Keep that id if this call fails before sending; retrying it is safe,
     /// since a previously attempted release has already removed its map entry.
     pub async fn unprepare<'a>(
+        &mut self,
+        statement_id: StatementId,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<()> {
+        self.primary_call()
+            .unprepare_impl(statement_id, options)
+            .await
+    }
+
+    pub(super) async fn unprepare_impl<'a>(
         &mut self,
         statement_id: StatementId,
         options: impl Into<ExecuteOptions<'a>>,
@@ -939,6 +975,18 @@ impl TdsClient {
         named_params: Vec<RpcParameter>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementId> {
+        self.primary_call()
+            .execute_sp_prepare_for_test_impl(sql, named_params, options)
+            .await
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) async fn execute_sp_prepare_for_test_impl<'a>(
+        &mut self,
+        sql: String,
+        named_params: Vec<RpcParameter>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<StatementId> {
         let result = self
             .execute_sp_prepare(sql, named_params, false, options)
             .await;
@@ -970,6 +1018,17 @@ impl TdsClient {
         statement_id: StatementId,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
+        self.primary_call()
+            .execute_sp_unprepare_for_test_impl(statement_id, options)
+            .await
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) async fn execute_sp_unprepare_for_test_impl<'a>(
+        &mut self,
+        statement_id: StatementId,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<()> {
         let (options, command_started) = self.admit_mars_rpc_for_test(options.into()).await?;
         let result = self
             .execute_sp_unprepare(statement_id, command_started, options)
@@ -981,6 +1040,19 @@ impl TdsClient {
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub async fn execute_sp_prepexec_for_test<'a>(
+        &mut self,
+        sql: String,
+        named_params: Vec<RpcParameter>,
+        orphan: &mut Option<StatementId>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<(StatementId, StatementResult)> {
+        self.primary_call()
+            .execute_sp_prepexec_for_test_impl(sql, named_params, orphan, options)
+            .await
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) async fn execute_sp_prepexec_for_test_impl<'a>(
         &mut self,
         sql: String,
         named_params: Vec<RpcParameter>,
@@ -1008,6 +1080,24 @@ impl TdsClient {
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub async fn execute_sp_execute_for_test<'a>(
+        &mut self,
+        statement_id: StatementId,
+        positional_parameters: Option<Vec<RpcParameter>>,
+        named_parameters: Option<Vec<RpcParameter>>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<StatementResult> {
+        self.primary_call()
+            .execute_sp_execute_for_test_impl(
+                statement_id,
+                positional_parameters,
+                named_parameters,
+                options,
+            )
+            .await
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) async fn execute_sp_execute_for_test_impl<'a>(
         &mut self,
         statement_id: StatementId,
         positional_parameters: Option<Vec<RpcParameter>>,

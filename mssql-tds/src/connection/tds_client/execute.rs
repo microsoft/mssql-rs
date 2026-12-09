@@ -46,6 +46,11 @@ impl TdsClient {
     /// that was never reset. Verification therefore does not depend on the
     /// consumer issuing any particular request after arming.
     pub fn prepare_reset_connection(&mut self, preserve_transaction: bool) {
+        self.primary_call()
+            .prepare_reset_connection_impl(preserve_transaction)
+    }
+
+    pub(super) fn prepare_reset_connection_impl(&mut self, preserve_transaction: bool) {
         if let Some(mars) = self.mars.clone() {
             if let Err(err) = self.try_prepare_reset_connection(preserve_transaction) {
                 warn!(%err, "prepare_reset_connection called on non-quiescent MARS connection; retiring connection");
@@ -105,7 +110,9 @@ impl TdsClient {
         sql_command: String,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
-        self.execute_batch(sql_command, options.into(), true).await
+        self.primary_call()
+            .execute_batch(sql_command, options.into(), true)
+            .await
     }
 
     pub(super) async fn execute_batch(
@@ -148,6 +155,16 @@ impl TdsClient {
         isolation_level: TransactionIsolationLevel,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
+        self.primary_call()
+            .initialize_session_impl(isolation_level, options)
+            .await
+    }
+
+    pub(super) async fn initialize_session_impl<'a>(
+        &mut self,
+        isolation_level: TransactionIsolationLevel,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<()> {
         let sql = match isolation_level {
             TransactionIsolationLevel::ReadUncommitted => {
                 "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED"
@@ -177,7 +194,7 @@ impl TdsClient {
         Self::note_on_error_ignored(options.on_error);
         options.on_error = BatchErrorMode::Abort;
         self.execute_batch(sql.to_owned(), options, false).await?;
-        self.close_query().await?;
+        self.close_query_impl().await?;
         if self.reset_pending() {
             self.mark_connection_dead();
             return Err(crate::error::Error::ConnectionResetNotAcknowledged);
@@ -273,6 +290,17 @@ impl TdsClient {
     ///   Always Encrypted for this call. Pass `()` for defaults.
     #[instrument(skip(self, named_params, options), level = "info")]
     pub async fn execute_sp_executesql<'a>(
+        &mut self,
+        sql: String,
+        named_params: Vec<RpcParameter>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<StatementResult> {
+        self.primary_call()
+            .execute_sp_executesql_impl(sql, named_params, options)
+            .await
+    }
+
+    pub(super) async fn execute_sp_executesql_impl<'a>(
         &mut self,
         sql: String,
         mut named_params: Vec<RpcParameter>,

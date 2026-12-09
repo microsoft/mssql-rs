@@ -46,6 +46,17 @@ impl TdsClient {
         named_params: Vec<RpcParameter>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StreamedParamStatus> {
+        self.primary_call()
+            .begin_sp_executesql_impl(sql, named_params, options)
+            .await
+    }
+
+    pub(super) async fn begin_sp_executesql_impl<'a>(
+        &mut self,
+        sql: String,
+        named_params: Vec<RpcParameter>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<StreamedParamStatus> {
         let ExecuteOptions {
             timeout: timeout_sec,
             cancel: cancel_handle,
@@ -69,7 +80,7 @@ impl TdsClient {
 
         if params.trailing.is_empty() {
             let result = self
-                .execute_sp_executesql(
+                .execute_sp_executesql_impl(
                     sql,
                     params.leading,
                     ExecuteOptions {
@@ -121,6 +132,20 @@ impl TdsClient {
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub async fn execute_sp_execute_batch_for_test<I>(
+        &mut self,
+        statement_id: StatementId,
+        rows: I,
+    ) -> TdsResult<PreparedBatchResult>
+    where
+        I: IntoIterator<Item = TdsResult<(usize, Vec<RpcParameter>)>>,
+    {
+        self.primary_call()
+            .execute_sp_execute_batch_for_test_impl(statement_id, rows)
+            .await
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) async fn execute_sp_execute_batch_for_test_impl<I>(
         &mut self,
         statement_id: StatementId,
         rows: I,
@@ -342,6 +367,10 @@ impl TdsClient {
     /// [`write_streamed_null`](Self::write_streamed_null), or if `chunk` is longer
     /// than [`u32::MAX`] bytes (the PLP chunk-length field is 32-bit).
     pub async fn write_streamed_chunk(&mut self, chunk: &[u8]) -> TdsResult<()> {
+        self.primary_call().write_streamed_chunk_impl(chunk).await
+    }
+
+    pub(super) async fn write_streamed_chunk_impl(&mut self, chunk: &[u8]) -> TdsResult<()> {
         if matches!(self.streamed_write_state, StreamedWriteState::Idle) {
             return Err(UsageError(
                 "write_streamed_chunk called with no active streamed parameter.".to_string(),
@@ -596,6 +625,10 @@ impl TdsClient {
     /// Only if that handshake fails does the transport close, since the request
     /// is then neither complete nor retractable.
     pub async fn cancel_streamed_write(&mut self) {
+        self.primary_call().cancel_streamed_write_impl().await
+    }
+
+    pub(super) async fn cancel_streamed_write_impl(&mut self) {
         let StreamedWriteState::Active(context) =
             std::mem::replace(&mut self.streamed_write_state, StreamedWriteState::Idle)
         else {
@@ -679,7 +712,7 @@ impl TdsClient {
             // `send_attention_and_wait` logs its own timeouts, but the write
             // failure path returns without logging - and that is the one that
             // costs a connection.
-            if let Err(error) = self.send_attention_with_timeout(timeout).await {
+            if let Err(error) = self.send_attention_with_timeout_impl(timeout).await {
                 warn!(%error, "Failed to cancel a fully sent request");
             }
             return;
@@ -1024,7 +1057,9 @@ impl TdsClient {
     /// Returns a usage error if no streamed parameter is currently open or a
     /// streamed table is mid-row, or an I/O error if sending fails.
     pub async fn end_streamed_param(&mut self) -> TdsResult<StreamedParamStatus> {
-        self.end_streamed_param_inner(None, None).await
+        self.primary_call()
+            .end_streamed_param_inner(None, None)
+            .await
     }
 
     /// Supplies a collected value at a deferred point in an open streamed RPC.
@@ -1035,7 +1070,9 @@ impl TdsClient {
         &mut self,
         value: RpcParameter,
     ) -> TdsResult<StreamedParamStatus> {
-        self.end_streamed_param_inner(None, Some(value)).await
+        self.primary_call()
+            .end_streamed_param_inner(None, Some(value))
+            .await
     }
 
     /// Closes a parameter opened by [`begin_execute_prepared`](Self::begin_execute_prepared).
@@ -1049,7 +1086,8 @@ impl TdsClient {
         statement: &mut PreparedStatement,
         orphaned: &mut Option<StatementId>,
     ) -> TdsResult<StreamedParamStatus> {
-        self.end_streamed_param_inner(Some((statement, orphaned)), None)
+        self.primary_call()
+            .end_streamed_param_inner(Some((statement, orphaned)), None)
             .await
     }
 
@@ -1061,7 +1099,8 @@ impl TdsClient {
         orphaned: &mut Option<StatementId>,
         value: RpcParameter,
     ) -> TdsResult<StreamedParamStatus> {
-        self.end_streamed_param_inner(Some((statement, orphaned)), Some(value))
+        self.primary_call()
+            .end_streamed_param_inner(Some((statement, orphaned)), Some(value))
             .await
     }
 

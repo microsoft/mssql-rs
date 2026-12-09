@@ -95,6 +95,15 @@ impl TdsClient {
     /// Returns a usage error when no table is open, a cell is open, or a value
     /// does not fit its column, and an I/O error if sending fails.
     pub async fn write_streamed_tvp_cells(&mut self, cells: &[SqlType]) -> TdsResult<()> {
+        self.primary_call()
+            .write_streamed_tvp_cells_impl(cells)
+            .await
+    }
+
+    pub(super) async fn write_streamed_tvp_cells_impl(
+        &mut self,
+        cells: &[SqlType],
+    ) -> TdsResult<()> {
         let mut ctx = self.take_streamed_table("write_streamed_tvp_cells")?;
         let table = open_table(&mut ctx);
         let rejection = if table.cell_open {
@@ -154,6 +163,10 @@ impl TdsClient {
     /// Returns a usage error when no table is open, a cell is already open, or
     /// the column cannot be streamed, and an I/O error if sending fails.
     pub async fn begin_streamed_tvp_cell(&mut self) -> TdsResult<()> {
+        self.primary_call().begin_streamed_tvp_cell_impl().await
+    }
+
+    pub(super) async fn begin_streamed_tvp_cell_impl(&mut self) -> TdsResult<()> {
         let mut ctx = self.take_streamed_table("begin_streamed_tvp_cell")?;
         let table = open_table(&mut ctx);
         let rejection = if table.cell_open {
@@ -199,6 +212,10 @@ impl TdsClient {
     /// Returns a usage error when no table cell is open, and an I/O error if
     /// sending fails.
     pub async fn end_streamed_tvp_cell(&mut self) -> TdsResult<()> {
+        self.primary_call().end_streamed_tvp_cell_impl().await
+    }
+
+    pub(super) async fn end_streamed_tvp_cell_impl(&mut self) -> TdsResult<()> {
         let mut ctx = self.take_streamed_table("end_streamed_tvp_cell")?;
         if !open_table(&mut ctx).cell_open {
             self.park_streamed(ctx);

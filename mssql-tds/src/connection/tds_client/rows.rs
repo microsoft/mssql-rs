@@ -81,6 +81,13 @@ impl TdsClient {
     /// `read == 0, reached_end == true`).
     #[instrument(skip(self, out), level = "info")]
     pub async fn read_active_plp_chunk(&mut self, out: &mut [u8]) -> TdsResult<PlpChunk> {
+        self.primary_call().read_active_plp_chunk_impl(out).await
+    }
+
+    pub(super) async fn read_active_plp_chunk_impl(
+        &mut self,
+        out: &mut [u8],
+    ) -> TdsResult<PlpChunk> {
         let read = self.read_active_plp_bytes(out).await?;
         Ok(PlpChunk {
             read,
@@ -156,6 +163,13 @@ impl TdsClient {
     where
         W: RowWriter + Send + ?Sized,
     {
+        self.primary_call().next_row_into_impl(writer).await
+    }
+
+    pub(super) async fn next_row_into_impl<W>(&mut self, writer: &mut W) -> TdsResult<bool>
+    where
+        W: RowWriter + Send + ?Sized,
+    {
         // Every error return below must abort the pending prepare capture. A
         // wrapper that centralizes this cleanup exceeds the row-future size budget.
         // End-of-set reads are idempotent even after advancing clears metadata.
@@ -193,7 +207,7 @@ impl TdsClient {
                 return Ok(true);
             }
             Ok(BufferedRowPoll::Partial) => {
-                if let Err(error) = self.finish_row_into(writer).await {
+                if let Err(error) = self.finish_row_into_impl(writer).await {
                     self.abort_pending_prepare_capture();
                     return Err(error);
                 }
@@ -481,6 +495,10 @@ impl TdsClient {
     /// [`Self::try_next_row_cursor`] returns [`CursorPoll::Pending`].
     #[instrument(skip(self), level = "info")]
     pub async fn next_row_cursor(&mut self) -> TdsResult<bool> {
+        self.primary_call().next_row_cursor_impl().await
+    }
+
+    pub(super) async fn next_row_cursor_impl(&mut self) -> TdsResult<bool> {
         // A previous `peek_past_current_row` already read this row's header
         // off the wire and parked it in `active_row_read_state` — hand it
         // over as-is instead of draining it (see `drain_active_row_if_needed`,
@@ -574,7 +592,11 @@ impl TdsClient {
     /// the current row has been read. Like `next_row_cursor`, it discards any
     /// unread columns from an already-positioned row.
     pub async fn peek_past_current_row(&mut self) -> TdsResult<bool> {
-        let has_row = self.next_row_cursor().await?;
+        self.primary_call().peek_past_current_row_impl().await
+    }
+
+    pub(super) async fn peek_past_current_row_impl(&mut self) -> TdsResult<bool> {
+        let has_row = self.next_row_cursor_impl().await?;
         self.row_already_positioned = has_row;
         Ok(has_row)
     }
@@ -959,6 +981,13 @@ impl TdsClient {
     where
         W: RowWriter + Send + ?Sized,
     {
+        self.primary_call().finish_row_into_impl(writer).await
+    }
+
+    pub(super) async fn finish_row_into_impl<W>(&mut self, writer: &mut W) -> TdsResult<()>
+    where
+        W: RowWriter + Send + ?Sized,
+    {
         let state = std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle);
         let pause_state = match state {
             ActiveRowReadState::RowPaused(pause_state) => pause_state,
@@ -1018,6 +1047,19 @@ impl TdsClient {
 
     /// Finishes a partially buffered inline prefix and pauses before its first PLP.
     pub async fn finish_row_prefix_into<W>(
+        &mut self,
+        prefix_len: usize,
+        writer: &mut W,
+    ) -> TdsResult<()>
+    where
+        W: RowWriter + Send + ?Sized,
+    {
+        self.primary_call()
+            .finish_row_prefix_into_impl(prefix_len, writer)
+            .await
+    }
+
+    pub(super) async fn finish_row_prefix_into_impl<W>(
         &mut self,
         prefix_len: usize,
         writer: &mut W,
@@ -1121,6 +1163,10 @@ impl TdsClient {
     /// out-of-range and returns `UsageError`.
     // Avoid a span for every SQLGetData column; row and token events retain observability.
     pub async fn read_row_column(&mut self, target: usize) -> TdsResult<CursorColumn> {
+        self.primary_call().read_row_column_impl(target).await
+    }
+
+    pub(super) async fn read_row_column_impl(&mut self, target: usize) -> TdsResult<CursorColumn> {
         match std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle) {
             ActiveRowReadState::Idle => Ok(CursorColumn::RowEnded),
             ActiveRowReadState::RowPaused(pause_state) => {

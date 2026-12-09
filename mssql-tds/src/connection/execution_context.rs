@@ -49,7 +49,7 @@ impl ExecutionContext {
         self.outstanding_requests
     }
 
-    #[instrument(skip(self))]
+    // No span: a MARS primary checks this on every public call's return.
     pub fn has_open_batch(&self) -> bool {
         self.has_open_batch
     }

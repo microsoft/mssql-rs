@@ -331,6 +331,7 @@ pub(crate) async fn fetch_table_metadata(
     timeout_sec: Option<u32>,
     cancel_handle: Option<&CancelHandle>,
 ) -> TdsResult<TableMetadataResult> {
+    let mut client = client.primary_call();
     let query = build_table_metadata_query(table_name)?;
 
     debug!("Fetching table metadata with FMTONLY and collations");

@@ -256,10 +256,8 @@ pub trait CursorClient {
     ) -> TdsResult<()>;
 }
 
-#[async_trait]
-impl CursorClient for TdsClient {
-    #[instrument(skip(self), level = "info")]
-    async fn cursor_open(
+impl TdsClient {
+    async fn cursor_open_impl(
         &mut self,
         stmt: &str,
         scroll_opt: CursorScrollOption,
@@ -338,8 +336,7 @@ impl CursorClient for TdsClient {
         self.consume_cursor_open_response().await
     }
 
-    #[instrument(skip(self, params), level = "info")]
-    async fn cursor_open_with_params(
+    async fn cursor_open_with_params_impl(
         &mut self,
         stmt: &str,
         params: Vec<RpcParameter>,
@@ -437,8 +434,7 @@ impl CursorClient for TdsClient {
         self.consume_cursor_open_response().await
     }
 
-    #[instrument(skip(self), level = "info")]
-    async fn cursor_fetch(
+    async fn cursor_fetch_impl(
         &mut self,
         cursor_id: i32,
         direction: FetchDirection,
@@ -507,8 +503,9 @@ impl CursorClient for TdsClient {
         Ok(())
     }
 
-    #[instrument(skip(self), level = "info")]
-    async fn next_cursor_row(&mut self) -> TdsResult<Option<(Vec<ColumnValues>, FetchStatus)>> {
+    async fn next_cursor_row_impl(
+        &mut self,
+    ) -> TdsResult<Option<(Vec<ColumnValues>, FetchStatus)>> {
         // Guard: only valid on an sp_cursorfetch result, whose last column is the
         // trailing `rowstat`. The server names it `rowstat` but does NOT set the
         // hidden flag on it, so it is identified by name. Refuse to strip a real
@@ -544,8 +541,7 @@ impl CursorClient for TdsClient {
         Ok(Some((row, FetchStatus::from_bits_truncate(bits))))
     }
 
-    #[instrument(skip(self), level = "info")]
-    async fn cursor_close(
+    async fn cursor_close_impl(
         &mut self,
         cursor_id: i32,
         timeout_sec: Option<u32>,
@@ -602,8 +598,7 @@ impl CursorClient for TdsClient {
         Ok(())
     }
 
-    #[instrument(skip(self, values), level = "info")]
-    async fn perform_cursor_operation(
+    async fn perform_cursor_operation_impl(
         &mut self,
         cursor_id: i32,
         optype: CursorOperation,
@@ -694,8 +689,7 @@ impl CursorClient for TdsClient {
         Ok(())
     }
 
-    #[instrument(skip(self), level = "info")]
-    async fn set_cursor_option(
+    async fn set_cursor_option_impl(
         &mut self,
         cursor_id: i32,
         code: CursorOptionCode,
@@ -778,8 +772,7 @@ impl CursorClient for TdsClient {
         Ok(())
     }
 
-    #[instrument(skip(self, params), level = "info")]
-    async fn cursor_prepexec(
+    async fn cursor_prepexec_impl(
         &mut self,
         stmt: &str,
         params: Vec<RpcParameter>,
@@ -896,8 +889,7 @@ impl CursorClient for TdsClient {
         })
     }
 
-    #[instrument(skip(self, params), level = "info")]
-    async fn cursor_execute(
+    async fn cursor_execute_impl(
         &mut self,
         prepared_handle: i32,
         params: Vec<RpcParameter>,
@@ -978,8 +970,7 @@ impl CursorClient for TdsClient {
         self.consume_cursor_open_response().await
     }
 
-    #[instrument(skip(self), level = "info")]
-    async fn cursor_prepare(
+    async fn cursor_prepare_impl(
         &mut self,
         stmt: &str,
         param_def: &str,
@@ -1081,8 +1072,7 @@ impl CursorClient for TdsClient {
         })
     }
 
-    #[instrument(skip(self), level = "info")]
-    async fn cursor_unprepare(
+    async fn cursor_unprepare_impl(
         &mut self,
         prepared_handle: i32,
         timeout_sec: Option<u32>,
@@ -1137,6 +1127,214 @@ impl CursorClient for TdsClient {
             return Err(crate::error::Error::from_sql_errors(server_errors));
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl CursorClient for TdsClient {
+    #[instrument(skip(self), level = "info")]
+    async fn cursor_open(
+        &mut self,
+        stmt: &str,
+        scroll_opt: CursorScrollOption,
+        cc_opt: CursorConcurrency,
+        row_count: i32,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<CursorOpenResponse> {
+        self.primary_call()
+            .cursor_open_impl(
+                stmt,
+                scroll_opt,
+                cc_opt,
+                row_count,
+                timeout_sec,
+                cancel_handle,
+            )
+            .await
+    }
+
+    #[instrument(skip(self, params), level = "info")]
+    async fn cursor_open_with_params(
+        &mut self,
+        stmt: &str,
+        params: Vec<RpcParameter>,
+        scroll_opt: CursorScrollOption,
+        cc_opt: CursorConcurrency,
+        row_count: i32,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<CursorOpenResponse> {
+        self.primary_call()
+            .cursor_open_with_params_impl(
+                stmt,
+                params,
+                scroll_opt,
+                cc_opt,
+                row_count,
+                timeout_sec,
+                cancel_handle,
+            )
+            .await
+    }
+
+    #[instrument(skip(self), level = "info")]
+    async fn cursor_fetch(
+        &mut self,
+        cursor_id: i32,
+        direction: FetchDirection,
+        row_num: i32,
+        num_rows: i32,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<()> {
+        self.primary_call()
+            .cursor_fetch_impl(
+                cursor_id,
+                direction,
+                row_num,
+                num_rows,
+                timeout_sec,
+                cancel_handle,
+            )
+            .await
+    }
+
+    #[instrument(skip(self), level = "info")]
+    async fn next_cursor_row(&mut self) -> TdsResult<Option<(Vec<ColumnValues>, FetchStatus)>> {
+        self.primary_call().next_cursor_row_impl().await
+    }
+
+    #[instrument(skip(self), level = "info")]
+    async fn cursor_close(
+        &mut self,
+        cursor_id: i32,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<()> {
+        self.primary_call()
+            .cursor_close_impl(cursor_id, timeout_sec, cancel_handle)
+            .await
+    }
+
+    #[instrument(skip(self, values), level = "info")]
+    async fn perform_cursor_operation(
+        &mut self,
+        cursor_id: i32,
+        optype: CursorOperation,
+        rownum: i32,
+        table: &str,
+        values: Vec<RpcParameter>,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<()> {
+        self.primary_call()
+            .perform_cursor_operation_impl(
+                cursor_id,
+                optype,
+                rownum,
+                table,
+                values,
+                timeout_sec,
+                cancel_handle,
+            )
+            .await
+    }
+
+    #[instrument(skip(self), level = "info")]
+    async fn set_cursor_option(
+        &mut self,
+        cursor_id: i32,
+        code: CursorOptionCode,
+        value: CursorOptionValue,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<()> {
+        self.primary_call()
+            .set_cursor_option_impl(cursor_id, code, value, timeout_sec, cancel_handle)
+            .await
+    }
+
+    #[instrument(skip(self, params), level = "info")]
+    async fn cursor_prepexec(
+        &mut self,
+        stmt: &str,
+        params: Vec<RpcParameter>,
+        scroll_opt: CursorScrollOption,
+        cc_opt: CursorConcurrency,
+        row_count: i32,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<CursorPrepExecResponse> {
+        self.primary_call()
+            .cursor_prepexec_impl(
+                stmt,
+                params,
+                scroll_opt,
+                cc_opt,
+                row_count,
+                timeout_sec,
+                cancel_handle,
+            )
+            .await
+    }
+
+    #[instrument(skip(self, params), level = "info")]
+    async fn cursor_execute(
+        &mut self,
+        prepared_handle: i32,
+        params: Vec<RpcParameter>,
+        scroll_opt: CursorScrollOption,
+        cc_opt: CursorConcurrency,
+        row_count: i32,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<CursorOpenResponse> {
+        self.primary_call()
+            .cursor_execute_impl(
+                prepared_handle,
+                params,
+                scroll_opt,
+                cc_opt,
+                row_count,
+                timeout_sec,
+                cancel_handle,
+            )
+            .await
+    }
+
+    #[instrument(skip(self), level = "info")]
+    async fn cursor_prepare(
+        &mut self,
+        stmt: &str,
+        param_def: &str,
+        scroll_opt: CursorScrollOption,
+        cc_opt: CursorConcurrency,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<CursorPrepareResponse> {
+        self.primary_call()
+            .cursor_prepare_impl(
+                stmt,
+                param_def,
+                scroll_opt,
+                cc_opt,
+                timeout_sec,
+                cancel_handle,
+            )
+            .await
+    }
+
+    #[instrument(skip(self), level = "info")]
+    async fn cursor_unprepare(
+        &mut self,
+        prepared_handle: i32,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<()> {
+        self.primary_call()
+            .cursor_unprepare_impl(prepared_handle, timeout_sec, cancel_handle)
+            .await
     }
 }
 
