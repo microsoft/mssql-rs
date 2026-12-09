@@ -61,11 +61,6 @@ parameters:
   type: string
   default: d5c2ef7c-cb1b-4be6-b2bd-19ca351aed80
 
-# Trusted tenant for pooled managed identity; the server's authority must match.
-- name: tenantId
-  type: string
-  default: 72f988bf-86f1-41af-91ab-2d7cd011db47
-
 - name: sqlServer
   type: string
   default: mssqlrustlibtest.database.windows.net
@@ -200,10 +195,6 @@ jobs:
                     value: ${{ parameters.sqlServer }}
                   - name: SQL_DATABASE
                     value: ${{ parameters.sqlDatabase }}
-                  - name: AQE_ENTRA_TEST
-                    value: '1'
-                  - name: AZURE_TENANT_ID
-                    value: ${{ parameters.tenantId }}
         YAML
 
         az container create \

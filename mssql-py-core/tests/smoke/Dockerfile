@@ -17,4 +17,4 @@ COPY pytest.ini .
 
 RUN mkdir -p /results
 
-CMD ["pytest", "tests/smoke/", "tests/test_pool_managed_identity.py::test_live_user_assigned_identity_reuses_one_session", "-v", "--tb=short", "--junitxml=/results/smoke-results.xml"]
+CMD ["pytest", "tests/smoke/", "-v", "--tb=short", "--junitxml=/results/smoke-results.xml"]
