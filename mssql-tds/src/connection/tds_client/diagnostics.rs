@@ -14,6 +14,12 @@ impl TdsClient {
         self.return_values.clone()
     }
 
+    /// Moves the return values out, for a MARS request that keeps them after
+    /// its session client is gone.
+    pub(crate) fn take_return_values(&mut self) -> Vec<ReturnValue> {
+        std::mem::take(&mut self.return_values)
+    }
+
     /// Validates a DONE's error flag against the statement error it completes.
     ///
     /// A DONE carrying the error flag is normally a protocol violation: under

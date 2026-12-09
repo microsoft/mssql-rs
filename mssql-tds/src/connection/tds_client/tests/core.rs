@@ -4,9 +4,10 @@
 use super::*;
 use crate::connection::client_context::ClientContext;
 use crate::connection::cursor_ops::CursorClient;
-use crate::connection::transport::network_transport::TransportSslHandler;
+use crate::connection::transport::network_transport::{SmpTransportTemplate, TransportSslHandler};
+use crate::connection::transport::smp::INITIAL_SMP_WINDOW;
 use crate::connection::transport::tds_transport::TdsTransport;
-use crate::core::{CancelHandle, TdsResult};
+use crate::core::{CancelHandle, EncryptionSetting, TdsResult};
 use crate::datatypes::row_writer::RowWriter;
 use crate::error::Error;
 use crate::io::packet_reader::TdsPacketReader;
@@ -980,6 +981,123 @@ fn command_futures_stay_small() {
         assert!(
             size <= MAX,
             "{name} future is {size} B, expected <= {MAX} B"
+        );
+    }
+}
+
+/// A primary client of a MARS connection, as `activate_mars` leaves it; the
+/// returned duplex end keeps the connection open.
+fn mars_primary() -> (TdsClient, Arc<MarsConnection>, tokio::io::DuplexStream) {
+    let mut primary = create_test_client_with_tokens(Vec::new());
+    let (stream, peer) = tokio::io::duplex(64 * 1024);
+    let template = SmpTransportTemplate {
+        encryption: None,
+        packet_size: 4096,
+        encryption_setting: EncryptionSetting::PreferOff,
+        use_tds74_tls_wrapping: false,
+        column_encryption_supported: false,
+        data_classification_version: None,
+    };
+    let recovery = std::mem::replace(&mut *primary.recovery_context, RecoveryContext::new());
+    let mars = MarsConnection::new(
+        SmpMultiplexer::start(Box::new(stream), INITIAL_SMP_WINDOW),
+        template,
+        &primary.negotiated_settings,
+        recovery,
+    );
+    primary.mars = Some(Arc::clone(&mars));
+    primary.mars_state = Some(Box::new(MarsClientState::new_primary()));
+    (primary, mars, peer)
+}
+
+/// A MARS request awaits the client futures above inside its own, after
+/// admission, and ODBC blocks on it for every statement of a MARS connection,
+/// so the same budgets apply to it.
+#[tokio::test]
+async fn mars_request_futures_stay_small() {
+    const MAX_COMMAND: usize = 8192;
+    const MAX_ROW: usize = 4096;
+    let (primary, _mars, _peer) = mars_primary();
+    let mut request = primary.create_request().unwrap();
+    let mut prepared = PreparedStatement::new(String::new());
+    let mut orphaned = None;
+    let mut sink = DiscardRowWriter;
+    let mut plp_out = [0u8; 64];
+
+    // Unpolled, as above; each borrow of the request ends with its statement.
+    let execute = std::mem::size_of_val(&request.execute(String::new(), ()));
+    let execute_sp_executesql =
+        std::mem::size_of_val(&request.execute_sp_executesql(String::new(), Vec::new(), ()));
+    let begin_sp_executesql =
+        std::mem::size_of_val(&request.begin_sp_executesql(String::new(), Vec::new(), ()));
+    let execute_stored_procedure =
+        std::mem::size_of_val(&request.execute_stored_procedure(String::new(), None, None, ()));
+    let execute_prepared = std::mem::size_of_val(&request.execute_prepared(
+        &mut prepared,
+        Vec::new(),
+        &mut orphaned,
+        (),
+    ));
+    let begin_transaction = std::mem::size_of_val(&request.begin_transaction_with_options(
+        TransactionIsolationLevel::NoChange,
+        None,
+        (),
+    ));
+    let acquire_session_mut =
+        std::mem::size_of_val(&request.acquire_session_mut(true, None, None));
+    let advance = std::mem::size_of_val(&request.advance());
+    let advance_to_rows = std::mem::size_of_val(&request.advance_to_rows());
+    let write_streamed_chunk = std::mem::size_of_val(&request.write_streamed_chunk(&[]));
+    let end_streamed_param = std::mem::size_of_val(&request.end_streamed_param());
+    let abandon_query = std::mem::size_of_val(&request.abandon_query(0));
+    let close_query = std::mem::size_of_val(&request.close_query());
+
+    for (name, size) in [
+        ("execute", execute),
+        ("execute_sp_executesql", execute_sp_executesql),
+        ("begin_sp_executesql", begin_sp_executesql),
+        ("execute_stored_procedure", execute_stored_procedure),
+        ("execute_prepared", execute_prepared),
+        ("begin_transaction_with_options", begin_transaction),
+        ("acquire_session_mut", acquire_session_mut),
+        ("advance", advance),
+        ("advance_to_rows", advance_to_rows),
+        ("write_streamed_chunk", write_streamed_chunk),
+        ("end_streamed_param", end_streamed_param),
+        ("abandon_query", abandon_query),
+        ("close_query", close_query),
+    ] {
+        assert!(
+            size <= MAX_COMMAND,
+            "TdsRequest::{name} future is {size} B, expected <= {MAX_COMMAND} B"
+        );
+    }
+
+    let next_row_into = std::mem::size_of_val(&request.next_row_into(&mut sink));
+    let next_row_into_dyn =
+        std::mem::size_of_val(&request.next_row_into(&mut sink as &mut (dyn RowWriter + Send)));
+    let finish_row_into = std::mem::size_of_val(&request.finish_row_into(&mut sink));
+    let next_row_cursor = std::mem::size_of_val(&request.next_row_cursor());
+    let read_row_column = std::mem::size_of_val(&request.read_row_column(0));
+    let read_active_plp_chunk =
+        std::mem::size_of_val(&request.read_active_plp_chunk(&mut plp_out));
+    let result_set_next_row = std::mem::size_of_val(&ResultSet::next_row(&mut request));
+    let result_set_next_row_into =
+        std::mem::size_of_val(&ResultSet::next_row_into(&mut request, &mut sink));
+
+    for (name, size) in [
+        ("next_row_into", next_row_into),
+        ("next_row_into (dyn writer)", next_row_into_dyn),
+        ("finish_row_into", finish_row_into),
+        ("next_row_cursor", next_row_cursor),
+        ("read_row_column", read_row_column),
+        ("read_active_plp_chunk", read_active_plp_chunk),
+        ("ResultSet::next_row", result_set_next_row),
+        ("ResultSet::next_row_into", result_set_next_row_into),
+    ] {
+        assert!(
+            size <= MAX_ROW,
+            "TdsRequest::{name} future is {size} B, expected <= {MAX_ROW} B"
         );
     }
 }

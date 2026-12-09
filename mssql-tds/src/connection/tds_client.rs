@@ -57,6 +57,10 @@ use std::future::Future;
 use std::num::NonZeroU32;
 use tracing::{debug, error, info, instrument, warn};
 
+pub use crate::connection::mars::{
+    DEFAULT_MARS_SESSION_CACHE_CAPACITY, MarsHandle, MarsSessionLease, TdsRequest,
+};
+
 use crate::{
     core::{CancelHandle, NegotiatedEncryptionSetting, TdsResult},
     query::metadata::ColumnMetadata,
@@ -657,6 +661,26 @@ struct ResultSetClassification {
     classification: DataClassificationMetadata,
 }
 
+/// A result set's metadata and classification, which a `TdsRequest` keeps once
+/// it hands its session back at the end of its response, as a client keeps them
+/// after its own response ends.
+#[derive(Debug)]
+pub(crate) struct ResultSetDescription {
+    metadata: Arc<ColMetadataToken>,
+    classification: Option<Box<ResultSetClassification>>,
+}
+
+impl ResultSetDescription {
+    pub(crate) fn columns(&self) -> &Vec<ColumnMetadata> {
+        &self.metadata.columns
+    }
+
+    pub(crate) fn data_classification(&self) -> Option<&DataClassificationMetadata> {
+        let entry = self.classification.as_deref()?;
+        Arc::ptr_eq(&self.metadata, &entry.metadata).then_some(&entry.classification)
+    }
+}
+
 /// Per-client MARS bookkeeping, boxed inside [`TdsClient`] so non-MARS clients
 /// pay zero heap or inline-state overhead.
 #[derive(Debug)]
@@ -693,6 +717,11 @@ struct MarsClientState {
     /// `SharedEnvState::database_change_count` last synced into `negotiated_settings`,
     /// cleared whenever a batch mutates local env fields so stale values are re-synced.
     synced_env_version: Option<u64>,
+    /// Bookkeeping for a [`MarsSessionLease`] owning this child client, stored
+    /// here so `MarsSessionLease` stays pointer-sized without double-boxing.
+    lease_token: Option<ActiveRequestToken>,
+    lease_reset_guard: Option<ResetCarrierGuard>,
+    lease_checkout_generation: u64,
 }
 
 impl MarsClientState {
@@ -712,6 +741,9 @@ impl MarsClientState {
             internal_txn_owner: std::sync::Weak::new(),
             admission_elapsed: Duration::ZERO,
             synced_env_version: None,
+            lease_token: None,
+            lease_reset_guard: None,
+            lease_checkout_generation: 0,
         }
     }
 
@@ -731,6 +763,9 @@ impl MarsClientState {
             internal_txn_owner: std::sync::Weak::new(),
             admission_elapsed: Duration::ZERO,
             synced_env_version: None,
+            lease_token: None,
+            lease_reset_guard: None,
+            lease_checkout_generation: 0,
         }
     }
 
@@ -1287,6 +1322,47 @@ impl TdsClient {
         self.mars.is_some()
     }
 
+    /// Returns a cloneable [`MarsHandle`] for low-level drivers (such as ODBC)
+    /// that acquire [`MarsSessionLease`] instances outside a parent mutex.
+    pub fn mars_handle(&self) -> Option<MarsHandle> {
+        self.mars.as_ref().map(|m| MarsHandle::new(Arc::clone(m)))
+    }
+
+    /// Creates a new concurrent [`TdsRequest`] handle bound to this MARS connection.
+    ///
+    /// Multiple [`TdsRequest`] handles can execute queries, iterate rows, stream
+    /// DAE parameters, or run bulk copy concurrently over shared `&TdsClient`.
+    ///
+    /// # Errors
+    /// Returns [`UsageError`] if MARS is not enabled on this connection, or
+    /// [`Error::ConnectionClosed`](crate::error::Error::ConnectionClosed) if the
+    /// physical MARS connection is closed or broken.
+    pub fn create_request(&self) -> TdsResult<TdsRequest> {
+        let mars = self.mars.as_ref().ok_or_else(|| {
+            UsageError(
+                "MARS is not enabled on this connection; enable `mars_enabled` in ClientContext"
+                    .to_string(),
+            )
+        })?;
+        if mars.is_dead() {
+            return Err(crate::error::Error::ConnectionClosed(
+                "Cannot create MARS request on a closed or broken connection".to_string(),
+            ));
+        }
+        Ok(TdsRequest::new(Arc::clone(mars), mars.current_generation()))
+    }
+
+    /// Convenience helper that creates a [`TdsRequest`] and executes `sql` on it.
+    pub async fn execute_request<'a>(
+        &self,
+        sql: String,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<(TdsRequest, StatementResult)> {
+        let mut req = self.create_request()?;
+        let res = req.execute(sql, options).await?;
+        Ok((req, res))
+    }
+
     /// Arms `RESETCONNECTION` (or `RESETCONNECTIONSKIPTRAN`) on a MARS connection
     /// after atomically verifying no active requests or dirty-drop cleanup tasks
     /// remain, and revoking all idle [`TdsRequest`] handles.
@@ -1655,6 +1731,14 @@ impl TdsClient {
             .map_or(&NONE, |state| &state.internal_txn_owner)
     }
 
+    /// Records the time this session client's command spent being admitted, so
+    /// the command's budget covers it.
+    pub(crate) fn charge_mars_admission(&mut self, elapsed: Duration) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.admission_elapsed = elapsed;
+        }
+    }
+
     /// Claims the MARS connection for one batch of a bulk copy's internal
     /// transaction; requests from other sessions are refused until the returned
     /// claim drops. `None` on a connection without MARS.
@@ -1922,6 +2006,110 @@ impl TdsClient {
         if let Some(state) = self.mars_state.as_mut() {
             state.synced_env_version = version;
         }
+    }
+
+    pub(crate) fn install_mars_lease(
+        &mut self,
+        token: ActiveRequestToken,
+        reset_guard: Option<ResetCarrierGuard>,
+        checkout_generation: u64,
+    ) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.lease_token = Some(token);
+            state.lease_reset_guard = reset_guard;
+            state.lease_checkout_generation = checkout_generation;
+        }
+    }
+
+    pub(crate) fn take_mars_lease_parts(
+        &mut self,
+    ) -> Option<(
+        Arc<MarsConnection>,
+        Option<ActiveRequestToken>,
+        Option<ResetCarrierGuard>,
+    )> {
+        let mars = Arc::clone(self.mars.as_ref()?);
+        let (token, guard) = match self.mars_state.as_mut() {
+            Some(state) => (state.lease_token.take(), state.lease_reset_guard.take()),
+            None => (None, None),
+        };
+        Some((mars, token, guard))
+    }
+
+    #[inline]
+    pub(crate) fn sync_mars_lease_post_token_state(&mut self) {
+        if let Some(state) = self.mars_state.as_deref()
+            && state.lease_reset_guard.is_some()
+        {
+            self.sync_mars_lease_post_token_state_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_mars_lease_post_token_state_cold(&mut self) {
+        let Some(state) = self.mars_state.as_deref_mut() else {
+            return;
+        };
+        if state.reset_withdrawn {
+            state.reset_withdrawn = false;
+            if let Some(guard) = state.lease_reset_guard.take() {
+                guard.release_withdrawn();
+            }
+        } else if state.reset_acked
+            && let Some(guard) = state.lease_reset_guard.as_mut()
+        {
+            guard.mark_acknowledged();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mars_lease_reset_mode(&self) -> Option<ResetConnectionMode> {
+        self.mars_state.as_ref().and_then(|state| {
+            state
+                .lease_reset_guard
+                .as_ref()
+                .map(ResetCarrierGuard::mode)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mars_reset_acked_for_test(&mut self) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.reset_acked = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mars_reset_withdrawn_for_test(&mut self) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.reset_withdrawn = true;
+            if let Some(guard) = state.lease_reset_guard.as_ref() {
+                guard.dispatched_hook()();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigger_reset_ack_for_test(&mut self) {
+        self.on_reset_connection_ack();
+    }
+
+    pub(crate) fn mars_lease_is_generation_current(&self) -> bool {
+        let Some(mars) = self.mars.as_ref() else {
+            return false;
+        };
+        let checkout = self
+            .mars_state
+            .as_ref()
+            .map_or(0, |state| state.lease_checkout_generation);
+        mars.current_generation() == checkout
+    }
+
+    pub(crate) fn mars_lease_is_from(&self, expected: &Arc<MarsConnection>) -> bool {
+        self.mars
+            .as_ref()
+            .is_some_and(|mars| Arc::ptr_eq(mars, expected))
     }
 
     pub(crate) fn has_active_streamed_write(&self) -> bool {
@@ -2777,6 +2965,18 @@ impl TdsClient {
     /// zero. Routing and session recovery replace this with the new login's value.
     pub fn negotiated_json_version(&self) -> Option<u8> {
         self.negotiated_settings.session_settings.json_version()
+    }
+
+    /// Moves the current result set's description out, for a request whose
+    /// session client is handed back.
+    pub(crate) fn take_result_set_description(&mut self) -> Option<ResultSetDescription> {
+        let classification = self.current_data_classification.take();
+        self.current_metadata
+            .take()
+            .map(|metadata| ResultSetDescription {
+                metadata,
+                classification,
+            })
     }
 
     /// VECTOR version enabled for the current physical session, or zero when
