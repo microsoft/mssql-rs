@@ -8,4 +8,5 @@ export type { JsClientContext } from './generated';
 export { setDefaultMultiSubnetFailover } from './generated';
 
 export { create_connection } from './connection.js';
-export { SqlJsConnection } from './connection.js';
+export { SqlJsConnection, SqlJsRequest } from './connection.js';
+export type { QueryExecutor } from './connection.js';

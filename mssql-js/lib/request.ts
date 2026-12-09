@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import { SqlJsConnection } from '.';
+import { QueryExecutor, SqlJsConnection, SqlJsRequest } from './connection';
 import { DataType } from './datatypes';
 import { JsSqlDataTypes } from './datatypes/enums';
 import { SqlDataTypes, Parameter } from './generated';
@@ -136,28 +136,51 @@ export class Request {
   }
 
   async query(command: string): Promise<IResult> {
+    if (this.connection.isMarsEnabled()) {
+      if (this.params.length === 0) {
+        return resultOfRaw(await this.connection.queryRawOnNewRequest(command));
+      }
+      const req: SqlJsRequest = await this.connection.createRequest();
+      try {
+        await req.execute(command, this.params);
+        const result: IResult = await this.createResultFast(req);
+        await req.closeQuery();
+        return result;
+      } finally {
+        await req.close();
+      }
+    }
     if (this.params.length === 0) {
-      return this.queryFast(command);
+      return resultOfRaw(await this.connection.queryRaw(command));
     }
     await this.connection.execute(command, this.params);
-    let result: IResult = await this.createResultFast();
+    let result: IResult = await this.createResultFast(this.connection);
     await this.connection.closeQuery();
     return result;
   }
 
-  private async queryFast(command: string): Promise<IResult> {
-    const buffers = await this.connection.queryRaw(command);
-    const rawResults = buffers.map((buf) => decodeRawResult(buf));
-    return reshapeRawToIResult(rawResults);
+  async execute(storedProcName: string): Promise<IResult> {
+    if (this.connection.isMarsEnabled()) {
+      const req: SqlJsRequest = await this.connection.createRequest();
+      try {
+        return await this.executeOnTarget(storedProcName, req);
+      } finally {
+        await req.close();
+      }
+    }
+    return this.executeOnTarget(storedProcName, this.connection);
   }
 
-  async execute(storedProcName: string): Promise<IResult> {
+  private async executeOnTarget(
+    storedProcName: string,
+    target: QueryExecutor,
+  ): Promise<IResult> {
     //will correctly run regardless if there are parameters or not
-    await this.connection.executeProc(storedProcName, this.params);
+    await target.executeProc(storedProcName, this.params);
 
-    let result: IResult = await this.createResultFast();
+    let result: IResult = await this.createResultFast(target);
 
-    let returnValues = await this.connection.getReturnValues();
+    let returnValues = await target.getReturnValues();
     if (returnValues) {
       result.output = {};
       returnValues.forEach((rv) => {
@@ -171,12 +194,12 @@ export class Request {
         result.output[paramName] = transformedVal.rowVal;
       });
     }
-    await this.connection.closeQuery();
+    await target.closeQuery();
 
     return result;
   }
 
-  private async createResultFast(): Promise<IResult> {
+  private async createResultFast(target: QueryExecutor): Promise<IResult> {
     const BYTE_BUDGET = 256 * 1024;
     const rawResults: RawResult[] = [];
 
@@ -184,7 +207,7 @@ export class Request {
       let merged: RawResult | null = null;
 
       while (true) {
-        const chunk = await this.connection.fetchChunk(BYTE_BUDGET);
+        const chunk = await target.fetchChunk(BYTE_BUDGET);
         if (!chunk) break;
 
         const decoded = decodeRawResult(chunk.data);
@@ -204,7 +227,7 @@ export class Request {
         break;
       }
 
-      if (!(await this.connection.nextResultSet())) break;
+      if (!(await target.nextResultSet())) break;
     }
 
     return reshapeRawToIResult(rawResults);
@@ -212,6 +235,10 @@ export class Request {
 }
 
 /** Convert decoded result sets into an `IResult`. */
+function resultOfRaw(buffers: Buffer[]): IResult {
+  return reshapeRawToIResult(buffers.map((buf) => decodeRawResult(buf)));
+}
+
 function reshapeRawToIResult(rawResults: RawResult[]): IResult {
   const recordSets: RecordSet[] = [];
   let totalRowCount = 0;

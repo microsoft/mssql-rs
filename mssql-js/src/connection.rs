@@ -1,17 +1,22 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::{fmt::Debug, sync::Arc};
+use std::{
+    fmt::{Debug, Display},
+    sync::{Arc, Weak},
+};
 
 use mssql_tds::{
-    connection::tds_client::{ResultSet, StatementResult, TdsClient},
+    connection::tds_client::{ResultSet, StatementResult, TdsClient, TdsRequest},
+    core::TdsResult,
     message::{
         parameters::rpc_parameters::{RpcParameter, StatusFlags},
         transaction_management::TransactionIsolationLevel,
     },
+    query::{metadata::ColumnMetadata, result::ReturnValue},
 };
 use napi::bindgen_prelude::{BigInt, Buffer, Either14, Null};
-use tokio::sync::Mutex;
+use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 use tracing::instrument;
 
 use crate::{
@@ -50,15 +55,415 @@ pub struct ChunkResult {
     pub has_more: bool,
 }
 
+pub(crate) type MarsRequestSlot = Arc<Mutex<Option<TdsRequest>>>;
+pub(crate) type MarsRequestRegistry = Arc<std::sync::Mutex<Vec<Weak<Mutex<Option<TdsRequest>>>>>>;
+
 #[napi]
 pub struct Connection {
     pub(crate) tds_client: Arc<Mutex<TdsClient>>,
     pub(crate) collation: Option<CollationMetadata>,
+    pub(crate) mars_enabled: bool,
+    pub(crate) mars_requests: MarsRequestRegistry,
+}
+
+/// Concurrent MARS request handle backed by an independent `[MC-SMP]` session.
+#[napi]
+pub struct MarsRequest {
+    inner: MarsRequestSlot,
+}
+
+impl Debug for MarsRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarsRequest").finish()
+    }
+}
+
+fn convert_input_params(params: Vec<Parameter>) -> napi::Result<Vec<RpcParameter>> {
+    params
+        .into_iter()
+        .map(|p| {
+            let param_name = p.name.clone();
+            let param_value = p.try_into().map_err(|e| {
+                napi::Error::from_reason(format!("Parameter conversion failed: {e}"))
+            })?;
+            Ok(RpcParameter::new(
+                Some(param_name),
+                StatusFlags::NONE,
+                param_value,
+            ))
+        })
+        .collect()
+}
+
+fn convert_proc_params(params: Vec<Parameter>) -> napi::Result<Vec<RpcParameter>> {
+    params
+        .into_iter()
+        .map(|p| {
+            let options = match &p.direction {
+                ParameterDirection::Input => StatusFlags::NONE,
+                ParameterDirection::Output => StatusFlags::BY_REF_VALUE,
+            };
+            let param_name = p.name.clone();
+            let param_value = p.try_into().map_err(|e| {
+                napi::Error::from_reason(format!("Parameter conversion failed: {e}"))
+            })?;
+            Ok(RpcParameter::new(Some(param_name), options, param_value))
+        })
+        .collect()
+}
+
+/// The calls `Connection` and `MarsRequest` make on the connection's own client
+/// or on a MARS request's session, so the two classes share one body per method.
+trait RequestTarget {
+    fn execute(&mut self, query: String)
+    -> impl Future<Output = TdsResult<StatementResult>> + Send;
+    fn execute_sp_executesql(
+        &mut self,
+        query: String,
+        params: Vec<RpcParameter>,
+    ) -> impl Future<Output = TdsResult<StatementResult>> + Send;
+    fn execute_stored_procedure(
+        &mut self,
+        stored_proc_name: String,
+        named_params: Vec<RpcParameter>,
+    ) -> impl Future<Output = TdsResult<StatementResult>> + Send;
+    fn advance_to_rows(&mut self) -> impl Future<Output = TdsResult<bool>> + Send;
+    fn on_rows(&self) -> bool;
+    fn get_metadata(&self) -> &[ColumnMetadata];
+    fn next_row_into(
+        &mut self,
+        writer: &mut BinaryRowWriter,
+    ) -> impl Future<Output = TdsResult<bool>> + Send;
+    fn get_return_values(&self) -> Vec<ReturnValue>;
+    fn close_query(&mut self) -> impl Future<Output = TdsResult<()>> + Send;
+}
+
+// Both receivers have these methods inherently, with the same signatures. The
+// inherent methods take precedence over this trait's in the paths below, and
+// `next_row_into` stays statically dispatched to the writer.
+macro_rules! impl_request_target {
+    ($receiver:ty) => {
+        impl RequestTarget for $receiver {
+            fn execute(
+                &mut self,
+                query: String,
+            ) -> impl Future<Output = TdsResult<StatementResult>> + Send {
+                <$receiver>::execute(self, query, ())
+            }
+
+            fn execute_sp_executesql(
+                &mut self,
+                query: String,
+                params: Vec<RpcParameter>,
+            ) -> impl Future<Output = TdsResult<StatementResult>> + Send {
+                <$receiver>::execute_sp_executesql(self, query, params, ())
+            }
+
+            fn execute_stored_procedure(
+                &mut self,
+                stored_proc_name: String,
+                named_params: Vec<RpcParameter>,
+            ) -> impl Future<Output = TdsResult<StatementResult>> + Send {
+                <$receiver>::execute_stored_procedure(
+                    self,
+                    stored_proc_name,
+                    None,
+                    Some(named_params),
+                    (),
+                )
+            }
+
+            fn advance_to_rows(&mut self) -> impl Future<Output = TdsResult<bool>> + Send {
+                <$receiver>::advance_to_rows(self)
+            }
+
+            fn on_rows(&self) -> bool {
+                <$receiver>::on_rows(self)
+            }
+
+            fn get_metadata(&self) -> &[ColumnMetadata] {
+                ResultSet::get_metadata(self)
+            }
+
+            fn next_row_into(
+                &mut self,
+                writer: &mut BinaryRowWriter,
+            ) -> impl Future<Output = TdsResult<bool>> + Send {
+                <$receiver>::next_row_into(self, writer)
+            }
+
+            fn get_return_values(&self) -> Vec<ReturnValue> {
+                <$receiver>::get_return_values(self)
+            }
+
+            fn close_query(&mut self) -> impl Future<Output = TdsResult<()>> + Send {
+                <$receiver>::close_query(self)
+            }
+        }
+    };
+}
+
+impl_request_target!(TdsClient);
+impl_request_target!(TdsRequest);
+
+fn reason<E: Display>(context: &'static str) -> impl FnOnce(E) -> napi::Error {
+    move |e| napi::Error::from_reason(format!("{context}: {e}"))
+}
+
+/// Leaves `target` on the first row-returning result set so the next
+/// `fetch_chunk` sees it, as `query_raw` does: execute stops on the first
+/// statement boundary, which may be a statement without rows.
+async fn position_on_rows(
+    target: &mut impl RequestTarget,
+    first: StatementResult,
+) -> napi::Result<()> {
+    if !matches!(first, StatementResult::Rows) {
+        target
+            .advance_to_rows()
+            .await
+            .map_err(reason("Failed to advance to first result set"))?;
+    }
+    Ok(())
+}
+
+async fn execute_on(target: &mut impl RequestTarget, query: String) -> napi::Result<()> {
+    let first = target
+        .execute(query)
+        .await
+        .map_err(reason("Failed to execute query"))?;
+    position_on_rows(target, first).await
+}
+
+async fn execute_with_params_on(
+    target: &mut impl RequestTarget,
+    query: String,
+    params: Vec<RpcParameter>,
+) -> napi::Result<()> {
+    let first = target
+        .execute_sp_executesql(query, params)
+        .await
+        .map_err(reason("Failed to execute query with parameters"))?;
+    position_on_rows(target, first).await
+}
+
+async fn execute_proc_on(
+    target: &mut impl RequestTarget,
+    stored_proc_name: String,
+    named_params: Vec<RpcParameter>,
+) -> napi::Result<()> {
+    let first = target
+        .execute_stored_procedure(stored_proc_name, named_params)
+        .await
+        .map_err(reason("Failed to execute stored proc"))?;
+    position_on_rows(target, first).await
+}
+
+/// A result set's binary buffer under construction, decoded by `decode.ts`.
+struct Chunk {
+    writer: BinaryRowWriter,
+    col_name_indices: Vec<u32>,
+    col_type_ids: Vec<u8>,
+}
+
+impl Chunk {
+    fn start(metadata: &[ColumnMetadata]) -> Self {
+        let mut writer = BinaryRowWriter::new(metadata.len() as u16);
+        let col_names: Vec<String> = metadata.iter().map(|m| m.column_name.clone()).collect();
+        let col_name_indices = writer.intern_column_names(&col_names);
+        let col_type_ids = metadata.iter().map(|m| m.data_type as u8).collect();
+        Self {
+            writer,
+            col_name_indices,
+            col_type_ids,
+        }
+    }
+
+    fn finish(self) -> Buffer {
+        Buffer::from(
+            self.writer
+                .finalize(&self.col_name_indices, &self.col_type_ids, 0),
+        )
+    }
+}
+
+async fn query_raw_on(target: &mut impl RequestTarget, query: String) -> napi::Result<Vec<Buffer>> {
+    let first = target
+        .execute(query)
+        .await
+        .map_err(reason("Failed to execute query"))?;
+    let mut has_rows = matches!(first, StatementResult::Rows);
+    if !has_rows {
+        has_rows = target
+            .advance_to_rows()
+            .await
+            .map_err(reason("Failed to advance to next result set"))?;
+    }
+
+    let mut buffers = Vec::new();
+    while has_rows {
+        let mut chunk = Chunk::start(target.get_metadata());
+        while target
+            .next_row_into(&mut chunk.writer)
+            .await
+            .map_err(reason("Failed to read row"))?
+        {}
+        buffers.push(chunk.finish());
+
+        has_rows = target
+            .advance_to_rows()
+            .await
+            .map_err(reason("Failed to advance to next result set"))?;
+    }
+    Ok(buffers)
+}
+
+async fn fetch_chunk_on(
+    target: &mut impl RequestTarget,
+    byte_budget: u32,
+) -> napi::Result<Option<ChunkResult>> {
+    if !target.on_rows() {
+        return Ok(None);
+    }
+
+    let mut chunk = Chunk::start(target.get_metadata());
+    let budget = byte_budget as usize;
+    let mut has_more = false;
+    while target
+        .next_row_into(&mut chunk.writer)
+        .await
+        .map_err(reason("Failed to read row"))?
+    {
+        if chunk.writer.row_data_len() >= budget {
+            has_more = true;
+            break;
+        }
+    }
+    Ok(Some(ChunkResult {
+        data: chunk.finish(),
+        has_more,
+    }))
+}
+
+async fn next_result_set_on(target: &mut impl RequestTarget) -> napi::Result<bool> {
+    target
+        .advance_to_rows()
+        .await
+        .map_err(reason("Failed to get next result set"))
+}
+
+fn return_values_of(target: &impl RequestTarget) -> napi::Result<Option<Vec<OutputParams>>> {
+    target
+        .get_return_values()
+        .into_iter()
+        .map(OutputParams::try_from)
+        .collect::<Result<_, _>>()
+        .map(Some)
+        .map_err(reason("Failed to convert return values"))
+}
+
+async fn close_query_on(target: &mut impl RequestTarget) -> napi::Result<()> {
+    target
+        .close_query()
+        .await
+        .map_err(reason("Failed to close query"))
+}
+
+impl MarsRequest {
+    async fn request(&self) -> napi::Result<MappedMutexGuard<'_, TdsRequest>> {
+        MutexGuard::try_map(self.inner.lock().await, Option::as_mut)
+            .map_err(|_| napi::Error::from_reason("MARS request is closed or revoked".to_string()))
+    }
+}
+
+#[napi]
+impl MarsRequest {
+    #[napi]
+    pub async fn execute(&self, query: String) -> napi::Result<()> {
+        execute_on(&mut *self.request().await?, query).await
+    }
+
+    #[napi]
+    pub async fn execute_with_params(
+        &self,
+        query: String,
+        params: Vec<Parameter>,
+    ) -> napi::Result<()> {
+        let params = convert_input_params(params)?;
+        execute_with_params_on(&mut *self.request().await?, query, params).await
+    }
+
+    #[napi]
+    pub async fn execute_proc(
+        &self,
+        stored_proc_name: String,
+        named_params: Vec<Parameter>,
+    ) -> napi::Result<()> {
+        let named_params = convert_proc_params(named_params)?;
+        execute_proc_on(&mut *self.request().await?, stored_proc_name, named_params).await
+    }
+
+    #[napi]
+    pub async fn query_raw(&self, query: String) -> napi::Result<Vec<Buffer>> {
+        query_raw_on(&mut *self.request().await?, query).await
+    }
+
+    #[napi]
+    pub async fn fetch_chunk(&self, byte_budget: u32) -> napi::Result<Option<ChunkResult>> {
+        fetch_chunk_on(&mut *self.request().await?, byte_budget).await
+    }
+
+    #[napi]
+    pub async fn next_result_set(&self) -> napi::Result<bool> {
+        next_result_set_on(&mut *self.request().await?).await
+    }
+
+    #[napi]
+    pub async fn get_return_values(&self) -> napi::Result<Option<Vec<OutputParams>>> {
+        return_values_of(&*self.request().await?)
+    }
+
+    #[napi]
+    pub async fn close_query(&self) -> napi::Result<()> {
+        let mut guard = self.inner.lock().await;
+        match guard.as_mut() {
+            Some(req) => close_query_on(req).await,
+            None => Ok(()),
+        }
+    }
+
+    #[napi]
+    pub async fn close(&self) -> napi::Result<()> {
+        let mut guard = self.inner.lock().await;
+        if let Some(mut req) = guard.take() {
+            req.close_query().await.map_err(|e| {
+                napi::Error::from_reason(format!("Failed to close MARS request: {e}"))
+            })?;
+        }
+        Ok(())
+    }
 }
 
 impl Debug for Connection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Connection").finish()
+    }
+}
+
+impl Connection {
+    /// A MARS request on a session of its own, revoked by [`Connection::close`].
+    async fn new_mars_request(&self) -> napi::Result<MarsRequest> {
+        let request = {
+            let client = self.tds_client.lock().await;
+            client.create_request().map_err(|e| {
+                napi::Error::from_reason(format!("Failed to create MARS request: {e}"))
+            })?
+        };
+        let inner = Arc::new(Mutex::new(Some(request)));
+        if let Ok(mut list) = self.mars_requests.lock() {
+            list.retain(|w| w.strong_count() > 0);
+            list.push(Arc::downgrade(&inner));
+        }
+        Ok(MarsRequest { inner })
     }
 }
 
@@ -70,21 +475,30 @@ impl Connection {
     }
 
     #[napi]
+    pub fn is_mars_enabled(&self) -> bool {
+        self.mars_enabled
+    }
+
+    #[napi]
+    pub async fn create_request(&self) -> napi::Result<MarsRequest> {
+        self.new_mars_request().await
+    }
+
+    /// Runs `query` on a MARS request of its own and closes it, as
+    /// `createRequest()`, then `queryRaw()` and `close()` on the request do,
+    /// in one native call instead of three: each async call costs a round trip
+    /// between the JS thread and the Tokio runtime.
+    #[napi]
+    pub async fn query_raw_on_new_request(&self, query: String) -> napi::Result<Vec<Buffer>> {
+        let request = self.new_mars_request().await?;
+        let buffers = request.query_raw(query).await;
+        request.close().await?;
+        buffers
+    }
+
+    #[napi]
     pub async fn execute(&self, query: String) -> napi::Result<()> {
-        let mut client = self.tds_client.lock().await;
-        let first = client
-            .execute(query, ())
-            .await
-            .map_err(|e| napi::Error::from_reason(format!("Failed to execute query: {e}")))?;
-        // Collapse to the first row-returning result set so `fetch_chunk` sees
-        // it, as `query_raw` does. The unified execute stops on the first
-        // statement boundary, which may be a no-row statement.
-        if !matches!(first, StatementResult::Rows) {
-            client.advance_to_rows().await.map_err(|e| {
-                napi::Error::from_reason(format!("Failed to advance to first result set: {e}"))
-            })?;
-        }
-        Ok(())
+        execute_on(&mut *self.tds_client.lock().await, query).await
     }
 
     #[napi]
@@ -93,44 +507,8 @@ impl Connection {
         query: String,
         params: Vec<Parameter>,
     ) -> napi::Result<()> {
-        let mut client = self.tds_client.lock().await;
-
-        let rpc_params: Result<Vec<RpcParameter>, napi::Error> = params
-            .into_iter()
-            .map(|p| {
-                let param_name = p.name.clone();
-                let param_value = match p.try_into() {
-                    Ok(value) => value,
-                    Err(e) => {
-                        return Err(napi::Error::from_reason(format!(
-                            "Parameter conversion failed: {e}"
-                        )));
-                    }
-                };
-                Ok(RpcParameter::new(
-                    Some(param_name),
-                    StatusFlags::NONE,
-                    param_value,
-                ))
-            })
-            .collect();
-
-        let rpc_params = rpc_params?;
-        let first = client
-            .execute_sp_executesql(query, rpc_params, ())
-            .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!("Failed to execute query with parameters: {e}"))
-            })?;
-        // Collapse to the first row-returning result set (as `query_raw` does)
-        // so the subsequent `fetch_chunk` in `createResultFast` sees it; a
-        // leading DML count would otherwise leave the client off `on_rows`.
-        if !matches!(first, StatementResult::Rows) {
-            client.advance_to_rows().await.map_err(|e| {
-                napi::Error::from_reason(format!("Failed to advance to first result set: {e}"))
-            })?;
-        }
-        Ok(())
+        let params = convert_input_params(params)?;
+        execute_with_params_on(&mut *self.tds_client.lock().await, query, params).await
     }
 
     /// Executes a stored procedure with named parameters.
@@ -141,42 +519,13 @@ impl Connection {
         stored_proc_name: String,
         named_params: Vec<Parameter>,
     ) -> napi::Result<()> {
-        let mut client = self.tds_client.lock().await;
-
-        let named_params: Result<Vec<RpcParameter>, napi::Error> = named_params
-            .into_iter()
-            .map(|p| {
-                let options = match &p.direction {
-                    ParameterDirection::Input => StatusFlags::NONE,
-                    ParameterDirection::Output => StatusFlags::BY_REF_VALUE,
-                };
-                let param_name = p.name.clone();
-                let param_value = match p.try_into() {
-                    Ok(value) => value,
-                    Err(e) => {
-                        return Err(napi::Error::from_reason(format!(
-                            "Parameter conversion failed: {e}"
-                        )));
-                    }
-                };
-                Ok(RpcParameter::new(Some(param_name), options, param_value))
-            })
-            .collect();
-
-        let named_params = named_params?;
-
-        let first = client
-            .execute_stored_procedure(stored_proc_name, None, Some(named_params), ())
-            .await
-            .map_err(|e| napi::Error::from_reason(format!("Failed to execute stored proc: {e}")))?;
-        // Position on the first row-returning result set so `createResultFast`
-        // sees it (this method's contract, per the doc comment above).
-        if !matches!(first, StatementResult::Rows) {
-            client.advance_to_rows().await.map_err(|e| {
-                napi::Error::from_reason(format!("Failed to advance to first result set: {e}"))
-            })?;
-        }
-        Ok(())
+        let named_params = convert_proc_params(named_params)?;
+        execute_proc_on(
+            &mut *self.tds_client.lock().await,
+            stored_proc_name,
+            named_params,
+        )
+        .await
     }
 
     /// Executes a query and returns all result sets as binary `Buffer`s,
@@ -185,51 +534,7 @@ impl Connection {
     /// The buffer layout is decoded on the JS side by `decode.ts`.
     #[napi]
     pub async fn query_raw(&self, query: String) -> napi::Result<Vec<Buffer>> {
-        let mut client = self.tds_client.lock().await;
-
-        // Statement-wise execute, then collapse to row-returning result sets.
-        let first = client
-            .execute(query, ())
-            .await
-            .map_err(|e| napi::Error::from_reason(format!("Failed to execute query: {e}")))?;
-        let mut has_rows = matches!(first, StatementResult::Rows);
-        if !has_rows {
-            has_rows = client.advance_to_rows().await.map_err(|e| {
-                napi::Error::from_reason(format!("Failed to advance to next result set: {e}"))
-            })?;
-        }
-
-        let mut buffers: Vec<Buffer> = Vec::new();
-
-        while has_rows {
-            let metadata = client.get_metadata().clone();
-            let col_count = metadata.len() as u16;
-
-            let mut writer = BinaryRowWriter::new(col_count);
-
-            let col_names: Vec<String> = metadata.iter().map(|m| m.column_name.clone()).collect();
-            let col_name_indices = writer.intern_column_names(&col_names);
-            let col_type_ids: Vec<u8> = metadata.iter().map(|m| m.data_type as u8).collect();
-
-            while client
-                .next_row_into(&mut writer)
-                .await
-                .map_err(|e| napi::Error::from_reason(format!("Failed to read row: {e}")))?
-            {
-            }
-
-            buffers.push(Buffer::from(writer.finalize(
-                &col_name_indices,
-                &col_type_ids,
-                0,
-            )));
-
-            has_rows = client.advance_to_rows().await.map_err(|e| {
-                napi::Error::from_reason(format!("Failed to advance to next result set: {e}"))
-            })?;
-        }
-
-        Ok(buffers)
+        query_raw_on(&mut *self.tds_client.lock().await, query).await
     }
 
     /// Fetch rows from the current result set into a binary buffer, stopping
@@ -239,88 +544,38 @@ impl Connection {
     /// Returns `None` when there is no active result set.
     #[napi]
     pub async fn fetch_chunk(&self, byte_budget: u32) -> napi::Result<Option<ChunkResult>> {
-        let mut client = self.tds_client.lock().await;
-
-        if !client.on_rows() {
-            return Ok(None);
-        }
-
-        let metadata = client.get_metadata().clone();
-        let col_count = metadata.len() as u16;
-
-        let mut writer = BinaryRowWriter::new(col_count);
-
-        let col_names: Vec<String> = metadata.iter().map(|m| m.column_name.clone()).collect();
-        let col_name_indices = writer.intern_column_names(&col_names);
-        let col_type_ids: Vec<u8> = metadata.iter().map(|m| m.data_type as u8).collect();
-
-        let budget = byte_budget as usize;
-        let mut has_more = false;
-
-        loop {
-            let had_row = client
-                .next_row_into(&mut writer)
-                .await
-                .map_err(|e| napi::Error::from_reason(format!("Failed to read row: {e}")))?;
-
-            if !had_row {
-                break;
-            }
-
-            if writer.row_data_len() >= budget {
-                has_more = true;
-                break;
-            }
-        }
-
-        Ok(Some(ChunkResult {
-            data: Buffer::from(writer.finalize(&col_name_indices, &col_type_ids, 0)),
-            has_more,
-        }))
+        fetch_chunk_on(&mut *self.tds_client.lock().await, byte_budget).await
     }
 
     #[napi]
     #[instrument]
     pub async fn next_result_set(&self) -> napi::Result<bool> {
-        let mut client = self.tds_client.lock().await;
-        let result = client.advance_to_rows().await;
-        match result {
-            Ok(has_next) => Ok(has_next),
-            Err(e) => Err(napi::Error::from_reason(format!(
-                "Failed to get next result set: {e}"
-            ))),
-        }
+        next_result_set_on(&mut *self.tds_client.lock().await).await
     }
 
     #[napi]
     #[instrument]
     pub async fn get_return_values(&self) -> napi::Result<Option<Vec<OutputParams>>> {
-        let client = self.tds_client.lock().await;
-        let return_values = client.get_return_values();
-        let output_params: Result<Vec<OutputParams>, _> = return_values
-            .into_iter()
-            .map(OutputParams::try_from)
-            .collect();
-        let output_params = output_params.map_err(|e| {
-            napi::Error::from_reason(format!("Failed to convert return values: {e}"))
-        })?;
-        Ok(Some(output_params))
+        return_values_of(&*self.tds_client.lock().await)
     }
 
     #[napi]
     pub async fn close_query(&self) -> napi::Result<()> {
-        let mut client = self.tds_client.lock().await;
-        let result = client.close_query().await;
-        match result {
-            Ok(_) => Ok(()),
-            Err(e) => Err(napi::Error::from_reason(format!(
-                "Failed to close query: {e}"
-            ))),
-        }
+        close_query_on(&mut *self.tds_client.lock().await).await
     }
 
     #[napi]
     pub async fn close(&self) -> napi::Result<()> {
+        // Revoke any tracked MarsRequest wrappers before tearing down the physical connection.
+        let live_requests: Vec<Arc<Mutex<Option<TdsRequest>>>> = self
+            .mars_requests
+            .lock()
+            .map(|mut list| list.drain(..).filter_map(|w| w.upgrade()).collect())
+            .unwrap_or_default();
+        for req_arc in live_requests {
+            let mut guard = req_arc.lock().await;
+            let _ = guard.take();
+        }
         let mut client = self.tds_client.lock().await;
         let result = client.close_connection().await;
         match result {

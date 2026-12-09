@@ -18,6 +18,8 @@ pub struct JsClientContext {
     pub trust_server_certificate: bool,
     /// Omit to inherit startup defaults; false explicitly selects sequential TCP.
     pub multi_subnet_failover: Option<bool>,
+    /// Enable Multiple Active Result Sets (MARS) over `[MC-SMP]`. Defaults to `false`.
+    pub mars_enabled: Option<bool>,
 }
 
 impl From<JsClientContext> for ClientContext {
@@ -39,6 +41,7 @@ impl From<JsClientContext> for ClientContext {
         context.database = js_ctx.database;
         context.encryption_options = encryption_options;
         context.multi_subnet_failover = js_ctx.multi_subnet_failover;
+        context.mars_enabled = js_ctx.mars_enabled.unwrap_or(false);
         context
     }
 }
@@ -48,7 +51,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn msf_preserves_explicit_and_inherited_options() {
+    fn msf_and_mars_preserve_explicit_and_default_options() {
         for choice in [None, Some(false), Some(true)] {
             let native: ClientContext = JsClientContext {
                 server_name: "localhost".into(),
@@ -58,9 +61,11 @@ mod tests {
                 database: String::new(),
                 trust_server_certificate: false,
                 multi_subnet_failover: choice,
+                mars_enabled: choice,
             }
             .into();
             assert_eq!(native.multi_subnet_failover, choice);
+            assert_eq!(native.mars_enabled, choice.unwrap_or(false));
         }
     }
 }
