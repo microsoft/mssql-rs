@@ -702,37 +702,39 @@ impl ConnectionProcessor {
                                 });
                                 (registry.update_count(&sql), registered)
                             };
-                            if let Some(rows) = update_count {
-                                let packet = build_update_count_response(rows);
-                                let registry = self.query_registry.lock().await;
-                                Some(prepend_env_changes(
-                                    packet,
-                                    registry.database_change(&sql),
-                                    registry.language_change(&sql),
-                                ))
-                            } else if let Some((
-                                response_data,
-                                data_classification,
-                                following_result_sets,
-                                trailing_info,
-                            )) = registered
-                            {
+                            // An update count replaces only the result sets: the
+                            // registered delay and close policy still apply.
+                            let answer = match (update_count, registered) {
+                                (Some(rows), registered) => Some((
+                                    registered.and_then(|(response, ..)| response.delay),
+                                    build_update_count_response(rows),
+                                )),
+                                (
+                                    None,
+                                    Some((
+                                        response_data,
+                                        data_classification,
+                                        following_result_sets,
+                                        trailing_info,
+                                    )),
+                                ) => Some((
+                                    response_data.delay,
+                                    build_query_results(
+                                        &response_data,
+                                        &data_classification,
+                                        &following_result_sets,
+                                        &trailing_info,
+                                    ),
+                                )),
+                                (None, None) => None,
+                            };
+                            if let Some((delay, packet)) = answer {
                                 info!("Found registered response for query");
-                                match self
-                                    .wait_out_delay_or_attention(socket, response_data.delay)
-                                    .await?
-                                {
+                                match self.wait_out_delay_or_attention(socket, delay).await? {
                                     DelayOutcome::Attention(ack) => return Ok(Some(ack)),
                                     DelayOutcome::Closed => return Ok(None),
                                     DelayOutcome::Elapsed => {}
                                 }
-                                // build_query_results already wraps in a packet, so return directly
-                                let packet = build_query_results(
-                                    &response_data,
-                                    &data_classification,
-                                    &following_result_sets,
-                                    &trailing_info,
-                                );
                                 let registry = self.query_registry.lock().await;
                                 self.close_after_response = registry.closes_connection_after(&sql);
                                 Some(prepend_env_changes(
@@ -2210,5 +2212,61 @@ mod tests {
             "{} bytes",
             payload.len()
         );
+    }
+
+    /// An update count keeps the delay and `close_connection_after` registered
+    /// for its batch; only the result set gives way to a DONE_COUNT.
+    #[tokio::test]
+    async fn an_update_count_keeps_its_batchs_delay_and_close() {
+        use crate::protocol::test_oracle::message_payload;
+        use crate::query_response::QueryResponse;
+
+        const UPDATE: &str = "UPDATE T SET A = 1";
+        // DONE with DONE_COUNT, CurCmd 0xC5 (UPDATE) and DoneRowCount 2 (MS-TDS 2.2.7.6).
+        const DONE_COUNT_2: [u8; 13] = [0xFD, 0x10, 0x00, 0xC5, 0x00, 2, 0, 0, 0, 0, 0, 0, 0];
+        let delay = Duration::from_millis(200);
+        for (delayed, closes) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("delayed {delayed}, closes {closes}");
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            {
+                let mut registry = registry.lock().await;
+                let response = QueryResponse::select_one();
+                registry.register(
+                    UPDATE,
+                    if delayed {
+                        response.with_delay(delay)
+                    } else {
+                        response
+                    },
+                );
+                registry.set_update_count(UPDATE, 2);
+                if closes {
+                    registry.close_connection_after(UPDATE);
+                }
+            }
+            let mut processor =
+                ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+            processor.is_authenticated = true;
+            processor.buffer_mut().extend_from_slice(&packet(
+                PacketType::SqlBatch,
+                0x01,
+                &batch_body(UPDATE),
+            ));
+            let (_client, mut socket) = tokio::io::duplex(1024);
+            let sent = tokio::time::Instant::now();
+            let response = processor
+                .process_packet(&mut socket)
+                .await
+                .unwrap()
+                .unwrap();
+            let waited = sent.elapsed();
+
+            assert_eq!(message_payload(&response), DONE_COUNT_2, "{case}");
+            assert!(
+                !delayed || waited >= delay,
+                "{case}: answered after {waited:?}"
+            );
+            assert_eq!(processor.close_requested(), closes, "{case}");
+        }
     }
 }

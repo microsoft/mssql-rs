@@ -268,7 +268,12 @@ without MARS, unless `SmpMockConfig::omit_reset_connection_ack` is set.
 answer with a Database or Language `ENVCHANGE`, as `USE` and `SET LANGUAGE` do,
 whether or not the batch is registered.
 `set_update_count` answers a SQL batch like a DML statement: no result set,
-only a final DONE reporting the rows updated. `ConnectionStore::login_details`
+only a final DONE reporting the rows updated; a delay registered with the
+batch's response, and `close_connection_after`, still apply. Registering a
+query, with `register` or any `register_*` method, clears its
+`close_connection_after`, `fin_session_after`, `set_database_change`,
+`set_language_change` and `set_update_count` settings, so set them afterwards.
+`ConnectionStore::login_details`
 reports whether a Login7 was a session-recovery reconnect and, if so, which
 database its recovery data asked to return to.
 

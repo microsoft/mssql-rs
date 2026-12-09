@@ -501,6 +501,12 @@ impl QueryRegistry {
     /// Replaces any previous registration for `query`, including trailing info
     /// tokens set by [`register_with_trailing_info`](Self::register_with_trailing_info):
     /// leaving those behind would pair a new response with the old warnings.
+    /// It also clears what [`close_connection_after`](Self::close_connection_after),
+    /// [`fin_session_after`](Self::fin_session_after),
+    /// [`set_database_change`](Self::set_database_change),
+    /// [`set_language_change`](Self::set_language_change) and
+    /// [`set_update_count`](Self::set_update_count) set for `query`, so call
+    /// those after registering it.
     pub fn register(&mut self, query: impl Into<String>, response: QueryResponse) {
         let query = query.into().to_uppercase();
         self.responses.insert(query.clone(), response);
@@ -514,10 +520,10 @@ impl QueryRegistry {
         self.update_counts.remove(&query);
     }
 
-    /// Closes the connection after answering `query`, which must be registered.
-    /// Models a session killed between requests: the client finds the socket
-    /// closed on its next command, which is what triggers session recovery.
-    /// Applies to SQL batches only.
+    /// Closes the connection after answering `query`, which must be registered
+    /// or given an update count. Models a session killed between requests: the
+    /// client finds the socket closed on its next command, which is what
+    /// triggers session recovery. Applies to SQL batches only.
     pub fn close_connection_after(&mut self, query: impl Into<String>) {
         self.closing_queries.insert(query.into().to_uppercase());
     }
@@ -570,6 +576,8 @@ impl QueryRegistry {
     /// Answers the SQL batch `query` like a DML statement: no result set, only
     /// a final DONE reporting `rows` rows updated (see
     /// [`build_update_count_response`](crate::protocol::build_update_count_response)).
+    /// The delay of a response registered for `query`, and
+    /// [`close_connection_after`](Self::close_connection_after), still apply.
     pub fn set_update_count(&mut self, query: impl Into<String>, rows: u64) {
         self.update_counts.insert(query.into().to_uppercase(), rows);
     }

@@ -1038,41 +1038,51 @@ async fn process_session_tds_packets(
                         let language_change = reg.language_change(&sql).map(str::to_string);
                         let update_count = reg.update_count(&sql);
                         let fin_after = reg.fins_session_after(&sql);
+                        let closes_after = reg.closes_connection_after(&sql);
                         let lookup = reg.get(&sql).cloned().map(|r| {
                             (
                                 r,
                                 reg.data_classification(&sql).to_vec(),
                                 reg.following_result_sets(&sql).to_vec(),
                                 reg.trailing_info(&sql).to_vec(),
-                                reg.closes_connection_after(&sql),
                             )
                         });
                         drop(reg);
 
-                        let (delay, mut resp, close_after) = if let Some(rows) = update_count {
-                            (None, build_update_count_response(rows), false)
-                        } else if let Some((
-                            response_data,
-                            data_classification,
-                            following_result_sets,
-                            trailing_info,
-                            close_after,
-                        )) = lookup
-                        {
-                            let pkt = build_query_results(
-                                &response_data,
-                                &data_classification,
-                                &following_result_sets,
-                                &trailing_info,
-                            );
-                            (response_data.delay, pkt, close_after)
-                        } else {
-                            let done = build_done_token(0);
-                            let total = (PACKET_HEADER_SIZE + done.len()) as u16;
-                            let mut pkt = BytesMut::with_capacity(total as usize);
-                            PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
-                            pkt.extend_from_slice(&done);
-                            (None, pkt, false)
+                        // An update count replaces only the result sets: the
+                        // registered delay and close policy still apply.
+                        let (delay, mut resp, close_after) = match (update_count, lookup) {
+                            (Some(rows), lookup) => (
+                                lookup.and_then(|(response, ..)| response.delay),
+                                build_update_count_response(rows),
+                                closes_after,
+                            ),
+                            (
+                                None,
+                                Some((
+                                    response_data,
+                                    data_classification,
+                                    following_result_sets,
+                                    trailing_info,
+                                )),
+                            ) => {
+                                let pkt = build_query_results(
+                                    &response_data,
+                                    &data_classification,
+                                    &following_result_sets,
+                                    &trailing_info,
+                                );
+                                (response_data.delay, pkt, closes_after)
+                            }
+                            (None, None) => {
+                                let done = build_done_token(0);
+                                let total = (PACKET_HEADER_SIZE + done.len()) as u16;
+                                let mut pkt = BytesMut::with_capacity(total as usize);
+                                PacketHeader::new(PacketType::TabularResult, total, 1)
+                                    .write(&mut pkt);
+                                pkt.extend_from_slice(&done);
+                                (None, pkt, false)
+                            }
                         };
                         resp = prepend_env_changes(
                             resp,
@@ -2363,6 +2373,60 @@ mod tests {
                 "{case}: the last of {} packets before the close ends the message",
                 statuses.len()
             );
+        }
+    }
+
+    /// An update count keeps the delay and `close_connection_after` registered
+    /// for its batch; only the result set gives way to a DONE_COUNT.
+    #[tokio::test]
+    async fn an_update_count_keeps_its_batchs_delay_and_close() {
+        const UPDATE: &str = "UPDATE T SET A = 1";
+        // DONE with DONE_COUNT, CurCmd 0xC5 (UPDATE) and DoneRowCount 2 (MS-TDS 2.2.7.6).
+        const DONE_COUNT_2: [u8; 13] = [0xFD, 0x10, 0x00, 0xC5, 0x00, 2, 0, 0, 0, 0, 0, 0, 0];
+        let delay = Duration::from_millis(200);
+        for (delayed, closes) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("delayed {delayed}, closes {closes}");
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            {
+                let mut registry = registry.lock().await;
+                let response = QueryResponse::select_one();
+                registry.register(
+                    UPDATE,
+                    if delayed {
+                        response.with_delay(delay)
+                    } else {
+                        response
+                    },
+                );
+                registry.set_update_count(UPDATE, 2);
+                if closes {
+                    registry.close_connection_after(UPDATE);
+                }
+            }
+            let (mut client_io, _server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+            write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+            let batch = build_sql_batch_packet(UPDATE);
+            let sent = tokio::time::Instant::now();
+            write_frame(
+                &mut client_io,
+                SmpHeader::data(0, batch.len(), 1, 4),
+                &batch,
+            )
+            .await;
+            let (_, response) = read_frame_within(&mut client_io).await;
+            let waited = sent.elapsed();
+
+            assert_eq!(message_payload(&response), DONE_COUNT_2, "{case}");
+            assert!(
+                !delayed || waited >= delay,
+                "{case}: answered after {waited:?}"
+            );
+            let closed = matches!(
+                tokio::time::timeout(Duration::from_millis(500), try_read_frame(&mut client_io))
+                    .await,
+                Ok(None)
+            );
+            assert_eq!(closed, closes, "{case}");
         }
     }
 
