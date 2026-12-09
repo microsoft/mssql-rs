@@ -1,4 +1,4 @@
-# PowerShell script for running cargo fmt on workspace and mssql-py-core
+# PowerShell script for running cargo fmt on the workspace, mssql-py-core and mssql-mock-tds-py
 # Windows equivalent of bfmt.sh
 
 $ErrorActionPreference = "Stop"
@@ -17,6 +17,20 @@ try {
     cargo fmt -- --check
     if ($LASTEXITCODE -ne 0) {
         Write-Error "mssql-py-core formatting check failed"
+        exit $LASTEXITCODE
+    }
+}
+finally {
+    Pop-Location
+}
+
+Write-Host "Running cargo fmt on mssql-mock-tds-py..."
+Push-Location mssql-mock-tds-py
+try {
+    cargo fetch
+    cargo fmt -- --check
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "mssql-mock-tds-py formatting check failed"
         exit $LASTEXITCODE
     }
 }

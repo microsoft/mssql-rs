@@ -2469,7 +2469,7 @@ def test_non_windows_format_installs_rustfmt_first():
     install = next(step for step in branch if step.get("displayName") == "Install Rustfmt")
     fmt = next(
         step for step in branch
-        if step.get("displayName") == "Check Format (workspace + mssql-py-core)"
+        if step.get("displayName") == "Check Format (workspace, mssql-py-core, mssql-mock-tds-py)"
     )
     assert branch.index(install) < branch.index(fmt)
     assert install["script"] == "rustup component add rustfmt"
