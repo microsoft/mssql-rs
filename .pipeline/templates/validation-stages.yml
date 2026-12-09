@@ -534,7 +534,7 @@ stages:
           buildImage: 'ghcr.io/microsoft/mssql-rs/python-build/manylinux_2_28_aarch64_rust:latest'
           artifactName: 'Odbc_glibc228_arm64'
   - job: Build_MacOS
-    displayName: Build MacOS and test pool keys
+    displayName: Build and test macOS (no SQL Server)
     pool:
       name: Azure Pipelines
       vmImage: macOS-latest

@@ -140,7 +140,7 @@ test run, runs the normally ignored parser test explicitly, and
 produces nextest `pool-key`-profile JUnit results. Pass `--llvm-cov` to run
 under `cargo llvm-cov` and reuse an instrumented build. Pass `--parser-only`
 after the other contracts have already run to avoid running them twice. CI runs
-it inside the existing Build Windows, Build Linux and Build MacOS jobs.
+it inside the existing Windows, Linux and macOS build jobs.
 On Linux it prepends the active interpreter's `LIBDIR` to `LD_LIBRARY_PATH`
 so standalone test executables can load Python. On macOS it defaults an unset
 or empty `MACOSX_DEPLOYMENT_TARGET` to 10.15, matching the native TLS minimum;
