@@ -53,7 +53,7 @@ management is separate.
 | `PoolLease` in [session.rs](session.rs) | Uniquely owns the client and capacity guard. Client access is borrowed from the lease; Drop discards rather than returning a reusable session. |
 | `PoolLease::run` in [session.rs](session.rs) | Supplies TDS execution options carrying cancellation and the remaining command budget, rounded up to whole seconds under the original absolute timer. Retains the same slot through recovery and execution. Untimed commands use connection timeout only for recovery. Successful work and TDS-synchronized SQL-server errors may retain a live client; all other execution errors irreversibly mark discard, even without a cached dead flag or open-batch marker. |
 | `PoolLease::activate_auth` / `run_authenticated` in [session.rs](session.rs) | Activate the leased physical context's callback with the current-loop adapter and trusted binding reader, then own that scope through tracked work. Reject a scope from another physical context. Check binding before resuming work and before publication, and record successful recovery expiry. A command deadline is optional; cancellation and runtime checks are not. |
-| `PoolLease::release` / `release_with_deadline` in [session.rs](session.rs) | Drain before residual rollback under one capped cleanup deadline, then atomically return only a quiescent client to its accepting generation. AQE separates `prepare_release` from synchronous `finish_release` so logical cancellation, final return and close publication share one lock. Cancellation or failure discards before slot return. |
+| `PoolLease::release` / `release_with_deadline` in [session.rs](session.rs) | Drain, and on MARS let dropped requests' sessions settle, before residual rollback under one capped cleanup deadline, then atomically return only a quiescent client to its accepting generation. AQE separates `prepare_release` from synchronous `finish_release` so logical cancellation, final return and close publication share one lock. Cancellation or failure discards before slot return. |
 | `PoolResult`, `PoolError` and `OpenError` in [error.rs](error.rs) | Typed outcomes, including preserved TDS/provider causes. Routine `Display`/`Debug` excludes source messages; the native adapter maps DB-API errors and pool reasons. |
 
 `max_waiting = None` means unlimited waiting; a configured limit is positive and
@@ -101,8 +101,8 @@ enum and context validation rather than adding a connection-string parser.
 
 | Classification | Effective settings |
 |---|---|
-| Partition | Endpoint/instance, database, exact SQL principal/password, application name/intent, TLS/trust/certificate/SPN, packet size, IP preference, keep-alive, login timeout and recovery count/interval |
-| Equivalent | Canonical adapted inputs independent of dictionary order, accepted enum casing/defaults, implicit/explicit SQL password and Trusted_Connection=No, inherited MSF matching an explicit effective value |
+| Partition | Endpoint/instance, database, exact SQL principal/password, application name/intent, TLS/trust/certificate/SPN, packet size, IP preference, keep-alive, login timeout, MARS (`mars_enabled`), and recovery count/interval |
+| Equivalent | Canonical adapted inputs independent of dictionary order, accepted enum casing/defaults, implicit/explicit SQL password, `Trusted_Connection=No`, `mars_enabled=False` matching omitted, inherited MSF matching an explicit effective value |
 | Rust ODBC behavior | PacketSize=0/omission uses TDS default 8000; nonzero sizes clamp to 512-32768. Unknown IP preference resolves to IPv4First. Keep-alive inputs have already been converted to milliseconds by the existing Python adapter |
 | Fixed native defaults | Workstation, language, library/version and User-Agent are taken from the prepared native context, not guessed by Python |
 | Rejected | Unsupported fields and authentication modes; no arbitrary key, token provider or attrs_before seam |
@@ -119,6 +119,10 @@ applies requested isolation and creates fresh logical settings. Recovery values
 remain in the fingerprint; the pool foundation permits SQL-password recovery,
 but the native AQE adapter rejects nonzero recovery counts before admission
 until tracked recovery is integrated. The adapter supplies zero when omitted.
+Likewise, MARS (`mars_enabled`) partitions the key. Pooled MARS cursors create
+their requests from the lease on the pool's runtime; release drains them, waits
+for their sessions to settle and revokes idle request handles, and reuse arms
+`RESETCONNECTION` only once no request is active.
 Public API rollout and authentication beyond SQL password remain separate work.
 
 The native async adapter resolves omitted/zero packet size to 4096 before this
@@ -194,6 +198,15 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
   non-token authentication before using a client.
 - Pool initialization/reset uses TDS `initialize_session`, whose private
   per-operation path never reconnects or changes application recovery policy.
+  For MARS-enabled connections, `quiescent` also requires zero active MARS
+  requests/cleanup tasks. `release_with_deadline` first waits, within its
+  cleanup deadline, for dropped requests' sessions to settle
+  (`wait_for_mars_idle`), because a rollback sent meanwhile can fail with SQL
+  Server error 3981 ([ledger](../../../docs/protocols/spec-ambiguities.md),
+  `MS-TDS 2.2.5.3.2`); a request still active at the deadline discards the
+  connection. It then revokes idle handles via `try_revoke_if_idle`, and
+  `initialize` arms reset via `try_prepare_reset_connection(false)` before
+  `initialize_session`.
   Return drains and rolls back through operations that already never reconnect.
   Recovery is application pre-send work, never a substitute for reset acknowledgement
   or a reason to reconnect during return. AQE must use tracked lease operations;

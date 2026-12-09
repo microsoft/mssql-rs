@@ -4,7 +4,10 @@
 use mssql_tds::connection::bulk_copy::{
     BulkCopy, ColumnMapping as TdsColumnMapping, ColumnMappingSource,
 };
-use mssql_tds::connection::tds_client::{ExecuteOptions, ResultSet, StatementResult, TdsClient};
+use mssql_tds::connection::tds_client::{
+    ExecuteOptions, ResultSet, StatementResult, TdsClient, TdsRequest,
+};
+use mssql_tds::core::TdsResult;
 use mssql_tds::datatypes::bulk_copy_metadata::{SqlDbType, VectorBulkInput};
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::datatypes::decoder::DECIMAL_STR_LEN;
@@ -23,6 +26,7 @@ use crate::arrow_bulkcopy::{
 };
 use crate::bulkcopy::{PythonBulkRow, PythonRowAdapter, vector_bulk_input_for};
 use crate::python_logger_adapter::scoped_tracing_bridge;
+use crate::row_writer::PyRowWriter;
 use crate::utils::convert_tds_error;
 use arrow::array::{RecordBatch, StructArray};
 use arrow::datatypes::{Schema, SchemaRef};
@@ -31,10 +35,140 @@ use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi};
 /// Rows scanned for a vector column's first non-NULL value when choosing its bulk input type.
 const VECTOR_BULK_INPUT_LOOKAHEAD_ROWS: usize = 1000;
 
+fn mars_bulk_copy_start_error(error: mssql_tds::error::Error) -> PyErr {
+    error!("bulkcopy: Failed to open MARS bulk copy session: {}", error);
+    pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to start MARS bulk copy: {error}"))
+}
+
+/// The calls the cursor makes on the connection's own client or on its MARS
+/// request's session, so both run one body per method.
+trait CursorTarget {
+    fn has_open_batch(&self) -> bool;
+    fn close_query(&mut self) -> impl Future<Output = TdsResult<()>>;
+    fn execute(
+        &mut self,
+        query: String,
+        options: ExecuteOptions<'static>,
+    ) -> impl Future<Output = TdsResult<StatementResult>>;
+    fn advance_to_rows(&mut self) -> impl Future<Output = TdsResult<bool>>;
+    fn on_rows(&self) -> bool;
+    fn column_count(&self) -> usize;
+    fn next_row_into(&mut self, writer: &mut PyRowWriter) -> impl Future<Output = TdsResult<bool>>;
+}
+
+// Both receivers have these methods inherently, with the same signatures. The
+// inherent methods take precedence over this trait's in the paths below, and
+// `next_row_into` stays statically dispatched to the writer.
+macro_rules! impl_cursor_target {
+    ($receiver:ty) => {
+        impl CursorTarget for $receiver {
+            fn has_open_batch(&self) -> bool {
+                <$receiver>::has_open_batch(self)
+            }
+
+            fn close_query(&mut self) -> impl Future<Output = TdsResult<()>> {
+                <$receiver>::close_query(self)
+            }
+
+            fn execute(
+                &mut self,
+                query: String,
+                options: ExecuteOptions<'static>,
+            ) -> impl Future<Output = TdsResult<StatementResult>> {
+                <$receiver>::execute(self, query, options)
+            }
+
+            fn advance_to_rows(&mut self) -> impl Future<Output = TdsResult<bool>> {
+                <$receiver>::advance_to_rows(self)
+            }
+
+            fn on_rows(&self) -> bool {
+                <$receiver>::on_rows(self)
+            }
+
+            fn column_count(&self) -> usize {
+                ResultSet::get_metadata(self).len()
+            }
+
+            fn next_row_into(
+                &mut self,
+                writer: &mut PyRowWriter,
+            ) -> impl Future<Output = TdsResult<bool>> {
+                <$receiver>::next_row_into(self, writer)
+            }
+        }
+    };
+}
+
+impl_cursor_target!(TdsClient);
+impl_cursor_target!(TdsRequest);
+
+async fn execute_on(target: &mut impl CursorTarget, query: String) -> PyResult<()> {
+    if target.has_open_batch() {
+        info!("execute: Closing previous result set before new query");
+        target.close_query().await.map_err(|e| {
+            error!("execute: Failed to close previous result set: {}", e);
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "Failed to close previous result set: {e}"
+            ))
+        })?;
+    }
+
+    let options = ExecuteOptions {
+        timeout: Some(30),
+        ..Default::default()
+    };
+    let first = target.execute(query, options).await.map_err(|e| {
+        error!("execute: Failed to execute query: {}", e);
+        pyo3::exceptions::PyRuntimeError::new_err(format!("Query execution failed: {e}"))
+    })?;
+
+    // The unified execute stops on the first statement boundary,
+    // which may be a no-row statement (e.g. a leading DDL/DML in a
+    // multi-statement batch). This cursor exposes the first
+    // row-returning result set, so collapse forward to it — matching
+    // the pre-statement-wise behavior fetchone/fetchall expect.
+    if !matches!(first, StatementResult::Rows) {
+        target.advance_to_rows().await.map_err(|e| {
+            error!("execute: Failed to advance to first result set: {}", e);
+            pyo3::exceptions::PyRuntimeError::new_err(format!("Query execution failed: {e}"))
+        })?;
+    }
+
+    info!("execute: Query executed successfully");
+    Ok(())
+}
+
+async fn fetch_one_on(target: &mut impl CursorTarget) -> PyResult<Option<PyRowWriter>> {
+    if target.on_rows() {
+        info!("fetchone: Got resultset, fetching next row");
+        let col_count = target.column_count();
+        let mut writer = PyRowWriter::new(col_count);
+        let has_row = target.next_row_into(&mut writer).await.map_err(|e| {
+            error!("fetchone: Failed to fetch row: {}", e);
+            pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to fetch row: {e}"))
+        })?;
+        if has_row {
+            info!("fetchone: Got row with {} columns", col_count);
+            return Ok(Some(writer));
+        }
+        info!("No more rows, closing result set");
+        target.close_query().await.map_err(|e| {
+            error!("fetchone: Failed to close result set: {}", e);
+            pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to close result set: {e}"))
+        })?;
+        info!("Result set closed successfully");
+    }
+
+    info!("fetchone: No more rows");
+    Ok(None)
+}
+
 /// Python Cursor class for Core TDS backend
 #[pyclass]
 pub struct PyCoreCursor {
     tds_client: Arc<Mutex<TdsClient>>,
+    mars_request: Option<Arc<Mutex<TdsRequest>>>,
     runtime_handle: Handle,
     has_resultset: bool,
 }
@@ -52,61 +186,16 @@ impl PyCoreCursor {
         info!("execute: Executing query: {}", query);
 
         let tds_client = self.tds_client.clone();
+        let mars_request = self.mars_request.clone();
         let runtime_handle = self.runtime_handle.clone();
 
-        // Execute query asynchronously
+        // Execute query asynchronously with GIL released.
         py.detach(|| {
             runtime_handle.block_on(async {
-                let mut client = tds_client.lock().await;
-                info!("execute: Locked TDS client");
-
-                // Close any open batch before executing a new query
-                if client.has_open_batch() {
-                    info!(" execute: Closing previous result set before new query");
-                    client.close_query().await.map_err(|e| {
-                        error!("execute: Failed to close previous result set: {}", e);
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Failed to close previous result set: {}",
-                            e
-                        ))
-                    })?;
+                match mars_request {
+                    Some(request) => execute_on(&mut *request.lock().await, query).await,
+                    None => execute_on(&mut *tds_client.lock().await, query).await,
                 }
-
-                // Execute with 30 second timeout
-                let first = client
-                    .execute(
-                        query,
-                        ExecuteOptions {
-                            timeout: Some(30),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .map_err(|e| {
-                        error!("execute: Failed to execute query: {}", e);
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Query execution failed: {}",
-                            e
-                        ))
-                    })?;
-
-                // The unified execute stops on the first statement boundary,
-                // which may be a no-row statement (e.g. a leading DDL/DML in a
-                // multi-statement batch). This cursor exposes the first
-                // row-returning result set, so collapse forward to it — matching
-                // the pre-statement-wise behavior fetchone/fetchall expect.
-                if !matches!(first, StatementResult::Rows) {
-                    client.advance_to_rows().await.map_err(|e| {
-                        error!("execute: Failed to advance to first result set: {}", e);
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Query execution failed: {}",
-                            e
-                        ))
-                    })?;
-                }
-
-                info!("execute: Query executed successfully");
-                Ok::<_, PyErr>(())
             })
         })?;
 
@@ -122,43 +211,16 @@ impl PyCoreCursor {
         info!("fetchone: Fetching one row");
 
         let tds_client = self.tds_client.clone();
+        let mars_request = self.mars_request.clone();
         let runtime_handle = self.runtime_handle.clone();
 
         // Fetch one row via next_row_into → PyRowWriter (bypasses RowToken)
         let result = py.detach(|| {
             runtime_handle.block_on(async {
-                let mut client = tds_client.lock().await;
-                info!("fetchone: Locked TDS client");
-
-                if client.on_rows() {
-                    info!("fetchone: Got resultset, fetching next row");
-                    let col_count = client.get_metadata().len();
-                    let mut writer = crate::row_writer::PyRowWriter::new(col_count);
-                    let has_row = client.next_row_into(&mut writer).await.map_err(|e| {
-                        error!("fetchone: Failed to fetch row: {}", e);
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Failed to fetch row: {}",
-                            e
-                        ))
-                    })?;
-                    if has_row {
-                        info!("fetchone: Got row with {} columns", col_count);
-                        return Ok(Some(writer));
-                    } else {
-                        info!("No more rows, closing result set");
-                        client.close_query().await.map_err(|e| {
-                            error!("fetchone: Failed to close result set: {}", e);
-                            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                "Failed to close result set: {}",
-                                e
-                            ))
-                        })?;
-                        info!("Result set closed successfully");
-                    }
+                match mars_request {
+                    Some(request) => fetch_one_on(&mut *request.lock().await).await,
+                    None => fetch_one_on(&mut *tds_client.lock().await).await,
                 }
-
-                info!("fetchone: No more rows");
-                Ok::<_, PyErr>(None)
             })
         })?;
 
@@ -205,8 +267,18 @@ impl PyCoreCursor {
         Ok(results)
     }
 
-    fn close(&mut self) -> PyResult<()> {
-        // TODO: Might need to drain the results.
+    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+        if let Some(req_arc) = self.mars_request.clone() {
+            let handle = self.runtime_handle.clone();
+            py.detach(|| {
+                handle.block_on(async {
+                    let mut req = req_arc.lock().await;
+                    if req.has_open_batch() {
+                        let _ = req.close_query().await;
+                    }
+                })
+            });
+        }
         self.has_resultset = false;
         Ok(())
     }
@@ -221,7 +293,8 @@ impl PyCoreCursor {
     ///   - When 0: All rows are sent in a single batch
     ///   - When N > 0: Rows are sent in batches of N rows each
     ///   - Each batch sends a DONE token to the server, enabling partial commit behavior
-    /// * `timeout` - Timeout in seconds (default: 30)
+    /// * `timeout` - Timeout in seconds (default: 30). On a MARS connection it also bounds
+    ///   the wait for a session, which can last as long as another cursor's reset or recovery.
     /// * `column_mappings` - Optional list for column mapping. Can be:
     ///   - List of column names: `['id', 'name', 'email']` - maps by ordinal position
     ///   - List of (ordinal, name) tuples: `[(0, 'id'), (1, 'name')]` - explicit mapping
@@ -246,7 +319,9 @@ impl PyCoreCursor {
     ///
     ///   **Note:** This setting only applies when detecting an active transaction on the same connection.
     ///   In mssql-python, BulkCopy operations use a separate connection, so external transactions
-    ///   from the parent connection do not affect BulkCopy behavior.
+    ///   from the parent connection do not affect BulkCopy behavior. On a MARS connection the
+    ///   transaction is shared by every cursor, so a True value fails while another cursor has an
+    ///   active request, and other cursors' requests fail while a batch runs.
     ///
     /// # Returns
     ///
@@ -327,8 +402,9 @@ impl PyCoreCursor {
             options.batch_size, options.timeout
         );
 
-        // Clone the TdsClient Arc for async execution
+        // Clone the TdsClient / MARS request handles for async execution
         let tds_client = self.tds_client.clone();
+        let mars_request = self.mars_request.clone();
 
         // Track whether we need to auto-generate mappings
         let auto_generate_mappings = options.column_mappings.is_empty();
@@ -338,19 +414,43 @@ impl PyCoreCursor {
             );
         }
 
-        // Execute async bulk copy while keeping the GIL
-        // This blocks the Python interpreter but allows true streaming from Python iterator
-        info!("bulkcopy: Starting async execution with GIL held");
+        // Waiting for a MARS session can last as long as another thread's reset
+        // or recovery, so it runs without the GIL. Streaming from the Python
+        // iterator below holds the GIL.
         let runtime_handle = self.runtime_handle.clone();
+        let session_timeout = u32::try_from(timeout).unwrap_or(u32::MAX);
+        let mut mars_guard = match mars_request {
+            Some(req_arc) => Some(py.detach(|| {
+                runtime_handle.block_on(async {
+                    let mut guard = req_arc.lock_owned().await;
+                    guard
+                        .acquire_session_mut(true, Some(session_timeout), None)
+                        .await
+                        .map_err(mars_bulk_copy_start_error)?;
+                    Ok::<_, PyErr>(guard)
+                })
+            })?),
+            None => None,
+        };
+
+        info!("bulkcopy: Starting async execution with GIL held");
         let result = runtime_handle.block_on(async {
-            info!("bulkcopy: Inside async block, attempting to lock TDS client");
-            // Lock the TDS client
-            let mut client = tds_client.lock().await;
-            info!("bulkcopy: Successfully locked TDS client");
+            info!("bulkcopy: Inside async block, acquiring TDS session");
+            let mut single_guard;
+            let base_bulk_copy = if let Some(guard) = mars_guard.as_mut() {
+                let client = guard
+                    .acquire_session_mut(true, Some(session_timeout), None)
+                    .await
+                    .map_err(mars_bulk_copy_start_error)?;
+                BulkCopy::new(client, table_name)
+            } else {
+                single_guard = tds_client.lock().await;
+                BulkCopy::new(&mut single_guard, table_name)
+            };
 
             // Create BulkCopy instance
             info!("bulkcopy: Creating BulkCopy instance");
-            let mut bulk_copy = BulkCopy::new(&mut client, table_name)
+            let mut bulk_copy = base_bulk_copy
                 .batch_size(options.batch_size)
                 .timeout(options.timeout)
                 .check_constraints(options.check_constraints)
@@ -644,7 +744,9 @@ impl PyCoreCursor {
         let auto_generate_mappings = options.column_mappings.is_empty();
 
         let tds_client = self.tds_client.clone();
+        let mars_request = self.mars_request.clone();
         let runtime_handle = self.runtime_handle.clone();
+        let session_timeout = u32::try_from(timeout).unwrap_or(u32::MAX);
 
         // D2: release the GIL while the Tokio runtime drives the bulk-copy
         // network I/O. `ArrowRowIter` re-acquires the GIL via `Python::attach`
@@ -652,9 +754,21 @@ impl PyCoreCursor {
         // lets other Python threads run during the (potentially long) transfer.
         let result = py.detach(|| {
             runtime_handle.block_on(async {
-                let mut client = tds_client.lock().await;
+                let mut mars_guard;
+                let mut single_guard;
+                let base_bulk_copy = if let Some(ref req_arc) = mars_request {
+                    mars_guard = req_arc.lock().await;
+                    let client = mars_guard
+                        .acquire_session_mut(true, Some(session_timeout), None)
+                        .await
+                        .map_err(mars_bulk_copy_start_error)?;
+                    BulkCopy::new(client, table_name)
+                } else {
+                    single_guard = tds_client.lock().await;
+                    BulkCopy::new(&mut single_guard, table_name)
+                };
 
-                let mut bulk_copy = BulkCopy::new(&mut client, table_name)
+                let mut bulk_copy = base_bulk_copy
                     .batch_size(options.batch_size)
                     .timeout(options.timeout)
                     .check_constraints(options.check_constraints)
@@ -1283,6 +1397,20 @@ impl PyCoreCursor {
     pub fn new(tds_client: Arc<Mutex<TdsClient>>, runtime_handle: Handle) -> Self {
         Self {
             tds_client,
+            mars_request: None,
+            runtime_handle,
+            has_resultset: false,
+        }
+    }
+
+    pub fn new_mars(
+        tds_client: Arc<Mutex<TdsClient>>,
+        mars_request: TdsRequest,
+        runtime_handle: Handle,
+    ) -> Self {
+        Self {
+            tds_client,
+            mars_request: Some(Arc::new(Mutex::new(mars_request))),
             runtime_handle,
             has_resultset: false,
         }
@@ -1927,5 +2055,132 @@ mod tests {
             let error = PyCoreCursor::column_value_to_python(py, &value).unwrap_err();
             assert!(error.is_instance_of::<PyOverflowError>(py));
         });
+    }
+
+    /// Waiting for a MARS session behind another cursor's connection reset ends
+    /// with the bulk copy's timeout and does not hold the GIL, so other Python
+    /// threads run meanwhile.
+    #[test]
+    fn mars_bulkcopy_waits_for_its_session_without_the_gil_and_within_its_timeout() {
+        use mssql_mock_tds::{MockTdsServer, QueryResponse, SmpMockConfig};
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+        use pyo3::types::PyList;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        const RESET_ANSWERED_AFTER: Duration = Duration::from_secs(3);
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (client, carrier, shutdown) = runtime.block_on(async {
+            let server = MockTdsServer::new("127.0.0.1:0")
+                .await
+                .unwrap()
+                .with_smp_config(SmpMockConfig::default());
+            let addr = server.local_addr();
+            server.query_registry().lock().await.register(
+                "SELECT SLOW",
+                QueryResponse::select_one().with_delay(RESET_ANSWERED_AFTER),
+            );
+            let store = server.connection_store();
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+
+            let mut ctx = ClientContext::default();
+            ctx.user_name = "sa".to_string();
+            ctx.password = "MockPass123!".to_string();
+            ctx.database = "master".to_string();
+            ctx.encryption_options = EncryptionOptions {
+                mode: EncryptionSetting::PreferOff,
+                trust_server_certificate: true,
+                host_name_in_cert: None,
+                server_certificate: None,
+            };
+            ctx.mars_enabled = true;
+            let datasource = format!("tcp:{},{}", addr.ip(), addr.port());
+            let mut client = TdsConnectionProvider {}
+                .create_client(ctx, &datasource, None)
+                .await
+                .unwrap();
+            client.try_prepare_reset_connection(false).unwrap();
+            let mut request = client.create_request().unwrap();
+            let carrier = tokio::spawn(async move {
+                request.execute("SELECT SLOW".to_string(), ()).await?;
+                request.close_query().await
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let store = store.lock().await;
+                let resets: u64 = store
+                    .all()
+                    .keys()
+                    .filter_map(|&id| store.smp_details(id))
+                    .map(|smp| smp.reset_connection_count)
+                    .sum();
+                if resets > 0 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the reset was not sent");
+                drop(store);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            (client, carrier, shutdown)
+        });
+        let client = Arc::new(tokio::sync::Mutex::new(client));
+        let request = runtime
+            .block_on(async { client.lock().await.create_request() })
+            .unwrap();
+        let mut cursor =
+            PyCoreCursor::new_mars(Arc::clone(&client), request, runtime.handle().clone());
+
+        let gil_taken_at = std::sync::Mutex::new(None);
+        let (result, started, returned_at) = std::thread::scope(|scope| {
+            Python::attach(|py| {
+                // This thread holds the GIL, so the helper gets it only when
+                // the bulk copy lets it go.
+                scope.spawn(|| {
+                    Python::attach(|_| *gil_taken_at.lock().unwrap() = Some(Instant::now()));
+                });
+                let rows = PyList::new(py, [(1,)]).unwrap();
+                let rows = rows.as_any().try_iter().unwrap();
+                let started = Instant::now();
+                let result = cursor.bulkcopy(
+                    py,
+                    "T".to_string(),
+                    &rows,
+                    0,
+                    1,
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                );
+                // Before anything runs Python code, which would hand the GIL over.
+                let returned_at = Instant::now();
+                let result = result.map(|_| ()).map_err(|error| error.to_string());
+                (result, started, returned_at)
+            })
+        });
+
+        let elapsed = returned_at - started;
+        assert!(
+            matches!(&result, Err(message) if message.contains("Failed to start MARS bulk copy")),
+            "{result:?}"
+        );
+        assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+        let gil_taken_at = gil_taken_at.into_inner().unwrap().expect("helper ran");
+        assert!(gil_taken_at < returned_at);
+
+        runtime.block_on(async {
+            carrier.await.unwrap().unwrap();
+            drop(cursor);
+            client.lock().await.close_connection().await.unwrap();
+        });
+        let _ = shutdown.send(());
     }
 }

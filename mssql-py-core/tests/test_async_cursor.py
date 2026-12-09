@@ -19,6 +19,34 @@ async def connect(client_context, *, autocommit=True):
         )
 
 
+@pytest.mark.parametrize("mars", [False, True])
+async def test_mars_async_cursor_isolation(mars_cursor_fixture, mars):
+    client_context, (left, right) = mars_cursor_fixture
+    conn = await connect({**client_context, "mars_enabled": mars})
+    try:
+        assert conn.mars_enabled is mars
+        first = conn.cursor()
+        await first.execute(left, use_prepare=False)
+        spid, n = await first.fetchone()
+        assert spid > 0 and n == 11
+        if not mars:
+            assert tuple(await first.fetchone()) == (spid, 12)
+            assert await first.fetchone() is None
+            await first.close()
+
+        second = conn.cursor()
+        await second.execute(right, use_prepare=False)
+        assert tuple(await second.fetchone()) == (spid, 21)
+        if mars:
+            # The first cursor still has unread results when closed.
+            await first.close()
+        assert tuple(await second.fetchone()) == (spid, 22)
+        assert await second.fetchone() is None
+        await second.close()
+    finally:
+        await conn.close()
+
+
 @pytest.mark.parametrize(
     "context_fixture",
     ["mock_client_context", pytest.param("client_context", marks=pytest.mark.integration)],

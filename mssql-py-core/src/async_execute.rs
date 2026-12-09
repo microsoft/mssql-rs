@@ -10,8 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Instant;
 
 use mssql_tds::connection::tds_client::{
-    ExecuteOptions, PreparedStatement, ResultSet, StatementId, StatementResult,
-    StreamedParamStatus, TdsClient,
+    ExecuteOptions, PreparedStatement, StatementId, StatementResult, StreamedParamStatus,
 };
 use mssql_tds::error::{Error, SqlInfoMessage};
 use mssql_tds::message::parameters::rpc_parameters::RpcParameter;
@@ -27,7 +26,7 @@ use crate::async_cursor::{PyAsyncCursor, map_claim_error};
 use crate::async_description::{DescriptionState, materialize};
 use crate::async_errors::{InternalError, map_tds_error};
 use crate::async_fetch::{BufferedResults, BufferedRowSet, FetchState, FetchStatus};
-use crate::async_handle::LogicalConnection;
+use crate::async_handle::{CursorClientGuard, LogicalConnection};
 use crate::async_parameters::{
     ParameterBindingPlan, ParameterMetadata, bind_parameters, parse_input_sizes,
 };
@@ -108,7 +107,7 @@ impl PreparedState {
 
 /// Release cursor-local server handles through an already validated client borrow.
 pub(crate) async fn release_prepared_statements(
-    client: &mut TdsClient,
+    client: &mut CursorClientGuard<'_>,
     prepared_state: &Mutex<PreparedState>,
     timeout: u32,
 ) -> Result<(), Error> {
@@ -283,7 +282,7 @@ impl ExecuteFailure {
         }
     }
 
-    fn after_request(client: &TdsClient, error: Error, request_admitted: bool) -> Self {
+    fn after_request(client: &CursorClientGuard<'_>, error: Error, request_admitted: bool) -> Self {
         Self {
             error,
             break_connection: request_admitted && client.is_connection_dead(),
@@ -307,7 +306,7 @@ impl From<Error> for ExecuteFailure {
 }
 
 fn control_command_failure(
-    client: &TdsClient,
+    client: &CursorClientGuard<'_>,
     error: Error,
     request_admitted: bool,
 ) -> ExecuteFailure {
@@ -323,7 +322,7 @@ fn control_command_failure(
 }
 
 async fn execute_on_client(
-    client: &mut TdsClient,
+    client: &mut CursorClientGuard<'_>,
     prepared_state: &Mutex<PreparedState>,
     claim: &ExecuteClaim,
     request: ExecuteRequest<'_>,
@@ -354,11 +353,7 @@ async fn execute_on_client(
     if !autocommit && !client.has_active_transaction() {
         let requests_admitted = client.requests_admitted();
         client
-            .begin_transaction_with_options(
-                TransactionIsolationLevel::NoChange,
-                None,
-                options.clone(),
-            )
+            .begin_transaction_if_none(TransactionIsolationLevel::NoChange, None, options.clone())
             .await
             .map_err(|error| {
                 control_command_failure(
@@ -435,15 +430,24 @@ async fn execute_on_client(
             .execute_sp_executesql(operation.into_owned(), rpc_parameters, options)
             .await
     };
-    if first.is_err() && streaming.is_some() {
-        client.cancel_streamed_write().await;
-    }
+    let cleanup_failed = if first.is_err() && streaming.is_some() {
+        match client.cancel_streamed_write().await {
+            Ok(()) => false,
+            Err(error) => {
+                tracing::error!(%error, "Failed to cancel streamed write");
+                true
+            }
+        }
+    } else {
+        false
+    };
     let first = first.map_err(|error| {
         let mut failure = ExecuteFailure::after_request(
             client,
             error,
             client.requests_admitted() != requests_admitted,
         );
+        failure.break_connection |= cleanup_failed;
         failure.python_error = python_error.map(Box::new);
         failure
     })?;
@@ -460,7 +464,7 @@ async fn execute_on_client(
 }
 
 async fn send_tvp_rows(
-    client: &mut TdsClient,
+    client: &mut CursorClientGuard<'_>,
     mut status: StreamedParamStatus,
     execution: &mut StreamingExecution,
     mut prepared: Option<(&mut PreparedStatement, &mut Option<StatementId>)>,
@@ -609,7 +613,7 @@ impl Drop for ExecuteManyInterruptionGuard {
 }
 
 async fn execute_many_on_client(
-    client: &mut TdsClient,
+    client: &mut CursorClientGuard<'_>,
     prepared_state: &Mutex<PreparedState>,
     claim: &ExecuteClaim,
     request: ExecuteManyRequest,
@@ -710,7 +714,7 @@ async fn execute_many_on_client(
 }
 
 async fn read_buffered_row_set(
-    client: &mut TdsClient,
+    client: &mut CursorClientGuard<'_>,
     metadata: Vec<ColumnMetadata>,
 ) -> Result<BufferedRowSet, ExecuteFailure> {
     let mut rows = VecDeque::new();
@@ -839,7 +843,7 @@ async fn settle_cancelled_execute(
     control: &QueryControl,
 ) -> PyResult<()> {
     let mut client = connection
-        .lock_operation(operation_id)
+        .lock_cursor_operation(operation_id)
         .await
         .map_err(|error| {
             guard.settle(false);
@@ -956,10 +960,13 @@ pub(crate) fn execute<'py>(
         );
 
         let (result, info_messages, has_open_batch) = {
-            let mut client = client.lock_operation(operation_id).await.map_err(|error| {
-                operation_guard.settle(false);
-                map_claim_error(error)
-            })?;
+            let mut client = client
+                .lock_cursor_operation(operation_id)
+                .await
+                .map_err(|error| {
+                    operation_guard.settle(false);
+                    map_claim_error(error)
+                })?;
             let result = execute_on_client(&mut client, &prepared_state, &claim, request).await;
             let info_messages = if matches!(
                 result,
@@ -1194,12 +1201,16 @@ pub(crate) fn executemany<'py>(
 
             let execution_started = Instant::now();
             let (result, info_messages, has_open_batch) = {
-                let mut client = client.lock_operation(operation_id).await.map_err(|error| {
-                    operation_guard.settle(false);
-                    interruption_guard.complete();
-                    worker_control.complete_if_released();
-                    map_claim_error(error)
-                })?;
+                let mut client =
+                    client
+                        .lock_cursor_operation(operation_id)
+                        .await
+                        .map_err(|error| {
+                            operation_guard.settle(false);
+                            interruption_guard.complete();
+                            worker_control.complete_if_released();
+                            map_claim_error(error)
+                        })?;
                 let result =
                     execute_many_on_client(&mut client, &prepared_state, &claim, request).await;
                 let info_messages = if result.is_err() {
@@ -1373,7 +1384,7 @@ mod tests {
         get_or_create_binding_plan, rowcount_from_rows_affected, settle_cancelled_execute,
         should_replace_prepared_statement, yield_at_interval,
     };
-    use crate::async_handle::LogicalConnection;
+    use crate::async_handle::{CursorClientGuard, LogicalConnection};
     use crate::async_query_recovery::QueryControl;
     use crate::async_session::{
         AsyncConnectionState, ClaimError, ConnectionLifecycle, SessionOperationGuard,
@@ -1465,6 +1476,7 @@ def rows(snapshot):
     fn pre_submission_failures_preserve_idle_recovery_but_not_an_open_batch() {
         let (mut client, _) = tds_client_from_tokens_capturing(Vec::new());
         client.mark_connection_dead();
+        let guard = CursorClientGuard::Direct(&mut client);
         for error in [
             Error::TokenAcquisitionCancelled,
             Error::OperationCancelledError("cancelled".into()),
@@ -1474,7 +1486,7 @@ def rows(snapshot):
             },
             Error::ConnectionError("provider failed".into()),
         ] {
-            let failure = ExecuteFailure::after_request(&client, error, false);
+            let failure = ExecuteFailure::after_request(&guard, error, false);
             assert!(!failure.breaks_session(false));
             assert!(failure.breaks_session(true));
         }
@@ -1486,6 +1498,7 @@ def rows(snapshot):
         let (mut client, _) = tds_client_from_tokens_capturing(Vec::new());
         client.mark_connection_dead();
         assert!(client.is_connection_dead());
+        let guard = CursorClientGuard::Direct(&mut client);
         for admitted in [false, true] {
             for error in [
                 Error::OperationCancelledError("cancelled".into()),
@@ -1496,7 +1509,7 @@ def rows(snapshot):
                 Error::ConnectionError("provider failed".into()),
             ] {
                 assert_eq!(
-                    control_command_failure(&client, error, admitted).breaks_session(false),
+                    control_command_failure(&guard, error, admitted).breaks_session(false),
                     admitted
                 );
             }
@@ -1516,16 +1529,18 @@ def rows(snapshot):
             let mut guard = SessionOperationGuard::new(Arc::clone(&state), claim.operation_id);
             let (mut client, _) = tds_client_from_tokens_capturing(Vec::new());
             client.mark_connection_dead();
-            let failure = ExecuteFailure::after_request(&client, error, true);
+            let client_guard = CursorClientGuard::Direct(&mut client);
+            let failure = ExecuteFailure::after_request(&client_guard, error, true);
             guard.settle(failure.breaks_session(false));
 
             assert_eq!(state.ensure_open(), Err(ClaimError::Broken));
             assert_eq!(state.claim_execute(2).unwrap_err(), ClaimError::Broken);
             assert!(state.must_discard());
         }
-        let (client, _) = tds_client_from_tokens_capturing(Vec::new());
+        let (mut client, _) = tds_client_from_tokens_capturing(Vec::new());
+        let client_guard = CursorClientGuard::Direct(&mut client);
         let failure = ExecuteFailure::after_request(
-            &client,
+            &client_guard,
             Error::OperationCancelledError("ATTENTION acknowledged".into()),
             true,
         );
@@ -1627,9 +1642,14 @@ def rows(snapshot):
                 };
                 let initial = state.claim_execute(1).unwrap();
                 assert!(
-                    execute_on_client(&mut client, &prepared, &initial, request())
-                        .await
-                        .is_ok()
+                    execute_on_client(
+                        &mut CursorClientGuard::Direct(&mut client),
+                        &prepared,
+                        &initial,
+                        request(),
+                    )
+                    .await
+                    .is_ok()
                 );
                 client.close_query().await.unwrap();
                 assert!(client.has_active_transaction());
@@ -1642,7 +1662,7 @@ def rows(snapshot):
                 let claim = state.claim_execute(1).unwrap();
                 let failure = if executemany {
                     execute_many_on_client(
-                        &mut client,
+                        &mut CursorClientGuard::Direct(&mut client),
                         &prepared,
                         &claim,
                         ExecuteManyRequest {
@@ -1658,10 +1678,15 @@ def rows(snapshot):
                     .expect("implicit BEGIN recovery must fail")
                     .failure
                 } else {
-                    execute_on_client(&mut client, &prepared, &claim, request())
-                        .await
-                        .err()
-                        .expect("implicit BEGIN recovery must fail")
+                    execute_on_client(
+                        &mut CursorClientGuard::Direct(&mut client),
+                        &prepared,
+                        &claim,
+                        request(),
+                    )
+                    .await
+                    .err()
+                    .expect("implicit BEGIN recovery must fail")
                 };
                 assert_eq!(
                     matches!(failure.error, Error::SessionRecoveryFailed { .. }),
@@ -1680,9 +1705,14 @@ def rows(snapshot):
 
                 let retry = state.claim_execute(2).unwrap();
                 assert!(
-                    execute_on_client(&mut client, &prepared, &retry, request())
-                        .await
-                        .is_ok()
+                    execute_on_client(
+                        &mut CursorClientGuard::Direct(&mut client),
+                        &prepared,
+                        &retry,
+                        request(),
+                    )
+                    .await
+                    .is_ok()
                 );
                 assert_eq!(calls.load(Ordering::SeqCst), 3);
                 assert!(!client.is_connection_dead());
@@ -1724,7 +1754,7 @@ def rows(snapshot):
                 claim = state.claim_execute(1).unwrap();
                 assert!(claim.drain_previous);
                 execute_on_client(
-                    &mut client,
+                    &mut CursorClientGuard::Direct(&mut client),
                     &tokio::sync::Mutex::new(PreparedState::default()),
                     &claim,
                     ExecuteRequest {
@@ -1743,7 +1773,7 @@ def rows(snapshot):
                 .err()
                 .expect("previous batch drain must time out")
             } else {
-                read_buffered_row_set(&mut client, metadata)
+                read_buffered_row_set(&mut CursorClientGuard::Direct(&mut client), metadata)
                     .await
                     .err()
                     .expect("buffered read must time out")
@@ -1987,7 +2017,7 @@ asyncio.run(run())",
         for iteration in 0..3 {
             sent.lock().unwrap().clear();
             let result = super::execute_on_client(
-                &mut client,
+                &mut crate::async_handle::CursorClientGuard::Direct(&mut client),
                 &prepared,
                 &claim,
                 super::ExecuteRequest {
@@ -2067,7 +2097,7 @@ asyncio.run(run())",
             let (mut client, sent) = tds_client_from_tokens_capturing(tokens);
             let prepared = tokio::sync::Mutex::new(PreparedState::default());
             let result = super::execute_on_client(
-                &mut client,
+                &mut crate::async_handle::CursorClientGuard::Direct(&mut client),
                 &prepared,
                 &claim,
                 super::ExecuteRequest {

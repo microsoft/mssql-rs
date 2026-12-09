@@ -360,6 +360,27 @@ fn unsupported_authentication_and_attributes_fail_closed() {
 }
 
 #[test]
+fn mars_enabled_partitions_pool_key_and_false_matches_default() {
+    Python::attach(|py| {
+        let default_opts = options(py);
+        let false_opts = options(py);
+        false_opts.set_item("mars_enabled", false).unwrap();
+        let true_opts = options(py);
+        true_opts.set_item("mars_enabled", true).unwrap();
+
+        let (k_default, s_default) = prepare_sql_connection(&default_opts).unwrap().into_parts();
+        let (k_false, s_false) = prepare_sql_connection(&false_opts).unwrap().into_parts();
+        let (k_true, s_true) = prepare_sql_connection(&true_opts).unwrap().into_parts();
+
+        assert_eq!(k_default, k_false);
+        assert_ne!(k_default, k_true);
+        assert!(!s_default.context().mars_enabled);
+        assert!(!s_false.context().mars_enabled);
+        assert!(s_true.context().mars_enabled);
+    });
+}
+
+#[test]
 fn invalid_integer_types_and_ranges_are_rejected_without_fallback() {
     Python::attach(|py| {
         for field in INTEGER_OPTIONS {

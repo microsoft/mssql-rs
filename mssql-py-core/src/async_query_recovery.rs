@@ -7,7 +7,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use mssql_tds::connection::tds_client::TdsClient;
+use crate::async_handle::CursorClientGuard;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -232,7 +232,7 @@ impl QueryControl {
         let result = async {
             let mut client = recovery
                 .client
-                .lock_operation(operation_id)
+                .lock_cursor_operation(operation_id)
                 .await
                 .map_err(map_claim_error)?;
             self.settle_open_batch(&mut client).await
@@ -260,7 +260,10 @@ impl QueryControl {
         })
     }
 
-    pub(crate) async fn settle_open_batch(&self, client: &mut TdsClient) -> PyResult<()> {
+    pub(crate) async fn settle_open_batch(
+        &self,
+        client: &mut CursorClientGuard<'_>,
+    ) -> PyResult<()> {
         if client.has_open_batch() {
             match client
                 .send_attention_with_timeout(self.remaining_settlement_timeout())
@@ -863,7 +866,11 @@ mod tests {
         let worker_control = Arc::clone(&control);
 
         let error = run_query_in_background(
-            async move { worker_control.settle_open_batch(&mut client).await },
+            async move {
+                worker_control
+                    .settle_open_batch(&mut CursorClientGuard::Direct(&mut client))
+                    .await
+            },
             control,
         )
         .await

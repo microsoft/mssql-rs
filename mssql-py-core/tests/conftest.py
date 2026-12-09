@@ -282,6 +282,22 @@ def mock_client_context(mock_tds_server):
     }
 
 
+@pytest.fixture(params=["mock", pytest.param("sql", marks=pytest.mark.integration)])
+def mars_cursor_fixture(request):
+    queries = (
+        "SELECT @@SPID, n FROM (VALUES (11),(12)) AS a(n) ORDER BY n",
+        "SELECT @@SPID, n FROM (VALUES (21),(22)) AS b(n) ORDER BY n",
+    )
+    if request.param == "sql":
+        yield request.getfixturevalue("client_context"), queries
+    else:
+        server = request.getfixturevalue("mock_tds_server")
+        server.register_int_rows(queries[0], ["spid", "n"], [[73, 11], [73, 12]])
+        server.register_int_rows(queries[1], ["spid", "n"], [[73, 21], [73, 22]])
+        yield request.getfixturevalue("mock_client_context"), queries
+        assert server.connection_count() == 1
+
+
 @pytest.fixture
 def connection():
     """Pytest fixture that provides a connected PyCoreConnection instance."""

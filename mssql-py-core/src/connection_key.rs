@@ -49,6 +49,7 @@ const INTEGER_OPTIONS: &[&str] = &[
     "keep_alive_interval",
     "connect_timeout",
 ];
+const BOOL_OPTIONS: &[&str] = &["mars_enabled"];
 
 static PROCESS_KEY: OnceLock<Result<[u8; 32], &'static str>> = OnceLock::new();
 
@@ -108,6 +109,10 @@ fn validate_options<'py>(options: &Bound<'py, PyDict>) -> PyResult<Bound<'py, Py
             }
         } else if INTEGER_OPTIONS.contains(&key.as_str()) {
             if value.is_instance_of::<PyBool>() || value.extract::<u32>().is_err() {
+                return Err(invalid_options());
+            }
+        } else if BOOL_OPTIONS.contains(&key.as_str()) {
+            if !value.is_instance_of::<PyBool>() {
                 return Err(invalid_options());
             }
         } else {
@@ -236,6 +241,7 @@ fn fingerprint(context: ClientContext, secret: &[u8; 32]) -> PyResult<PreparedSq
             context.keep_alive_interval_in_ms,
             context.connect_timeout,
             context.login_timeout,
+            context.mars_enabled,
         ),
         (
             "recovery",

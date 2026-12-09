@@ -10,7 +10,6 @@ use std::sync::{Mutex as StdMutex, MutexGuard as StdMutexGuard};
 use std::time::Instant;
 
 use mssql_tds::connection::tds_client::StatementResult;
-use mssql_tds::connection::tds_client::{ResultSet, TdsClient};
 use mssql_tds::error::{Error, SqlInfoMessage};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -22,7 +21,7 @@ use tracing::instrument::WithSubscriber;
 use crate::async_cursor::{PyAsyncCursor, map_claim_error};
 use crate::async_description::{DescriptionState, materialize};
 use crate::async_errors::{InternalError, map_tds_error};
-use crate::async_handle::LogicalConnection;
+use crate::async_handle::{CursorClientGuard, LogicalConnection};
 use crate::async_query_recovery::{QueryControl, query_future_into_py, run_query_in_background};
 use crate::async_session::{
     AsyncConnectionState, ClaimError, CursorId, FetchCompletion, FetchId, OperationId,
@@ -491,7 +490,10 @@ where
     run_query_in_background(future, control).await
 }
 
-async fn fetch_rows_on_client(client: &mut TdsClient, limit: usize) -> Result<FetchBatch, Error> {
+async fn fetch_rows_on_client(
+    client: &mut CursorClientGuard<'_>,
+    limit: usize,
+) -> Result<FetchBatch, Error> {
     if !client.on_rows() {
         return Ok(FetchBatch {
             rows: Vec::new(),
@@ -629,10 +631,13 @@ fn fetch<'py>(
         );
 
         let (result, info_messages, has_open_batch, connection_dead) = {
-            let mut client = client.lock_operation(operation_id).await.map_err(|error| {
-                fetch_guard.fail(false);
-                map_claim_error(error)
-            })?;
+            let mut client = client
+                .lock_cursor_operation(operation_id)
+                .await
+                .map_err(|error| {
+                    fetch_guard.fail(false);
+                    map_claim_error(error)
+                })?;
             let result = fetch_rows_on_client(&mut client, limit).await;
             let has_open_batch = client.has_open_batch();
             let info_messages = if matches!(result, Err(Error::SqlServerError { .. })) {
@@ -683,8 +688,10 @@ fn fetch<'py>(
                     }
                     FetchCompletion::CancellationRequested => {
                         let (has_open_batch, connection_dead) = {
-                            let mut client =
-                                client.lock_operation(operation_id).await.map_err(|error| {
+                            let mut client = client
+                                .lock_cursor_operation(operation_id)
+                                .await
+                                .map_err(|error| {
                                     fetch_guard.fail(false);
                                     map_claim_error(error)
                                 })?;
@@ -998,10 +1005,13 @@ pub(crate) fn nextset<'py>(
         );
 
         let (result, info_messages, has_open_batch, connection_dead) = {
-            let mut client = client.lock_operation(operation_id).await.map_err(|error| {
-                fetch_guard.fail(false);
-                map_claim_error(error)
-            })?;
+            let mut client = client
+                .lock_cursor_operation(operation_id)
+                .await
+                .map_err(|error| {
+                    fetch_guard.fail(false);
+                    map_claim_error(error)
+                })?;
             let result = client.advance().await.map(|result| {
                 let metadata =
                     matches!(result, StatementResult::Rows).then(|| client.get_metadata().clone());
@@ -1056,8 +1066,10 @@ pub(crate) fn nextset<'py>(
                     FetchCompletion::Published | FetchCompletion::NoLongerActive => materialized,
                     FetchCompletion::CancellationRequested => {
                         let (has_open_batch, connection_dead) = {
-                            let mut client =
-                                client.lock_operation(operation_id).await.map_err(|error| {
+                            let mut client = client
+                                .lock_cursor_operation(operation_id)
+                                .await
+                                .map_err(|error| {
                                     fetch_guard.fail(false);
                                     map_claim_error(error)
                                 })?;
