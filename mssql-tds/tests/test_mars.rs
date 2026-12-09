@@ -8879,12 +8879,17 @@ async fn mock_mars_primary_hands_back_a_reset_it_never_sent() {
         StatusFlags::NONE,
         SqlType::Int(Some(1)),
     );
+    let admitted = client.requests_admitted();
     let failed = client
         .execute_sp_executesql("SELECT 1".to_string(), vec![overlong_name], ())
         .await;
     assert!(matches!(failed, Err(Error::UsageError(_))), "{failed:?}");
-    assert_eq!(client.active_mars_request_count(), 1, "admitted as carrier");
-    client.close_query().await.unwrap();
+    assert_eq!(
+        client.requests_admitted(),
+        admitted + 1,
+        "admitted as carrier"
+    );
+    // The call gives back its session, and the reset it never sent, where it returns.
     assert_eq!(client.active_mars_request_count(), 0);
     assert!(client.reset_pending());
 
