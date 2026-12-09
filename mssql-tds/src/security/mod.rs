@@ -23,6 +23,8 @@
 //!
 //! - `sspi`: Enables Windows SSPI support
 //! - `gssapi`: Enables Unix GSSAPI/Kerberos support
+//! - `entra-callbacks`: Compiles `entra_callbacks`, ready-made Microsoft Entra
+//!   ID token factories. Off by default.
 
 pub(crate) mod cell_decryptor;
 pub(crate) mod crypto;
@@ -56,6 +58,9 @@ pub mod windows;
 
 #[cfg(unix)]
 pub mod unix;
+
+#[cfg(feature = "entra-callbacks")]
+pub mod entra_callbacks;
 
 // Re-export platform implementations
 #[cfg(windows)]

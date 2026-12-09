@@ -38,6 +38,25 @@ tls-network-framework = ["dep:block2"]
 # `default-features = false` to fall back to a socket and native-tls (Secure
 # Transport, TLS 1.2 maximum).
 tls-network-framework-on-macos = ["tls-network-framework"]
+# Ready-made Microsoft Entra ID token factories (`security::entra_callbacks`):
+# service principal, managed identity, and integrated/interactive sign-in.
+# Off by default; the optional dependencies below exist only for this feature.
+# The Windows bindings are the `windows` features `msqa` (OneAuth) needs.
+# Enabling it registers nothing: the application chooses a factory per connection.
+entra-callbacks = [
+    "dep:azure_core",
+    "dep:azure_identity",
+    "dep:reqwest",
+    "dep:url",
+    "dep:sha2",
+    "dep:base64",
+    "dep:serde_json",
+    "dep:percent-encoding",
+    "windows/Win32_System_Com",
+    "windows/Win32_System_Threading",
+    "windows/Win32_UI_Input_KeyboardAndMouse",
+    "windows/Win32_UI_WindowsAndMessaging",
+]
 # Exposes in-process test helpers used only by tests and tooling: key
 # provisioning (RSA generation / PKCS#8 export, `RsaKeyStoreProvider`) and
 # serializer wire-byte capture (`test_client_support`).
@@ -49,6 +68,7 @@ test-util = []
 # docs.rs builds only the default target unless told otherwise. Add Windows so
 # the SSPI and LocalDB surface is documented too.
 targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+features = ["entra-callbacks"]
 
 
 [lints]
@@ -85,6 +105,28 @@ dns-lookup = "2.0"
 # Required to deserialize Vector(Float16) values from the TDS stream (Vector feature v2)
 half = "2.7.1"
 
+# Optional: only compiled for the `entra-callbacks` feature.
+# The azure SDK only ships a rustls-based reqwest transport (its `reqwest_rustls`
+# default), which drags in the vulnerable `ring` crate. Disable those defaults and
+# force reqwest onto native-tls (OpenSSL/Schannel), matching this crate's TLS stack.
+azure_identity = { version = "1.0", default-features = false, features = ["tokio"], optional = true }
+azure_core = { version = "1.1", default-features = false, features = [
+    "reqwest",
+    "reqwest_deflate",
+    "reqwest_gzip",
+    "tokio",
+], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"], optional = true }
+url = { version = "2", optional = true }
+# Collision-resistant digest for the Entra credential cache key (AB#46409): a
+# SipHash/DefaultHasher digest is only DoS-resistant, and a collision would let a
+# connection reuse a stale credential built from a different secret.
+sha2 = { version = "0.11.0", optional = true }
+# Entra integrated auth off Windows (ADFS WS-Trust): the SPNEGO header and the
+# SAML-bearer assertion are base64, and the realm/token responses are JSON.
+base64 = { version = "0.22", optional = true }
+serde_json = { version = "1", optional = true }
+percent-encoding = { version = "2.3", optional = true }
 
 
 [target.'cfg(windows)'.dependencies]
@@ -178,4 +220,4 @@ tempfile = "3.13"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 # Self dev-dependency: enables the `test-util` feature when building this crate's
 # integration tests (which use the in-process test helpers above).
-mssql-tds = { path = ".", features = ["test-util"] }
+mssql-tds = { path = ".", features = ["test-util", "entra-callbacks"] }

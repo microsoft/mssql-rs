@@ -82,11 +82,19 @@ expose a recovery switch or change recovery for later application commands.
 | `integrated-auth` | On | Enables `sspi` (Windows) and `gssapi` (Unix Kerberos). |
 | `tls-schannel-direct-on-windows` | On | Enables `tls-schannel-direct` for Windows Schannel TLS. |
 | `tls-network-framework-on-macos` | On | Enables `tls-network-framework` for macOS Strict TCP connections. |
+| `entra-callbacks` | Off | Ready-made Microsoft Entra ID token factories (service principal, managed identity, integrated, and interactive on Windows) in `security::entra_callbacks`. |
 
 Set `default-features = false` to omit integrated authentication and use
 `native-tls` on all platforms. Individual auth and TLS features can be enabled
 separately. Linux builds require OpenSSL development libraries; Unix integrated
 authentication loads GSSAPI at runtime.
+
+`entra-callbacks` adds the Azure SDK and its dependencies, so it is opt-in.
+Enabling it registers nothing and starts no authentication: the application
+picks a factory for each connection and inserts it into
+`ClientContext::auth_method_map`. See the
+[module documentation](https://docs.rs/mssql-tds) for an example. You can still
+supply your own `EntraIdTokenFactory` instead.
 
 The default Network.framework feature requires a macOS deployment target of
 10.15 or later. For x86_64 macOS builds, set `MACOSX_DEPLOYMENT_TARGET=10.15`

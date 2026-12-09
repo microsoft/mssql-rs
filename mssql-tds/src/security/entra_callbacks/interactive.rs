@@ -13,14 +13,15 @@
 //! same reason msodbcsql's Unix makefile omits `SNI_FedAuth` from its source
 //! list altogether.
 //!
-//! Off Windows, [`super::entra::configure_auth`] resolves the request to
-//! `ActiveDirectoryIntegrated`, mirroring the fall-through that msodbcsql's
-//! `authMode` ternary produces (`Parse.cpp:3657-3660`): the connection then
-//! authenticates with the OS identity through [`super::integrated`].
+//! Off Windows there is no interactive factory. The ODBC driver resolves the
+//! request to `ActiveDirectoryIntegrated`, mirroring the fall-through that
+//! msodbcsql's `authMode` ternary produces (`Parse.cpp:3657-3660`): the
+//! connection then authenticates with the OS identity through
+//! [`IntegratedTokenFactory`](super::IntegratedTokenFactory).
 //!
 //! # Mechanism
 //!
-//! [`super::msqa`] binds the `mssql-auth.dll` entry points and hosts OneAuth's
+//! `msqa` binds the `mssql-auth.dll` entry points and hosts OneAuth's
 //! sign-in window. This module owns the seam into mssql-tds: it adapts
 //! OneAuth's blocking, message-pumping acquisition to the async
 //! [`EntraIdTokenFactory`] contract and bounds it by the connection's login
@@ -28,10 +29,10 @@
 
 use std::sync::Arc;
 
+use crate::connection::client_context::{EntraIdTokenFactory, TdsAuthenticationMethod};
+use crate::core::TdsResult;
+use crate::error::Error;
 use async_trait::async_trait;
-use mssql_tds::connection::client_context::{EntraIdTokenFactory, TdsAuthenticationMethod};
-use mssql_tds::core::TdsResult;
-use mssql_tds::error::Error;
 use tracing::debug;
 
 /// msodbcsql's Entra application id, presented so this driver appears in tenant
@@ -52,11 +53,14 @@ const REDIRECT_URI: &str = "https://sqlaad/";
 /// password, completing MFA — so the 15-second ODBC default would abort almost
 /// every attempt. This raises only the overall login deadline; the per-attempt
 /// TCP connect timeout is untouched, so an unreachable server still fails fast.
-pub(super) const LOGIN_TIMEOUT_SECS: u32 = 330;
+pub const LOGIN_TIMEOUT_SECS: u32 = 330;
 
 /// Acquires access tokens by driving OneAuth's interactive sign-in.
+///
+/// Registering it does not start a sign-in: the window opens only when the
+/// server requests a federated token during login.
 #[derive(Clone)]
-pub(crate) struct InteractiveTokenFactory {
+pub struct InteractiveTokenFactory {
     /// `UID` from the connection string, pre-filled into the sign-in prompt and
     /// used as the token-cache key so a second connection for the same account
     /// does not prompt again.
@@ -67,7 +71,9 @@ pub(crate) struct InteractiveTokenFactory {
 }
 
 impl InteractiveTokenFactory {
-    pub(crate) fn new(login_hint: Option<String>, server: String) -> Self {
+    /// `login_hint` pre-fills the prompt and keys the token cache; `server`
+    /// labels the sign-in window.
+    pub fn new(login_hint: Option<String>, server: String) -> Self {
         Self {
             login_hint: login_hint.unwrap_or_default(),
             server,
@@ -140,7 +146,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> TdsResult<T> + Send + 'static,
 {
-    match tokio::task::spawn_blocking(mssql_tds::trace_context::propagate(step)).await {
+    match tokio::task::spawn_blocking(crate::trace_context::propagate(step)).await {
         Ok(result) => result,
         Err(e) => Err(Error::ConnectionError(format!(
             "Entra interactive sign-in did not run to completion: {e}"
@@ -157,7 +163,7 @@ impl EntraIdTokenFactory for InteractiveTokenFactory {
         _auth_method: TdsAuthenticationMethod,
     ) -> TdsResult<Vec<u8>> {
         let token = self.acquire(&spn, &sts_url).await?;
-        Ok(super::entra::encode_utf16le(&token))
+        Ok(super::encode_utf16le(&token))
     }
 }
 
@@ -186,8 +192,8 @@ impl Drop for CancelUiOnDrop {
 
 #[cfg(test)]
 mod tests {
+    use super::super::msqa::UiThreadId;
     use super::*;
-    use crate::auth::msqa::UiThreadId;
 
     #[test]
     fn client_id_matches_msodbcsql() {

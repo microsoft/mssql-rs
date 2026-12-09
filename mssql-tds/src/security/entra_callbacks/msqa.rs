@@ -41,9 +41,9 @@ use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use mssql_tds::core::TdsResult;
-use mssql_tds::error::Error;
-use mssql_tds::security::SecurityError;
+use crate::core::TdsResult;
+use crate::error::Error;
+use crate::security::SecurityError;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, error, warn};
 use windows::Win32::Foundation::{GetLastError, HMODULE, LPARAM, RECT, WPARAM};
@@ -465,7 +465,7 @@ fn run_interactive_ui(
 
     let worker = std::thread::Builder::new()
         .name("mssql-odbc-interactive-auth".to_string())
-        .spawn(mssql_tds::trace_context::propagate(move || {
+        .spawn(crate::trace_context::propagate(move || {
             let moved = moved;
             unsafe { pump_sign_in_window(api, moved.0, &title, &ui_thread_id) }
         }));
@@ -768,7 +768,7 @@ fn run_windows_authentication(api: &'static MsqaApi, request: HMsqaRequest) -> T
     let moved = RequestHandle(request);
     let worker = std::thread::Builder::new()
         .name("mssql-odbc-integrated-auth".to_string())
-        .spawn(mssql_tds::trace_context::propagate(move || {
+        .spawn(crate::trace_context::propagate(move || {
             let moved = moved;
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             if com.is_err() {

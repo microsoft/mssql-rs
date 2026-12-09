@@ -3,23 +3,15 @@
 
 //! Authentication wiring for mssql-odbc.
 //!
-//! [`entra`] resolves a connection's authentication method onto a token factory
-//! or set of credentials. `interactive` implements Entra interactive sign-in and
-//! is compiled only on Windows, matching msodbcsql, whose Unix build omits the
-//! equivalent translation unit. `integrated` implements
-//! `ActiveDirectoryIntegrated` on every platform: through `msqa`
-//! (`mssql-auth.dll`) on Windows and through `federated` (Kerberos to ADFS
-//! WS-Trust) elsewhere. `federated` is also compiled into Windows test builds
-//! so its protocol handling is covered on every CI leg. This module only
+//! [`entra`] resolves a connection's authentication method onto credentials or
+//! a token factory registered in the `ClientContext`. The factories (service
+//! principal, managed identity, integrated and, on Windows, interactive
+//! sign-in) are shared with other consumers and live in mssql-tds behind its
+//! `entra-callbacks` feature, which this crate enables. This module only
 //! re-exports the connect-flow entry point.
 
 mod entra;
-#[cfg(any(not(windows), test))]
-mod federated;
-mod integrated;
-#[cfg(windows)]
-mod interactive;
-#[cfg(windows)]
-mod msqa;
+#[cfg(test)]
+mod login_tests;
 
 pub(crate) use entra::{UnsupportedAuth, configure_auth};
