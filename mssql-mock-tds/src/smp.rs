@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -301,12 +302,35 @@ struct ServerSmpSession {
     pending_batch: BytesMut,
     /// True if the first packet of the current message carried RESETCONNECTION / SKIPTRAN.
     current_message_reset: bool,
-    /// Abort handle for an in-flight delayed response task on this SID (for Attention).
-    in_flight_task: Option<AbortHandle>,
+    /// The response a task is producing for this session's request, if any.
+    in_flight: Option<InFlight>,
     /// The server sent `FIN`: the session is in FIN SENT (`MC-SMP 3.1.1.2`).
     fin_sent: bool,
     /// A response's last packet held until the instant, per `empty_eom_delay`.
     held_eom: Option<(Bytes, tokio::time::Instant)>,
+    /// The connection closes once this session's output is sent.
+    closes_connection: bool,
+}
+
+/// A response a spawned task produces for a session's current request.
+struct InFlight {
+    /// Tags the task's completions, so the loop can drop those that arrive
+    /// after an ATTENTION or a `FIN` ended the request.
+    request: u64,
+    task: AbortHandle,
+}
+
+impl InFlight {
+    /// Spawns the task `produce` returns for a new request id.
+    fn spawn<F>(produce: impl FnOnce(u64) -> F) -> Self
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
+        let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+        let task = tokio::spawn(produce(request)).abort_handle();
+        Self { request, task }
+    }
 }
 
 impl ServerSmpSession {
@@ -323,15 +347,46 @@ impl ServerSmpSession {
             tds_buffer: BytesMut::with_capacity(4096),
             pending_batch: BytesMut::new(),
             current_message_reset: false,
-            in_flight_task: None,
+            in_flight: None,
             fin_sent: false,
             held_eom: None,
+            closes_connection: false,
         }
     }
 
     /// Whether this session's request still runs or owes output.
     fn request_pending(&self) -> bool {
-        self.in_flight_task.is_some() || !self.pending_sends.is_empty() || self.held_eom.is_some()
+        self.in_flight.is_some() || self.has_unsent_output()
+    }
+
+    /// Whether output waits for the client's window or for its held EOM.
+    fn has_unsent_output(&self) -> bool {
+        !self.pending_sends.is_empty() || self.held_eom.is_some()
+    }
+
+    /// Ends the request in flight, so its task's completions are dropped.
+    fn abort_in_flight(&mut self) {
+        if let Some(in_flight) = self.in_flight.take() {
+            in_flight.task.abort();
+        }
+    }
+
+    /// Queues a request's final response and what follows it.
+    fn finish_response(
+        &mut self,
+        response: BytesMut,
+        after: AfterResponse,
+        config: &SmpMockConfig,
+    ) {
+        self.enqueue_tds_response(response, config);
+        if config.server_fin_after_response_on_sid == Some(self.sid)
+            || after == AfterResponse::FinSession
+        {
+            self.pending_server_fin = true;
+        }
+        if after == AfterResponse::CloseConnection {
+            self.closes_connection = true;
+        }
     }
 
     /// Whether part of a client message has arrived: whole packets of an
@@ -401,8 +456,13 @@ impl ServerSmpSession {
     }
 }
 
+/// A part of a response that a request's task produced. The loop applies it
+/// only while that request is still its session's request in flight: an
+/// ATTENTION or `FIN` ends the request, and a reopened SID is a new session.
 struct CompletedResponse {
     sid: u16,
+    /// The [`InFlight::request`] that produced it.
+    request: u64,
     response: BytesMut,
     after: AfterResponse,
     /// Not the response's last part: its request stays in flight.
@@ -415,6 +475,7 @@ enum AfterResponse {
     Nothing,
     /// Closes the response's session with `FIN` (`MC-SMP 3.1.5.1.3`).
     FinSession,
+    /// Closes the connection once the response, held EOM included, is sent.
     CloseConnection,
 }
 
@@ -460,6 +521,12 @@ where
             stalled_sid(&config, stall_released),
         )
         .await?;
+        if sessions
+            .values()
+            .any(|session| session.closes_connection && !session.has_unsent_output())
+        {
+            break;
+        }
 
         let release_at = stall_release;
         let held_until = sessions
@@ -575,9 +642,7 @@ where
                             };
                             let active =
                                 session.request_pending() || session.holds_partial_message();
-                            if let Some(abort) = session.in_flight_task.take() {
-                                abort.abort();
-                            }
+                            session.abort_in_flight();
                             details.smp_fin_count += 1;
                             details.fin_sids.push(header.sid);
                             if active {
@@ -688,30 +753,30 @@ where
                 }
             }
             Some(completed) = resp_rx.recv() => {
-                if let Some(session) = sessions.get_mut(&completed.sid) {
-                    if !completed.partial {
-                        session.in_flight_task = None;
-                    }
-                    session.enqueue_tds_response(completed.response, &config);
-                    if !completed.partial
-                        && (config.server_fin_after_response_on_sid == Some(completed.sid)
-                            || completed.after == AfterResponse::FinSession)
-                    {
-                        session.pending_server_fin = true;
+                // The client reads up to an ATTENTION's acknowledgment (MS-TDS
+                // 2.2.1.7), so a completion of the request it ended would land
+                // in the next request's response.
+                let current = sessions.get_mut(&completed.sid).filter(|session| {
+                    session
+                        .in_flight
+                        .as_ref()
+                        .is_some_and(|in_flight| in_flight.request == completed.request)
+                });
+                if let Some(session) = current {
+                    if completed.partial {
+                        session.enqueue_tds_response(completed.response, &config);
+                    } else {
+                        session.in_flight = None;
+                        session.finish_response(completed.response, completed.after, &config);
                     }
                 }
                 flush_all_outbound(&mut writer, &mut sessions, stalled_sid(&config, stall_released)).await?;
-                if completed.after == AfterResponse::CloseConnection {
-                    break;
-                }
             }
         }
     }
 
-    for (_, mut s) in sessions {
-        if let Some(abort) = s.in_flight_task.take() {
-            abort.abort();
-        }
+    for session in sessions.values_mut() {
+        session.abort_in_flight();
     }
     Ok(())
 }
@@ -908,9 +973,7 @@ async fn process_session_tds_packets(
 
         match header.packet_type {
             PacketType::Attention => {
-                if let Some(abort) = session.in_flight_task.take() {
-                    abort.abort();
-                }
+                session.abort_in_flight();
                 let delay = query_registry
                     .lock()
                     .await
@@ -1127,33 +1190,21 @@ fn dispatch_response(
     response: BytesMut,
     after: AfterResponse,
 ) {
-    if let Some(delay) = delay {
-        let tx = resp_tx.clone();
-        let handle = tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            let _ = tx.send(CompletedResponse {
-                sid,
-                response,
-                after,
-                partial: false,
-            });
-        });
-        session.in_flight_task = Some(handle.abort_handle());
-    } else if after == AfterResponse::CloseConnection {
-        let _ = resp_tx.send(CompletedResponse {
+    let Some(delay) = delay else {
+        session.finish_response(response, after, config);
+        return;
+    };
+    let tx = resp_tx.clone();
+    session.in_flight = Some(InFlight::spawn(|request| async move {
+        tokio::time::sleep(delay).await;
+        let _ = tx.send(CompletedResponse {
             sid,
+            request,
             response,
             after,
             partial: false,
         });
-    } else {
-        session.enqueue_tds_response(response, config);
-        if config.server_fin_after_response_on_sid == Some(sid)
-            || after == AfterResponse::FinSession
-        {
-            session.pending_server_fin = true;
-        }
-    }
+    }));
 }
 
 /// Sends a BEGIN response's `tokens` (after `delay`) in two parts, as
@@ -1173,12 +1224,13 @@ fn dispatch_begun_then_done(
     let (begun, next_id) = frame_packets(PacketType::TabularResult, &tokens[..split], 1, false);
     let (done, _) = frame_packets(PacketType::TabularResult, &tokens[split..], next_id, true);
     let tx = resp_tx.clone();
-    let handle = tokio::spawn(async move {
+    session.in_flight = Some(InFlight::spawn(|request| async move {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
         let _ = tx.send(CompletedResponse {
             sid,
+            request,
             response: begun,
             after: AfterResponse::Nothing,
             partial: true,
@@ -1186,12 +1238,12 @@ fn dispatch_begun_then_done(
         tokio::time::sleep(completion_delay).await;
         let _ = tx.send(CompletedResponse {
             sid,
+            request,
             response: done,
             after: AfterResponse::Nothing,
             partial: false,
         });
-    });
-    session.in_flight_task = Some(handle.abort_handle());
+    }));
 }
 
 #[cfg(test)]
@@ -1200,7 +1252,7 @@ mod tests {
     use crate::protocol::test_oracle::{message_payload, token_names};
     use crate::query_response::{
         ColumnDefinition, ColumnValue, InfoMessage, QueryResponse, Row, SqlDataType,
-        TM_BEGIN_COMPLETION_DELAY_KEY, TM_COMMIT_DELAY_KEY, TM_INFO_KEY,
+        TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY, TM_INFO_KEY,
     };
 
     async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, hdr: SmpHeader, payload: &[u8]) {
@@ -1947,6 +1999,273 @@ mod tests {
                 token_names(&message_payload(&message_on(&mut client_io, 0).await)),
                 expected,
                 "DONE held back: {held_done}, RESETCONNECTION: {reset}"
+            );
+        }
+    }
+
+    fn frame_bytes(hdr: SmpHeader, payload: &[u8]) -> Vec<u8> {
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        hdr.encode(&mut raw);
+        let mut frame = raw.to_vec();
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// The next frame, or `None` once the mock has closed the connection.
+    async fn try_read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Option<(SmpHeader, Vec<u8>)> {
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        r.read_exact(&mut raw).await.ok()?;
+        let hdr = SmpHeader::decode(&raw).unwrap();
+        let mut body = vec![0u8; hdr.payload_len()];
+        if !body.is_empty() {
+            r.read_exact(&mut body).await.ok()?;
+        }
+        Some((hdr, body))
+    }
+
+    /// `(flags, first token)` of each non-ACK frame on `sid` until the
+    /// connection is quiet for `quiet` or closes.
+    async fn frames_on<R: AsyncRead + Unpin>(
+        r: &mut R,
+        sid: u16,
+        quiet: Duration,
+    ) -> Vec<(SmpFlags, Option<u8>)> {
+        let mut seen = Vec::new();
+        while let Ok(Some((hdr, body))) = tokio::time::timeout(quiet, try_read_frame(r)).await {
+            if hdr.sid == sid && hdr.flags != SmpFlags::Ack {
+                seen.push((hdr.flags, body.get(PACKET_HEADER_SIZE).copied()));
+            }
+        }
+        seen
+    }
+
+    /// Opens SIDs 0 and 1, sends `request` on SID 0, and returns once SID 1's
+    /// `SELECT 2`, sent next, is answered: the mock has dispatched `request`.
+    async fn dispatched_on_sid_0(
+        registry: &Arc<Mutex<QueryRegistry>>,
+        request: &[u8],
+    ) -> tokio::io::DuplexStream {
+        registry
+            .lock()
+            .await
+            .register("SELECT 2", QueryResponse::select_one());
+        let (mut client_io, _server_task) =
+            spawn_mock_with(SmpMockConfig::default(), Arc::clone(registry));
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, request.len(), 1, 4),
+            request,
+        )
+        .await;
+        let quick = build_sql_batch_packet("SELECT 2");
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(1, quick.len(), 1, 4),
+            &quick,
+        )
+        .await;
+        assert_eq!(read_frame_within(&mut client_io).await.0.sid, 1);
+        client_io
+    }
+
+    /// Stalls the mock's loop on the registry lock for `hold` while it answers
+    /// SID 1's next `SELECT 2` (DATA `seq`), and sends `then` in the same write.
+    /// Every completion that comes due meanwhile is queued before the mock reads
+    /// `then`, so a test can order completions against ATTENTION, FIN or SYN.
+    async fn send_with_loop_frozen(
+        registry: &Arc<Mutex<QueryRegistry>>,
+        client_io: &mut tokio::io::DuplexStream,
+        seq: u32,
+        then: &[u8],
+        hold: Duration,
+    ) {
+        let held = registry.lock().await;
+        let quick = build_sql_batch_packet("SELECT 2");
+        let mut bytes = frame_bytes(SmpHeader::data(1, quick.len(), seq, 4), &quick);
+        bytes.extend_from_slice(then);
+        client_io.write_all(&bytes).await.unwrap();
+        tokio::time::sleep(hold).await;
+        drop(held);
+    }
+
+    /// A delayed response, or the first part of a BEGIN whose DONE is held,
+    /// that comes due just before the mock reads an ATTENTION is dropped:
+    /// the client reads up to the DONE_ATTN (MS-TDS 2.2.1.7), so anything
+    /// after it would land in the next request's response.
+    #[tokio::test]
+    async fn a_response_due_before_an_attention_is_read_does_not_follow_its_done_attn() {
+        let empty = || QueryResponse::new(Vec::new(), Vec::new());
+        let begin = tds_packet(
+            PacketType::TransactionManager as u8,
+            0x01,
+            &tm_body(TM_BEGIN_XACT, 0),
+        );
+        let cases = [
+            (
+                "batch",
+                vec![(
+                    "SELECT 1",
+                    QueryResponse::select_one().with_delay(Duration::from_millis(300)),
+                )],
+                build_sql_batch_packet("SELECT 1").to_vec(),
+            ),
+            (
+                "BEGIN's first part",
+                vec![
+                    (
+                        TM_BEGIN_DELAY_KEY,
+                        empty().with_delay(Duration::from_millis(300)),
+                    ),
+                    (
+                        TM_BEGIN_COMPLETION_DELAY_KEY,
+                        empty().with_delay(Duration::from_secs(10)),
+                    ),
+                ],
+                begin,
+            ),
+        ];
+        for (case, keys, request) in cases {
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            for (key, response) in keys {
+                registry.lock().await.register(key, response);
+            }
+            let mut client_io = dispatched_on_sid_0(&registry, &request).await;
+            let attention = tds_packet(PacketType::Attention as u8, 0x01, &[]);
+            let then = frame_bytes(SmpHeader::data(0, attention.len(), 2, 4), &attention);
+            send_with_loop_frozen(
+                &registry,
+                &mut client_io,
+                2,
+                &then,
+                Duration::from_millis(600),
+            )
+            .await;
+
+            assert_eq!(
+                frames_on(&mut client_io, 0, Duration::from_millis(500)).await,
+                [(SmpFlags::Data, Some(0xFD))],
+                "{case}: only the DONE_ATTN follows the ATTENTION"
+            );
+        }
+    }
+
+    /// A response that comes due just before the mock reads its session's FIN
+    /// is dropped, so it reaches neither a new session that reuses the SID nor,
+    /// as a close-after response, the connection.
+    #[tokio::test]
+    async fn a_response_due_before_its_sessions_fin_is_read_is_dropped() {
+        for (case, closes_connection) in [("reopened SID", false), ("closing response", true)] {
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            {
+                let mut registry = registry.lock().await;
+                registry.register(
+                    "SELECT 1",
+                    QueryResponse::select_one().with_delay(Duration::from_millis(300)),
+                );
+                if closes_connection {
+                    registry.close_connection_after("SELECT 1");
+                }
+            }
+            let mut client_io =
+                dispatched_on_sid_0(&registry, &build_sql_batch_packet("SELECT 1")).await;
+            let mut then = frame_bytes(SmpHeader::fin(0, 1, 4), &[]);
+            if !closes_connection {
+                then.extend(frame_bytes(SmpHeader::syn(0, 4), &[]));
+            }
+            send_with_loop_frozen(
+                &registry,
+                &mut client_io,
+                2,
+                &then,
+                Duration::from_millis(600),
+            )
+            .await;
+
+            assert_eq!(
+                frames_on(&mut client_io, 0, Duration::from_millis(500)).await,
+                [(SmpFlags::Fin, None)],
+                "{case}: only the mock's FIN follows the client's"
+            );
+            // A closed connection fails the write or ends the read.
+            let quick = build_sql_batch_packet("SELECT 2");
+            let next = frame_bytes(SmpHeader::data(1, quick.len(), 3, 4), &quick);
+            let answer = tokio::time::timeout(Duration::from_secs(5), async {
+                client_io.write_all(&next).await.ok()?;
+                try_read_frame(&mut client_io).await
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                answer.map(|(hdr, _)| (hdr.flags, hdr.sid)),
+                Some((SmpFlags::Data, 1)),
+                "{case}: the connection still answers"
+            );
+        }
+    }
+
+    /// The statuses of SID 0's TDS packets until the mock closes the
+    /// connection, granting four more packets of window for each one read.
+    async fn statuses_until_close<R: AsyncRead + AsyncWrite + Unpin>(r: &mut R) -> Vec<u8> {
+        let mut statuses = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), try_read_frame(r))
+                .await
+                .expect("the mock closed the connection within 5 s");
+            let Some((hdr, body)) = frame else {
+                return statuses;
+            };
+            if hdr.sid == 0 && hdr.flags == SmpFlags::Data {
+                statuses.push(body[1]);
+                let ack = frame_bytes(SmpHeader::ack(0, 1, hdr.seqnum.wrapping_add(4)), &[]);
+                // The mock closes once its last packet is out, so the ACK of
+                // that packet can find the connection gone.
+                let _ = r.write_all(&ack).await;
+            }
+        }
+    }
+
+    /// A `close_connection_after` response goes out whole before the mock
+    /// closes the connection: past the client's window, and with the
+    /// payload-free EOM packet `empty_eom_delay` holds back.
+    #[tokio::test]
+    async fn a_closing_response_is_sent_whole_before_the_connection_closes() {
+        let held_eom = SmpMockConfig {
+            empty_eom_after_response: true,
+            empty_eom_delay: Some(Duration::from_millis(100)),
+            ..Default::default()
+        };
+        let rows: Vec<Row> = (0..10_000)
+            .map(|i| Row::new(vec![ColumnValue::Int(i)]))
+            .collect();
+        let big = QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows);
+        for (case, config, response) in [
+            ("larger than the window", SmpMockConfig::default(), big),
+            ("held EOM", held_eom, QueryResponse::select_one()),
+        ] {
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            {
+                let mut registry = registry.lock().await;
+                registry.register("SELECT 1", response);
+                registry.close_connection_after("SELECT 1");
+            }
+            let (mut client_io, _server_task) = spawn_mock_with(config, registry);
+            write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+            let batch = build_sql_batch_packet("SELECT 1");
+            write_frame(
+                &mut client_io,
+                SmpHeader::data(0, batch.len(), 1, 4),
+                &batch,
+            )
+            .await;
+
+            let statuses = statuses_until_close(&mut client_io).await;
+            assert_eq!(
+                statuses.last().map(|status| status & 0x01),
+                Some(0x01),
+                "{case}: the last of {} packets before the close ends the message",
+                statuses.len()
             );
         }
     }
