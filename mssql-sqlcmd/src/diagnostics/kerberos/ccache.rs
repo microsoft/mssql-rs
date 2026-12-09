@@ -268,6 +268,23 @@ mod mit {
         Some(read_named_with(unable, spn, name))
     }
 
+    /// The credentials of the cache `name`, read with a library that cannot
+    /// list the cache's collection: it is not allowed to.
+    #[cfg(test)]
+    pub(super) fn read_named_unable_to_list(spn: Option<&str>, name: &CStr) -> Option<Credentials> {
+        /// `krb5_cccol_cursor_new`, refused.
+        extern "C" fn cccol_cursor_new(_context: Context, _cursor: *mut CollectionCursor) -> Code {
+            libc::EACCES
+        }
+        static UNABLE: OnceLock<Library> = OnceLock::new();
+        let library = library()?;
+        let unable = UNABLE.get_or_init(|| Library {
+            cccol_cursor_new,
+            ..*library
+        });
+        Some(read_named_with(unable, spn, name))
+    }
+
     /// The credentials of the cache `name`, read with `library`.
     #[cfg(test)]
     fn read_named_with(library: &'static Library, spn: Option<&str>, name: &CStr) -> Credentials {
@@ -327,7 +344,15 @@ mod mit {
         let code = unsafe { (library.cc_get_principal)(context, raw, &mut principal) };
         match krb5.other_caches(&cache) {
             Ok(others) => credentials.other_caches = others,
-            Err(code) => credentials.collection_failure = Some(krb5.failure(code)),
+            // The library's words can name another cache of the collection,
+            // or its directory, which no field labels: a report would show
+            // that path as it is. The code alone is kept.
+            Err(code) => {
+                credentials.collection_failure = Some(Failure::Krb5 {
+                    code,
+                    message: None,
+                })
+            }
         }
         if code != 0 {
             if no_cache(code) {
@@ -778,5 +803,45 @@ mod tests {
             "{read:#?}"
         );
         assert!(read.missing_ticket_finding().is_none(), "{read:#?}");
+    }
+
+    /// A collection whose other caches cannot all be listed keeps the code
+    /// that stopped the listing, without the library's words: they can name
+    /// another cache of the collection, which no field labels, so a report
+    /// would show its path as it is. Where the library is not installed,
+    /// nothing is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_collection_that_cannot_be_listed_keeps_only_its_code() {
+        use super::super::credentials::Failure;
+
+        let now = u32::try_from(super::super::credentials::unix_now()).unwrap();
+        let own = (
+            "testuser@EXAMPLE.LOCAL",
+            "krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL",
+            now + 3600,
+        );
+        let path = std::env::temp_dir().join(format!(
+            "sqlcmd-diagnose-ccache-{}-unlisted",
+            std::process::id()
+        ));
+        std::fs::write(&path, file_cache(0, "testuser@EXAMPLE.LOCAL", &[own])).unwrap();
+        let name = std::ffi::CString::new(format!("FILE:{}", path.display())).unwrap();
+        let read = mit::read_named_unable_to_list(None, &name);
+        std::fs::remove_file(&path).unwrap();
+        let Some(read) = read else {
+            return;
+        };
+        assert_eq!(read.state, State::Valid, "{read:#?}");
+        assert!(
+            matches!(
+                read.collection_failure,
+                Some(Failure::Krb5 {
+                    code: libc::EACCES,
+                    message: None
+                })
+            ),
+            "{read:#?}"
+        );
     }
 }
