@@ -8299,6 +8299,14 @@ fn tls_category_of_text(text: &str) -> Option<&'static str> {
         "sec_e_cert_expired",
         "certificate has expired",
         "cert_e_expired",
+        // Not yet valid is outside the validity period too. OpenSSL words it
+        // after "certificate verify failed", which the trust-chain check
+        // below would take, so it is looked for first; Security.framework
+        // names both by their status.
+        "not yet valid",
+        "not valid yet",
+        "cssmerr_tp_cert_expired",
+        "cssmerr_tp_cert_not_valid_yet",
     ]) {
         Some("expired")
     } else if has(&[
@@ -8618,6 +8626,31 @@ pub(crate) mod tests {
         );
         assert_eq!(ip.tls_category, Some("hostnameMismatch"));
         assert_eq!(ip.coverage, Coverage::Classified);
+
+        // OpenSSL words a certificate that is not yet valid after "certificate
+        // verify failed": a validity failure, not an untrusted chain, which
+        // an unrelated verify failure still is.
+        for (text, category) in [
+            (
+                "error:0A000086:SSL routines::certificate verify failed:../ssl/statem/statem_clnt.c:1890: (certificate is not yet valid)",
+                "expired",
+            ),
+            (
+                "error:0A000086:SSL routines::certificate verify failed:../ssl/statem/statem_clnt.c:1890: (certificate has expired)",
+                "expired",
+            ),
+            (
+                "error:0A000086:SSL routines::certificate verify failed:../ssl/statem/statem_clnt.c:1890: (unable to get local issuer certificate)",
+                "trustChain",
+            ),
+        ] {
+            let classified = classify(
+                &Error::ImplementationError(text.to_string()),
+                Some(Stage::Tls),
+                &sql_login(),
+            );
+            assert_eq!(classified.tls_category, Some(category), "{text}");
+        }
 
         let reset = classify(
             &Error::ImplementationError(
@@ -19431,6 +19464,60 @@ pub(crate) mod tests {
             stages,
             Ended::Failed(error),
         )
+    }
+
+    /// A certificate that is not yet valid (OpenSSL: "certificate verify
+    /// failed ... certificate is not yet valid") is a validity failure in the
+    /// finding, the row and the JSON alike, not an untrusted chain.
+    #[test]
+    fn a_not_yet_valid_certificate_is_a_validity_failure_everywhere() {
+        let stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "127.0.0.1"), (cs::ADDRESSES, "127.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                2,
+                &[(cs::ADDRESS, "127.0.0.1"), (cs::PORT, "1433")],
+            )
+            .add(Stage::Prelogin, Some(true), 2, 3, &[])
+            .add(Stage::Tls, Some(false), 3, 8, &[]);
+        let report = observed(
+            request("tcp:127.0.0.1,1433", Depth::ConnectionAttempt),
+            stages,
+            Ended::Failed(Error::TlsHandshakeError {
+                source: "error:0A000086:SSL routines::certificate verify failed: (certificate is \
+                         not yet valid)"
+                    .into(),
+                expected_host: "127.0.0.1".to_string(),
+            }),
+        );
+        let text = report::text(&report);
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("  Connection attempt"))
+            .unwrap();
+        assert!(
+            row.contains("TLS failure: certificate expired or not yet valid"),
+            "{row}"
+        );
+        assert!(!text.contains("untrusted certificate chain"), "{text}");
+        assert!(
+            text.contains(
+                "The TLS handshake failed: the server's certificate is outside its validity \
+                 period (it has expired or is not yet valid)."
+            ),
+            "{text}"
+        );
+        let json = report::json(&report).unwrap();
+        assert!(json.contains("\"tlsFailure\": \"expired\""), "{json}");
+        assert!(!json.contains("trustChain"), "{json}");
     }
 
     /// The Connection attempt row follows the typed reason of a TLS failure:
