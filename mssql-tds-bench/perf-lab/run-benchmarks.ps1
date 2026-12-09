@@ -355,7 +355,9 @@ function Get-BenchBinaries {
     $prev = $env:CARGO_TARGET_DIR
     $env:CARGO_TARGET_DIR = $TargetDir
     try {
-        $options = if ($Pinned) { @('--no-default-features') } else { @() }
+        # @() keeps one option an array; splatting a lone string into a native
+        # command passes it one character per argument.
+        $options = @(if ($Pinned) { '--no-default-features' })
         $lines = & {
             $ErrorActionPreference = 'Continue'
             cargo bench -p mssql-tds-bench --no-run @options --message-format=json 2>$null
@@ -384,7 +386,7 @@ function Invoke-CompileBenches {
     $prev = $env:CARGO_TARGET_DIR
     $env:CARGO_TARGET_DIR = $TargetDir
     try {
-        $options = if ($Pinned) { @('--no-default-features') } else { @() }
+        $options = @(if ($Pinned) { '--no-default-features' })
         Invoke-Native { cargo bench -p mssql-tds-bench --no-run @options }
     } catch {
         throw "$Label bench compilation failed - see the cargo errors above. $($_.Exception.Message)"

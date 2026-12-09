@@ -3,11 +3,13 @@
 
 """Benchmark ref handling, executed with mocked network and build commands."""
 
+import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -162,6 +164,55 @@ Invoke-NativePerf pairs full 'results with spaces'
     assert args == ["pairs", "full", "results with spaces"]
     bench, = output("cargo", "run", "--quiet", "--profile", "bench", "--bin", "native-perf")
     assert not Path(launcher).samefile(bench), f"the nested benchmark build would replace {launcher}"
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_windows_lab_bench_builds_pass_cargo_options_intact(tmp_path, pinned):
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if os.name != "nt" and not shell:
+        pytest.skip("Requires PowerShell to exercise the Windows lab runner")
+    assert shell, "The Windows lab runner requires PowerShell"
+    # A native stand-in for cargo: PowerShell splats into functions differently.
+    record = tmp_path / "record.py"
+    record.write_text(
+        "import json, os, sys\n"
+        "with open(os.environ['CARGO_ARGV_LOG'], 'a', encoding='utf-8') as log:\n"
+        "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "print(json.dumps({'executable': 'probe', 'target': {'name': 'probe', 'kind': ['bench']}}))\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        (tmp_path / "cargo.cmd").write_text(f'@"{sys.executable}" "{record}" %*\n', encoding="utf-8")
+    else:
+        shim = tmp_path / "cargo"
+        shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{record}" "$@"\n', encoding="utf-8")
+        shim.chmod(0o755)
+    log = tmp_path / "argv.jsonl"
+    env = {**os.environ, "RUNNER": str(_ROOT / "mssql-tds-bench/perf-lab/run-benchmarks.ps1"),
+           "CARGO_ARGV_LOG": str(log), "PINNED": str(pinned),
+           "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+
+    # Load just the build helpers: the full lab script swaps source trees and needs SQL Server.
+    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", r"""
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:RUNNER, [ref]$null, [ref]$null)
+foreach ($name in 'Invoke-Native', 'Invoke-CompileBenches', 'Get-BenchBinaries') {
+    $fn = $ast.Find({ param($n)
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name
+    }, $true)
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+$pinned = $env:PINNED -eq 'True'
+Invoke-CompileBenches 'target-base' 'baseline' -Pinned:$pinned
+$bins = Get-BenchBinaries 'target-base' -Pinned:$pinned
+if ($bins['probe'] -ne 'probe') { throw 'the bench binary was not parsed' }
+"""], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    features = ["--no-default-features"] if pinned else []
+    assert [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] == [
+        ["bench", "-p", "mssql-tds-bench", "--no-run", *features],
+        ["bench", "-p", "mssql-tds-bench", "--no-run", *features, "--message-format=json"],
+    ]
 
 
 def test_scheduled_mars_targets_match_both_fuzz_manifests_and_have_seeds():
