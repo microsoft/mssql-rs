@@ -161,7 +161,7 @@ impl Stream for SchannelTlsStream<Box<dyn Stream>> {
         SchannelTlsStream::channel_binding_token(self)
     }
 
-    fn is_tls(&self) -> bool {
+    fn delimits_writes(&self) -> bool {
         true
     }
 }

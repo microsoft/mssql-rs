@@ -31,7 +31,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` | `mssql-mock-tds` checks the Transaction Descriptor header's presence and size, not its values: `Microsoft.Data.SqlClient` sends its open-result count, so a second concurrent autocommit reader carries `2` |
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection and records the violation; SQL Server's error is unverified |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
-| `MC-SMP` | `2.1` | SMP frames over a TLS-encrypted connection | SQL Server parses each TLS record as whole SMP frames totalling at most one packet plus its SMP header and resets the connection otherwise, so over TLS each frame is written alone |
+| `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; MARS starts at ~512 KiB of credit, grows to ~8 MiB and ACKs every half window while a reader keeps up, and keeps 4 packets / ACK every 2 for other peers |
 | `MC-SMP` | `3.3.2.2` | SID of a new session | SQL Server closes the connection on a `SYN` whose SID skips past one above the highest SID opened (closed lower SIDs may be reused), so SIDs are allocated in sequence and each `SYN` is queued under the allocation lock |
 
@@ -181,12 +181,13 @@ uses a length-prefixed type and can carry `NULL`.
 `mssql-mock-tds/tests/sqlclient_reference.rs` +
 `sqlclient_reads_plain_typed_error_and_mars_responses`.
 
-## MC-SMP 2.1 — SMP frames over a TLS-encrypted connection
+## MC-SMP 2.1 — SMP frames over TLS records and named-pipe messages
 
 **What the spec says / leaves open.** `[MC-SMP] 2.1` layers SMP "above existing reliable transport
-mechanisms" and defines it as transport-independent, so a peer should parse frames out of a byte
-stream. With `[MS-TDS]` encryption the stream under SMP is TLS, and neither spec says how SMP frames
-may fall across TLS records.
+mechanisms", TCP and named pipes among them (SQL Server supports both, footnote <1>), and defines it
+as transport-independent, so a peer should parse frames out of a byte stream. With `[MS-TDS]`
+encryption the stream under SMP is TLS, and neither spec says how SMP frames may fall across TLS
+records or named-pipe messages.
 
 **What really happens.** SQL Server parses each TLS record on its own. A record must hold whole SMP
 frames, at most the negotiated packet size plus the 16-byte SMP header in total. Otherwise SQL Server
@@ -200,20 +201,30 @@ or a `SYN` and seven `DATA` frames (898 bytes). Over plaintext TCP any number of
 works. A frame longer than 16,384 bytes cannot fit in one record; see `MS-TDS 2.2.6.4`. Resets once
 blamed on any record holding more than one frame were out-of-order `SYN`s (`MC-SMP 3.3.2.2`).
 
+SQL Server's named pipes are message-type: each client write is one message, which it reads on its
+own under the same limit, without TLS too. At packet size 8,000, messages of whole frames up to
+8,016 bytes work and 8,032 bytes fail: SQL Server closes the pipe, and the client's next read fails
+with `ERROR_PIPE_NOT_CONNECTED` (233). Small messages holding several frames work, for example a
+`SYN` and a 136-byte `DATA` frame (168 bytes), or two `FIN`s (32 bytes).
+
 **Resolution (what we do).** `SmpDriver` coalesces queued frames into one write only when
-`Stream::is_tls()` is false. Over TLS every frame, including graceful-shutdown `FIN`s, is written
-alone, and MARS over TLS requests a packet size whose frames fit one record (`MS-TDS 2.2.6.4`), so
-each record carries exactly one whole frame.
+`Stream::delimits_writes()` is false, as for a TCP stream. Over TLS and over named pipes every frame,
+including graceful-shutdown `FIN`s, is written alone. MARS over TLS also requests a packet size whose
+frames fit one record (`MS-TDS 2.2.6.4`), so each record carries exactly one whole frame.
 
 **Authoritative source.** Empirical, `mcr.microsoft.com/mssql/server:2025-latest` with the Windows
 Schannel engine: 15 concurrent MARS requests, each sending 40 KB batches, with frames coalesced up to
 a byte limit or records capped below a frame, at packet sizes 4,096 and 8,000; tcpdump captures of
-the client's record sizes.
+the client's record sizes. Named pipes: SQL Server 2025 LocalDB (17.0.4025.3) over its
+`\\.\pipe\LOCALDB#…\tsql\query` pipe, unencrypted throughout since LocalDB does not support encryption:
+`test_mars_live` with coalesced writes capped at 8,016, 8,032 and 8,040 bytes and uncapped.
 
 **Pinned by.** `mssql-tds/src/connection/transport/smp/driver.rs` +
 `tls_streams_never_share_a_write_between_frames`, `tls_shutdown_writes_each_fin_alone`,
-`queued_frames_share_one_write_and_one_flush`; `mssql-tds/src/message/login.rs` +
-`mars_over_tls_caps_the_requested_packet_size`.
+`queued_frames_share_one_write_and_one_flush`, `named_pipes_never_share_a_message_between_frames`
+(a message-type pipe server reading one message per read);
+`mssql-tds/src/connection/transport/named_pipes.rs` (`delimits_writes`);
+`mssql-tds/src/message/login.rs` + `mars_over_tls_caps_the_requested_packet_size`.
 
 ## MC-SMP 3.1.3.1 / 3.1.5.2.3 — Receive window wider than the initial four packets
 

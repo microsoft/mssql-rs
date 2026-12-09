@@ -795,7 +795,7 @@ impl Stream for NwStream {
 
     fn tls_handshake_completed(&mut self) {}
 
-    fn is_tls(&self) -> bool {
+    fn delimits_writes(&self) -> bool {
         true
     }
 

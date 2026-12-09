@@ -203,7 +203,7 @@ impl Stream for TlsStream<Box<dyn Stream>> {
         self.get_ref().get_ref().get_ref().is_connection_dead()
     }
 
-    fn is_tls(&self) -> bool {
+    fn delimits_writes(&self) -> bool {
         true
     }
 }

@@ -842,8 +842,9 @@ pub(crate) struct SmpDriver {
     cell: Arc<SmpReadCell>,
     shared: Arc<SmpShared>,
     cmd_rx: mpsc::UnboundedReceiver<SmpDriverCmd>,
-    /// Off for TLS streams: SQL Server parses each TLS record as whole SMP frames
-    /// of at most one packet in total (spec-ambiguities.md, MC-SMP 2.1).
+    /// Off where SQL Server reads each write on its own, a TLS record or a
+    /// named-pipe message: it must hold whole SMP frames of at most one packet in
+    /// total (spec-ambiguities.md, MC-SMP 2.1).
     coalesce_writes: bool,
     /// Best-effort FIN frames queued during graceful shutdown before `poll_shutdown`.
     shutdown_fins: VecDeque<[u8; SMP_HEADER_SIZE]>,
@@ -865,7 +866,7 @@ impl SmpDriver {
         cmd_rx: mpsc::UnboundedReceiver<SmpDriverCmd>,
     ) -> Self {
         Self {
-            coalesce_writes: !stream.is_tls(),
+            coalesce_writes: !stream.delimits_writes(),
             cell: Arc::new(SmpReadCell::new(stream)),
             shared,
             cmd_rx,
@@ -1106,9 +1107,9 @@ impl SmpDriver {
 
     /// Starts writing `first` together with the frames already queued behind it,
     /// within `MAX_COALESCED_BYTES` and the per-poll command budget, so they share
-    /// one write sequence and one flush. Over TLS every frame is written alone, so
-    /// each TLS record holds exactly one whole frame. Returns `true` if
-    /// the driver must exit.
+    /// one write sequence and one flush. Where SQL Server reads each write on its
+    /// own (TLS, named pipes) every frame is written alone. Returns `true` if the
+    /// driver must exit.
     fn start_batch(&mut self, io: &mut SmpIo, first: OutFrame, dequeued: &mut usize) -> bool {
         let mut deadline = first.deadline;
         io.batch_done.extend(first.done_tx);
@@ -3649,10 +3650,12 @@ mod tests {
         assert!(mux.is_dead());
     }
 
-    /// Counts the stream calls coalescing saves: writes that accepted bytes and flushes.
+    /// Counts the stream calls coalescing saves: writes that accepted bytes and
+    /// flushes. With `delimits`, it stands for a stream whose every write SQL Server
+    /// reads on its own (TLS, named pipes).
     struct CountingWrites {
         inner: DuplexStream,
-        tls: bool,
+        delimits: bool,
         writes: Arc<AtomicUsize>,
         flushes: Arc<AtomicUsize>,
     }
@@ -3691,21 +3694,21 @@ mod tests {
     impl Stream for CountingWrites {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
-        fn is_tls(&self) -> bool {
-            self.tls
+        fn delimits_writes(&self) -> bool {
+            self.delimits
         }
     }
 
     /// Queues one DATA frame on each of four sessions before the driver runs and
     /// returns the `(writes, flushes)` that sent them, after checking the frames
     /// arrived byte-exact and in queue order.
-    async fn write_four_queued_frames(tls: bool) -> (usize, usize) {
+    async fn write_four_queued_frames(delimits: bool) -> (usize, usize) {
         let (client_io, mut server_io) = tokio::io::duplex(1024 * 1024);
         let writes = Arc::new(AtomicUsize::new(0));
         let flushes = Arc::new(AtomicUsize::new(0));
         let stream = CountingWrites {
             inner: client_io,
-            tls,
+            delimits,
             writes: Arc::clone(&writes),
             flushes: Arc::clone(&flushes),
         };
@@ -3795,7 +3798,7 @@ mod tests {
         let writes = Arc::new(AtomicUsize::new(0));
         let stream = CountingWrites {
             inner: client_io,
-            tls: true,
+            delimits: true,
             writes: Arc::clone(&writes),
             flushes: Arc::new(AtomicUsize::new(0)),
         };
@@ -3817,6 +3820,81 @@ mod tests {
         }
         fin_sids.sort_unstable();
         assert_eq!(fin_sids, [0, 1, 2]);
+    }
+
+    /// SQL Server's named pipes are message-type, and it reads each message on its
+    /// own, closing the pipe on one holding more than a packet of whole SMP frames
+    /// (spec-ambiguities.md, MC-SMP 2.1): over a pipe, as over TLS, every queued
+    /// frame and every shutdown FIN is a message of its own. The server end here
+    /// reads one message per read, as SQL Server's does.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn named_pipes_never_share_a_message_between_frames() {
+        use crate::connection::transport::named_pipes::open_named_pipe_with_retry;
+        use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+
+        let name = format!(
+            r"\\.\pipe\mssql-tds-smp-messages-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .pipe_mode(PipeMode::Message)
+            .create(&name)
+            .unwrap();
+        let client = open_named_pipe_with_retry(&name).await.unwrap();
+        server.connect().await.unwrap();
+        let mux = SmpMultiplexer::start(Box::new(client), INITIAL_SMP_WINDOW);
+        let sessions: Vec<_> = (0..4).map(|_| mux.open_session().unwrap()).collect();
+        // Polled together before the driver first runs, all four sends queue behind
+        // their sessions' SYNs, as in `write_four_queued_frames`.
+        let payloads: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 100 + usize::from(i)]).collect();
+        let sends = sessions
+            .iter()
+            .zip(&payloads)
+            .map(|(session, payload)| session.send_data(payload, None, None));
+        for sent in futures::future::join_all(sends).await {
+            sent.unwrap();
+        }
+        assert_eq!(mux.data_frame_paths(), (0, 4), "queued, not written inline");
+        mux.shutdown(true).await.unwrap();
+
+        let mut frames = Vec::new();
+        let mut message = vec![0u8; 64 * 1024];
+        loop {
+            let len = match server.read(&mut message).await {
+                Ok(0) => break,
+                Ok(len) => len,
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+                Err(error) => panic!("{error}"),
+            };
+            assert!(len >= SMP_HEADER_SIZE, "a message of {len} bytes");
+            let header = SmpHeader::decode(message[..SMP_HEADER_SIZE].try_into().unwrap()).unwrap();
+            assert_eq!(
+                header.length as usize, len,
+                "one whole frame per message, not {header:?} and more"
+            );
+            frames.push((header.flags, header.sid));
+        }
+        let (mut fins, opened): (Vec<_>, Vec<_>) = frames
+            .into_iter()
+            .partition(|(flags, _)| *flags == SmpFlags::Fin);
+        assert_eq!(
+            opened,
+            [SmpFlags::Syn, SmpFlags::Data]
+                .into_iter()
+                .flat_map(|flags| (0..4).map(move |sid| (flags, sid)))
+                .collect::<Vec<_>>()
+        );
+        fins.sort_unstable_by_key(|&(_, sid)| sid);
+        assert_eq!(
+            fins,
+            (0..4).map(|sid| (SmpFlags::Fin, sid)).collect::<Vec<_>>()
+        );
     }
 
     /// A coalesced batch is retried byte for byte across partial and pending

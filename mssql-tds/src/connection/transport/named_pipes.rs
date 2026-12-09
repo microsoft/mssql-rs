@@ -256,6 +256,13 @@ impl Stream for NamedPipeClient {
             Some(code) if code == ERROR_BROKEN_PIPE as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32
         )
     }
+
+    /// SQL Server's pipes are message-type, so each write is a message it reads
+    /// on its own, whichever read mode this end is in (spec-ambiguities.md,
+    /// MC-SMP 2.1).
+    fn delimits_writes(&self) -> bool {
+        true
+    }
 }
 #[cfg(test)]
 mod tests {

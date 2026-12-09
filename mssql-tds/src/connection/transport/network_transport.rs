@@ -1117,12 +1117,12 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {
         None
     }
 
-    /// Whether this stream is TLS-encrypted, which makes every write its own
-    /// record (or records) on the wire. SQL Server parses each TLS record as
-    /// whole `[MC-SMP]` frames of at most one packet in total, so the SMP driver
-    /// never merges frames into one write on such a stream; see
-    /// `docs/protocols/spec-ambiguities.md` (MC-SMP 2.1).
-    fn is_tls(&self) -> bool {
+    /// Whether SQL Server reads each write to this stream on its own: a TLS
+    /// record, or a message on one of its named pipes, which are message-type.
+    /// Each must hold whole `[MC-SMP]` frames of at most one packet plus its SMP
+    /// header in total, so the SMP driver never merges frames into one write on
+    /// such a stream; see `docs/protocols/spec-ambiguities.md` (MC-SMP 2.1).
+    fn delimits_writes(&self) -> bool {
         false
     }
 }
@@ -1176,8 +1176,8 @@ impl Stream for Box<dyn Stream> {
         (**self).channel_binding_token()
     }
 
-    fn is_tls(&self) -> bool {
-        (**self).is_tls()
+    fn delimits_writes(&self) -> bool {
+        (**self).delimits_writes()
     }
 }
 
@@ -1284,8 +1284,8 @@ impl Stream for SharedStream {
         self.lock().channel_binding_token()
     }
 
-    fn is_tls(&self) -> bool {
-        self.lock().is_tls()
+    fn delimits_writes(&self) -> bool {
+        self.lock().delimits_writes()
     }
 }
 
