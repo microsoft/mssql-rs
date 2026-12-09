@@ -460,12 +460,13 @@ enum SendEntryPoint {
     Transaction,
     Savepoint,
     Attention,
+    TestUtilPrepare,
     TestUtilPrepared,
     TestUtilPreparedBatch,
 }
 
 impl SendEntryPoint {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Execute,
         Self::InitializeSession,
         Self::SpExecuteSql,
@@ -478,29 +479,28 @@ impl SendEntryPoint {
         Self::Transaction,
         Self::Savepoint,
         Self::Attention,
+        Self::TestUtilPrepare,
         Self::TestUtilPrepared,
         Self::TestUtilPreparedBatch,
     ];
 
-    /// The packet type of the requests one call sends, how many it sends, and
-    /// whether its command gives its session back where its response ends.
-    /// `sp_unprepare`'s response is drained, and its session given back by the
-    /// next command or idle check.
-    fn expected(self) -> (u8, usize, bool) {
+    /// The packet type of the requests one call sends, and how many it sends.
+    fn expected(self) -> (u8, usize) {
         match self {
-            Self::Execute | Self::InitializeSession => (0x01, 1, true),
-            Self::SpExecuteSql | Self::StreamedSpExecuteSql | Self::StoredProcedure => {
-                (0x03, 1, true)
-            }
-            Self::StreamedPrepared => (0x03, 2, false),
+            Self::Execute | Self::InitializeSession => (0x01, 1),
+            Self::SpExecuteSql
+            | Self::StreamedSpExecuteSql
+            | Self::StoredProcedure
+            | Self::TestUtilPrepare => (0x03, 1),
+            Self::StreamedPrepared => (0x03, 2),
             Self::Prepared
             | Self::PreparedBatch
             | Self::TestUtilPrepared
-            | Self::TestUtilPreparedBatch => (0x03, 3, false),
-            Self::DtcAddress => (0x0E, 1, true),
-            Self::Transaction => (0x0E, 2, true),
-            Self::Savepoint => (0x0E, 3, true),
-            Self::Attention => (0x06, 0, true),
+            | Self::TestUtilPreparedBatch => (0x03, 3),
+            Self::DtcAddress => (0x0E, 1),
+            Self::Transaction => (0x0E, 2),
+            Self::Savepoint => (0x0E, 3),
+            Self::Attention => (0x06, 0),
         }
     }
 
@@ -561,7 +561,10 @@ impl SendEntryPoint {
                         .await?;
                     drain_results(client).await?;
                 }
-                client.unprepare(statement.take_id().unwrap(), ()).await?;
+                let id = statement.take_id().unwrap();
+                client.unprepare(id, ()).await?;
+                // A released handle is skipped with no RPC.
+                client.unprepare(id, ()).await?;
             }
             Self::StreamedPrepared => {
                 let mut statement = PreparedStatement::new("SELECT 1 WHERE @v IS NOT NULL");
@@ -622,6 +625,18 @@ impl SendEntryPoint {
                         .await?
                 );
             }
+            Self::TestUtilPrepare => {
+                let prepared = client
+                    .execute_sp_prepare_for_test("SELECT 2".to_string(), Vec::new(), ())
+                    .await;
+                // The mock returns no `@handle` for `sp_prepare`, so the call
+                // fails once its response was read to the end.
+                if !matches!(&prepared, Err(Error::ProtocolError(message))
+                    if message.contains("output parameter"))
+                {
+                    prepared?;
+                }
+            }
             Self::TestUtilPrepared => {
                 let (id, _) = client
                     .execute_sp_prepexec_for_test(
@@ -661,8 +676,9 @@ impl SendEntryPoint {
 /// A MARS primary holds a session only while a command runs, so every command
 /// must be admitted before it sends, whichever entry point sends it: before
 /// the connection's first command and after a command gave its session back,
-/// each reaches the server and the connection stays usable and alive. The
-/// oracle is the mock's record of the requests it received.
+/// each reaches the server, gives its session back where its response ends,
+/// and leaves the connection usable and alive. The oracle is the mock's record
+/// of the requests it received.
 #[tokio::test]
 async fn mock_mars_idle_primary_admits_every_send_entry_point() {
     let mut failures = Vec::new();
@@ -676,7 +692,7 @@ async fn mock_mars_idle_primary_admits_every_send_entry_point() {
         let mut client = connect_client(mars_context(addr), addr)
             .await
             .expect("MARS connect");
-        let (packet_type, per_call, releases) = entry_point.expected();
+        let (packet_type, per_call) = entry_point.expected();
         for when in ["first", "after a released session"] {
             if when != "first" {
                 let used = async {
@@ -692,7 +708,7 @@ async fn mock_mars_idle_primary_admits_every_send_entry_point() {
             let before = request_count(&store, packet_type).await;
             let outcome = entry_point.call(&mut client).await;
             let sent = request_count(&store, packet_type).await - before;
-            let released = !releases || client.active_mars_request_count() == 0;
+            let released = client.active_mars_request_count() == 0;
             let dead = client.is_connection_dead();
             let idle = client.wait_for_mars_idle(Some(5), None).await;
             let seen = (

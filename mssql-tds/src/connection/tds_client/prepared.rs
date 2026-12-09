@@ -532,10 +532,14 @@ impl TdsClient {
         // already gone server-side, skip with no RPC — including the timeout
         // check below, since releasing nothing cannot time out.
         if !self.prepared_handle_contains(statement_id) {
+            self.release_mars_primary_session_if_clean();
             return Ok(());
         }
         opts.timeout = budget.into_timeout()?.seconds();
-        self.execute_sp_unprepare(statement_id, true, opts).await
+        let result = self.execute_sp_unprepare(statement_id, true, opts).await;
+        // Its response is drained, which leaves a MARS primary's session out.
+        self.release_mars_primary_session_if_clean();
+        result
     }
 
     /// Prepares and executes a parameterized statement in a single round-trip
@@ -935,8 +939,11 @@ impl TdsClient {
         named_params: Vec<RpcParameter>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementId> {
-        self.execute_sp_prepare(sql, named_params, false, options)
-            .await
+        let result = self
+            .execute_sp_prepare(sql, named_params, false, options)
+            .await;
+        self.release_mars_primary_session_if_clean();
+        result
     }
 
     /// Records `handle` under a fresh id without a round-trip, so wire-protocol
@@ -964,8 +971,11 @@ impl TdsClient {
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
         let (options, command_started) = self.admit_mars_rpc_for_test(options.into()).await?;
-        self.execute_sp_unprepare(statement_id, command_started, options)
-            .await
+        let result = self
+            .execute_sp_unprepare(statement_id, command_started, options)
+            .await;
+        self.release_mars_primary_session_if_clean();
+        result
     }
 
     #[cfg(any(test, feature = "test-util"))]
