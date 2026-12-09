@@ -1501,7 +1501,7 @@ mod tests {
 
     use super::*;
     use crate::connection::transport::smp::header::{INITIAL_SMP_WINDOW, MAX_SMP_FRAME_LENGTH};
-    use crate::connection::transport::smp::multiplexer::SmpMultiplexer;
+    use crate::connection::transport::smp::multiplexer::{SmpMultiplexer, SmpSession};
     use crate::connection::transport::smp::session::{
         MAX_LOCAL_INFLIGHT_SENDS_PER_SID, SmpRecvGrowthPool, SmpRecvWindow,
     };
@@ -1907,6 +1907,9 @@ mod tests {
         assert!(big.len() + SMP_HEADER_SIZE <= MAX_SMP_FRAME_LENGTH);
     }
 
+    /// `FIN` never overtakes `DATA` committed before it (`MC-SMP 3.1.4.4`): the
+    /// frame is still queued for the driver task, unwritten, when the session
+    /// closes.
     #[tokio::test]
     async fn fin_never_overtakes_committed_data_and_sid_not_reused_before_peer_fin() {
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
@@ -1915,7 +1918,11 @@ mod tests {
         assert_eq!(s0.sid(), 0);
         let _ = read_smp_frame(&mut server_io).await; // SYN 0
 
-        s0.send_data(b"one", None, None).await.unwrap();
+        queue_data(&s0, b"one")
+            .now_or_never()
+            .expect("send credit is free")
+            .unwrap();
+        assert!(mux.shared.has_queued_cmds(), "the DATA is not written yet");
         s0.close().await.unwrap();
         drop(s0);
 
@@ -1925,6 +1932,7 @@ mod tests {
         assert_eq!(p1, b"one");
         assert_eq!(f2, SmpHeader::fin(0, 1, 4));
         assert!(p2.is_empty());
+        assert_eq!(mux.data_frame_paths(), (0, 1), "(inline, queued)");
 
         // Before server sends FIN for SID 0, SID 0 stays in table (FinSent) -> not recycled!
         assert_eq!(mux.active_sid_count(), 1);
@@ -3312,31 +3320,111 @@ mod tests {
         assert_eq!(driver.cmd_rx.len(), 2 * MAX_FRAMES_PER_POLL);
     }
 
+    /// Frames that arrived together hand the poll back to writes and the stall
+    /// watchdog after the per-poll budget, as a command backlog does.
+    #[tokio::test]
+    async fn arrived_frames_yield_after_the_per_poll_budget() {
+        const BACKLOG: usize = 3 * MAX_FRAMES_PER_POLL;
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(SmpShared::new());
+        let mut driver = SmpDriver::new(Box::new(client_io), Arc::clone(&shared), cmd_rx);
+        let entry = Arc::new(SmpSessionEntry::new(
+            0,
+            (BACKLOG as u32).into(),
+            Arc::new(SmpRecvGrowthPool::new(0)),
+        ));
+        shared
+            .sessions
+            .lock()
+            .unwrap()
+            .entries
+            .insert(0, Arc::clone(&entry));
+        for seq in 1..=BACKLOG as u32 {
+            write_smp_frame(
+                &mut server_io,
+                SmpHeader::data(0, 1, seq, INITIAL_SMP_WINDOW).unwrap(),
+                &[seq as u8],
+            )
+            .await;
+        }
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let cell = Arc::clone(&driver.cell);
+        let mut io = cell
+            .lock_for_driver()
+            .expect("nobody else holds the stream");
+        assert!(matches!(
+            driver.poll_reads(&mut cx, &mut io),
+            LoopStep::BudgetReached
+        ));
+        assert_eq!(
+            entry.core.lock().unwrap().recv_queue.len(),
+            MAX_FRAMES_PER_POLL
+        );
+        assert_eq!(
+            io.rx.len(),
+            (BACKLOG - MAX_FRAMES_PER_POLL) * (SMP_HEADER_SIZE + 1)
+        );
+    }
+
+    /// Queues one DATA frame for the driver task, without an inline write or a
+    /// completion waiter: it completes once the frame holds its send reservation,
+    /// which it keeps until the task commits the frame.
+    fn queue_data<'a>(
+        session: &'a SmpSession,
+        payload: &'a [u8],
+    ) -> impl Future<Output = TdsResult<()>> + 'a {
+        session.send_data_with_hook(payload, None, None, false, false, || {})
+    }
+
     /// A sender blocked only on the full local quota wakes once the driver commits
-    /// one of the queued frames; nothing else would wake it here.
+    /// one of the queued frames; nothing else would wake it here. The quota is
+    /// filled with queued frames before the driver task runs, and the blocked
+    /// sender is awaited alone: polled again, it only waits on its `Notified`
+    /// again, so only the driver's wakeup completes it.
     #[tokio::test]
     async fn sender_blocked_on_the_local_quota_wakes_when_a_frame_is_committed() {
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
         let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let s = mux.open_session().unwrap();
         let _ = read_smp_frame(&mut server_io).await; // SYN
+        // The peer's window is not the limit.
         write_smp_frame(&mut server_io, SmpHeader::ack(0, 0, 100), &[]).await;
         tokio::time::sleep(Duration::from_millis(10)).await;
 
-        // Polled together, the first sends fill the quota before the driver runs.
+        for seq in 1..=MAX_LOCAL_INFLIGHT_SENDS_PER_SID {
+            queue_data(&s, &[seq as u8])
+                .now_or_never()
+                .expect("within the quota")
+                .unwrap();
+        }
         let count = MAX_LOCAL_INFLIGHT_SENDS_PER_SID + 1;
-        let payloads: Vec<[u8; 1]> = (1..=count).map(|i| [i as u8]).collect();
-        let sends = payloads.iter().map(|p| s.send_data(p, None, None));
-        let sent = tokio::time::timeout(Duration::from_secs(5), futures::future::join_all(sends))
+        let last = [count as u8];
+        let blocked = queue_data(&s, &last);
+        tokio::pin!(blocked);
+        assert!(
+            blocked.as_mut().now_or_never().is_none(),
+            "the sender over the quota waits"
+        );
+        tokio::time::timeout(Duration::from_secs(5), blocked)
             .await
-            .expect("the sender over the quota must wake");
-        assert!(sent.iter().all(Result::is_ok));
+            .expect("the driver's commit of a queued frame wakes the sender over the quota")
+            .unwrap();
         for seq in 1..=count {
             let (hdr, body) = read_smp_frame(&mut server_io).await;
             assert_eq!((hdr.seqnum, body), (seq, vec![seq as u8]));
         }
+        assert_eq!(
+            mux.data_frame_paths(),
+            (0, count as usize),
+            "(inline, queued)"
+        );
     }
 
+    /// The local quota, not the peer's window, bounds the frames a session has
+    /// queued for the driver task: with WNDW = 100 the fifth queued frame waits,
+    /// and frames keep flowing past the initial window once the task commits them.
     #[tokio::test]
     async fn local_send_quota_bounds_large_peer_wndw() {
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
@@ -3348,31 +3436,122 @@ mod tests {
         write_smp_frame(&mut server_io, SmpHeader::ack(0, 0, 100), &[]).await;
         tokio::time::sleep(Duration::from_millis(10)).await;
 
-        // Verify local send quota prevents > MAX_LOCAL_INFLIGHT_SENDS_PER_SID queued at once
-        // while still allowing sequential sends up to 20 packets.
+        // Queued before the driver task runs, so each frame keeps its reservation.
         assert_eq!(MAX_LOCAL_INFLIGHT_SENDS_PER_SID, 4);
+        for seq in 1..=MAX_LOCAL_INFLIGHT_SENDS_PER_SID {
+            queue_data(&s, &[seq as u8; 4])
+                .now_or_never()
+                .expect("within the quota")
+                .unwrap();
+        }
+        assert!(
+            queue_data(&s, &[5; 4]).now_or_never().is_none(),
+            "the peer's window admits a fifth frame; the local quota does not"
+        );
+        for seq in 1..=MAX_LOCAL_INFLIGHT_SENDS_PER_SID {
+            let (hdr, body) = read_smp_frame(&mut server_io).await;
+            assert_eq!((hdr.seqnum, body), (seq, vec![seq as u8; 4]));
+        }
+
         let reader_task = tokio::spawn(async move {
-            for seq in 1..=20u32 {
+            for seq in 5..=20u32 {
                 let (hdr, body) = read_smp_frame(&mut server_io).await;
                 assert_eq!(hdr.seqnum, seq);
                 assert_eq!(body, vec![seq as u8; 4]);
             }
         });
-        for seq in 1..=20u32 {
-            s.send_data(&[seq as u8; 4], None, None).await.unwrap();
+        for seq in 5..=20u32 {
+            s.send_data_with_hook(&[seq as u8; 4], None, None, true, false, || {})
+                .await
+                .unwrap();
         }
         reader_task.await.unwrap();
+        assert_eq!(mux.data_frame_paths(), (0, 20), "(inline, queued)");
     }
 
+    /// On a `current_thread` runtime the driver task leaves the thread to other
+    /// tasks after `MAX_FRAMES_PER_POLL` frames in each direction, and wakes itself
+    /// to finish a backlog nothing else would wake it for: here three polls' worth
+    /// of queued `SYN`s and of `DATA` that arrived together.
     #[tokio::test]
     async fn current_thread_read_write_fairness() {
+        const BACKLOG: usize = 3 * MAX_FRAMES_PER_POLL;
+        let (client_io, mut server_io) = tokio::io::duplex(256 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), BACKLOG as u32);
+        let sessions: Vec<_> = (0..BACKLOG).map(|_| mux.open_session().unwrap()).collect();
+        for seq in 1..=BACKLOG as u32 {
+            write_smp_frame(
+                &mut server_io,
+                SmpHeader::data(0, 1, seq, INITIAL_SMP_WINDOW).unwrap(),
+                &[seq as u8],
+            )
+            .await;
+        }
+
+        // Wakes itself after each look, as the driver task does, so the two take
+        // turns on the thread.
+        let shared = Arc::clone(&mux.shared);
+        let observer = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            loop {
+                let syns = shared
+                    .all_sessions()
+                    .iter()
+                    .filter(|entry| entry.core.lock().unwrap().syn_stamped)
+                    .count();
+                let data = shared
+                    .get_session(0)
+                    .unwrap()
+                    .core
+                    .lock()
+                    .unwrap()
+                    .recv_queue
+                    .len();
+                seen.push((syns, data));
+                if (syns, data) == (BACKLOG, BACKLOG) {
+                    return seen;
+                }
+                let mut woken = false;
+                std::future::poll_fn(|cx| {
+                    if woken {
+                        Poll::Ready(())
+                    } else {
+                        woken = true;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
+        });
+        let seen = tokio::time::timeout(Duration::from_secs(5), observer)
+            .await
+            .expect("the driver task finishes its backlog without another wakeup")
+            .unwrap();
+        assert!(
+            seen.iter().any(|&(syns, _)| 0 < syns && syns < BACKLOG),
+            "writes yield within the backlog: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|&(_, data)| 0 < data && data < BACKLOG),
+            "reads yield within the backlog: {seen:?}"
+        );
+        drop(sessions);
+    }
+
+    /// A session's queued sends and its reads share the driver task on a
+    /// `current_thread` runtime while the peer opens the window two packets at a
+    /// time: the task writes each frame as credit arrives and reads the echoes
+    /// meanwhile.
+    #[tokio::test]
+    async fn queued_sends_and_reads_interleave_on_a_current_thread_runtime() {
         let (client_io, mut server_io) = tokio::io::duplex(256 * 1024);
         let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
         let s = Arc::new(mux.open_session().unwrap());
         let _ = read_smp_frame(&mut server_io).await; // SYN
 
-        // Echo server that simultaneously feeds inbound packets and reads outbound packets,
-        // keeping window open to stress MAX_FRAMES_PER_POLL fairness on current_thread runtime.
+        // Echo server that feeds inbound packets while it reads outbound ones,
+        // granting send credit two packets at a time.
         let server = tokio::spawn(async move {
             let mut rx_seq = 0u32;
             let mut tx_seq = 0u32;
@@ -3418,7 +3597,9 @@ mod tests {
         let s_tx = Arc::clone(&s);
         let sender = tokio::spawn(async move {
             for i in 1..=24u32 {
-                s_tx.send_data(&i.to_le_bytes(), None, None).await.unwrap();
+                s_tx.send_data_with_hook(&i.to_le_bytes(), None, None, true, false, || {})
+                    .await
+                    .unwrap();
             }
         });
 
@@ -3428,6 +3609,7 @@ mod tests {
         }
         sender.await.unwrap();
         server.await.unwrap();
+        assert_eq!(mux.data_frame_paths(), (0, 24), "(inline, queued)");
     }
 
     #[tokio::test]

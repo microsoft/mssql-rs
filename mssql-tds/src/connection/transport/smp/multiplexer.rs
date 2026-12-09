@@ -221,6 +221,12 @@ pub(crate) struct SmpShared {
     /// Commands queued for the driver task that it has not taken yet: frames are
     /// written inline only while there are none, so none waits behind them.
     queued_cmds: AtomicUsize,
+    /// `DATA` frames sent inline and through the driver task's queue, so a test
+    /// can assert which path its sends took.
+    #[cfg(test)]
+    inline_data_frames: AtomicUsize,
+    #[cfg(test)]
+    queued_data_frames: AtomicUsize,
 }
 
 /// Bits of [`SmpShared::stream_state`] counting streaming sessions, more than
@@ -257,6 +263,10 @@ impl SmpShared {
             caught_up: AtomicU64::new(0),
             caught_up_notify: Notify::new(),
             queued_cmds: AtomicUsize::new(0),
+            #[cfg(test)]
+            inline_data_frames: AtomicUsize::new(0),
+            #[cfg(test)]
+            queued_data_frames: AtomicUsize::new(0),
         }
     }
 
@@ -338,6 +348,17 @@ impl SmpShared {
     /// session's own order is kept by its fences ([`write_inline`]).
     pub(crate) fn has_queued_cmds(&self) -> bool {
         self.queued_cmds.load(Ordering::Relaxed) > 0
+    }
+
+    /// Counts a `DATA` frame sent inline or queued for the driver task.
+    #[cfg(test)]
+    fn note_data_frame(&self, inline: bool) {
+        let frames = if inline {
+            &self.inline_data_frames
+        } else {
+            &self.queued_data_frames
+        };
+        frames.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Frames that arrived while a response streamed may still be unread: a
@@ -742,6 +763,17 @@ impl SmpMultiplexer {
         self.growth_pool.grants()
     }
 
+    /// The `DATA` frames sent so far, as `(inline, queued)`. An idle writer takes a
+    /// frame inline ([`write_inline`]), so a test of the driver task's queue
+    /// asserts that its frames took it.
+    #[cfg(test)]
+    pub(crate) fn data_frame_paths(&self) -> (usize, usize) {
+        (
+            self.shared.inline_data_frames.load(Ordering::Relaxed),
+            self.shared.queued_data_frames.load(Ordering::Relaxed),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn growth_pool_available(&self) -> u32 {
         self.growth_pool.available()
@@ -903,6 +935,8 @@ impl SmpSession {
             if inline {
                 match self.mux.write_inline(&self.entry, payload, deadline) {
                     InlineWrite::Written => {
+                        #[cfg(test)]
+                        self.mux.shared.note_data_frame(true);
                         on_enqueued();
                         // As for a queued frame found written, cancellation wins.
                         if await_write && cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
@@ -913,6 +947,8 @@ impl SmpSession {
                         return Ok(());
                     }
                     InlineWrite::HandedOver(done_rx) => {
+                        #[cfg(test)]
+                        self.mux.shared.note_data_frame(true);
                         on_enqueued();
                         if !await_write {
                             return Ok(());
@@ -1075,6 +1111,8 @@ impl SmpSession {
             return Err(self.mux.dead_error());
         }
         drop(core);
+        #[cfg(test)]
+        self.mux.shared.note_data_frame(false);
         on_enqueued();
         Ok(Enqueued::Committed(done_rx))
     }
