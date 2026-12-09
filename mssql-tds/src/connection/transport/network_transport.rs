@@ -6534,18 +6534,26 @@ pub(crate) mod tests {
 
     /// An SMP-backed transport whose peer has already consumed the session's SYN.
     async fn create_smp_network_transport(packet_size: u32) -> (NetworkTransport, DuplexStream) {
-        use crate::connection::transport::smp::{
-            INITIAL_SMP_WINDOW, SMP_HEADER_SIZE, SmpHeader, SmpMultiplexer,
-        };
+        create_smp_network_transport_with_window(
+            packet_size,
+            crate::connection::transport::smp::INITIAL_SMP_WINDOW,
+        )
+        .await
+    }
+
+    /// As [`create_smp_network_transport`], with a session receive window of
+    /// `window` packets.
+    async fn create_smp_network_transport_with_window(
+        packet_size: u32,
+        window: u32,
+    ) -> (NetworkTransport, DuplexStream) {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpHeader, SmpMultiplexer};
         let (client_side, mut server_side) = duplex(MAX_BUFFER_SIZE);
-        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let mux = SmpMultiplexer::start(Box::new(client_side), window);
         let session = mux.open_session().unwrap();
         let mut syn = [0u8; SMP_HEADER_SIZE];
         server_side.read_exact(&mut syn).await.unwrap();
-        assert_eq!(
-            SmpHeader::decode(&syn).unwrap(),
-            SmpHeader::syn(0, INITIAL_SMP_WINDOW)
-        );
+        assert_eq!(SmpHeader::decode(&syn).unwrap(), SmpHeader::syn(0, window));
         let template = SmpTransportTemplate {
             encryption: None,
             packet_size,
@@ -6900,6 +6908,101 @@ pub(crate) mod tests {
                 );
                 transport.tds_read_buffer.reset_to_length(0);
             }
+        }
+    }
+
+    /// The transport skips a burst of empty SMP `DATA` frames a budget per poll
+    /// too (see `SmpSession::poll_recv_data`): the synchronous probe reports "not
+    /// ready" after one budget, and the waiting read wakes itself past each budget
+    /// without another frame arriving, while the first part of a TDS packet split
+    /// around the burst stays parked across the yields.
+    #[tokio::test]
+    async fn a_tds_packet_split_around_a_burst_of_empty_smp_frames_is_read_a_budget_per_poll() {
+        use crate::connection::transport::smp::SmpHeader;
+        use crate::connection::transport::smp::driver::MAX_INLINE_FRAMES;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const EMPTY: usize = 3 * MAX_INLINE_FRAMES;
+        struct CountedWaker(Waker, Arc<AtomicUsize>);
+        impl std::task::Wake for CountedWaker {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.0.wake_by_ref();
+            }
+        }
+        for probe_first in [true, false] {
+            let (mut transport, mut server) =
+                create_smp_network_transport_with_window(512, 32).await;
+            let packet = tabular_packet(b"split around the burst", true);
+            let (head, tail) = packet.split_at(5);
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, head.len(), 1, 4).unwrap(),
+                head,
+            )
+            .await;
+            for seq in 2..2 + EMPTY as u32 {
+                write_smp_frame(&mut server, SmpHeader::data(0, 0, seq, 4).unwrap(), &[]).await;
+            }
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, tail.len(), EMPTY as u32 + 2, 4).unwrap(),
+                tail,
+            )
+            .await;
+            let Some(TransportIo::Smp(smp)) = transport.stream.as_ref() else {
+                panic!("an SMP-backed transport");
+            };
+            let session = Arc::clone(&smp.session);
+            timeout(Duration::from_secs(5), async {
+                while session.recv_queue_len() < EMPTY + 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the driver task queues the frames");
+
+            if probe_first {
+                assert_eq!(transport.try_get_new_tds_packet().unwrap(), None);
+                assert_eq!(
+                    session.recv_queue_len(),
+                    EMPTY + 1 - MAX_INLINE_FRAMES,
+                    "the probe took the head and a budget of empty frames"
+                );
+            }
+            // Counted on the read's own waker: the guard's expiry polls the read
+            // as well, which would hide a missing self-wake.
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let mut polls = 0;
+            let size = {
+                let read = transport.get_new_tds_packet();
+                tokio::pin!(read);
+                timeout(
+                    Duration::from_secs(5),
+                    poll_fn(|cx| {
+                        polls += 1;
+                        let waker = Waker::from(Arc::new(CountedWaker(
+                            cx.waker().clone(),
+                            Arc::clone(&wakes),
+                        )));
+                        read.as_mut().poll(&mut Context::from_waker(&waker))
+                    }),
+                )
+                .await
+                .expect("the read finishes")
+                .unwrap()
+            };
+            assert_eq!(
+                (polls, wakes.load(Ordering::SeqCst)),
+                if probe_first { (2, 1) } else { (3, 2) },
+                "probe first: {probe_first}: polls of the waiting read, and the wakes it gave itself"
+            );
+            assert_eq!(
+                &transport.tds_read_buffer.working_buffer[..size],
+                &packet[..]
+            );
         }
     }
 

@@ -59,8 +59,9 @@ const MAX_COALESCED_BYTES: usize = 64 * 1024;
 /// per frame. A frame larger than this is read whole once its header validates.
 const SMP_READ_CHUNK_SIZE: usize = 64 * 1024;
 
-/// Frames one session reader may dispatch per poll before yielding, bounding how
-/// long it holds the stream for other sessions' frames on its own thread.
+/// Frames a session reader may dispatch from the stream, and empty `DATA`
+/// payloads it may skip in its queue, per poll before it yields: bounds how long
+/// it holds the stream for other sessions' frames, and its own thread.
 pub(crate) const MAX_INLINE_FRAMES: usize = MAX_FRAMES_PER_POLL;
 
 /// The physical stream and its unread bytes, shared by the driver task and the
@@ -1503,7 +1504,7 @@ mod tests {
     use crate::connection::transport::smp::header::{INITIAL_SMP_WINDOW, MAX_SMP_FRAME_LENGTH};
     use crate::connection::transport::smp::multiplexer::{SmpMultiplexer, SmpSession};
     use crate::connection::transport::smp::session::{
-        MAX_LOCAL_INFLIGHT_SENDS_PER_SID, SmpRecvGrowthPool, SmpRecvWindow,
+        MAX_LOCAL_INFLIGHT_SENDS_PER_SID, SmpRecvGrowthPool, SmpRecvWindow, SmpSessionState,
     };
     use crate::core::CancelHandle;
     use crate::error::TimeoutErrorType;
@@ -3433,51 +3434,298 @@ mod tests {
     }
 
     /// Frames that arrived together hand the poll back to writes and the stall
-    /// watchdog after the per-poll budget, as a command backlog does.
+    /// watchdog after the per-poll budget, as a command backlog does, whatever
+    /// they carry: data, nothing (`MC-SMP 2.2.5` allows a `DATA` LENGTH of 16),
+    /// or only credit.
     #[tokio::test]
     async fn arrived_frames_yield_after_the_per_poll_budget() {
         const BACKLOG: usize = 3 * MAX_FRAMES_PER_POLL;
-        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
-        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(SmpShared::new());
-        let mut driver = SmpDriver::new(Box::new(client_io), Arc::clone(&shared), cmd_rx);
-        let entry = Arc::new(SmpSessionEntry::new(
-            0,
-            (BACKLOG as u32).into(),
-            Arc::new(SmpRecvGrowthPool::new(0)),
-        ));
-        shared
-            .sessions
-            .lock()
-            .unwrap()
-            .entries
-            .insert(0, Arc::clone(&entry));
-        for seq in 1..=BACKLOG as u32 {
-            write_smp_frame(
-                &mut server_io,
-                SmpHeader::data(0, 1, seq, INITIAL_SMP_WINDOW).unwrap(),
-                &[seq as u8],
-            )
-            .await;
+        for (kind, payload_len) in [("DATA", 1), ("empty DATA", 0), ("ACK", 0)] {
+            let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let shared = Arc::new(SmpShared::new());
+            let mut driver = SmpDriver::new(Box::new(client_io), Arc::clone(&shared), cmd_rx);
+            let entry = Arc::new(SmpSessionEntry::new(
+                0,
+                (BACKLOG as u32).into(),
+                Arc::new(SmpRecvGrowthPool::new(0)),
+            ));
+            shared
+                .sessions
+                .lock()
+                .unwrap()
+                .entries
+                .insert(0, Arc::clone(&entry));
+            for seq in 1..=BACKLOG as u32 {
+                let header = if kind == "ACK" {
+                    SmpHeader::ack(0, 0, INITIAL_SMP_WINDOW)
+                } else {
+                    SmpHeader::data(0, payload_len, seq, INITIAL_SMP_WINDOW).unwrap()
+                };
+                write_smp_frame(&mut server_io, header, &[seq as u8][..payload_len]).await;
+            }
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let cell = Arc::clone(&driver.cell);
+            let mut io = cell
+                .lock_for_driver()
+                .expect("nobody else holds the stream");
+            assert!(
+                matches!(driver.poll_reads(&mut cx, &mut io), LoopStep::BudgetReached),
+                "{kind}"
+            );
+            let queued = if kind == "ACK" {
+                0
+            } else {
+                MAX_FRAMES_PER_POLL
+            };
+            assert_eq!(
+                entry.core.lock().unwrap().recv_queue.len(),
+                queued,
+                "{kind}"
+            );
+            assert_eq!(
+                io.rx.len(),
+                (BACKLOG - MAX_FRAMES_PER_POLL) * (SMP_HEADER_SIZE + payload_len),
+                "{kind}: the frames past the budget are left unread"
+            );
         }
-        let waker = futures::task::noop_waker();
+    }
+
+    /// Counts the wakes of a future polled by hand.
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl std::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl WakeCount {
+        fn count(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Sends `count` empty `DATA` frames on session 0, from `SEQNUM` `first` on.
+    async fn write_empty_frames(server_io: &mut DuplexStream, first: u32, count: u32) {
+        for seq in first..first + count {
+            write_smp_frame(server_io, SmpHeader::data(0, 0, seq, 4).unwrap(), &[]).await;
+        }
+    }
+
+    /// Waits until the driver task has queued `len` packets for `session`.
+    async fn wait_queued(session: &SmpSession, len: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.recv_queue_len() < len {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the driver task queues the frames");
+    }
+
+    /// A reader skips a queued burst of empty `DATA` frames a budget per poll,
+    /// waking itself to skip more, so a peer sending them cannot hold its thread.
+    /// Each skipped frame still counts as a retrieved packet (`MC-SMP 3.1.4.2`),
+    /// acknowledged a quarter of the window at a time as data is
+    /// (`MC-SMP 3.1.5.2.3`).
+    #[tokio::test]
+    async fn a_burst_of_queued_empty_frames_is_skipped_a_budget_per_poll() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), 64);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        write_empty_frames(&mut server_io, 1, 64).await;
+        wait_queued(&session, 64).await;
+
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
         let mut cx = Context::from_waker(&waker);
-        let cell = Arc::clone(&driver.cell);
-        let mut io = cell
-            .lock_for_driver()
-            .expect("nobody else holds the stream");
-        assert!(matches!(
-            driver.poll_reads(&mut cx, &mut io),
-            LoopStep::BudgetReached
-        ));
+        let mut polls = Vec::new();
+        for _ in 0..8 {
+            assert!(session.poll_recv_data(&mut cx, true).is_pending());
+            polls.push((session.recv_queue_len(), wakes.count()));
+        }
+        // The last poll finds nothing left and waits instead of waking itself.
         assert_eq!(
-            entry.core.lock().unwrap().recv_queue.len(),
-            MAX_FRAMES_PER_POLL
+            polls,
+            [
+                (56, 1),
+                (48, 2),
+                (40, 3),
+                (32, 4),
+                (24, 5),
+                (16, 6),
+                (8, 7),
+                (0, 7)
+            ],
+            "(queued, wakes) after each poll"
         );
+        let mut acked = Vec::new();
+        for _ in 0..4 {
+            let (header, _) = read_smp_frame(&mut server_io).await;
+            assert_eq!(header.flags, SmpFlags::Ack);
+            acked.push(header.wndw);
+        }
+        assert_eq!(acked, [80, 96, 112, 128]);
+
+        write_smp_frame(
+            &mut server_io,
+            SmpHeader::data(0, 4, 65, 4).unwrap(),
+            b"tail",
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while wakes.count() < 8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the waiting reader is woken");
+        match session.poll_recv_data(&mut cx, true) {
+            Poll::Ready(Ok(Some(payload))) => assert_eq!(payload.as_ref(), b"tail"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A payload queued behind a whole budget of empty `DATA` frames is returned
+    /// by the poll that skips them: the budget bounds the frames skipped, not data.
+    #[tokio::test]
+    async fn a_payload_behind_a_budget_of_empty_frames_is_returned_in_the_same_poll() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), 16);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        let budget = MAX_INLINE_FRAMES as u32;
+        write_empty_frames(&mut server_io, 1, budget).await;
+        write_smp_frame(
+            &mut server_io,
+            SmpHeader::data(0, 4, budget + 1, 4).unwrap(),
+            b"data",
+        )
+        .await;
+        wait_queued(&session, MAX_INLINE_FRAMES + 1).await;
+
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        match session.poll_recv_data(&mut cx, true) {
+            Poll::Ready(Ok(Some(payload))) => assert_eq!(payload.as_ref(), b"data"),
+            other => panic!("{other:?}"),
+        }
+        assert!(session.poll_recv_data(&mut cx, true).is_pending());
+        assert_eq!(wakes.count(), 0, "with nothing queued, it waits");
+    }
+
+    /// The session's end queued behind empty `DATA` frames, the peer's `FIN` or
+    /// the transport's failure, is reported only once the reader has skipped
+    /// them, still a budget per poll.
+    #[tokio::test]
+    async fn the_session_end_behind_queued_empty_frames_is_reported_after_them() {
+        for fin in [true, false] {
+            let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+            let mux = SmpMultiplexer::start(Box::new(client_io), 64);
+            let session = mux.open_session().unwrap();
+            let _ = read_smp_frame(&mut server_io).await; // SYN
+            write_empty_frames(&mut server_io, 1, 24).await;
+            if fin {
+                write_smp_frame(&mut server_io, SmpHeader::fin(0, 24, 4), &[]).await;
+            }
+            wait_queued(&session, 24).await;
+            if !fin {
+                drop(server_io);
+            }
+            let entry = mux.shared.get_session(0).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !mux.is_dead()
+                    && entry.core.lock().unwrap().state != SmpSessionState::FinReceived
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the session ends");
+
+            let wakes = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&waker);
+            let mut polls = Vec::new();
+            let ended = loop {
+                match session.poll_recv_data(&mut cx, true) {
+                    Poll::Pending => polls.push((session.recv_queue_len(), wakes.count())),
+                    Poll::Ready(result) => break result,
+                }
+                assert!(polls.len() <= 24, "fin: {fin}: the reader makes progress");
+            };
+            if fin {
+                assert!(matches!(ended, Ok(None)), "{ended:?}");
+            } else {
+                assert!(
+                    matches!(&ended, Err(Error::ConnectionClosed(m))
+                        if m == "Connection closed by server while reading SMP header"),
+                    "{ended:?}"
+                );
+            }
+            assert_eq!(
+                polls,
+                [(16, 1), (8, 2)],
+                "fin: {fin}: (queued, wakes) after each poll"
+            );
+        }
+    }
+
+    /// A reader's budget spans the empty `DATA` payloads it skips in its queue and
+    /// the frames it reads inline while a response streams: with one unit left
+    /// after skipping, it reads one more empty frame inline and yields, the data
+    /// behind it left for its next poll.
+    #[tokio::test]
+    async fn the_budget_spans_queued_empty_frames_and_frames_read_inline() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), 16);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        let queued = MAX_INLINE_FRAMES as u32 - 1;
+        write_empty_frames(&mut server_io, 1, queued).await;
+        wait_queued(&session, queued as usize).await;
+        // While a response streams, the driver task reads only for a waiting reader.
+        session.set_streaming(true);
+        write_empty_frames(&mut server_io, queued + 1, 1).await;
+        write_smp_frame(
+            &mut server_io,
+            SmpHeader::data(0, 4, queued + 2, 4).unwrap(),
+            b"data",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(
-            io.rx.len(),
-            (BACKLOG - MAX_FRAMES_PER_POLL) * (SMP_HEADER_SIZE + 1)
+            session.recv_queue_len(),
+            queued as usize,
+            "left on the stream"
         );
+
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        assert!(session.poll_recv_data(&mut cx, true).is_pending());
+        assert_eq!(
+            (session.recv_queue_len(), wakes.count()),
+            (1, 1),
+            "the empty frame read inline is left queued, and the reader woke itself"
+        );
+        assert!(
+            !mux.shared.has_read_waiters(),
+            "a reader yielding on its budget does not count as waiting"
+        );
+        match session.poll_recv_data(&mut cx, true) {
+            Poll::Ready(Ok(Some(payload))) => assert_eq!(payload.as_ref(), b"data"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Queues one DATA frame for the driver task, without an inline write or a
