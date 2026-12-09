@@ -497,24 +497,14 @@ impl SmpSessionCore {
         header: &SmpHeader,
         payload: RecvPayload<'_>,
     ) -> TdsResult<RecvOutcome> {
-        match self.state {
-            // MC-SMP 3.1.5.1.1 Note: DATA received in FIN_SENT is ignored until peer FIN.
-            SmpSessionState::FinSent => {
-                if !seq_ge(header.wndw, self.high_water_for_send) {
-                    return Err(Error::ProtocolError(format!(
-                        "SMP WNDW regressed in FinSent on session {} ({} < {})",
-                        self.sid, header.wndw, self.high_water_for_send
-                    )));
-                }
-                return Ok(RecvOutcome::default());
-            }
-            SmpSessionState::FinReceived | SmpSessionState::Closed => {
-                return Err(Error::ProtocolError(format!(
-                    "SMP DATA received on session {} in state {:?} (MC-SMP 3.1.5.1.1)",
-                    self.sid, self.state
-                )));
-            }
-            SmpSessionState::Established => {}
+        if matches!(
+            self.state,
+            SmpSessionState::FinReceived | SmpSessionState::Closed
+        ) {
+            return Err(Error::ProtocolError(format!(
+                "SMP DATA received on session {} in state {:?} (MC-SMP 3.1.5.1.1)",
+                self.sid, self.state
+            )));
         }
 
         if !seq_ge(header.wndw, self.high_water_for_send) {
@@ -536,6 +526,15 @@ impl SmpSessionCore {
                 "SMP DATA SEQNUM {} exceeded receive window {} on session {}",
                 header.seqnum, self.high_water_for_recv, self.sid
             )));
+        }
+
+        // MC-SMP 3.1.5.1.1 Note: DATA received in FIN SENT is ignored, though it
+        // still takes its place in the sequence and sets the peer's window
+        // (3.1.5.2.1, 3.1.5.2.2), which the peer's later packets are checked against.
+        if self.state == SmpSessionState::FinSent {
+            self.seq_num_for_recv = header.seqnum;
+            self.high_water_for_send = header.wndw;
+            return Ok(RecvOutcome::default());
         }
 
         let next_buffered = self.recv_buffered_bytes.saturating_add(payload.len());
@@ -601,26 +600,17 @@ impl SmpSessionCore {
         self.recv_arena.capacity() + self.recv_spare_arena.capacity()
     }
 
-    /// Processes an inbound `ACK` packet (`MC-SMP 3.1.5.1.2`).
+    /// Processes an inbound `ACK` packet (`MC-SMP 3.1.5.1` & `3.1.5.1.2`).
     pub(crate) fn on_recv_ack(&mut self, header: &SmpHeader) -> TdsResult<RecvOutcome> {
-        match self.state {
-            SmpSessionState::FinReceived | SmpSessionState::Closed => {
-                return Err(Error::ProtocolError(format!(
-                    "SMP ACK received on session {} in state {:?} (MC-SMP 3.1.5.1.2)",
-                    self.sid, self.state
-                )));
-            }
-            // In FinSent, peer may have sent an ACK after DATA we ignored; only reject WNDW regression.
-            SmpSessionState::FinSent => {
-                if !seq_ge(header.wndw, self.high_water_for_send) {
-                    return Err(Error::ProtocolError(format!(
-                        "SMP ACK WNDW regressed in FinSent on session {} (got {}, current {})",
-                        self.sid, header.wndw, self.high_water_for_send
-                    )));
-                }
-                return Ok(RecvOutcome::default());
-            }
-            SmpSessionState::Established => {}
+        // In FinSent too: the DATA ignored there still advanced `seq_num_for_recv`.
+        if matches!(
+            self.state,
+            SmpSessionState::FinReceived | SmpSessionState::Closed
+        ) {
+            return Err(Error::ProtocolError(format!(
+                "SMP ACK received on session {} in state {:?} (MC-SMP 3.1.5.1.2)",
+                self.sid, self.state
+            )));
         }
 
         if header.seqnum != self.seq_num_for_recv {
@@ -645,12 +635,20 @@ impl SmpSessionCore {
         })
     }
 
-    /// Processes an inbound `FIN` packet (`MC-SMP 3.1.5.1.3`).
+    /// Processes an inbound `FIN` packet (`MC-SMP 3.1.5.1` & `3.1.5.1.3`). Its
+    /// `SEQNUM` may differ from the last `DATA`'s: the sender SHOULD keep it there
+    /// (`MC-SMP 2.2.1`), and a mismatch MAY fail the transport, which this does not.
     pub(crate) fn on_recv_fin(&mut self, header: &SmpHeader) -> TdsResult<RecvOutcome> {
         if !seq_ge(header.wndw, self.high_water_for_send) {
             return Err(Error::ProtocolError(format!(
                 "SMP FIN WNDW regressed on session {} (got {}, current {})",
                 self.sid, header.wndw, self.high_water_for_send
+            )));
+        }
+        if !seq_le(header.seqnum, self.high_water_for_recv) {
+            return Err(Error::ProtocolError(format!(
+                "SMP FIN SEQNUM {} exceeded receive window {} on session {} in state {:?} (MC-SMP 3.1.5.1)",
+                header.seqnum, self.high_water_for_recv, self.sid, self.state
             )));
         }
         match self.state {
@@ -664,7 +662,6 @@ impl SmpSessionCore {
                 })
             }
             // MC-SMP 3.1.5.1.3: in FinSent, peer FIN completes close and recycles SID.
-            // SEQNUM check is optional (MAY) because peer may have sent DATA ignored in FinSent.
             SmpSessionState::FinSent => {
                 self.state = SmpSessionState::Closed;
                 self.recv_queue.clear();
@@ -967,6 +964,22 @@ mod tests {
         assert_eq!(s.stamp_ack_if_needed(), None);
     }
 
+    /// A `FIN`'s `SEQNUM` is checked against the receive window across the wrap
+    /// (`MC-SMP 3.1.5.1`, `3.1.5.2`): the window's last `SEQNUM` and the ones behind
+    /// it are accepted, and the one past it fails.
+    #[test]
+    fn a_fin_is_checked_against_the_receive_window_across_the_wrap() {
+        let mut s = SmpSessionCore::fixed(7, INITIAL_SMP_WINDOW);
+        s.seq_num_for_recv = u32::MAX - 1;
+        s.high_water_for_recv = 2;
+        assert!(matches!(
+            s.on_recv_fin(&SmpHeader::fin(7, 3, 4)),
+            Err(Error::ProtocolError(m))
+                if m == "SMP FIN SEQNUM 3 exceeded receive window 2 on session 7 in state Established (MC-SMP 3.1.5.1)"
+        ));
+        s.on_recv_fin(&SmpHeader::fin(7, u32::MAX, 4)).unwrap();
+        assert_eq!(s.state, SmpSessionState::FinReceived);
+    }
     #[test]
     fn local_send_quota_bounds_large_peer_window() {
         let mut s = SmpSessionCore::fixed(7, INITIAL_SMP_WINDOW);

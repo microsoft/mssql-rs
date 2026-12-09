@@ -682,7 +682,8 @@ fn dispatch_frame(
         "SMP RX"
     );
 
-    // MC-SMP 3.3.3.1: client MUST reject SYN from server.
+    // A SYN on a known session breaks MC-SMP 3.1.5.1's MUST, and a client SHOULD
+    // reject any SYN (3.3.3.1).
     if header.flags == SmpFlags::Syn {
         return Err(Error::ProtocolError(format!(
             "Client received unexpected SMP SYN for session {} (MC-SMP 3.3.3.1)",
@@ -2083,6 +2084,464 @@ mod tests {
         write_smp_frame(&mut server_io, SmpHeader::data(42, 1, 1, 4).unwrap(), b"x").await;
         assert!(matches!(s0.recv_data().await, Err(Error::ProtocolError(_))));
         assert!(mux.is_dead());
+    }
+
+    /// How the client answers a row of
+    /// `server_frames_follow_every_mc_smp_receive_rule`.
+    #[derive(Debug, PartialEq)]
+    enum Verdict {
+        /// The transport fails with this protocol error.
+        Fails(String),
+        /// The stream ends inside a frame, a disconnect rather than a packet
+        /// (`MC-SMP 3.1.7`): the transport fails with this message.
+        Disconnects(String),
+        /// Every frame is accepted.
+        Accepted,
+        /// Anything else, as observed.
+        Unexpected(String),
+    }
+
+    /// The state session 0 is in when a row's frames arrive.
+    #[derive(Clone, Copy)]
+    enum Session0 {
+        Open,
+        /// Its `FIN` was written (`MC-SMP 3.1.4.4`).
+        FinSent,
+    }
+
+    /// `MC-SMP 2.2.1`: a header whose LENGTH is given, built without the client's
+    /// encoder.
+    fn raw_header(flags: u8, sid: u16, length: u32, seq: u32, wndw: u32) -> Vec<u8> {
+        let mut bytes = vec![0x53, flags];
+        bytes.extend_from_slice(&sid.to_le_bytes());
+        bytes.extend_from_slice(&length.to_le_bytes());
+        bytes.extend_from_slice(&seq.to_le_bytes());
+        bytes.extend_from_slice(&wndw.to_le_bytes());
+        bytes
+    }
+
+    fn raw_frame(flags: u8, sid: u16, seq: u32, wndw: u32, payload: &[u8]) -> Vec<u8> {
+        let length = u32::try_from(16 + payload.len()).unwrap();
+        let mut bytes = raw_header(flags, sid, length, seq, wndw);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// MC-SMP's receive rules for a client (2.2.1-2.2.5, 3.1.5.1-3.1.5.2, 3.1.7,
+    /// 3.3.3.1), one row per cell: a packet type against SID, SEQNUM, WNDW, LENGTH,
+    /// FLAGS and the session's state. Session 0 is open with the spec's window of 4
+    /// packets, or in FIN SENT once its `FIN` is written; a server `FIN` among a
+    /// row's frames moves it to FIN RECEIVED, or recycles it from FIN SENT. A
+    /// `DATA` frame on session 1 behind each row's frames shows that all of them
+    /// were accepted.
+    ///
+    /// A MUST, or a packet that section 2 forbids (3.1.7), fails the transport, and
+    /// so does every SHOULD here; the one MAY, a `FIN` `SEQNUM` other than the last
+    /// `DATA`'s, is accepted.
+    #[tokio::test]
+    async fn server_frames_follow_every_mc_smp_receive_rule() {
+        use Session0::{FinSent, Open};
+        use Verdict::{Accepted, Disconnects};
+        const SYN: u8 = 1;
+        const ACK: u8 = 2;
+        const FIN: u8 = 4;
+        const DATA: u8 = 8;
+        let fails = |message: &str| Verdict::Fails(message.to_string());
+        let ack = |seq, wndw| raw_frame(ACK, 0, seq, wndw, &[]);
+        let fin = |seq, wndw| raw_frame(FIN, 0, seq, wndw, &[]);
+        let data = |seq, wndw| raw_frame(DATA, 0, seq, wndw, b"x");
+        let empty_data = |seqs: std::ops::RangeInclusive<u32>| {
+            seqs.map(|seq| raw_frame(DATA, 0, seq, 4, &[]))
+                .collect::<Vec<_>>()
+                .concat()
+        };
+        let mut bad_smid = data(1, 4);
+        bad_smid[0] = 0x52;
+        assert_eq!(MAX_SMP_FRAME_LENGTH, 262_160);
+
+        let rows: Vec<(&str, Session0, Vec<u8>, Verdict)> = vec![
+            // Header.
+            (
+                "2.2.1 MUST: SMID is 0x53",
+                Open,
+                bad_smid,
+                fails("Invalid SMP SMID: expected 0x53, got 0x52"),
+            ),
+            (
+                "2.2.1.1: FLAGS names a packet type",
+                Open,
+                raw_frame(0x00, 0, 0, 4, &[]),
+                fails(
+                    "Invalid SMP control flags: 0x00 (MC-SMP 2.2.1.1 requires exactly one of SYN/ACK/FIN/DATA)",
+                ),
+            ),
+            (
+                "2.2.1.1 MUST NOT: SYN with ACK",
+                Open,
+                raw_frame(0x03, 0, 0, 4, &[]),
+                fails(
+                    "Invalid SMP control flags: 0x03 (MC-SMP 2.2.1.1 requires exactly one of SYN/ACK/FIN/DATA)",
+                ),
+            ),
+            (
+                "2.2.1.1 MUST NOT: ACK with FIN",
+                Open,
+                raw_frame(0x06, 0, 0, 4, &[]),
+                fails(
+                    "Invalid SMP control flags: 0x06 (MC-SMP 2.2.1.1 requires exactly one of SYN/ACK/FIN/DATA)",
+                ),
+            ),
+            (
+                "2.2.1.1 MUST NOT: FIN with DATA",
+                Open,
+                raw_frame(0x0C, 0, 0, 4, &[]),
+                fails(
+                    "Invalid SMP control flags: 0x0c (MC-SMP 2.2.1.1 requires exactly one of SYN/ACK/FIN/DATA)",
+                ),
+            ),
+            (
+                "2.2.1.1: an undefined flag",
+                Open,
+                raw_frame(0x80, 0, 0, 4, &[]),
+                fails(
+                    "Invalid SMP control flags: 0x80 (MC-SMP 2.2.1.1 requires exactly one of SYN/ACK/FIN/DATA)",
+                ),
+            ),
+            (
+                "2.2.2 MUST: SYN LENGTH is 16",
+                Open,
+                raw_header(SYN, 0, 17, 0, 4),
+                fails("Invalid SMP Syn LENGTH: expected 16, got 17"),
+            ),
+            (
+                "2.2.3 MUST: ACK LENGTH is 16",
+                Open,
+                raw_header(ACK, 0, 15, 0, 4),
+                fails("Invalid SMP Ack LENGTH: expected 16, got 15"),
+            ),
+            (
+                "2.2.4 MUST: FIN LENGTH is 16",
+                Open,
+                raw_header(FIN, 0, 32, 0, 4),
+                fails("Invalid SMP Fin LENGTH: expected 16, got 32"),
+            ),
+            (
+                "2.2.5 MUST: DATA LENGTH is at least 16",
+                Open,
+                raw_header(DATA, 0, 15, 1, 4),
+                fails("Invalid SMP DATA LENGTH: 15 < 16"),
+            ),
+            (
+                "Client limit: DATA longer than the largest frame it reads",
+                Open,
+                raw_header(DATA, 0, 262_161, 1, 4),
+                fails("SMP DATA LENGTH 262161 exceeds maximum supported frame size 262160"),
+            ),
+            (
+                "2.2.5: an empty DATA",
+                Open,
+                raw_frame(DATA, 0, 1, 4, &[]),
+                Accepted,
+            ),
+            (
+                "3.1.7: a header cut short by the end of the stream",
+                Open,
+                data(1, 4)[..10].to_vec(),
+                Disconnects("Connection closed by server while reading SMP header".to_string()),
+            ),
+            (
+                "3.1.7: a payload cut short by the end of the stream",
+                Open,
+                raw_frame(DATA, 0, 1, 4, b"abcdef")[..19].to_vec(),
+                Disconnects(
+                    "Connection closed by server while reading SMP DATA payload".to_string(),
+                ),
+            ),
+            // SYN.
+            (
+                "3.1.5.1 MUST: SYN for an established session",
+                Open,
+                raw_frame(SYN, 0, 0, 4, &[]),
+                fails("Client received unexpected SMP SYN for session 0 (MC-SMP 3.3.3.1)"),
+            ),
+            (
+                "3.3.3.1 SHOULD: SYN for a new SID",
+                Open,
+                raw_frame(SYN, 2, 0, 4, &[]),
+                fails("Client received unexpected SMP SYN for session 2 (MC-SMP 3.3.3.1)"),
+            ),
+            // ACK.
+            (
+                "3.1.5.1 MUST: ACK for an unknown SID",
+                Open,
+                raw_frame(ACK, 99, 0, 4, &[]),
+                fails("Received SMP Ack for unknown session 99 (MC-SMP 3.1.5.1)"),
+            ),
+            (
+                "3.1.5.1.2: ACK with the last DATA SEQNUM and a wider WNDW",
+                Open,
+                ack(0, 6),
+                Accepted,
+            ),
+            (
+                "3.1.5.1.2: ACK after DATA carries that DATA's SEQNUM",
+                Open,
+                [data(1, 4), ack(1, 4)].concat(),
+                Accepted,
+            ),
+            (
+                "3.1.5.1.2 MUST: ACK SEQNUM other than the last DATA's",
+                Open,
+                ack(5, 4),
+                fails("SMP ACK SEQNUM mismatch on session 0: expected 0, got 5 (MC-SMP 3.1.5.1.2)"),
+            ),
+            (
+                "3.1.5.1 MUST: ACK WNDW below the window the server granted",
+                Open,
+                ack(0, 3),
+                fails("SMP ACK WNDW regressed on session 0 (got 3, current 4)"),
+            ),
+            (
+                "3.1.5.2.1: an ACK sets the server's window",
+                Open,
+                [ack(0, 6), data(1, 5)].concat(),
+                fails("SMP DATA WNDW regressed on session 0 (got 5, current 6)"),
+            ),
+            (
+                "3.1.5.2.1: DATA sets the server's window",
+                Open,
+                [data(1, 6), ack(1, 5)].concat(),
+                fails("SMP ACK WNDW regressed on session 0 (got 5, current 6)"),
+            ),
+            ("3.1.5.1.2: ACK in FIN SENT", FinSent, ack(0, 6), Accepted),
+            (
+                "3.1.5.2.1: an ACK in FIN SENT sets the server's window",
+                FinSent,
+                [ack(0, 6), data(1, 5)].concat(),
+                fails("SMP DATA WNDW regressed on session 0 (got 5, current 6)"),
+            ),
+            (
+                "3.1.5.2.2: ACK in FIN SENT after DATA the client ignored",
+                FinSent,
+                [data(1, 4), ack(1, 4)].concat(),
+                Accepted,
+            ),
+            (
+                "3.1.5.1.2 MUST: ACK SEQNUM other than the last DATA's in FIN SENT",
+                FinSent,
+                ack(1, 4),
+                fails("SMP ACK SEQNUM mismatch on session 0: expected 0, got 1 (MC-SMP 3.1.5.1.2)"),
+            ),
+            (
+                "3.1.5.2.1: DATA the client ignored still sets the server's window",
+                FinSent,
+                [data(1, 6), ack(1, 5)].concat(),
+                fails("SMP ACK WNDW regressed on session 0 (got 5, current 6)"),
+            ),
+            (
+                "3.1.5.1 MUST: ACK WNDW regressed in FIN SENT",
+                FinSent,
+                ack(0, 3),
+                fails("SMP ACK WNDW regressed on session 0 (got 3, current 4)"),
+            ),
+            (
+                "3.1.5.1.2 SHOULD: ACK in FIN RECEIVED",
+                Open,
+                [fin(0, 4), ack(0, 4)].concat(),
+                fails("SMP ACK received on session 0 in state FinReceived (MC-SMP 3.1.5.1.2)"),
+            ),
+            (
+                "3.1.5.1 MUST: ACK after both sides' FIN",
+                FinSent,
+                [fin(0, 4), ack(0, 4)].concat(),
+                fails("Received SMP Ack for unknown session 0 (MC-SMP 3.1.5.1)"),
+            ),
+            // FIN.
+            (
+                "3.1.5.1 MUST: FIN for an unknown SID",
+                Open,
+                raw_frame(FIN, 99, 0, 4, &[]),
+                fails("Received SMP Fin for unknown session 99 (MC-SMP 3.1.5.1)"),
+            ),
+            (
+                "3.1.5.1.3: FIN moves an established session to FIN RECEIVED",
+                Open,
+                fin(0, 4),
+                Accepted,
+            ),
+            (
+                "2.2.1 SHOULD, 3.1.5.1.3 MAY: FIN SEQNUM other than the last DATA's, at the window's edge",
+                Open,
+                fin(4, 4),
+                Accepted,
+            ),
+            (
+                "3.1.5.1 MUST: FIN SEQNUM beyond the window",
+                Open,
+                fin(5, 4),
+                fails(
+                    "SMP FIN SEQNUM 5 exceeded receive window 4 on session 0 in state Established (MC-SMP 3.1.5.1)",
+                ),
+            ),
+            (
+                "3.1.5.1 MUST: FIN WNDW below the window the server granted",
+                Open,
+                fin(0, 3),
+                fails("SMP FIN WNDW regressed on session 0 (got 3, current 4)"),
+            ),
+            (
+                "3.1.5.1.3 SHOULD: FIN in FIN RECEIVED",
+                Open,
+                [fin(0, 4), fin(0, 4)].concat(),
+                fails(
+                    "Duplicate SMP FIN received on session 0 in state FinReceived (MC-SMP 3.1.5.1.3)",
+                ),
+            ),
+            (
+                "3.1.5.1.3: FIN in FIN SENT closes the session",
+                FinSent,
+                fin(0, 4),
+                Accepted,
+            ),
+            (
+                "3.1.5.2.2: FIN in FIN SENT after DATA the client ignored carries its SEQNUM",
+                FinSent,
+                [data(1, 4), fin(1, 4)].concat(),
+                Accepted,
+            ),
+            (
+                "2.2.1: FIN at the window's edge, after ignored DATA used all of it",
+                FinSent,
+                [empty_data(1..=4), fin(4, 4)].concat(),
+                Accepted,
+            ),
+            (
+                "3.1.5.1 MUST: FIN SEQNUM beyond the window in FIN SENT",
+                FinSent,
+                fin(5, 4),
+                fails(
+                    "SMP FIN SEQNUM 5 exceeded receive window 4 on session 0 in state FinSent (MC-SMP 3.1.5.1)",
+                ),
+            ),
+            (
+                "3.1.5.1 MUST: FIN WNDW regressed in FIN SENT",
+                FinSent,
+                fin(0, 3),
+                fails("SMP FIN WNDW regressed on session 0 (got 3, current 4)"),
+            ),
+            (
+                "3.1.5.1 MUST: FIN after both sides' FIN",
+                FinSent,
+                [fin(0, 4), fin(0, 4)].concat(),
+                fails("Received SMP Fin for unknown session 0 (MC-SMP 3.1.5.1)"),
+            ),
+            // DATA.
+            (
+                "3.1.5.1 MUST: DATA for an unknown SID",
+                Open,
+                raw_frame(DATA, 99, 1, 4, b"x"),
+                fails("Received SMP Data for unknown session 99 (MC-SMP 3.1.5.1)"),
+            ),
+            ("3.1.5.1.1: DATA in sequence", Open, data(1, 4), Accepted),
+            (
+                "3.1.5.1.1 MUST: DATA SEQNUM other than the last plus one",
+                Open,
+                data(2, 4),
+                fails("SMP DATA SEQNUM out of order on session 0: expected 1, got 2"),
+            ),
+            (
+                "3.1.5.1 MUST: DATA WNDW below the window the server granted",
+                Open,
+                data(1, 3),
+                fails("SMP DATA WNDW regressed on session 0 (got 3, current 4)"),
+            ),
+            (
+                "3.1.5.1 MUST: DATA beyond the window the client advertised",
+                Open,
+                empty_data(1..=5),
+                fails("SMP DATA SEQNUM 5 exceeded receive window 4 on session 0"),
+            ),
+            (
+                "3.1.5.1.1: DATA in FIN SENT is ignored",
+                FinSent,
+                data(1, 4),
+                Accepted,
+            ),
+            (
+                "2.2.1 MUST, 3.1.7: DATA out of sequence in FIN SENT",
+                FinSent,
+                data(2, 4),
+                fails("SMP DATA SEQNUM out of order on session 0: expected 1, got 2"),
+            ),
+            (
+                "3.1.5.1 MUST: DATA WNDW regressed in FIN SENT",
+                FinSent,
+                data(1, 3),
+                fails("SMP DATA WNDW regressed on session 0 (got 3, current 4)"),
+            ),
+            (
+                "3.1.5.1 MUST: DATA beyond the window in FIN SENT",
+                FinSent,
+                empty_data(1..=5),
+                fails("SMP DATA SEQNUM 5 exceeded receive window 4 on session 0"),
+            ),
+            (
+                "3.1.5.1.1 SHOULD: DATA in FIN RECEIVED",
+                Open,
+                [fin(0, 4), data(1, 4)].concat(),
+                fails("SMP DATA received on session 0 in state FinReceived (MC-SMP 3.1.5.1.1)"),
+            ),
+            (
+                "3.1.5.1 MUST: DATA after both sides' FIN",
+                FinSent,
+                [fin(0, 4), data(1, 4)].concat(),
+                fails("Received SMP Data for unknown session 0 (MC-SMP 3.1.5.1)"),
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (rule, session0, frames, expected) in rows {
+            let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+            let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+            let s0 = mux.open_session().unwrap();
+            let s1 = mux.open_session().unwrap();
+            for _ in 0..2 {
+                let _ = read_smp_frame(&mut server_io).await; // SYN
+            }
+            if let FinSent = session0 {
+                s0.close().await.unwrap();
+                assert_eq!(
+                    read_smp_frame(&mut server_io).await.0,
+                    SmpHeader::fin(0, 0, 4)
+                );
+            }
+            if let Disconnects(_) = expected {
+                server_io.write_all(&frames).await.unwrap();
+                server_io.shutdown().await.unwrap();
+            } else {
+                // One write, which the client reads none of before it completes.
+                let sentinel = raw_frame(DATA, 1, 1, 4, b"sentinel");
+                server_io
+                    .write_all(&[frames, sentinel].concat())
+                    .await
+                    .unwrap();
+            }
+            let observed = match tokio::time::timeout(Duration::from_secs(5), s1.recv_data()).await
+            {
+                Ok(Ok(Some(payload))) if payload.as_ref() == b"sentinel" && !mux.is_dead() => {
+                    Accepted
+                }
+                Ok(Err(Error::ProtocolError(message))) => Verdict::Fails(message),
+                Ok(Err(Error::ConnectionClosed(message))) => Disconnects(message),
+                other => Verdict::Unexpected(format!("{other:?}")),
+            };
+            if observed != expected {
+                failures.push(format!(
+                    "{rule}\n  expected {expected:?}\n  observed {observed:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[tokio::test]
