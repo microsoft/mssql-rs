@@ -164,7 +164,6 @@ function ConvertTo-AffinityMask {
 }
 
 function Get-RegistryValueState {
-    # Preserve absence separately from an empty value so restoration is exact.
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Name)
 
     if (-not (Test-Path -LiteralPath $Path)) {
@@ -179,7 +178,6 @@ function Get-RegistryValueState {
 }
 
 function Save-DriverRegistration {
-    # Snapshot every registry value the temporary benchmark registration can touch.
     param([Parameter(Mandatory)][string]$Name)
 
     $keyPath = "$script:OdbcInstRoot\$Name"
@@ -187,6 +185,7 @@ function Save-DriverRegistration {
         Name = $Name
         KeyPath = $keyPath
         KeyExisted = Test-Path -LiteralPath $keyPath
+        DriversListKeyExisted = Test-Path -LiteralPath $script:DriversRegKey
         Driver = Get-RegistryValueState -Path $keyPath -Name 'Driver'
         Setup = Get-RegistryValueState -Path $keyPath -Name 'Setup'
         ListEntry = Get-RegistryValueState -Path $script:DriversRegKey -Name $Name
@@ -194,24 +193,25 @@ function Save-DriverRegistration {
 }
 
 function Set-DriverRegistration {
-    # Register candidate and baseline builds under private names without replacing
-    # the machine's Microsoft ODBC registration.
     param(
         [Parameter(Mandatory)][string]$Name,
         [Parameter(Mandatory)][string]$DriverPath
     )
 
     $keyPath = "$script:OdbcInstRoot\$Name"
-    New-Item -Path $keyPath -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $keyPath)) {
+        New-Item -Path $keyPath | Out-Null
+    }
     Set-ItemProperty -LiteralPath $keyPath -Name 'Driver' -Value $DriverPath
     Set-ItemProperty -LiteralPath $keyPath -Name 'Setup' -Value $DriverPath
-    New-Item -Path $script:DriversRegKey -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $script:DriversRegKey)) {
+        New-Item -Path $script:DriversRegKey | Out-Null
+    }
     Set-ItemProperty -LiteralPath $script:DriversRegKey -Name $Name -Value 'Installed'
     Write-Host ">>> Registered '$Name': $DriverPath"
 }
 
 function Restore-RegistryValue {
-    # Restore both the prior value and the prior existence state.
     param(
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][string]$Name,
@@ -220,23 +220,49 @@ function Restore-RegistryValue {
 
     if ($State.Exists) {
         Set-ItemProperty -LiteralPath $Path -Name $Name -Value $State.Value
-    } elseif (Test-Path -LiteralPath $Path) {
-        Remove-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction SilentlyContinue
+    } elseif ((Get-RegistryValueState -Path $Path -Name $Name).Exists) {
+        Remove-ItemProperty -LiteralPath $Path -Name $Name
+    }
+}
+
+function Remove-EmptyRegistryKey {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (Test-Path -LiteralPath $Path) {
+        $key = Get-Item -LiteralPath $Path
+        if ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0) {
+            Remove-Item -LiteralPath $Path -Force
+        }
     }
 }
 
 function Restore-DriverRegistration {
-    # Return shared perf hosts to their pre-run registry state.
     param([Parameter(Mandatory)]$State)
 
-    if ($State.KeyExisted) {
-        Restore-RegistryValue -Path $State.KeyPath -Name 'Driver' -State $State.Driver
-        Restore-RegistryValue -Path $State.KeyPath -Name 'Setup' -State $State.Setup
-    } else {
-        Remove-Item -LiteralPath $State.KeyPath -Recurse -Force -ErrorAction SilentlyContinue
+    Restore-RegistryValue -Path $State.KeyPath -Name 'Driver' -State $State.Driver
+    Restore-RegistryValue -Path $State.KeyPath -Name 'Setup' -State $State.Setup
+    if (-not $State.KeyExisted) {
+        Remove-EmptyRegistryKey -Path $State.KeyPath
     }
     Restore-RegistryValue -Path $script:DriversRegKey -Name $State.Name -State $State.ListEntry
+    if (-not $State.DriversListKeyExisted) {
+        Remove-EmptyRegistryKey -Path $script:DriversRegKey
+    }
     Write-Host ">>> Restored registration for '$($State.Name)'"
+}
+
+function Assert-DriverRegistration {
+    # Validate that the Driver Manager alias resolves to this build, not a stale DLL.
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$DriverPath
+    )
+    $actual = Get-ItemPropertyValue -LiteralPath "$script:OdbcInstRoot\$Name" -Name Driver `
+        -ErrorAction SilentlyContinue
+    if (-not $actual -or -not (Test-Path -LiteralPath $actual -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $actual).Hash -ne (Get-FileHash -LiteralPath $DriverPath).Hash) {
+        throw "The lab alias '$Name' does not resolve to the in-tree build $DriverPath."
+    }
 }
 
 function Find-CMake {
@@ -720,9 +746,11 @@ try {
     $CandidateState = Save-DriverRegistration -Name $CandidateDriverName
     $CandidateRegistrationAttempted = $true
     Set-DriverRegistration -Name $CandidateDriverName -DriverPath $CandidateDriver
+    Assert-DriverRegistration -Name $CandidateDriverName -DriverPath $CandidateDriver
     $BaselineState = Save-DriverRegistration -Name $script:BaselineDriverName
     $BaselineRegistrationAttempted = $true
     Set-DriverRegistration -Name $script:BaselineDriverName -DriverPath $BaselineDriver
+    Assert-DriverRegistration -Name $script:BaselineDriverName -DriverPath $BaselineDriver
 
     $CandidateCommit = (Invoke-Native { git rev-parse HEAD } | Out-String).Trim()
     $RustcVersion = (Invoke-Native { rustc -Vv } | Out-String).TrimEnd()
