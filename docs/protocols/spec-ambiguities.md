@@ -36,7 +36,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
 | `MS-TDS` | `2.2.6.4` | LOGIN7 `PacketSize` with MARS over TLS | An encrypted SQL Server grants 16,384 to larger requests and then resets a MARS connection on its first 16,400-byte SMP frame, so MARS over TLS requests at most 16,368 |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | `NEWVALUE` is 0 bytes and `OLDVALUE` is the 8-byte LE ended transaction descriptor (matching the section table, not the contradictory prose note) |
-| `MS-TDS` | `2.2.7.9` | Environment `ENVCHANGE`s under MARS | Every MARS request copies its whole environment back to the connection when it ends, changed or not, with no `ENVCHANGE` for that overwrite; a batch publishes only the fields it changed, a change whose request overlapped another's leaves the environment uncertain, and only a request admitted alone asks the server; the shared describe cache keeps only answers from a request that overlapped no other |
+| `MS-TDS` | `2.2.7.9` | Environment `ENVCHANGE`s under MARS | Every MARS request copies its whole environment back to the connection when it ends, changed or not, with no `ENVCHANGE` for that overwrite; a batch publishes only the fields it changed, a change whose request overlapped another's leaves the environment uncertain, and only a request admitted alone asks the server; the shared describe cache keeps only answers from a request that overlapped no other, and a cached SET option is final only from such a request |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; MARS starts at ~512 KiB of credit, grows to ~8 MiB and ACKs every half window while a reader keeps up, and keeps 4 packets / ACK every 2 for other peers |
 | `MC-SMP` | `3.1.4.4` | `FIN` on a session whose request is still running | SQL Server kills the server session and fails the connection's next request with Msg 596, so a session whose request may still run is cancelled, withdrawn or read to its end instead, and the connection is retired, never recovered, when that cannot be done |
@@ -380,16 +380,25 @@ transaction the environment stays
 uncertain until a command after it. A per-database answer shared across sessions, the Always
 Encrypted describe cache, is kept only from a request that overlapped no other: a sibling that
 already ended on the server may have switched the database while its response is still unread, which
-nothing the client has read shows.
+nothing the client has read shows. SET options other than `LANGUAGE`, `TEXTSIZE` among them, have no
+`ENVCHANGE` type at all, so a binding that caches one it sent asks `TdsClient::has_run_alone()`: the
+SET is final only if the request that ran it overlapped no other.
 
-**Authoritative source.** Live SQL Server 2025 (`test_mars_live::live_mars_environment_follows_the_request_that_ends_last`);
+**Authoritative source.** Live SQL Server 2025 (`test_mars_live::live_mars_environment_follows_the_request_that_ends_last`),
+which covers `USE` and, of the SET options, only `SET LANGUAGE`;
 SQL Server team, *Introducing Multiple Active Result Sets (MARS) (2)*,
-<https://techcommunity.microsoft.com/blog/sqlserver/introducing-multiple-active-result-sets-mars-2/383111>.
+<https://techcommunity.microsoft.com/blog/sqlserver/introducing-multiple-active-result-sets-mars-2/383111>;
+Microsoft Learn, *Enabling Multiple Active Result Sets*, "SQL Server batch execution environment": the
+environment every batch receives a copy of includes SET options (for example `ANSI_NULLS`,
+`DATE_FORMAT`, `LANGUAGE`, `TEXTSIZE`), and once the batch's execution finishes its settings are copied
+back into the connection's default environment,
+<https://learn.microsoft.com/en-us/sql/connect/ado-net/sql/enable-multiple-active-result-sets>.
 
 **Pinned by.** `mssql-tds/src/connection/mars.rs` (`SharedEnvState`, `RequestInterval`,
 `resync_uncertain_env_if_needed`, `cache_describe`) + `shared_env_state_publishes_only_the_fields_a_batch_changed`,
 `environment_changes_race_requests_whose_intervals_overlap`,
-`describes_are_shared_only_while_the_connection_stays_in_their_database`;
+`describes_are_shared_only_while_the_connection_stays_in_their_database`,
+`a_lease_has_run_alone_until_another_request_overlaps_it`;
 `mssql-tds/src/connection/tds_client/tests/mars_always_encrypted.rs` +
 `a_describe_made_beside_another_request_is_not_shared`; `mssql-tds/tests/test_mars.rs` +
 `mock_mars_change_beside_a_running_request_is_resynced_once_alone`,
