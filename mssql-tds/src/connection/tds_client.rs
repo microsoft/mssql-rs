@@ -1646,7 +1646,12 @@ impl TdsClient {
     /// Whether the request this client serves has run alone so far: no other
     /// request on its MARS connection was running when it was admitted, and none
     /// has been admitted since. A `MarsSessionLease`'s request is the lease, from
-    /// its checkout. Always without MARS. SQL Server copies a request's whole
+    /// its checkout. The primary client's is its latest command, from that
+    /// command's admission, and stays so once the response has ended and the
+    /// session is given back, until the next command is admitted: a check right
+    /// after a SET's response answers for that SET. A transaction request the
+    /// primary sends runs on a session of its own, so it counts as another
+    /// request. Always without MARS. SQL Server copies a request's whole
     /// environment back when it ends, SET options included, with no `ENVCHANGE`
     /// (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.7.9` under MARS), so a
     /// SET option set while another request runs may be undone when that one
