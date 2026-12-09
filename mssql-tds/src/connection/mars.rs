@@ -193,7 +193,7 @@ impl Lifecycle {
     }
 
     /// [`Self::overlapped`], taking the lock.
-    fn overlapped_now(&self, interval: Option<RequestInterval>) -> bool {
+    pub(crate) fn overlapped_now(&self, interval: Option<RequestInterval>) -> bool {
         let _lc = self.lock();
         self.overlapped(interval)
     }
@@ -4499,6 +4499,37 @@ mod tests {
         assert!(next.token.interval().admitted_alone());
         assert!(!raced(Some(next.token.interval())));
         assert!(raced(None));
+    }
+
+    /// A lease has run alone while no other request was running at its checkout
+    /// and none has been admitted since. One checked out beside another has not,
+    /// nor has the one it overlapped, even once the other has ended. A client
+    /// without MARS always has.
+    #[tokio::test]
+    async fn a_lease_has_run_alone_until_another_request_overlaps_it() {
+        let (client_stream, _server_stream) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(mux, test_template(), &ns, RecoveryContext::new());
+        let handle = MarsHandle {
+            mars: Arc::clone(&mars),
+        };
+
+        let first = handle.try_acquire_session_now().unwrap().expect("admitted");
+        assert!(first.has_run_alone());
+        let second = handle.try_acquire_session_now().unwrap().expect("admitted");
+        assert!(
+            !second.has_run_alone(),
+            "the first was running at its checkout"
+        );
+        assert!(!first.has_run_alone(), "the second was admitted after it");
+        drop(second);
+        assert!(!first.has_run_alone());
+        drop(first);
+
+        let next = handle.try_acquire_session_now().unwrap().expect("admitted");
+        assert!(next.has_run_alone());
+        assert!(crate::test_client_support::tds_client_from_tokens(Vec::new()).has_run_alone());
     }
 
     /// Only a lease admitted alone has to resync an uncertain environment, so

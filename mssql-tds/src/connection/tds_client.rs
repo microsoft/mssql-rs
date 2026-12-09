@@ -1643,6 +1643,21 @@ impl TdsClient {
             .is_none_or(|mars| !mars.is_env_state_uncertain())
     }
 
+    /// Whether the request this client serves has run alone so far: no other
+    /// request on its MARS connection was running when it was admitted, and none
+    /// has been admitted since. A `MarsSessionLease`'s request is the lease, from
+    /// its checkout. Always without MARS. SQL Server copies a request's whole
+    /// environment back when it ends, SET options included, with no `ENVCHANGE`
+    /// (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.7.9` under MARS), so a
+    /// SET option set while another request runs may be undone when that one
+    /// ends; checked once the SET's response has ended, `true` means it is final.
+    pub fn has_run_alone(&self) -> bool {
+        match (&self.mars, &self.mars_state) {
+            (Some(mars), Some(state)) => !mars.lifecycle.overlapped_now(state.request_interval),
+            _ => true,
+        }
+    }
+
     pub(crate) fn arm_mars_reset_carrier(
         &mut self,
         mode: ResetConnectionMode,
