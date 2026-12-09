@@ -299,7 +299,9 @@ async fn raw_peer_handles_empty_and_fragmented_smp_data() {
         ..Default::default()
     };
     let (mut client, task) = start_engine(config, registry());
-    // SQL Server accepts SID 5 once SIDs 0-4 are open (spec-ambiguities.md, MC-SMP 3.3.2.2).
+    // SQL Server accepts SID 5 once SIDs 0-4 are open: it takes a SYN only for
+    // the next new SID or a closed lower one (MC-SMP 3.3.2.2 asks only for a
+    // unique SID).
     let mut bytes: Vec<u8> = (0..=5).flat_map(|sid| frame(1, sid, 0, 10, &[])).collect();
     bytes.extend(frame(8, 5, 1, 10, &[]));
     bytes.extend(frame(8, 5, 2, 10, &BATCH_A[..20]));

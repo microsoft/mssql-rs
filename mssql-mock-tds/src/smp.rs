@@ -233,8 +233,10 @@ pub struct SmpConnectionDetails {
     pub fin_sids: Vec<u16>,
     /// SIDs the client sent `FIN` on while a request there was still active: a
     /// partial message, a response being produced, or output not yet sent. SQL
-    /// Server puts the session in the kill state then, and the connection's next
-    /// request fails with Msg 596 (spec-ambiguities.md, MC-SMP 3.1.4.4).
+    /// Server 2025 puts the server session in the kill state then, and the
+    /// connection's next request fails with Msg 596; MC-SMP 3.1.4.4 lets a
+    /// client close a session at any time without saying what happens to its
+    /// running request.
     pub fins_on_active_requests: Vec<u16>,
     /// SIDs opened on this connection, in arrival order.
     pub opened_sids: Vec<u16>,
@@ -260,9 +262,10 @@ pub struct SmpConnectionDetails {
     pub rpc_calls: Vec<(u16, RpcProcCall)>,
     /// Request types (`MS-TDS 2.2.6.9`) of the transaction manager requests that
     /// arrived while a request on another session was still pending (running or
-    /// owing output), in arrival order. SQL Server refuses COMMIT and ROLLBACK
-    /// then with error 3981 (spec-ambiguities.md, MS-TDS 2.2.5.3.2); this records
-    /// every type, including those the mock answers normally.
+    /// owing output), in arrival order. SQL Server 2025 refuses COMMIT and
+    /// ROLLBACK then with error 3981, which the MARS transaction descriptor rules
+    /// (MS-TDS 2.2.5.3.2) leave unstated; this records every type, including
+    /// those the mock answers normally.
     pub tm_requests_beside_pending: Vec<u16>,
 }
 
@@ -695,7 +698,8 @@ where
                                     header.sid
                                 )));
                             }
-                            // spec-ambiguities.md, MC-SMP 3.3.2.2.
+                            // MC-SMP 3.3.2.2 asks only for a unique SID; SQL Server also
+                            // closes the connection on a SYN that skips past the next new SID.
                             let sid = u32::from(header.sid);
                             if sid > next_new_sid {
                                 return Err(ProtocolError::Protocol(format!(
@@ -1298,9 +1302,9 @@ async fn process_session_tds_packets(
                     details.tm_requests_beside_pending.push(request_type);
                 }
                 // While another request of the connection is pending, SQL Server
-                // refuses COMMIT and ROLLBACK with 3981, and a BEGIN outside a
-                // transaction with 3988, beginning nothing (spec-ambiguities.md,
-                // MS-TDS 2.2.5.3.2).
+                // 2025 refuses COMMIT and ROLLBACK with 3981, and a BEGIN outside a
+                // transaction with 3988, beginning nothing; the MARS transaction
+                // descriptor rules (MS-TDS 2.2.5.3.2) do not say.
                 let refusal = match request_type {
                     _ if !requests_pending_elsewhere => None,
                     TM_COMMIT_XACT | TM_ROLLBACK_XACT => Some(TerminalError::new(
