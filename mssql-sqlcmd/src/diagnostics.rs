@@ -19652,6 +19652,17 @@ pub(crate) mod tests {
                 "the LocalDB instance could not be started",
                 "failed",
             ),
+            // The instance name is the user's: the status is the trailing one.
+            (
+                "LocalDBStartInstance failed for instance 'error code: 0x89C50107' with error code: 0x89C5011B",
+                "the LocalDB instance name contains invalid characters or is too long",
+                "LOCALDB_ERROR_INVALID_INSTANCE_NAME",
+            ),
+            (
+                "LocalDBGetInstanceInfo failed for instance 'x with error code: 0x89C50107' with error code: 0x89C5FFFF",
+                "the LocalDB instance's information could not be read",
+                "failed",
+            ),
         ] {
             let report = report_of_failure(Error::Io(std::io::Error::other(raw)));
             let text = report::text(&report);

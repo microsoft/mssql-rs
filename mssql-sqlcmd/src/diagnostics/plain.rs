@@ -159,17 +159,22 @@ const LOCALDB_STATUSES: [LocalDbStatus; 9] = [
 ];
 
 /// The status in [`LOCALDB_STATUSES`] a LocalDB start or query failure's text
-/// carries (`... with error code: 0x89C50107`); other statuses, documented or
-/// not, are not mapped.
+/// carries; other statuses, documented or not, are not mapped. The client
+/// library writes `... for instance '<name>' with error code: 0x{:08X}`, with
+/// the status last, so it is read from the end: the instance name is the
+/// user's and can hold the marker or a hex number itself. The status is
+/// exactly eight hex digits ending the text, or there is none.
 fn localdb_status(text: &str) -> Option<&'static LocalDbStatus> {
     if !(text.starts_with("LocalDBStartInstance failed")
         || text.starts_with("LocalDBGetInstanceInfo failed"))
     {
         return None;
     }
-    let digits = text.split_once("error code: 0x")?.1;
-    let hex: String = digits.chars().take_while(char::is_ascii_hexdigit).collect();
-    let code = u32::from_str_radix(&hex, 16).ok()?;
+    let digits = text.rsplit_once(" with error code: 0x")?.1;
+    if digits.len() != 8 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let code = u32::from_str_radix(digits, 16).ok()?;
     LOCALDB_STATUSES.iter().find(|status| status.code == code)
 }
 
@@ -800,6 +805,71 @@ mod tests {
             kind.is_literal() && !carries_internals(&kind.render("en-US")),
             "{kind}"
         );
+    }
+
+    /// The instance name is the user's: whatever it holds, the status is the
+    /// one that ends the text, and a text without one has none.
+    #[test]
+    fn a_localdb_status_is_read_from_the_end_of_the_text() {
+        let unknown = "the LocalDB instance does not exist; check the instance name";
+        let invalid = "the LocalDB instance name contains invalid characters or is too long";
+        let not_installed = "LocalDB is not installed on this computer";
+        for function in ["LocalDBStartInstance", "LocalDBGetInstanceInfo"] {
+            let generic = if function == "LocalDBStartInstance" {
+                "the LocalDB instance could not be started"
+            } else {
+                "the LocalDB instance's information could not be read"
+            };
+            for (name, status, sentence, code) in [
+                // The name holds the marker and another mapped status.
+                (
+                    "error code: 0x89C50107",
+                    "89C5011B",
+                    invalid,
+                    Some("LOCALDB_ERROR_INVALID_INSTANCE_NAME"),
+                ),
+                // The name holds the whole suffix, with a mapped status.
+                (
+                    "x with error code: 0x89C50107",
+                    "89C50116",
+                    not_installed,
+                    Some("LOCALDB_ERROR_NOT_INSTALLED"),
+                ),
+                // The trailing status is not mapped: the name's is not used.
+                ("x with error code: 0x89C50107", "89C5FFFF", generic, None),
+                // The name is only a hex number, the status a mapped one.
+                (
+                    "0x89C50107",
+                    "89C50116",
+                    not_installed,
+                    Some("LOCALDB_ERROR_NOT_INSTALLED"),
+                ),
+                // The trailing status is the mapped one.
+                (
+                    "typo",
+                    "89C50107",
+                    unknown,
+                    Some("LOCALDB_ERROR_UNKNOWN_INSTANCE"),
+                ),
+            ] {
+                let raw =
+                    format!("{function} failed for instance '{name}' with error code: 0x{status}");
+                let text = os_words(&raw);
+                assert_eq!(text.render("en-US"), sentence, "{raw}");
+                assert_eq!(localdb_status_name(&raw), code, "{raw}");
+                assert!(leaks(&text.render("en-US")).is_empty(), "{raw}");
+            }
+            // No trailing status (or not eight digits): none is read.
+            for raw in [
+                format!("{function} failed for instance 'a with error code: 0x89C50107'"),
+                format!("{function} failed for instance 'a' with error code: 0x89C501"),
+                format!("{function} failed for instance 'a' with error code: 0x89C50107 more"),
+                format!("{function} failed for instance 'a' with error code: 0x"),
+            ] {
+                assert_eq!(localdb_status_name(&raw), None, "{raw}");
+                assert_eq!(os_words(&raw).render("en-US"), generic, "{raw}");
+            }
+        }
     }
 
     #[test]
