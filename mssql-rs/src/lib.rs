@@ -104,7 +104,7 @@ pub use batch::{BatchItem, BatchStream};
 pub use bulk::{
     BulkInsert, BulkLoadRequest, BulkLoadRow, ColumnMapping, ColumnMappingSource, IntoRow, TokenRow,
 };
-pub use client::Client;
+pub use client::{Client, Request};
 pub use column::{Collation, Column, ColumnType, MultiPartName};
 pub use compat::{
     ColumnData, FromSqlOwned, IntoSql, Query, QueryItem, QueryStream, ResultMetadata,
@@ -132,3 +132,5 @@ pub use mssql_tds::datatypes::column_values::ColumnValues;
 /// Decimal/Numeric value representation from mssql-tds.
 /// Returned inside `ColumnValues::Decimal` and `ColumnValues::Numeric`.
 pub use mssql_tds::datatypes::decoder::DecimalParts;
+/// Transaction isolation levels for shared MARS transactions.
+pub use mssql_tds::message::transaction_management::TransactionIsolationLevel;

@@ -361,6 +361,7 @@ pub struct Config {
     client_name: Option<String>,
     send_string_parameters_as_unicode: bool,
     multi_subnet_failover: bool,
+    mars: bool,
     transport: Transport,
     connect_timeout: u32,
     login_timeout: u32,
@@ -389,6 +390,7 @@ impl Config {
             client_name: None,
             send_string_parameters_as_unicode: true,
             multi_subnet_failover: false,
+            mars: false,
             transport: Transport::Tcp,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT_SECS,
             login_timeout: DEFAULT_CONNECT_TIMEOUT_SECS,
@@ -599,6 +601,23 @@ impl Config {
         self.multi_subnet_failover
     }
 
+    /// Enable or disable Multiple Active Result Sets (MARS) over `[MC-SMP]`.
+    ///
+    /// When enabled, [`Client::request`](crate::Client::request) creates
+    /// concurrent request handles borrowing `&Client` so multiple result sets
+    /// and commands can interleave on one physical connection.
+    ///
+    /// Defaults to `false`. Requires SQL Server 2005+ (TDS 7.2+).
+    pub fn mars(&mut self, enabled: bool) -> &mut Self {
+        self.mars = enabled;
+        self
+    }
+
+    /// Returns whether MARS is enabled on this config.
+    pub fn is_mars_enabled(&self) -> bool {
+        self.mars
+    }
+
     /// Use the Named Pipes transport instead of TCP.
     ///
     /// Pass `Some("\\\\.\\pipe\\sql\\query")` to force a specific pipe path,
@@ -801,6 +820,7 @@ impl Config {
         };
 
         ctx.multi_subnet_failover = Some(self.multi_subnet_failover);
+        ctx.mars_enabled = self.mars;
 
         // UserAgent feature extension (TDS 0x10)
         ctx.user_agent.set_library_name(DRIVER_NAME.to_string());

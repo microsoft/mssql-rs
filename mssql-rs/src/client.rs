@@ -9,8 +9,10 @@
 //! [`query`](Client::query) with positional parameters, and
 //! [`execute`](Client::execute) for DML.
 
-use mssql_tds::connection::tds_client::{ResultSet, StatementResult, TdsClient};
+use mssql_tds::connection::tds_client::{ResultSet, StatementResult, TdsClient, TdsRequest};
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use futures_core::Stream;
@@ -122,6 +124,77 @@ impl Client {
         })
     }
 
+    /// Return whether MARS (`[MC-SMP]`) is enabled on this connection.
+    pub fn is_mars_enabled(&self) -> bool {
+        self.inner.is_mars_enabled()
+    }
+
+    /// Create a concurrent MARS [`Request`] handle borrowing `&self`.
+    ///
+    /// Multiple [`Request`] handles can execute queries and stream rows
+    /// concurrently on the same MARS-enabled [`Client`]. Each handle is
+    /// lifetime-bound to `&self` so it cannot outlive the client or a pool
+    /// checkout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Tds`] if MARS is not enabled on this connection or if
+    /// the connection is closed/dead.
+    pub fn request(&self) -> Result<Request<'_>> {
+        self.ensure_usable()?;
+        let inner = self.inner.create_request().map_err(Error::Tds)?;
+        Ok(Request {
+            state: RequestState {
+                inner,
+                interrupted: false,
+            },
+            send_string_parameters_as_unicode: self.send_string_parameters_as_unicode,
+            _client: PhantomData,
+        })
+    }
+
+    /// Begin a shared connection-scoped transaction on a MARS connection via `&self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Tds`] if MARS is not enabled or the transaction request fails.
+    pub async fn begin_transaction_shared(
+        &self,
+        isolation_level: TransactionIsolationLevel,
+    ) -> Result<()> {
+        self.ensure_usable()?;
+        Box::pin(
+            self.inner
+                .begin_transaction_shared(isolation_level, None, ()),
+        )
+        .await
+        .map_err(Error::Tds)
+    }
+
+    /// Commit the shared connection-scoped transaction on a MARS connection via `&self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Tds`] if MARS is not enabled or the commit fails.
+    pub async fn commit_transaction_shared(&self) -> Result<()> {
+        self.ensure_usable()?;
+        Box::pin(self.inner.commit_transaction_shared(None, ()))
+            .await
+            .map_err(Error::Tds)
+    }
+
+    /// Roll back the shared connection-scoped transaction on a MARS connection via `&self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Tds`] if MARS is not enabled or the rollback fails.
+    pub async fn rollback_transaction_shared(&self) -> Result<()> {
+        self.ensure_usable()?;
+        Box::pin(self.inner.rollback_transaction_shared(None, ()))
+            .await
+            .map_err(Error::Tds)
+    }
+
     /// Return whether the driver has observed the connection to be dead.
     ///
     /// This performs no I/O. A `false` result does not prove that an idle
@@ -139,6 +212,9 @@ impl Client {
     /// The reset rolls back open transactions and clears temporary tables and
     /// session settings; the driver verifies the server's acknowledgement.
     /// Isolation is set explicitly because SQL Server reset does not restore it.
+    ///
+    /// On a MARS connection the reset first waits for the sessions of dropped
+    /// [`Request`]s to settle; each settles within the driver's own bound.
     ///
     /// Prepared statements created before this call become invalid and must be
     /// prepared again. The carrying batch produces no rows and replaces a
@@ -158,7 +234,12 @@ impl Client {
             complete: false,
         };
         reset.inner.close_query().await?;
-        reset.inner.prepare_reset_connection(false);
+        if reset.inner.is_mars_enabled() {
+            reset.inner.wait_for_mars_idle(None, None).await?;
+            reset.inner.try_prepare_reset_connection(false)?;
+        } else {
+            reset.inner.prepare_reset_connection(false);
+        }
         reset
             .inner
             .execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED".into(), ())
@@ -174,15 +255,22 @@ impl Client {
     /// SQL or consuming outstanding results. Success means the driver has not
     /// observed a failure, not that the server is currently responsive: a
     /// connection that silently failed while idle may fail on its next operation.
-    /// The async signature is retained for compatibility.
+    ///
+    /// For MARS connections, this also waits for the sessions of dropped
+    /// [`Request`]s to settle, verifies no active requests or cleanup tasks
+    /// remain, and revokes any idle stale handles before pool reuse.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Tds`] containing
     /// [`ConnectionClosed`](mssql_tds::error::Error::ConnectionClosed) if the
-    /// driver has marked the connection dead.
+    /// driver has marked the connection dead, or [`UsageError`](mssql_tds::error::Error::UsageError)
+    /// if a MARS connection still has active requests, including an unfinished
+    /// stream on this client.
     pub async fn ping(&mut self) -> Result<()> {
-        self.ensure_usable()
+        self.ensure_usable()?;
+        self.inner.wait_for_mars_idle(None, None).await?;
+        self.inner.try_revoke_if_idle().map_err(Error::Tds)
     }
 
     pub(crate) fn ensure_usable(&self) -> Result<()> {
@@ -752,6 +840,294 @@ impl Client {
             result = inner.advance().await.map_err(Error::Tds)?;
         }
         Ok(ExecuteResult { counts })
+    }
+}
+
+/// A concurrent MARS request handle bound to a [`Client`] by lifetime `'a`.
+///
+/// Created by [`Client::request`]. Multiple `Request<'a>` handles can execute
+/// queries and stream rows concurrently over the same underlying MARS-enabled
+/// physical connection.
+///
+/// # Cancellation safety
+///
+/// Dropping an operation of this request while its I/O is pending leaves the
+/// request's session mid-response, so later operations on the same `Request`
+/// fail without I/O; drop it and create a new one. Dropping the `Request` hands
+/// its session to the driver's cleanup. When the cleanup settles the session,
+/// the [`Client`] and sibling requests stay usable. When it cannot (an
+/// `ATTENTION` the server does not acknowledge within its bound, or a failed
+/// read or write), it retires the physical connection instead: the [`Client`]
+/// and every sibling request then report it dead through
+/// [`is_connection_dead`](Self::is_connection_dead) and must be discarded. As
+/// on [`Client`], streams may be dropped between yielded rows.
+pub struct Request<'a> {
+    state: RequestState,
+    send_string_parameters_as_unicode: bool,
+    _client: PhantomData<&'a Client>,
+}
+
+/// Health of one [`Request`]: an interrupted operation poisons the request,
+/// not the shared connection.
+struct RequestState {
+    inner: TdsRequest,
+    interrupted: bool,
+}
+
+impl crate::operation::ConnectionHealth for RequestState {
+    fn is_dead(&self) -> bool {
+        self.interrupted || self.inner.is_connection_dead()
+    }
+
+    fn mark_dead(&mut self) {
+        self.interrupted = true;
+    }
+}
+
+impl RequestState {
+    fn operation(&mut self) -> Result<Operation<'_, Self>> {
+        if self.interrupted {
+            return Err(Error::Tds(mssql_tds::error::Error::UsageError(
+                "an earlier operation on this MARS request was interrupted mid-I/O; \
+                 drop the request and create a new one"
+                    .into(),
+            )));
+        }
+        Operation::new(self)
+    }
+}
+
+impl Request<'_> {
+    /// Execute a raw SQL batch without parameters and collect all result sets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Tds`] on SQL errors or connection issues.
+    pub async fn simple_query(&mut self, sql: impl Into<String>) -> Result<QueryResult> {
+        let sql = sql.into();
+        let mut operation = self.state.operation()?;
+        let result = async {
+            Box::pin(operation.inner.close_query())
+                .await
+                .map_err(Error::Tds)?;
+            let _ = Box::pin(operation.inner.execute(sql, ()))
+                .await
+                .map_err(Error::Tds)?;
+            Self::collect_request_results(&mut operation.inner).await
+        }
+        .await;
+        operation.complete(result)
+    }
+
+    /// Execute a parameterized query with positional `@P1, @P2, ...` parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Conversion`] for invalid parameters and [`Error::Tds`]
+    /// on SQL or connection errors.
+    pub async fn query(
+        &mut self,
+        sql: impl Into<String>,
+        params: &[&dyn ToSql],
+    ) -> Result<QueryResult> {
+        let sql = sql.into();
+        if params.is_empty() {
+            return self.simple_query(sql).await;
+        }
+        let rpc_params =
+            build_params_with_string_encoding(params, self.send_string_parameters_as_unicode)?;
+        let mut operation = self.state.operation()?;
+        let result = async {
+            Box::pin(operation.inner.close_query())
+                .await
+                .map_err(Error::Tds)?;
+            let _ = Box::pin(operation.inner.execute_sp_executesql(sql, rpc_params, ()))
+                .await
+                .map_err(Error::Tds)?;
+            Self::collect_request_results(&mut operation.inner).await
+        }
+        .await;
+        operation.complete(result)
+    }
+
+    /// Execute a DML statement and return affected row counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Conversion`] for invalid parameters and [`Error::Tds`]
+    /// on SQL or connection errors.
+    pub async fn execute(
+        &mut self,
+        sql: impl Into<String>,
+        params: &[&dyn ToSql],
+    ) -> Result<ExecuteResult> {
+        let sql = sql.into();
+        let rpc_params = if params.is_empty() {
+            None
+        } else {
+            Some(build_params_with_string_encoding(
+                params,
+                self.send_string_parameters_as_unicode,
+            )?)
+        };
+        let mut operation = self.state.operation()?;
+        let result = async {
+            let inner = &mut operation.inner;
+            Box::pin(inner.close_query()).await.map_err(Error::Tds)?;
+            let mut result = match rpc_params {
+                None => Box::pin(inner.execute(sql, ())).await.map_err(Error::Tds)?,
+                Some(p) => Box::pin(inner.execute_sp_executesql(sql, p, ()))
+                    .await
+                    .map_err(Error::Tds)?,
+            };
+            let mut counts = Vec::new();
+            loop {
+                match result {
+                    StatementResult::Rows => {
+                        let mut count = 0;
+                        while inner.next_row().await.map_err(Error::Tds)?.is_some() {
+                            count += 1;
+                        }
+                        counts.push(count);
+                    }
+                    StatementResult::NoRows { rows_affected } => {
+                        if let Some(count) = rows_affected {
+                            counts.push(count);
+                        }
+                    }
+                    StatementResult::End => break,
+                }
+                result = Box::pin(inner.advance()).await.map_err(Error::Tds)?;
+            }
+            Ok(ExecuteResult { counts })
+        }
+        .await;
+        operation.complete(result)
+    }
+
+    /// Execute a parameterized query and stream rows incrementally from the wire.
+    pub fn query_streamed<'b>(
+        &'b mut self,
+        sql: impl Into<String>,
+        params: &[&dyn ToSql],
+    ) -> std::pin::Pin<Box<dyn Stream<Item = Result<crate::row::Row>> + Send + 'b>> {
+        let sql = sql.into();
+        let rpc_params = if params.is_empty() {
+            Ok(None)
+        } else {
+            build_params_with_string_encoding(params, self.send_string_parameters_as_unicode)
+                .map(Some)
+        };
+        let state = &mut self.state;
+        Box::pin(async_stream::try_stream! {
+            let rpc_params = rpc_params?;
+            let mut operation = state.operation()?;
+            let result: Result<()> = async {
+                Box::pin(operation.inner.close_query()).await.map_err(Error::Tds)?;
+                let _ = match rpc_params {
+                    None => Box::pin(operation.inner.execute(sql, ())).await.map_err(Error::Tds)?,
+                    Some(p) => Box::pin(operation.inner.execute_sp_executesql(sql, p, ()))
+                        .await
+                        .map_err(Error::Tds)?,
+                };
+                Ok(())
+            }.await;
+            operation.complete(result)?;
+
+            let mut result_index = 0;
+            while state.inner.on_rows() || Self::advance_to_rows(state).await? {
+                let schema = crate::row::RowSchema::from_metadata(state.inner.get_metadata());
+                let mut writer =
+                    crate::row::DriverRowWriter::with_result_index(schema, result_index);
+                while {
+                    let mut operation = state.operation()?;
+                    let result = operation.inner.next_row_into(&mut writer)
+                        .await
+                        .map_err(Error::Tds);
+                    operation.complete(result)?
+                } {
+                    yield writer.take_row();
+                }
+                result_index += 1;
+                if !Self::advance_to_rows(state).await? {
+                    break;
+                }
+            }
+            let mut operation = state.operation()?;
+            let result = Box::pin(operation.inner.close_query()).await.map_err(Error::Tds);
+            operation.complete(result)?;
+        })
+    }
+
+    /// Raw-batch streaming counterpart of [`query_streamed`](Self::query_streamed).
+    pub fn simple_query_streamed<'b>(
+        &'b mut self,
+        sql: impl Into<String>,
+    ) -> std::pin::Pin<Box<dyn Stream<Item = Result<crate::row::Row>> + Send + 'b>> {
+        self.query_streamed(sql, &[])
+    }
+
+    /// Drain any remaining unread results and return this request's SMP session
+    /// to the connection's session cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Tds`] if draining unread results fails.
+    pub async fn close(&mut self) -> Result<()> {
+        let mut operation = self.state.operation()?;
+        let result = Box::pin(operation.inner.close_query())
+            .await
+            .map_err(Error::Tds);
+        operation.complete(result)
+    }
+
+    /// Returns `true` if the shared MARS connection currently has an active transaction.
+    pub fn has_active_transaction(&self) -> bool {
+        self.state.inner.has_active_transaction()
+    }
+
+    /// Returns `true` if the underlying physical MARS connection is known dead.
+    pub fn is_connection_dead(&self) -> bool {
+        self.state.inner.is_connection_dead()
+    }
+
+    async fn advance_to_rows(state: &mut RequestState) -> Result<bool> {
+        let mut operation = state.operation()?;
+        let result = Box::pin(operation.inner.advance_to_rows())
+            .await
+            .map_err(Error::Tds);
+        operation.complete(result)
+    }
+
+    async fn collect_request_results(inner: &mut TdsRequest) -> Result<QueryResult> {
+        let mut result_sets: Vec<Vec<crate::row::Row>> = Vec::new();
+        let mut result_index = 0;
+
+        while inner.on_rows()
+            || Box::pin(inner.advance_to_rows())
+                .await
+                .map_err(Error::Tds)?
+        {
+            let schema = crate::row::RowSchema::from_metadata(inner.get_metadata());
+            let mut writer = crate::row::DriverRowWriter::with_result_index(schema, result_index);
+            let mut rows: Vec<crate::row::Row> = Vec::new();
+
+            while inner.next_row_into(&mut writer).await.map_err(Error::Tds)? {
+                rows.push(writer.take_row());
+            }
+
+            result_sets.push(rows);
+            result_index += 1;
+
+            if !Box::pin(inner.advance_to_rows())
+                .await
+                .map_err(Error::Tds)?
+            {
+                break;
+            }
+        }
+        Box::pin(inner.close_query()).await.map_err(Error::Tds)?;
+        Ok(QueryResult { result_sets })
     }
 }
 
