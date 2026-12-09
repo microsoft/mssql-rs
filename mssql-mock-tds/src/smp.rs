@@ -174,7 +174,8 @@ pub struct SmpMockConfig {
     pub login_ack_tds_version: u32,
     /// When true, suppress `ENVCHANGE` type 18 on `RESETCONNECTION` to test fail-closed verification.
     pub omit_reset_connection_ack: bool,
-    /// Optional outbound chunk size for splitting TDS responses across multiple SMP DATA frames.
+    /// Optional outbound chunk size for splitting TDS responses, as the other
+    /// output options shape them, across multiple SMP DATA frames.
     pub split_smp_data_chunk_size: Option<usize>,
     /// When true, emit a 0-byte SMP DATA frame (`LENGTH = 16`) before each response.
     pub emit_zero_byte_data_before_response: bool,
@@ -306,8 +307,9 @@ struct ServerSmpSession {
     in_flight: Option<InFlight>,
     /// The server sent `FIN`: the session is in FIN SENT (`MC-SMP 3.1.1.2`).
     fin_sent: bool,
-    /// A response's last packet held until the instant, per `empty_eom_delay`.
-    held_eom: Option<(Bytes, tokio::time::Instant)>,
+    /// A response's last packet, as the frames it goes out in, held until the
+    /// instant, per `empty_eom_delay`.
+    held_eom: Option<(Vec<Bytes>, tokio::time::Instant)>,
     /// The connection closes once this session's output is sent.
     closes_connection: bool,
 }
@@ -406,7 +408,7 @@ impl ServerSmpSession {
         if self.held_eom.as_ref().is_some_and(|&(_, at)| at <= now)
             && let Some((eom, _)) = self.held_eom.take()
         {
-            self.pending_sends.push_back(eom);
+            self.pending_sends.extend(eom);
         }
     }
 
@@ -415,13 +417,10 @@ impl ServerSmpSession {
         if config.emit_zero_byte_data_before_response {
             self.pending_sends.push_back(Bytes::new());
         }
-        if let Some(chunk_size) = config.split_smp_data_chunk_size.filter(|&c| c > 0) {
-            for chunk in response.chunks(chunk_size) {
-                self.pending_sends.push_back(Bytes::copy_from_slice(chunk));
-            }
-            return;
-        }
-        // Default: wrap each TDS packet into one SMP DATA frame (matching SQL Server SMUX).
+        // Each TDS packet, with `empty_eom_after_response` moving EOM onto a
+        // payload-free packet of its own.
+        let mut packets = Vec::new();
+        let mut held = None;
         let mut pos = 0usize;
         while pos + PACKET_HEADER_SIZE <= response.len() {
             let pkt_len = u16::from_be_bytes([response[pos + 2], response[pos + 3]]) as usize;
@@ -433,7 +432,7 @@ impl ServerSmpSession {
             if ends_message && config.empty_eom_after_response {
                 packet[1] &= !0x01;
                 let next_id = packet[6].wrapping_add(1);
-                self.pending_sends.push_back(packet.freeze());
+                packets.push(packet.freeze());
                 let eom = Bytes::copy_from_slice(&[
                     PacketType::TabularResult as u8,
                     0x01,
@@ -445,19 +444,34 @@ impl ServerSmpSession {
                     0x00,
                 ]);
                 match config.empty_eom_delay {
-                    Some(delay) => {
-                        self.held_eom = Some((eom, tokio::time::Instant::now() + delay));
-                    }
-                    None => self.pending_sends.push_back(eom),
+                    Some(delay) => held = Some((eom, delay)),
+                    None => packets.push(eom),
                 }
             } else {
-                self.pending_sends.push_back(packet.freeze());
+                packets.push(packet.freeze());
             }
             pos += pkt_len;
         }
         if pos < response.len() {
-            self.pending_sends
-                .push_back(Bytes::copy_from_slice(&response[pos..]));
+            packets.push(Bytes::copy_from_slice(&response[pos..]));
+        }
+
+        // The split, when configured, chunks what is sent now and the held EOM
+        // alike; otherwise each TDS packet gets one SMP DATA frame, as SQL
+        // Server's SMUX sends them.
+        let chunk_size = config.split_smp_data_chunk_size.filter(|&c| c > 0);
+        let frames = |bytes: &[u8]| -> Vec<Bytes> {
+            bytes
+                .chunks(chunk_size.unwrap_or(bytes.len().max(1)))
+                .map(Bytes::copy_from_slice)
+                .collect()
+        };
+        match chunk_size {
+            Some(_) => self.pending_sends.extend(frames(&packets.concat())),
+            None => self.pending_sends.extend(packets),
+        }
+        if let Some((eom, delay)) = held {
+            self.held_eom = Some((frames(&eom), tokio::time::Instant::now() + delay));
         }
     }
 }
@@ -2408,5 +2422,85 @@ mod tests {
             }
         }
         assert!(outlived.is_empty(), "delay tasks outlived: {outlived:?}");
+    }
+
+    /// The output knobs keep their contracts in combination. Splitting chunks
+    /// the stream, and without it each DATA frame carries one TDS packet.
+    /// `empty_eom_after_response` ends the message with a payload-free packet,
+    /// and `empty_eom_delay` holds that packet back.
+    #[tokio::test]
+    async fn output_knobs_keep_their_contracts_in_combination() {
+        let delay = Duration::from_millis(200);
+        for split in [None, Some(5)] {
+            for (empty_eom, held) in [(false, false), (true, false), (true, true)] {
+                let case = format!("split {split:?}, empty EOM {empty_eom}, held {held}");
+                let config = SmpMockConfig {
+                    split_smp_data_chunk_size: split,
+                    empty_eom_after_response: empty_eom,
+                    empty_eom_delay: held.then_some(delay),
+                    ..Default::default()
+                };
+                let (mut client_io, _server_task) = spawn_mock(config);
+                write_frame(&mut client_io, SmpHeader::syn(0, 64), &[]).await;
+                let batch = build_sql_batch_packet("SELECT 1");
+                let sent = tokio::time::Instant::now();
+                write_frame(
+                    &mut client_io,
+                    SmpHeader::data(0, batch.len(), 1, 64),
+                    &batch,
+                )
+                .await;
+
+                let mut wire = Vec::new();
+                let ends_message = |wire: &[u8]| {
+                    let mut rest = wire;
+                    while rest.len() >= PACKET_HEADER_SIZE {
+                        let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+                        if rest.len() < length {
+                            return false;
+                        }
+                        if rest[1] & 0x01 != 0 {
+                            return true;
+                        }
+                        rest = &rest[length..];
+                    }
+                    false
+                };
+                while !ends_message(&wire) {
+                    let (hdr, body) = read_frame_within(&mut client_io).await;
+                    if hdr.sid != 0 || hdr.flags != SmpFlags::Data {
+                        continue;
+                    }
+                    match split {
+                        Some(size) => assert!(body.len() <= size, "{case}: {} bytes", body.len()),
+                        None => assert_eq!(
+                            usize::from(u16::from_be_bytes([body[2], body[3]])),
+                            body.len(),
+                            "{case}: one TDS packet per frame"
+                        ),
+                    }
+                    wire.extend_from_slice(&body);
+                }
+                let waited = sent.elapsed();
+
+                message_payload(&wire);
+                let last_packet_length = {
+                    let mut rest = &wire[..];
+                    loop {
+                        let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+                        if length == rest.len() {
+                            break length;
+                        }
+                        rest = &rest[length..];
+                    }
+                };
+                assert_eq!(
+                    last_packet_length == PACKET_HEADER_SIZE,
+                    empty_eom,
+                    "{case}: a payload-free EOM packet ends the message"
+                );
+                assert!(!held || waited >= delay, "{case}: EOM after {waited:?}");
+            }
+        }
     }
 }
