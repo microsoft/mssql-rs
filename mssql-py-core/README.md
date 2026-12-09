@@ -66,7 +66,9 @@ For SDK authors integrating the native runtime:
   Sources are not replayed, and the same adapter cannot be bound twice.
   `executemany` rejects this adapter; the existing eager `TableValuedParameter`
   is unchanged. Producer exceptions are preserved after withdrawing the request
-  or retiring an unrecoverable connection. Driver cancellation maps to
+  or retiring an unrecoverable connection. Successful withdrawal after a producer
+  error preserves pool reuse; failed recovery still discards the connection.
+  Driver cancellation maps to
   `OperationalError`, including while waiting for a row producer. Cancellation
   uses the settlement hook described below; partial transmission does not promise
   transaction rollback.

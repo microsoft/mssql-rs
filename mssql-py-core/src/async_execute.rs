@@ -1044,8 +1044,12 @@ pub(crate) fn execute<'py>(
             }
             Err(error) => {
                 record_result_set_status("error");
-                client.discard_on_error(&error.error);
-                operation_guard.settle(error.breaks_session(has_open_batch));
+                let breaks_session = error.breaks_session(has_open_batch);
+                // Producer failures reach here only after streamed-write withdrawal.
+                if error.python_error.is_none() || breaks_session {
+                    client.discard_on_error(&error.error);
+                }
+                operation_guard.settle(breaks_session);
                 worker_control.complete_if_released();
                 Err(error
                     .python_error
@@ -2103,6 +2107,101 @@ asyncio.run(run())",
                     .unwrap_or_else(|| super::map_execute_error(failure.error, Vec::new()))),
             }
         })
+    }
+
+    #[test]
+    fn producer_failure_preserves_pool_reuse_only_after_successful_withdrawal() {
+        use std::sync::atomic::AtomicBool;
+
+        use mssql_tds::test_client_support::done_no_more;
+        use pyo3::prelude::*;
+        use pyo3::types::{PyCFunction, PyDict};
+
+        use crate::async_cursor::PyAsyncCursor;
+        use crate::async_errors::InterfaceError;
+
+        crate::async_runtime::init();
+        for prepared in [false, true] {
+            for (flush_row, recovery_fails) in [(false, false), (true, false), (true, true)] {
+                let tokens = if recovery_fails {
+                    Vec::new()
+                } else {
+                    vec![done_no_more(), done_no_more()]
+                };
+                let (client, _) = tds_client_from_tokens_capturing(tokens);
+                let connection = Arc::new(LogicalConnection::new(client));
+                let state = Arc::clone(&connection.state);
+                Python::attach(|py| {
+                    let globals = PyDict::new(py);
+                    for (name, cursor_id) in [("cursor", 1), ("sibling", 2)] {
+                        let cursor = PyAsyncCursor::new(
+                            Arc::clone(&connection),
+                            None,
+                            Arc::new(AtomicBool::new(true)),
+                            Arc::clone(&state),
+                            cursor_id,
+                            0,
+                        );
+                        globals
+                            .set_item(name, Py::new(py, cursor).unwrap())
+                            .unwrap();
+                    }
+                    let observed_state = Arc::clone(&state);
+                    globals
+                        .set_item(
+                            "must_discard",
+                            PyCFunction::new_closure(py, None, None, move |_, _| {
+                                Ok::<_, PyErr>(observed_state.must_discard())
+                            })
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    globals.set_item("prepared", prepared).unwrap();
+                    globals.set_item("flush_row", flush_row).unwrap();
+                    globals.set_item("recovery_fails", recovery_fails).unwrap();
+                    globals
+                        .set_item("InterfaceError", py.get_type::<InterfaceError>())
+                        .unwrap();
+                    globals
+                        .set_item(
+                            "TVP",
+                            py.get_type::<crate::async_tvp::PyStreamingTableValuedParameter>(),
+                        )
+                        .unwrap();
+                    globals
+                        .set_item("Snapshot", py.get_type::<crate::json::JsonSnapshot>())
+                        .unwrap();
+                    py.run(
+                        c"
+import asyncio
+async def run():
+    original = ValueError('original producer error')
+    def rows():
+        if flush_row:
+            yield [Snapshot('[\"' + 'x' * 12000 + '\"]')]
+        raise original
+    try:
+        await cursor.execute('SELECT ?', (TVP('dbo.T', [244], rows()),), use_prepare=prepared)
+    except ValueError as error:
+        assert error is original
+    else:
+        raise AssertionError('Producer failure must propagate')
+    assert must_discard() == recovery_fails, (prepared, flush_row, recovery_fails)
+    try:
+        await sibling.execute('SELECT 1', use_prepare=False)
+    except InterfaceError:
+        assert recovery_fails
+    else:
+        assert not recovery_fails
+asyncio.run(run())
+",
+                        Some(&globals),
+                        None,
+                    )
+                    .unwrap();
+                });
+            }
+        }
     }
 
     #[test]
