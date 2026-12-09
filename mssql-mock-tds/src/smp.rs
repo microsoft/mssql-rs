@@ -333,6 +333,14 @@ impl InFlight {
     }
 }
 
+/// Dropping an `AbortHandle` leaves its task running, so whatever drops the
+/// request (a cancellation, its session, or the whole engine) aborts it here.
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 impl ServerSmpSession {
     fn new(sid: u16, initial_peer_wndw: u32) -> Self {
         Self {
@@ -366,9 +374,7 @@ impl ServerSmpSession {
 
     /// Ends the request in flight, so its task's completions are dropped.
     fn abort_in_flight(&mut self) {
-        if let Some(in_flight) = self.in_flight.take() {
-            in_flight.task.abort();
-        }
+        self.in_flight = None;
     }
 
     /// Queues a request's final response and what follows it.
@@ -801,10 +807,6 @@ where
                 flush_all_outbound(&mut writer, &mut sessions, stalled_sid(&config, stall_released)).await?;
             }
         }
-    }
-
-    for session in sessions.values_mut() {
-        session.abort_in_flight();
     }
     Ok(())
 }
@@ -2348,5 +2350,63 @@ mod tests {
                 statuses.len()
             );
         }
+    }
+
+    /// A delayed response's task ends with its connection however the
+    /// connection ends: the client closing it, a protocol error, or the engine
+    /// being cancelled.
+    #[tokio::test]
+    async fn a_delayed_response_ends_with_its_connection() {
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let alive_within = async |expected: usize| {
+            for _ in 0..200 {
+                if metrics.num_alive_tasks() == expected {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        let mut outlived = Vec::new();
+        for exit in ["client closed", "protocol error", "engine cancelled"] {
+            let base = metrics.num_alive_tasks();
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            registry.lock().await.register(
+                "SELECT 1",
+                QueryResponse::select_one().with_delay(Duration::from_secs(30)),
+            );
+            let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+            write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+            let batch = build_sql_batch_packet("SELECT 1");
+            write_frame(
+                &mut client_io,
+                SmpHeader::data(0, batch.len(), 1, 4),
+                &batch,
+            )
+            .await;
+            assert!(
+                alive_within(base + 2).await,
+                "{exit}: the delay task never started"
+            );
+
+            match exit {
+                "client closed" => drop(client_io),
+                "protocol error" => {
+                    write_frame(
+                        &mut client_io,
+                        SmpHeader::data(1, batch.len(), 1, 4),
+                        &batch,
+                    )
+                    .await;
+                }
+                _ => server_task.abort(),
+            }
+            // Only that the engine ended matters here, not how.
+            let _ = server_task.await;
+            if !alive_within(base).await {
+                outlived.push(exit);
+            }
+        }
+        assert!(outlived.is_empty(), "delay tasks outlived: {outlived:?}");
     }
 }
