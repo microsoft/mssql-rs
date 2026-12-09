@@ -851,7 +851,10 @@ pub const MSSQL_SQLCMD_AUTH_ENTRA_INTEGRATED: i32 = 4;
 /// can give (`-D`, Linux and macOS: its `Authentication` keyword, e.g.
 /// `ActiveDirectoryMsi`). `authentication_name` is required (not null, not
 /// empty) and names the method; `authentication_source` and its name say where
-/// it came from. sqlcmd's driver logs in with it. diagnose reports the method
+/// it came from. The name of a method the library evaluates (`SqlPassword`,
+/// `ActiveDirectoryPassword`, `ActiveDirectoryIntegrated`, in any case) is
+/// invalid here: the caller passes those as their own `authentication` values.
+/// sqlcmd's driver logs in with it. diagnose reports the method
 /// by name, makes no login of its own, assumes nothing about `user` and
 /// `password` (they may be absent, and are ignored and never reported) and
 /// says in a limitation that it does not evaluate the method: the result of
@@ -979,6 +982,23 @@ pub const MSSQL_SQLCMD_TNIR_ENABLED: i32 = 1;
 pub const MSSQL_SQLCMD_TNIR_DISABLED: i32 = 2;
 /// The packet sizes sqlcmd's `-a` takes, in bytes.
 const PACKET_SIZES: std::ops::RangeInclusive<i32> = 512..=32767;
+/// The login methods the library evaluates, which the caller passes as their
+/// own `authentication` values, never as [`MSSQL_SQLCMD_AUTH_OTHER`].
+const MODELED_METHOD_NAMES: [&str; 3] = [
+    "SqlPassword",
+    "ActiveDirectoryPassword",
+    "ActiveDirectoryIntegrated",
+];
+
+/// Whether `name` is a method from outside the modeled ones, as
+/// [`MSSQL_SQLCMD_AUTH_OTHER`] requires: its trimmed name is none of
+/// [`MODELED_METHOD_NAMES`], whatever the case.
+fn is_unmodeled_method_name(name: &str) -> bool {
+    let name = name.trim();
+    !MODELED_METHOD_NAMES
+        .iter()
+        .any(|modeled| name.eq_ignore_ascii_case(modeled))
+}
 /// One diagnostic record of sqlcmd's own driver connection, as sqlcmd reads it.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1153,7 +1173,9 @@ pub struct MssqlSqlcmdDiagnosticsRequest {
     pub transparent_network_ip_resolution_source_name: MssqlSqlcmdText,
     /// The method name for [`MSSQL_SQLCMD_AUTH_OTHER`], e.g.
     /// `ActiveDirectoryMsi`; required (not null, not empty) with it, ignored
-    /// otherwise. The method's source is `authentication_source` and
+    /// otherwise. The name of a method the library evaluates (`SqlPassword`,
+    /// `ActiveDirectoryPassword`, `ActiveDirectoryIntegrated`) is invalid
+    /// with it. The method's source is `authentication_source` and
     /// `authentication_source_name`.
     pub authentication_name: MssqlSqlcmdText,
     /// Non-zero when the data source sets `ClientCertificate` (mutual TLS):
@@ -1239,7 +1261,11 @@ pub unsafe extern "C" fn mssql_sqlcmd_diagnostics_run(
     };
     // SAFETY: the text follows the caller's guarantees.
     let authentication_name = unsafe { read_optional_text(request.authentication_name) };
-    if authentication == AuthKind::Other && authentication_name.is_none() {
+    if authentication == AuthKind::Other
+        && !authentication_name
+            .as_deref()
+            .is_some_and(is_unmodeled_method_name)
+    {
         return MSSQL_SQLCMD_INVALID_ARGUMENT;
     }
     let valid = matches!(
@@ -3378,6 +3404,29 @@ mod tests {
         );
     }
 
+    /// The names of methods the library does not evaluate are accepted with
+    /// AUTH_OTHER (the modeled ones are rejected, see
+    /// `diagnostics_reject_bad_arguments_before_connecting`).
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_method_from_outside_the_modeled_ones_is_accepted_as_other() {
+        let (server, user, password) = (utf16("tcp:127.0.0.1,1"), utf16("sa"), utf16("x"));
+        for name in [
+            "ActiveDirectoryMsi",
+            "ActiveDirectoryInteractive",
+            "ActiveDirectoryServicePrincipal",
+        ] {
+            let method = utf16(name);
+            let mut request = diagnostics_request(&server, &user, &password);
+            request.authentication = MSSQL_SQLCMD_AUTH_OTHER;
+            request.authentication_name = text(&method);
+            request.depth = MSSQL_SQLCMD_DEPTH_CONNECTION_INPUT;
+            let (status, rendered, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_TEXT);
+            assert_eq!(status, MSSQL_SQLCMD_OK, "{name}: {rendered}");
+            assert!(rendered.contains(name), "{name}: {rendered}");
+        }
+    }
+
     #[test]
     fn diagnostics_reject_bad_arguments_before_connecting() {
         let (server, user, password) = (utf16("tcp:127.0.0.1,1"), utf16("sa"), utf16("x"));
@@ -3397,6 +3446,23 @@ mod tests {
         bad.authentication = MSSQL_SQLCMD_AUTH_OTHER;
         bad.authentication_name = text(&empty);
         cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_INVALID_ARGUMENT));
+        // The modeled methods are their own `authentication` values, not names
+        // for AUTH_OTHER, whatever the case or the spaces around the name.
+        let modeled: Vec<Vec<u16>> = [
+            "SqlPassword",
+            "ActiveDirectoryPassword",
+            "ActiveDirectoryIntegrated",
+            "  activedirectoryintegrated ",
+        ]
+        .iter()
+        .map(|name| utf16(name))
+        .collect();
+        for name in &modeled {
+            let mut bad = diagnostics_request(&server, &user, &password);
+            bad.authentication = MSSQL_SQLCMD_AUTH_OTHER;
+            bad.authentication_name = text(name);
+            cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_INVALID_ARGUMENT));
+        }
         // A client certificate is 0 or 1, and a data source's setting.
         let dsn_name = utf16("Prod");
         for flag in [-1, 2] {

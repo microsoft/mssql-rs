@@ -4923,11 +4923,7 @@ impl Diagnosis {
         // certificate and the pre-login and TLS times with a handshake that
         // stops before logging in, as for a connected driver: no credentials
         // are sent. It needs the TCP connection to have been reached.
-        if !missing_driver
-            && !(evidence && !cancel_requested())
-            && !cancel_requested()
-            && endpoint.is_some()
-        {
+        if !missing_driver && !evidence && !cancel_requested() && endpoint.is_some() {
             let transport = outcome
                 .cell(driver::column::TRANSPORT)
                 .map(driver::transport_name)

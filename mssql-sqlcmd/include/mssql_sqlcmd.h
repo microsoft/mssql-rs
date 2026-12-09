@@ -276,7 +276,10 @@ void MSSQL_SQLCMD_CALL mssql_sqlcmd_free_text(const uint16_t* text, size_t len);
 /* A login method from outside the ones above, which today only a data source
    can give (-D, Linux and macOS: its Authentication keyword, e.g.
    ActiveDirectoryMsi). request->authentication_name is required (not NULL, not
-   empty) and names it; authentication_source and authentication_source_name
+   empty) and names it; the name of a method the library evaluates
+   (SqlPassword, ActiveDirectoryPassword, ActiveDirectoryIntegrated, in any
+   case) is invalid here: pass those as their own authentication values.
+   authentication_source and authentication_source_name
    say where it came from. sqlcmd's own driver logs in with it. diagnose
    reports the method by name, makes no login of its own, assumes nothing
    about user and password (they may be absent; they are ignored and never
@@ -472,7 +475,8 @@ typedef struct MssqlSqlcmdDiagnosticsRequest {
     /* Appended after the settings above; zeroed (NULL, 0) leaves them off. */
     MssqlSqlcmdText authentication_name; /* the method of MSSQL_SQLCMD_AUTH_OTHER,
                                             e.g. ActiveDirectoryMsi: required (not
-                                            NULL, not empty) with it, ignored
+                                            NULL, not empty) with it, never the
+                                            name of a modeled method; ignored
                                             otherwise */
     int32_t client_certificate_set;      /* 0 or 1 (any other value is invalid):
                                             the data source sets ClientCertificate

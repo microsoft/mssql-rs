@@ -128,7 +128,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   not evaluate either. Native sqlcmd still refuses these data sources until
   its own change passes the new fields (pending). The
   C request struct gains the appended `authentication_name` and
-  `client_certificate_set` and `MSSQL_SQLCMD_AUTH_OTHER` (5). The library
+  `client_certificate_set` and `MSSQL_SQLCMD_AUTH_OTHER` (5); the name of a
+  method the library evaluates (`SqlPassword`, `ActiveDirectoryPassword`,
+  `ActiveDirectoryIntegrated`, in any case) is rejected with
+  `MSSQL_SQLCMD_INVALID_ARGUMENT` as an `AUTH_OTHER` name. The library
   makes no login of its own with such a method and no TLS handshake of its own
   with a client certificate (only whether it is set is given, never its
   value); sqlcmd's own connection attempt shows whether it works (AB#50978).
