@@ -4653,6 +4653,104 @@ mod tests {
         .expect("the driver task dispatches the frames left buffered");
     }
 
+    /// Nine one-byte `DATA` frames on the stream of a connection streaming a
+    /// response to session 0, with no read registered for them: four each for
+    /// sessions 1 and 2, which one stream read returns, then one for session 0.
+    async fn a_budget_of_frames_before_the_readers_own() -> (
+        Arc<SmpMultiplexer>,
+        Vec<SmpSession>,
+        DuplexStream,
+        Arc<AtomicUsize>,
+    ) {
+        assert_eq!(MAX_INLINE_FRAMES, 8);
+        let (mux, mut server_io, reads) = chunked_mux(
+            MAX_INLINE_FRAMES * (SMP_HEADER_SIZE + 1),
+            INITIAL_SMP_WINDOW,
+        );
+        let sessions: Vec<_> = (0..3).map(|_| mux.open_session().unwrap()).collect();
+        for _ in 0..3 {
+            let _ = read_smp_frame(&mut server_io).await; // SYN
+        }
+        sessions[0].set_streaming(true);
+        // Consumes the read the driver registered while it read eagerly; parked
+        // without demand, it registers none.
+        write_smp_frame(&mut server_io, SmpHeader::data(1, 1, 1, 4).unwrap(), &[1]).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut frames = Vec::new();
+        let mut push = |sid: u16, seq: u32| {
+            let mut raw = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(sid, 1, seq, 4).unwrap().encode(&mut raw);
+            frames.extend_from_slice(&raw);
+            frames.push(sid as u8);
+        };
+        (2..=4).for_each(|seq| push(1, seq));
+        (1..=4).for_each(|seq| push(2, seq));
+        push(0, 1);
+        server_io.write_all(&frames).await.unwrap();
+        assert_eq!(
+            (queue_lens(&sessions), reads.load(Ordering::SeqCst)),
+            (vec![0, 0, 0], 0),
+            "left on the stream"
+        );
+        (mux, sessions, server_io, reads)
+    }
+
+    fn queue_lens(sessions: &[SmpSession]) -> Vec<usize> {
+        sessions.iter().map(SmpSession::recv_queue_len).collect()
+    }
+
+    /// A reader whose inline read spends its budget on other sessions' frames
+    /// just as its read buffer empties yields without reading the stream again,
+    /// and wakes itself: with no frame left buffered for the driver task and no
+    /// read registered on the stream, nothing else would wake it for its own.
+    #[tokio::test]
+    async fn an_inline_reader_out_of_budget_as_its_buffer_empties_wakes_itself() {
+        let (_mux, sessions, _server_io, reads) = a_budget_of_frames_before_the_readers_own().await;
+        let state = || (queue_lens(&sessions), reads.load(Ordering::SeqCst));
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        assert!(sessions[0].poll_recv_data(&mut cx, true).is_pending());
+        assert_eq!(
+            (state(), wakes.count()),
+            ((vec![0, 4, 4], 1), 1),
+            "one stream read, its 8 frames dispatched, and the reader woke itself"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            (state(), wakes.count()),
+            ((vec![0, 4, 4], 1), 1),
+            "nothing else reads the reader's frame or wakes it"
+        );
+        match sessions[0].poll_recv_data(&mut cx, true) {
+            Poll::Ready(Ok(Some(payload))) => assert_eq!(payload.as_ref(), [0]),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(state(), (vec![0, 4, 4], 2));
+    }
+
+    /// The catch-up as the last response stops streaming, spending its budget just
+    /// as its read buffer empties, wakes the driver task for the rest of the
+    /// stream: nothing else would.
+    #[tokio::test]
+    async fn a_catch_up_out_of_budget_as_its_buffer_empties_wakes_the_driver() {
+        let (_mux, sessions, _server_io, reads) = a_budget_of_frames_before_the_readers_own().await;
+        sessions[0].set_streaming(false);
+        assert_eq!(
+            (queue_lens(&sessions), reads.load(Ordering::SeqCst)),
+            (vec![0, 4, 4], 1),
+            "the catch-up read the budget's 8 frames"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sessions[0].recv_queue_len() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the driver task reads the frame the catch-up left on the stream");
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
     /// A driver task dropped before it ended, as its runtime shut down, fails
     /// the sessions waiting on it, a reader relying on it to read included.
     #[tokio::test]
