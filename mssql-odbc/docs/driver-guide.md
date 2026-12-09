@@ -307,7 +307,18 @@ value to fit an application buffer still does. XML is not limited by TEXTSIZE.
 Fetch reuses binding storage between calls while honoring descriptor changes on
 the next fetch. The connection retains one heap-allocated protocol client to
 avoid large client copies during result retrieval; cancellation and connection
-ownership behavior are unchanged.
+ownership behavior are unchanged. A statement also reuses the buffers that
+convert streamed `SQLGetData` values from one value to the next, keeping at most
+64 KiB in any one of them: reads through larger application buffers allocate
+per value rather than retaining that memory.
+
+Bound large-value columns (`varchar(max)`, `nvarchar(max)`, `varbinary(max)`,
+`xml`, `json`) convert through storage the statement keeps between fetches
+rather than allocating it for each value: an 8 KiB wire chunk, decoding
+buffers bounded by that chunk, and output buffers that grow to the largest
+bound buffer they have filled, or to at most 1 MiB for a value converted to an
+integer, floating-point, GUID, or date/time type. Freeing the statement
+releases it.
 
 Maintainer-level data-path contracts are in the
 [ODBC driver engineering guidelines](../../.github/instructions/mssql-odbc.instructions.md#11-performance-and-ffi-data-movement).

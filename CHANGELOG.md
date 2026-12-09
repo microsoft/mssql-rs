@@ -430,13 +430,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   rather than replacing the old one.
 
 - `mssql-odbc`: integer, float, `bit`, `decimal`, `money`, GUID and date/time
-  values read as character data, through bound columns or `SQLGetData`, binary
-  bound to a binary or character buffer, and bound strings read as
-  `SQL_C_WCHAR`, or as `SQL_C_CHAR` when they are ASCII, already in the
-  client's single-byte code page, or the client code page is UTF-8, are
-  delivered without a heap allocation per value. On Windows that per-row
-  allocation could make the heap re-initialize memory on every row once
-  another thread shared it, roughly doubling bound fetch time with MARS on.
+  values read as character data, binary read as binary or as hex characters,
+  and strings read as `SQL_C_WCHAR`, or as `SQL_C_CHAR` when they are ASCII,
+  already in the client's single-byte code page, or the client code page is
+  UTF-8 (on Windows, in any client code page), are delivered without a heap
+  allocation per value, through bound columns or `SQLGetData`; values read
+  through `SQLGetData` keep their storage for the next row. On Windows that
+  per-row allocation could make the heap re-initialize memory on every row
+  once another thread shared it, roughly doubling bound fetch time with MARS
+  on.
 
 - `mssql-tds`: the row cursor parks each row it positions, through
   `next_row_cursor`, `try_next_row_cursor` or a peek past the current row, in
@@ -448,6 +450,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   from buffered bytes instead of through the async path, and a paused PLP
   column reuses the previous one's allocation, so reading such rows one
   column at a time no longer allocates per row.
+
+- `mssql-odbc`: columns read through `SQLGetData` after a `MAX` column decode
+  into the storage of the column's previous value, a row read only in part
+  hands its storage to a later fetch, and bound columns after a `MAX` column
+  are written straight into their buffers, so none of these allocate per
+  row.
+
+- `mssql-odbc`: `vector` values read as `SQL_C_CHAR` or `SQL_C_WCHAR`, bound
+  or through `SQLGetData`, are written straight into the application buffer
+  instead of through a `String` per value and one per element.
+
+- `mssql-odbc`: bound `MAX` columns convert through buffers and decoders each
+  statement keeps between fetches, take their encodings from the cursor's
+  metadata instead of a per-fetch snapshot, and read chunks already buffered
+  without entering the async runtime, so delivering them no longer
+  allocates per value.
+
+- `mssql-odbc`: `MAX` values read in chunks through `SQLGetData` reuse the
+  conversion buffers and decoder the statement keeps (up to 64 KiB per
+  buffer), decode UTF-16 straight into the pending text, check a Windows
+  client code page for lost characters one character at a time on the stack,
+  and write hex digit by digit, so chunked reads no longer allocate per
+  chunk or per value. Bound `nvarchar(max)` columns read as `SQL_C_CHAR` by
+  a UTF-8 client no longer allocate per chunk either.
 
 - `mssql-odbc`: on a MARS connection, each `SQLFetch` and `SQLGetData` call
   finds its statement's session with one lookup and without SipHash, which

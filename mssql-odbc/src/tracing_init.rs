@@ -1780,6 +1780,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn traced_scope_cleans_up_tls_context_if_finish_unwinds() {
+        use crate::test_support::TestHandles;
+
+        let id = uuid::Uuid::new_v4();
+        let _ = capture_correlation(|| {
+            let h = TestHandles::with_env_dbc_stmt();
+            let dbc =
+                unsafe { crate::handles::handle_from_raw::<crate::handles::DbcHandle>(h.dbc) };
+            dbc.trace.establish(id);
+
+            let unwind = std::panic::catch_unwind(|| {
+                let _scope = unsafe { crate::enter_traced_scope("FinishPanic", h.stmt) }
+                    .expect("valid handle enters traced scope");
+                assert_eq!(mssql_tds::trace_context::snapshot().cid, Some(id));
+                panic!("simulated panic during finish");
+            });
+            assert!(unwind.is_err());
+            assert_eq!(mssql_tds::trace_context::snapshot(), Default::default());
+        });
+    }
+
     #[cfg(unix)]
     #[test]
     fn group_and_world_writable_trace_directories_are_allowed() {

@@ -58,6 +58,17 @@ pub(crate) struct DiagRecords {
     sorted: bool,
 }
 
+impl DiagRecords {
+    /// Clears all records without dirtying the cache line when already empty.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        if !self.records.is_empty() {
+            self.records.clear();
+            self.sorted = true;
+        }
+    }
+}
+
 impl Deref for DiagRecords {
     type Target = Vec<DiagRecord>;
 
@@ -223,5 +234,26 @@ mod tests {
         assert!(!state.0.sorted);
         sort_diagnostics(&mut state);
         assert_eq!(natives(&state), [2, 3, 1]);
+    }
+
+    #[test]
+    fn clear_empties_records_and_preserves_sorted_without_dirtying_empty() {
+        let mut state = State::default();
+        post(&mut state, 1, 0);
+        assert!(!state.0.sorted);
+
+        free_errors(&mut state);
+        assert!(state.diag_records().is_empty());
+        assert!(
+            state.0.sorted,
+            "clearing non-empty records leaves them sorted"
+        );
+
+        free_errors(&mut state);
+        assert!(state.diag_records().is_empty());
+        assert!(
+            state.0.sorted,
+            "clearing empty records must not mark them unsorted"
+        );
     }
 }

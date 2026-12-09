@@ -99,6 +99,9 @@ type MarsStmtMap = HashMap<*mut c_void, MarsStmtSlot, BuildHasherDefault<HandleH
 pub(crate) struct ConnectionWire {
     // Allocate once per connection, not a large client move on every rowset.
     client: Option<Box<TdsClient>>,
+    /// Cached `self.client.as_deref().is_some_and(TdsClient::is_mars_enabled)`
+    /// to avoid chasing `Box<TdsClient>` on every non-MARS claim/restore.
+    mars_enabled: bool,
     owner: Option<WireOwner>,
     lease: Option<u64>,
     next_lease_id: u64,
@@ -112,6 +115,7 @@ impl ConnectionWire {
             self.client.is_none() && self.lease.is_none(),
             "installing a client over a live session"
         );
+        self.mars_enabled = client.is_mars_enabled();
         self.client = Some(Box::new(client));
         self.owner = None;
         self.lease = None;
@@ -121,6 +125,7 @@ impl ConnectionWire {
 
     /// Any lease still out becomes stale.
     pub(crate) fn uninstall(&mut self) -> Option<TdsClient> {
+        self.mars_enabled = false;
         self.owner = None;
         self.lease = None;
         self.mars_stmts.clear();
@@ -133,16 +138,22 @@ impl ConnectionWire {
         self.client.as_deref()
     }
 
+    #[inline]
     pub(crate) fn is_mars(&self) -> bool {
-        self.client
-            .as_deref()
-            .is_some_and(TdsClient::is_mars_enabled)
+        debug_assert_eq!(
+            self.mars_enabled,
+            self.client
+                .as_deref()
+                .is_some_and(TdsClient::is_mars_enabled)
+        );
+        self.mars_enabled
     }
 
     pub(crate) fn mars_handle(&self) -> Option<MarsHandle> {
         self.client.as_deref().and_then(TdsClient::mars_handle)
     }
 
+    #[inline]
     pub(crate) fn statement_owner(&self) -> Option<*mut c_void> {
         if self.is_mars() {
             return self.mars_stmts.keys().next().copied();
@@ -154,6 +165,7 @@ impl ConnectionWire {
     }
 
     /// Returns `true` if `statement` currently owns a reserved or leased session.
+    #[inline]
     pub(crate) fn owns_statement(&self, statement: *mut c_void) -> bool {
         if self.is_mars() {
             self.mars_stmts.contains_key(&statement)
@@ -413,6 +425,7 @@ impl ConnectionWire {
         }
         self.check(WireOwner::Connection, ClaimPolicy::IdleOnly)?;
         let client = self.client.take().ok_or(ClaimError::NoClient)?;
+        self.mars_enabled = false;
         self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
         self.owner = Some(WireOwner::Connection);
         self.lease = Some(self.next_lease_id);
@@ -527,6 +540,7 @@ impl ConnectionWire {
                 }
                 debug_assert_eq!(self.owner, Some(owner));
                 self.lease = None;
+                self.mars_enabled = client.is_mars_enabled();
                 self.client = Some(client);
                 self.owner = match (how, owner) {
                     (LeaseReturn::KeepReservation, WireOwner::Statement(_)) => Some(owner),
@@ -567,6 +581,7 @@ impl ConnectionWire {
     }
 
     pub(crate) fn put_client_for_test(&mut self, client: TdsClient) {
+        self.mars_enabled = client.is_mars_enabled();
         self.client = Some(Box::new(client));
         self.lease = None;
         self.mars_stmts.clear();
@@ -574,6 +589,7 @@ impl ConnectionWire {
     }
 
     pub(crate) fn clear_client_for_test(&mut self) -> Option<TdsClient> {
+        self.mars_enabled = false;
         self.mars_stmts.clear();
         self.mars_conn_leases.clear();
         self.client.take().map(|client| *client)
@@ -854,6 +870,47 @@ mod tests {
         assert!(!wire.restore(stale, LeaseReturn::Release));
         assert!(wire.client().is_none());
         assert_eq!(wire.owner(), None);
+    }
+
+    #[test]
+    fn mars_cache_tracks_claim_for_reset_restore_and_uninstall() {
+        use crate::api::odbc_types::SQL_SUCCESS;
+        use crate::handles::{DbcHandle, handle_from_raw};
+        use crate::test_support::{MockServer, TestHandles, connect_to_mock_with};
+
+        let server = MockServer::start();
+        let h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mars = dbc.inner.lock().unwrap().wire.mars_handle().expect("MARS");
+        let async_session = dbc
+            .runtime
+            .block_on(mars.acquire_session(true, None, None))
+            .unwrap();
+
+        let mut state = dbc.inner.lock().unwrap();
+        assert!(state.wire.is_mars());
+
+        // Checking out the primary client for reset clears the parked client
+        // and must make `is_mars()` report false until restored, matching the
+        // pre-cache behavior for a racing `register_async_mars_lease`.
+        let reset_lease = state.wire.claim_for_reset().unwrap();
+        assert!(!state.wire.is_mars());
+        assert!(matches!(
+            state
+                .wire
+                .register_async_mars_lease(WireOwner::Statement(h.stmt), async_session),
+            Err(ClaimError::NoClient)
+        ));
+
+        assert!(state.wire.restore(reset_lease, LeaseReturn::Release));
+        assert!(state.wire.is_mars());
+
+        let _ = state.wire.uninstall();
+        assert!(!state.wire.is_mars());
     }
 
     /// The async claim paths wait for MARS admission with the DBC lock
