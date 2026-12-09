@@ -1913,9 +1913,9 @@ pub(crate) mod test_oracle {
         }
     }
 
-    /// `tokens` as `"INFO 50010"`, `"ERROR 3981"`, `"ENVCHANGE"` and `"DONE"`:
-    /// ERROR, INFO and ENVCHANGE span a USHORT length, and a DONE twelve bytes
-    /// after its type (MS-TDS 2.2.7).
+    /// `tokens` as `"INFO 50010"`, `"ERROR 3981"`, `"ENVCHANGE 8"` (by type) and
+    /// `"DONE"`: ERROR, INFO and ENVCHANGE span a USHORT length, and a DONE
+    /// twelve bytes after its type (MS-TDS 2.2.7).
     pub(crate) fn token_names(mut tokens: &[u8]) -> Vec<String> {
         let mut names = Vec::new();
         while let Some(&token) = tokens.first() {
@@ -1925,7 +1925,7 @@ pub(crate) mod test_oracle {
             let (name, size) = match token {
                 0xAA => (format!("ERROR {}", number(tokens)), length(tokens)),
                 0xAB => (format!("INFO {}", number(tokens)), length(tokens)),
-                0xE3 => ("ENVCHANGE".to_string(), length(tokens)),
+                0xE3 => (format!("ENVCHANGE {}", tokens[3]), length(tokens)),
                 0xFD => ("DONE".to_string(), 13),
                 other => panic!("unexpected token 0x{other:02X}"),
             };

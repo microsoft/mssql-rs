@@ -1940,7 +1940,7 @@ mod tests {
                 .await;
 
                 let answer = message_on(&mut client_io, 1).await;
-                let mut expected = vec![if refused { "ERROR 3988" } else { "ENVCHANGE" }, "DONE"];
+                let mut expected = vec![if refused { "ERROR 3988" } else { "ENVCHANGE 8" }, "DONE"];
                 if with_info {
                     expected.insert(0, "INFO 50010");
                 }
@@ -1991,9 +1991,9 @@ mod tests {
             )
             .await;
 
-            let mut expected = vec!["INFO 50010", "ENVCHANGE", "DONE"];
+            let mut expected = vec!["INFO 50010", "ENVCHANGE 8", "DONE"];
             if reset {
-                expected.insert(0, "ENVCHANGE");
+                expected.insert(0, "ENVCHANGE 18");
             }
             assert_eq!(
                 token_names(&message_payload(&message_on(&mut client_io, 0).await)),

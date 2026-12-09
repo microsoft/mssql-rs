@@ -10,11 +10,11 @@ use crate::protocol::{
     answer_transaction_manager_request, build_attention_ack_packet, build_done_token,
     build_error_response, build_feature_ext_ack, build_feature_ext_ack_fedauth,
     build_fedauth_challenge_response, build_login_ack_with_version, build_prelogin_response_full,
-    build_query_results, build_routing_login_response, build_update_count_response,
-    debug_assert_packets_fit, frame_message, frame_packets, parse_fedauth_token, parse_login7,
-    parse_prelogin_mars_requested, parse_sql_batch, parse_transaction_descriptor_header,
-    parse_transaction_manager_flags, parse_transaction_manager_request, prepend_env_changes,
-    prepend_reset_connection_ack,
+    build_query_results, build_reset_connection_envchange_token, build_routing_login_response,
+    build_update_count_response, debug_assert_packets_fit, frame_message, frame_packets,
+    parse_fedauth_token, parse_login7, parse_prelogin_mars_requested, parse_sql_batch,
+    parse_transaction_descriptor_header, parse_transaction_manager_flags,
+    parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry,
@@ -514,6 +514,9 @@ impl ConnectionProcessor {
             }
             break (header, packet_data, reset_requested);
         };
+        // MS-TDS 2.2.3.1.2: the response to a request carrying RESETCONNECTION
+        // or RESETCONNECTIONSKIPTRAN acknowledges it with ENVCHANGE type 18.
+        let wants_reset_ack = reset_requested && !self.smp_config.omit_reset_connection_ack;
 
         // Process the packet and build response
         let response = match header.packet_type {
@@ -835,6 +838,13 @@ impl ConnectionProcessor {
                     DelayOutcome::Elapsed => {}
                 }
                 let mut tokens = answer.tokens;
+                // The acknowledgment leads the response, so it goes out ahead
+                // of a held DONE rather than being framed with it.
+                if wants_reset_ack {
+                    let mut acked = build_reset_connection_envchange_token();
+                    acked.extend_from_slice(&tokens);
+                    tokens = acked;
+                }
                 let mut first_id = 1;
                 if let Some(delay) = answer.completion_delay {
                     let begun = tokens.split_to(tokens.len() - build_done_token(0).len());
@@ -864,13 +874,11 @@ impl ConnectionProcessor {
             }
         };
 
-        // MS-TDS 2.2.3.1.2: the response to a request carrying RESETCONNECTION
-        // or RESETCONNECTIONSKIPTRAN acknowledges it with ENVCHANGE type 18.
-        let acknowledges_reset = reset_requested
-            && !self.smp_config.omit_reset_connection_ack
+        // Transaction manager responses carry their acknowledgment already.
+        let acknowledges_reset = wants_reset_ack
             && matches!(
                 header.packet_type,
-                PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
+                PacketType::SqlBatch | PacketType::RpcRequest
             );
         let response = if acknowledges_reset {
             response.map(prepend_reset_connection_ack)
@@ -2063,7 +2071,7 @@ mod tests {
     /// A transaction response that outgrows one packet, here through a long
     /// `TM_INFO_KEY` message, is framed into packets that fit the 4096 bytes
     /// the login granted, also when `TM_BEGIN_COMPLETION_DELAY_KEY` sends it in
-    /// two parts.
+    /// two parts after a RESETCONNECTION acknowledgment.
     #[tokio::test]
     async fn transaction_response_with_a_long_info_message_spans_packets() {
         use crate::protocol::TM_BEGIN_XACT;
@@ -2091,9 +2099,8 @@ mod tests {
         let mut body = autocommit_all_headers();
         body.extend_from_slice(&TM_BEGIN_XACT.to_le_bytes());
         body.extend_from_slice(&[0, 0]); // isolation level, no name
-        let begin = packet(PacketType::TransactionManager, 0x01, &body);
 
-        for held_done in [false, true] {
+        for (held_done, reset) in [(false, false), (false, true), (true, false), (true, true)] {
             if held_done {
                 registry.lock().await.register(
                     TM_BEGIN_COMPLETION_DELAY_KEY,
@@ -2101,6 +2108,8 @@ mod tests {
                         .with_delay(Duration::from_millis(10)),
                 );
             }
+            let status = if reset { 0x09 } else { 0x01 };
+            let begin = packet(PacketType::TransactionManager, status, &body);
             let (mut client, mut socket) = tokio::io::duplex(64 * 1024);
             processor.buffer_mut().extend_from_slice(&begin);
             let last_part = processor
@@ -2112,12 +2121,74 @@ mod tests {
             let mut wire = Vec::new();
             client.read_to_end(&mut wire).await.unwrap();
             wire.extend_from_slice(&last_part);
+            let mut expected = vec!["INFO 50010", "ENVCHANGE 8", "DONE"];
+            if reset {
+                expected.insert(0, "ENVCHANGE 18");
+            }
             assert_eq!(
                 token_names(&message_payload(&wire)),
-                ["INFO 50010", "ENVCHANGE", "DONE"],
-                "DONE held back: {held_done}"
+                expected,
+                "DONE held back: {held_done}, RESETCONNECTION: {reset}"
             );
         }
+    }
+
+    /// An ATTENTION while BEGIN's DONE is held back leaves the RESETCONNECTION
+    /// acknowledgment sent, since it leads the part already out.
+    #[tokio::test]
+    async fn attention_during_a_held_begin_done_keeps_the_reset_acknowledgment() {
+        use crate::protocol::TM_BEGIN_XACT;
+        use crate::protocol::test_oracle::token_names;
+        use crate::query_response::{QueryResponse, TM_BEGIN_COMPLETION_DELAY_KEY};
+
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        registry.lock().await.register(
+            TM_BEGIN_COMPLETION_DELAY_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(10)),
+        );
+        let mut processor =
+            ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+        processor.is_authenticated = true;
+        let mut body = autocommit_all_headers();
+        body.extend_from_slice(&TM_BEGIN_XACT.to_le_bytes());
+        body.extend_from_slice(&[0, 0]); // isolation level, no name
+        processor.buffer_mut().extend_from_slice(&packet(
+            PacketType::TransactionManager,
+            0x09,
+            &body,
+        ));
+        let (mut client, mut socket) = tokio::io::duplex(64 * 1024);
+        client
+            .write_all(&packet(PacketType::Attention, 0x01, &[]))
+            .await
+            .unwrap();
+
+        let ack = tokio::time::timeout(
+            Duration::from_secs(5),
+            processor.process_packet(&mut socket),
+        )
+        .await
+        .expect("the ATTENTION ends the hold")
+        .unwrap()
+        .unwrap();
+        drop(socket);
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.unwrap();
+        wire.extend_from_slice(&ack);
+        // The DONE_ATTN packet numbers from 1 again, so read packet by packet.
+        let mut payload = Vec::new();
+        let mut rest = &wire[..];
+        while !rest.is_empty() {
+            let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+            payload.extend_from_slice(&rest[PACKET_HEADER_SIZE..length]);
+            rest = &rest[length..];
+        }
+        assert_eq!(
+            token_names(&payload),
+            ["ENVCHANGE 18", "ENVCHANGE 8", "DONE"]
+        );
+        let done = &payload[payload.len() - 13..];
+        assert_eq!(u16::from_le_bytes([done[1], done[2]]) & 0x0020, 0x0020);
     }
 
     /// A login response that outgrows one packet, here through a long JSON
