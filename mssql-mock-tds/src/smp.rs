@@ -183,8 +183,8 @@ pub struct SmpMockConfig {
     /// and in the WNDW of its DATA frames (tests client send-window stall/cancel).
     pub stall_ack_on_sid: Option<u16>,
     /// Ends the `stall_ack_on_sid` stall this long after the first `DATA` frame
-    /// it receives on that SID, sending the withheld ACKs and acknowledging
-    /// normally afterwards.
+    /// it receives on that SID, sending the withheld ACKs, except on a session
+    /// it has closed with `FIN`, and acknowledging normally afterwards.
     pub stall_ack_release_after: Option<std::time::Duration>,
     /// Optional SID on which the server closes the session with `FIN`
     /// (MC-SMP 3.1.4.4) after a response, once the session owes nothing else: a
@@ -655,7 +655,9 @@ where
             } => {
                 stall_release = None;
                 stall_released = true;
-                for session in sessions.values_mut() {
+                // Nothing follows a session's FIN, an ACK included: a peer in FIN
+                // RECEIVED SHOULD close the connection on one (MC-SMP 3.1.5.1.2).
+                for session in sessions.values_mut().filter(|session| !session.fin_sent) {
                     if session.high_water_for_recv != session.last_high_water_for_recv {
                         session.last_high_water_for_recv = session.high_water_for_recv;
                         let ack = SmpHeader::ack(
@@ -3108,15 +3110,16 @@ mod tests {
     }
 
     /// A frame the mock sends: a DATA frame's SEQNUM, TDS status and first
-    /// token, or a FIN's SEQNUM.
+    /// token, an ACK's SEQNUM and WNDW, or a FIN's SEQNUM.
     #[derive(Debug, PartialEq)]
     enum Sent {
         Data(u32, u8, Option<u8>),
+        Ack(u32, u32),
         Fin(u32),
     }
 
-    /// Every DATA and FIN frame the mock sends on SID 0 until it is quiet for
-    /// `quiet` or closes.
+    /// Every DATA, ACK and FIN frame the mock sends on SID 0 until it is quiet
+    /// for `quiet` or closes.
     async fn sent_on_sid_0<R: AsyncRead + Unpin>(r: &mut R, quiet: Duration) -> Vec<Sent> {
         let mut sent = Vec::new();
         while let Ok(Some((hdr, body))) = tokio::time::timeout(quiet, try_read_frame(r)).await {
@@ -3126,6 +3129,7 @@ mod tests {
                     body[1],
                     body.get(PACKET_HEADER_SIZE).copied(),
                 )),
+                SmpFlags::Ack if hdr.sid == 0 => sent.push(Sent::Ack(hdr.seqnum, hdr.wndw)),
                 SmpFlags::Fin if hdr.sid == 0 => sent.push(Sent::Fin(hdr.seqnum)),
                 _ => {}
             }
@@ -3136,9 +3140,10 @@ mod tests {
     /// The mock's own send order when it closes a session (MC-SMP 3.1.4.4):
     /// whatever the session still owes, an ATTENTION's acknowledgment
     /// included, goes out before one FIN, and nothing follows it, since a peer
-    /// that receives DATA or a second FIN after a FIN SHOULD close the
-    /// connection (MC-SMP 3.1.5.1.1, 3.1.5.1.3). Each FIN trigger meets each
-    /// way the response can be held and each kind of acknowledgment.
+    /// that receives DATA, an ACK or a second FIN after a FIN SHOULD close the
+    /// connection (MC-SMP 3.1.5.1.1-3.1.5.1.3). Each FIN trigger meets each
+    /// way the response, or the mock's window credit, can be held and each
+    /// kind of acknowledgment.
     #[tokio::test]
     async fn a_server_fin_follows_everything_its_session_owes() {
         #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3155,6 +3160,9 @@ mod tests {
             ClosedWindow,
             /// The response is still being produced when the ATTENTION arrives.
             InFlight,
+            /// The mock withholds its receive window until a timer releases it
+            /// (`stall_ack_on_sid`, `stall_ack_release_after`).
+            StalledCredit,
         }
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Ack {
@@ -3193,6 +3201,14 @@ mod tests {
                 // registry's FIN, which follows that response, never comes.
                 (Hold::InFlight, _) if trigger == Trigger::Registry => vec![Data(1, EOM, DONE)],
                 (Hold::InFlight, _) => vec![Data(1, EOM, DONE), Fin(1)],
+                // The window opens while the acknowledgment is in flight, before
+                // the FIN; after a FIN, nothing reopens it (MC-SMP 3.1.5.1.2).
+                (Hold::StalledCredit, Ack::Delayed) => vec![
+                    Data(1, EOM, COLMETADATA),
+                    Sent::Ack(1, 5),
+                    Data(2, EOM, DONE),
+                    Fin(2),
+                ],
                 _ => vec![Data(1, EOM, COLMETADATA), Data(2, EOM, DONE), Fin(2)],
             }
         };
@@ -3206,6 +3222,7 @@ mod tests {
                 Hold::HeldEom,
                 Hold::ClosedWindow,
                 Hold::InFlight,
+                Hold::StalledCredit,
             ] {
                 for ack in [Ack::NoAttention, Ack::Immediate, Ack::Delayed] {
                     let request = match ack {
@@ -3240,6 +3257,9 @@ mod tests {
                             empty_eom_after_response: hold == Hold::HeldEom,
                             empty_eom_delay: (hold == Hold::HeldEom)
                                 .then_some(Duration::from_millis(100)),
+                            stall_ack_on_sid: (hold == Hold::StalledCredit).then_some(0),
+                            stall_ack_release_after: (hold == Hold::StalledCredit)
+                                .then_some(Duration::from_millis(150)),
                             ..Default::default()
                         };
                         let (mut client_io, server_task) = spawn_mock_with(config, registry);
