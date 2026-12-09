@@ -1745,8 +1745,8 @@
     },
     {
       "id": "diagnose.limitation.admin_named_instance_dac_unsupported",
-      "message": "The dedicated administrator connection to a named instance gets its port from SQL Server Browser's DAC request, which the diagnostic client does not make. Its endpoint evidence is unavailable; sqlcmd's own driver, when supplied, still checks the connection.",
-      "translation": "The dedicated administrator connection to a named instance gets its port from SQL Server Browser's DAC request, which the diagnostic client does not make. Its endpoint evidence is unavailable; sqlcmd's own driver, when supplied, still checks the connection.",
+      "message": "The dedicated administrator connection to a named instance gets its port from SQL Server Browser's DAC request, which diagnose does not make itself. Diagnose's own endpoint checks are therefore unavailable; sqlcmd's own connection attempt, when it ran, still shows whether the connection works.",
+      "translation": "The dedicated administrator connection to a named instance gets its port from SQL Server Browser's DAC request, which diagnose does not make itself. Diagnose's own endpoint checks are therefore unavailable; sqlcmd's own connection attempt, when it ran, still shows whether the connection works.",
       "placeholders": []
     },
     {
@@ -1835,8 +1835,8 @@
     },
     {
       "id": "diagnose.limitation.mssql_tds",
-      "message": "The connection attempt is made with the mssql-tds client, which reports its pre-login, TLS and login phases; it is not the ODBC driver sqlcmd uses for queries, so TLS and login behavior can differ from a query run.",
-      "translation": "The connection attempt is made with the mssql-tds client, which reports its pre-login, TLS and login phases; it is not the ODBC driver sqlcmd uses for queries, so TLS and login behavior can differ from a query run.",
+      "message": "This connection attempt is diagnose's own, made separately from the connection sqlcmd makes for a query. It reports its pre-login, TLS and login phases, but TLS and login behavior can differ from a query run.",
+      "translation": "This connection attempt is diagnose's own, made separately from the connection sqlcmd makes for a query. It reports its pre-login, TLS and login phases, but TLS and login behavior can differ from a query run.",
       "placeholders": []
     },
     {
@@ -2933,8 +2933,8 @@
     },
     {
       "id": "diagnose.detail.diagnostic_client",
-      "message": "mssql-tds {outcome}",
-      "translation": "mssql-tds {outcome}",
+      "message": "diagnose's own check: {outcome}",
+      "translation": "diagnose's own check: {outcome}",
       "placeholders": [
         {
           "id": "outcome",
@@ -2948,8 +2948,8 @@
     },
     {
       "id": "diagnose.detail.diagnostic_client_phases",
-      "message": "mssql-tds {outcome}: {phases}",
-      "translation": "mssql-tds {outcome}: {phases}",
+      "message": "diagnose's own check: {outcome} ({phases})",
+      "translation": "diagnose's own check: {outcome} ({phases})",
       "placeholders": [
         {
           "id": "outcome",
@@ -2971,8 +2971,8 @@
     },
     {
       "id": "diagnose.finding.diagnostic_client_connected",
-      "message": "The diagnostic client (mssql-tds) connected to the same server with the same settings while sqlcmd's own driver connection failed. This difference does not establish the cause or rule out a server-side policy or a transient network failure.",
-      "translation": "The diagnostic client (mssql-tds) connected to the same server with the same settings while sqlcmd's own driver connection failed. This difference does not establish the cause or rule out a server-side policy or a transient network failure.",
+      "message": "A separate connection made by diagnose reached the same server with the same settings while sqlcmd's own connection failed. This difference does not establish the cause or rule out a server-side policy or a transient network failure.",
+      "translation": "A separate connection made by diagnose reached the same server with the same settings while sqlcmd's own connection failed. This difference does not establish the cause or rule out a server-side policy or a transient network failure.",
       "placeholders": []
     },
     {
@@ -3000,8 +3000,8 @@
     },
     {
       "id": "diagnose.finding.driver_connection_failed_unnamed",
-      "message": "sqlcmd's own connection through its driver failed: {error}",
-      "translation": "sqlcmd's own connection through its driver failed: {error}",
+      "message": "sqlcmd's own connection failed: {error}",
+      "translation": "sqlcmd's own connection failed: {error}",
       "placeholders": [
         {
           "id": "error",
@@ -3030,8 +3030,8 @@
     },
     {
       "id": "diagnose.finding.server_refused_own_connection",
-      "message": "SQL Server refused sqlcmd's own connection but accepted the diagnostic client's (mssql-tds) with the same login and settings: the server treats the two connections differently.",
-      "translation": "SQL Server refused sqlcmd's own connection but accepted the diagnostic client's (mssql-tds) with the same login and settings: the server treats the two connections differently.",
+      "message": "SQL Server refused sqlcmd's own connection but accepted a separate connection made by diagnose with the same login and settings: the server treats the two connections differently.",
+      "translation": "SQL Server refused sqlcmd's own connection but accepted a separate connection made by diagnose with the same login and settings: the server treats the two connections differently.",
       "placeholders": []
     },
     {
@@ -3078,8 +3078,8 @@
     },
     {
       "id": "diagnose.error.driver_connection_could_not_run",
-      "message": "sqlcmd's driver connection could not run (status {status})",
-      "translation": "sqlcmd's driver connection could not run (status {status})",
+      "message": "sqlcmd's own connection could not run (status {status})",
+      "translation": "sqlcmd's own connection could not run (status {status})",
       "placeholders": [
         {
           "id": "status",
@@ -3093,14 +3093,14 @@
     },
     {
       "id": "diagnose.limitation.multi_subnet_failover_evidence",
-      "message": "sqlcmd's own connection used MultiSubnetFailover (-M); the diagnostic client's (mssql-tds) evidence comes from connecting to the server's addresses over TCP one at a time, not to all of them at once.",
-      "translation": "sqlcmd's own connection used MultiSubnetFailover (-M); the diagnostic client's (mssql-tds) evidence comes from connecting to the server's addresses over TCP one at a time, not to all of them at once.",
+      "message": "sqlcmd's own connection used MultiSubnetFailover (-M); diagnose's own network checks connected to the server's addresses over TCP one at a time, not to all of them at once.",
+      "translation": "sqlcmd's own connection used MultiSubnetFailover (-M); diagnose's own network checks connected to the server's addresses over TCP one at a time, not to all of them at once.",
       "placeholders": []
     },
     {
       "id": "diagnose.limitation.multi_subnet_failover",
-      "message": "With MultiSubnetFailover (-M) sqlcmd connects to all of the server's addresses at once; the diagnostic client (mssql-tds) did not use -M: it connected over TCP to the addresses one at a time.",
-      "translation": "With MultiSubnetFailover (-M) sqlcmd connects to all of the server's addresses at once; the diagnostic client (mssql-tds) did not use -M: it connected over TCP to the addresses one at a time.",
+      "message": "With MultiSubnetFailover (-M) sqlcmd connects to all of the server's addresses at once; diagnose's own checks did not use -M: they connected over TCP to the addresses one at a time.",
+      "translation": "With MultiSubnetFailover (-M) sqlcmd connects to all of the server's addresses at once; diagnose's own checks did not use -M: they connected over TCP to the addresses one at a time.",
       "placeholders": []
     },
     {
@@ -3382,20 +3382,20 @@
     },
     {
       "id": "diagnose.skip.own_connection_succeeded",
-      "message": "the preliminary diagnostic-client checks did not prevent sqlcmd's own connection from succeeding; its transport was not exposed",
-      "translation": "the preliminary diagnostic-client checks did not prevent sqlcmd's own connection from succeeding; its transport was not exposed",
+      "message": "diagnose's preliminary checks did not prevent sqlcmd's own connection from succeeding; its transport was not exposed",
+      "translation": "diagnose's preliminary checks did not prevent sqlcmd's own connection from succeeding; its transport was not exposed",
       "placeholders": []
     },
     {
       "id": "diagnose.skip.diagnostic_stage_not_observed",
-      "message": "the diagnostic client stopped before this stage; sqlcmd's own driver makes the connection attempt",
-      "translation": "the diagnostic client stopped before this stage; sqlcmd's own driver makes the connection attempt",
+      "message": "diagnose's own check stopped before this stage; sqlcmd's own connection makes the connection attempt",
+      "translation": "diagnose's own check stopped before this stage; sqlcmd's own connection makes the connection attempt",
       "placeholders": []
     },
     {
       "id": "diagnose.error.no_driver_records",
-      "message": "The driver returned no diagnostic message.",
-      "translation": "The driver returned no diagnostic message.",
+      "message": "sqlcmd's own connection reported no diagnostic message.",
+      "translation": "sqlcmd's own connection reported no diagnostic message.",
       "placeholders": []
     },
     {
@@ -3444,8 +3444,8 @@
     },
     {
       "id": "diagnose.finding.access_token_file_not_utf16",
-      "message": "The access token file given with -P is not UTF-16LE text, the form in which sqlcmd passes the token to the driver.",
-      "translation": "The access token file given with -P is not UTF-16LE text, the form in which sqlcmd passes the token to the driver.",
+      "message": "The access token file given with -P is not UTF-16LE text, the form sqlcmd expects for the token.",
+      "translation": "The access token file given with -P is not UTF-16LE text, the form sqlcmd expects for the token.",
       "placeholders": []
     },
     {
@@ -3477,20 +3477,20 @@
     },
     {
       "id": "diagnose.limitation.entra_token_failure_stage",
-      "message": "sqlcmd's driver reports that it could not get a Microsoft Entra token (FA004); its error does not tell acquiring the credential (a password, the Windows sign-in or a Kerberos ticket) apart from requesting the token.",
-      "translation": "sqlcmd's driver reports that it could not get a Microsoft Entra token (FA004); its error does not tell acquiring the credential (a password, the Windows sign-in or a Kerberos ticket) apart from requesting the token.",
+      "message": "sqlcmd's own connection reports that it could not get a Microsoft Entra token (FA004); its error does not tell acquiring the credential (a password, the Windows sign-in or a Kerberos ticket) apart from requesting the token.",
+      "translation": "sqlcmd's own connection reports that it could not get a Microsoft Entra token (FA004); its error does not tell acquiring the credential (a password, the Windows sign-in or a Kerberos ticket) apart from requesting the token.",
       "placeholders": []
     },
     {
       "id": "diagnose.finding.integrated_choice_entra",
-      "message": "The diagnostic client (mssql-tds) found that the server requires Microsoft Entra on this encrypted connection; sqlcmd's driver, which decides the same way, logs in with Microsoft Entra.",
-      "translation": "The diagnostic client (mssql-tds) found that the server requires Microsoft Entra on this encrypted connection; sqlcmd's driver, which decides the same way, logs in with Microsoft Entra.",
+      "message": "A separate connection made by diagnose found that the server requires Microsoft Entra on this encrypted connection; sqlcmd's own connection, which decides the same way, logs in with Microsoft Entra.",
+      "translation": "A separate connection made by diagnose found that the server requires Microsoft Entra on this encrypted connection; sqlcmd's own connection, which decides the same way, logs in with Microsoft Entra.",
       "placeholders": []
     },
     {
       "id": "diagnose.finding.integrated_choice_sspi",
-      "message": "The diagnostic client (mssql-tds) found that the server does not require Microsoft Entra on this connection, or the connection is not encrypted; sqlcmd's driver, which decides the same way, logs in with Windows authentication (Kerberos off Windows).",
-      "translation": "The diagnostic client (mssql-tds) found that the server does not require Microsoft Entra on this connection, or the connection is not encrypted; sqlcmd's driver, which decides the same way, logs in with Windows authentication (Kerberos off Windows).",
+      "message": "A separate connection made by diagnose found that the server does not require Microsoft Entra on this connection, or the connection is not encrypted; sqlcmd's own connection, which decides the same way, logs in with Windows authentication (Kerberos off Windows).",
+      "translation": "A separate connection made by diagnose found that the server does not require Microsoft Entra on this connection, or the connection is not encrypted; sqlcmd's own connection, which decides the same way, logs in with Windows authentication (Kerberos off Windows).",
       "placeholders": []
     },
     {
@@ -4001,14 +4001,14 @@
     },
     {
       "id": "diagnose.limitation.failover_partner",
-      "message": "The data source sets Failover_Partner. The diagnostic client (mssql-tds) does not fail over to a partner server, and the native ODBC driver on Linux and macOS, where a data source is read, does not support database mirroring, so the evidence is of the principal server only.",
-      "translation": "The data source sets Failover_Partner. The diagnostic client (mssql-tds) does not fail over to a partner server, and the native ODBC driver on Linux and macOS, where a data source is read, does not support database mirroring, so the evidence is of the principal server only.",
+      "message": "The data source sets Failover_Partner. diagnose's own checks do not fail over to a partner server, and sqlcmd's own connection on Linux and macOS, where a data source is read, does not support database mirroring, so the evidence is of the principal server only.",
+      "translation": "The data source sets Failover_Partner. diagnose's own checks do not fail over to a partner server, and sqlcmd's own connection on Linux and macOS, where a data source is read, does not support database mirroring, so the evidence is of the principal server only.",
       "placeholders": []
     },
     {
       "id": "diagnose.limitation.transparent_network_ip_resolution",
-      "message": "The data source enables TransparentNetworkIPResolution. The ODBC driver honors it in sqlcmd's own connection; the diagnostic client (mssql-tds) does not model it and tries the server's addresses its own way.",
-      "translation": "The data source enables TransparentNetworkIPResolution. The ODBC driver honors it in sqlcmd's own connection; the diagnostic client (mssql-tds) does not model it and tries the server's addresses its own way.",
+      "message": "The data source enables TransparentNetworkIPResolution. sqlcmd's own connection honors it; diagnose's own checks do not model it and try the server's addresses their own way.",
+      "translation": "The data source enables TransparentNetworkIPResolution. sqlcmd's own connection honors it; diagnose's own checks do not model it and try the server's addresses their own way.",
       "placeholders": []
     },
     {
@@ -4100,8 +4100,8 @@
     },
     {
       "id": "diagnose.limitation.diagnostic_client",
-      "message": "This evidence comes from the diagnostic client (mssql-tds), not from the ODBC driver sqlcmd uses for queries, so TLS and login behavior can differ from the connection a query would use.",
-      "translation": "This evidence comes from the diagnostic client (mssql-tds), not from the ODBC driver sqlcmd uses for queries, so TLS and login behavior can differ from the connection a query would use.",
+      "message": "This evidence comes from diagnose's own connection, not from the connection sqlcmd makes for a query, so TLS and login behavior can differ from the connection a query would use.",
+      "translation": "This evidence comes from diagnose's own connection, not from the connection sqlcmd makes for a query, so TLS and login behavior can differ from the connection a query would use.",
       "placeholders": []
     },
     {
@@ -4181,8 +4181,8 @@
     },
     {
       "id": "diagnose.limitation.server_certificate_file_timed_out",
-      "message": "The server certificate file was not read within the {seconds} s time limit, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
-      "translation": "The server certificate file was not read within the {seconds} s time limit, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "message": "The server certificate file was not read within the {seconds} s time limit, so diagnose's own TLS check did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "translation": "The server certificate file was not read within the {seconds} s time limit, so diagnose's own TLS check did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
       "placeholders": [
         {
           "id": "seconds",
@@ -4196,14 +4196,14 @@
     },
     {
       "id": "diagnose.limitation.server_certificate_file_not_regular",
-      "message": "The server certificate file is not a regular file, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
-      "translation": "The server certificate file is not a regular file, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "message": "The server certificate file is not a regular file, so diagnose's own TLS check did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "translation": "The server certificate file is not a regular file, so diagnose's own TLS check did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
       "placeholders": []
     },
     {
       "id": "diagnose.limitation.server_certificate_file_too_large",
-      "message": "The server certificate file is larger than {limit}, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
-      "translation": "The server certificate file is larger than {limit}, so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "message": "The server certificate file is larger than {limit}, so diagnose's own TLS check did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
+      "translation": "The server certificate file is larger than {limit}, so diagnose's own TLS check did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.",
       "placeholders": [
         {
           "id": "limit",
@@ -4433,8 +4433,8 @@
     },
     {
       "id": "diagnose.limitation.spn_is_diagnostic_clients",
-      "message": "The SPN shown is the one the diagnostic client (mssql-tds) forms for this endpoint; sqlcmd's ODBC driver forms its own SPN and does not report it, or the package it negotiated.",
-      "translation": "The SPN shown is the one the diagnostic client (mssql-tds) forms for this endpoint; sqlcmd's ODBC driver forms its own SPN and does not report it, or the package it negotiated.",
+      "message": "The SPN shown is the one diagnose forms for this endpoint; sqlcmd's own connection forms its own SPN and does not report it, or the package it negotiated.",
+      "translation": "The SPN shown is the one diagnose forms for this endpoint; sqlcmd's own connection forms its own SPN and does not report it, or the package it negotiated.",
       "placeholders": []
     },
     {
@@ -4571,8 +4571,8 @@
     },
     {
       "id": "diagnose.detail.spn_diagnostic_client",
-      "message": "SPN {spn} (the diagnostic client's)",
-      "translation": "SPN {spn} (the diagnostic client's)",
+      "message": "SPN {spn} (diagnose's own check)",
+      "translation": "SPN {spn} (diagnose's own check)",
       "placeholders": [
         {
           "id": "spn",
@@ -4676,8 +4676,8 @@
     },
     {
       "id": "diagnose.limitation.spn_is_server_spn",
-      "message": "The SPN shown is the given ServerSPN, which sqlcmd's ODBC driver is also given; the driver does not report the package it negotiated.",
-      "translation": "The SPN shown is the given ServerSPN, which sqlcmd's ODBC driver is also given; the driver does not report the package it negotiated.",
+      "message": "The SPN shown is the given ServerSPN, which sqlcmd's own connection is also given; sqlcmd's own connection does not report the package it negotiated.",
+      "translation": "The SPN shown is the given ServerSPN, which sqlcmd's own connection is also given; sqlcmd's own connection does not report the package it negotiated.",
       "placeholders": []
     },
     {
@@ -4694,6 +4694,336 @@
           "expr": "spn"
         }
       ]
+    },
+    {
+      "id": "diagnose.limitation.authentication_not_evaluated",
+      "message": "The data source {dsn} sets Authentication={method}. diagnose does not test this login method itself: sqlcmd's own connection attempt shows whether it works.",
+      "translation": "The data source {dsn} sets Authentication={method}. diagnose does not test this login method itself: sqlcmd's own connection attempt shows whether it works.",
+      "placeholders": [
+        {
+          "id": "dsn",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "dsn"
+        },
+        {
+          "id": "method",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "method"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.limitation.authentication_not_evaluated_unsourced",
+      "message": "The login method is {method}. diagnose does not test it itself: sqlcmd's own connection attempt shows whether it works.",
+      "translation": "The login method is {method}. diagnose does not test it itself: sqlcmd's own connection attempt shows whether it works.",
+      "placeholders": [
+        {
+          "id": "method",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "method"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.limitation.client_certificate",
+      "message": "The data source {dsn} sets ClientCertificate. diagnose cannot present a client certificate, so it did not run its own TLS check and shows no server certificate details or TLS timing; sqlcmd's own connection attempt shows whether the connection works.",
+      "translation": "The data source {dsn} sets ClientCertificate. diagnose cannot present a client certificate, so it did not run its own TLS check and shows no server certificate details or TLS timing; sqlcmd's own connection attempt shows whether the connection works.",
+      "placeholders": [
+        {
+          "id": "dsn",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "dsn"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.limitation.client_certificate_strict_transport",
+      "message": "With strict encryption (-Ns) the connection starts with the TLS handshake, so diagnose's network checks made one without the client certificate. No certificate details are shown from it, and a failure there does not mean sqlcmd's own connection fails.",
+      "translation": "With strict encryption (-Ns) the connection starts with the TLS handshake, so diagnose's network checks made one without the client certificate. No certificate details are shown from it, and a failure there does not mean sqlcmd's own connection fails.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.skip.login_not_evaluated",
+      "message": "diagnose cannot test this login method or these data source settings itself; only sqlcmd's own connection attempt checks them.",
+      "translation": "diagnose cannot test this login method or these data source settings itself; only sqlcmd's own connection attempt checks them.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.integrated_choice_unreported",
+      "message": "sqlcmd does not say whether this -G login used Microsoft Entra or Windows authentication (Kerberos on Linux and macOS).",
+      "translation": "sqlcmd does not say whether this -G login used Microsoft Entra or Windows authentication (Kerberos on Linux and macOS).",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.errors.sqlcmd_line_ended",
+      "message": "Sqlcmd: Error: {client} : {text}",
+      "translation": "Sqlcmd: Error: {client} : {text}",
+      "placeholders": [
+        {
+          "id": "client",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "client"
+        },
+        {
+          "id": "text",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "text"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.outcome.passed",
+      "message": "passed",
+      "translation": "passed",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.outcome.issue_detected",
+      "message": "issue detected",
+      "translation": "issue detected",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.outcome.inconclusive",
+      "message": "inconclusive",
+      "translation": "inconclusive",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.outcome.not_evaluated",
+      "message": "not evaluated",
+      "translation": "not evaluated",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.execution.completed",
+      "message": "completed",
+      "translation": "completed",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.execution.partial",
+      "message": "partial",
+      "translation": "partial",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.execution.canceled",
+      "message": "canceled",
+      "translation": "canceled",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.execution.failed",
+      "message": "internal failure",
+      "translation": "internal failure",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.execution.invalid_invocation",
+      "message": "invalid invocation",
+      "translation": "invalid invocation",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.login.line",
+      "message": "{method}: {outcome}",
+      "translation": "{method}: {outcome}",
+      "placeholders": [
+        {
+          "id": "method",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "method"
+        },
+        {
+          "id": "outcome",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "outcome"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.login.succeeded",
+      "message": "succeeded",
+      "translation": "succeeded",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.login.failed",
+      "message": "failed",
+      "translation": "failed",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.login.not_evaluated",
+      "message": "not evaluated",
+      "translation": "not evaluated",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.domain.sql_authentication",
+      "message": "SQL authentication",
+      "translation": "SQL authentication",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.domain.windows_authentication",
+      "message": "Windows authentication",
+      "translation": "Windows authentication",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.domain.kerberos",
+      "message": "Kerberos",
+      "translation": "Kerberos",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.domain.entra_authentication",
+      "message": "Microsoft Entra authentication",
+      "translation": "Microsoft Entra authentication",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.domain.tls_certificate",
+      "message": "TLS certificate",
+      "translation": "TLS certificate",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.domain.network",
+      "message": "network",
+      "translation": "network",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.domain.name_resolution",
+      "message": "name resolution",
+      "translation": "name resolution",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.domain.instance_resolution",
+      "message": "instance resolution",
+      "translation": "instance resolution",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.domain.driver",
+      "message": "driver",
+      "translation": "driver",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.domain.client_platform",
+      "message": "client platform",
+      "translation": "client platform",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.domain.input_settings",
+      "message": "input settings",
+      "translation": "input settings",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.domain.sql_server",
+      "message": "SQL Server",
+      "translation": "SQL Server",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.domain.undetermined",
+      "message": "not determined",
+      "translation": "not determined",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.specialist.could_be_suffix",
+      "message": " (could be: {candidates})",
+      "translation": " (could be: {candidates})",
+      "placeholders": [
+        {
+          "id": "candidates",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "candidates"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.connection_to_server_failed",
+      "message": "sqlcmd's connection to the server failed: {error}",
+      "translation": "sqlcmd's connection to the server failed: {error}",
+      "placeholders": [
+        {
+          "id": "error",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "error"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.errors.heading",
+      "message": "Errors:",
+      "translation": "Errors:",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.database_not_opened",
+      "message": "SQL Server accepted the login but could not open the database: it may not exist, or the login may have no access to it.",
+      "translation": "SQL Server accepted the login but could not open the database: it may not exist, or the login may have no access to it.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.tls_handshake_of_diagnose_failed",
+      "message": "A TLS handshake made by diagnose itself did not complete: {reason}.",
+      "translation": "A TLS handshake made by diagnose itself did not complete: {reason}.",
+      "placeholders": [
+        {
+          "id": "reason",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "reason"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.tls_handshake_of_diagnose_timed_out",
+      "message": "A TLS handshake made by diagnose itself did not complete within the time limit.",
+      "translation": "A TLS handshake made by diagnose itself did not complete within the time limit.",
+      "placeholders": []
     }
   ]
 }
