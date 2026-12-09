@@ -4912,7 +4912,18 @@ impl Diagnosis {
         if choice_open && refused_18452 && self.logs_in_with_sspi() {
             self.limitation_text(kerberos::login_18452_limitation());
         }
+        // The row shows details that came from diagnose's own attempt (its
+        // phases or certificate evidence), whatever its outcome: the
+        // Limitations say whose they are.
+        let own_details = check.field("diagnosticClient").is_some()
+            && (!check.subphases.is_empty()
+                || DRIVER_EVIDENCE_FIELDS
+                    .iter()
+                    .any(|key| check.field(key).is_some()));
         self.checks[driver_check] = check;
+        if own_details {
+            self.note_diagnostic_client();
+        }
         // When diagnose makes no login of its own to show what the driver's
         // attempt went through (a refused login or database is not repeated,
         // and a login method diagnose does not model is not made), read the
@@ -20610,6 +20621,94 @@ pub(crate) mod tests {
             );
         }
         assert!(json.contains("\"phase\": \"login\""), "{json}");
+        eprintln!("{text}");
+    }
+
+    /// When diagnose's own evidence login failed, its phases still read as an
+    /// ordinary row's (no wrapper), and the Limitations say once that they
+    /// come from diagnose's own connection; a run whose row has no detail of
+    /// diagnose's own attempt has no such limitation.
+    #[test]
+    fn a_failed_evidence_login_reads_as_an_ordinary_row_with_the_attribution_once() {
+        let server = EntraServer::start();
+        let (hook, _) = fake_driver(driver_failure("HYT00", 0, "Login timeout expired"));
+        let mut given = server.request(Depth::ConnectionAttempt, sql_login());
+        given.encrypt = Encrypt::Mandatory;
+        given.driver = Some(hook);
+        let report = run(given);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("diagnosticClient"), Some("failed"));
+        assert!(!attempt.subphases.is_empty(), "{attempt:#?}");
+        let text = report::text(&report);
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("  Connection attempt"))
+            .unwrap();
+        assert!(
+            row.contains("pre-login") && !row.contains("diagnose's own check"),
+            "{row}"
+        );
+        let own: Vec<_> = report
+            .limitations
+            .iter()
+            .filter(|l| l.id == Some("diagnose.limitation.diagnostic_client"))
+            .collect();
+        assert_eq!(own.len(), 1, "{:#?}", report.limitations);
+
+        // A refused login without TLS shows nothing of diagnose's own
+        // attempt: no such limitation.
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'sa'.",
+        ));
+        let plain_server = EntraServer::start();
+        let mut given = plain_server.request(Depth::ConnectionAttempt, sql_login());
+        given.driver = Some(hook);
+        let report = run(given);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert!(attempt.subphases.is_empty(), "{attempt:#?}");
+        assert!(
+            !has_limitation(&report, "diagnose.limitation.diagnostic_client"),
+            "{:#?}",
+            report.limitations
+        );
+    }
+
+    /// The untrusted-chain run of a driver failure: diagnose's own login
+    /// fails in TLS, and its row reads as an ordinary row's with the plain
+    /// failure phrase, the Limitations saying once that the evidence is of
+    /// diagnose's own connection. Needs the mock server's test certificate.
+    #[test]
+    fn an_untrusted_chain_after_a_driver_failure_reads_as_an_ordinary_row() {
+        let Some(server) = EntraServer::start_encrypting() else {
+            return;
+        };
+        let (hook, _) = fake_driver(driver_failure("HYT00", 0, "Login timeout expired"));
+        let mut given = server.request(Depth::ConnectionAttempt, sql_login());
+        given.encrypt = Encrypt::Mandatory;
+        given.trust_server_certificate = false;
+        given.driver = Some(hook);
+        let report = run(given);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("diagnosticClient"), Some("failed"));
+        assert_eq!(attempt.field("failedPhase"), Some("tls"), "{attempt:#?}");
+        let text = report::text(&report);
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("  Connection attempt"))
+            .unwrap();
+        assert!(
+            row.contains("TLS ") && row.contains("FAILED") && row.contains("; TLS failure: "),
+            "{row}"
+        );
+        assert!(!row.contains("diagnose's own check"), "{row}");
+        let own = report
+            .limitations
+            .iter()
+            .filter(|l| l.id == Some("diagnose.limitation.diagnostic_client"))
+            .count();
+        assert_eq!(own, 1, "{:#?}", report.limitations);
         eprintln!("{text}");
     }
 

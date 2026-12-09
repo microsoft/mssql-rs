@@ -668,13 +668,15 @@ When a diagnostic evidence
 login was necessary, `connectionAttempt.diagnosticClient` says whether it
 connected or failed; it never replaces the authoritative ODBC result. No JSON
 key and no line of the text report carries the driver's product name (the
-driver's own messages, quoted as they are, can). In the
-text report, when that evidence login connected, the Connection attempt row
-shows its pre-login and TLS times as an ordinary row does ("pre-login 4 ms,
-TLS 14 ms; certificate valid until ..."), without a "diagnose's own check"
-wrapper and without the login time; the Limitations say the evidence comes
-from diagnose's own connection. A failed evidence login keeps "diagnose's own
-check: failed (...)". The JSON check keeps every phase, the login's included.
+driver's own messages, quoted as they are, can). In the text report, the
+Connection attempt row shows that evidence login's phases as an ordinary row
+does, whatever its outcome ("pre-login 4 ms, TLS 14 ms; certificate valid
+until ..." when it connected, without the login time; "pre-login 1 ms, TLS 5 ms
+FAILED; TLS failure: untrusted certificate chain" when it failed), with no
+"diagnose's own check" wrapper and nothing when it has no phases; whenever the
+row shows details of diagnose's own attempt, the Limitations say once that the
+evidence comes from diagnose's own connection. The JSON check keeps every
+phase, the login's included.
 No finding compares the two connections beyond the cases where the server
 refuses sqlcmd's connection but accepts diagnose's.
 

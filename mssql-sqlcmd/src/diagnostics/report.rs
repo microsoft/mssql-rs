@@ -932,13 +932,12 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
             // separator, so none depends on another one leading it.
             let mut parts = Vec::new();
             let phases = phases_text(&check.subphases, check.field("failedPhase"), locale);
-            // sqlcmd's own connection failed; the phases are the diagnostic
-            // client's, which connected too for evidence.
-            if let Some(outcome) = check.field("diagnosticClient") {
-                // A connected attempt of diagnose's own reads as an ordinary
-                // row: its pre-login and TLS times, as a connected driver's.
-                // The Limitations say whose they are; its login time is in
-                // the JSON.
+            // When diagnose's own attempt, made for evidence after sqlcmd's
+            // own connection failed, gave the phases, they read as an
+            // ordinary row's, whatever its outcome (the Limitations say whose
+            // they are). A connected one shows its pre-login and TLS times
+            // as a connected driver's; its login time is in the JSON.
+            let phases = if check.field("diagnosticClient") == Some("connected") {
                 let handshake: Vec<Step> = check
                     .subphases
                     .iter()
@@ -946,24 +945,15 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                     .cloned()
                     .collect();
                 let handshake = phases_text(&handshake, None, locale);
-                if outcome == "connected" && !handshake.is_empty() {
-                    parts.push(handshake);
+                if handshake.is_empty() {
+                    phases
                 } else {
-                    parts.push(if phases.is_empty() {
-                        tr(
-                            locale,
-                            "diagnose.detail.diagnostic_client",
-                            &[("outcome", &outcome)],
-                        )
-                    } else {
-                        tr(
-                            locale,
-                            "diagnose.detail.diagnostic_client_phases",
-                            &[("outcome", &outcome), ("phases", &phases)],
-                        )
-                    });
+                    handshake
                 }
-            } else if !phases.is_empty() {
+            } else {
+                phases
+            };
+            if !phases.is_empty() {
                 parts.push(phases);
             }
             if let Some(transport) = check.field("transport") {
@@ -3403,21 +3393,21 @@ Limitations:
         assert!(value["server"].get("encrypted").is_none(), "{value:#}");
     }
 
-    /// sqlcmd's own connection failed and diagnose's own check connected for
-    /// evidence: its pre-login and TLS times read as an ordinary row's, with
-    /// no wrapper and no login time (which stays in the JSON); any other
-    /// outcome keeps its wording.
+    /// sqlcmd's own connection failed and diagnose's own check ran for
+    /// evidence: its phases read as an ordinary row's, with no wrapper,
+    /// whatever its outcome; a connected one shows no login time (which stays
+    /// in the JSON), and one without phases shows nothing.
     #[test]
-    fn the_diagnostic_clients_connected_times_read_as_an_ordinary_row() {
+    fn the_diagnostic_clients_times_read_as_an_ordinary_row_whatever_its_outcome() {
         for (outcome, phases, expected, absent) in [
             ("connected", true, "pre-login 1 ms, TLS 12 ms", "own check"),
             (
                 "failed",
                 true,
-                "diagnose's own check: failed (pre-login 1 ms",
-                "",
+                "pre-login 1 ms, TLS 12 ms FAILED",
+                "own check",
             ),
-            ("failed", false, "diagnose's own check: failed", "pre-login"),
+            ("failed", false, "", "own check"),
         ] {
             let mut report = passing_report();
             let attempt = report
@@ -3428,16 +3418,42 @@ Limitations:
             if !phases {
                 attempt.subphases.clear();
             }
+            if outcome == "failed" && phases {
+                attempt.subphases.retain(|s| s.stage != Stage::Login);
+                for step in &mut attempt.subphases {
+                    if step.stage == Stage::Tls {
+                        step.ok = Some(false);
+                    }
+                }
+                attempt.fields.push(Field::plain("failedPhase", "tls"));
+                attempt
+                    .fields
+                    .push(Field::plain("tlsFailure", "trustChain"));
+            }
             attempt
                 .fields
                 .push(Field::plain("diagnosticClient", outcome));
             let rendered = text(&report);
             let line = rendered
                 .lines()
-                .find(|l| l.contains("Connection attempt"))
+                .find(|l| l.starts_with("  Connection attempt"))
                 .unwrap();
             assert!(line.contains(expected), "{line}");
-            assert!(absent.is_empty() || !line.contains(absent), "{line}");
+            assert!(!line.contains(absent), "{line}");
+            if outcome == "failed" && phases {
+                assert!(
+                    line.contains("; TLS failure: untrusted certificate chain"),
+                    "{line}"
+                );
+            }
+            if !phases {
+                // No wrapper and no bare "failed": the findings and the
+                // Errors list tell the failure.
+                assert!(
+                    !line.contains("failed") && !line.contains("pre-login"),
+                    "{line}"
+                );
+            }
             if outcome == "connected" {
                 assert!(!line.contains("login 130"), "{line}");
                 let value: serde_json::Value =

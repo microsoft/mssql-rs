@@ -25,15 +25,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   records for tools; `errors[].message` of an operating system error no
   longer carries Rust's wrappers or its closing period.
 
-- `mssql-sqlcmd`: in sqlcmd diagnose's text report, when diagnose's own
-  evidence login connected, the Connection attempt row shows its pre-login and
-  TLS times as an ordinary row does, without the "diagnose's own check:
-  connected (...)" wrapper and without the login time (the JSON keeps every
-  phase). The finding "A separate connection made by diagnose reached the same
+- `mssql-sqlcmd`: in sqlcmd diagnose's text report, the Connection attempt row
+  shows the phases of diagnose's own evidence login as an ordinary row does,
+  whatever its outcome, without the "diagnose's own check: ..." wrapper (and,
+  when it connected, without the login time; with no phases, nothing): for
+  example "pre-login 1 ms, TLS 5 ms FAILED; TLS failure: untrusted certificate
+  chain". The Limitations say once that this evidence comes from diagnose's own
+  connection whenever the row shows such details. The JSON keeps every phase.
+  The finding "A separate connection made by diagnose reached the same
   server with the same settings while sqlcmd's own connection failed..." is
   removed from the text and JSON reports; the classification, errors and exit
-  code are unchanged, and the Limitations still say the evidence comes from
-  diagnose's own connection. The catalog entry stays, unused.
+  code are unchanged. The catalog entries stay, unused.
 
 - `mssql-sqlcmd`: sqlcmd diagnose's connection attempt now also shows the
   server certificate and the pre-login and TLS times after a driver failure
