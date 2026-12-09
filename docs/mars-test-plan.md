@@ -136,6 +136,8 @@ The first command also needs the in-tree `mssql-mock-tds-py` binding and the [mo
 
 ### Execution evidence and remaining gaps
 
+These results were recorded for #954 at `13db3b0d`. Later commits grew several of these suites, so the counts below are those of that revision.
+
 - **Functional (Windows):** 23/23 TDS and high-level Rust mock tests, 3/3 in-tree ODBC MARS cases, 6/6 public pytest cases, and 3/3 server-backed AVA cases passed. The AVA run independently observed 0, 1 and 2 distinct SIDs for OFF, ordinary ON and overlapping ON. The two C++ e2e selectors built; the Windows Driver Manager rejected an unregistered DLL path (`IM002`), so that run is not counted. No driver was installed.
 - **Generated coverage:** Both fuzz workspaces passed 8 retained seeds and 640 deterministic generated cases. On Windows x64, three separate coverage-guided libFuzzer campaigns then completed 256 executions each (768 total) with nonzero coverage and no oracle failures. These were conformance runs without a memory sanitizer. The Linux PR container replays the seeds; the scheduled fuzz stage runs all three targets with their retained corpora. See the [conformance guide](../mssql-tds/fuzz/README-COVERAGE.md#mars-conformance).
 - **Ordinary and overlapping workloads:** The loopback native collector produced matched `connect_only` and `connect_close` samples and separate cold/warm overlap samples; its mock saw 134 physical connections with two distinct SIDs. The binding smoke exercised all three 100k-row Rust cases, Python `fetchone` and `fetchmany`, and the four-row JS connect/query/close case OFF and ON; each binding also exercised two simultaneous streams. The Rust overlap drained two 50k-row results. Mock rows verify work and routing, not database performance.
