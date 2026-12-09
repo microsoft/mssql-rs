@@ -2211,6 +2211,108 @@ mod tests {
         assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
     }
 
+    /// Every way a MARS statement's execution ends gives its session back: once
+    /// its cursor is closed it owns no session, a sibling statement runs, and
+    /// the connection resets, which needs every session idle.
+    #[test]
+    fn mars_statement_exits_give_the_session_back() {
+        use crate::api::disconnect::sql_disconnect;
+        use crate::api::odbc_types::{
+            SQL_ATTR_RESET_CONNECTION, SQL_CLOSE, SQL_ERROR, SQL_RESET_CONNECTION_YES, SQL_SUCCESS,
+            SqlPointer,
+        };
+        use crate::api::set_connect_attr::sql_set_connect_attr_w;
+        use crate::handles::dbc::DbcHandle;
+        use crate::test_support::MockServer;
+        use mssql_mock_tds::{LeadingError, QueryResponse, TerminalError};
+        use std::time::{Duration, Instant};
+
+        let mock = MockServer::start();
+        mock.register_query(
+            "SELECT FAILS",
+            QueryResponse::error_only(TerminalError::new(50000, 16, "fails")),
+        );
+        mock.register_query(
+            "SELECT EARLY",
+            QueryResponse::select_one().with_leading_error(LeadingError::new(50000, 16, "early")),
+        );
+        mock.register_query(
+            "SELECT SLOW",
+            QueryResponse::select_one().with_delay(Duration::from_secs(3)),
+        );
+        mock.register_query("SELECT 1", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc();
+        connect_mars(&h, &mock);
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let stmt = h.alloc_extra_stmt();
+        let sibling = h.alloc_extra_stmt();
+        let stmt_ref = unsafe { handle_from_raw::<StmtHandle>(stmt) };
+        let sibling_ref = unsafe { handle_from_raw::<StmtHandle>(sibling) };
+
+        for (exit, sql, timeout, cancel, state) in [
+            ("server error", "SELECT FAILS", 0, false, *b"42000"),
+            ("error before rows", "SELECT EARLY", 0, false, *b"42000"),
+            ("query timeout", "SELECT SLOW", 1, false, *b"HYT00"),
+            ("SQLCancel", "SELECT SLOW", 0, true, *b"HY008"),
+        ] {
+            stmt_ref.inner.lock().unwrap().query_timeout = timeout;
+            let rc = std::thread::scope(|scope| {
+                if cancel {
+                    let raw = stmt as usize;
+                    scope.spawn(move || {
+                        let stmt = unsafe { handle_from_raw::<StmtHandle>(raw as SqlHandle) };
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while !stmt.cancellation_state_for_test().0 {
+                            assert!(Instant::now() < deadline, "the execution did not start");
+                            std::thread::yield_now();
+                        }
+                        unsafe { crate::api::SQLCancel(raw as SqlHandle) }
+                    });
+                }
+                sql_exec_direct_w_safe(stmt, stmt_ref, sql.to_string())
+            });
+            assert_eq!(rc, SQL_ERROR, "{exit}");
+            assert_eq!(
+                stmt_ref.inner.lock().unwrap().diag_records[0].sql_state,
+                state,
+                "{exit}"
+            );
+            assert_eq!(
+                unsafe { crate::api::SQLFreeStmt(stmt, SQL_CLOSE) },
+                SQL_SUCCESS,
+                "{exit}"
+            );
+            assert!(
+                !dbc.inner.lock().unwrap().wire.owns_statement(stmt),
+                "{exit}: the statement still holds a session"
+            );
+            let run_sibling = |why: &str| {
+                assert_eq!(
+                    sql_exec_direct_w_safe(sibling, sibling_ref, "SELECT 1".to_string()),
+                    SQL_SUCCESS,
+                    "{exit}: {why}"
+                );
+                assert_eq!(
+                    unsafe { crate::api::SQLFreeStmt(sibling, SQL_CLOSE) },
+                    SQL_SUCCESS,
+                    "{exit}: {why}"
+                );
+            };
+            run_sibling("a sibling");
+            let reset = unsafe {
+                sql_set_connect_attr_w(
+                    h.dbc,
+                    SQL_ATTR_RESET_CONNECTION,
+                    SQL_RESET_CONNECTION_YES as usize as SqlPointer,
+                    0,
+                )
+            };
+            assert_eq!(reset, SQL_SUCCESS, "{exit}: no session may be held");
+            run_sibling("the request carrying the reset");
+        }
+        assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
+    }
+
     mod value_binding {
         use super::*;
         use crate::api::bind_param::sql_bind_parameter;
