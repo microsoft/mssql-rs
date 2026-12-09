@@ -13,6 +13,9 @@ pub(crate) mod named_pipes;
 pub mod network_transport;
 /// Parallel TCP connect for MultiSubnetFailover.
 pub mod parallel_connect;
+/// Session Multiplex Protocol (`[MC-SMP]`) framing and session multiplexing for MARS.
+#[allow(dead_code)] // split-staging(#954): removed in PR3
+pub(crate) mod smp;
 /// SSL/TLS stream handling.
 pub mod ssl_handler;
 /// High-level TDS transport abstraction.

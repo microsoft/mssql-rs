@@ -1,0 +1,1514 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Per-session `[MC-SMP]` state machine and sliding-window flow control (`MC-SMP 3.1`).
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use bytes::{Bytes, BytesMut};
+use tokio::time::Instant;
+use tracing::debug;
+
+use crate::connection::transport::smp::header::{
+    INITIAL_SMP_WINDOW, MAX_SMP_FRAME_LENGTH, SmpHeader,
+};
+use crate::core::TdsResult;
+use crate::error::Error;
+
+/// Local cap on concurrently queued/uncommitted outbound `DATA` frames per SID.
+///
+/// Independent of peer-advertised `WNDW` so a peer advertising a large window
+/// cannot induce unbounded outbound queue growth in the driver channel.
+pub(crate) const MAX_LOCAL_INFLIGHT_SENDS_PER_SID: u32 = INITIAL_SMP_WINDOW;
+
+/// Largest receive window (`WNDW` credit in packets) a session advertises in its `SYN`.
+///
+/// `MC-SMP 3.1.3.1` initializes `HighWaterForRecv` to 4, which caps a session at
+/// roughly two to four packets per round trip. SQL Server honors a larger
+/// advertised window; see `docs/protocols/spec-ambiguities.md` (`MC-SMP 3.1.3.1`).
+pub(crate) const MAX_SMP_RECV_WINDOW: u32 = 64;
+
+/// Largest receive window a session grows to while its reader keeps up.
+pub(crate) const MAX_GROWN_SMP_RECV_WINDOW: u32 = 1024;
+
+/// Retrieval rate at which a reader counts as fast enough to grow its window.
+///
+/// Each client `ACK` costs SQL Server sending time, so at this rate an `ACK` every
+/// quarter of a 64-packet window already takes several percent of throughput, and
+/// a grown window `ACK`s far less often. See `docs/protocols/spec-ambiguities.md`
+/// (`MC-SMP 3.1.3.1`).
+const WINDOW_GROWTH_MIN_BYTES_PER_SEC: u128 = 32 * 1024 * 1024;
+
+/// Allocations that received `DATA` payloads of one session are copied into:
+/// at most this many bytes, or [`RECV_ARENA_FRAMES`] payloads of the first size.
+///
+/// Payloads cut from one share it only with the same session's other payloads,
+/// so a paused session pins only its own bytes, plus at most two arenas around
+/// them. A session keeps its previous arena and copies into it again once its
+/// reader has dropped every payload cut from it, so a reader that keeps up
+/// alternates between two allocations.
+const RECV_ARENA_BYTES: usize = 64 * 1024;
+const RECV_ARENA_FRAMES: usize = 8;
+/// A shorter payload with no room left in the arena is copied alone: starting
+/// an arena costs a second allocation, which a short response never repays.
+const RECV_ARENA_MIN_PAYLOAD: usize = 1024;
+
+/// The bytes of an inbound `DATA` payload.
+enum RecvPayload<'a> {
+    /// Still in the read buffer; copied into the session's arena once valid.
+    Copy(&'a [u8]),
+    /// Already split off the read buffer by the session's own reader.
+    Taken(Bytes),
+}
+
+impl RecvPayload<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Copy(bytes) => bytes.len(),
+            Self::Taken(bytes) => bytes.len(),
+        }
+    }
+}
+
+/// Receive-window bounds, in packets, of every session on one connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SmpRecvWindow {
+    /// Window advertised in `SYN`.
+    pub(crate) base: u32,
+    /// Largest window a session grows to.
+    pub(crate) max: u32,
+}
+
+impl SmpRecvWindow {
+    /// Clamps `base` to `INITIAL_SMP_WINDOW..=MAX_SMP_RECV_WINDOW` and `max` to
+    /// `base..=MAX_GROWN_SMP_RECV_WINDOW`.
+    pub(crate) fn clamped(self) -> Self {
+        let base = self.base.clamp(INITIAL_SMP_WINDOW, MAX_SMP_RECV_WINDOW);
+        Self {
+            base,
+            max: self.max.clamp(base, MAX_GROWN_SMP_RECV_WINDOW),
+        }
+    }
+
+    /// Packets of growth the sessions of one connection share.
+    pub(crate) fn growth_pool_size(self) -> u32 {
+        let window = self.clamped();
+        window.max - window.base
+    }
+}
+
+impl From<u32> for SmpRecvWindow {
+    /// A window that never grows.
+    fn from(window: u32) -> Self {
+        Self {
+            base: window,
+            max: window,
+        }
+    }
+}
+
+/// Window growth, in packets of credit, shared by the sessions of one connection.
+///
+/// Credit is never revoked (`WNDW` must not regress, `MC-SMP 3.1.5.1`), so the pool
+/// bounds what grown sessions can buffer on top of their base windows.
+#[derive(Debug)]
+pub(crate) struct SmpRecvGrowthPool {
+    available: AtomicU32,
+    /// Growth steps granted so far.
+    grants: AtomicU64,
+}
+
+impl SmpRecvGrowthPool {
+    pub(crate) fn new(packets: u32) -> Self {
+        Self {
+            available: AtomicU32::new(packets),
+            grants: AtomicU64::new(0),
+        }
+    }
+
+    /// Takes up to `want` packets and returns how many were granted.
+    fn reserve(&self, want: u32) -> u32 {
+        let granted = self
+            .available
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |available| {
+                (available > 0 && want > 0).then(|| available - want.min(available))
+            })
+            .map_or(0, |available| want.min(available));
+        if granted > 0 {
+            self.grants.fetch_add(1, Ordering::Relaxed);
+        }
+        granted
+    }
+
+    fn release(&self, packets: u32) {
+        if packets > 0 {
+            self.available.fetch_add(packets, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn grants(&self) -> u64 {
+        self.grants.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available(&self) -> u32 {
+        self.available.load(Ordering::Relaxed)
+    }
+}
+
+/// `ACK` threshold for a window: every other packet at the `MC-SMP Appendix A <3>`
+/// default of 4, every quarter for larger base windows, and every half once grown,
+/// since every `ACK` costs SQL Server sending time. It never exceeds the window, so
+/// retrieving every packet the peer may send always advertises new credit and flow
+/// control cannot deadlock.
+fn ack_threshold(base_window: u32, window: u32) -> u32 {
+    let base = (base_window / 4).max(2);
+    if window > base_window {
+        base.max(window / 2)
+    } else {
+        base
+    }
+}
+
+/// One maximum frame per packet of credit, so a peer honoring both `WNDW` and
+/// [`MAX_SMP_FRAME_LENGTH`] never exceeds it.
+fn recv_budget(window: u32) -> usize {
+    window as usize * MAX_SMP_FRAME_LENGTH
+}
+
+/// `MC-SMP 3.1.5.2`: 32-bit wrapping sequence-number less-than comparison.
+#[inline]
+pub(crate) fn seq_lt(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
+
+/// `MC-SMP 3.1.5.2`: 32-bit wrapping sequence-number less-than-or-equal comparison.
+#[inline]
+pub(crate) fn seq_le(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) <= 0
+}
+
+/// `MC-SMP 3.1.5.2`: 32-bit wrapping sequence-number greater-than-or-equal comparison.
+#[inline]
+pub(crate) fn seq_ge(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) >= 0
+}
+
+/// `MC-SMP 3.1.1.2`: SMP session lifecycle states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SmpSessionState {
+    /// Active bidirectional session (`MC-SMP 3.3.2.2`).
+    Established,
+    /// Client sent `FIN`; awaiting peer `FIN` before SID recycling (`MC-SMP 3.1.4.4`).
+    FinSent,
+    /// Server sent `FIN`; no further server packets allowed (`MC-SMP 3.1.5.1.3`).
+    FinReceived,
+    /// Both sides exchanged `FIN` (or shutdown); SID may be recycled (`MC-SMP 3.1.1.2`).
+    Closed,
+}
+
+/// Outcome of processing an inbound SMP packet on a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct RecvOutcome {
+    /// True if `high_water_for_send` advanced and blocked senders should wake.
+    pub(crate) wake_senders: bool,
+    /// True if a `DATA` payload or `FIN` arrived and waiting readers should wake.
+    pub(crate) wake_readers: bool,
+    /// True if the session transitioned to `Closed` and its SID can be recycled.
+    pub(crate) recycle_sid: bool,
+}
+
+/// Per-SID `[MC-SMP]` Abstract Data Model (`MC-SMP 3.1.1.1` & `3.1.3.1`).
+#[derive(Debug)]
+pub(crate) struct SmpSessionCore {
+    pub(crate) sid: u16,
+    pub(crate) state: SmpSessionState,
+    /// Last `DATA` sequence number committed to the wire (`Session.SeqNumForSend`).
+    pub(crate) seq_num_for_send: u32,
+    /// Count of `DATA` ops reserved by callers and waiting in the driver queue.
+    pub(crate) reserved_sends: u32,
+    /// Peer receive high-water mark (`Session.HighWaterForSend`).
+    pub(crate) high_water_for_send: u32,
+    /// Last `DATA` sequence number received from peer (`Session.SeqNumForRecv`).
+    pub(crate) seq_num_for_recv: u32,
+    /// Local receive high-water mark advertised in `WNDW` (`Session.HighWaterForRecv`).
+    pub(crate) high_water_for_recv: u32,
+    /// Last `WNDW` value actually emitted to the wire (`Session.LastHighWaterForRecv`,
+    /// `MC-SMP Appendix A <3>`).
+    pub(crate) last_high_water_for_recv: u32,
+    /// True once `FIN` has been enqueued (linearizes `FIN` behind committed `DATA`).
+    pub(crate) closing: bool,
+    /// The session's `SYN` was stamped for the wire: its `DATA` may be written
+    /// without queueing behind it.
+    pub(crate) syn_stamped: bool,
+    /// Bounded queue of received `DATA` payloads (`Session.ReceivePacketQueue`).
+    pub(crate) recv_queue: VecDeque<Bytes>,
+    /// Cumulative payload bytes currently held in `recv_queue`.
+    pub(crate) recv_buffered_bytes: usize,
+    /// The rest of the arena the next payload is copied into ([`RECV_ARENA_BYTES`]).
+    recv_arena: BytesMut,
+    /// The previous arena, reused once no payload cut from it is left.
+    recv_spare_arena: BytesMut,
+    /// Arenas allocated, rather than reused, so far.
+    #[cfg(test)]
+    recv_arenas_allocated: u32,
+    /// Retrieved-packet advance that triggers a standalone `ACK` (`MC-SMP 3.1.5.2.3`).
+    ack_threshold: u32,
+    /// True while an `ACK` command is queued for the driver. It is stamped with the
+    /// latest window when dequeued, so further retrievals need not queue another.
+    ack_queued: bool,
+    /// Ceiling on `recv_buffered_bytes`: one maximum frame per window credit, so a
+    /// peer honoring both `WNDW` and [`MAX_SMP_FRAME_LENGTH`] never trips it.
+    /// SQL Server sends one TDS packet per frame, keeping actual use near
+    /// `window * packet_size`; a peer coalescing maximum frames can reach
+    /// `window * MAX_SMP_FRAME_LENGTH` per unread session.
+    recv_budget: usize,
+    /// Receive window: credit the peer holds once every retrieved packet is
+    /// advertised, so `high_water_for_recv` is always packets retrieved plus `window`.
+    window: u32,
+    base_window: u32,
+    max_window: u32,
+    /// Growth borrowed from `growth_pool` (`window - base_window`). It is returned
+    /// once the session can no longer buffer, while `window` itself never shrinks.
+    granted: u32,
+    growth_pool: Arc<SmpRecvGrowthPool>,
+    /// Rate block: packets of the current response retrieved since `block_start`,
+    /// counted until there are `window` of them.
+    block_start: Option<Instant>,
+    block_packets: u32,
+    block_bytes: usize,
+    /// The session's reader waits for a packet and counts in the connection's
+    /// read demand (`SmpShared::read_waiters`). Changed only under this core's
+    /// lock, and the count only on its transitions.
+    reader_waiting: bool,
+}
+
+impl SmpSessionCore {
+    /// Initializes a new client SMP session (`MC-SMP 3.1.3.1`) advertising
+    /// `window.base` packets of receive credit. While its reader keeps up, the
+    /// window grows to `window.max` with credit borrowed from `growth_pool`
+    /// (both clamped by [`SmpRecvWindow::clamped`]).
+    pub(crate) fn new(
+        sid: u16,
+        window: SmpRecvWindow,
+        growth_pool: Arc<SmpRecvGrowthPool>,
+    ) -> Self {
+        let SmpRecvWindow { base, max } = window.clamped();
+        Self {
+            sid,
+            state: SmpSessionState::Established,
+            seq_num_for_send: 0,
+            reserved_sends: 0,
+            high_water_for_send: INITIAL_SMP_WINDOW,
+            seq_num_for_recv: 0,
+            high_water_for_recv: base,
+            last_high_water_for_recv: base,
+            closing: false,
+            syn_stamped: false,
+            recv_queue: VecDeque::with_capacity(base as usize),
+            recv_buffered_bytes: 0,
+            recv_arena: BytesMut::new(),
+            recv_spare_arena: BytesMut::new(),
+            #[cfg(test)]
+            recv_arenas_allocated: 0,
+            ack_threshold: ack_threshold(base, base),
+            ack_queued: false,
+            recv_budget: recv_budget(base),
+            window: base,
+            base_window: base,
+            max_window: max,
+            granted: 0,
+            growth_pool,
+            block_start: None,
+            block_packets: 0,
+            block_bytes: 0,
+            reader_waiting: false,
+        }
+    }
+
+    /// Marks the session's reader as waiting; `true` if it was not.
+    pub(crate) fn begin_reader_wait(&mut self) -> bool {
+        !std::mem::replace(&mut self.reader_waiting, true)
+    }
+
+    /// Ends the session reader's wait; `true` if it was waiting.
+    pub(crate) fn end_reader_wait(&mut self) -> bool {
+        std::mem::take(&mut self.reader_waiting)
+    }
+
+    /// A session whose window never grows.
+    #[cfg(test)]
+    pub(crate) fn fixed(sid: u16, window: u32) -> Self {
+        Self::new(sid, window.into(), Arc::new(SmpRecvGrowthPool::new(0)))
+    }
+
+    /// True while the session holds window growth borrowed from its pool.
+    pub(crate) fn holds_grown_window(&self) -> bool {
+        self.granted > 0
+    }
+
+    /// True if a caller can reserve a new outbound `DATA` send slot without blocking.
+    pub(crate) fn can_reserve_send(&self) -> bool {
+        if self.closing || self.state != SmpSessionState::Established {
+            return false;
+        }
+        if self.reserved_sends >= MAX_LOCAL_INFLIGHT_SENDS_PER_SID {
+            return false;
+        }
+        let next_reserved_seq = self.seq_num_for_send.wrapping_add(self.reserved_sends);
+        seq_lt(next_reserved_seq, self.high_water_for_send)
+    }
+
+    /// Reserves one outbound `DATA` slot (`MC-SMP 3.1.4.3`, local quota enforced).
+    pub(crate) fn try_reserve_send(&mut self) -> bool {
+        if !self.can_reserve_send() {
+            return false;
+        }
+        self.reserved_sends += 1;
+        true
+    }
+
+    /// Releases a previously reserved outbound `DATA` slot on abort/failure.
+    pub(crate) fn release_reserved_send(&mut self) {
+        debug_assert!(self.reserved_sends > 0);
+        self.reserved_sends = self.reserved_sends.saturating_sub(1);
+    }
+
+    /// Builds the `SYN` header when opening this session (`MC-SMP 2.2.2`, `3.3.2.2`).
+    pub(crate) fn stamp_syn(&mut self) -> SmpHeader {
+        self.syn_stamped = true;
+        self.last_high_water_for_recv = self.high_water_for_recv;
+        SmpHeader::syn(self.sid, self.high_water_for_recv)
+    }
+
+    /// Stamps a `DATA` header at wire-commit time inside `SmpDriver` (`MC-SMP 3.1.5.2.1`).
+    ///
+    /// Consumes one reserved send slot, advances `seq_num_for_send`, and piggybacks
+    /// the current `high_water_for_recv` (updating `last_high_water_for_recv`).
+    pub(crate) fn stamp_data(&mut self, payload_len: usize) -> TdsResult<SmpHeader> {
+        debug_assert!(self.reserved_sends > 0);
+        self.reserved_sends = self.reserved_sends.saturating_sub(1);
+        if self.state != SmpSessionState::Established {
+            return Err(Error::ConnectionClosed(format!(
+                "Cannot send SMP DATA on session {} in state {:?}",
+                self.sid, self.state
+            )));
+        }
+        if !seq_lt(self.seq_num_for_send, self.high_water_for_send) {
+            return Err(Error::ProtocolError(format!(
+                "SMP send window exhausted on session {} (seq={}, high_water={})",
+                self.sid, self.seq_num_for_send, self.high_water_for_send
+            )));
+        }
+        self.seq_num_for_send = self.seq_num_for_send.wrapping_add(1);
+        self.last_high_water_for_recv = self.high_water_for_recv;
+        // A request or attention starts a new response, so the server's time to
+        // answer never counts against the reader's rate.
+        self.restart_rate_block();
+        SmpHeader::data(
+            self.sid,
+            payload_len,
+            self.seq_num_for_send,
+            self.high_water_for_recv,
+        )
+    }
+
+    /// Stamps an `ACK` header if `high_water_for_recv` has advanced past
+    /// `last_high_water_for_recv`; returns `None` if an intervening `DATA`
+    /// already piggybacked the latest window (`MC-SMP 3.1.5.2.3`, `Appendix A <3>`).
+    pub(crate) fn stamp_ack_if_needed(&mut self) -> Option<SmpHeader> {
+        self.ack_queued = false;
+        if self.state != SmpSessionState::Established {
+            return None;
+        }
+        if self.high_water_for_recv == self.last_high_water_for_recv {
+            return None;
+        }
+        self.last_high_water_for_recv = self.high_water_for_recv;
+        Some(SmpHeader::ack(
+            self.sid,
+            self.seq_num_for_send,
+            self.high_water_for_recv,
+        ))
+    }
+
+    /// Marks the session as closing under lock before enqueueing `FIN`.
+    /// Returns `false` if `FIN` was already queued or session is already closed.
+    pub(crate) fn mark_closing(&mut self) -> bool {
+        if self.closing
+            || matches!(
+                self.state,
+                SmpSessionState::FinSent | SmpSessionState::Closed
+            )
+        {
+            return false;
+        }
+        self.closing = true;
+        true
+    }
+
+    /// Stamps `FIN` at wire-commit time inside `SmpDriver` (`MC-SMP 3.1.4.4`).
+    /// Returns `(header, recycle_sid)` where `recycle_sid` is true when transitioning
+    /// `FinReceived -> Closed`.
+    pub(crate) fn stamp_fin(&mut self) -> Option<(SmpHeader, bool)> {
+        let recycle_sid = match self.state {
+            SmpSessionState::Established => {
+                self.state = SmpSessionState::FinSent;
+                false
+            }
+            SmpSessionState::FinReceived => {
+                self.state = SmpSessionState::Closed;
+                true
+            }
+            SmpSessionState::FinSent | SmpSessionState::Closed => return None,
+        };
+        self.last_high_water_for_recv = self.high_water_for_recv;
+        self.refund_growth_if_drained();
+        let hdr = SmpHeader::fin(self.sid, self.seq_num_for_send, self.high_water_for_recv);
+        Some((hdr, recycle_sid))
+    }
+
+    /// Processes an inbound `DATA` packet (`MC-SMP 3.1.5.1` & `3.1.5.1.1`),
+    /// copying `payload` out of the read buffer only once the frame is valid.
+    pub(crate) fn on_recv_data(
+        &mut self,
+        header: &SmpHeader,
+        payload: &[u8],
+    ) -> TdsResult<RecvOutcome> {
+        self.on_recv_payload(header, RecvPayload::Copy(payload))
+    }
+
+    /// As [`Self::on_recv_data`], for a payload the session's own reader split off
+    /// the connection's read buffer instead of copying it into an arena. The reader
+    /// consumes it before reading the stream again, so the buffer can be reused.
+    pub(crate) fn on_recv_taken_data(
+        &mut self,
+        header: &SmpHeader,
+        payload: Bytes,
+    ) -> TdsResult<RecvOutcome> {
+        self.on_recv_payload(header, RecvPayload::Taken(payload))
+    }
+
+    fn on_recv_payload(
+        &mut self,
+        header: &SmpHeader,
+        payload: RecvPayload<'_>,
+    ) -> TdsResult<RecvOutcome> {
+        match self.state {
+            // MC-SMP 3.1.5.1.1 Note: DATA received in FIN_SENT is ignored until peer FIN.
+            SmpSessionState::FinSent => {
+                if !seq_ge(header.wndw, self.high_water_for_send) {
+                    return Err(Error::ProtocolError(format!(
+                        "SMP WNDW regressed in FinSent on session {} ({} < {})",
+                        self.sid, header.wndw, self.high_water_for_send
+                    )));
+                }
+                return Ok(RecvOutcome::default());
+            }
+            SmpSessionState::FinReceived | SmpSessionState::Closed => {
+                return Err(Error::ProtocolError(format!(
+                    "SMP DATA received on session {} in state {:?} (MC-SMP 3.1.5.1.1)",
+                    self.sid, self.state
+                )));
+            }
+            SmpSessionState::Established => {}
+        }
+
+        if !seq_ge(header.wndw, self.high_water_for_send) {
+            return Err(Error::ProtocolError(format!(
+                "SMP DATA WNDW regressed on session {} (got {}, current {})",
+                self.sid, header.wndw, self.high_water_for_send
+            )));
+        }
+
+        let expected_seq = self.seq_num_for_recv.wrapping_add(1);
+        if header.seqnum != expected_seq {
+            return Err(Error::ProtocolError(format!(
+                "SMP DATA SEQNUM out of order on session {}: expected {expected_seq}, got {}",
+                self.sid, header.seqnum
+            )));
+        }
+        if !seq_le(header.seqnum, self.high_water_for_recv) {
+            return Err(Error::ProtocolError(format!(
+                "SMP DATA SEQNUM {} exceeded receive window {} on session {}",
+                header.seqnum, self.high_water_for_recv, self.sid
+            )));
+        }
+
+        let next_buffered = self.recv_buffered_bytes.saturating_add(payload.len());
+        if next_buffered > self.recv_budget {
+            return Err(Error::ProtocolError(format!(
+                "SMP receive buffer budget exceeded on session {} ({next_buffered} > {})",
+                self.sid, self.recv_budget
+            )));
+        }
+
+        self.seq_num_for_recv = header.seqnum;
+        let wake_senders = header.wndw != self.high_water_for_send;
+        self.high_water_for_send = header.wndw;
+        self.recv_buffered_bytes = next_buffered;
+        let payload = match payload {
+            RecvPayload::Copy(bytes) => self.copy_out(bytes),
+            RecvPayload::Taken(bytes) => bytes,
+        };
+        self.recv_queue.push_back(payload);
+
+        Ok(RecvOutcome {
+            wake_senders,
+            wake_readers: true,
+            recycle_sid: false,
+        })
+    }
+
+    /// Copies a received payload into the session's arena ([`RECV_ARENA_BYTES`]).
+    fn copy_out(&mut self, payload: &[u8]) -> Bytes {
+        if self.recv_arena.capacity() < payload.len() {
+            if payload.len() < RECV_ARENA_MIN_PAYLOAD {
+                return Bytes::copy_from_slice(payload);
+            }
+            let size = (payload.len() * RECV_ARENA_FRAMES)
+                .min(RECV_ARENA_BYTES)
+                .max(payload.len());
+            if self.recv_spare_arena.try_reclaim(size) {
+                std::mem::swap(&mut self.recv_arena, &mut self.recv_spare_arena);
+            } else if !self.recv_arena.try_reclaim(size) {
+                let full = std::mem::replace(&mut self.recv_arena, BytesMut::with_capacity(size));
+                self.recv_spare_arena = full;
+                #[cfg(test)]
+                {
+                    self.recv_arenas_allocated += 1;
+                }
+            }
+        }
+        self.recv_arena.extend_from_slice(payload);
+        self.recv_arena.split().freeze()
+    }
+
+    /// Frees the arenas once nothing is queued, so an idle cached session holds
+    /// no receive memory.
+    pub(crate) fn release_recv_arena(&mut self) {
+        if self.recv_queue.is_empty() {
+            self.recv_arena = BytesMut::new();
+            self.recv_spare_arena = BytesMut::new();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recv_arena_capacity(&self) -> usize {
+        self.recv_arena.capacity() + self.recv_spare_arena.capacity()
+    }
+
+    /// Processes an inbound `ACK` packet (`MC-SMP 3.1.5.1.2`).
+    pub(crate) fn on_recv_ack(&mut self, header: &SmpHeader) -> TdsResult<RecvOutcome> {
+        match self.state {
+            SmpSessionState::FinReceived | SmpSessionState::Closed => {
+                return Err(Error::ProtocolError(format!(
+                    "SMP ACK received on session {} in state {:?} (MC-SMP 3.1.5.1.2)",
+                    self.sid, self.state
+                )));
+            }
+            // In FinSent, peer may have sent an ACK after DATA we ignored; only reject WNDW regression.
+            SmpSessionState::FinSent => {
+                if !seq_ge(header.wndw, self.high_water_for_send) {
+                    return Err(Error::ProtocolError(format!(
+                        "SMP ACK WNDW regressed in FinSent on session {} (got {}, current {})",
+                        self.sid, header.wndw, self.high_water_for_send
+                    )));
+                }
+                return Ok(RecvOutcome::default());
+            }
+            SmpSessionState::Established => {}
+        }
+
+        if header.seqnum != self.seq_num_for_recv {
+            return Err(Error::ProtocolError(format!(
+                "SMP ACK SEQNUM mismatch on session {}: expected {}, got {} (MC-SMP 3.1.5.1.2)",
+                self.sid, self.seq_num_for_recv, header.seqnum
+            )));
+        }
+        if !seq_ge(header.wndw, self.high_water_for_send) {
+            return Err(Error::ProtocolError(format!(
+                "SMP ACK WNDW regressed on session {} (got {}, current {})",
+                self.sid, header.wndw, self.high_water_for_send
+            )));
+        }
+
+        let wake_senders = header.wndw != self.high_water_for_send;
+        self.high_water_for_send = header.wndw;
+        Ok(RecvOutcome {
+            wake_senders,
+            wake_readers: false,
+            recycle_sid: false,
+        })
+    }
+
+    /// Processes an inbound `FIN` packet (`MC-SMP 3.1.5.1.3`).
+    pub(crate) fn on_recv_fin(&mut self, header: &SmpHeader) -> TdsResult<RecvOutcome> {
+        if !seq_ge(header.wndw, self.high_water_for_send) {
+            return Err(Error::ProtocolError(format!(
+                "SMP FIN WNDW regressed on session {} (got {}, current {})",
+                self.sid, header.wndw, self.high_water_for_send
+            )));
+        }
+        match self.state {
+            SmpSessionState::Established => {
+                self.state = SmpSessionState::FinReceived;
+                self.refund_growth_if_drained();
+                Ok(RecvOutcome {
+                    wake_senders: true,
+                    wake_readers: true,
+                    recycle_sid: false,
+                })
+            }
+            // MC-SMP 3.1.5.1.3: in FinSent, peer FIN completes close and recycles SID.
+            // SEQNUM check is optional (MAY) because peer may have sent DATA ignored in FinSent.
+            SmpSessionState::FinSent => {
+                self.state = SmpSessionState::Closed;
+                self.recv_queue.clear();
+                self.recv_buffered_bytes = 0;
+                self.refund_growth_if_drained();
+                Ok(RecvOutcome {
+                    wake_senders: true,
+                    wake_readers: true,
+                    recycle_sid: true,
+                })
+            }
+            SmpSessionState::FinReceived | SmpSessionState::Closed => {
+                Err(Error::ProtocolError(format!(
+                    "Duplicate SMP FIN received on session {} in state {:?} (MC-SMP 3.1.5.1.3)",
+                    self.sid, self.state
+                )))
+            }
+        }
+    }
+
+    /// Pops one received `DATA` payload for the higher layer (`MC-SMP 3.1.4.2`,
+    /// `3.1.5.2.2`, `Appendix A <3>`).
+    ///
+    /// Increments `high_water_for_recv` by 1, grows the window when the reader keeps
+    /// up (reading `now` at most once), and returns `(payload, should_enqueue_ack)`.
+    pub(crate) fn consume_recv_packet(
+        &mut self,
+        now: impl FnOnce() -> Instant,
+    ) -> Option<(Bytes, bool)> {
+        let payload = self.recv_queue.pop_front()?;
+        self.recv_buffered_bytes = self.recv_buffered_bytes.saturating_sub(payload.len());
+        self.high_water_for_recv = self.high_water_for_recv.wrapping_add(1);
+
+        let open = self.state == SmpSessionState::Established && !self.closing;
+        let grew = open && self.count_toward_growth(payload.len(), now);
+        // MC-SMP 3.1.5.2.3: delayed ACK once HighWaterForRecv - LastHighWaterForRecv
+        // reaches the threshold; DATA sent in between piggybacks the window instead.
+        // Growth is advertised at once, even off the threshold schedule.
+        let unacked_advance = self
+            .high_water_for_recv
+            .wrapping_sub(self.last_high_water_for_recv);
+        let should_ack =
+            open && !self.ack_queued && (grew || unacked_advance >= self.ack_threshold);
+        self.ack_queued |= should_ack;
+        self.refund_growth_if_drained();
+        Some((payload, should_ack))
+    }
+
+    /// Counts one retrieved packet toward the current block of `window` packets.
+    /// When the block completes at [`WINDOW_GROWTH_MIN_BYTES_PER_SEC`] or faster,
+    /// grows the window; returns `true` if it grew.
+    fn count_toward_growth(&mut self, payload_len: usize, now: impl FnOnce() -> Instant) -> bool {
+        if self.window >= self.max_window {
+            return false;
+        }
+        self.block_packets += 1;
+        self.block_bytes += payload_len;
+        if self.block_packets == 1 {
+            self.block_start = Some(now());
+            return false;
+        }
+        if self.block_packets < self.window {
+            return false;
+        }
+        let bytes = self.block_bytes as u128;
+        let elapsed = self
+            .block_start
+            .map(|start| now().saturating_duration_since(start));
+        self.restart_rate_block();
+        let fast = elapsed.is_some_and(|elapsed| {
+            bytes > 0
+                && bytes * 1_000_000_000 >= WINDOW_GROWTH_MIN_BYTES_PER_SEC * elapsed.as_nanos()
+        });
+        fast && self.grow_window()
+    }
+
+    /// Borrows up to three more windows of credit from the pool, capped at
+    /// `max_window`, and raises `high_water_for_recv` by the same amount, keeping it
+    /// equal to packets retrieved plus `window`.
+    fn grow_window(&mut self) -> bool {
+        let want = (self.max_window - self.window).min(self.window.saturating_mul(3));
+        let delta = self.growth_pool.reserve(want);
+        if delta == 0 {
+            return false;
+        }
+        self.window += delta;
+        self.granted += delta;
+        self.high_water_for_recv = self.high_water_for_recv.wrapping_add(delta);
+        self.ack_threshold = ack_threshold(self.base_window, self.window);
+        self.recv_budget = recv_budget(self.window);
+        debug!(
+            sid = self.sid,
+            window = self.window,
+            ack_threshold = self.ack_threshold,
+            "SMP receive window grew"
+        );
+        true
+    }
+
+    fn restart_rate_block(&mut self) {
+        self.block_start = None;
+        self.block_packets = 0;
+        self.block_bytes = 0;
+    }
+
+    /// Returns borrowed growth to the pool once the session can no longer buffer:
+    /// it is past `FIN` and nothing it received is left.
+    fn refund_growth_if_drained(&mut self) {
+        if self.granted > 0
+            && self.state != SmpSessionState::Established
+            && self.recv_queue.is_empty()
+        {
+            self.growth_pool.release(std::mem::take(&mut self.granted));
+        }
+    }
+}
+
+impl Drop for SmpSessionCore {
+    fn drop(&mut self) {
+        // Free the queued payloads before their credit is lent to another session.
+        self.recv_queue.clear();
+        self.recv_arena = BytesMut::new();
+        self.recv_spare_arena = BytesMut::new();
+        self.growth_pool.release(std::mem::take(&mut self.granted));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn initial_adm_values() {
+        let s = SmpSessionCore::fixed(0, INITIAL_SMP_WINDOW);
+        assert_eq!(s.state, SmpSessionState::Established);
+        assert_eq!(s.seq_num_for_send, 0);
+        assert_eq!(s.high_water_for_send, 4);
+        assert_eq!(s.seq_num_for_recv, 0);
+        assert_eq!(s.high_water_for_recv, 4);
+        assert_eq!(s.last_high_water_for_recv, 4);
+        assert!(s.recv_queue.is_empty());
+    }
+
+    #[test]
+    fn seqnum_32bit_wraparound() {
+        let mut s = SmpSessionCore::fixed(1, INITIAL_SMP_WINDOW);
+        s.seq_num_for_send = u32::MAX - 1;
+        s.high_water_for_send = 2; // 4 credits across wrap: FFFF_FFFF, 0, 1, 2
+        s.seq_num_for_recv = u32::MAX - 1;
+        s.high_water_for_recv = 2;
+        s.last_high_water_for_recv = 2;
+
+        for expected_seq in [u32::MAX, 0, 1, 2] {
+            assert!(s.try_reserve_send());
+            let hdr = s.stamp_data(10).expect("within wrapped send window");
+            assert_eq!(hdr.seqnum, expected_seq);
+        }
+        assert!(!s.try_reserve_send());
+
+        let ack = SmpHeader::ack(1, u32::MAX - 1, 6);
+        let out = s.on_recv_ack(&ack).expect("valid wrapped ACK");
+        assert!(out.wake_senders);
+        assert_eq!(s.high_water_for_send, 6);
+        assert!(s.try_reserve_send());
+
+        for incoming_seq in [u32::MAX, 0, 1, 2] {
+            let hdr = SmpHeader::data(1, 3, incoming_seq, 6).unwrap();
+            s.on_recv_data(&hdr, b"abc").expect("valid wrapped DATA");
+        }
+        assert_eq!(s.seq_num_for_recv, 2);
+
+        let overflow = SmpHeader::data(1, 3, 3, 6).unwrap();
+        assert!(matches!(
+            s.on_recv_data(&overflow, b"abc"),
+            Err(Error::ProtocolError(_))
+        ));
+
+        let (_, ack1) = s.consume_recv_packet(Instant::now).unwrap();
+        assert!(!ack1);
+        let (_, ack2) = s.consume_recv_packet(Instant::now).unwrap();
+        assert!(ack2);
+        assert_eq!(s.high_water_for_recv, 4);
+    }
+
+    #[test]
+    fn rejects_out_of_order_data() {
+        let mut s = SmpSessionCore::fixed(2, INITIAL_SMP_WINDOW);
+        let bad = SmpHeader::data(2, 1, 2, 4).unwrap();
+        assert!(matches!(
+            s.on_recv_data(&bad, b"x"),
+            Err(Error::ProtocolError(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_ack_seqnum_mismatch() {
+        let mut s = SmpSessionCore::fixed(2, INITIAL_SMP_WINDOW);
+        let bad_ack = SmpHeader::ack(2, 1, 6);
+        assert!(matches!(
+            s.on_recv_ack(&bad_ack),
+            Err(Error::ProtocolError(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_window_regression() {
+        let mut s = SmpSessionCore::fixed(2, INITIAL_SMP_WINDOW);
+        let bad_ack = SmpHeader::ack(2, 0, 3);
+        assert!(matches!(
+            s.on_recv_ack(&bad_ack),
+            Err(Error::ProtocolError(_))
+        ));
+
+        let bad_data = SmpHeader::data(2, 1, 1, 3).unwrap();
+        assert!(matches!(
+            s.on_recv_data(&bad_data, b"x"),
+            Err(Error::ProtocolError(_))
+        ));
+    }
+
+    #[test]
+    fn fin_sent_ignores_data_until_peer_fin() {
+        let mut s = SmpSessionCore::fixed(3, INITIAL_SMP_WINDOW);
+        assert!(s.mark_closing());
+        let (fin_hdr, recycle) = s.stamp_fin().expect("emits FIN");
+        assert_eq!(fin_hdr.seqnum, 0);
+        assert!(!recycle);
+        assert_eq!(s.state, SmpSessionState::FinSent);
+
+        let late_data = SmpHeader::data(3, 4, 1, 4).unwrap();
+        let out = s
+            .on_recv_data(&late_data, b"late")
+            .expect("DATA ignored in FinSent");
+        assert!(!out.wake_readers);
+        assert!(s.recv_queue.is_empty());
+
+        let peer_fin = SmpHeader::fin(3, 1, 4);
+        let out = s.on_recv_fin(&peer_fin).expect("FIN closes session");
+        assert!(out.recycle_sid);
+        assert_eq!(s.state, SmpSessionState::Closed);
+    }
+
+    #[test]
+    fn fin_received_rejects_data_ack_fin() {
+        let mut s = SmpSessionCore::fixed(4, INITIAL_SMP_WINDOW);
+        let out = s.on_recv_fin(&SmpHeader::fin(4, 0, 4)).unwrap();
+        assert!(!out.recycle_sid);
+        assert_eq!(s.state, SmpSessionState::FinReceived);
+
+        assert!(matches!(
+            s.on_recv_data(&SmpHeader::data(4, 1, 1, 4).unwrap(), b"a"),
+            Err(Error::ProtocolError(_))
+        ));
+        assert!(matches!(
+            s.on_recv_ack(&SmpHeader::ack(4, 0, 6)),
+            Err(Error::ProtocolError(_))
+        ));
+        assert!(matches!(
+            s.on_recv_fin(&SmpHeader::fin(4, 0, 4)),
+            Err(Error::ProtocolError(_))
+        ));
+
+        assert!(s.mark_closing());
+        let (_, recycle) = s.stamp_fin().expect("reply FIN");
+        assert!(recycle);
+        assert_eq!(s.state, SmpSessionState::Closed);
+    }
+
+    #[test]
+    fn local_send_quota_bounds_large_peer_window() {
+        let mut s = SmpSessionCore::fixed(7, INITIAL_SMP_WINDOW);
+        s.on_recv_ack(&SmpHeader::ack(7, 0, 100)).unwrap();
+        for _ in 0..MAX_LOCAL_INFLIGHT_SENDS_PER_SID {
+            assert!(s.try_reserve_send());
+        }
+        assert!(!s.try_reserve_send());
+    }
+
+    /// Receives `count` DATA packets after `seq_num_for_recv`, then retrieves them
+    /// all, stamping each signaled ACK as the driver would. Returns the WNDW
+    /// values the ACKs advertised.
+    fn deliver_and_retrieve(s: &mut SmpSessionCore, count: u32) -> Vec<u32> {
+        let sid = s.sid;
+        for _ in 0..count {
+            let seq = s.seq_num_for_recv.wrapping_add(1);
+            let hdr = SmpHeader::data(sid, 1, seq, s.high_water_for_send).unwrap();
+            s.on_recv_data(&hdr, b"x")
+                .expect("DATA within the advertised window");
+        }
+        let mut acked = Vec::new();
+        while let Some((_, should_ack)) = s.consume_recv_packet(Instant::now) {
+            if should_ack {
+                acked.push(s.stamp_ack_if_needed().expect("ACK stamped").wndw);
+            }
+        }
+        acked
+    }
+
+    #[test]
+    fn wide_window_admits_full_credit_and_acks_every_quarter() {
+        let mut s = SmpSessionCore::fixed(9, 64);
+        assert_eq!(s.stamp_syn(), SmpHeader::syn(9, 64));
+
+        // The peer may send all 64 packets without hearing back.
+        assert_eq!(deliver_and_retrieve(&mut s, 64), vec![80, 96, 112, 128]);
+
+        // Credit beyond the advertised high-water mark is still refused.
+        for seq in 65..=128 {
+            let hdr = SmpHeader::data(9, 1, seq, 4).unwrap();
+            s.on_recv_data(&hdr, b"x").unwrap();
+        }
+        let over = SmpHeader::data(9, 1, 129, 4).unwrap();
+        assert!(matches!(
+            s.on_recv_data(&over, b"x"),
+            Err(Error::ProtocolError(_))
+        ));
+    }
+
+    #[test]
+    fn one_queued_ack_per_session_carries_the_latest_window() {
+        let mut s = SmpSessionCore::fixed(2, 64);
+        for seq in 1..=56u32 {
+            let hdr = SmpHeader::data(2, 1, seq, 4).unwrap();
+            s.on_recv_data(&hdr, b"x").unwrap();
+        }
+        // The driver has not dequeued the ACK yet: later retrievals do not queue more.
+        let signals: Vec<bool> = (0..40)
+            .map(|_| s.consume_recv_packet(Instant::now).unwrap().1)
+            .collect();
+        assert_eq!(signals.iter().filter(|&&queued| queued).count(), 1);
+        assert!(signals[15], "the 16th retrieval reaches the threshold");
+        assert_eq!(s.stamp_ack_if_needed(), Some(SmpHeader::ack(2, 0, 104)));
+
+        // A fresh quarter window must be retrieved before the next ACK.
+        let signals: Vec<bool> = (0..16)
+            .map(|_| s.consume_recv_packet(Instant::now).unwrap().1)
+            .collect();
+        assert_eq!(signals.iter().filter(|&&queued| queued).count(), 1);
+        assert!(signals[15]);
+        assert_eq!(s.stamp_ack_if_needed(), Some(SmpHeader::ack(2, 0, 120)));
+    }
+
+    /// The delayed-ACK threshold never exceeds the window, so once the client
+    /// retrieves everything a compliant peer sent and the signaled ACKs are stamped,
+    /// the peer holds at least `window - threshold + 1` packets of credit (no
+    /// flow-control deadlock), with or without window growth.
+    #[test]
+    fn retrieving_everything_sent_always_leaves_peer_credit() {
+        for requested in [0, 1, 4, 5, 11, 12, 16, 63, 64, 65, 10_000] {
+            for max in [requested, MAX_GROWN_SMP_RECV_WINDOW] {
+                let window = SmpRecvWindow {
+                    base: requested,
+                    max,
+                };
+                let pool = Arc::new(SmpRecvGrowthPool::new(window.growth_pool_size()));
+                let mut s = SmpSessionCore::new(1, window, pool);
+                let mut advertised = s.stamp_syn().wndw;
+                let mut sent = 0u32;
+                // Every retrieval at one instant: a fast reader that grows if it may.
+                let at = Instant::now();
+                for round in 0..8 {
+                    let credit = advertised - sent;
+                    let min_credit = s.window - s.ack_threshold + 1;
+                    assert!(
+                        credit >= min_credit,
+                        "{window:?} round {round}: credit {credit} < {min_credit}"
+                    );
+                    for _ in 0..credit {
+                        sent += 1;
+                        let hdr = SmpHeader::data(1, 1, sent, 4).unwrap();
+                        s.on_recv_data(&hdr, b"x").unwrap();
+                    }
+                    while let Some((_, should_ack)) = s.consume_recv_packet(|| at) {
+                        if should_ack {
+                            advertised = s.stamp_ack_if_needed().expect("ACK stamped").wndw;
+                        }
+                    }
+                }
+                let grows = window.clamped().max > window.clamped().base;
+                assert_eq!(s.window, window.clamped().max, "{window:?} grows: {grows}");
+            }
+        }
+    }
+
+    static PACKET: [u8; 8000] = [0; 8000];
+
+    /// A session with a 64-packet base window that may grow to 1024, sharing `pool`.
+    fn growing(sid: u16, pool: &Arc<SmpRecvGrowthPool>) -> SmpSessionCore {
+        let window = SmpRecvWindow {
+            base: 64,
+            max: 1024,
+        };
+        SmpSessionCore::new(sid, window, Arc::clone(pool))
+    }
+
+    /// Receives `count` DATA packets of `len` bytes after `seq_num_for_recv`.
+    fn deliver(s: &mut SmpSessionCore, count: u32, len: usize) {
+        for _ in 0..count {
+            let seq = s.seq_num_for_recv.wrapping_add(1);
+            let hdr = SmpHeader::data(s.sid, len, seq, s.high_water_for_send).unwrap();
+            s.on_recv_data(&hdr, &PACKET[..len])
+                .expect("DATA within the advertised window");
+        }
+    }
+
+    /// Retrieves `count` packets, one every `gap` from `start`, stamping each
+    /// signaled ACK as the driver would. Returns the WNDW values the ACKs advertised.
+    fn retrieve(s: &mut SmpSessionCore, count: u32, start: Instant, gap: Duration) -> Vec<u32> {
+        let mut acked = Vec::new();
+        for i in 0..count {
+            let (_, should_ack) = s
+                .consume_recv_packet(|| start + gap * i)
+                .expect("packet queued");
+            if should_ack {
+                acked.push(s.stamp_ack_if_needed().expect("ACK stamped").wndw);
+            }
+        }
+        acked
+    }
+
+    #[test]
+    fn fast_reader_grows_its_window_and_acks_less_often() {
+        let pool = Arc::new(SmpRecvGrowthPool::new(960));
+        let mut s = growing(1, &pool);
+        let t0 = Instant::now();
+        let fast = Duration::from_micros(200);
+        assert_eq!(s.stamp_syn().wndw, 64);
+
+        // 64 packets of 8000 bytes retrieved in 12.6 ms (39 MiB/s): 64 -> 256 packets,
+        // advertised at once, and an ACK every half window from then on.
+        deliver(&mut s, 64, 8000);
+        assert_eq!(retrieve(&mut s, 64, t0, fast), vec![80, 96, 112, 320]);
+        assert_eq!(
+            (s.window, s.ack_threshold, s.granted, pool.available()),
+            (256, 128, 192, 768)
+        );
+
+        // The next block is a whole grown window; it grows to the 1024-packet cap.
+        deliver(&mut s, 256, 8000);
+        assert_eq!(retrieve(&mut s, 256, t0, fast / 4), vec![448, 1344]);
+        assert_eq!(
+            (s.window, s.ack_threshold, s.granted, pool.available()),
+            (1024, 512, 960, 0)
+        );
+
+        deliver(&mut s, 1024, 8000);
+        assert_eq!(retrieve(&mut s, 1024, t0, fast / 16), vec![1856, 2368]);
+        assert_eq!(s.window, 1024);
+    }
+
+    #[test]
+    fn growth_needs_32_mib_per_second_of_payload() {
+        // 64 x 8000 bytes over 63 gaps: 240 us is 32.3 MiB/s, 245 us is 31.6 MiB/s.
+        for (gap_us, grows) in [(240, true), (245, false)] {
+            let pool = Arc::new(SmpRecvGrowthPool::new(960));
+            let mut s = growing(1, &pool);
+            deliver(&mut s, 64, 8000);
+            retrieve(&mut s, 64, Instant::now(), Duration::from_micros(gap_us));
+            assert_eq!(s.window > 64, grows, "{gap_us} us per packet");
+        }
+
+        // The rate counts bytes: half the packets empty at a fast pace is too slow.
+        let pool = Arc::new(SmpRecvGrowthPool::new(960));
+        let mut s = growing(1, &pool);
+        deliver(&mut s, 32, 8000);
+        deliver(&mut s, 32, 0);
+        retrieve(&mut s, 64, Instant::now(), Duration::from_micros(200));
+        assert_eq!(s.window, 64);
+    }
+
+    #[test]
+    fn rate_blocks_restart_with_each_response_and_include_pauses() {
+        let pool = Arc::new(SmpRecvGrowthPool::new(960));
+        let mut s = growing(1, &pool);
+        let t0 = Instant::now();
+        let fast = Duration::from_micros(200);
+
+        // A request between two fast halves restarts the block.
+        deliver(&mut s, 32, 8000);
+        retrieve(&mut s, 32, t0, fast);
+        assert!(s.try_reserve_send());
+        s.stamp_data(3).unwrap();
+        deliver(&mut s, 32, 8000);
+        retrieve(&mut s, 32, t0, fast);
+        assert_eq!(s.window, 64);
+
+        // A block that spans a 50 ms pause is slow; the next fast block grows.
+        let resume = t0 + Duration::from_millis(50);
+        deliver(&mut s, 32, 8000);
+        retrieve(&mut s, 32, resume, fast);
+        assert_eq!(s.window, 64);
+        deliver(&mut s, 64, 8000);
+        retrieve(&mut s, 64, resume + Duration::from_millis(10), fast);
+        assert_eq!(s.window, 256);
+    }
+
+    #[test]
+    fn growth_needs_an_open_session_and_payload_bytes() {
+        let pool = Arc::new(SmpRecvGrowthPool::new(960));
+        let at = Instant::now();
+
+        // Empty DATA retrieved at once is no evidence of a fast reader.
+        let mut empty = growing(1, &pool);
+        deliver(&mut empty, 64, 0);
+        retrieve(&mut empty, 64, at, Duration::ZERO);
+
+        let mut closing = growing(2, &pool);
+        deliver(&mut closing, 64, 8000);
+        assert!(closing.mark_closing());
+        retrieve(&mut closing, 64, at, Duration::ZERO);
+
+        let mut fin = growing(3, &pool);
+        deliver(&mut fin, 64, 8000);
+        fin.on_recv_fin(&SmpHeader::fin(3, 0, 4)).unwrap();
+        retrieve(&mut fin, 64, at, Duration::ZERO);
+
+        assert_eq!((empty.window, closing.window, fin.window), (64, 64, 64));
+        assert_eq!(pool.available(), 960);
+    }
+
+    #[test]
+    fn partial_grant_sizes_the_window_and_the_next_block() {
+        let pool = Arc::new(SmpRecvGrowthPool::new(11));
+        let mut s = growing(1, &pool);
+        let at = Instant::now();
+        deliver(&mut s, 64, 8000);
+        retrieve(&mut s, 64, at, Duration::ZERO);
+        assert_eq!(
+            (s.window, s.ack_threshold, s.granted, pool.available()),
+            (75, 37, 11, 0)
+        );
+
+        // Credit freed elsewhere is taken by the 75th packet of the next block.
+        pool.release(100);
+        deliver(&mut s, 74, 8000);
+        retrieve(&mut s, 74, at, Duration::ZERO);
+        assert_eq!(s.window, 75);
+        deliver(&mut s, 1, 8000);
+        retrieve(&mut s, 1, at, Duration::ZERO);
+        assert_eq!((s.window, s.granted, pool.available()), (175, 111, 0));
+    }
+
+    #[test]
+    fn growth_is_advertised_at_once_even_off_the_ack_schedule() {
+        // A one-packet grant: 64 -> 65 packets, with an ACK every 32 from then on.
+        for (pool_size, advertised) in [(1, Some(129)), (0, None)] {
+            let pool = Arc::new(SmpRecvGrowthPool::new(pool_size));
+            let mut s = growing(1, &pool);
+            let at = Instant::now();
+            deliver(&mut s, 64, 8000);
+            // The driver stamps the first ACK two retrievals late...
+            let queued = (0..18)
+                .filter(|_| s.consume_recv_packet(|| at).unwrap().1)
+                .count();
+            assert_eq!(queued, 1);
+            assert_eq!(s.stamp_ack_if_needed().unwrap().wndw, 82);
+            assert_eq!(retrieve(&mut s, 45, at, Duration::ZERO), vec![98, 114]);
+            // ...so the block ends with 15 unadvertised packets, growth included,
+            // below the new threshold of 32.
+            let (_, should_ack) = s.consume_recv_packet(|| at).unwrap();
+            let acked = should_ack.then(|| s.stamp_ack_if_needed().unwrap().wndw);
+            assert_eq!(acked, advertised, "pool of {pool_size}");
+        }
+    }
+
+    #[test]
+    fn growth_reaches_the_peer_through_a_queued_ack_data_or_fin() {
+        let at = Instant::now();
+        // The ACK signaled at the 48th retrieval is still queued when the block grows.
+        let grown_with_ack_queued = |pool: &Arc<SmpRecvGrowthPool>| {
+            let mut s = growing(1, pool);
+            deliver(&mut s, 64, 8000);
+            assert_eq!(retrieve(&mut s, 47, at, Duration::ZERO), vec![80, 96]);
+            let signals: Vec<bool> = (0..17)
+                .map(|_| s.consume_recv_packet(|| at).unwrap().1)
+                .collect();
+            assert_eq!(signals, [vec![true], vec![false; 16]].concat());
+            assert_eq!(s.window, 256);
+            s
+        };
+
+        let pool = Arc::new(SmpRecvGrowthPool::new(960));
+        let mut s = grown_with_ack_queued(&pool);
+        assert_eq!(s.stamp_ack_if_needed().unwrap().wndw, 320);
+
+        // DATA stamped first piggybacks the growth, so the queued ACK is elided and
+        // the next one follows a grown threshold later.
+        let pool = Arc::new(SmpRecvGrowthPool::new(960));
+        let mut s = grown_with_ack_queued(&pool);
+        assert!(s.try_reserve_send());
+        assert_eq!(s.stamp_data(1).unwrap().wndw, 320);
+        assert_eq!(s.stamp_ack_if_needed(), None);
+        deliver(&mut s, 128, 8000);
+        assert_eq!(retrieve(&mut s, 128, at, Duration::ZERO), vec![448]);
+
+        // So does a FIN, after which the session no longer needs its growth.
+        let pool = Arc::new(SmpRecvGrowthPool::new(960));
+        let mut s = grown_with_ack_queued(&pool);
+        assert!(s.mark_closing());
+        assert_eq!(s.stamp_fin().unwrap().0.wndw, 320);
+        assert_eq!(s.stamp_ack_if_needed(), None);
+        assert_eq!(pool.available(), 960);
+    }
+
+    #[test]
+    fn growth_returns_to_the_pool_once_the_session_cannot_buffer() {
+        let at = Instant::now();
+        // Grown to 256 packets, with ten packets left unread.
+        let grown = |pool: &Arc<SmpRecvGrowthPool>| {
+            let mut s = growing(1, pool);
+            deliver(&mut s, 64, 8000);
+            retrieve(&mut s, 64, at, Duration::ZERO);
+            deliver(&mut s, 10, 8000);
+            assert_eq!(pool.available(), 768);
+            s
+        };
+
+        // After the peer's FIN the queued packets still belong to the reader, so the
+        // growth returns with the last of them, and only once.
+        let pool = Arc::new(SmpRecvGrowthPool::new(960));
+        let mut s = grown(&pool);
+        s.on_recv_fin(&SmpHeader::fin(1, 0, 4)).unwrap();
+        retrieve(&mut s, 9, at, Duration::ZERO);
+        assert_eq!(pool.available(), 768);
+        retrieve(&mut s, 1, at, Duration::ZERO);
+        assert_eq!(pool.available(), 960);
+        assert!(s.mark_closing());
+        s.stamp_fin().unwrap();
+        drop(s);
+        assert_eq!(pool.available(), 960);
+
+        // After our FIN the unread packets wait for the peer's FIN, which discards them.
+        let pool = Arc::new(SmpRecvGrowthPool::new(960));
+        let mut s = grown(&pool);
+        assert!(s.mark_closing());
+        s.stamp_fin().unwrap();
+        assert_eq!(pool.available(), 768);
+        s.on_recv_fin(&SmpHeader::fin(1, 0, 4)).unwrap();
+        assert_eq!(pool.available(), 960);
+
+        let pool = Arc::new(SmpRecvGrowthPool::new(960));
+        drop(grown(&pool));
+        assert_eq!(pool.available(), 960);
+    }
+
+    /// Random interleavings of streaming, FINs and drops across sessions sharing one
+    /// pool never lend more than the pool holds, and every grant comes back.
+    #[test]
+    fn growth_pool_is_conserved_across_sessions() {
+        const POOL: u32 = 960;
+        let pool = Arc::new(SmpRecvGrowthPool::new(POOL));
+        let mut sessions: Vec<SmpSessionCore> = Vec::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let (mut grants, mut deferred, mut refunds) = (0, 0, 0);
+        let at = Instant::now();
+        for step in 0..600u16 {
+            let pick = next(sessions.len().max(1));
+            match next(6) {
+                0 if sessions.len() < 5 => sessions.push(growing(step, &pool)),
+                1 | 2 if !sessions.is_empty() => {
+                    // Stream the peer's whole credit, then retrieve it fast or slowly.
+                    let s = &mut sessions[pick];
+                    if s.state == SmpSessionState::Established {
+                        let credit = s.last_high_water_for_recv.wrapping_sub(s.seq_num_for_recv);
+                        deliver(s, credit, 8000);
+                        let gap = Duration::from_micros([0, 1000][next(2)]);
+                        let before = s.granted;
+                        let queued = s.recv_queue.len() as u32;
+                        retrieve(s, queued, at, gap);
+                        grants += usize::from(s.granted > before);
+                    }
+                }
+                3 if !sessions.is_empty() => {
+                    // The peer ends the response with some packets still unread.
+                    let s = &mut sessions[pick];
+                    if s.state == SmpSessionState::Established {
+                        let credit = s.last_high_water_for_recv.wrapping_sub(s.seq_num_for_recv);
+                        deliver(s, credit.min(1 + next(8) as u32), 8000);
+                        s.on_recv_fin(&SmpHeader::fin(s.sid, 0, 4)).unwrap();
+                        deferred += usize::from(s.granted > 0);
+                    }
+                }
+                4 if !sessions.is_empty() => {
+                    let s = &mut sessions[pick];
+                    let before = s.granted;
+                    let queued = s.recv_queue.len() as u32;
+                    retrieve(s, queued, at, Duration::ZERO);
+                    if s.mark_closing() {
+                        s.stamp_fin();
+                    }
+                    refunds += usize::from(before > 0 && s.granted == 0);
+                }
+                5 if !sessions.is_empty() => {
+                    drop(sessions.swap_remove(pick));
+                }
+                _ => {}
+            }
+            let lent: u32 = sessions.iter().map(|s| s.granted).sum();
+            assert_eq!(pool.available() + lent, POOL, "step {step}");
+        }
+        sessions.clear();
+        assert_eq!(pool.available(), POOL);
+        assert!(
+            grants > 0 && deferred > 0 && refunds > 0,
+            "schedule exercised grants {grants}, deferred {deferred}, refunds {refunds}"
+        );
+    }
+
+    #[test]
+    fn growth_wraps_sequence_numbers() {
+        let pool = Arc::new(SmpRecvGrowthPool::new(960));
+        let mut s = growing(1, &pool);
+        let start = u32::MAX - 20;
+        s.seq_num_for_recv = start;
+        s.high_water_for_recv = start.wrapping_add(64);
+        s.last_high_water_for_recv = s.high_water_for_recv;
+        deliver(&mut s, 64, 8000);
+        let acked = retrieve(&mut s, 64, Instant::now(), Duration::ZERO);
+        assert_eq!(acked.last(), Some(&start.wrapping_add(320)));
+        // The peer spends the grown credit across the wrap.
+        deliver(&mut s, 256, 8000);
+        assert_eq!(s.seq_num_for_recv, start.wrapping_add(320));
+    }
+
+    fn data(s: &mut SmpSessionCore, payload: &[u8]) {
+        let seq = s.seq_num_for_recv.wrapping_add(1);
+        let header = SmpHeader::data(s.sid, payload.len(), seq, INITIAL_SMP_WINDOW).unwrap();
+        s.on_recv_data(&header, payload).unwrap();
+    }
+
+    fn consume(s: &mut SmpSessionCore) -> Bytes {
+        s.consume_recv_packet(Instant::now).unwrap().0
+    }
+
+    #[test]
+    fn payloads_share_their_sessions_arena_but_never_the_read_buffer() {
+        let mut s = SmpSessionCore::fixed(0, 8);
+        let mut rx = vec![b'a'; 2000];
+        data(&mut s, &rx);
+        // The driver reads the next frames into the same buffer.
+        rx.fill(b'z');
+        // A response's short last packet joins the arena.
+        data(&mut s, &[b'b'; 50]);
+        let (first, second) = (consume(&mut s), consume(&mut s));
+        assert!(first.iter().all(|&b| b == b'a') && first.len() == 2000);
+        assert!(second.iter().all(|&b| b == b'b') && second.len() == 50);
+        assert_eq!(second.as_ptr(), first.as_ptr().wrapping_add(2000));
+    }
+
+    #[test]
+    fn a_payload_its_reader_took_is_queued_without_an_arena_copy() {
+        let mut s = SmpSessionCore::fixed(0, 8);
+        let taken = Bytes::from(vec![b't'; 2000]);
+        let at = taken.as_ptr();
+        let seq = s.seq_num_for_recv.wrapping_add(1);
+        let header = SmpHeader::data(s.sid, taken.len(), seq, INITIAL_SMP_WINDOW).unwrap();
+        s.on_recv_taken_data(&header, taken).unwrap();
+        assert_eq!((s.recv_arenas_allocated, s.recv_arena_capacity()), (0, 0));
+        let queued = consume(&mut s);
+        assert_eq!((queued.as_ptr(), queued.len()), (at, 2000));
+    }
+
+    #[test]
+    fn a_taken_payload_is_validated_like_a_copied_one() {
+        let mut s = SmpSessionCore::fixed(0, 8);
+        let skipped = s.seq_num_for_recv.wrapping_add(2);
+        let header = SmpHeader::data(s.sid, 3, skipped, INITIAL_SMP_WINDOW).unwrap();
+        assert!(matches!(
+            s.on_recv_taken_data(&header, Bytes::from_static(b"abc")),
+            Err(Error::ProtocolError(message)) if message.contains("out of order")
+        ));
+        assert!(s.recv_queue.is_empty());
+    }
+
+    #[test]
+    fn a_reader_one_frame_behind_alternates_between_two_arenas() {
+        let mut s = SmpSessionCore::fixed(0, 64);
+        // Too long for two to share an arena.
+        let frame = vec![b'x'; RECV_ARENA_BYTES / 2 + 1];
+        data(&mut s, &frame);
+        for _ in 0..20 {
+            data(&mut s, &frame);
+            assert_eq!(consume(&mut s).as_ref(), &frame[..]);
+        }
+        assert_eq!(s.recv_arenas_allocated, 2);
+    }
+
+    #[test]
+    fn a_reader_caught_up_reuses_one_arena() {
+        let mut s = SmpSessionCore::fixed(0, 64);
+        let frame = vec![b'x'; RECV_ARENA_BYTES / 2 + 1];
+        for _ in 0..20 {
+            data(&mut s, &frame);
+            assert_eq!(consume(&mut s).as_ref(), &frame[..]);
+        }
+        assert_eq!(s.recv_arenas_allocated, 1);
+    }
+
+    #[test]
+    fn payloads_still_held_keep_their_arenas() {
+        let mut s = SmpSessionCore::fixed(0, 8);
+        let held: Vec<Bytes> = b"abc"
+            .iter()
+            .map(|&fill| {
+                data(&mut s, &vec![fill; RECV_ARENA_BYTES / 2 + 1]);
+                consume(&mut s)
+            })
+            .collect();
+        assert_eq!(s.recv_arenas_allocated, 3);
+        for (payload, &fill) in held.iter().zip(b"abc") {
+            assert!(payload.iter().all(|&b| b == fill));
+        }
+    }
+
+    #[test]
+    fn arenas_are_sized_for_eight_payloads_and_short_ones_start_none() {
+        let mut s = SmpSessionCore::fixed(0, 8);
+        data(&mut s, &[7; 50]);
+        assert_eq!(consume(&mut s).as_ref(), &[7; 50]);
+        assert_eq!((s.recv_arenas_allocated, s.recv_arena_capacity()), (0, 0));
+        data(&mut s, &[8; 2000]);
+        assert_eq!(s.recv_arena_capacity(), 2000 * (RECV_ARENA_FRAMES - 1));
+    }
+
+    #[test]
+    fn releasing_the_arenas_waits_until_nothing_is_queued() {
+        let mut s = SmpSessionCore::fixed(0, 8);
+        // The second payload needs a second arena; the first becomes the spare.
+        let frame = vec![b'q'; RECV_ARENA_BYTES / 2 + 1];
+        data(&mut s, &frame);
+        data(&mut s, &frame);
+        s.release_recv_arena();
+        assert!(s.recv_arena.capacity() > 0 && s.recv_spare_arena.capacity() > 0);
+        consume(&mut s);
+        consume(&mut s);
+        s.release_recv_arena();
+        assert_eq!(s.recv_arena_capacity(), 0);
+    }
+}
