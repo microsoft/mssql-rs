@@ -57,6 +57,28 @@ fn python_parser_builds_compatible_keys() {
             .unwrap()
             .call1((compare,))
             .unwrap();
+        let compare_identity = PyCFunction::new_closure(
+            py,
+            None,
+            None,
+            |args: &Bound<'_, PyTuple>, _| -> PyResult<bool> {
+                let key =
+                    |index| -> PyResult<_> {
+                        Ok(prepare_connection(
+                            args.get_item(index)?.cast::<PyDict>()?,
+                            Some("tenant"),
+                        )?
+                        .key)
+                    };
+                Ok(key(0)? == key(1)?)
+            },
+        )
+        .unwrap();
+        module
+            .getattr("verify_managed_identity_pool_keys")
+            .unwrap()
+            .call1((compare_identity,))
+            .unwrap();
     });
 }
 
