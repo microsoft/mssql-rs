@@ -3,9 +3,8 @@
 # Defines a single x64 1ES "SQL host" job that boots a SQL Server docker
 # container, publishes its private-VNet endpoint to dependent test jobs via
 # a `sql-ready-<instanceId>` pipeline artifact, then blocks until those test
-# jobs publish their teardown sentinel artifacts (each named by the raw
-# sentinel name listed in expectedSentinels, e.g. Ubuntu24, build_arm), and
-# finally tears the container down in an always() step.
+# jobs finish and publish their teardown sentinels. A failed dependent job
+# also fails this job so a failed-jobs rerun brings the SQL host back.
 #
 # Why two-way artifact sentinels (and not ADO `dependsOn` + output vars):
 #   ADO will not start a `dependsOn`-linked job until the producer job
@@ -24,11 +23,10 @@
 #     tries to connect.
 #   * The dependent test job must publish a pipeline artifact whose name is
 #     '<sentinel>-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)', where <sentinel> is listed in
-#     `expectedSentinels`, once it has finished using the SQL host (use
+#     `expectedConsumers`, once it has finished using the SQL host (use
 #     `condition: always()` so cancellations and failures still release the
 #     host). The `-$(System.StageAttempt)` suffix namespaces the rendezvous per
-#     stage attempt so reruns don't collide with or match prior attempts; this
-#     job appends the same suffix to `expectedSentinels` via SENTINEL_SUFFIX.
+#     stage attempt so reruns don't collide with or match prior attempts.
 #   * The stage must depend directly on successful InitializeValidation.
 #     Host and consumers map only its nonsecret SQL_CREDENTIAL_GENERATION,
 #     which isolates artifacts after reinitialization.
@@ -46,9 +44,10 @@
 parameters:
   - name: instanceId
     type: string
-  - name: expectedSentinels
-    # Comma-separated list of pipeline-artifact names to wait for.
-    type: string
+  - name: expectedConsumers
+    # Each entry maps a teardown-sentinel base name to a stage-relative job
+    # timeline identifier. Matrix legs include their matrix key.
+    type: object
   - name: sqlImageTag
     type: string
     default: '2025-latest'
@@ -82,7 +81,7 @@ jobs:
       SQL_CREDENTIAL_GENERATION: $[ stageDependencies.InitializeValidation.Initialize.outputs['GenerateSqlCredential.SQL_CREDENTIAL_GENERATION'] ]
       INSTANCE_ID: ${{ parameters.instanceId }}
       SQL_IMAGE_TAG: ${{ parameters.sqlImageTag }}
-      EXPECTED_SENTINELS: ${{ parameters.expectedSentinels }}
+      EXPECTED_CONSUMERS: ${{ convertToJson(parameters.expectedConsumers) }}
       MAX_LIFETIME_MINUTES: ${{ parameters.maxLifetimeMinutes }}
     steps:
       # Job-local: consumers receive it only through the per-consumer key exchange
@@ -136,10 +135,10 @@ jobs:
       - script: |
           set -euo pipefail
           bash .pipeline/scripts/sql-host/wait-for-teardown.sh
-        displayName: 'Serve SQL credentials and wait for test-completion sentinels'
+        displayName: 'Serve SQL credentials and monitor dependent jobs'
         workingDirectory: '$(Build.SourcesDirectory)'
         env:
-          EXPECTED_SENTINELS: $(EXPECTED_SENTINELS)
+          EXPECTED_CONSUMERS: $(EXPECTED_CONSUMERS)
           # Wait on this stage attempt's teardown sentinels (publishers suffix
           # their artifact names with the same value), so a rerun never matches
           # a previous attempt's leftover sentinels.
@@ -150,6 +149,8 @@ jobs:
           SYSTEM_COLLECTIONURI: $(System.CollectionUri)
           SYSTEM_TEAMPROJECT: $(System.TeamProject)
           SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+          SYSTEM_STAGENAME: $(System.StageName)
+          SYSTEM_STAGEATTEMPT: $(System.StageAttempt)
           MAX_LIFETIME_MINUTES: $(MAX_LIFETIME_MINUTES)
 
       - script: |
