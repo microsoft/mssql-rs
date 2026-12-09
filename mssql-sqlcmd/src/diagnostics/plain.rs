@@ -47,9 +47,54 @@ pub(super) fn os_text(text: &str) -> String {
         .to_string()
 }
 
-/// The operating system's words for a failure, as the system gave them.
+/// The operating system's words for a failure, as the system gave them,
+/// unless the text is the client library's own (see [`tds_io_words`]) or names
+/// its internals (function names, hex codes), which a plain sentence replaces.
 pub(super) fn os_words(text: &str) -> LocalizedText {
-    LocalizedText::literal(os_text(text))
+    let words = os_text(text);
+    if let Some(known) = tds_io_words(&words) {
+        known
+    } else if carries_internals(&words) {
+        LocalizedText::new(
+            "diagnose.error.io_failed",
+            "an input or output operation failed",
+            vec![],
+        )
+    } else {
+        LocalizedText::literal(words)
+    }
+}
+
+/// The words for an I/O error the client library builds itself (LocalDB's
+/// start, query and load failures), which are not the operating system's:
+/// they name library functions and hex codes. The instance is named in the
+/// check's fields.
+fn tds_io_words(text: &str) -> Option<LocalizedText> {
+    let (id, english) = if text.starts_with("LocalDBStartInstance failed") {
+        (
+            "diagnose.error.localdb_start_failed",
+            "the LocalDB instance could not be started",
+        )
+    } else if text.starts_with("LocalDBGetInstanceInfo failed") {
+        (
+            "diagnose.error.localdb_info_failed",
+            "the LocalDB instance's information could not be read",
+        )
+    } else if text.starts_with("LocalDB registry key not found")
+        || text.starts_with("No valid LocalDB versions found")
+        || text.starts_with("Failed to open LocalDB version key")
+        || text.starts_with("InstanceAPIPath registry value")
+        || text.starts_with("Failed to load sqluserinstance.dll")
+        || text.ends_with("function not found in sqluserinstance.dll")
+    {
+        (
+            "diagnose.error.localdb_not_loaded",
+            "LocalDB could not be loaded on this computer",
+        )
+    } else {
+        return None;
+    };
+    Some(LocalizedText::new(id, english, vec![]))
 }
 
 /// The stable symbolic status a library text carries (`SEC_E_UNTRUSTED_ROOT`),
@@ -445,21 +490,29 @@ pub(super) fn phase_words(stage: Stage, text: &str) -> LocalizedText {
         return tls_words(TlsReason::of_text(text), symbolic_status(text));
     }
     let words = os_text(text);
-    if leaks(&words).is_empty() {
-        LocalizedText::literal(words)
-    } else {
+    if let Some(known) = tds_io_words(&words) {
+        known
+    } else if carries_internals(&words) {
         LocalizedText::new(stage.title_id(), stage.title_english(), vec![])
+    } else {
+        LocalizedText::literal(words)
     }
 }
 
 /// Text from the client library or the platform that must not reach a
 /// report.
-const INTERNALS: [&str; 11] = [
+const INTERNALS: [&str; 17] = [
     "InitializeSecurityContext",
     "AcquireCredentials",
     "QueryContextAttributes",
     "gss_",
     "status=0x",
+    "error code: 0x",
+    "LocalDBStartInstance",
+    "LocalDBGetInstanceInfo",
+    "LocalDBCreateInstance",
+    "LocalDBStopInstance",
+    "win_tls",
     "os error",
     "IO error",
     "Error::",
@@ -485,6 +538,22 @@ pub(super) fn leaks(text: &str) -> Vec<String> {
     found
 }
 
+/// Whether an I/O error's text names the library's internals, as [`leaks`]
+/// finds them, or carries a hex code (`0x` and four or more hex digits). The
+/// hex rule is not part of [`leaks`], which also reads whole reports, where
+/// the driver's own wording elsewhere has `Error code 0x...`.
+fn carries_internals(text: &str) -> bool {
+    !leaks(text).is_empty()
+        || text.match_indices("0x").any(|(at, _)| {
+            (at == 0 || !text.as_bytes()[at - 1].is_ascii_alphanumeric())
+                && text[at + 2..]
+                    .chars()
+                    .take_while(char::is_ascii_hexdigit)
+                    .count()
+                    >= 4
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +563,76 @@ mod tests {
             source: text.into(),
             expected_host: "127.0.0.1".to_string(),
         }
+    }
+
+    /// The library's own LocalDB I/O errors are worded plainly, with no
+    /// function name or hex code; other text that names such internals gets a
+    /// generic sentence; the operating system's own words stay as they are.
+    #[test]
+    fn the_librarys_own_io_errors_are_in_plain_words() {
+        let io = |text: &str| Error::Io(std::io::Error::other(text.to_string()));
+        for (raw, expected) in [
+            (
+                "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C50107",
+                "the LocalDB instance could not be started",
+            ),
+            (
+                "LocalDBGetInstanceInfo failed for instance 'typo' with error code: 0x89C50106",
+                "the LocalDB instance's information could not be read",
+            ),
+            (
+                "Failed to load sqluserinstance.dll from 'C:\\x\\sqluserinstance.dll'. Error: \
+                 The specified module could not be found. (0x8007007E)",
+                "LocalDB could not be loaded on this computer",
+            ),
+            (
+                "LocalDB registry key not found. LocalDB may not be installed.",
+                "LocalDB could not be loaded on this computer",
+            ),
+            (
+                "LocalDBStartInstance function not found in sqluserinstance.dll",
+                "LocalDB could not be loaded on this computer",
+            ),
+            (
+                "QueryContextAttributesW(UNIQUE_BINDINGS) returned an empty buffer",
+                "an input or output operation failed",
+            ),
+            (
+                "something failed with 0x80070005 inside",
+                "an input or output operation failed",
+            ),
+        ] {
+            assert!(carries_internals(raw) || expected.starts_with("LocalDB could"));
+            let text = error_text(&io(raw));
+            assert_eq!(text.render("en-US"), expected, "{raw}");
+            assert!(!text.is_literal(), "{raw}");
+            assert!(leaks(&text.render("en-US")).is_empty(), "{raw}");
+            assert!(!carries_internals(&text.render("en-US")), "{raw}");
+        }
+        assert!(!leaks("LocalDBStartInstance failed with error code: 0x89C50107").is_empty());
+        // A stage's text is worded the same way; one that names internals but
+        // is not the library's LocalDB text gives the phase's name.
+        assert_eq!(
+            phase_words(Stage::Login, "LocalDBStartInstance failed for instance 'x'")
+                .render("en-US"),
+            "the LocalDB instance could not be started"
+        );
+        // The operating system's words, by number and by kind, stay.
+        for number in [2, 5, if cfg!(windows) { 10061 } else { 111 }] {
+            let io = std::io::Error::from_raw_os_error(number);
+            let expected = os_text(&io.to_string());
+            let text = error_text(&Error::Io(io));
+            assert!(text.is_literal(), "{number}");
+            assert_eq!(text.render("en-US"), expected, "{number}");
+            assert!(!expected.is_empty() && !carries_internals(&expected));
+        }
+        let kind = error_text(&Error::Io(std::io::Error::from(
+            std::io::ErrorKind::NotFound,
+        )));
+        assert!(
+            kind.is_literal() && !carries_internals(&kind.render("en-US")),
+            "{kind}"
+        );
     }
 
     #[test]

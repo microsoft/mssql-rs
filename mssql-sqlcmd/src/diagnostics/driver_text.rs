@@ -1234,14 +1234,14 @@ mod tests {
     }
 
     /// A LocalDB instance that did not start never reached its pipe: the
-    /// record keeps the client's message (the driver's LocalDB line takes its
-    /// text from LocalDB, empty for an instance that does not exist), and the
+    /// record keeps the client's message, in plain words (the driver's LocalDB
+    /// line takes its text from LocalDB, empty for an instance that does not
+    /// exist), and the
     /// driver's network summary follows, as for any transport that did not
     /// open. Checked live against ODBC Driver 18's sqlcmd.
     #[test]
     fn a_localdb_instance_that_did_not_start_gets_the_network_summary() {
-        let message = "IO error: LocalDBStartInstance failed for instance 'NoSuchInstance' \
-             with error code: 0x89C50107";
+        let message = "the LocalDB instance could not be started";
         // At the connection attempt, or below it (`networkReachability`),
         // where the failure is the reachability check's.
         for (id, windows) in [

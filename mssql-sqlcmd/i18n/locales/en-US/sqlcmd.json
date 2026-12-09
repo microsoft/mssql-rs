@@ -5380,6 +5380,30 @@
           "expr": "reason"
         }
       ]
+    },
+    {
+      "id": "diagnose.error.localdb_start_failed",
+      "message": "the LocalDB instance could not be started",
+      "translation": "the LocalDB instance could not be started",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.localdb_info_failed",
+      "message": "the LocalDB instance's information could not be read",
+      "translation": "the LocalDB instance's information could not be read",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.localdb_not_loaded",
+      "message": "LocalDB could not be loaded on this computer",
+      "translation": "LocalDB could not be loaded on this computer",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.io_failed",
+      "message": "an input or output operation failed",
+      "translation": "an input or output operation failed",
+      "placeholders": []
     }
   ]
 }

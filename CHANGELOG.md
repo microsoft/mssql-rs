@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-sqlcmd`: sqlcmd diagnose words the client library's own I/O errors in
+  plain words, in the text and the JSON `errors[].message`: a LocalDB instance
+  that could not be started or queried, or LocalDB that could not be loaded
+  (for example `sqlcmd diagnose -S "(localdb)\typo"`), no longer show the
+  library function names or the hex error code ("the LocalDB instance could
+  not be started"), and any other I/O text naming a library function or a hex
+  code reads "an input or output operation failed". The operating system's own
+  words are unchanged. New message ids are appended to the catalog.
+
 - `mssql-sqlcmd`: sqlcmd diagnose's Connection attempt row no longer calls a
   pinned certificate that differs from the server's, or a server that
   presented none, an "untrusted certificate chain": it says "TLS failure:

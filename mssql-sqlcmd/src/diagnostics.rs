@@ -7751,7 +7751,8 @@ fn error_records(error: &Error, plain: &LocalizedText, check: CheckId) -> Vec<Er
             .collect(),
         Error::Io(io) => {
             // The operating system's words; its code is in `os_error`.
-            let mut record = ErrorRecord::new("os", check, plain::os_text(&io.to_string()));
+            let mut record = ErrorRecord::new("os", check, "");
+            record.message = plain::os_words(&io.to_string());
             record.os_error = io.raw_os_error();
             record.code = Some(TcpResult::from_io(io).name().to_string());
             vec![record]
@@ -19419,6 +19420,18 @@ pub(crate) mod tests {
             Error::Security(SecurityError::LoadLibraryFailed("secur32.dll".into())),
             Error::Security(SecurityError::InternalError("gss_init_sec_context".into())),
             Error::Security(SecurityError::InvalidToken),
+            Error::Io(std::io::Error::other(
+                "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C50107",
+            )),
+            Error::Io(std::io::Error::other(
+                "LocalDBGetInstanceInfo failed for instance 'typo' with error code: 0x89C50106",
+            )),
+            Error::Io(std::io::Error::other(
+                "Failed to load sqluserinstance.dll from 'x'. Error: not found (0x8007007E)",
+            )),
+            Error::Io(std::io::Error::other(
+                "QueryContextAttributesW(UNIQUE_BINDINGS) returned an empty buffer",
+            )),
         ]
     }
 
@@ -19615,6 +19628,37 @@ pub(crate) mod tests {
             .find(|f| f.text.contains(sentence))
             .unwrap_or_else(|| panic!("{:#?}", report.findings));
         assert!(finding.quotes_message, "{finding:#?}");
+    }
+
+    /// A LocalDB instance that does not start is worded in plain words in the
+    /// finding, the Errors list and the JSON record: no function name or hex
+    /// code of the library (`sqlcmd diagnose -S "(localdb)\typo"`).
+    #[test]
+    fn a_localdb_start_failure_is_reported_in_plain_words() {
+        let sentence = "the LocalDB instance could not be started";
+        let report = report_of_failure(Error::Io(std::io::Error::other(
+            "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C50107",
+        )));
+        let text = report::text(&report);
+        assert!(plain::leaks(&text).is_empty(), "{text}");
+        assert!(text.contains(sentence), "{text}");
+        let finding = report
+            .findings
+            .iter()
+            .map(|f| f.text.render("en-US"))
+            .find(|f| f.contains(sentence))
+            .unwrap_or_else(|| panic!("{:#?}", report.findings));
+        assert!(!finding.contains("0x"), "{finding}");
+        let json = report::json(&report).unwrap();
+        assert!(plain::leaks(&json).is_empty(), "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let record = value["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["source"] == "os")
+            .unwrap_or_else(|| panic!("{json}"));
+        assert_eq!(record["message"], sentence, "{record}");
     }
 
     /// No text report of a failure of diagnose's own checks shows the client

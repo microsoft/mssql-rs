@@ -223,7 +223,11 @@ server certificate file that could not be read reads "the server certificate
 file that was given could not be read: <the operating system's reason>"; the operating
 system's own message is shown without Rust's `IO error:` and `(os error N)`
 wrappers (the number is in the record's `osError` and the Errors line's
-`system error`); no platform function name, hex status or type name reaches
+`system error`); an I/O error the client library builds itself, not the
+operating system, is worded plainly too ("the LocalDB instance could not be
+started", "LocalDB could not be loaded on this computer", or, for any other
+text that names a library function or a hex code, "an input or output operation
+failed"); no platform function name, hex status or type name reaches
 the text report. The JSON report keeps `tlsFailure` and its `phases` as they
 are, and its `errors[].message` has the same plain wording for the records of
 diagnose's own checks (`tls`, `client`, `sspi`, `gssapi`), with the platform's symbolic status of a TLS failure, when the
