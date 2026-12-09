@@ -325,6 +325,281 @@ def test_build_template_steps_sit_in_branches_a_caller_selects():
     assert unselected <= _UNSELECTED_LEGACY_STEPS, unselected - _UNSELECTED_LEGACY_STEPS
 
 
+_ODBC_LAB = _ROOT / "mssql-odbc-bench" / "perf-lab"
+_RECORDED_ENV = ("ODBC_BENCH_", "RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR")
+# A native command that records its role (the script's name), directory, argv and
+# the build/benchmark environment, then prints <ROLE>_STDOUT and exits <ROLE>_EXIT.
+_RECORDER = (
+    "import json, os, sys\n"
+    "role = os.path.splitext(os.path.basename(sys.argv[0]))[0]\n"
+    f"env = {{k: v for k, v in os.environ.items() if k.startswith({_RECORDED_ENV!r})}}\n"
+    "with open(os.environ['RECORD_LOG'], 'a', encoding='utf-8') as log:\n"
+    "    log.write(json.dumps({'role': role, 'cwd': os.path.basename(os.getcwd()), 'args': sys.argv[1:],\n"
+    "                          'env': env}) + '\\n')\n"
+    "sys.stdout.write(os.environ.get(role.upper() + '_STDOUT', ''))\n"
+    "sys.exit(int(os.environ.get(role.upper() + '_EXIT', '0')))\n"
+)
+
+
+def _shell_functions(*names):
+    text = (_ODBC_LAB / "run-benchmarks.sh").read_text(encoding="utf-8")
+    return "".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, re.M | re.S).group(0) for name in names)
+
+
+def _recorded_commands(tmp_path, *roles):
+    # Shims on PATH; the recorder scripts stay off it so no extension can shadow a shim.
+    bin_dir, recorders = tmp_path / "bin", tmp_path / "recorders"
+    bin_dir.mkdir()
+    recorders.mkdir()
+    for role in (*roles, "compare"):
+        (recorders / f"{role}.py").write_text(_RECORDER, encoding="utf-8")
+    for role in roles:
+        if os.name == "nt":
+            (bin_dir / f"{role}.cmd").write_text(f'@"{sys.executable}" "{recorders / role}.py" %*\n', encoding="utf-8")
+        else:
+            shim = bin_dir / role
+            shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{recorders / role}.py" "$@"\n', encoding="utf-8")
+            shim.chmod(0o755)
+    system = os.path.join(os.environ.get("SystemRoot", ""), "System32") if os.name == "nt" else "/usr/bin:/bin"
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(_RECORDED_ENV)}
+    env.update(PATH=f"{bin_dir}{os.pathsep}{system}", RECORD_LOG=str(tmp_path / "record.jsonl"))
+    return bin_dir, recorders, env
+
+
+def _records(tmp_path):
+    log = tmp_path / "record.jsonl"
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+
+def _windows_odbc_lab(tmp_path, functions, body, env):
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if os.name != "nt" and not shell:
+        pytest.skip("Requires PowerShell to exercise the Windows ODBC lab runner")
+    assert shell, "The Windows ODBC lab runner requires PowerShell"
+    # Load just these functions: the full lab script registers drivers and needs SQL Server.
+    load = r"""
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:RUNNER, [ref]$null, [ref]$null)
+foreach ($name in @($env:FUNCTIONS -split ',' | Where-Object { $_ })) {
+    $fn = $ast.Find({ param($n)
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name
+    }, $true)
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+"""
+    env = {**env, "RUNNER": str(_ODBC_LAB / "run-benchmarks.ps1"), "FUNCTIONS": ",".join(functions)}
+    return subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", load + body],
+                          cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+
+
+def _driver_trees(tmp_path):
+    # The baseline checkout carries an older pin; both builds must use the candidate's.
+    for tree, channel in (("candidate", "1.99"), ("baseline", "1.95")):
+        (tmp_path / tree).mkdir()
+        (tmp_path / tree / "rust-toolchain.toml").write_text(f'[toolchain]\nchannel = "{channel}"\n', encoding="utf-8")
+
+
+_ACTIVE_TOOLCHAINS = {
+    # `rustup show active-toolchain` output and exit status; None: rustup is not on PATH.
+    "pinned": ("1.99-{host} (overridden by '{root}/rust-toolchain.toml')", 0),
+    "other": ("stable-{host} (overridden by environment variable RUSTUP_TOOLCHAIN)", 0),
+    "patch-override": ("1.99.1-{host} (overridden by environment variable RUSTUP_TOOLCHAIN)", 0),
+    # rust-lang/rustup#4836: rustup stops auto-installing the pinned toolchain.
+    "not-installed": (None, 1),
+    "no-rustup": (None, None),
+}
+
+
+@pytest.mark.parametrize("case", list(_ACTIVE_TOOLCHAINS))
+def test_linux_odbc_lab_builds_both_drivers_with_the_pinned_toolchain(run_script, tmp_path, case):
+    _driver_trees(tmp_path)
+    active, status = _ACTIVE_TOOLCHAINS[case]
+    rustup = "" if status is None else "rustup() {\n  [ \"$*\" = 'show active-toolchain' ] || return 97\n" + (
+        f"  echo \"{active.format(host='x86_64-unknown-linux-gnu', root='$PWD')}\"\n}}\n" if active else
+        "  echo \"error: toolchain '1.99-x86_64-unknown-linux-gnu' is not installed\" >&2\n  return 1\n}\n")
+    result, commands = run_script(_shell_functions("resolve_active_rust_toolchain", "build_driver") + rustup + r"""
+set -euo pipefail
+root="$PWD"
+cargo() {
+  printf 'cargo\t%s\t%s\t%s' "${PWD##*/}" "${RUSTUP_TOOLCHAIN-unset}" "${CARGO_TARGET_DIR##*/}" >> "$root/commands.log"
+  printf '\t%s' "$@" >> "$root/commands.log"
+  printf '\n' >> "$root/commands.log"
+}
+if ! declare -F rustup >/dev/null; then
+  path=
+  IFS=:
+  for dir in $PATH; do [ -e "$dir/rustup" ] || [ -e "$dir/rustup.exe" ] || path="$path${path:+:}$dir"; done
+  unset IFS
+  PATH="$path"
+fi
+export RUSTUP_TOOLCHAIN=outer
+toolchain="$(resolve_active_rust_toolchain candidate)"
+for tree in candidate baseline; do build_driver "$tree" "$root/$tree-target" "$tree" "$toolchain"; done
+printf 'toolchain=%s restored=%s\n' "$toolchain" "$RUSTUP_TOOLCHAIN"
+""")
+    if case != "pinned":
+        assert result.returncode != 0 and commands == [], result.stdout + result.stderr
+        assert "is not rust-toolchain.toml channel '1.99'" in result.stderr
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
+    pinned = "1.99-x86_64-unknown-linux-gnu"
+    assert result.stdout.splitlines()[-1] == f"toolchain={pinned} restored=outer"
+    assert commands == [
+        ["cargo", tree, pinned, f"{tree}-target", "build", "--manifest-path", "mssql-odbc/Cargo.toml", "--release"]
+        for tree in ("candidate", "baseline")
+    ]
+
+
+@pytest.mark.parametrize("case", list(_ACTIVE_TOOLCHAINS))
+def test_windows_odbc_lab_builds_both_drivers_with_the_pinned_toolchain(tmp_path, case):
+    _driver_trees(tmp_path)
+    active, status = _ACTIVE_TOOLCHAINS[case]
+    roles = ("cargo",) if status is None else ("cargo", "rustup")
+    _, _, env = _recorded_commands(tmp_path, *roles)
+    if active:
+        env["RUSTUP_STDOUT"] = active.format(host="x86_64-pc-windows-msvc", root=tmp_path / "candidate") + "\n"
+    env["RUSTUP_EXIT"] = str(status or 0)
+    result = _windows_odbc_lab(tmp_path, ["Invoke-Native", "Resolve-ActiveRustToolchain", "Build-Driver"], r"""
+$env:RUSTUP_TOOLCHAIN = 'outer'
+$env:CARGO_TARGET_DIR = 'outer-target'
+$toolchain = Resolve-ActiveRustToolchain -SourceRoot 'candidate'
+foreach ($tree in 'candidate', 'baseline') {
+    Build-Driver -SourceRoot $tree -TargetDir "$tree-target" -Label $tree -Toolchain $toolchain
+}
+"toolchain=$toolchain restored=$env:RUSTUP_TOOLCHAIN|$env:CARGO_TARGET_DIR"
+""", env)
+    builds = [record for record in _records(tmp_path) if record["role"] == "cargo"]
+    if case != "pinned":
+        assert result.returncode != 0 and builds == [], result.stdout + result.stderr
+        if case != "not-installed":
+            assert "is not rust-toolchain.toml channel '1.99'" in result.stderr, result.stderr
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
+    pinned = "1.99-x86_64-pc-windows-msvc"
+    assert result.stdout.splitlines()[-1] == f"toolchain={pinned} restored=outer|outer-target"
+    assert builds == [
+        {"role": "cargo", "cwd": tree, "args": ["build", "--manifest-path", "mssql-odbc\\Cargo.toml", "--release"],
+         "env": {"CARGO_TARGET_DIR": f"{tree}-target", "RUSTUP_TOOLCHAIN": pinned}}
+        for tree in ("candidate", "baseline")
+    ]
+
+
+@pytest.mark.parametrize("runner, resolved, build, record", [
+    ("run-benchmarks.sh", 'DRIVER_TOOLCHAIN="$(resolve_active_rust_toolchain "$REPO_ROOT")"',
+     r'build_driver "\$\w+" "\$\w+" "(candidate|baseline)" "\$DRIVER_TOOLCHAIN"',
+     'echo "driver_toolchain=$DRIVER_TOOLCHAIN"'),
+    ("run-benchmarks.ps1", "$DriverToolchain = Resolve-ActiveRustToolchain -SourceRoot $RepoRoot",
+     r"Build-Driver -SourceRoot \$\w+ -TargetDir \$\w+ -Label '(candidate|baseline)' -Toolchain \$DriverToolchain",
+     '"driver_toolchain=$DriverToolchain",'),
+])
+def test_odbc_lab_records_the_pinned_toolchain_both_drivers_built_with(runner, resolved, build, record):
+    lines = [line.strip() for line in (_ODBC_LAB / runner).read_text(encoding="utf-8").splitlines()]
+    variable = resolved.split("=")[0]
+    assert [line for line in lines if line.startswith(variable)] == [resolved]
+    builds = [line for line in lines if re.match(r"(build_driver|Build-Driver) ", line)]
+    assert [re.fullmatch(build, line) and re.fullmatch(build, line).group(1) for line in builds] == [
+        "candidate", "baseline"]
+    assert [line for line in lines if "driver_toolchain=" in line] == [record]
+
+
+def test_linux_odbc_lab_passes_leg_arguments_and_reads_knobs_in_base_10(run_script):
+    result, commands = run_script(_shell_functions("read_positive_int", "run_leg") + r"""
+set -euo pipefail
+root="$PWD"
+bench() {
+  printf 'bench\t%s\t%s\t%s\t%s\t%s' "$ODBC_BENCH_DRIVER" "$ODBC_BENCH_SCENARIO" "$ODBC_BENCH_MARS" \
+    "$ODBC_BENCH_WRITE_MODE" "$ODBC_BENCH_PACKET_SIZE_KEYWORD" >> "$root/commands.log"
+  printf '\t%s' "$@" >> "$root/commands.log"
+  printf '\n' >> "$root/commands.log"
+}
+taskset() { printf 'taskset\t%s\t%s\n' "$1" "$2" >> "$root/commands.log"; shift 2; "$@"; }
+BASELINE_DRIVER_NAME="Perf Baseline"
+BENCH_EXE=bench
+REPETITIONS=3
+BENCH_PREFIX=()
+run_leg write "Perf Candidate" "out dir/candidate write.json"
+BENCH_PREFIX=(taskset -c 16-31)
+run_leg write "Perf Baseline" "out dir/baseline write.json"
+run_leg narrow "ODBC Driver 18 for SQL Server" reference.json
+for value in 08 12 0 x ''; do
+  if read="$(read_positive_int ODBC_BENCH_REPETITIONS "$value" 1 2>/dev/null)"; then
+    echo "accepted:$value:$read"
+  else
+    echo "rejected:$value"
+  fi
+done
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    outputs = ["--benchmark_repetitions=3", "--benchmark_out={}", "--benchmark_out_format=json"]
+    leg = lambda driver, scenario, mars, write, out: [  # noqa: E731
+        "bench", driver, scenario, mars, write, "PacketSize", *(arg.format(out) for arg in outputs)]
+    assert commands == [
+        leg("Perf Candidate", "write", "off", "parameter_array", "out dir/candidate write.json"),
+        ["taskset", "-c", "16-31"],
+        leg("Perf Baseline", "write", "legacy-default", "sequential", "out dir/baseline write.json"),
+        ["taskset", "-c", "16-31"],
+        leg("ODBC Driver 18 for SQL Server", "narrow", "off", "parameter_array", "reference.json"),
+    ]
+    assert [line for line in result.stdout.splitlines() if ":" in line and not line.startswith(">>>")] == [
+        "accepted:08:8", "accepted:12:12", "rejected:0", "rejected:x", "rejected:"]
+
+
+def test_windows_odbc_lab_passes_leg_and_comparator_arguments_intact(tmp_path):
+    bin_dir, recorders, env = _recorded_commands(tmp_path, "bench")
+    env.update(BENCH=str(bin_dir / ("bench.cmd" if os.name == "nt" else "bench")), PYTHON=sys.executable,
+               COMPARE=str(recorders / "compare.py"), COMPARE_EXIT="2")
+    result = _windows_odbc_lab(tmp_path, ["Invoke-Native", "Invoke-BenchmarkLeg", "Invoke-Comparator"], r"""
+$script:BaselineDriverName = 'Perf Baseline'
+$script:MicrosoftDriverName = 'ODBC Driver 18 for SQL Server'
+$script:Repetitions = 3
+$script:BenchExe = $env:BENCH
+Invoke-BenchmarkLeg -Scenario 'write' -Driver 'Perf Candidate' -Output 'out dir\candidate write.json'
+Invoke-BenchmarkLeg -Scenario 'write' -Driver 'Perf Baseline' -Output 'out dir\baseline write.json'
+Invoke-BenchmarkLeg -Scenario 'narrow' -Driver 'ODBC Driver 18 for SQL Server' -Output 'reference.json'
+$script:BenchPython = $env:PYTHON
+$script:CompareScript = $env:COMPARE
+$code = Invoke-Comparator -Arguments @('--output-dir', 'results with spaces', '--mars-scenario', 'a b')
+"comparator=$code"
+""", env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1] == "comparator=2"
+    records = _records(tmp_path)
+
+    def leg(driver, scenario, mars, write, keyword, out):
+        return {"role": "bench", "cwd": tmp_path.name, "args": [
+            "--benchmark_repetitions=3", f"--benchmark_out={out}", "--benchmark_out_format=json"], "env": {
+            "ODBC_BENCH_DRIVER": driver, "ODBC_BENCH_MARS": mars, "ODBC_BENCH_PACKET_SIZE_KEYWORD": keyword,
+            "ODBC_BENCH_SCENARIO": scenario, "ODBC_BENCH_WRITE_MODE": write}}
+
+    assert records[:3] == [
+        leg("Perf Candidate", "write", "off", "parameter_array", "PacketSize", "out dir\\candidate write.json"),
+        leg("Perf Baseline", "write", "legacy-default", "sequential", "PacketSize", "out dir\\baseline write.json"),
+        leg("ODBC Driver 18 for SQL Server", "narrow", "off", "parameter_array", "Packet Size", "reference.json"),
+    ]
+    assert [(r["role"], r["args"]) for r in records[3:]] == [
+        ("compare", ["--output-dir", "results with spaces", "--mars-scenario", "a b"])]
+
+
+@pytest.mark.parametrize("settings, error", [
+    ({}, "SQL_SERVER not set"),
+    ({"ODBC_BENCH_REPETITIONS": "08"}, "SQL_SERVER not set"),
+    ({"ODBC_BENCH_CANDIDATE_DRIVER": "Same", "ODBC_BENCH_BASELINE_DRIVER": "Same"}, "aliases must differ"),
+    ({"ODBC_BENCH_BASELINE_DRIVER": "perf/baseline"}, "Invalid benchmark driver alias 'perf/baseline'"),
+    ({"ODBC_BENCH_BASELINE_DRIVER": "perf\\baseline"}, "Invalid benchmark driver alias 'perf\\baseline'"),
+    ({"ODBC_BENCH_CANDIDATE_DRIVER": "ODBC Driver 18 for SQL Server"}, "Invalid benchmark driver alias"),
+    ({"ODBC_BENCH_CANDIDATE_DRIVER": "ODBC Drivers"}, "Invalid benchmark driver alias 'ODBC Drivers'"),
+    ({"ODBC_BENCH_REPETITIONS": "0"}, "ODBC_BENCH_REPETITIONS must be a positive integer"),
+    ({"ODBC_BENCH_CONFIRM_RUNS": "4", "ODBC_BENCH_CONFIRM_QUORUM": "5"}, "must not exceed ODBC_BENCH_CONFIRM_RUNS"),
+    ({"ODBC_BENCH_REGRESSION_RATIO": "1,05"}, "ODBC_BENCH_REGRESSION_RATIO must be a number greater than 1"),
+])
+def test_windows_odbc_lab_checks_aliases_and_knobs_before_any_work(tmp_path, settings, error):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ODBC_BENCH_", "SQL_SERVER", "SQL_PASSWORD"))}
+    result = _windows_odbc_lab(tmp_path, [], "& ([scriptblock]::Create([IO.File]::ReadAllText($env:RUNNER)))",
+                               {**env, **settings})
+    assert result.returncode != 0 and error in result.stderr, result.stdout + result.stderr
+    assert not any(tmp_path.iterdir())
+
+
 def test_fixture_inputs_survive_launcher_environment_loss(run_script, tmp_path, monkeypatch):
     original_run = subprocess.run
 

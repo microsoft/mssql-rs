@@ -309,22 +309,28 @@ function Find-CMake {
 }
 
 function Resolve-ActiveRustToolchain {
+    # Both driver builds use this toolchain and odbc-context.txt records it, so it
+    # must be the candidate's rust-toolchain.toml channel: an empty or different
+    # name would build both drivers unpinned or with another compiler.
     param([Parameter(Mandatory)][string]$SourceRoot)
-    if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
-        return $null
-    }
-    Push-Location $SourceRoot
-    try {
-        $line = (Invoke-Native { rustup show active-toolchain } | Select-Object -First 1)
-        if ($null -eq $line) {
-            return $null
+    $pin = Select-String -LiteralPath (Join-Path $SourceRoot 'rust-toolchain.toml') `
+        -Pattern '^channel\s*=\s*"([^"]+)"' | Select-Object -First 1
+    $channel = if ($pin) { $pin.Matches[0].Groups[1].Value } else { '' }
+    $name = ''
+    if (Get-Command rustup -ErrorAction SilentlyContinue) {
+        Push-Location $SourceRoot
+        try {
+            $line = (Invoke-Native { rustup show active-toolchain } | Select-Object -First 1)
+            if ($null -ne $line) { $name = ($line.ToString().Trim() -split '\s+')[0] }
+        } finally {
+            Pop-Location
         }
-        $name = ($line.ToString().Trim() -split '\s+')[0]
-        if ([string]::IsNullOrWhiteSpace($name)) { return $null }
-        return $name
-    } finally {
-        Pop-Location
     }
+    if (-not $channel -or ($name -cne $channel -and
+            -not $name.StartsWith("$channel-", [StringComparison]::Ordinal))) {
+        throw "Driver toolchain '$name' is not rust-toolchain.toml channel '$channel'"
+    }
+    return $name
 }
 
 function Build-Driver {

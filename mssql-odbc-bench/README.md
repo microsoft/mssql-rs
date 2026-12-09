@@ -523,7 +523,10 @@ machine ODBC registry. The runner verifies each alias resolves to the
 corresponding repository-built DLL before setup and does not change the
 Microsoft driver registration. The ordinary candidate/baseline legs still
 alternate order per scenario, with the optional reference between them. Advance
-the historical baseline via `perf-lab/baseline-commit.txt`.
+the historical baseline via `perf-lab/baseline-commit.txt`. Both Rust drivers
+build with the candidate's `rust-toolchain.toml` toolchain, recorded as
+`driver_toolchain` in `results/odbc-context.txt`; a run whose active toolchain is
+missing or different fails before building.
 
 ### Same-candidate MARS and the PR smoke invocation
 

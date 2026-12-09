@@ -354,14 +354,17 @@ if ! ensure_python_stats; then
 fi
 
 resolve_active_rust_toolchain() {
-    local source_root="$1"
-    if ! command -v rustup >/dev/null 2>&1; then
-        return 0
+    # Both driver builds use this toolchain and odbc-context.txt records it, so it
+    # must be the candidate's rust-toolchain.toml channel: an empty or different
+    # name would build both drivers unpinned or with another compiler.
+    local source_root="$1" channel toolchain
+    channel="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$source_root/rust-toolchain.toml")"
+    toolchain="$(cd "$source_root" && rustup show active-toolchain | awk 'NR == 1 { print $1 }')" || true
+    if [ -z "$channel" ] || { [ "$toolchain" != "$channel" ] && [ "${toolchain#"$channel"-}" = "$toolchain" ]; }; then
+        echo "ERROR: driver toolchain '$toolchain' is not rust-toolchain.toml channel '$channel'" >&2
+        return 1
     fi
-    (
-        cd "$source_root"
-        rustup show active-toolchain | awk 'NR == 1 { print $1 }'
-    )
+    printf '%s\n' "$toolchain"
 }
 
 build_driver() {
