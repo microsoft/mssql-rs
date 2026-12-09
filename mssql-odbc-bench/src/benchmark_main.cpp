@@ -14,6 +14,7 @@
 namespace {
 
 using mssql::odbc::bench::RetrievalMetrics;
+using mssql::odbc::bench::ServerCpuProbe;
 using mssql::odbc::bench::WorkloadRunner;
 
 // Publish wall-time-derived throughput alongside phase timings so the report can
@@ -44,6 +45,9 @@ void set_counters(benchmark::State& state, const RetrievalMetrics& metrics) {
     if (metrics.execute_calls != 0) {
         state.counters["execute_calls"] = static_cast<double>(metrics.execute_calls);
     }
+    if (metrics.connect_packet_size != 0) {
+        state.counters["connect_packet_size"] = metrics.connect_packet_size;
+    }
     // Zero for the bound modes. On the row-at-a-time workloads it is the number of
     // driver round trips the consumer's access pattern forced, which is the thing
     // that actually differs between drivers there.
@@ -52,12 +56,30 @@ void set_counters(benchmark::State& state, const RetrievalMetrics& metrics) {
     state.SetBytesProcessed(static_cast<std::int64_t>(metrics.logical_bytes));
 }
 
+// Run one sample and publish its counters. `probe` brackets the sample outside
+// its timed region.
+template <typename Sample>
+void measure(benchmark::State& state, ServerCpuProbe& probe, Sample&& sample) {
+    const auto cpu_before = probe.read();
+    const RetrievalMetrics metrics = sample();
+    const auto cpu_after = probe.read();
+    state.SetIterationTime(metrics.total_seconds);
+    set_counters(state, metrics);
+    if (cpu_before && cpu_after) {
+        state.counters["server_cpu_seconds"] = cpu_after->worker_seconds - cpu_before->worker_seconds;
+        if (cpu_before->process_seconds && cpu_after->process_seconds) {
+            state.counters["server_process_cpu_seconds"] =
+                *cpu_after->process_seconds - *cpu_before->process_seconds;
+        }
+    }
+}
+
 // Register a runner that owns its own timing; `execute()` is one sample.
 template <typename Runner>
-void register_runner(Runner* runner, std::string& benchmark_error) {
+void register_runner(Runner* runner, std::string& benchmark_error, ServerCpuProbe& probe) {
     benchmark::RegisterBenchmark(
         runner->name(),
-        [runner, &benchmark_error](benchmark::State& state) {
+        [runner, &benchmark_error, &probe](benchmark::State& state) {
             if (!benchmark_error.empty()) {
                 state.SkipWithError(benchmark_error.c_str());
                 return;
@@ -65,9 +87,7 @@ void register_runner(Runner* runner, std::string& benchmark_error) {
             try {
                 for (auto _ : state) {
                     (void)_;
-                    const auto metrics = runner->execute();
-                    state.SetIterationTime(metrics.total_seconds);
-                    set_counters(state, metrics);
+                    measure(state, probe, [runner] { return runner->execute(); });
                 }
             } catch (const std::exception& error) {
                 benchmark_error = error.what();
@@ -84,6 +104,10 @@ void register_runner(Runner* runner, std::string& benchmark_error) {
 // Register only the selected scenario after an untimed correctness preflight, then
 // let Google Benchmark own repetition and raw JSON emission.
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--odbc-list-workloads") {
+        mssql::odbc::bench::print_workload_catalog(std::cout);
+        return 0;
+    }
     benchmark::Initialize(&argc, argv);
     if (benchmark::ReportUnrecognizedArguments(argc, argv)) {
         return 2;
@@ -92,6 +116,13 @@ int main(int argc, char** argv) {
     try {
         const auto config = mssql::odbc::bench::Config::from_environment();
         mssql::odbc::bench::OdbcSession session(config);
+        ServerCpuProbe probe(config);
+        benchmark::AddCustomContext("odbc_driver", config.driver);
+        benchmark::AddCustomContext("odbc_mars", config.mars_mode);
+        benchmark::AddCustomContext("odbc_scenario", config.scenario);
+        benchmark::AddCustomContext("odbc_packet_size", config.packet_size);
+        benchmark::AddCustomContext("odbc_write_mode", config.write_mode);
+        benchmark::AddCustomContext("odbc_calls_override", std::to_string(config.calls_override));
         std::vector<std::unique_ptr<WorkloadRunner>> runners;
         runners.reserve(mssql::odbc::bench::workloads().size());
 
@@ -109,7 +140,7 @@ int main(int argc, char** argv) {
             WorkloadRunner* const current = runner.get();
             benchmark::RegisterBenchmark(
                 current->spec().benchmark_name,
-                [current, &benchmark_error](benchmark::State& state) {
+                [current, &benchmark_error, &probe](benchmark::State& state) {
                     if (!benchmark_error.empty()) {
                         state.SkipWithError(benchmark_error.c_str());
                         return;
@@ -117,9 +148,7 @@ int main(int argc, char** argv) {
                     try {
                         for (auto _ : state) {
                             (void)_;
-                            const auto metrics = current->retrieve();
-                            state.SetIterationTime(metrics.total_seconds);
-                            set_counters(state, metrics);
+                            measure(state, probe, [current] { return current->retrieve(); });
                         }
                     } catch (const std::exception& error) {
                         benchmark_error = error.what();
@@ -137,7 +166,7 @@ int main(int argc, char** argv) {
                 std::make_unique<mssql::odbc::bench::ParameterArrayWriteRunner>(
                     session, config.write_mode);
             write_runner->preflight();
-            register_runner(write_runner.get(), benchmark_error);
+            register_runner(write_runner.get(), benchmark_error, probe);
         }
 
         std::vector<std::unique_ptr<mssql::odbc::bench::ExecuteManyWriteRunner>>
@@ -149,7 +178,7 @@ int main(int argc, char** argv) {
                 auto runner = std::make_unique<mssql::odbc::bench::ExecuteManyWriteRunner>(
                     session, shape);
                 runner->preflight();
-                register_runner(runner.get(), benchmark_error);
+                register_runner(runner.get(), benchmark_error, probe);
                 execute_many_runners.push_back(std::move(runner));
             }
         }
@@ -160,7 +189,7 @@ int main(int argc, char** argv) {
                 auto runner = std::make_unique<mssql::odbc::bench::LatencyRunner>(
                     session, spec, config.calls_override);
                 runner->preflight();
-                register_runner(runner.get(), benchmark_error);
+                register_runner(runner.get(), benchmark_error, probe);
                 latency_runners.push_back(std::move(runner));
             }
         }
@@ -173,7 +202,7 @@ int main(int argc, char** argv) {
             auto runner = std::make_unique<mssql::odbc::bench::PyCursorRunner>(
                 session, spec, config.calls_override);
             runner->preflight();
-            register_runner(runner.get(), benchmark_error);
+            register_runner(runner.get(), benchmark_error, probe);
             py_cursor_runners.push_back(std::move(runner));
         }
 
@@ -184,12 +213,22 @@ int main(int argc, char** argv) {
             }
             auto runner = std::make_unique<mssql::odbc::bench::OrmRunner>(session, spec, config);
             runner->preflight();
-            register_runner(runner.get(), benchmark_error);
+            register_runner(runner.get(), benchmark_error, probe);
             orm_runners.push_back(std::move(runner));
         }
 
-        benchmark::RunSpecifiedBenchmarks();
+        mssql::odbc::bench::MarsOverlapRunner overlap(session);
+        if (config.scenario == mssql::odbc::bench::kMarsOverlapScenario) {
+            overlap.execute();  // untimed preflight
+            register_runner(&overlap, benchmark_error, probe);
+        }
+
+        const auto count = benchmark::RunSpecifiedBenchmarks();
         benchmark::Shutdown();
+        if (count == 0) {
+            std::cerr << "No ODBC benchmarks matched the filter\n";
+            return 1;
+        }
         if (!benchmark_error.empty()) {
             std::cerr << "ODBC benchmark failed: " << benchmark_error << '\n';
             return 1;

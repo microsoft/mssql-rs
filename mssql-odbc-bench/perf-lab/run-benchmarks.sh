@@ -26,6 +26,7 @@ BASELINE_TARGET_DIR="$REPO_ROOT/target/odbc-baseline"
 CANDIDATE_DRIVER_NAME="MSSQL Rust ODBC Perf Candidate"
 BASELINE_DRIVER_NAME="MSSQL Rust ODBC Perf Baseline"
 MICROSOFT_DRIVER_NAME="ODBC Driver 18 for SQL Server"
+MICROSOFT_DRIVER=""
 NUMPY_VERSION="2.2.6"
 SCIPY_VERSION="1.15.3"
 
@@ -54,8 +55,8 @@ cleanup() {
             ODBC_BENCH_DRIVER="$CANDIDATE_DRIVER_NAME" \
             ODBC_BENCH_SCENARIO="" \
             "$ADMIN_EXE" cleanup; then
-            echo "WARNING: candidate cleanup failed; retrying with Microsoft ODBC" >&2
-            ODBCSYSINI="$DRIVER_INI_DIR" \
+            echo "WARNING: candidate cleanup failed" >&2
+            [ -z "$MICROSOFT_DRIVER" ] || ODBCSYSINI="$DRIVER_INI_DIR" \
                 ODBC_BENCH_DRIVER="$MICROSOFT_DRIVER_NAME" \
                 ODBC_BENCH_SCENARIO="" \
                 ODBC_BENCH_PACKET_SIZE_KEYWORD="PacketSize" \
@@ -137,6 +138,7 @@ export ODBC_BENCH_PWD="${ODBC_BENCH_PWD:-$SQL_PASSWORD}"
 export ODBC_BENCH_TRUST_CERT="${ODBC_BENCH_TRUST_CERT:-Yes}"
 export ODBC_BENCH_ENCRYPT="${ODBC_BENCH_ENCRYPT:-Mandatory}"
 export ODBC_BENCH_PACKET_SIZE="${ODBC_BENCH_PACKET_SIZE:-16192}"
+export ODBC_BENCH_MARS=off
 
 # --- Allocator tuning (steadier large rowset buffers) ---
 # Each retrieval allocates the bound rowset buffers for up to 600 columns by
@@ -287,19 +289,28 @@ if ! printf '%s' "$MICROSOFT_VERSION" |
     echo "ERROR: invalid Microsoft ODBC version in $REFERENCE_VERSION_FILE" >&2
     exit 1
 fi
-"$REPO_ROOT/.pipeline/scripts/install-msodbcsql.sh" "$MICROSOFT_VERSION"
-MICROSOFT_PACKAGE_VERSION="$(dpkg-query -W -f='${Version}' msodbcsql18)"
-mapfile -t microsoft_driver_paths < <(
-    dpkg-query -L msodbcsql18 |
-        grep -E '/libmsodbcsql-[0-9.]+\.so\.[0-9.]+$' || true
-)
-if [ "${#microsoft_driver_paths[@]}" -ne 1 ]; then
-    echo "ERROR: expected one installed Microsoft ODBC shared library" >&2
-    printf '  %s\n' "${microsoft_driver_paths[@]}" >&2
-    exit 1
+case "${ODBC_BENCH_REFERENCE:-auto}" in
+    auto|off) ;;
+    *) echo "ERROR: ODBC_BENCH_REFERENCE must be auto or off" >&2; exit 1 ;;
+esac
+MICROSOFT_PACKAGE_VERSION=""
+REFERENCE_STATUS="not compared: disabled"
+if [ "${ODBC_BENCH_REFERENCE:-auto}" = auto ]; then
+    MICROSOFT_PACKAGE_VERSION="$(dpkg-query -W -f='${Version}' msodbcsql18 2>/dev/null || true)"
+    REFERENCE_STATUS="not compared: pinned version $MICROSOFT_VERSION not available"
 fi
-MICROSOFT_DRIVER="${microsoft_driver_paths[0]}"
-MICROSOFT_DRIVER_SHA256="$(sha256sum "$MICROSOFT_DRIVER" | cut -d' ' -f1)"
+MICROSOFT_DRIVER_SHA256=""
+if [ "$MICROSOFT_PACKAGE_VERSION" = "$MICROSOFT_VERSION-1" ]; then
+    mapfile -t microsoft_driver_paths < <(
+        dpkg-query -L msodbcsql18 | grep -E '/libmsodbcsql-[0-9.]+\.so\.[0-9.]+$' || true
+    )
+    if [ "${#microsoft_driver_paths[@]}" -eq 1 ] && [ -f "${microsoft_driver_paths[0]}" ]; then
+        MICROSOFT_DRIVER="${microsoft_driver_paths[0]}"
+        MICROSOFT_DRIVER_SHA256="$(sha256sum "$MICROSOFT_DRIVER" | cut -d' ' -f1)"
+        REFERENCE_STATUS="compared: $MICROSOFT_VERSION (informational)"
+    fi
+fi
+echo ">>> Microsoft reference: $REFERENCE_STATUS"
 
 # --- SQL Server configuration snapshot (validate the instance is tuned) ---
 # Memory, MAXDOP, cost threshold, affinity, tempdb placement, recovery, and
@@ -412,7 +423,7 @@ BASELINE_DRIVER="$(driver_artifact "$BASELINE_TREE" "$BASELINE_TARGET_DIR")"
 BENCH_EXE="$HARNESS_BUILD_DIR/mssql_odbc_bench"
 ADMIN_EXE="$HARNESS_BUILD_DIR/mssql_odbc_bench_admin"
 for required_file in \
-    "$CANDIDATE_DRIVER" "$BASELINE_DRIVER" "$MICROSOFT_DRIVER" \
+    "$CANDIDATE_DRIVER" "$BASELINE_DRIVER" \
     "$BENCH_EXE" "$ADMIN_EXE"; do
     if [ ! -f "$required_file" ]; then
         echo "ERROR: expected build output not found: $required_file" >&2
@@ -433,13 +444,17 @@ Description=mssql-odbc baseline performance build
 Driver=$BASELINE_DRIVER
 Setup=$BASELINE_DRIVER
 UsageCount=1
+EOF
 
+if [ -n "$MICROSOFT_DRIVER" ]; then
+    cat >> "$DRIVER_INI_DIR/odbcinst.ini" <<EOF
 [$MICROSOFT_DRIVER_NAME]
 Description=Microsoft ODBC Driver $MICROSOFT_VERSION performance reference
 Driver=$MICROSOFT_DRIVER
 Setup=$MICROSOFT_DRIVER
 UsageCount=1
 EOF
+fi
 export ODBCSYSINI="$DRIVER_INI_DIR"
 
 BENCH_PREFIX=()
@@ -453,7 +468,7 @@ fi
     echo "candidate_commit=$(git rev-parse HEAD)"
     echo "baseline_commit=$BASELINE_COMMIT"
     echo "driver_toolchain=$DRIVER_TOOLCHAIN"
-    echo "microsoft_driver_version=$MICROSOFT_VERSION"
+    echo "microsoft_reference_pin=$MICROSOFT_VERSION"
     echo "microsoft_driver_package=$MICROSOFT_PACKAGE_VERSION"
     echo "microsoft_driver_path=$MICROSOFT_DRIVER"
     echo "microsoft_driver_sha256=$MICROSOFT_DRIVER_SHA256"
@@ -461,6 +476,7 @@ fi
     echo "packet_size_verified_by_harness=true"
     echo "write_candidate_mode=parameter_array"
     echo "write_baseline_mode=sequential"
+    echo "mars_baseline_mode=legacy-default"
     echo "write_reference_mode=parameter_array"
     echo "pywrite_mode=parameter_array"
     echo "repetitions=$REPETITIONS"
@@ -493,6 +509,8 @@ run_leg() {
     local driver="$2"
     local output="$3"
     local write_mode=parameter_array
+    local mars=off
+    [ "$driver" != "$BASELINE_DRIVER_NAME" ] || mars=legacy-default
     # KNOWN GAP (microsoft/mssql-rs#534): this baseline/candidate mode split makes
     # the regression gate apples-to-oranges for write/ - a sequential-mode
     # baseline vs a batched candidate never crosses the 1.05 regression ratio, and
@@ -507,12 +525,22 @@ run_leg() {
     # "PacketSize" (01S02). Windows uses the "Packet Size" spelling instead.
     ODBC_BENCH_DRIVER="$driver" \
         ODBC_BENCH_SCENARIO="$scenario" \
+        ODBC_BENCH_MARS="$mars" \
         ODBC_BENCH_WRITE_MODE="$write_mode" \
         ODBC_BENCH_PACKET_SIZE_KEYWORD="PacketSize" \
         "${BENCH_PREFIX[@]}" "$BENCH_EXE" \
         "--benchmark_repetitions=$REPETITIONS" \
         "--benchmark_out=$output" \
         --benchmark_out_format=json
+}
+
+run_reference_leg() {
+    local scenario="$1" output="$2"
+    if [ -n "$MICROSOFT_DRIVER" ] && ! run_leg "$scenario" "$MICROSOFT_DRIVER_NAME" "$output"; then
+        MICROSOFT_DRIVER=""
+        REFERENCE_STATUS="not compared: optional reference failed in $scenario"
+        echo "WARNING: $REFERENCE_STATUS" >&2
+    fi
 }
 
 CANDIDATE_FILES=()
@@ -524,6 +552,12 @@ for scenario in "${SCENARIOS[@]}"; do
     MICROSOFT_FILES+=("$RESULTS_DIR/odbc-microsoft-$scenario.json")
 done
 
+cpu_sample "mars-start"
+"${BENCH_PREFIX[@]}" "$BENCH_PYTHON" "$REPO_ROOT/mssql-odbc-bench/perf-lab/run-mars-pairs.py" \
+    --benchmark "$BENCH_EXE" --driver "$CANDIDATE_DRIVER_NAME" --output-dir "$RESULTS_DIR" \
+    --repetitions "$REPETITIONS" --collect-only
+cpu_sample "mars-end"
+
 cpu_sample "initial-start"
 for index in "${!SCENARIOS[@]}"; do
     scenario="${SCENARIOS[$index]}"
@@ -531,15 +565,17 @@ for index in "${!SCENARIOS[@]}"; do
     # between them, so a stable position effect does not favour one side.
     if [ $((index % 2)) -eq 0 ]; then
         run_leg "$scenario" "$CANDIDATE_DRIVER_NAME" "${CANDIDATE_FILES[$index]}"
-        run_leg "$scenario" "$MICROSOFT_DRIVER_NAME" "${MICROSOFT_FILES[$index]}"
+        run_reference_leg "$scenario" "${MICROSOFT_FILES[$index]}"
         run_leg "$scenario" "$BASELINE_DRIVER_NAME" "${BASELINE_FILES[$index]}"
     else
         run_leg "$scenario" "$BASELINE_DRIVER_NAME" "${BASELINE_FILES[$index]}"
-        run_leg "$scenario" "$MICROSOFT_DRIVER_NAME" "${MICROSOFT_FILES[$index]}"
+        run_reference_leg "$scenario" "${MICROSOFT_FILES[$index]}"
         run_leg "$scenario" "$CANDIDATE_DRIVER_NAME" "${CANDIDATE_FILES[$index]}"
     fi
 done
 cpu_sample "initial-end"
+echo ">>> Microsoft reference: $REFERENCE_STATUS"
+printf '%s\n' "$REFERENCE_STATUS" > "$RESULTS_DIR/reference-status.txt"
 
 three_way_args=()
 for index in "${!SCENARIOS[@]}"; do
@@ -548,13 +584,14 @@ done
 for index in "${!SCENARIOS[@]}"; do
     three_way_args+=(--candidate "${CANDIDATE_FILES[$index]}")
 done
-for index in "${!SCENARIOS[@]}"; do
-    three_way_args+=(--reference "${MICROSOFT_FILES[$index]}")
-done
+if [ -n "$MICROSOFT_DRIVER" ]; then
+    for index in "${!SCENARIOS[@]}"; do
+        three_way_args+=(--reference "${MICROSOFT_FILES[$index]}")
+    done
+    three_way_args+=(--reference-label "Microsoft ODBC $MICROSOFT_VERSION" --reference-version "$MICROSOFT_VERSION")
+fi
 three_way_args+=(
-    --reference-label "Microsoft ODBC $MICROSOFT_VERSION"
     --baseline-commit "$BASELINE_COMMIT"
-    --reference-version "$MICROSOFT_VERSION"
     --repetitions "$REPETITIONS"
     --regression-ratio "$REGRESSION_RATIO"
     --improvement-ratio "$IMPROVEMENT_RATIO"
@@ -695,6 +732,7 @@ fi
 
 final_args=(
     "${three_way_args[@]}"
+    --mars-dir "$RESULTS_DIR/mars"
     --output-dir "$RESULTS_DIR"
     --confirm-runs "$CONFIRM_RUNS"
     --confirm-quorum "$CONFIRM_QUORUM"

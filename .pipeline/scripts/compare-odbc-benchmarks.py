@@ -18,8 +18,11 @@ instead.
 """
 
 import argparse
+from decimal import Decimal
+import hashlib
 import json
 import math
+import re
 import statistics
 import subprocess
 import sys
@@ -39,14 +42,43 @@ BAR_MAX_SQUARES = 20
 DEFAULT_REGRESSION_RATIO = 1.05
 DEFAULT_IMPROVEMENT_MAX = 3
 GEOMEAN_ENTRY = "OVERALL_GEOMEAN"
+MARS_OVERLAP = "mars_overlap"
+MANUAL_TIME = "/iterations:1/manual_time"
+WORK_FIELDS = ("rows", "cells", "logical_bytes", "calls", "execute_calls", "connect_packet_size")
+# SQL Server CPU during one sample: what its schedulers' workers used, to the
+# millisecond, and what every thread of its process used, which includes the
+# socket I/O the schedulers do not count but advances in clock ticks. Evidence
+# only: it explains a MARS ON cost and never decides a verdict.
+SERVER_CPU_FIELD = "server_cpu_seconds"
+SERVER_PROCESS_CPU_FIELD = "server_process_cpu_seconds"
+SHARE_COUNTERS = (SERVER_CPU_FIELD, SERVER_PROCESS_CPU_FIELD)
+MARS_BUDGET_PERCENT = 5
+MARS_MIN_SHARE_PERCENT = 2
+MARS_ALLOWED_PERCENT_CAP = 25
+MARS_SHARE_DRIFT_POINTS = 2
+MARS_HOSTS = ("windows", "linux", "macos")
+# The MARS gate decides each workload from its adjacent ON/OFF pairs, 4 at a time,
+# up to 12 (mssql-odbc-bench/perf-lab/mars-gate-policy.md#sequential-decision).
+MARS_RULE_NAME = "sequential-t90-median-cap"
+MARS_PAIR_STEP = 4
+MARS_MAX_PAIRS = 12
+# One-sided 90% Student t quantiles for 3, 7 and 11 degrees of freedom, keyed by
+# pair count. The two one-sided bounds together form an 80% interval.
+MARS_T90 = {4: Decimal("1.638"), 8: Decimal("1.415"), 12: Decimal("1.363")}
+DEFAULT_MARS_ALLOWANCES = (
+    Path(__file__).resolve().parents[2] / "mssql-odbc-bench" / "perf-lab" / "mars-gate-allowances.json"
+)
 
 
-def read_samples(path):
+def read_samples(path, document=None, exact_time=False):
     """Read only raw iteration records so aggregate rows cannot skew the median."""
-    with path.open(encoding="utf-8-sig") as stream:
-        document = json.load(stream)
+    if document is None:
+        with path.open(encoding="utf-8-sig") as stream:
+            document = json.load(stream)
     grouped = {}
     for record in document.get("benchmarks", []):
+        if record.get("error_occurred") or record.get("error_message") or record.get("skipped"):
+            raise ValueError(f"{path}: failed or skipped benchmark {record.get('name')}")
         if record.get("aggregate_name") is not None:
             continue
         if record.get("run_type", "iteration") != "iteration":
@@ -57,14 +89,28 @@ def read_samples(path):
         if not name or unit not in TIME_TO_SECONDS:
             raise ValueError(f"{path}: benchmark record has no usable name/time_unit")
 
+        duration = record["real_time"]
+        if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
+            raise ValueError(f"{path}: '{name}' duration must be finite and positive")
+        seconds = (Decimal(str(duration)) * Decimal(str(TIME_TO_SECONDS[unit]))
+                   if exact_time else float(duration) * TIME_TO_SECONDS[unit])
         sample = {
-            "real_seconds": float(record["real_time"]) * TIME_TO_SECONDS[unit],
+            "real_seconds": seconds,
+            "repetition_index": record.get("repetition_index"),
         }
-        for field in RATE_FIELDS:
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError(f"{path}: '{name}' duration must be finite and positive")
+        for field in RATE_FIELDS + WORK_FIELDS:
             value = record.get(field)
             if isinstance(value, (int, float)) and math.isfinite(value):
                 sample[field] = float(value)
+        for counter in SHARE_COUNTERS:
+            cpu = record.get(counter)
+            if type(cpu) in (int, float) and math.isfinite(cpu) and cpu >= 0:
+                sample[counter] = float(cpu)
         grouped.setdefault(name, []).append(sample)
+    if not grouped:
+        raise ValueError(f"{path}: no raw benchmark iteration samples found")
     return grouped
 
 
@@ -275,6 +321,519 @@ def medians_from_samples(baseline, candidate):
             "ratio": candidate_seconds / base_seconds,
         }
     return medians
+
+
+def read_mars_leg(path, run, scenario, mode, round_no, position):
+    with path.open(encoding="utf-8-sig") as stream:
+        document = json.load(stream)
+    context = document.get("context", {})
+    expected = {
+        "odbc_driver": run["driver"], "odbc_run": run["run"], "odbc_mars": mode,
+        "odbc_round": str(round_no), "odbc_position": str(position), "odbc_scenario": scenario,
+        "odbc_write_mode": "parameter_array",
+    }
+    for key, value in expected.items():
+        if context.get(key) != value:
+            raise ValueError(f"{path}: expected {key}={value!r}, found {context.get(key)!r}")
+    packet = int(context["odbc_packet_size"])
+    calls = int(context["odbc_calls_override"])
+    if not 512 <= packet <= 32767 or not 0 <= calls <= 1_000_000:
+        raise ValueError(f"{path}: invalid packet size or calls override")
+    samples = read_samples(path, document, exact_time=True)
+    names = {name + MANUAL_TIME for name in run["catalog"][scenario]}
+    require_matching_benchmarks(names, samples, path.name)
+
+    shape = {}
+    repetitions = run["repetitions"]
+    for name, records in samples.items():
+        indices = {r["repetition_index"] for r in records}
+        if len(records) != repetitions or not (
+            indices == set(range(repetitions)) or (repetitions == 1 and indices == {None})
+        ):
+            raise ValueError(f"{path}: missing or duplicate repetitions for {name}")
+        measured = {tuple(r.get(key) for key in WORK_FIELDS) for r in records}
+        if len(measured) != 1 or any(records[0].get(key, -1) < 0 for key in WORK_FIELDS[:3]):
+            raise ValueError(f"{path}: missing or inconsistent work counters for {name}")
+        if scenario == "connect" and not 512 <= records[0].get("connect_packet_size", 0) <= 32767:
+            raise ValueError(f"{path}: missing or invalid login packet size")
+        shape[name] = measured.pop()
+    return samples, (packet, calls), shape
+
+
+def current_host_os():
+    """Name this host's OS the way the MARS allowances file keys its entries."""
+    if sys.platform == "win32":
+        return "windows"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    return "macos" if sys.platform == "darwin" else sys.platform
+
+
+def markdown_anchors(text):
+    """GitHub-style heading anchors, so an allowance can name the section explaining it."""
+    anchors = set()
+    fenced = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+            continue
+        heading = None if fenced else re.match(r"#{1,6}\s+(.+?)\s*#*\s*$", line)
+        if heading:
+            anchors.add(re.sub(r"[^\w\- ]", "", heading.group(1).lower()).replace(" ", "-"))
+    return anchors
+
+
+def parse_host_allowance(where, value):
+    fields = {"sql_server_share_percent", "allowed_percent", "provisional", "evidence"}
+    if not isinstance(value, dict) or set(value) - fields:
+        raise ValueError(f"{where}: expected only {sorted(fields)}")
+    share, allowed = value.get("sql_server_share_percent"), value.get("allowed_percent")
+    provisional, evidence = value.get("provisional", False), value.get("evidence")
+    if type(share) not in (int, float) or not math.isfinite(share):
+        raise ValueError(f"{where}: 'sql_server_share_percent' must be a number")
+    if share < MARS_MIN_SHARE_PERCENT:
+        raise ValueError(
+            f"{where}: a SQL Server share below {MARS_MIN_SHARE_PERCENT}% needs no allowance"
+        )
+    expected = min(math.ceil(Decimal(str(share)) + MARS_BUDGET_PERCENT), MARS_ALLOWED_PERCENT_CAP)
+    if type(allowed) is not int or allowed != expected:
+        raise ValueError(
+            f"{where}: 'allowed_percent' must be {MARS_BUDGET_PERCENT}% plus the {share}% "
+            f"SQL Server share, rounded up, at most {MARS_ALLOWED_PERCENT_CAP}%: {expected}"
+        )
+    if type(provisional) is not bool:
+        raise ValueError(f"{where}: 'provisional' must be true or false")
+    if not provisional and not (isinstance(evidence, str) and evidence.strip()):
+        raise ValueError(f"{where}: a measured allowance must cite its 'evidence'")
+    return {"sql_server_share_percent": share, "allowed_percent": allowed,
+            "provisional": provisional, "evidence": evidence}
+
+
+def load_mars_allowances(path):
+    """Read the per-workload MARS allowances, each of which the policy must explain.
+
+    An allowance is the 5% budget plus SQL Server's measured share of the MARS ON
+    cost, rounded up to a whole percent and capped. A margin that is not derived that
+    way, or that no policy section explains, could hide a client regression.
+    """
+    with path.open(encoding="utf-8") as stream:
+        document = json.load(stream)
+    if (not isinstance(document, dict) or set(document) != {"policy", "allowances"}
+            or not isinstance(document["policy"], str) or not isinstance(document["allowances"], dict)):
+        raise ValueError(f"{path}: expected exactly a 'policy' path and an 'allowances' object")
+    entries = document["allowances"]
+    policy = path.parent / document["policy"]
+    anchors = markdown_anchors(policy.read_text(encoding="utf-8")) if entries else set()
+    parsed = {}
+    for benchmark, entry in entries.items():
+        where = f"{path.name}: allowance for '{benchmark}'"
+        if not isinstance(entry, dict) or not isinstance(entry.get("policy_section"), str):
+            raise ValueError(f"{where} needs a 'policy_section'")
+        if entry["policy_section"] not in anchors:
+            raise ValueError(f"{where} names no section of {policy.name}: #{entry['policy_section']}")
+        counter = entry.get("share_counter", SERVER_CPU_FIELD)
+        if counter not in SHARE_COUNTERS:
+            raise ValueError(f"{where}: 'share_counter' must be one of {list(SHARE_COUNTERS)}")
+        hosts = {key: value for key, value in entry.items()
+                 if key not in ("policy_section", "share_counter")}
+        if not hosts or set(hosts) - set(MARS_HOSTS):
+            raise ValueError(f"{where} needs entries keyed by host, from {list(MARS_HOSTS)}")
+        parsed[benchmark] = {
+            "policy_section": entry["policy_section"],
+            "share_counter": counter,
+            "hosts": {host: parse_host_allowance(f"{where} on {host}", value)
+                      for host, value in hosts.items()},
+        }
+    # The runner plans its extension stages with these allowances; the hash lets the
+    # final comparison refuse different ones. Canonical JSON, so line endings and
+    # formatting of a checkout do not count as a change.
+    canonical = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return {"policy": str(policy), "allowances": parsed, "sha256": hashlib.sha256(canonical).hexdigest()}
+
+
+def server_share(off_samples, on_samples, counter=SERVER_CPU_FIELD):
+    """SQL Server's extra CPU under MARS ON, as a percent of the OFF wall time.
+
+    Means, not medians: SQL Server reports CPU in whole milliseconds, and
+    averaging a leg's samples averages out the rounding.
+    """
+    if any(counter not in sample for sample in off_samples + on_samples):
+        return None
+    off_cpu = statistics.fmean(sample[counter] for sample in off_samples)
+    on_cpu = statistics.fmean(sample[counter] for sample in on_samples)
+    off_time = statistics.fmean(float(sample["real_seconds"]) for sample in off_samples)
+    return (on_cpu - off_cpu) / off_time * 100
+
+
+def read_mars_pairs(directory, run, scenarios, last_rounds, *, smoke=False, allowances=None, host_os=None):
+    """Read each scenario's rounds 1 to ``last_rounds[scenario]`` into per-workload pairs.
+
+    Every leg is checked against the run, its round and its position: OFF runs first
+    in a round when the round and the scenario's index in the selection differ in
+    parity, so each mode runs first twice in every 4 rounds.
+    """
+    catalog = run["catalog"]
+    entries = (allowances or {}).get("allowances", {})
+    unknown = sorted(set(entries) - {name for scenario, names in catalog.items()
+                                     if scenario != MARS_OVERLAP for name in names})
+    if unknown:
+        raise ValueError(f"MARS allowances name workloads this run does not pair: {unknown}")
+    host = host_os or current_host_os()
+    rows = {}
+    config = None
+    for index, scenario in enumerate(scenarios):
+        initial_shape = None
+        for number in range(1, last_rounds[scenario] + 1):
+            first = "off" if (number + index) % 2 else "on"
+            samples = {}
+            for mode in ("off", "on"):
+                path = directory / f"round{number}" / f"{scenario}-{mode}.json"
+                samples[mode], observed, shape = read_mars_leg(
+                    path, run, scenario, mode, number, 1 if first == mode else 2
+                )
+                if smoke and any(
+                    (sample.get("calls"), sample["rows"], sample["cells"], sample["logical_bytes"])
+                    != (4, 4, 4, 16)
+                    for records in samples[mode].values() for sample in records
+                ):
+                    raise ValueError(f"{path}: each smoke latency workload must deliver four INTs")
+                if config is not None and config != observed:
+                    raise ValueError(f"{path}: MARS packet size or calls override changed")
+                if initial_shape is not None and initial_shape != shape:
+                    raise ValueError(f"{path}: MARS workload counters differ across paired legs")
+                config, initial_shape = observed, shape
+            for name, pair in medians_from_samples(samples["off"], samples["on"]).items():
+                benchmark = name[: -len(MANUAL_TIME)]
+                entry = entries.get(benchmark, {})
+                allowance = entry.get("hosts", {}).get(host)
+                allowed = allowance["allowed_percent"] if allowance else MARS_BUDGET_PERCENT
+                counter = entry.get("share_counter", SERVER_CPU_FIELD)
+                row = rows.setdefault(name, {
+                    "name": name, "scenario": scenario, "pairs": [], "allowed_percent": allowed,
+                    "share_counter": counter,
+                    "allowance": allowance and {
+                        "policy_section": entry["policy_section"],
+                        "sql_server_share_percent": allowance["sql_server_share_percent"],
+                        "provisional": allowance["provisional"],
+                    },
+                })
+                off, on = pair["baseline_seconds"], pair["candidate_seconds"]
+                row["pairs"].append({
+                    "round": number, "first": first, "ratio": pair["ratio"],
+                    "off_seconds": off, "on_seconds": on,
+                    # Exact decimals: binary unit conversions can move an exact 5%
+                    # change above the threshold.
+                    "above_threshold": on > off * (1 + Decimal(allowed) / 100),
+                    "sql_server_share_percent": server_share(
+                        samples["off"][name], samples["on"][name], counter
+                    ),
+                })
+    return rows, config
+
+
+def mars_decision(ratios, allowed):
+    """Decide a workload from its first 4, 8 or 12 pairs: pass, fail or extend.
+
+    The unit is the pair, each ratio ON's median over OFF's from adjacent legs, so
+    the bounds are on the geometric mean of the pair ratios. The ratios are exact
+    Decimal quotients: comparing one with the allowance is exact, and equal ratios
+    are really equal.
+    """
+    count = len(ratios)
+    limit = 1 + Decimal(allowed) / 100
+    equal = len(set(ratios)) == 1
+    if equal:
+        geo = low = high = ratios[0]
+    else:
+        logs = [ratio.ln() for ratio in ratios]
+        mean = sum(logs) / count
+        deviation = (sum((log - mean) ** 2 for log in logs) / (count - 1)).sqrt()
+        margin = MARS_T90[count] * deviation / Decimal(count).sqrt()
+        geo, low, high = mean.exp(), (mean - margin).exp(), (mean + margin).exp()
+    decision = {"pairs_used": count, "geo": geo, "low": low, "high": high, "cap": False}
+    if low > limit:
+        return dict(decision, verdict="fail", reason="lower bound above the allowance")
+    if high < limit:
+        return dict(decision, verdict="pass", reason="upper bound below the allowance")
+    if equal:
+        # Not strictly more than the allowance, and more identical pairs add nothing.
+        return dict(decision, verdict="pass", reason="every pair exactly at the allowance")
+    if count < MARS_MAX_PAIRS:
+        return dict(decision, verdict="extend", reason="bounds straddle the allowance")
+    # A heuristic, not a confidence-backed verdict: the median keeps one disturbed
+    # round from deciding a workload the bounds could not.
+    median = statistics.median(ratios)
+    return dict(decision, verdict="fail" if median > limit else "pass", cap=True,
+                reason=f"decided at the {MARS_MAX_PAIRS}-pair cap by the median {median:.4f}; "
+                       f"bounds {low:.4f}–{high:.4f}")
+
+
+def mars_stages(directory, run, scenarios, last_rounds, *, allowances=None, host_os=None):
+    """Replay the sequential rule on the rounds measured so far.
+
+    The runner calls this between stages with the rounds it has measured and the
+    comparator with the rounds on disk, so both decide with the same code. A
+    workload decided at a stage keeps that verdict: the pairs measured after it,
+    because another workload of its scenario was undecided, are evidence only.
+    Returns the workload rows, the plan after each stage (the workloads still
+    undecided, by scenario) and the run's packet size and calls override.
+    """
+    rows, config = read_mars_pairs(directory, run, scenarios, last_rounds,
+                                   allowances=allowances, host_os=host_os)
+    stages = []
+    for pairs in range(MARS_PAIR_STEP, MARS_MAX_PAIRS + 1, MARS_PAIR_STEP):
+        if all(last_rounds[scenario] < pairs for scenario in scenarios):
+            break
+        undecided = set()
+        for row in rows.values():
+            decision = row.get("decision")
+            if (decision and decision["verdict"] != "extend") or len(row["pairs"]) < pairs:
+                continue
+            row["decision"] = mars_decision([pair["ratio"] for pair in row["pairs"][:pairs]],
+                                            row["allowed_percent"])
+            if row["decision"]["verdict"] == "extend":
+                undecided.add(row["name"])
+        extend = {scenario: [name for name in run["catalog"][scenario] if name + MANUAL_TIME in undecided]
+                  for scenario in scenarios}
+        stages.append({"pairs": pairs, "extend": {key: names for key, names in extend.items() if names}})
+    return rows, stages, config
+
+
+def mars_extending(stage, scenarios, max_pairs, force_pairs=None):
+    """The scenarios that run the next 4 rounds after a stage, in their selected order.
+
+    Whole scenarios, so an extension leg repeats the first rounds' experiment: the
+    same preflight and workload order.
+    """
+    if stage["pairs"] >= max_pairs:
+        return []
+    return [scenario for scenario in scenarios
+            if scenario in stage["extend"] or (force_pairs or 0) > stage["pairs"]]
+
+
+def mars_round_files(directory, scenarios):
+    """Each selected scenario's last round, once its files are exactly both modes of
+    rounds 1 to 4, 8 or 12. A missing, gapped or stray leg fails the comparison."""
+    found = {scenario: {} for scenario in scenarios}
+    for entry in sorted(directory.iterdir()):
+        if not entry.name.startswith("round"):
+            continue
+        match = re.fullmatch(r"round([1-9][0-9]?)", entry.name)
+        if not entry.is_dir() or not match or int(match.group(1)) > MARS_MAX_PAIRS:
+            raise ValueError(f"{entry}: unexpected entry in a MARS measurement")
+        for path in sorted(entry.iterdir()):
+            leg = re.fullmatch(r"([a-z][a-z0-9_]*)-(off|on)\.json", path.name)
+            if not leg or leg.group(1) not in found or not path.is_file():
+                raise ValueError(f"{path}: unexpected file in a MARS round")
+            found[leg.group(1)].setdefault(int(match.group(1)), set()).add(leg.group(2))
+    last_rounds = {}
+    for scenario, rounds in found.items():
+        last = max([MARS_PAIR_STEP, *rounds])
+        for number in range(1, last + 1):
+            for mode in ("off", "on"):
+                if mode not in rounds.get(number, ()):
+                    path = directory / f"round{number}" / f"{scenario}-{mode}.json"
+                    raise ValueError(f"{path}: missing MARS leg")
+        if last % MARS_PAIR_STEP:
+            raise ValueError(f"MARS scenario {scenario!r} has {last} pairs; stages add "
+                             f"{MARS_PAIR_STEP} at a time, up to {MARS_MAX_PAIRS}")
+        last_rounds[scenario] = last
+    return last_rounds
+
+
+def mars_row(row):
+    """A workload's JSON row: its verdict from the pairs used for it, and every pair."""
+    decision = row["decision"]
+    used = row["pairs"][: decision["pairs_used"]]
+    verdict, reason = decision["verdict"], decision["reason"]
+    if verdict == "extend":
+        # The runner stopped before the cap, so nothing decided this workload.
+        verdict = "inconclusive"
+        reason = (f"bounds straddle the allowance after {decision['pairs_used']} pairs, and the "
+                  f"run stopped before the {MARS_MAX_PAIRS}-pair cap")
+    shares = [pair["sql_server_share_percent"] for pair in used]
+    measured = None not in shares
+    share = statistics.median(shares) if measured else None
+    basis = (row["allowance"] or {}).get("sql_server_share_percent")
+    return {
+        "name": row["name"], "scenario": row["scenario"], "allowed_percent": row["allowed_percent"],
+        "share_counter": row["share_counter"], "allowance": row["allowance"],
+        "pairs": [dict(pair, ratio=float(pair["ratio"]), off_seconds=float(pair["off_seconds"]),
+                       on_seconds=float(pair["on_seconds"]), used=number < decision["pairs_used"])
+                  for number, pair in enumerate(row["pairs"])],
+        "pairs_used": decision["pairs_used"],
+        "geo_mean_ratio": float(decision["geo"]),
+        "ci_low_ratio": float(decision["low"]),
+        "ci_high_ratio": float(decision["high"]),
+        "median_ratio": float(statistics.median(pair["ratio"] for pair in used)),
+        "verdict": verdict,
+        "reason": reason,
+        "decided_at_cap": decision["cap"],
+        "regression": verdict != "pass",
+        "regression_hits": sum(pair["above_threshold"] for pair in used),
+        "sql_server_share_percent": share,
+        "sql_server_share_max_percent": max(shares) if measured else None,
+        "share_drift": bool(measured and basis is not None and share > basis + MARS_SHARE_DRIFT_POINTS),
+    }
+
+
+def compare_mars(directory, selected, repetitions, *, smoke=False, allowances=None, host_os=None):
+    """Validate a finished MARS measurement and decide every workload.
+
+    The plans the runner made between stages are recomputed from the round files
+    and must match its manifest. A workload the run left undecided before the cap
+    is inconclusive, which fails the gate.
+    """
+    with (directory / "run.json").open(encoding="utf-8") as stream:
+        run = json.load(stream)
+    catalog = run["catalog"]
+    profile = "smoke" if smoke else "lab"
+    if run.get("profile", "lab") != profile:
+        raise ValueError(f"{directory}: expected a {profile} measurement")
+    if not run["run"] or not run["driver"] or type(run["repetitions"]) is not int or run["repetitions"] < 1:
+        raise ValueError("invalid MARS run identity, driver, or repetitions")
+    if repetitions is not None and run["repetitions"] != repetitions:
+        raise ValueError("MARS repetitions do not match the requested measurement")
+    ids = set()
+    for scenario, names in catalog.items():
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", scenario) or not isinstance(names, list) or not names:
+            raise ValueError(f"invalid or empty MARS catalog scenario: {scenario!r}")
+        for name in names:
+            if not isinstance(name, str) or not name or name in ids:
+                raise ValueError(f"missing or duplicate MARS catalog id: {name!r}")
+            ids.add(name)
+    if len(catalog.get(MARS_OVERLAP, [])) != 1:
+        raise ValueError("MARS catalog must contain exactly one ON-only overlap workload")
+    paired = [s for s in catalog if s != MARS_OVERLAP]
+    scenarios = selected or run.get("selected")
+    if (not isinstance(scenarios, list) or not scenarios or len(scenarios) != len(set(scenarios))
+            or set(scenarios) - set(paired)):
+        raise ValueError("MARS measurement requires distinct paired catalog scenarios")
+    if scenarios != run.get("selected"):
+        raise ValueError(f"MARS scenarios {scenarios} are not the run's selection {run.get('selected')}")
+    host = host_os or run.get("host_os") or current_host_os()
+    if smoke:
+        if scenarios != ["latency"] or run["repetitions"] != 1:
+            raise ValueError("MARS smoke requires one latency sample per mode")
+        rows, config = read_mars_pairs(directory, run, scenarios, {"latency": 1}, smoke=True,
+                                       allowances=allowances, host_os=host)
+    else:
+        rule = run.get("rule")
+        if (not isinstance(rule, dict) or set(rule) != {"name", "step", "max_pairs"}
+                or rule["name"] != MARS_RULE_NAME or rule["step"] != MARS_PAIR_STEP
+                or type(rule["max_pairs"]) is not int or rule["max_pairs"] not in MARS_T90):
+            raise ValueError(f"{directory}: the run does not record the {MARS_RULE_NAME} rule")
+        force = run.get("force_pairs")
+        if force is not None and (type(force) is not int or force not in MARS_T90
+                                  or force > rule["max_pairs"]):
+            raise ValueError(f"{directory}: invalid forced pair count {force!r}")
+        identity = {"sha256": (allowances or {}).get("sha256"), "host": host}
+        if run.get("allowances") != identity:
+            raise ValueError(f"MARS allowances {identity} are not the ones the run was planned "
+                             f"with: {run.get('allowances')}")
+        last_rounds = mars_round_files(directory, scenarios)
+        rows, stages, config = mars_stages(directory, run, scenarios, last_rounds,
+                                           allowances=allowances, host_os=host)
+        planned = {scenario: MARS_PAIR_STEP for scenario in scenarios}
+        for stage in stages:
+            for scenario in mars_extending(stage, scenarios, rule["max_pairs"], force):
+                planned[scenario] = stage["pairs"] + MARS_PAIR_STEP
+        if last_rounds != planned:
+            raise ValueError(f"MARS rounds {last_rounds} do not follow the sequential plan {planned}")
+        if run.get("rounds") != last_rounds or run.get("stages") != stages:
+            raise ValueError(f"MARS stage plans {stages} differ from the run's manifest "
+                             f"{run.get('stages')}")
+    overlap, observed, _ = read_mars_leg(directory / "overlap-on.json", run, MARS_OVERLAP, "on", 0, 1)
+    if observed != config:
+        raise ValueError("ON-only overlap used different connection or operation settings")
+    name, records = next(iter(overlap.items()))
+    if records[0]["rows"] != 65536 or records[0]["cells"] != 65536:
+        raise ValueError("ON-only overlap must consume both 32768-row streams")
+    if smoke:
+        if config[1] != 4:
+            raise ValueError("MARS smoke requires four calls per latency sample")
+        return {"driver": run["driver"], "checked_off_and_on": list(rows),
+                "on_only": name, "overlap_rows": records[0]["rows"],
+                "performance_verdict": "not measured"}
+    return {
+        "driver": run["driver"], "repetitions": run["repetitions"], "host_os": host,
+        "regression_ratio": DEFAULT_REGRESSION_RATIO, "budget_percent": MARS_BUDGET_PERCENT,
+        "allowance_policy": (allowances or {}).get("policy"),
+        "rule": dict(rule, bounds="one-sided 90% (80% interval)"), "force_pairs": force,
+        "stages": stages,
+        "benchmarks": [mars_row(row) for row in rows.values()],
+        "overlap": {"name": name, "median_seconds": float(median_field(records, "real_seconds")),
+                    "rows": records[0]["rows"]},
+    }
+
+
+def mars_summary(report):
+    rows = report["benchmarks"]
+    failed = sum(row["verdict"] == "fail" for row in rows)
+    inconclusive = sum(row["verdict"] == "inconclusive" for row in rows)
+    counts = f"{failed} regression(s)" + (f", {inconclusive} inconclusive" if inconclusive else "")
+    lines = [
+        "### Same candidate: MARS ON vs explicit OFF", "",
+        f"**{'FAIL' if failed or inconclusive else 'PASS'}: {counts}** on `{report['driver']}` "
+        f"({report['host_os']}). A workload fails when the lower one-sided 90% bound on its "
+        "geometric-mean ON/OFF pair ratio is above its allowed margin, and passes when the upper "
+        "bound is below it; otherwise it runs 4 more adjacent pairs, and at "
+        f"{MARS_MAX_PAIRS} the median pair decides "
+        "(`mssql-odbc-bench/perf-lab/mars-gate-policy.md#sequential-decision`). The two bounds "
+        "form an 80% interval.", "",
+    ]
+    if report["rule"]["max_pairs"] < MARS_MAX_PAIRS:
+        lines.extend([f"This run stopped at {report['rule']['max_pairs']} pairs, so a workload "
+                      "still undecided there is inconclusive and fails.", ""])
+    lines.extend([
+        f"The margin is {report['budget_percent']}%, unless "
+        "`mssql-odbc-bench/perf-lab/mars-gate-policy.md` allows a workload more for measured "
+        "SQL Server cost. Each mode runs first in every other pair. Neither the pinned baseline "
+        "nor Microsoft votes. SQL Server share is the extra CPU SQL Server spent with MARS ON, as "
+        "a share of the OFF time: its schedulers' workers, or every thread of its process where "
+        "marked (process), for a workload whose MARS cost the policy finds in SQL Server's "
+        "socket I/O.", "",
+        "| Workload | Pairs | ON/OFF (geo-mean) | One-sided 90% bounds | Allowed "
+        "| SQL Server share | Verdict |",
+        "|---|---:|---:|---:|---:|---:|---|",
+    ])
+    drift, details = [], []
+    for row in rows:
+        allowed = f"+{row['allowed_percent']}%"
+        if row["allowance"] and row["allowance"]["provisional"]:
+            allowed += " (provisional)"
+        share = row["sql_server_share_percent"]
+        process = " (process)" if row["share_counter"] == SERVER_PROCESS_CPU_FIELD else ""
+        verdict = row["verdict"] if row["verdict"] == "pass" else f"**{row['verdict']}**"
+        if row["decided_at_cap"]:
+            verdict += ", by the median at the cap"
+        lines.append(
+            f"| `{row['name']}` | {row['pairs_used']} | {(row['geo_mean_ratio'] - 1) * 100:+.2f}% "
+            f"| {(row['ci_low_ratio'] - 1) * 100:+.2f}% to {(row['ci_high_ratio'] - 1) * 100:+.2f}% "
+            f"| {allowed} | {'not measured' if share is None else f'{share:+.1f}%{process}'} "
+            f"| {verdict} |"
+        )
+        if row["pairs_used"] > MARS_PAIR_STEP or row["verdict"] != "pass":
+            ratios = " ".join(f"{pair['ratio']:.4f}" for pair in row["pairs"] if pair["used"])
+            details.append(f"- `{row['name']}`: {ratios} ({row['reason']})")
+        if row["share_drift"]:
+            drift.append(f"- `{row['name']}`: measured {share:+.1f}%, allowance basis "
+                         f"{row['allowance']['sql_server_share_percent']:.1f}% "
+                         f"(`#{row['allowance']['policy_section']}`)")
+    if details:
+        lines.extend(["", "Pair ratios (ON/OFF) of the workloads that needed more than "
+                      f"{MARS_PAIR_STEP} pairs or did not pass; `comparison.json` has every pair:",
+                      "", *details])
+    if drift:
+        lines.extend(["", f"**Warning:** SQL Server share is more than {MARS_SHARE_DRIFT_POINTS} "
+                      "points above the basis of these allowances; re-derive them as the policy "
+                      "describes.", "", *drift])
+    overlap = report["overlap"]
+    lines.extend(["", f"ON only: `{overlap['name']}` — {overlap['median_seconds']*1000:.2f} ms, "
+                  f"{int(overlap['rows'])} checked rows on one HDBC; no OFF ratio.",
+                  "Raw samples: `mars/round<N>/<scenario>-{off,on}.json`, rounds 1–4 and up to "
+                  f"{MARS_MAX_PAIRS} for an extended scenario, and `mars/overlap-on.json`."])
+    return "\n".join(lines) + "\n"
 
 
 def require_official_coverage(medians, expected, source):
@@ -640,7 +1199,7 @@ def summary_markdown(
     lines = [
         "# ODBC performance comparison",
         "",
-        "This report contains two separate comparisons:",
+        "Historical driver comparisons (MARS off):",
         "",
         "1. **Regression gate — candidate vs pinned mssql-odbc baseline.** "
         "This compares the current Rust driver with the pinned older Rust driver "
@@ -846,7 +1405,7 @@ def summary_markdown(
     lines.append("")
     if reference_paths:
         lines.append(
-            f"Only candidate vs pinned mssql-odbc baseline controls the "
+            f"Only candidate vs pinned mssql-odbc baseline controls the historical "
             f"{(threshold - 1.0) * 100:.0f}% regression gate, and only after "
             f"confirmation. The {reference_label} comparison quantifies the "
             "non-gating reference gap."
@@ -862,8 +1421,16 @@ def summary_markdown(
 def parse_args():
     """Define additive policy flags without changing the legacy two-way contract."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline", required=True, type=Path, action="append")
-    parser.add_argument("--candidate", required=True, type=Path, action="append")
+    parser.add_argument("--baseline", type=Path, action="append")
+    parser.add_argument("--candidate", type=Path, action="append")
+    parser.add_argument("--mars-dir", type=Path,
+                        help="run-mars-pairs.py output: balanced ON/OFF pairs, 4 to 12 per scenario")
+    parser.add_argument("--mars-scenario", action="append",
+                        help="the run's selected scenarios, in order (default: the run's selection)")
+    parser.add_argument("--mars-allowances", type=Path,
+                        help="per-workload MARS allowances, as the run used them (default: the repository's)")
+    parser.add_argument("--mars-host-os", choices=MARS_HOSTS,
+                        help="host whose MARS allowances apply, as the run used them (default: the run's)")
     parser.add_argument("--reference", type=Path, action="append")
     parser.add_argument("--reference-label", default="Reference")
     parser.add_argument("--baseline-commit")
@@ -927,6 +1494,14 @@ def parse_confirmations(raw):
 
 def validate_args(args):
     """Reject settings that would silently publish an unusable verdict."""
+    if bool(args.baseline) != bool(args.candidate) or not (args.baseline or args.mars_dir):
+        raise ValueError("supply both --baseline and --candidate, or a --mars-dir")
+    if args.reference and not args.candidate:
+        raise ValueError("--reference requires --baseline and --candidate")
+    if args.mars_scenario and not args.mars_dir:
+        raise ValueError("--mars-scenario requires --mars-dir")
+    if (args.mars_allowances or args.mars_host_os) and not args.mars_dir:
+        raise ValueError("--mars-allowances and --mars-host-os require --mars-dir")
     if args.fail_on_regression and args.no_fail_on_regression:
         raise ValueError(
             "--fail-on-regression and --no-fail-on-regression are mutually exclusive"
@@ -996,10 +1571,7 @@ def official_pairwise(args, output_dir):
     return baseline_medians, reference_medians
 
 
-def main():
-    """Write log, Markdown, and JSON artifacts from one validated comparison."""
-    args = parse_args()
-    validate_args(args)
+def pinned_report(args):
     confirmations = parse_confirmations(args.confirmation)
     if args.confirm_runs is not None:
         excessive_hits = sorted(
@@ -1013,7 +1585,6 @@ def main():
                 f"confirmation hits exceed --confirm-runs for {excessive_hits}"
             )
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
     baseline_medians, reference_medians = official_pairwise(args, args.output_dir)
 
     baseline = load_samples(args.baseline)
@@ -1035,26 +1606,13 @@ def main():
 
     reference_label = args.reference_label.strip() if reference else None
     text = comparison_text(results, reference_label)
-    (args.output_dir / "comparison.txt").write_text(text, encoding="utf-8")
+    summary = ""
     if not args.no_summary:
-        (args.output_dir / "summary.md").write_text(
-            summary_markdown(
-                results,
-                args.regression_ratio,
-                args.improvement_ratio or args.regression_ratio,
-                args.baseline,
-                args.candidate,
-                args.reference,
-                reference_label,
-                args.baseline_commit,
-                args.reference_version,
-                args.repetitions,
-                args.confirm_runs,
-                args.confirm_quorum,
-                improvements_skipped,
-                args.gbench_compare is not None,
-            ),
-            encoding="utf-8",
+        summary = summary_markdown(
+            results, args.regression_ratio, args.improvement_ratio or args.regression_ratio,
+            args.baseline, args.candidate, args.reference, reference_label, args.baseline_commit,
+            args.reference_version, args.repetitions, args.confirm_runs, args.confirm_quorum,
+            improvements_skipped, args.gbench_compare is not None,
         )
     output = {
         "regression_ratio": args.regression_ratio,
@@ -1073,10 +1631,6 @@ def main():
     if args.confirm_runs is not None:
         output["confirm_runs"] = args.confirm_runs
         output["confirm_quorum"] = args.confirm_quorum
-    (args.output_dir / "comparison.json").write_text(
-        json.dumps(output, indent=2) + "\n",
-        encoding="utf-8",
-    )
     if args.plan_out is not None:
         args.plan_out.parent.mkdir(parents=True, exist_ok=True)
         args.plan_out.write_text(
@@ -1092,12 +1646,47 @@ def main():
             ),
             encoding="utf-8",
         )
-    sys.stdout.write(text)
+    return output, text, summary
 
-    gate_enabled = not args.no_fail_on_regression
-    if gate_enabled and any(result["regression"] for result in results):
-        return 2
-    return 0
+
+def main():
+    args = parse_args()
+    validate_args(args)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    output, text, summary = pinned_report(args) if args.baseline else ({}, "", "# ODBC MARS comparison\n")
+    regressions = any(row["regression"] for row in output.get("benchmarks", []))
+    if args.mars_dir:
+        allowances = load_mars_allowances(args.mars_allowances or DEFAULT_MARS_ALLOWANCES)
+        mars = compare_mars(args.mars_dir, args.mars_scenario, args.repetitions,
+                            allowances=allowances, host_os=args.mars_host_os)
+        if args.baseline:
+            require_matching_benchmarks(
+                {row["name"] for row in output["benchmarks"]},
+                {row["name"] for row in mars["benchmarks"]}, "MARS pairs",
+            )
+            for paths, modes, driver in (
+                (args.candidate, {"off"}, mars["driver"]),
+                (args.baseline, {"off", "legacy-default"}, None),
+                (args.reference or [], {"off", "legacy-default"}, None),
+            ):
+                for path in paths:
+                    with path.open(encoding="utf-8-sig") as stream:
+                        context = json.load(stream).get("context", {})
+                    if context.get("odbc_mars") not in modes or (
+                        driver is not None and context.get("odbc_driver") != driver
+                    ):
+                        raise ValueError(f"{path}: wrong historical driver or MARS mode")
+        output["mars"] = mars
+        regressions |= any(row["regression"] for row in mars["benchmarks"])
+        report = mars_summary(mars)
+        summary += "\n" + report
+        text += "\n" + report
+    (args.output_dir / "comparison.json").write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
+    (args.output_dir / "comparison.txt").write_text(text, encoding="utf-8")
+    if not args.no_summary:
+        (args.output_dir / "summary.md").write_text(summary, encoding="utf-8")
+    sys.stdout.write(text)
+    return 2 if regressions and not args.no_fail_on_regression else 0
 
 
 if __name__ == "__main__":

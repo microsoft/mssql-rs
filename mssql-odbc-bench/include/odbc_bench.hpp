@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <string>
 
@@ -55,6 +56,8 @@ struct Config {
     std::string packet_size_keyword;
     std::string scenario;
     std::string write_mode;
+    // Only the pinned pre-MARS driver uses legacy-default (no keyword or getter).
+    std::string mars_mode;
     /// Operations per `latency`, `params`, `lobwrite`, and `cursorfetch` sample;
     /// 0 keeps the catalog size.
     std::size_t calls_override = 0;
@@ -63,7 +66,7 @@ struct Config {
     static Config from_environment();
 
     /// Build a braced ODBC string so credentials and names remain single values.
-    std::string connection_string() const;
+    std::string connection_string(bool include_packet_size = true) const;
 };
 
 /// Column families a benchmark table can be built from.
@@ -284,6 +287,39 @@ private:
     SQLHSTMT admin_stmt_ = SQL_NULL_HSTMT;
 };
 
+/// SQL Server's CPU since it started.
+struct ServerCpu {
+    /// Used by the workers of its schedulers, to the millisecond.
+    double worker_seconds = 0;
+    /// Used by every thread of its process, in user and kernel mode, when SQL
+    /// Server reports it. It includes the socket I/O the schedulers do not count,
+    /// but advances in clock ticks (15.6 ms on Windows), so it describes only
+    /// samples far longer than that.
+    std::optional<double> process_seconds;
+};
+
+/// SQL Server's CPU, read before and after each sample from a second connection
+/// so the measured one runs nothing extra. It counts all of SQL Server, so it
+/// describes the benchmark only where nothing else runs there, as on the perf
+/// hosts.
+///
+/// Evidence for the MARS gate policy (`perf-lab/mars-gate-policy.md`); no verdict
+/// depends on it. It measures nothing without `VIEW SERVER STATE`, and stops
+/// measuring after any failed read rather than failing the benchmark.
+class ServerCpuProbe {
+public:
+    explicit ServerCpuProbe(const Config& config);
+    ~ServerCpuProbe();
+
+    ServerCpuProbe(const ServerCpuProbe&) = delete;
+    ServerCpuProbe& operator=(const ServerCpuProbe&) = delete;
+
+    std::optional<ServerCpu> read();
+
+private:
+    std::unique_ptr<OdbcSession> monitor_;
+};
+
 /// Recreate deterministic tables and verify their row counts before timing begins.
 void setup_benchmark_tables(OdbcSession& session);
 
@@ -296,6 +332,9 @@ void cleanup_benchmark_tables(OdbcSession& session);
 /// against a server without provisioning the perf lab first — which is the only
 /// way to check the generators offline, since they are assembled in C++.
 void print_benchmark_sql(std::ostream& output);
+
+/// Emit scenario and stable workload id, tab-separated, without connecting.
+void print_workload_catalog(std::ostream& output);
 
 /// Separates the end-to-end timing boundary from diagnostic phase timings.
 ///
@@ -319,6 +358,20 @@ struct RetrievalMetrics {
     /// Operations in a `LatencyRunner` or `PyCursorRunner` sample, which record no
     /// phase timestamps; zero for every other workload.
     std::uint64_t calls = 0;
+    /// Actual login packet size of the short-lived HDBCs in the connect workload.
+    SQLUINTEGER connect_packet_size = 0;
+};
+
+inline constexpr char kMarsOverlapScenario[] = "mars_overlap";
+
+class MarsOverlapRunner {
+public:
+    explicit MarsOverlapRunner(OdbcSession& session) : session_(session) {}
+    static const char* name();
+    RetrievalMetrics execute();
+
+private:
+    OdbcSession& session_;
 };
 
 /// Drives one workload and validates that the timed work stays correct.

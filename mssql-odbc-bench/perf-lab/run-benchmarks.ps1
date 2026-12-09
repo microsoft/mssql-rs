@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 
 function Invoke-Native {
     # Normalize native failures into PowerShell exceptions so the outer finally
-    # block always restores driver registrations and temporary worktrees.
+    # block always cleans up the temporary worktree and tables.
     param([Parameter(Mandatory)][scriptblock]$Command)
 
     $previousPreference = $ErrorActionPreference
@@ -451,6 +451,7 @@ function Invoke-BenchmarkLeg {
 
     $env:ODBC_BENCH_DRIVER = $Driver
     $env:ODBC_BENCH_SCENARIO = $Scenario
+    $env:ODBC_BENCH_MARS = if ($Driver -eq $script:BaselineDriverName) { 'legacy-default' } else { 'off' }
     # KNOWN GAP (microsoft/mssql-rs#534): this baseline/candidate mode split makes
     # the regression gate apples-to-oranges for write/ - a sequential-mode
     # baseline vs a batched candidate never crosses the 1.05 regression ratio, and
@@ -492,6 +493,19 @@ function Invoke-Comparator {
         return $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $previousPreference
+    }
+}
+
+function Invoke-ReferenceLeg {
+    param([string]$Scenario, [string]$Output)
+
+    if (-not $script:UseReference) { return }
+    try {
+        Invoke-BenchmarkLeg -Scenario $Scenario -Driver $script:MicrosoftDriverName -Output $Output
+    } catch {
+        $script:UseReference = $false
+        $script:ReferenceStatus = "not compared: optional reference failed in $Scenario"
+        Write-Warning "$($script:ReferenceStatus): $_"
     }
 }
 
@@ -575,9 +589,16 @@ $script:CompareScript = Join-Path $RepoRoot '.pipeline\scripts\compare-odbc-benc
 $HarnessBuildDir = Join-Path $RepoRoot 'target\odbc-bench'
 $CandidateTargetDir = Join-Path $RepoRoot 'target\odbc-candidate'
 $BaselineTargetDir = Join-Path $RepoRoot 'target\odbc-baseline'
-$CandidateDriverName = 'MSSQL Rust ODBC Perf Candidate'
-$script:BaselineDriverName = 'MSSQL Rust ODBC Perf Baseline'
+$CandidateDriverName = if ($env:ODBC_BENCH_CANDIDATE_DRIVER) { $env:ODBC_BENCH_CANDIDATE_DRIVER } else { 'MSSQL Rust ODBC Perf Candidate' }
+$script:BaselineDriverName = if ($env:ODBC_BENCH_BASELINE_DRIVER) { $env:ODBC_BENCH_BASELINE_DRIVER } else { 'MSSQL Rust ODBC Perf Baseline' }
+if ($CandidateDriverName -eq $script:BaselineDriverName) { throw 'Candidate and baseline driver aliases must differ' }
 $script:MicrosoftDriverName = 'ODBC Driver 18 for SQL Server'
+foreach ($driverName in @($CandidateDriverName, $script:BaselineDriverName)) {
+    if ([string]::IsNullOrWhiteSpace($driverName) -or $driverName -match '[\\/]' -or
+        $driverName -in @($script:MicrosoftDriverName, 'ODBC Drivers', '.', '..')) {
+        throw "Invalid benchmark driver alias '$driverName'"
+    }
+}
 $script:NumpyVersion = '2.2.6'
 $script:ScipyVersion = '1.15.3'
 
@@ -693,18 +714,30 @@ $MicrosoftVersion = (Get-Content -LiteralPath $ReferenceVersionFile |
 if ($MicrosoftVersion -notmatch '^[0-9]+(\.[0-9]+){3}$') {
     throw "Invalid Microsoft ODBC version in $ReferenceVersionFile"
 }
-& (Join-Path $RepoRoot '.pipeline\scripts\install-msodbcsql.ps1') `
-    -Version $MicrosoftVersion
-$MicrosoftKey = "$script:OdbcInstRoot\$script:MicrosoftDriverName"
-if (-not (Test-Path -LiteralPath $MicrosoftKey)) {
-    throw "'$script:MicrosoftDriverName' was not registered after installation"
+$script:UseReference = $false
+$script:ReferenceStatus = "not compared: pinned version $MicrosoftVersion not available"
+$MicrosoftDriver = ''
+$MicrosoftDriverSha256 = ''
+if ($env:ODBC_BENCH_REFERENCE -and $env:ODBC_BENCH_REFERENCE -notin 'off', 'auto') {
+    throw 'ODBC_BENCH_REFERENCE must be auto or off'
 }
-$MicrosoftDriver = (Get-ItemProperty -LiteralPath $MicrosoftKey -Name 'Driver').Driver
-if (-not $MicrosoftDriver -or -not (Test-Path -LiteralPath $MicrosoftDriver)) {
-    throw "Registered Microsoft ODBC driver path is invalid: $MicrosoftDriver"
+if ($env:ODBC_BENCH_REFERENCE -eq 'off') {
+    $script:ReferenceStatus = 'not compared: disabled'
+} else {
+    $path = Get-ItemPropertyValue -LiteralPath "$script:OdbcInstRoot\$script:MicrosoftDriverName" `
+        -Name Driver -ErrorAction SilentlyContinue
+    if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+        $product = (Get-Item -LiteralPath $path).VersionInfo.ProductVersion -replace '\s*,\s*', '.'
+        $version = $null
+        if ([version]::TryParse($product, [ref]$version) -and $version -eq [version]$MicrosoftVersion) {
+            $MicrosoftDriver = $path
+            $MicrosoftDriverSha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+            $script:UseReference = $true
+            $script:ReferenceStatus = "compared: $MicrosoftVersion (informational)"
+        }
+    }
 }
-$MicrosoftDriverInfo = (Get-Item -LiteralPath $MicrosoftDriver).VersionInfo
-$MicrosoftDriverSha256 = (Get-FileHash -LiteralPath $MicrosoftDriver -Algorithm SHA256).Hash
+Write-Host ">>> Microsoft reference: $script:ReferenceStatus"
 
 # --- SQL Server configuration snapshot (validate the instance is tuned) ---
 # Memory, MAXDOP, cost threshold, affinity, tempdb placement, recovery, and trace
@@ -788,7 +821,6 @@ try {
     foreach ($requiredFile in @(
             $CandidateDriver,
             $BaselineDriver,
-            $MicrosoftDriver,
             $script:BenchExe,
             $AdminExe
         )) {
@@ -814,14 +846,14 @@ try {
         "candidate_commit=$CandidateCommit",
         "baseline_commit=$BaselineCommit",
         "driver_toolchain=$DriverToolchain",
-        "microsoft_driver_version=$MicrosoftVersion",
-        "microsoft_driver_product_version=$($MicrosoftDriverInfo.ProductVersion)",
+        "microsoft_reference_pin=$MicrosoftVersion",
         "microsoft_driver_path=$MicrosoftDriver",
         "microsoft_driver_sha256=$MicrosoftDriverSha256",
         "packet_size=$($env:ODBC_BENCH_PACKET_SIZE)",
         "packet_size_verified_by_harness=true",
         "write_candidate_mode=parameter_array",
         "write_baseline_mode=sequential",
+        "mars_baseline_mode=legacy-default",
         "write_reference_mode=parameter_array",
         "pywrite_mode=parameter_array",
         "repetitions=$script:Repetitions",
@@ -848,6 +880,8 @@ try {
     $TableCleanupArmed = $true
     $env:ODBC_BENCH_DRIVER = $CandidateDriverName
     $env:ODBC_BENCH_SCENARIO = ''
+    $env:ODBC_BENCH_MARS = 'off'
+    $env:ODBC_BENCH_PACKET_SIZE_KEYWORD = 'PacketSize'
     Invoke-Native { & $AdminExe setup }
 
     $cpuList = if ($env:BENCH_CPUS) { $env:BENCH_CPUS } else { $env:PERF_CLIENT_CPUS }
@@ -897,6 +931,14 @@ try {
         $microsoftFiles[$scenario] = Join-Path $ResultsDir "odbc-microsoft-$scenario.json"
     }
 
+    Write-CpuSample 'mars-start'
+    Invoke-Native {
+        & $script:BenchPython (Join-Path $RepoRoot 'mssql-odbc-bench\perf-lab\run-mars-pairs.py') `
+            --benchmark $script:BenchExe --driver $CandidateDriverName --output-dir $ResultsDir `
+            --repetitions $script:Repetitions --collect-only
+    }
+    Write-CpuSample 'mars-end'
+
     Write-CpuSample 'initial-start'
     for ($index = 0; $index -lt $Scenarios.Count; $index++) {
         $scenario = $Scenarios[$index]
@@ -904,24 +946,28 @@ try {
         # between them, so a stable position effect does not favour one side.
         if ($index % 2 -eq 0) {
             Invoke-BenchmarkLeg -Scenario $scenario -Driver $CandidateDriverName -Output $candidateFiles[$scenario]
-            Invoke-BenchmarkLeg -Scenario $scenario -Driver $script:MicrosoftDriverName -Output $microsoftFiles[$scenario]
+            Invoke-ReferenceLeg -Scenario $scenario -Output $microsoftFiles[$scenario]
             Invoke-BenchmarkLeg -Scenario $scenario -Driver $script:BaselineDriverName -Output $baselineFiles[$scenario]
         } else {
             Invoke-BenchmarkLeg -Scenario $scenario -Driver $script:BaselineDriverName -Output $baselineFiles[$scenario]
-            Invoke-BenchmarkLeg -Scenario $scenario -Driver $script:MicrosoftDriverName -Output $microsoftFiles[$scenario]
+            Invoke-ReferenceLeg -Scenario $scenario -Output $microsoftFiles[$scenario]
             Invoke-BenchmarkLeg -Scenario $scenario -Driver $CandidateDriverName -Output $candidateFiles[$scenario]
         }
     }
     Write-CpuSample 'initial-end'
+    Write-Host ">>> Microsoft reference: $script:ReferenceStatus"
+    Set-Content -LiteralPath (Join-Path $ResultsDir 'reference-status.txt') -Value $script:ReferenceStatus
 
     $threeWayArguments = @()
     foreach ($scenario in $Scenarios) { $threeWayArguments += @('--baseline', $baselineFiles[$scenario]) }
     foreach ($scenario in $Scenarios) { $threeWayArguments += @('--candidate', $candidateFiles[$scenario]) }
-    foreach ($scenario in $Scenarios) { $threeWayArguments += @('--reference', $microsoftFiles[$scenario]) }
+    if ($script:UseReference) {
+        foreach ($scenario in $Scenarios) { $threeWayArguments += @('--reference', $microsoftFiles[$scenario]) }
+        $threeWayArguments += @('--reference-label', "Microsoft ODBC $MicrosoftVersion",
+                                '--reference-version', $MicrosoftVersion)
+    }
     $threeWayArguments += @(
-        '--reference-label', "Microsoft ODBC $MicrosoftVersion",
         '--baseline-commit', $BaselineCommit,
-        '--reference-version', $MicrosoftVersion,
         '--repetitions', [string]$script:Repetitions,
         '--regression-ratio', (Format-Invariant $RegressionRatio),
         '--improvement-ratio', (Format-Invariant $ImprovementRatio),
@@ -1042,6 +1088,7 @@ try {
 
     $finalArguments = $threeWayArguments + @(
         '--output-dir', $ResultsDir,
+        '--mars-dir', (Join-Path $ResultsDir 'mars'),
         '--confirm-runs', [string]$ConfirmRuns,
         '--confirm-quorum', [string]$ConfirmQuorum
     ) + $confirmationArguments
@@ -1068,12 +1115,13 @@ try {
         Write-Host '>>> Removing ODBC benchmark tables...'
         $env:ODBC_BENCH_DRIVER = $CandidateDriverName
         $env:ODBC_BENCH_SCENARIO = ''
+        $env:ODBC_BENCH_MARS = 'off'
         $env:ODBC_BENCH_PACKET_SIZE_KEYWORD = 'PacketSize'
         $previousPreference = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
             & $AdminExe cleanup
-            if ($LASTEXITCODE -ne 0) {
+            if ($LASTEXITCODE -ne 0 -and $script:UseReference) {
                 Write-Warning 'Candidate cleanup failed; retrying with Microsoft ODBC'
                 $env:ODBC_BENCH_DRIVER = $script:MicrosoftDriverName
                 $env:ODBC_BENCH_PACKET_SIZE_KEYWORD = 'Packet Size'
@@ -1081,6 +1129,8 @@ try {
                 if ($LASTEXITCODE -ne 0) {
                     Write-Warning 'Benchmark table cleanup failed with both drivers'
                 }
+            } elseif ($LASTEXITCODE -ne 0) {
+                Write-Warning 'Candidate benchmark table cleanup failed'
             }
         } catch {
             Write-Warning "Benchmark table cleanup failed: $($_.Exception.Message)"

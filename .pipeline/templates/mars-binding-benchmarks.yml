@@ -55,6 +55,25 @@ jobs:
           DB_PORT: '1433'
           DB_USERNAME: sa
           TRUST_SERVER_CERTIFICATE: 'true'
+      - bash: |
+          set -euo pipefail
+          missing=()
+          command -v cmake >/dev/null || missing+=(cmake)
+          test -f /usr/include/sql.h || missing+=(unixODBC-devel)
+          if ((${#missing[@]})); then sudo tdnf install -y "${missing[@]}"; fi
+          cargo build --release --frozen -p mssqlodbc
+          driver="$(bash mssql-odbc/scripts/finalize-artifact.sh release)"
+          cmake -S mssql-odbc-bench -B "$AGENT_TEMPDIRECTORY/odbc-mars-pr" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$AGENT_TEMPDIRECTORY/odbc-mars-pr" --target mssql_odbc_bench --parallel
+          python3 mssql-odbc-bench/perf-lab/run-mars-pairs.py --smoke \
+            --benchmark "$AGENT_TEMPDIRECTORY/odbc-mars-pr/mssql_odbc_bench" \
+            --driver "$driver" --output-dir "$RESULTS/odbc"
+        displayName: Verify ODBC latency pair and overlapping statements with the in-tree driver
+        condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+        env:
+          RESULTS: $(Build.ArtifactStagingDirectory)/mars-bindings
+          SQL_PASSWORD: $(SQL_PASSWORD)
+          ODBC_BENCH_SERVER: tcp:localhost,1433
       - task: PublishPipelineArtifact@1
         condition: succeededOrFailed()
         inputs:

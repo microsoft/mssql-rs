@@ -384,6 +384,21 @@ void require_connection_success(SQLRETURN rc, SQLHDBC dbc) {
     }
 }
 
+void verify_mars(SQLHDBC dbc, const std::string& mode) {
+    if (mode == "legacy-default") {
+        return;
+    }
+    // SQL Server ODBC extension SQL_COPT_SS_MARS_ENABLED (msodbcsql.h).
+    constexpr SQLINTEGER kMarsEnabled = 1224;
+    SQLUINTEGER actual = std::numeric_limits<SQLUINTEGER>::max();
+    require_exact_success(SQLGetConnectAttrW(dbc, kMarsEnabled, &actual, sizeof(actual), nullptr),
+                          "SQLGetConnectAttrW(SQL_COPT_SS_MARS_ENABLED)", SQL_HANDLE_DBC, dbc);
+    if (actual != (mode == "on" ? 1u : 0u)) {
+        throw std::runtime_error("requested MARS " + mode + "; connected driver reported " +
+                                 std::to_string(actual));
+    }
+}
+
 // Generate short stable names that can be checked after SQLDescribeCol.
 std::string column_name(std::size_t ordinal) {
     char buffer[16] = {};
@@ -967,6 +982,14 @@ Config Config::from_environment() {
     config.scenario = environment_value("ODBC_BENCH_SCENARIO");
     config.write_mode =
         environment_value_or("ODBC_BENCH_WRITE_MODE", "parameter_array");
+    config.mars_mode = environment_value_or("ODBC_BENCH_MARS", "off");
+    if (config.mars_mode != "on" && config.mars_mode != "off" &&
+        config.mars_mode != "legacy-default") {
+        throw std::runtime_error("ODBC_BENCH_MARS must be off, on, or legacy-default");
+    }
+    if (config.scenario == kMarsOverlapScenario && config.mars_mode != "on") {
+        throw std::runtime_error("mars_overlap requires ODBC_BENCH_MARS=on");
+    }
 
     std::vector<std::string> missing;
     if (config.driver.empty()) {
@@ -1009,7 +1032,7 @@ Config Config::from_environment() {
         // benchmark-set check much further downstream.
         const bool known =
             config.scenario == "write" || config.scenario == kExecuteManyScenario ||
-            config.scenario == "latency" ||
+            config.scenario == "latency" || config.scenario == kMarsOverlapScenario ||
             std::any_of(workloads().begin(), workloads().end(),
                         [&config](const WorkloadSpec& spec) {
                             return config.scenario == spec.scenario;
@@ -1026,7 +1049,7 @@ Config Config::from_environment() {
             throw std::runtime_error(
                 "ODBC_BENCH_SCENARIO must be one of narrow, wide, rowset, varwidth, "
                 "getdata, write, pywrite, latency, params, lobwrite, cursorfetch, orm, "
-                "connect, or unset");
+                "connect, mars_overlap, or unset");
         }
     }
     const auto calls_override = environment_value("ODBC_BENCH_CALLS");
@@ -1052,9 +1075,7 @@ Config Config::from_environment() {
     return config;
 }
 
-// Keep all three driver legs identical except for the registered driver name and
-// the packet-size keyword spelling each implementation accepts.
-std::string Config::connection_string() const {
+std::string Config::connection_string(bool include_packet_size) const {
     std::ostringstream connection;
     connection << "Driver=" << brace_connection_value(driver)
                << ";Server=" << brace_connection_value(server)
@@ -1063,8 +1084,13 @@ std::string Config::connection_string() const {
                << ";PWD=" << brace_connection_value(pwd)
                << ";TrustServerCertificate="
                << brace_connection_value(trust_certificate)
-               << ";Encrypt=" << brace_connection_value(encrypt)
-               << ';' << packet_size_keyword << '=' << packet_size << ';';
+               << ";Encrypt=" << brace_connection_value(encrypt) << ';';
+    if (mars_mode != "legacy-default") {
+        connection << "MARS_Connection=" << (mars_mode == "on" ? "Yes;" : "No;");
+    }
+    if (include_packet_size) {
+        connection << packet_size_keyword << '=' << packet_size << ';';
+    }
     return connection.str();
 }
 
@@ -1096,6 +1122,7 @@ OdbcSession::OdbcSession(const Config& config) {
         rc = SQLDriverConnect(dbc_, nullptr, connection.data(), SQL_NTS, nullptr, 0,
                               nullptr, SQL_DRIVER_NOPROMPT);
         require_connection_success(rc, dbc_);
+        verify_mars(dbc_, config.mars_mode);
 
         SQLUINTEGER negotiated_packet_size = 0;
         rc = SQLGetConnectAttr(dbc_, SQL_ATTR_PACKET_SIZE, &negotiated_packet_size,
@@ -1243,6 +1270,110 @@ std::uint64_t OdbcSession::query_count(const std::string& table) {
     return static_cast<std::uint64_t>(count);
 }
 
+namespace {
+
+// The BIGINT columns of a one-row query on `stmt`, or nothing when it returns no
+// row or a NULL.
+template <std::size_t N>
+std::optional<std::array<std::int64_t, N>> query_bigints(SQLHSTMT stmt, const std::string& sql) {
+    auto text = to_sql_string(sql);
+    std::array<SQLBIGINT, N> values{};
+    std::array<SQLLEN, N> indicators{};
+    indicators.fill(kIndicatorSentinel);
+    std::optional<std::array<std::int64_t, N>> result;
+    try {
+        require_exact_success(SQLExecDirect(stmt, text.data(), SQL_NTS), "SQLExecDirect",
+                              SQL_HANDLE_STMT, stmt);
+        for (std::size_t column = 0; column < N; ++column) {
+            require_exact_success(
+                SQLBindCol(stmt, static_cast<SQLUSMALLINT>(column + 1), SQL_C_SBIGINT,
+                           &values[column], sizeof(SQLBIGINT), &indicators[column]),
+                "SQLBindCol", SQL_HANDLE_STMT, stmt);
+        }
+        const SQLRETURN rc = SQLFetch(stmt);
+        if (rc == SQL_SUCCESS &&
+            std::all_of(indicators.begin(), indicators.end(), [](SQLLEN indicator) {
+                return indicator == static_cast<SQLLEN>(sizeof(SQLBIGINT));
+            })) {
+            std::array<std::int64_t, N> row{};
+            std::copy(values.begin(), values.end(), row.begin());
+            result = row;
+        } else if (rc != SQL_NO_DATA && rc != SQL_SUCCESS) {
+            throw_odbc_error("SQLFetch", rc, SQL_HANDLE_STMT, stmt);
+        }
+        require_exact_success(SQLFreeStmt(stmt, SQL_CLOSE), "SQLFreeStmt(SQL_CLOSE)",
+                              SQL_HANDLE_STMT, stmt);
+        require_exact_success(SQLFreeStmt(stmt, SQL_UNBIND), "SQLFreeStmt(SQL_UNBIND)",
+                              SQL_HANDLE_STMT, stmt);
+    } catch (...) {
+        SQLFreeStmt(stmt, SQL_CLOSE);
+        SQLFreeStmt(stmt, SQL_UNBIND);
+        throw;
+    }
+    return result;
+}
+
+// Whole milliseconds of CPU since SQL Server started: its schedulers' workers'
+// (`sys.dm_os_schedulers`), and every thread's of its process, user and kernel
+// (`sys.dm_os_sys_info`). The schedulers do not count preemptive work, which
+// includes the socket I/O where MARS costs SQL Server most: in the perf lab they
+// saw less than a fifth of the extra CPU SQL Server spent on a streamed LOB
+// insert with MARS on. `sys.dm_exec_sessions.cpu_time` advances in 15.6 ms clock
+// ticks and read 8-35% low against `sys.dm_exec_query_stats` there.
+constexpr const char* kServerCpuQuery =
+    "SELECT (SELECT CAST(COALESCE(SUM(CAST(total_cpu_usage_ms AS bigint)), 0) AS bigint) "
+    "FROM sys.dm_os_schedulers WHERE status = N'VISIBLE ONLINE'), "
+    "CAST(process_user_time_ms + process_kernel_time_ms AS bigint) FROM sys.dm_os_sys_info";
+
+}  // namespace
+
+ServerCpuProbe::ServerCpuProbe(const Config& config) {
+    try {
+        // The monitor needs no MARS, and leaving it off keeps it from sharing the
+        // measured connection's MARS machinery.
+        Config monitor_config = config;
+        if (monitor_config.mars_mode == "on") {
+            monitor_config.mars_mode = "off";
+        }
+        monitor_ = std::make_unique<OdbcSession>(monitor_config);
+        const auto milliseconds = query_bigints<2>(monitor_->admin_statement(), kServerCpuQuery);
+        if (!milliseconds || (*milliseconds)[0] <= 0) {
+            throw std::runtime_error(
+                "sys.dm_os_schedulers reports no CPU; SQL Server 2016 or later is required");
+        }
+        if ((*milliseconds)[1] <= 0) {
+            std::cerr << "server_process_cpu_seconds not measured: sys.dm_os_sys_info reports "
+                         "no SQL Server process CPU\n";
+        }
+    } catch (const std::exception& error) {
+        monitor_.reset();
+        std::cerr << "server_cpu_seconds not measured: " << error.what() << '\n';
+    }
+}
+
+ServerCpuProbe::~ServerCpuProbe() = default;
+
+std::optional<ServerCpu> ServerCpuProbe::read() {
+    if (!monitor_) {
+        return std::nullopt;
+    }
+    try {
+        if (const auto milliseconds =
+                query_bigints<2>(monitor_->admin_statement(), kServerCpuQuery)) {
+            ServerCpu cpu;
+            cpu.worker_seconds = static_cast<double>((*milliseconds)[0]) / 1000.0;
+            if ((*milliseconds)[1] > 0) {
+                cpu.process_seconds = static_cast<double>((*milliseconds)[1]) / 1000.0;
+            }
+            return cpu;
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "server_cpu_seconds no longer measured: " << error.what() << '\n';
+    }
+    monitor_.reset();
+    return std::nullopt;
+}
+
 // Drop in reverse catalog order to keep cleanup safe if dependencies are added later.
 void cleanup_benchmark_tables(OdbcSession& session) {
     for (const auto& target : kExecuteManyTargets) {
@@ -1311,6 +1442,87 @@ void print_benchmark_sql(std::ostream& output) {
         output << select_sql(*workload.table, columns_for(*workload.table))
                << ";\nGO\n";
     }
+}
+
+void print_workload_catalog(std::ostream& output) {
+    const auto entry = [&output](const char* scenario, const char* name) {
+        output << scenario << '\t' << name << '\n';
+    };
+    for (const auto& spec : workloads()) {
+        entry(spec.scenario, spec.benchmark_name);
+    }
+    entry("write", kParameterArrayBenchmark);
+    for (const auto& target : kExecuteManyTargets) {
+        entry(kExecuteManyScenario, target.benchmark);
+    }
+    for (const auto& spec : latency_workloads()) {
+        entry("latency", spec.benchmark_name);
+    }
+    for (const auto& spec : py_cursor_workloads()) {
+        entry(spec.scenario, spec.benchmark_name);
+    }
+    for (const auto& spec : orm_workloads()) {
+        entry(spec.scenario, spec.benchmark_name);
+    }
+    entry(kMarsOverlapScenario, MarsOverlapRunner::name());
+}
+
+const char* MarsOverlapRunner::name() {
+    return "mars/overlap_2x32768_int/interleaved_fetch";
+}
+
+RetrievalMetrics MarsOverlapRunner::execute() {
+    // Each ordered result is larger than a maximum-size TDS packet. Submit B
+    // after fetching just one row of A; neither cursor can be drained first.
+    auto first = session_.statement();
+    auto second = session_.admin_statement();
+    auto ascending = to_sql_string("SELECT value FROM GENERATE_SERIES(1,32768) ORDER BY value");
+    auto negative = to_sql_string("SELECT -value FROM GENERATE_SERIES(1,32768) ORDER BY value");
+    const auto fetch = [](SQLHSTMT stmt, SQLINTEGER expected) {
+        require_exact_success(SQLFetch(stmt), "SQLFetch(overlap)", SQL_HANDLE_STMT, stmt);
+        SQLINTEGER value = 0;
+        SQLLEN indicator = kIndicatorSentinel;
+        require_exact_success(SQLGetData(stmt, 1, SQL_C_SLONG, &value, sizeof(value), &indicator),
+                              "SQLGetData(overlap)", SQL_HANDLE_STMT, stmt);
+        if (indicator != static_cast<SQLLEN>(sizeof(value)) || value != expected) {
+            throw std::runtime_error("overlap expected " + std::to_string(expected) +
+                                     "; got " + std::to_string(value) + " (indicator " +
+                                     std::to_string(indicator) + ")");
+        }
+    };
+
+    RetrievalMetrics metrics;
+    const auto start = std::chrono::steady_clock::now();
+    require_exact_success(SQLExecDirect(first, ascending.data(), SQL_NTS),
+                          "SQLExecDirect(overlap A)", SQL_HANDLE_STMT, first);
+    const auto first_executed = std::chrono::steady_clock::now();
+    fetch(first, 1);
+    const auto second_start = std::chrono::steady_clock::now();
+    require_exact_success(SQLExecDirect(second, negative.data(), SQL_NTS),
+                          "SQLExecDirect(overlap B)", SQL_HANDLE_STMT, second);
+    const auto second_executed = std::chrono::steady_clock::now();
+    fetch(second, -1);
+    for (SQLINTEGER i = 2; i <= 32768; ++i) {
+        fetch(first, i);
+        fetch(second, -i);
+    }
+    for (auto stmt : {first, second}) {
+        const auto rc = SQLFetch(stmt);
+        if (rc != SQL_NO_DATA) {
+            throw_odbc_error("SQLFetch(overlap final)", rc, SQL_HANDLE_STMT, stmt);
+        }
+        require_exact_success(SQLCloseCursor(stmt), "SQLCloseCursor(overlap)", SQL_HANDLE_STMT, stmt);
+    }
+    metrics.total_seconds = seconds_between(start, std::chrono::steady_clock::now());
+    metrics.execute_seconds = seconds_between(start, first_executed) +
+                              seconds_between(second_start, second_executed);
+    metrics.fetch_seconds = metrics.total_seconds - metrics.execute_seconds;
+    metrics.metadata_bind_seconds = -1;
+    metrics.rows = 2 * 32768;
+    metrics.cells = metrics.rows;
+    metrics.get_data_calls = metrics.rows;
+    metrics.logical_bytes = metrics.rows * sizeof(SQLINTEGER);
+    return metrics;
 }
 
 namespace {
@@ -4527,6 +4739,7 @@ public:
           spec_(spec),
           operations_(config.calls_override != 0 ? config.calls_override
                                                  : spec.operations_per_sample),
+          mars_mode_(config.mars_mode),
           table_("#mssql_odbc_bench_orm_" + std::to_string(static_cast<int>(spec.kind))) {
         switch (spec_.kind) {
         case OrmWorkload::sqlalchemy_checkout_select1:
@@ -4548,16 +4761,7 @@ public:
         case OrmWorkload::connect_close: {
             // A default `mssql_python.connect()` names no packet size, so each driver
             // leg logs in with its own default; drop the measuring keyword.
-            auto connection = config.connection_string();
-            const std::string packet_suffix =
-                config.packet_size_keyword + "=" + config.packet_size + ";";
-            if (connection.size() < packet_suffix.size() ||
-                connection.compare(connection.size() - packet_suffix.size(),
-                                   packet_suffix.size(), packet_suffix) != 0) {
-                throw std::logic_error("connection string does not end with the packet size");
-            }
-            connection.resize(connection.size() - packet_suffix.size());
-            const auto wide = utf8_to_utf16(connection);
+            const auto wide = utf8_to_utf16(config.connection_string(false));
             connection_string_.assign(wide.begin(), wide.end());
             connection_string_.push_back(0);
             break;
@@ -4571,9 +4775,7 @@ public:
 
     void preflight() {
         create_table();
-        log_packet_size_ = spec_.kind == OrmWorkload::connect_close;
         run(1);
-        log_packet_size_ = false;
         const std::size_t warmup = std::clamp<std::size_t>(operations_ / 10, 1, 200);
         const auto metrics = run(warmup);
         std::cerr << "Preflight passed for " << name() << ": " << warmup
@@ -4610,6 +4812,10 @@ private:
         std::uint64_t rows = 0;
         try {
             for (std::size_t operation = 0; operation < operations; ++operation) {
+                if (spec_.kind == OrmWorkload::connect_close) {
+                    timed += connect_close();
+                    continue;
+                }
                 const auto start = std::chrono::steady_clock::now();
                 rows += run_one(operation);
                 timed += seconds_between(start, std::chrono::steady_clock::now());
@@ -4639,6 +4845,7 @@ private:
         metrics.total_seconds = timed;
         metrics.metadata_bind_seconds = -1.0;
         metrics.calls = operations;
+        metrics.connect_packet_size = connect_packet_size_;
         return metrics;
     }
 
@@ -4678,8 +4885,7 @@ private:
             return 1;
         }
         case OrmWorkload::connect_close:
-            connect_close();
-            return 0;
+            break;
         }
         throw std::logic_error("unknown ORM workload");
     }
@@ -4716,7 +4922,9 @@ private:
     // pool miss): AUTOCOMMIT is set before connecting and read back twice; close
     // rolls back, disconnects, and frees. A pooled close instead resets the
     // connection with SQL_ATTR_RESET_CONNECTION, which this does not replay.
-    void connect_close() {
+    double connect_close() {
+        auto start = std::chrono::steady_clock::now();
+        double before_checks = 0;
         SQLHDBC dbc = SQL_NULL_HDBC;
         require_exact_success(SQLAllocHandle(SQL_HANDLE_DBC, session_.environment(), &dbc),
                               "SQLAllocHandle(SQL_HANDLE_DBC)", SQL_HANDLE_ENV,
@@ -4734,15 +4942,17 @@ private:
                 throw_odbc_error("SQLDriverConnectW", rc, SQL_HANDLE_DBC, dbc);
             }
             connected = true;
-            if (log_packet_size_) {
-                SQLUINTEGER negotiated = 0;
-                require_exact_success(SQLGetConnectAttrW(dbc, SQL_ATTR_PACKET_SIZE, &negotiated,
-                                                         sizeof(negotiated), nullptr),
-                                      "SQLGetConnectAttrW(SQL_ATTR_PACKET_SIZE)",
-                                      SQL_HANDLE_DBC, dbc);
-                std::cerr << name() << " logs in with the driver's default packet size "
-                          << negotiated << '\n';
+            before_checks = seconds_between(start, std::chrono::steady_clock::now());
+            verify_mars(dbc, mars_mode_);
+            SQLUINTEGER negotiated = 0;
+            require_exact_success(SQLGetConnectAttrW(dbc, SQL_ATTR_PACKET_SIZE, &negotiated,
+                                                     sizeof(negotiated), nullptr),
+                                  "SQLGetConnectAttrW(SQL_ATTR_PACKET_SIZE)", SQL_HANDLE_DBC, dbc);
+            if (!negotiated || (connect_packet_size_ && connect_packet_size_ != negotiated)) {
+                fail("missing or inconsistent login packet size");
             }
+            connect_packet_size_ = negotiated;
+            start = std::chrono::steady_clock::now();
             for (int read = 0; read < 2; ++read) {
                 SQLUINTEGER autocommit = SQL_AUTOCOMMIT_ON;
                 SQLINTEGER length = 0;
@@ -4767,6 +4977,7 @@ private:
         }
         require_exact_success(SQLFreeHandle(SQL_HANDLE_DBC, dbc),
                               "SQLFreeHandle(SQL_HANDLE_DBC)", SQL_HANDLE_DBC, dbc);
+        return before_checks + seconds_between(start, std::chrono::steady_clock::now());
     }
 
     [[noreturn]] void fail(const std::string& what) const {
@@ -4776,10 +4987,11 @@ private:
     OdbcSession& session_;
     const OrmSpec& spec_;
     std::size_t operations_;
+    std::string mars_mode_;
     std::string table_;
     std::vector<SQLWCHAR> sql_;
     std::vector<SQLWCHAR> connection_string_;
-    bool log_packet_size_ = false;
+    SQLUINTEGER connect_packet_size_ = 0;
     std::vector<PyParameter> params_;
     std::vector<PyParameter> no_params_;
     std::vector<std::int64_t> ids_;

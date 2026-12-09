@@ -358,7 +358,11 @@ stages:
           osType: Linux
       - bash: |
           set -euo pipefail
-          python3 -m unittest discover -s .pipeline/scripts -p 'test_*.py' -v
+          python3 -m venv "$AGENT_TEMPDIRECTORY/odbc-comparator-tests"
+          test_python="$AGENT_TEMPDIRECTORY/odbc-comparator-tests/bin/python"
+          "$test_python" -m pip install --only-binary=:all: -r .pipeline/scripts/requirements-odbc-comparator.txt
+          "$test_python" .pipeline/scripts/prepare_odbc_comparator.py
+          "$test_python" -m unittest discover -s .pipeline/scripts -p 'test_*.py' -v
         displayName: Test pipeline helper scripts
       # Windows agents can omit Bash; enforce the executable benchmark regressions here.
       - bash: |
