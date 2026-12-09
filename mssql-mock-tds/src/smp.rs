@@ -243,7 +243,9 @@ pub struct SmpConnectionDetails {
     pub syn_windows: Vec<(u16, u32)>,
     /// `(SID, SEQNUM, WNDW)` of each client `ACK`, in arrival order.
     pub client_acks: Vec<(u16, u32, u32)>,
-    /// Client protocol violations; the mock closes the connection on the first one.
+    /// Client protocol violations. The mock closes the connection on each but
+    /// one: a request sent on a session before the response to its previous
+    /// request ended, which it queues instead (MS-TDS 3.3.5.9).
     pub protocol_violations: Vec<String>,
     /// `(SID, call)` of each RPC request calling a procedure by `ProcID`, in
     /// arrival order (MS-TDS 2.2.6.6), such as `sp_prepexec`, `sp_execute` or
@@ -307,6 +309,9 @@ struct ServerSmpSession {
     in_flight: Option<InFlight>,
     /// The server sent `FIN`: the session is in FIN SENT (`MC-SMP 3.1.1.2`).
     fin_sent: bool,
+    /// A request at the front of `tds_buffer` waits for the response to the
+    /// one before it, and its violation is recorded.
+    request_queued: bool,
     /// A response's last packet, as the frames it goes out in, held until the
     /// instant, per `empty_eom_delay`.
     held_eom: Option<(Vec<Bytes>, tokio::time::Instant)>,
@@ -359,6 +364,7 @@ impl ServerSmpSession {
             current_message_reset: false,
             in_flight: None,
             fin_sent: false,
+            request_queued: false,
             held_eom: None,
             closes_connection: false,
         }
@@ -580,6 +586,37 @@ where
             .any(|session| session.closes_connection && !session.has_unsent_output())
         {
             break;
+        }
+        // MS-TDS 3.3.5.9: a request queued behind its session's previous one
+        // runs once that one's response is complete.
+        let ready: Vec<u16> = sessions
+            .values()
+            .filter(|session| {
+                session.request_queued && !session.fin_sent && !session.request_pending()
+            })
+            .map(|session| session.sid)
+            .collect();
+        if !ready.is_empty() {
+            for sid in ready {
+                let requests_pending_elsewhere = sessions
+                    .iter()
+                    .any(|(&other_sid, other)| other_sid != sid && other.request_pending());
+                let session = sessions.get_mut(&sid).expect("a ready session");
+                process_session_tds_packets(
+                    session,
+                    &query_registry,
+                    &config,
+                    &resp_tx,
+                    details,
+                    tx_headers,
+                    tm_requests,
+                    &mut prepared,
+                    requests_pending_elsewhere,
+                )
+                .await?;
+            }
+            on_update(details, tx_headers, tm_requests).await;
+            continue;
         }
 
         let release_at = stall_release;
@@ -922,6 +959,31 @@ async fn process_session_tds_packets(
         if session.tds_buffer.len() < length {
             break;
         }
+        // Until a response ends, only an ATTENTION may follow its request
+        // (MS-TDS 3.2.5.8). A server queues a request sent sooner and runs it
+        // once that response is complete (MS-TDS 3.3.5.9), so the request
+        // stays in `tds_buffer` until then, and so does what follows it.
+        if session.pending_batch.is_empty()
+            && matches!(
+                header.packet_type,
+                PacketType::SqlBatch
+                    | PacketType::RpcRequest
+                    | PacketType::BulkLoad
+                    | PacketType::TransactionManager
+            )
+            && session.request_pending()
+        {
+            if !session.request_queued {
+                session.request_queued = true;
+                details.protocol_violations.push(format!(
+                    "{:?} on SID {} before the response to its previous request ended \
+                     (MS-TDS 3.2.5.8); queued (MS-TDS 3.3.5.9)",
+                    header.packet_type, session.sid
+                ));
+            }
+            break;
+        }
+        session.request_queued = false;
         let packet_data = session.tds_buffer.split_to(length);
         let packet_type = header.packet_type;
         let first_of_message = session.pending_batch.is_empty();
@@ -2632,5 +2694,315 @@ mod tests {
                 assert!(!held || waited >= delay, "{case}: EOM after {waited:?}");
             }
         }
+    }
+
+    /// The whole TDS messages at the start of `wire`.
+    fn messages_in(wire: &[u8]) -> usize {
+        let mut rest = wire;
+        let mut messages = 0;
+        while rest.len() >= PACKET_HEADER_SIZE {
+            let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+            if rest.len() < length {
+                break;
+            }
+            messages += usize::from(rest[1] & 0x01);
+            rest = &rest[length..];
+        }
+        messages
+    }
+
+    /// The payload of each whole TDS message in `wire`, framed as
+    /// [`message_payload`] checks.
+    fn message_payloads(wire: &[u8]) -> Vec<Vec<u8>> {
+        let mut payloads = Vec::new();
+        let (mut start, mut at) = (0, 0);
+        while at < wire.len() {
+            let ends_message = wire[at + 1] & 0x01 != 0;
+            at += usize::from(u16::from_be_bytes([wire[at + 2], wire[at + 3]]));
+            if ends_message {
+                payloads.push(message_payload(&wire[start..at]));
+                start = at;
+            }
+        }
+        payloads
+    }
+
+    /// Reads SID 0's DATA into `wire`, granting window for each frame, until
+    /// `wire` holds `messages` whole TDS messages.
+    async fn read_messages<S: AsyncRead + AsyncWrite + Unpin>(
+        io: &mut S,
+        client_seq: u32,
+        wndw: &mut u32,
+        wire: &mut Vec<u8>,
+        messages: usize,
+    ) {
+        while messages_in(wire) < messages {
+            let (hdr, body) = read_frame_within(io).await;
+            if hdr.sid == 0 && hdr.flags == SmpFlags::Data {
+                wire.extend_from_slice(&body);
+                *wndw = hdr.seqnum.wrapping_add(4);
+                write_frame(io, SmpHeader::ack(0, client_seq, *wndw), &[]).await;
+            }
+        }
+    }
+
+    /// A request sent on a session before the response to its previous one
+    /// ended is the client's violation: until a response ends, only an
+    /// ATTENTION may follow its request (MS-TDS 3.2.5.8). The mock records it
+    /// and, as MS-TDS 3.3.5.9 asks of a server, runs it once that response is
+    /// complete, so neither response is lost, reordered or interleaved.
+    #[tokio::test]
+    async fn a_request_on_a_busy_session_waits_for_the_response_before_it() {
+        const FIRST: &str = "UPDATE T SET A = 1";
+        const SECOND: &str = "UPDATE T SET A = 2";
+        // DONE with DONE_COUNT, CurCmd 0xC5 (UPDATE) and DoneRowCount (MS-TDS 2.2.7.6).
+        let done_count = |rows: u8| vec![0xFD, 0x10, 0x00, 0xC5, 0x00, rows, 0, 0, 0, 0, 0, 0, 0];
+        let delay = Duration::from_millis(200);
+        let held_eom = SmpMockConfig {
+            empty_eom_after_response: true,
+            empty_eom_delay: Some(delay),
+            ..Default::default()
+        };
+        let chunked = SmpMockConfig {
+            split_smp_data_chunk_size: Some(5),
+            ..Default::default()
+        };
+        // When the client sends the second request: in the first one's DATA
+        // frame, after the first frame of its response, or after the response.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Second {
+            InSameFrame,
+            AfterFirstFrame,
+            AfterResponse,
+        }
+        let default = SmpMockConfig::default;
+        let cases = [
+            (
+                "in one frame, first delayed",
+                default(),
+                4,
+                [Some(delay), None],
+                Second::InSameFrame,
+            ),
+            (
+                "in one frame, both delayed",
+                default(),
+                4,
+                [Some(delay), Some(delay / 2)],
+                Second::InSameFrame,
+            ),
+            (
+                "in one frame, none delayed",
+                default(),
+                4,
+                [None, None],
+                Second::InSameFrame,
+            ),
+            (
+                "behind a held EOM",
+                held_eom,
+                4,
+                [None, None],
+                Second::AfterFirstFrame,
+            ),
+            (
+                "beyond the window",
+                chunked,
+                1,
+                [None, None],
+                Second::AfterFirstFrame,
+            ),
+            (
+                "after the response",
+                default(),
+                4,
+                [None, None],
+                Second::AfterResponse,
+            ),
+        ];
+        for (case, config, window, delays, second) in cases {
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            {
+                let mut registry = registry.lock().await;
+                for ((sql, rows), delay) in [(FIRST, 1), (SECOND, 2)].into_iter().zip(delays) {
+                    let response = QueryResponse::select_one();
+                    registry.register(
+                        sql,
+                        match delay {
+                            Some(delay) => response.with_delay(delay),
+                            None => response,
+                        },
+                    );
+                    registry.set_update_count(sql, rows);
+                }
+            }
+            let (mut client_io, server_task) = spawn_mock_with(config, registry);
+            let mut wndw = window;
+            write_frame(&mut client_io, SmpHeader::syn(0, wndw), &[]).await;
+            let first = build_sql_batch_packet(FIRST);
+            let next = build_sql_batch_packet(SECOND);
+            let mut wire = Vec::new();
+            if second == Second::InSameFrame {
+                let both = [&first[..], &next[..]].concat();
+                let hdr = SmpHeader::data(0, both.len(), 1, wndw);
+                write_frame(&mut client_io, hdr, &both).await;
+                read_messages(&mut client_io, 1, &mut wndw, &mut wire, 2).await;
+            } else {
+                let hdr = SmpHeader::data(0, first.len(), 1, wndw);
+                write_frame(&mut client_io, hdr, &first).await;
+                let mut ack_after = None;
+                if second == Second::AfterResponse {
+                    read_messages(&mut client_io, 1, &mut wndw, &mut wire, 1).await;
+                } else {
+                    let (hdr, body) = read_frame_within(&mut client_io).await;
+                    assert_eq!((hdr.sid, hdr.flags), (0, SmpFlags::Data), "{case}");
+                    wire.extend_from_slice(&body);
+                    ack_after = Some(hdr.seqnum.wrapping_add(4));
+                }
+                let hdr = SmpHeader::data(0, next.len(), 2, wndw);
+                write_frame(&mut client_io, hdr, &next).await;
+                if let Some(granted) = ack_after {
+                    wndw = granted;
+                    write_frame(&mut client_io, SmpHeader::ack(0, 2, wndw), &[]).await;
+                }
+                read_messages(&mut client_io, 2, &mut wndw, &mut wire, 2).await;
+            }
+
+            assert_eq!(
+                message_payloads(&wire),
+                [done_count(1), done_count(2)],
+                "{case}"
+            );
+            drop(client_io);
+            let (_, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("the mock ends with its connection")
+                .unwrap();
+            let queued = second != Second::AfterResponse;
+            assert!(
+                match &details.protocol_violations[..] {
+                    [] => !queued,
+                    [only] => queued && only.contains("SID 0"),
+                    _ => false,
+                },
+                "{case}: {:?}",
+                details.protocol_violations
+            );
+        }
+    }
+
+    /// Each kind of request a busy session receives is queued behind the
+    /// response to the one before it and recorded once, also when it spans
+    /// several packets (MS-TDS 3.3.5.9).
+    #[tokio::test]
+    async fn every_kind_of_request_on_a_busy_session_is_queued_and_recorded_once() {
+        const FIRST: &str = "UPDATE T SET A = 1";
+        // DONE with DONE_COUNT, CurCmd 0xC5 (UPDATE) and DoneRowCount 1 (MS-TDS 2.2.7.6).
+        let done_count_1 = vec![0xFD, 0x10, 0x00, 0xC5, 0x00, 1, 0, 0, 0, 0, 0, 0, 0];
+        let batch = build_sql_batch_packet("SELECT 2");
+        let (head, tail) =
+            batch[PACKET_HEADER_SIZE..].split_at((batch.len() - PACKET_HEADER_SIZE) / 2);
+        // RPC by ProcID 10 (sp_executesql) without parameters (MS-TDS 2.2.6.6).
+        let mut rpc = tm_body(0, 0)[..22].to_vec();
+        rpc.extend_from_slice(&[0xFF, 0xFF, 10, 0, 0, 0]);
+        let cases = [
+            ("SqlBatch", vec![batch.to_vec()]),
+            (
+                "SqlBatch",
+                vec![tds_packet(0x01, 0x00, head), tds_packet(0x01, 0x01, tail)],
+            ),
+            ("RpcRequest", vec![tds_packet(0x03, 0x01, &rpc)]),
+            (
+                "TransactionManager",
+                vec![tds_packet(0x0E, 0x01, &tm_body(TM_BEGIN_XACT, 0))],
+            ),
+            ("BulkLoad", vec![tds_packet(0x07, 0x01, b"rows")]),
+        ];
+        for (kind, packets) in cases {
+            let case = format!("{kind} in {} packets", packets.len());
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            {
+                let mut registry = registry.lock().await;
+                let delayed = QueryResponse::select_one().with_delay(Duration::from_millis(200));
+                registry.register(FIRST, delayed);
+                registry.set_update_count(FIRST, 1);
+            }
+            let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+            let mut wndw = 4;
+            write_frame(&mut client_io, SmpHeader::syn(0, wndw), &[]).await;
+            let first = build_sql_batch_packet(FIRST);
+            write_frame(
+                &mut client_io,
+                SmpHeader::data(0, first.len(), 1, wndw),
+                &first,
+            )
+            .await;
+            let mut seq = 1;
+            for packet in &packets {
+                seq += 1;
+                let hdr = SmpHeader::data(0, packet.len(), seq, wndw);
+                write_frame(&mut client_io, hdr, packet).await;
+            }
+            let mut wire = Vec::new();
+            read_messages(&mut client_io, seq, &mut wndw, &mut wire, 2).await;
+
+            let payloads = message_payloads(&wire);
+            assert_eq!((payloads.len(), &payloads[0]), (2, &done_count_1), "{case}");
+            drop(client_io);
+            let (_, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("the mock ends with its connection")
+                .unwrap();
+            assert!(
+                matches!(
+                    &details.protocol_violations[..],
+                    [only] if only.starts_with(kind) && only.contains("SID 0")
+                ),
+                "{case}: {:?}",
+                details.protocol_violations
+            );
+        }
+    }
+
+    /// A request queued behind a response after which the mock closes the
+    /// session with `FIN` is not answered, since a client in FIN RECEIVED
+    /// closes the connection on DATA (MC-SMP 3.1.5.1.1). It is still recorded.
+    #[tokio::test]
+    async fn a_request_queued_behind_a_session_the_mock_closes_is_not_answered() {
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut registry = registry.lock().await;
+            let delayed = QueryResponse::select_one().with_delay(Duration::from_millis(200));
+            registry.register("SELECT 1", delayed);
+            registry.fin_session_after("SELECT 1");
+            registry.register("SELECT 2", QueryResponse::select_one());
+        }
+        let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        for (seq, sql) in [(1, "SELECT 1"), (2, "SELECT 2")] {
+            let batch = build_sql_batch_packet(sql);
+            write_frame(
+                &mut client_io,
+                SmpHeader::data(0, batch.len(), seq, 4),
+                &batch,
+            )
+            .await;
+        }
+
+        assert_eq!(
+            frames_on(&mut client_io, 0, Duration::from_millis(500)).await,
+            [(SmpFlags::Data, Some(0x81)), (SmpFlags::Fin, None)],
+            "only SELECT 1's response, then the FIN"
+        );
+        drop(client_io);
+        let (_, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("the mock ends with its connection")
+            .unwrap();
+        assert!(
+            matches!(&details.protocol_violations[..], [only] if only.contains("SID 0")),
+            "{:?}",
+            details.protocol_violations
+        );
     }
 }
