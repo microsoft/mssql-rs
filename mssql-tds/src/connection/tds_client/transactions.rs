@@ -288,10 +288,13 @@ impl TdsClient {
                 ))
                 .await;
                 self.last_transaction_request_began = outcome.began_transaction;
-                // Nothing was sent for `Ok(false)`, so there is no new command
-                // whose messages replace the last one's.
+                // A request sent here is this client's new command, as without
+                // MARS, where `execute_transaction_request_raw` begins one: the
+                // last command's results go, and the response's messages replace
+                // its messages. Nothing was sent for `Ok(false)`.
                 if !matches!(outcome.result, Ok(false)) {
-                    self.replace_info_messages(outcome.info_messages);
+                    self.begin_command();
+                    self.info_messages = outcome.info_messages;
                 }
                 self.execution_context
                     .set_transaction_descriptor(mars.current_transaction_descriptor());

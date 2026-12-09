@@ -803,6 +803,97 @@ async fn mock_mars_request_keeps_its_outputs_after_releasing_its_session() {
     let _ = server_handle.await;
 }
 
+/// The step, update count, DML counts and INFO messages a client reports after
+/// each transaction request of one sequence, each sent after an UPDATE that
+/// counted 3.
+async fn results_after_transaction_requests(
+    mars: bool,
+) -> Vec<(&'static str, i64, Vec<i64>, Vec<String>)> {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.set_update_count("UPDATE T SET A = 1", 3);
+        reg.register(
+            mssql_mock_tds::TM_INFO_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_info_tokens(vec![
+                mssql_mock_tds::InfoMessage::new(50001, 10, "from the transaction manager"),
+            ]),
+        );
+    }
+    let mut ctx = mars_context(addr);
+    ctx.mars_enabled = mars;
+    let mut client = connect_client(ctx, addr).await.expect("connect");
+    assert_eq!(client.is_mars_enabled(), mars);
+    let mut seen = Vec::new();
+    for step in [
+        "BEGIN",
+        "SAVE",
+        "BEGIN if none",
+        "ROLLBACK",
+        "BEGIN if none",
+        "COMMIT",
+    ] {
+        client
+            .execute("UPDATE T SET A = 1".to_string(), ())
+            .await
+            .unwrap();
+        match step {
+            "BEGIN" => client
+                .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+                .await
+                .unwrap(),
+            "SAVE" => client.save_transaction("sp".to_string()).await.unwrap(),
+            "BEGIN if none" => {
+                client
+                    .begin_transaction_if_none(TransactionIsolationLevel::ReadCommitted, None, ())
+                    .await
+                    .unwrap();
+            }
+            "ROLLBACK" => client.rollback_transaction(None, None).await.unwrap(),
+            _ => client.commit_transaction(None, None).await.unwrap(),
+        }
+        let messages = client
+            .info_messages()
+            .iter()
+            .map(|info| info.message.clone())
+            .collect();
+        seen.push((
+            step,
+            client.last_rows_affected(),
+            client.take_dml_result_counts(),
+            messages,
+        ));
+    }
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    seen
+}
+
+/// A transaction request is a new command of the client that sends it: the
+/// last command's counts go and the response's INFO messages replace its
+/// messages, unless it sent nothing (a BEGIN inside a transaction). A MARS
+/// primary sends it on a session client of its own and must report what a
+/// plain connection reports.
+#[tokio::test]
+async fn mock_mars_primary_transaction_request_starts_a_new_command() {
+    let plain = results_after_transaction_requests(false).await;
+    let info = || vec!["from the transaction manager".to_string()];
+    assert_eq!(
+        plain,
+        [
+            ("BEGIN", -1, vec![], info()),
+            ("SAVE", -1, vec![], info()),
+            ("BEGIN if none", 3, vec![3], vec![]),
+            ("ROLLBACK", -1, vec![], info()),
+            ("BEGIN if none", -1, vec![], info()),
+            ("COMMIT", -1, vec![], info()),
+        ]
+    );
+    assert_eq!(results_after_transaction_requests(true).await, plain);
+}
+
 #[tokio::test]
 async fn mock_mars_server_declines_mars_returns_error() {
     let cfg = SmpMockConfig {

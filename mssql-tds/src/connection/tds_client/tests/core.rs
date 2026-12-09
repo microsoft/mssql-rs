@@ -1811,3 +1811,55 @@ fn last_result_row_count_distinguishes_no_count_from_zero() {
         .unwrap();
     assert_eq!(client.last_result_row_count(), Some(0));
 }
+
+/// A transaction request is a new command, so the last command's output
+/// parameters are gone after it, with MARS as without: a MARS primary sends it
+/// on a session client of its own. The mock returns no output parameters, so
+/// they are seeded as an earlier RPC leaves them.
+#[tokio::test]
+async fn transaction_request_on_a_mars_primary_drops_the_last_commands_return_values() {
+    let mut left = Vec::new();
+    for mars in [false, true] {
+        let server = mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
+            .await
+            .unwrap()
+            .with_smp_config(mssql_mock_tds::SmpMockConfig::default());
+        let addr = server.local_addr();
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+        let context = ClientContext {
+            user_name: "sa".to_string(),
+            password: "MockPassword123!".to_string(),
+            database: "master".to_string(),
+            encryption_options: crate::core::EncryptionOptions {
+                mode: EncryptionSetting::PreferOff,
+                trust_server_certificate: true,
+                host_name_in_cert: None,
+                server_certificate: None,
+            },
+            mars_enabled: mars,
+            ..Default::default()
+        };
+        let mut client =
+            crate::connection_provider::tds_connection_provider::TdsConnectionProvider {}
+                .create_client(context, &format!("tcp:{},{}", addr.ip(), addr.port()), None)
+                .await
+                .unwrap();
+        assert_eq!(client.is_mars_enabled(), mars);
+        client.return_values.push(int_return_value(0, 42));
+        client
+            .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+            .await
+            .unwrap();
+        left.push((mars, client.get_return_values().len()));
+        client.rollback_transaction(None, None).await.unwrap();
+        client.close_connection().await.unwrap();
+        let _ = shutdown.send(());
+        let _ = handle.await;
+    }
+    assert_eq!(
+        left,
+        [(false, 0), (true, 0)],
+        "(MARS, return values left after BEGIN)"
+    );
+}
