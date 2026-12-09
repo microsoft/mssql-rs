@@ -338,6 +338,12 @@ impl ServerSmpSession {
         self.in_flight_task.is_some() || !self.pending_sends.is_empty() || self.held_eom.is_some()
     }
 
+    /// Whether part of a client message has arrived: whole packets of an
+    /// unfinished message, or the start of a packet.
+    fn holds_partial_message(&self) -> bool {
+        !self.pending_batch.is_empty() || !self.tds_buffer.is_empty()
+    }
+
     /// Queues a held last packet once its time has come.
     fn release_held_eom(&mut self, now: tokio::time::Instant) {
         if self.held_eom.as_ref().is_some_and(|&(_, at)| at <= now)
@@ -570,8 +576,8 @@ where
                                     header.sid
                                 )));
                             };
-                            let active = session.request_pending()
-                                || !session.pending_batch.is_empty();
+                            let active =
+                                session.request_pending() || session.holds_partial_message();
                             if let Some(abort) = session.in_flight_task.take() {
                                 abort.abort();
                             }
@@ -1746,12 +1752,26 @@ mod tests {
         write_frame(&mut client_io, SmpHeader::fin(1, 1, 4), &[]).await;
         let (reply, _) = read_frame_within(&mut client_io).await;
         assert_eq!((reply.flags, reply.sid), (SmpFlags::Fin, 1));
+        // SIDs 2 and 3: the server holds part of a packet, cut after its header
+        // and inside its body.
+        for (sid, cut) in [(2, PACKET_HEADER_SIZE), (3, PACKET_HEADER_SIZE + 4)] {
+            write_frame(&mut client_io, SmpHeader::syn(sid, 4), &[]).await;
+            write_frame(
+                &mut client_io,
+                SmpHeader::data(sid, cut, 1, 4),
+                &batch[..cut],
+            )
+            .await;
+            write_frame(&mut client_io, SmpHeader::fin(sid, 1, 4), &[]).await;
+            let (reply, _) = read_frame_within(&mut client_io).await;
+            assert_eq!((reply.flags, reply.sid), (SmpFlags::Fin, sid));
+        }
 
         drop(client_io);
         let (result, details) = server_task.await.unwrap();
         result.unwrap();
-        assert_eq!(details.fin_sids, vec![0, 1]);
-        assert_eq!(details.fins_on_active_requests, vec![1]);
+        assert_eq!(details.fin_sids, vec![0, 1, 2, 3]);
+        assert_eq!(details.fins_on_active_requests, vec![1, 2, 3]);
     }
 
     #[tokio::test]
