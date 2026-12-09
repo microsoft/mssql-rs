@@ -125,6 +125,60 @@ def test_mars_binding_job_dispatches_real_template(run_script, reason, expected)
     ]
 
 
+def test_criterion_job_stays_mars_off_and_checks_its_evidence(steps, run_script, tmp_path):
+    for name in ("Baseline benchmarks ($(BASELINE_BRANCH))", "PR benchmarks"):
+        env = named(steps, name)["env"]
+        assert (env["BENCH_MARS"], env["BENCH_REQUIRE_SERVER"]) == ("off", "1")
+    (tmp_path / "target" / "criterion").mkdir(parents=True)
+    compare = named(steps, "Compare results")["script"].replace("$(Build.ArtifactStagingDirectory)", "staging")
+    critcmp = 'critcmp() { { printf critcmp; printf "\\t%s" "$@"; printf "\\n"; } >> commands.log; }\n'
+    result, commands = run_script(critcmp + compare)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert commands == [
+        ["critcmp", "base", "pr"],
+        ["cargo", "run", "--quiet", "--release", "-p", "mssql-tds-bench", "--bin", "native-perf", "--",
+         "check", "target/criterion", "perf", "base", "pr", "staging/benchmarks/comparison.txt"],
+    ]
+    # A rejected comparison must stop the job before its samples are published.
+    shutil.rmtree(tmp_path / "staging")
+    result, _ = run_script(critcmp + "cargo() { return 3; }\n" + compare)
+    assert result.returncode == 3 and not (tmp_path / "staging" / "benchmarks" / "criterion").exists()
+
+    smoke = named(steps, "Smoke-test negotiated MARS pairs and overlapping requests")
+    assert smoke["env"]["RESULTS"] == "$(Build.ArtifactStagingDirectory)/benchmarks"
+    (tmp_path / "commands.log").unlink()
+    result, commands = run_script(smoke["script"], RESULTS="results dir")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert commands == [["cargo", "run", "--quiet", "--release", "-p", "mssql-tds-bench", "--bin", "native-perf",
+                         "--", "pairs", "smoke", "results dir"]]
+
+
+def test_binding_job_smoke_tests_the_in_tree_odbc_driver_on_prs(run_script):
+    template = yaml.safe_load((_ROOT / ".pipeline/templates/mars-binding-benchmarks.yml").read_text(encoding="utf-8"))
+    step = named(template["jobs"][0]["steps"],
+                 "Verify ODBC latency pair and overlapping statements with the in-tree driver")
+    assert step["condition"] == "and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))"
+    mocks = r"""
+root="$PWD"
+record() { { printf '%s' "$1"; shift; printf '\t%s' "$@"; printf '\n'; } >> "$root/commands.log"; }
+sudo() { :; }
+cmake() { record cmake "$@"; }
+python3() { record python3 "$@"; }
+bash() { record bash "$@"; echo /drivers/libmssqlodbc.so; }
+"""
+    result, commands = run_script(mocks + step["bash"], AGENT_TEMPDIRECTORY="agent tmp", RESULTS="results")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert commands == [
+        ["cargo", "build", "--release", "--frozen", "-p", "mssqlodbc"],
+        ["bash", "mssql-odbc/scripts/finalize-artifact.sh", "release"],
+        ["cmake", "-S", "mssql-odbc-bench", "-B", "agent tmp/odbc-mars-pr", "-DCMAKE_BUILD_TYPE=Release"],
+        ["cmake", "--build", "agent tmp/odbc-mars-pr", "--target", "mssql_odbc_bench", "--parallel"],
+        ["python3", "mssql-odbc-bench/perf-lab/run-mars-pairs.py", "--smoke", "--benchmark",
+         "agent tmp/odbc-mars-pr/mssql_odbc_bench", "--driver", "/drivers/libmssqlodbc.so", "--output-dir",
+         "results/odbc"],
+    ]
+
+
 def test_windows_native_perf_launcher_is_not_the_bench_profile_executable(tmp_path):
     shell = shutil.which("powershell") or shutil.which("pwsh")
     if os.name != "nt" and not (shell and shutil.which("cargo")):
@@ -276,6 +330,48 @@ def test_linux_pr_container_runs_every_test_of_every_mars_fuzz_target():
         source = (_ROOT / directory / "fuzz_targets" / f"{target}.rs").read_text(encoding="utf-8")
         for kind in ("retained_", "generated_"):
             assert re.search(rf"#\[test\]\s*fn {kind}\w+", source), f"{target} lacks a {kind} test"
+
+
+def _fuzz_step(name):
+    steps = yaml.safe_load((_ROOT / ".pipeline/templates/fuzz-template.yml").read_text(encoding="utf-8"))["steps"]
+    script = named(steps, name)["bash"]
+    for parameter, value in (("fuzzDir", "fuzz"), ("fuzzTarget", "fuzz_x"), ("fuzzDurationSeconds", "5")):
+        script = script.replace(f"${{{{ parameters.{parameter} }}}}", value)
+    return script
+
+
+@pytest.mark.parametrize("seeds", [0, 2])
+def test_fuzz_setup_requires_the_retained_seeds(run_script, tmp_path, seeds):
+    (tmp_path / "fuzz" / "seeds" / "fuzz_x").mkdir(parents=True)
+    for i in range(seeds):
+        (tmp_path / "fuzz" / "seeds" / "fuzz_x" / f"seed-{i}").write_bytes(b"x")
+    result, _ = run_script(_fuzz_step("Setup Fuzz Corpus"), RETAINED_SEEDS="true")
+    if not seeds:
+        assert result.returncode != 0, result.stdout + result.stderr
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Using 2 retained seeds" in result.stdout and (tmp_path / "fuzz" / "corpus" / "fuzz_x").is_dir()
+
+
+@pytest.mark.parametrize("retained", [True, False])
+@pytest.mark.parametrize("status, crash, expected", [(0, False, 0), (77, False, 77), (0, True, 1)])
+def test_fuzz_run_fails_on_fuzzer_failures_and_crash_artifacts(run_script, tmp_path, retained, status, crash, expected):
+    (tmp_path / "fuzz").mkdir()
+    cargo = r"""
+root="$PWD"
+cargo() {
+  { printf 'cargo\t%s' "$RUSTFLAGS"; printf '\t%s' "$@"; printf '\n'; } >> "$root/commands.log"
+  if [ "$CRASH" = 1 ]; then mkdir -p artifacts/fuzz_x && : > artifacts/fuzz_x/crash-1; fi
+  return "$STATUS"
+}
+"""
+    result, commands = run_script(cargo + _fuzz_step("Run Fuzzer"), RETAINED_SEEDS=str(retained).lower(),
+                                  STATUS=str(status), CRASH=str(int(crash)))
+    assert result.returncode == expected, result.stdout + result.stderr
+    corpus = ["corpus/fuzz_x", "seeds/fuzz_x"] if retained else []
+    options = [] if retained else ["-fork=1", "-ignore_crashes=0", "-ignore_timeouts=0", "-ignore_ooms=0"]
+    assert commands == [["cargo", "--cfg fuzzing", "+nightly", "fuzz", "run", "fuzz_x", *corpus, "--",
+                         "-max_total_time=5", "-timeout=10", *options]]
 
 
 # Linux validation builds in containers, so build-template.yml's Linux branch never
@@ -598,6 +694,51 @@ def test_windows_odbc_lab_checks_aliases_and_knobs_before_any_work(tmp_path, set
                                {**env, **settings})
     assert result.returncode != 0 and error in result.stderr, result.stdout + result.stderr
     assert not any(tmp_path.iterdir())
+
+
+def _yaml_step(node, display_name):
+    if isinstance(node, dict):
+        if node.get("displayName") == display_name:
+            return node
+        node = list(node.values())
+    for value in node if isinstance(node, list) else []:
+        if found := _yaml_step(value, display_name):
+            return found
+    return None
+
+
+_LAB_COMPARISON = {"benchmarks": [{"name": "fetch/a", "regression": False}],
+                   "mars": {"benchmarks": [{"name": "mars/b", "regression": False}]}}
+
+
+@pytest.mark.parametrize("host", ["linux", "windows"])
+@pytest.mark.parametrize("change, error", [
+    ({}, None),
+    ({"benchmarks": [{"name": "fetch/a", "regression": True}]}, "fetch/a"),
+    ({"mars": {"benchmarks": [{"name": "mars/b", "regression": True}]}}, "mars/b"),
+    ({"benchmarks": []}, "historical or MARS benchmark results"),
+    ({"mars": {"benchmarks": []}}, "historical or MARS benchmark results"),
+    ({"mars": {"benchmarks": [{"name": "mars/b", "regression": "false"}]}}, "nvalid benchmark verdict"),
+])
+def test_odbc_lab_gate_needs_both_comparisons_and_fails_on_any_regression(tmp_path, host, change, error):
+    pipeline = yaml.safe_load((_ROOT / f".pipeline/odbc-perf-baseline-{host}-pipeline.yml").read_text(encoding="utf-8"))
+    step = _yaml_step(pipeline, "Enforce ODBC regression gate")
+    (tmp_path / "results").mkdir()
+    (tmp_path / "results" / "comparison.json").write_text(json.dumps({**_LAB_COMPARISON, **change}), encoding="utf-8")
+    if host == "linux":
+        body = re.search(r"<<'PY'\n(.*?)\nPY\n", step["bash"], re.S).group(1)
+        command = [sys.executable, "-c", body.replace("$(Build.ArtifactStagingDirectory)", tmp_path.as_posix())]
+    else:
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        if os.name != "nt" or not shell:
+            pytest.skip("The Windows ODBC lab gate runs in PowerShell on Windows")
+        command = [shell, "-NoProfile", "-NonInteractive", "-Command",
+                   step["pwsh"].replace("$(Build.ArtifactStagingDirectory)", str(tmp_path))]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    if error is None:
+        assert result.returncode == 0, result.stdout + result.stderr
+    else:
+        assert result.returncode != 0 and error in result.stdout + result.stderr, result.stdout + result.stderr
 
 
 def test_fixture_inputs_survive_launcher_environment_loss(run_script, tmp_path, monkeypatch):
