@@ -16,6 +16,7 @@ use crate::core::EncryptionSetting;
 use crate::message::features::always_encrypted::AlwaysEncryptedFeature;
 use crate::message::login::Feature;
 use crate::query::metadata::CekTableEntry;
+use crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult;
 use crate::security::query_metadata_cache::QueryMetadataCache;
 
 const SQL: &str = "INSERT INTO t (val) VALUES (@val)";
@@ -84,6 +85,8 @@ fn empty_describe_response() -> Vec<Tokens> {
 async fn every_mars_client_uses_the_logins_always_encrypted_settings() {
     let (mut primary, mars, _peer) = always_encrypted_mars(Vec::new());
     let mut session = mars.build_session_client(None).unwrap();
+    // The connection's database, apart from each client's own.
+    mars.shared_env.lock().unwrap().database = "elsewhere".to_string();
     let result_set = Arc::new(ColMetadataToken {
         cek_table: vec![CekTableEntry {
             database_id: 5,
@@ -120,10 +123,8 @@ async fn every_mars_client_uses_the_logins_always_encrypted_settings() {
             secondary.column_encryption_setting,
             ColumnEncryptionSetting::Enabled
         );
-        assert_eq!(
-            secondary.database,
-            mars.with_env(|env| env.database.clone())
-        );
+        assert_ne!(client.negotiated_settings.database, "elsewhere");
+        assert_eq!(secondary.database, "elsewhere");
         assert_eq!(secondary.multi_subnet_failover_policy(), Some(POLICY));
         assert_eq!(client.multi_subnet_failover_policy(), Some(POLICY));
     }
@@ -172,6 +173,37 @@ async fn a_describe_made_by_one_mars_client_serves_the_others() {
     assert_eq!(session.describe_round_trips(), 1);
 }
 
+/// A request's own describe serves the primary too: what a request learns,
+/// admitted alone, is the connection's.
+#[tokio::test]
+async fn a_describe_made_by_a_request_serves_the_primary() {
+    let (mut primary, mars, _peer) = always_encrypted_mars(Vec::new());
+    let admitted = mars.admit_request(None, true, None, None).await.unwrap();
+    let mut request = create_test_client_with_tokens(empty_describe_response());
+    request.mars = Some(Arc::clone(&mars));
+    let mut state = MarsClientState::new_child();
+    state.request_interval = Some(admitted.token.interval());
+    request.mars_state = Some(Box::new(state));
+
+    let described = request
+        .describe_parameters_cached(SQL, PARAMS, false, None, None)
+        .await
+        .unwrap();
+    drop(admitted);
+    admit(&mut primary, &mars).await;
+    // A miss would wait for a server the primary has not got.
+    let served = tokio::time::timeout(
+        Duration::from_secs(5),
+        primary.describe_parameters_cached(SQL, PARAMS, false, None, None),
+    )
+    .await
+    .expect("served from the connection's cache")
+    .unwrap();
+
+    assert!(Arc::ptr_eq(&described, &served));
+    assert_eq!(primary.describe_round_trips(), 1);
+}
+
 /// The describe's response ends before the statement it describes is sent,
 /// which the primary sends with its command's session and admission.
 #[tokio::test]
@@ -191,42 +223,66 @@ async fn the_primary_keeps_its_admission_across_its_describe() {
 }
 
 /// Another request may already have changed the database on the server, with
-/// its response unread, when a describe beside it runs: such a describe serves
-/// only its own command.
+/// its response unread, when a describe beside it runs, or may start while it
+/// runs: either way the describe serves only its own command.
 #[tokio::test]
 async fn a_describe_made_beside_another_request_is_not_shared() {
-    let (mut primary, mars, _peer) = always_encrypted_mars(empty_describe_response());
-    admit(&mut primary, &mars).await;
-    let _beside = mars.admit_request(None, true, None, None).await.unwrap();
+    for other_running_first in [true, false] {
+        let (mut primary, mars, _peer) = always_encrypted_mars(empty_describe_response());
+        let running = if other_running_first {
+            Some(mars.admit_request(None, true, None, None).await.unwrap())
+        } else {
+            None
+        };
+        admit(&mut primary, &mars).await;
+        let _beside = match running {
+            Some(running) => running,
+            None => mars.admit_request(None, true, None, None).await.unwrap(),
+        };
 
-    primary
-        .describe_parameters_cached(SQL, PARAMS, false, None, None)
-        .await
-        .unwrap();
+        primary
+            .describe_parameters_cached(SQL, PARAMS, false, None, None)
+            .await
+            .unwrap();
 
-    let database = primary.negotiated_settings.database.clone();
-    assert!(matches!(cached(&mars, &database), CachedDescribe::Miss(_)));
+        let database = primary.negotiated_settings.database.clone();
+        assert!(
+            matches!(cached(&mars, &database), CachedDescribe::Miss(_)),
+            "other request running first: {other_running_first}"
+        );
+    }
 }
 
 /// A client that sees another database than the connection is known to be in
-/// describes for itself and keeps the answer out of the connection's cache.
+/// describes for itself: it neither uses the connection's cache nor fills it.
 #[tokio::test]
 async fn a_mars_client_in_another_database_keeps_its_describe_to_itself() {
     let (mut primary, mars, _peer) = always_encrypted_mars(empty_describe_response());
     admit(&mut primary, &mars).await;
     assert_ne!(primary.negotiated_settings.database, "elsewhere");
     primary.negotiated_settings.database = "elsewhere".to_string();
+    // Cached while the connection was known to be in that database.
+    let earlier = Arc::new(DescribeParameterEncryptionResult::new());
+    mars.shared_prepared
+        .lock()
+        .unwrap()
+        .query_metadata_cache
+        .insert(
+            QueryMetadataCache::key("elsewhere", SQL),
+            Arc::clone(&earlier),
+        );
 
-    primary
+    let described = primary
         .describe_parameters_cached(SQL, PARAMS, false, None, None)
         .await
         .unwrap();
 
     assert_eq!(primary.describe_round_trips(), 1);
+    assert!(!Arc::ptr_eq(&described, &earlier));
     mars.shared_env.lock().unwrap().database = "elsewhere".to_string();
     assert!(matches!(
         cached(&mars, "elsewhere"),
-        CachedDescribe::Miss(_)
+        CachedDescribe::Hit(kept) if Arc::ptr_eq(&kept, &earlier)
     ));
 }
 
