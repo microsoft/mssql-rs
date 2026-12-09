@@ -2505,6 +2505,75 @@ async fn mock_mars_requests_beginning_together_rebind_only_the_one_that_recovers
     }
 }
 
+/// For `has_run_alone()`, the primary client's request is its latest command,
+/// from that command's admission. A SET it ran alone is final once its response
+/// has ended; a sibling admitted while it ran or after it, a sibling running at
+/// its admission, or a transaction request it sends on a session of its own
+/// overlaps it, until its next command is admitted alone (`MS-TDS 2.2.7.9`
+/// under MARS, see `docs/protocols/spec-ambiguities.md`).
+#[tokio::test]
+async fn mock_mars_primary_has_run_alone_until_another_request_overlaps_its_command() {
+    const SET: &str = "SET TEXTSIZE 2147483647";
+    const TWO_ROWS: &str = "SELECT 1 UNION ALL SELECT 2";
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        // The mock's answer without a result set: a final DONE.
+        reg.set_update_count(SET, 0);
+        reg.register("SELECT 1", int_rows_response("v", &[1]));
+        reg.register(TWO_ROWS, int_rows_response("v", &[1, 2]));
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut sibling = client.create_request().unwrap();
+    let read = async |request: &mut mssql_tds::connection::tds_client::TdsRequest| {
+        request.execute("SELECT 1".to_string(), ()).await?;
+        while request.next_row().await?.is_some() {}
+        request.close_query().await
+    };
+
+    client.execute(SET.to_string(), ()).await.unwrap();
+    assert!(client.has_run_alone(), "a SET run alone");
+    read(&mut sibling).await.unwrap();
+    assert!(!client.has_run_alone(), "a sibling admitted after it");
+
+    client.execute(SET.to_string(), ()).await.unwrap();
+    assert!(client.has_run_alone(), "the next command, admitted alone");
+    assert_eq!(
+        client.execute(TWO_ROWS.to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    client.next_row().await.unwrap().expect("a row");
+    read(&mut sibling).await.unwrap();
+    while client.next_row().await.unwrap().is_some() {}
+    assert!(!client.has_run_alone(), "a sibling admitted while it ran");
+
+    sibling.execute(TWO_ROWS.to_string(), ()).await.unwrap();
+    client.execute(SET.to_string(), ()).await.unwrap();
+    assert!(
+        !client.has_run_alone(),
+        "a sibling running at its admission"
+    );
+    while sibling.next_row().await.unwrap().is_some() {}
+    sibling.close_query().await.unwrap();
+
+    client.execute(SET.to_string(), ()).await.unwrap();
+    assert!(client.has_run_alone(), "alone again");
+    client
+        .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+        .await
+        .unwrap();
+    assert!(!client.has_run_alone(), "its own transaction request");
+    client.commit_transaction(None, None).await.unwrap();
+
+    drop(sibling);
+    let _ = client.close_connection().await;
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 /// A command sent by each path that waits for the transaction lock.
 #[derive(Debug, Clone, Copy)]
 enum LockedCommand {

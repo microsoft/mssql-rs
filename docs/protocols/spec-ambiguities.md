@@ -402,6 +402,7 @@ back into the connection's default environment,
 `mssql-tds/src/connection/tds_client/tests/mars_always_encrypted.rs` +
 `a_describe_made_beside_another_request_is_not_shared`; `mssql-tds/tests/test_mars.rs` +
 `mock_mars_change_beside_a_running_request_is_resynced_once_alone`,
+`mock_mars_primary_has_run_alone_until_another_request_overlaps_its_command`,
 `mock_mars_batch_publishes_only_the_settings_it_changed`, `mock_mars_isolated_changes_are_final`,
 `mock_mars_uncertain_environment_is_resynced_before_the_next_request`;
 `mssql-tds/tests/test_mars_live.rs` + `live_mars_environment_follows_the_request_that_ends_last`,
