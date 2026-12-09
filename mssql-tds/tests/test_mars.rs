@@ -3229,6 +3229,301 @@ async fn mock_mars_primary_gives_its_session_back_on_every_error_exit() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// The ways a [`TdsRequest`](mssql_tds::connection::mars::TdsRequest) call can
+/// end its command, for the request column of the exit matrix: a command, a read
+/// that continues one, and a streamed write.
+#[derive(Debug, Clone, Copy)]
+enum RequestEntryPoint {
+    Execute,
+    SpExecuteSql,
+    /// `advance_to_rows` reaching a later statement's error.
+    AdvanceToRows,
+    /// `advance` reaching a later statement's error.
+    Advance,
+    StreamedSpExecuteSql,
+}
+
+const REQUEST_EXITS: [(RequestEntryPoint, ErrorExit); 12] = [
+    (
+        RequestEntryPoint::Execute,
+        ErrorExit::ServerErrorAfterFinalDone,
+    ),
+    (
+        RequestEntryPoint::SpExecuteSql,
+        ErrorExit::ServerErrorAfterFinalDone,
+    ),
+    (
+        RequestEntryPoint::AdvanceToRows,
+        ErrorExit::ServerErrorAfterFinalDone,
+    ),
+    (
+        RequestEntryPoint::Advance,
+        ErrorExit::ServerErrorAfterFinalDone,
+    ),
+    (
+        RequestEntryPoint::StreamedSpExecuteSql,
+        ErrorExit::CompletedWithdrawal,
+    ),
+    (RequestEntryPoint::Execute, ErrorExit::FailureBeforeTheSend),
+    (RequestEntryPoint::Execute, ErrorExit::ResponseTimeout),
+    (RequestEntryPoint::Execute, ErrorExit::Cancelled),
+    (RequestEntryPoint::Execute, ErrorExit::DroppedBeforeTheSend),
+    (
+        RequestEntryPoint::StreamedSpExecuteSql,
+        ErrorExit::DroppedBeforeTheSend,
+    ),
+    (
+        RequestEntryPoint::Execute,
+        ErrorExit::DroppedAwaitingTheResponse,
+    ),
+    (
+        RequestEntryPoint::SpExecuteSql,
+        ErrorExit::DroppedAwaitingTheResponse,
+    ),
+];
+
+async fn drain_request(
+    request: &mut mssql_tds::connection::mars::TdsRequest,
+) -> mssql_tds::core::TdsResult<()> {
+    loop {
+        while request.next_row().await?.is_some() {}
+        if !request.advance_to_rows().await? {
+            return Ok(());
+        }
+    }
+}
+
+impl RequestEntryPoint {
+    async fn fail_through(
+        self,
+        exit: ErrorExit,
+        request: &mut mssql_tds::connection::mars::TdsRequest,
+    ) -> mssql_tds::core::TdsResult<()> {
+        use mssql_tds::connection::tds_client::StreamedParamStatus;
+        use mssql_tds::message::parameters::rpc_parameters::{
+            RpcParameter, StatusFlags, StreamedSqlType,
+        };
+        let mut cancel = CancelHandle::new();
+        // A configured budget is what lets a cancelled write withdraw the request.
+        cancel.set_cancel_timeout_secs(5);
+        // Fires 300 ms into the call, while it waits for a "SLOW" response.
+        let trigger = CancelHandle::new();
+        let cancel_soon = trigger.child_handle();
+        if exit == ErrorExit::Cancelled {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                trigger.cancel();
+            });
+        }
+        let options = match exit {
+            // Shorter than the BEGIN holding the transaction lock, and than a "SLOW" response.
+            ErrorExit::FailureBeforeTheSend | ErrorExit::ResponseTimeout => ExecuteOptions {
+                timeout: Some(1),
+                ..Default::default()
+            },
+            ErrorExit::Cancelled => ExecuteOptions {
+                cancel: Some(&cancel_soon),
+                ..Default::default()
+            },
+            ErrorExit::CompletedWithdrawal => ExecuteOptions {
+                cancel: Some(&cancel),
+                ..Default::default()
+            },
+            _ => ExecuteOptions::default(),
+        };
+        let sql = match (self, exit) {
+            // The error ends the batch's second result, which the read path reaches.
+            (Self::AdvanceToRows | Self::Advance, _) => "SELECT 1; SELECT FAIL",
+            (_, ErrorExit::ServerErrorAfterFinalDone) => "SELECT FAIL",
+            (
+                _,
+                ErrorExit::ResponseTimeout
+                | ErrorExit::Cancelled
+                | ErrorExit::DroppedAwaitingTheResponse,
+            ) => "SELECT SLOW",
+            _ => "SELECT 1",
+        };
+        match self {
+            Self::Execute | Self::AdvanceToRows => {
+                request.execute(sql.to_string(), options).await?;
+                drain_request(request).await
+            }
+            Self::Advance => {
+                request.execute(sql.to_string(), options).await?;
+                while request.next_row().await?.is_some() {}
+                loop {
+                    if request.advance().await? == StatementResult::End {
+                        return Ok(());
+                    }
+                }
+            }
+            Self::SpExecuteSql => {
+                request
+                    .execute_sp_executesql(sql.to_string(), Vec::new(), options)
+                    .await?;
+                drain_request(request).await
+            }
+            Self::StreamedSpExecuteSql => {
+                let streamed = RpcParameter::data_at_exec(
+                    Some("@v".to_string()),
+                    StatusFlags::NONE,
+                    StreamedSqlType::NVarcharMax,
+                );
+                let status = request
+                    .begin_sp_executesql(
+                        "SELECT 1 WHERE @v IS NOT NULL".to_string(),
+                        vec![streamed],
+                        options,
+                    )
+                    .await?;
+                assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+                // More than a packet of the value is on the wire when the write is cancelled.
+                request.write_streamed_chunk(&[0x41; 20_000]).await?;
+                cancel.cancel();
+                request.write_streamed_chunk(&[0x41, 0x00]).await
+            }
+        }
+    }
+}
+
+/// Runs one row of [`REQUEST_EXITS`], as [`primary_error_exit`] does for the
+/// primary: the request's call must fail through its exit, give the session
+/// back by the time it returns (once the request is cancelled, when it was
+/// dropped while the server ran it) without another call on the request, and
+/// leave the request usable: a read after a dropped call reports the
+/// interruption, and the next command runs.
+async fn request_error_exit(entry_point: RequestEntryPoint, exit: ErrorExit) -> Option<String> {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let fail = || {
+            QueryResponse::error_only(mssql_mock_tds::TerminalError::new(
+                50000,
+                16,
+                "failed on purpose",
+            ))
+        };
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 1", int_rows_response("v", &[1]));
+        reg.register("SELECT FAIL", fail());
+        // Answers the environment resync that a session settled with its
+        // response unread calls for.
+        reg.register(ENV_PROBE, env_probe_response("master", "us_english"));
+        reg.register_result_sets(
+            "SELECT 1; SELECT FAIL",
+            vec![
+                mssql_mock_tds::ResultSetResponse::new(int_rows_response("a", &[1]), Vec::new()),
+                mssql_mock_tds::ResultSetResponse::new(fail(), Vec::new()),
+            ],
+        );
+        reg.register(
+            "SELECT SLOW",
+            int_rows_response("v", &[1]).with_delay(Duration::from_secs(3)),
+        );
+        if exit.holds_the_transaction_lock() {
+            reg.register(
+                mssql_mock_tds::TM_BEGIN_DELAY_KEY,
+                QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(3)),
+            );
+        }
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let holder = if exit.holds_the_transaction_lock() {
+        let mut holder = client.create_request().unwrap();
+        let begin = tokio::spawn(async move {
+            holder
+                .begin_transaction_with_options(TransactionIsolationLevel::ReadCommitted, None, ())
+                .await
+                .map(|()| holder)
+        });
+        wait_for_smp_details(&store, |smp| {
+            smp.tds_packets.iter().any(|p| p.packet_type == 0x0E)
+        })
+        .await;
+        Some(begin)
+    } else {
+        None
+    };
+    let mut request = client.create_request().unwrap();
+    // A dropped call is dropped half a second in, while it still waits.
+    let bound = if exit.drops_the_call() {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(10)
+    };
+    let outcome = tokio::time::timeout(bound, entry_point.fail_through(exit, &mut request))
+        .await
+        .ok();
+    if outcome.is_none() && !exit.drops_the_call() {
+        return Some(format!("{entry_point:?}, {exit:?}: did not return"));
+    }
+    // The lock holder's BEGIN ends and gives its session back, so a session
+    // still active belongs to the request. Nothing in between releases it.
+    let holder = match holder {
+        Some(begin) => Some(begin.await.unwrap().expect("the lock holder's BEGIN")),
+        None => None,
+    };
+    if exit == ErrorExit::DroppedAwaitingTheResponse {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while client.active_mars_request_count() != 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let attentions = request_count(&store, 0x06).await;
+    let seen = (
+        match &outcome {
+            None => exit.drops_the_call(),
+            Some(Err(error)) => exit.failed_this_way(error),
+            Some(Ok(())) => false,
+        },
+        client.active_mars_request_count(),
+        client.is_connection_dead(),
+    );
+    let cancelled = exit != ErrorExit::DroppedAwaitingTheResponse || attentions > 0;
+    let reported = !exit.drops_the_call()
+        || matches!(request.advance_to_rows().await, Err(Error::UsageError(_)));
+    let next = async {
+        request.execute("SELECT 1".to_string(), ()).await?;
+        drain_request(&mut request).await
+    }
+    .await;
+    drop(request);
+    drop(holder);
+    let _ = client.close_connection().await;
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    (seen != (true, 0, false) || !cancelled || !reported || next.is_err()).then(|| {
+        format!(
+            "{entry_point:?}, {exit:?}: (failed through the exit, active, dead) = {seen:?} \
+             after {outcome:?}, {attentions} ATTENTION, interruption reported: {reported}; \
+             next command: {next:?}"
+        )
+    })
+}
+
+/// The request column of the exit matrix: a `TdsRequest` call that fails once
+/// its command was admitted gives the session back by the time it returns, on
+/// every exit, as a primary call does
+/// ([`mock_mars_primary_gives_its_session_back_on_every_error_exit`]), and so
+/// does one whose future is dropped. Otherwise the request keeps its admission
+/// until its next call or its drop, and a sibling's internal-transaction bulk
+/// copy is refused as non-exclusive meanwhile.
+#[tokio::test]
+async fn mock_mars_request_gives_its_session_back_on_every_error_exit() {
+    let failures: Vec<String> = futures::future::join_all(
+        REQUEST_EXITS
+            .iter()
+            .map(|&(entry_point, exit)| Box::pin(request_error_exit(entry_point, exit))),
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// A command sent by each path that waits for the transaction lock.
 #[derive(Debug, Clone, Copy)]
 enum LockedCommand {

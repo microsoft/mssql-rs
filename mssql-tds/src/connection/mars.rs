@@ -3399,6 +3399,45 @@ pub struct TdsRequest {
     /// The last response's results once its session went back to the cache;
     /// boxed only when there is something to keep.
     outputs: Option<Box<RequestOutputs>>,
+    /// A call was dropped mid-operation and its session settled then; the next
+    /// call reports it as it would an interrupted session it found.
+    interrupted: bool,
+}
+
+/// One public call on a [`TdsRequest`], which gives the request's session back
+/// when the call returns, however it returns, as
+/// [`PrimaryCall`](crate::connection::tds_client::PrimaryCall) does for a primary
+/// client: through the release where its response ended, on an error exit too,
+/// or by settling it at once when the call's future is dropped mid-operation.
+struct RequestCall<'a>(&'a mut TdsRequest);
+
+impl std::ops::Deref for RequestCall<'_> {
+    type Target = TdsRequest;
+
+    fn deref(&self) -> &TdsRequest {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for RequestCall<'_> {
+    fn deref_mut(&mut self) -> &mut TdsRequest {
+        self.0
+    }
+}
+
+impl Drop for RequestCall<'_> {
+    fn drop(&mut self) {
+        // While unwinding the request's state may be mid-change; its own drop
+        // settles the session then.
+        if std::thread::panicking() {
+            return;
+        }
+        if self.0.settle_interrupted() {
+            self.0.interrupted = true;
+        } else {
+            self.0.release_session_if_clean();
+        }
+    }
 }
 
 /// What a finished response leaves for its request to read: it describes the
@@ -3462,7 +3501,14 @@ impl TdsRequest {
             reset_guard: None,
             empty_metadata: Vec::new(),
             outputs: None,
+            interrupted: false,
         }
+    }
+
+    /// Starts a public call that gives the session back when it returns (see
+    /// [`RequestCall`]).
+    fn call(&mut self) -> RequestCall<'_> {
+        RequestCall(self)
     }
 
     /// Returns the connection checkout generation this handle is bound to.
@@ -3527,9 +3573,15 @@ impl TdsRequest {
         }
     }
 
+    /// Whether an operation whose future was dropped was interrupted, retiring the
+    /// session it left behind; reported once.
+    fn discard_interrupted(&mut self) -> bool {
+        std::mem::take(&mut self.interrupted) || self.settle_interrupted()
+    }
+
     /// Retires the session an operation whose future was dropped left behind:
     /// its parser and send state went with that future.
-    fn discard_interrupted(&mut self) -> bool {
+    fn settle_interrupted(&mut self) -> bool {
         if !self
             .inner
             .as_ref()
@@ -3636,14 +3688,14 @@ impl TdsRequest {
         sql_command: String,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
+        let mut this = self.call();
         let opts = options.into();
         let timeout = opts.timeout;
-        let client = self.prepare_for_command(true, timeout, opts.cancel).await?;
+        let client = this.prepare_for_command(true, timeout, opts.cancel).await?;
         client.begin_mars_operation();
         let res = client.execute(sql_command, opts).await;
         client.end_mars_operation();
-        self.sync_post_token_state();
-        self.release_session_if_clean();
+        this.sync_post_token_state();
         res
     }
 
@@ -3654,16 +3706,16 @@ impl TdsRequest {
         parameters: Vec<RpcParameter>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
+        let mut this = self.call();
         let opts = options.into();
         let timeout = opts.timeout;
-        let client = self.prepare_for_command(true, timeout, opts.cancel).await?;
+        let client = this.prepare_for_command(true, timeout, opts.cancel).await?;
         client.begin_mars_operation();
         let res = client
             .execute_sp_executesql(sql_command, parameters, opts)
             .await;
         client.end_mars_operation();
-        self.sync_post_token_state();
-        self.release_session_if_clean();
+        this.sync_post_token_state();
         res
     }
 
@@ -3675,16 +3727,16 @@ impl TdsRequest {
         named_params: Option<Vec<RpcParameter>>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
+        let mut this = self.call();
         let opts = options.into();
         let timeout = opts.timeout;
-        let client = self.prepare_for_command(true, timeout, opts.cancel).await?;
+        let client = this.prepare_for_command(true, timeout, opts.cancel).await?;
         client.begin_mars_operation();
         let res = client
             .execute_stored_procedure(proc_name, positional_params, named_params, opts)
             .await;
         client.end_mars_operation();
-        self.sync_post_token_state();
-        self.release_session_if_clean();
+        this.sync_post_token_state();
         res
     }
 
@@ -3699,16 +3751,16 @@ impl TdsRequest {
         orphaned: &mut Option<StatementId>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
+        let mut this = self.call();
         let opts = options.into();
         let timeout = opts.timeout;
-        let client = self.prepare_for_command(true, timeout, opts.cancel).await?;
+        let client = this.prepare_for_command(true, timeout, opts.cancel).await?;
         client.begin_mars_operation();
         let res = client
             .execute_prepared(statement, parameters, orphaned, opts)
             .await;
         client.end_mars_operation();
-        self.sync_post_token_state();
-        self.release_session_if_clean();
+        this.sync_post_token_state();
         res
     }
 
@@ -3718,14 +3770,14 @@ impl TdsRequest {
         statement_id: StatementId,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
+        let mut this = self.call();
         let opts = options.into();
         let timeout = opts.timeout;
-        let client = self.prepare_for_command(true, timeout, opts.cancel).await?;
+        let client = this.prepare_for_command(true, timeout, opts.cancel).await?;
         client.begin_mars_operation();
         let res = client.unprepare(statement_id, opts).await;
         client.end_mars_operation();
-        self.sync_post_token_state();
-        self.release_session_if_clean();
+        this.sync_post_token_state();
         res
     }
 
@@ -3737,22 +3789,23 @@ impl TdsRequest {
         parameters: Vec<RpcParameter>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StreamedParamStatus> {
+        let mut this = self.call();
         let opts = options.into();
         let timeout = opts.timeout;
-        let client = self.prepare_for_command(true, timeout, opts.cancel).await?;
+        let client = this.prepare_for_command(true, timeout, opts.cancel).await?;
         client.begin_mars_operation();
         let res = client
             .begin_sp_executesql(sql_command, parameters, opts)
             .await;
         client.end_mars_operation();
-        self.sync_post_token_state();
-        self.release_session_if_clean();
+        this.sync_post_token_state();
         res
     }
 
     /// Writes a chunk for the currently open streamed parameter on this MARS request.
     pub async fn write_streamed_chunk(&mut self, bytes: &[u8]) -> TdsResult<()> {
-        let client = self.client_for_read()?.ok_or_else(|| {
+        let mut this = self.call();
+        let client = this.client_for_read()?.ok_or_else(|| {
             Error::UsageError("No streamed parameter write is active on this MARS request".into())
         })?;
         client.begin_mars_operation();
@@ -3763,7 +3816,8 @@ impl TdsRequest {
 
     /// Marks the currently open streamed parameter as SQL NULL.
     pub fn write_streamed_null(&mut self) -> TdsResult<()> {
-        let client = self.client_for_read()?.ok_or_else(|| {
+        let mut this = self.call();
+        let client = this.client_for_read()?.ok_or_else(|| {
             Error::UsageError("No streamed parameter write is active on this MARS request".into())
         })?;
         client.write_streamed_null()
@@ -3771,29 +3825,29 @@ impl TdsRequest {
 
     /// Finishes the currently open streamed parameter on this MARS request.
     pub async fn end_streamed_param(&mut self) -> TdsResult<StreamedParamStatus> {
-        let client = self.client_for_read()?.ok_or_else(|| {
+        let mut this = self.call();
+        let client = this.client_for_read()?.ok_or_else(|| {
             Error::UsageError("No streamed parameter write is active on this MARS request".into())
         })?;
         client.begin_mars_operation();
         let res = client.end_streamed_param().await;
         client.end_mars_operation();
-        self.sync_post_token_state();
-        self.release_session_if_clean();
+        this.sync_post_token_state();
         res
     }
 
     /// Cancels an in-progress streamed parameter write on this MARS request.
     pub async fn cancel_streamed_write(&mut self) -> TdsResult<()> {
-        self.verify_generation()?;
-        if self.discard_interrupted() {
+        let mut this = self.call();
+        this.verify_generation()?;
+        if this.discard_interrupted() {
             return Ok(());
         }
-        if let Some(client) = self.inner.as_deref_mut() {
+        if let Some(client) = this.inner.as_deref_mut() {
             client.begin_mars_operation();
             client.cancel_streamed_write().await;
             client.end_mars_operation();
-            self.sync_post_token_state();
-            self.release_session_if_clean();
+            this.sync_post_token_state();
         }
         Ok(())
     }
@@ -3810,31 +3864,27 @@ impl TdsRequest {
 
     /// Drains the remainder of the current result set.
     pub async fn complete_current_result(&mut self) -> TdsResult<bool> {
-        let Some(client) = self.client_for_read()? else {
+        let mut this = self.call();
+        let Some(client) = this.client_for_read()? else {
             return Ok(false);
         };
         client.begin_mars_operation();
         let res = client.complete_current_result().await;
         client.end_mars_operation();
-        self.sync_post_token_state();
-        if matches!(res, Ok(false)) {
-            self.release_session_if_clean();
-        }
+        this.sync_post_token_state();
         res
     }
 
     /// Completes a failed statement under `BatchErrorMode::Continue`.
     pub async fn complete_failed_statement(&mut self) -> TdsResult<bool> {
-        let Some(client) = self.client_for_read()? else {
+        let mut this = self.call();
+        let Some(client) = this.client_for_read()? else {
             return Ok(false);
         };
         client.begin_mars_operation();
         let res = client.complete_failed_statement().await;
         client.end_mars_operation();
-        self.sync_post_token_state();
-        if matches!(res, Ok(false)) {
-            self.release_session_if_clean();
-        }
+        this.sync_post_token_state();
         res
     }
 
@@ -3862,16 +3912,16 @@ impl TdsRequest {
 
     /// Abandons the current query on this request via per-SID `ATTENTION`.
     pub async fn abandon_query(&mut self, timeout_secs: u32) -> TdsResult<()> {
-        self.verify_generation()?;
-        if self.discard_interrupted() {
+        let mut this = self.call();
+        this.verify_generation()?;
+        if this.discard_interrupted() {
             return Ok(());
         }
-        if let Some(client) = self.inner.as_deref_mut() {
+        if let Some(client) = this.inner.as_deref_mut() {
             client.begin_mars_operation();
             let res = client.abandon_query(timeout_secs).await;
             client.end_mars_operation();
-            self.sync_post_token_state();
-            self.release_session_if_clean();
+            this.sync_post_token_state();
             res
         } else {
             Ok(())
@@ -3881,6 +3931,9 @@ impl TdsRequest {
     /// Acquires a mutable [`TdsClient`] session bound to this MARS request for
     /// advanced protocol operations (e.g. `BulkCopy::new`, cursor RPCs, or ODBC
     /// statement execution) while enforcing checkout generation and admission.
+    ///
+    /// The session stays with this request after those operations end, until its
+    /// next call ([`close_query`](Self::close_query) gives it back) or its drop.
     pub async fn acquire_session_mut(
         &mut self,
         allow_recovery: bool,
@@ -3901,7 +3954,8 @@ impl TdsRequest {
     /// Admission has no deadline here, because the bulk copy's timeout is set
     /// afterwards. To bound it, admit with
     /// [`acquire_session_mut`](Self::acquire_session_mut) and pass the client to
-    /// [`BulkCopy::new`].
+    /// [`BulkCopy::new`]. As there, the session stays with this request after the
+    /// bulk copy, until its next call or its drop.
     pub async fn bulk_copy<'a>(
         &'a mut self,
         table_name: impl Into<String>,
@@ -3912,29 +3966,27 @@ impl TdsRequest {
 
     /// Advances to the next navigable result boundary in the current batch.
     pub async fn advance(&mut self) -> TdsResult<StatementResult> {
-        let Some(client) = self.client_for_read()? else {
+        let mut this = self.call();
+        let Some(client) = this.client_for_read()? else {
             return Ok(StatementResult::End);
         };
         client.begin_mars_operation();
         let res = client.advance().await;
         client.end_mars_operation();
-        self.sync_post_token_state();
-        self.release_session_if_clean();
+        this.sync_post_token_state();
         res
     }
 
     /// Advances directly to the next row-returning result set.
     pub async fn advance_to_rows(&mut self) -> TdsResult<bool> {
-        let Some(client) = self.client_for_read()? else {
+        let mut this = self.call();
+        let Some(client) = this.client_for_read()? else {
             return Ok(false);
         };
         client.begin_mars_operation();
         let res = client.advance_to_rows().await;
         client.end_mars_operation();
-        self.sync_post_token_state();
-        if matches!(res, Ok(false)) {
-            self.release_session_if_clean();
-        }
+        this.sync_post_token_state();
         res
     }
 
@@ -3943,15 +3995,13 @@ impl TdsRequest {
     where
         W: RowWriter + Send + ?Sized,
     {
-        let Some(client) = self.client_for_read()? else {
+        let mut this = self.call();
+        let Some(client) = this.client_for_read()? else {
             return Ok(false);
         };
         client.begin_mars_operation();
         let res = client.next_row_into(writer).await;
         client.end_mars_operation();
-        if matches!(res, Ok(false)) {
-            self.release_session_if_clean();
-        }
         res
     }
 
@@ -3960,14 +4010,11 @@ impl TdsRequest {
     where
         W: RowWriter + Send + ?Sized,
     {
-        let Some(client) = self.client_for_read()? else {
+        let mut this = self.call();
+        let Some(client) = this.client_for_read()? else {
             return Ok(BufferedRowPoll::Exhausted);
         };
-        let res = client.try_next_buffered_row_into(writer);
-        if matches!(res, Ok(BufferedRowPoll::Exhausted)) {
-            self.release_session_if_clean();
-        }
-        res
+        client.try_next_buffered_row_into(writer)
     }
 
     /// Finishes a partially decoded buffered row into `writer`.
@@ -3975,7 +4022,8 @@ impl TdsRequest {
     where
         W: RowWriter + Send + ?Sized,
     {
-        let client = self
+        let mut this = self.call();
+        let client = this
             .client_for_read()?
             .ok_or_else(|| Error::UsageError("No active row on this MARS request".to_string()))?;
         client.begin_mars_operation();
@@ -3986,33 +4034,29 @@ impl TdsRequest {
 
     /// Positions the pull cursor on the next row.
     pub async fn next_row_cursor(&mut self) -> TdsResult<bool> {
-        let Some(client) = self.client_for_read()? else {
+        let mut this = self.call();
+        let Some(client) = this.client_for_read()? else {
             return Ok(false);
         };
         client.begin_mars_operation();
         let res = client.next_row_cursor().await;
         client.end_mars_operation();
-        if matches!(res, Ok(false)) {
-            self.release_session_if_clean();
-        }
         res
     }
 
     /// Non-blocking pull-cursor positioning attempt from buffered bytes.
     pub fn try_next_row_cursor(&mut self) -> TdsResult<CursorPoll<bool>> {
-        let Some(client) = self.client_for_read()? else {
+        let mut this = self.call();
+        let Some(client) = this.client_for_read()? else {
             return Ok(CursorPoll::Ready(false));
         };
-        let res = client.try_next_row_cursor();
-        if matches!(res, Ok(CursorPoll::Ready(false))) {
-            self.release_session_if_clean();
-        }
-        res
+        client.try_next_row_cursor()
     }
 
     /// Reads column `target` from the positioned pull-cursor row.
     pub async fn read_row_column(&mut self, target: usize) -> TdsResult<CursorColumn> {
-        let Some(client) = self.client_for_read()? else {
+        let mut this = self.call();
+        let Some(client) = this.client_for_read()? else {
             return Ok(CursorColumn::RowEnded);
         };
         client.begin_mars_operation();
@@ -4023,7 +4067,8 @@ impl TdsRequest {
 
     /// Reads the next chunk of an active PLP column stream.
     pub async fn read_active_plp_chunk(&mut self, out: &mut [u8]) -> TdsResult<PlpChunk> {
-        let client = self.client_for_read()?.ok_or_else(|| {
+        let mut this = self.call();
+        let client = this.client_for_read()?.ok_or_else(|| {
             Error::UsageError("No active PLP stream on this MARS request".to_string())
         })?;
         client.begin_mars_operation();
@@ -4035,15 +4080,15 @@ impl TdsRequest {
     /// Drains any remaining results on this MARS request and returns its clean
     /// SMP session to the connection's 10-session cache.
     pub async fn close_query(&mut self) -> TdsResult<()> {
-        if self.discard_interrupted() {
+        let mut this = self.call();
+        if this.discard_interrupted() {
             return Ok(());
         }
-        if let Some(client) = self.inner.as_deref_mut() {
+        if let Some(client) = this.inner.as_deref_mut() {
             client.begin_mars_operation();
             let res = client.close_query().await;
             client.end_mars_operation();
-            self.sync_post_token_state();
-            self.release_session_if_clean();
+            this.sync_post_token_state();
             res
         } else {
             Ok(())
@@ -4052,16 +4097,14 @@ impl TdsRequest {
 
     /// Sends TDS `ATTENTION` on this MARS request's SID only and drains to `DONE_ATTN`.
     pub async fn send_attention_with_timeout(&mut self, timeout: Duration) -> TdsResult<bool> {
-        let Some(client) = self.client_for_read()? else {
+        let mut this = self.call();
+        let Some(client) = this.client_for_read()? else {
             return Ok(true);
         };
         client.begin_mars_operation();
         let res = client.send_attention_with_timeout(timeout).await;
         client.end_mars_operation();
-        self.sync_post_token_state();
-        if matches!(res, Ok(true)) {
-            self.release_session_if_clean();
-        }
+        this.sync_post_token_state();
         res
     }
 
@@ -4293,15 +4336,13 @@ impl ResultSet for TdsRequest {
     }
 
     async fn next_row(&mut self) -> TdsResult<Option<Vec<ColumnValues>>> {
-        let Some(client) = self.client_for_read()? else {
+        let mut this = self.call();
+        let Some(client) = this.client_for_read()? else {
             return Ok(None);
         };
         client.begin_mars_operation();
         let res = client.next_row().await;
         client.end_mars_operation();
-        if matches!(res, Ok(None)) {
-            self.release_session_if_clean();
-        }
         res
     }
 
