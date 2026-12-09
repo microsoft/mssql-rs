@@ -4795,19 +4795,10 @@
       "placeholders": []
     },
     {
-      "id": "diagnose.error.lsa_call_failed",
-      "message": "Windows did not complete {call}.",
-      "translation": "Windows did not complete {call}.",
-      "placeholders": [
-        {
-          "id": "call",
-          "string": "%[1]s",
-          "type": "string",
-          "underlyingType": "string",
-          "argNum": 1,
-          "expr": "call"
-        }
-      ]
+      "id": "diagnose.error.lsa_tickets_not_returned",
+      "message": "Windows did not return the logon session's Kerberos tickets.",
+      "translation": "Windows did not return the logon session's Kerberos tickets.",
+      "placeholders": []
     },
     {
       "id": "diagnose.detail.kerberos_cache",
@@ -5135,6 +5126,147 @@
       "id": "diagnose.limitation.kerberos_spn_unknown_service_ticket",
       "message": "The SPN the login requested is not known, and the cache holds a valid service ticket, which the login may have used: the client not having a valid ticket-granting ticket does not show that the login had no Kerberos credentials.",
       "translation": "The SPN the login requested is not known, and the cache holds a valid service ticket, which the login may have used: the client not having a valid ticket-granting ticket does not show that the login had no Kerberos credentials.",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error_id.system_error",
+      "message": "system error {number}",
+      "translation": "system error {number}",
+      "placeholders": [
+        {
+          "id": "number",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "number"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.tgt_state.valid",
+      "message": "valid",
+      "translation": "valid",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tgt_state.expired",
+      "message": "expired",
+      "translation": "expired",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tgt_state.not_yet_valid",
+      "message": "not yet valid",
+      "translation": "not yet valid",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tgt_state.absent",
+      "message": "not found",
+      "translation": "not found",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tgt_state.unreadable",
+      "message": "could not be read",
+      "translation": "could not be read",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tgt_state.unavailable",
+      "message": "not checked (no Kerberos library)",
+      "translation": "not checked (no Kerberos library)",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tgt_state.not_checked",
+      "message": "not checked",
+      "translation": "not checked",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.service_ticket_state.found",
+      "message": "found",
+      "translation": "found",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.service_ticket_state.not_found",
+      "message": "not found",
+      "translation": "not found",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.logon_type.interactive",
+      "message": "interactive",
+      "translation": "interactive",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.logon_type.network",
+      "message": "network",
+      "translation": "network",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.logon_type.batch",
+      "message": "batch",
+      "translation": "batch",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.logon_type.service",
+      "message": "service",
+      "translation": "service",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.logon_type.proxy",
+      "message": "proxy",
+      "translation": "proxy",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.logon_type.unlock",
+      "message": "unlock",
+      "translation": "unlock",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.logon_type.network_cleartext",
+      "message": "network cleartext",
+      "translation": "network cleartext",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.logon_type.new_credentials",
+      "message": "new credentials",
+      "translation": "new credentials",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.logon_type.remote_interactive",
+      "message": "remote interactive",
+      "translation": "remote interactive",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.logon_type.cached_interactive",
+      "message": "cached interactive",
+      "translation": "cached interactive",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.logon_type.cached_remote_interactive",
+      "message": "cached remote interactive",
+      "translation": "cached remote interactive",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.logon_type.cached_unlock",
+      "message": "cached unlock",
+      "translation": "cached unlock",
       "placeholders": []
     }
   ]

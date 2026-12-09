@@ -918,9 +918,16 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                 };
                 parts.push(tr(locale, id, &[("type", &kind)]));
             }
+            // The credentials' states and logon type in plain words; the JSON
+            // report keeps the values themselves.
+            let words = |key: &str, value: &str| {
+                super::kerberos::value_words(key, value)
+                    .map_or_else(|| value.to_string(), |words| words.render(locale))
+            };
             if let (Some(kind), Some(package)) =
                 (check.field("logonType"), check.field("logonPackage"))
             {
+                let kind = words("logonType", kind);
                 let account = named(r, "logonAccount");
                 parts.push(if account.is_empty() {
                     tr(
@@ -941,6 +948,7 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                 });
             }
             if let Some(state) = check.field("ticketGrantingTicket") {
+                let state = words("ticketGrantingTicket", state);
                 let principal = named(r, "kerberosPrincipal");
                 parts.push(if principal.is_empty() {
                     tr(locale, "diagnose.detail.tgt_state", &[("state", &state)])
@@ -1008,7 +1016,7 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                         _ => tr(
                             locale,
                             "diagnose.detail.service_ticket",
-                            &[("state", &state)],
+                            &[("state", &words("serviceTicket", state))],
                         ),
                     },
                 );
@@ -4047,10 +4055,46 @@ Limitations:
         let shown = text(&windows);
         for part in [
             "; ticket cache notApplicable; interactive logon through Kerberos as user-",
-            "; ticket-granting ticket absent; service ticket notFound",
+            "; ticket-granting ticket not found; service ticket not found",
         ] {
             assert!(shown.contains(part), "{shown}");
         }
+
+        // The text report says each state and logon type in plain words; the
+        // JSON report keeps the values.
+        let mut tokens = passing_report();
+        for check in &mut tokens.checks {
+            if check.id == CheckId::ConnectionAttempt {
+                for (key, value) in [
+                    ("kerberosCredentialsSource", "logonSession"),
+                    ("logonType", "newCredentials"),
+                    ("logonPackage", "Negotiate"),
+                    ("ticketGrantingTicket", "notYetValid"),
+                ] {
+                    check.fields.push(Field::plain(key, value));
+                }
+            }
+        }
+        let shown = text(&tokens);
+        assert!(
+            shown.contains(
+                "; new credentials logon through Negotiate; ticket-granting ticket not yet valid"
+            ),
+            "{shown}"
+        );
+        for token in ["newCredentials", "notYetValid"] {
+            assert!(!shown.contains(token), "{shown}");
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&super::json(&tokens).unwrap()).unwrap();
+        let attempt = parsed["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["check"] == "connectionAttempt")
+            .unwrap();
+        assert_eq!(attempt["logonType"], "newCredentials");
+        assert_eq!(attempt["ticketGrantingTicket"], "notYetValid");
     }
 
     /// A security package's status is shown in hex, as its documentation

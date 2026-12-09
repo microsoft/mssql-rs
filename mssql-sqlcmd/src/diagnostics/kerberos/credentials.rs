@@ -15,7 +15,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::super::redact::Category;
-use super::super::{CheckId, ErrorRecord, Field, LocalizedText};
+use super::super::{CheckId, ErrorRecord, Field, LocalizedArg, LocalizedText};
 use super::{hex, krb5_error_name};
 
 /// Where the credentials are kept.
@@ -141,23 +141,29 @@ pub(crate) enum Failure {
     /// The Kerberos library's error code.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Krb5 { code: i32, message: Option<String> },
-    /// The NTSTATUS of the Windows LSA call that failed.
+    /// The NTSTATUS a Windows LSA call that lists the logon session's tickets
+    /// ended with.
     #[cfg_attr(not(windows), allow(dead_code))]
-    Lsa { status: i32, call: &'static str },
+    Lsa { status: i32 },
 }
 
 impl Failure {
     /// The code that says the most, as its symbolic name or in hex; a
-    /// system error the Kerberos library passed on, as its `errno`.
-    fn code_name(&self) -> String {
+    /// system error the Kerberos library passed on, labeled as the report
+    /// labels the operating system's.
+    fn code(&self) -> LocalizedText {
         match self {
-            Self::Krb5 { code, .. } if system_error(*code) => format!("errno {code}"),
-            Self::Krb5 { code, .. } => {
-                krb5_error_name(*code).map_or_else(|| hex(*code), str::to_string)
-            }
-            Self::Lsa { status, .. } => {
-                ntstatus_name(*status).map_or_else(|| hex(*status), str::to_string)
-            }
+            Self::Krb5 { code, .. } if system_error(*code) => LocalizedText::new(
+                "diagnose.error_id.system_error",
+                format!("system error {code}"),
+                vec![("number", code.to_string())],
+            ),
+            Self::Krb5 { code, .. } => LocalizedText::literal(
+                krb5_error_name(*code).map_or_else(|| hex(*code), str::to_string),
+            ),
+            Self::Lsa { status } => LocalizedText::literal(
+                ntstatus_name(*status).map_or_else(|| hex(*status), str::to_string),
+            ),
         }
     }
 }
@@ -403,14 +409,15 @@ impl Credentials {
                 let code = self
                     .failure
                     .as_ref()
-                    .map_or_else(|| "unknown".to_string(), Failure::code_name);
-                limitations.push(LocalizedText::new(
+                    .map_or_else(|| LocalizedText::literal("unknown"), Failure::code);
+                limitations.push(LocalizedText::new_with_args(
                     "diagnose.limitation.kerberos_credentials_unreadable",
                     format!(
-                        "The Kerberos credentials could not be read ({code}), so whether a \
-                         valid ticket was available is not known."
+                        "The Kerberos credentials could not be read ({}), so whether a valid \
+                         ticket was available is not known.",
+                        code.render("en-US")
                     ),
-                    vec![("code", code)],
+                    vec![LocalizedArg::localized_text("code", &code)],
                 ));
             }
             State::Unavailable => limitations.push(LocalizedText::new(
@@ -440,15 +447,16 @@ impl Credentials {
             ));
         }
         if let Some(failure) = &self.collection_failure {
-            let code = failure.code_name();
-            limitations.push(LocalizedText::new(
+            let code = failure.code();
+            limitations.push(LocalizedText::new_with_args(
                 "diagnose.limitation.kerberos_cache_collection_unlisted",
                 format!(
                     "The other caches of the Kerberos credentials cache collection could not all \
-                     be listed ({code}): the Kerberos library can choose one of those for the \
-                     server, so which credentials the login used is not known."
+                     be listed ({}): the Kerberos library can choose one of those for the \
+                     server, so which credentials the login used is not known.",
+                    code.render("en-US")
                 ),
-                vec![("code", code)],
+                vec![LocalizedArg::localized_text("code", &code)],
             ));
         }
         if logon_session && matches!(self.state, State::NoTicket | State::Expired) {
@@ -517,20 +525,21 @@ impl Credentials {
     }
 
     /// The error-chain records of a read that failed, or of a collection
-    /// whose other caches could not all be listed, in the words of what
-    /// failed: the Kerberos library's, or the Windows LSA call's.
+    /// whose other caches could not all be listed: the Kerberos library's own
+    /// words, or, for the Windows LSA, what did not happen, with its status
+    /// as the code.
     pub(crate) fn records(&self, check: CheckId) -> Vec<ErrorRecord> {
         self.failure
             .iter()
             .chain(&self.collection_failure)
             .map(|failure| match failure {
                 Failure::Krb5 { code, message } => kerberos_record(check, *code, message),
-                Failure::Lsa { status, call } => {
+                Failure::Lsa { status } => {
                     let mut record = ErrorRecord::new("lsa", check, String::new());
                     record.message = LocalizedText::new(
-                        "diagnose.error.lsa_call_failed",
-                        format!("Windows did not complete {call}."),
-                        vec![("call", (*call).to_string())],
+                        "diagnose.error.lsa_tickets_not_returned",
+                        "Windows did not return the logon session's Kerberos tickets.",
+                        vec![],
                     );
                     record.code = ntstatus_name(*status).map(str::to_string);
                     record.native_error = Some(*status);
@@ -824,6 +833,57 @@ fn logon_type_name(kind: u32) -> String {
         other => return other.to_string(),
     }
     .to_string()
+}
+
+/// A credentials field's value in plain words, for the text report; the JSON
+/// report keeps the value itself (`notYetValid`). `None` for a value without
+/// words of its own: a logon type Windows added later, shown as its number.
+pub(crate) fn value_words(key: &str, value: &str) -> Option<LocalizedText> {
+    let (id, english) = match (key, value) {
+        ("ticketGrantingTicket", "valid") => ("diagnose.tgt_state.valid", "valid"),
+        ("ticketGrantingTicket", "expired") => ("diagnose.tgt_state.expired", "expired"),
+        ("ticketGrantingTicket", "notYetValid") => {
+            ("diagnose.tgt_state.not_yet_valid", "not yet valid")
+        }
+        ("ticketGrantingTicket", "absent") => ("diagnose.tgt_state.absent", "not found"),
+        ("ticketGrantingTicket", "unreadable") => {
+            ("diagnose.tgt_state.unreadable", "could not be read")
+        }
+        ("ticketGrantingTicket", "unavailable") => (
+            "diagnose.tgt_state.unavailable",
+            "not checked (no Kerberos library)",
+        ),
+        ("ticketGrantingTicket", "notChecked") => ("diagnose.tgt_state.not_checked", "not checked"),
+        ("serviceTicket", "found") => ("diagnose.service_ticket_state.found", "found"),
+        ("serviceTicket", "notFound") => ("diagnose.service_ticket_state.not_found", "not found"),
+        ("logonType", "interactive") => ("diagnose.logon_type.interactive", "interactive"),
+        ("logonType", "network") => ("diagnose.logon_type.network", "network"),
+        ("logonType", "batch") => ("diagnose.logon_type.batch", "batch"),
+        ("logonType", "service") => ("diagnose.logon_type.service", "service"),
+        ("logonType", "proxy") => ("diagnose.logon_type.proxy", "proxy"),
+        ("logonType", "unlock") => ("diagnose.logon_type.unlock", "unlock"),
+        ("logonType", "networkCleartext") => {
+            ("diagnose.logon_type.network_cleartext", "network cleartext")
+        }
+        ("logonType", "newCredentials") => {
+            ("diagnose.logon_type.new_credentials", "new credentials")
+        }
+        ("logonType", "remoteInteractive") => (
+            "diagnose.logon_type.remote_interactive",
+            "remote interactive",
+        ),
+        ("logonType", "cachedInteractive") => (
+            "diagnose.logon_type.cached_interactive",
+            "cached interactive",
+        ),
+        ("logonType", "cachedRemoteInteractive") => (
+            "diagnose.logon_type.cached_remote_interactive",
+            "cached remote interactive",
+        ),
+        ("logonType", "cachedUnlock") => ("diagnose.logon_type.cached_unlock", "cached unlock"),
+        _ => return None,
+    };
+    Some(LocalizedText::new(id, english, vec![]))
 }
 
 /// The time now, in seconds since the Unix epoch.
@@ -1600,11 +1660,20 @@ mod tests {
             ),
             (Some(1), None, None)
         );
-        assert!(read.limitations()[0].contains("(errno 1)"));
+        // Labeled as the report labels the operating system's errors, in
+        // the locale's words: the label is a catalog message of its own.
+        let limitation = &read.limitations()[0];
+        assert!(limitation.contains("(system error 1)"), "{limitation:?}");
+        assert_eq!(
+            limitation.render("qps-ploc").matches("[!!! ").count(),
+            2,
+            "{}",
+            limitation.render("qps-ploc")
+        );
 
+        // What did not happen, in plain words; the status is the code.
         read.failure = Some(Failure::Lsa {
             status: 0xC000_005F_u32 as i32,
-            call: "LsaCallAuthenticationPackage",
         });
         let records = read.records(CheckId::ConnectionAttempt);
         assert_eq!(records[0].source, "lsa");
@@ -1612,8 +1681,45 @@ mod tests {
             records[0].code.as_deref(),
             Some("STATUS_NO_SUCH_LOGON_SESSION")
         );
+        assert_eq!(
+            records[0].message.render("en-US"),
+            "Windows did not return the logon session's Kerberos tickets."
+        );
         assert!(read.limitations()[0].contains("(STATUS_NO_SUCH_LOGON_SESSION)"));
 
         assert!(cache(false).records(CheckId::ConnectionAttempt).is_empty());
+    }
+
+    /// Every state and logon type the credentials give has plain words for
+    /// the text report; a logon type without a name of its own has none.
+    #[test]
+    fn every_value_the_credentials_give_has_plain_words() {
+        let states = [
+            State::Valid,
+            State::Expired,
+            State::NotYetValid,
+            State::NoTicket,
+            State::NoCache,
+            State::Unreadable,
+            State::Unavailable,
+            State::NotRead,
+        ];
+        let mut values: Vec<(&str, String)> = states
+            .iter()
+            .map(|state| ("ticketGrantingTicket", state.name().to_string()))
+            .collect();
+        values.extend(
+            not_checked_fields(false)
+                .into_iter()
+                .chain(not_checked_fields(true))
+                .filter(|f| f.key == "ticketGrantingTicket")
+                .map(|f| ("ticketGrantingTicket", f.value)),
+        );
+        values.extend(["found", "notFound"].map(|v| ("serviceTicket", v.to_string())));
+        values.extend((2..=13).map(|kind| ("logonType", logon_type_name(kind))));
+        for (key, value) in &values {
+            assert!(value_words(key, value).is_some(), "{key}={value}");
+        }
+        assert_eq!(value_words("logonType", &logon_type_name(14)), None);
     }
 }

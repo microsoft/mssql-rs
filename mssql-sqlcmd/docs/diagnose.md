@@ -361,12 +361,17 @@ the LSA gives the logon session's `logonType`, `logonPackage` and
 `logonAccount` (a label) and lists its tickets as `klist` does, without a
 privilege. `ticketGrantingTicket` is `valid`, `expired`, `notYetValid` (a
 postdated ticket not validated yet, flagged invalid), `absent`, `unreadable`
-(its read's own code follows the attempt's errors in the error chain),
-`unavailable` (no Kerberos library) or `notChecked` (no time left, or macOS),
+(its read's own code follows the attempt's errors in the error chain: the
+Kerberos library's own words, a system error it passed on labeled as the
+operating system's, or, from the LSA, what Windows did not return, with its
+`NTSTATUS` as the code), `unavailable` (no Kerberos library) or `notChecked`
+(no time left, or macOS),
 with `kerberosPrincipal` (a label), `tgtEndTime` and the ticket's encryption
 types; `serviceTicket` is `found` or `notFound` for the SPN, in its realm when
 it names one, with its encryption types and key version
-(`serviceTicketKeyVersion`, off Windows). The ticket-granting ticket shown is
+(`serviceTicketKeyVersion`, off Windows). The text report says these states
+and the logon type in plain words (`not yet valid`, `new credentials`); the
+JSON report keeps the values. The ticket-granting ticket shown is
 the client's own realm's when one is cached, else another realm's; a usable
 ticket is shown before one that has ended or is flagged invalid.
 They are read for the SPN shown: sqlcmd's own driver check shows one read, the
