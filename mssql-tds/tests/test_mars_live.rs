@@ -90,11 +90,14 @@ mod mars_live_tests {
         let mut r1 = client.create_request()?;
         let mut r2 = client.create_request()?;
 
-        // Large multi-packet results (> 4 SMP frames each) exercise sliding window + delayed ACK.
-        let sql1 = "SELECT TOP (200) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'A', 500) AS pad \
+        // Each result, about 1 MB, is more than the 64 packets a session's window
+        // starts with on SQL Server 2017+ (and the 4 of other servers), so the
+        // server sends it only as the client's window updates arrive.
+        let sql1 = "SELECT TOP (1000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'A', 500) AS pad \
                     FROM sys.all_objects a CROSS JOIN sys.all_objects b";
-        let sql2 = "SELECT TOP (200) CAST(1000 + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS INT) AS n, REPLICATE(N'B', 500) AS pad \
+        let sql2 = "SELECT TOP (1000) CAST(1000 + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS INT) AS n, REPLICATE(N'B', 500) AS pad \
                     FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+        let growths_before = client.mars_window_growths().expect("MARS");
 
         assert_eq!(
             r1.execute(sql1.to_string(), ()).await?,
@@ -105,25 +108,38 @@ mod mars_live_tests {
             StatementResult::Rows
         );
 
-        for i in 1..=200 {
-            let row1 = r1.next_row().await?.expect("row1");
-            let row2 = r2.next_row().await?.expect("row2");
-            assert_eq!(
-                match &row1[0] {
-                    ColumnValues::BigInt(v) => *v,
-                    other => panic!("unexpected {other:?}"),
-                },
-                i
-            );
-            assert_eq!(expect_int(&row2), 1000 + i as i32);
-            assert_eq!(expect_str(&row1, 1).len(), 500);
-            assert_eq!(expect_str(&row2, 1).len(), 500);
-        }
-        assert!(r1.next_row().await?.is_none());
-        assert!(r2.next_row().await?.is_none());
+        let read = async {
+            for i in 1..=1000 {
+                let row1 = r1.next_row().await?.expect("row1");
+                let row2 = r2.next_row().await?.expect("row2");
+                assert_eq!(
+                    match &row1[0] {
+                        ColumnValues::BigInt(v) => *v,
+                        other => panic!("unexpected {other:?}"),
+                    },
+                    i
+                );
+                assert_eq!(expect_int(&row2), 1000 + i as i32);
+                assert_eq!(expect_str(&row1, 1).len(), 500);
+                assert_eq!(expect_str(&row2, 1).len(), 500);
+            }
+            assert!(r1.next_row().await?.is_none());
+            assert!(r2.next_row().await?.is_none());
+            Ok::<_, Error>(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), read)
+            .await
+            .expect("the window opens as the client reads")?;
+        let grew = client.mars_window_growths().expect("MARS") - growths_before;
         r1.close_query().await?;
         r2.close_query().await?;
-        assert_eq!(client.mars_cached_session_count(), 2);
+        // A session whose window grew is closed rather than cached.
+        let cached = client.mars_cached_session_count();
+        if grew == 0 {
+            assert_eq!(cached, 2);
+        } else {
+            assert!(cached < 2, "{grew} growth steps, {cached} cached");
+        }
 
         client.close_connection().await?;
         Ok(())
@@ -146,19 +162,31 @@ mod mars_live_tests {
             .await?;
         assert!(client.has_active_transaction());
 
+        // The inserting batch stalls mid-result afterwards, keeping its session,
+        // so the sibling reads on a session of its own.
         let mut r_ins = client.create_request()?;
-        r_ins
-            .execute("INSERT INTO #mars_txn_test VALUES (42)".to_string(), ())
+        let inserted = r_ins
+            .execute(
+                "INSERT INTO #mars_txn_test VALUES (42); \
+                 SELECT TOP (5000) REPLICATE(N'I', 400) AS pad \
+                 FROM sys.all_objects a CROSS JOIN sys.all_objects b"
+                    .to_string(),
+                (),
+            )
             .await?;
-        r_ins.close_query().await?;
+        if !matches!(inserted, StatementResult::Rows) {
+            assert!(r_ins.advance_to_rows().await?);
+        }
 
         let mut r_sel = client.create_request()?;
         r_sel
             .execute("SELECT id FROM #mars_txn_test".to_string(), ())
             .await?;
+        assert_eq!(client.active_mars_request_count(), 2);
         let row = r_sel.next_row().await?.unwrap();
         assert_eq!(expect_int(&row), 42);
         r_sel.close_query().await?;
+        r_ins.close_query().await?;
 
         // Open a large multi-packet pending result inside the explicit transaction, then attempt COMMIT:
         // SQL Server rejects COMMIT with error 3981 when another MARS request is still pending.
@@ -238,8 +266,9 @@ mod mars_live_tests {
     /// (spec-ambiguities.md, MS-TDS 2.2.5.3.2): a COMMIT right after the read
     /// waits for it rather than failing with 3981. Responses are sized across
     /// one default packet; how many ended with that packet still owed is
-    /// recorded. SQL Server 2025 sent none here, so this pins the COMMIT path,
-    /// not the server's counting.
+    /// recorded. SQL Server 2025 sent none here, so this only checks that such
+    /// COMMITs succeed; the wait for an owed packet is pinned against the mock
+    /// (`mock_mars_transaction_requests_wait_for_finished_responses`).
     #[tokio::test]
     async fn live_mars_commit_right_after_reads_ending_near_packet_boundaries()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -376,17 +405,26 @@ mod mars_live_tests {
         r_after.close_query().await?;
 
         // #temp table created on r1 is visible to sibling r2 on the same MARS connection.
-        r1.execute(
-            "CREATE TABLE #mars_shared_tmp (v INT); INSERT INTO #mars_shared_tmp VALUES (777)"
-                .to_string(),
-            (),
-        )
-        .await?;
-        r1.close_query().await?;
+        // r1 stalls mid-result afterwards, keeping its session, so r2 reads on a
+        // session of its own.
+        let created = r1
+            .execute(
+                "CREATE TABLE #mars_shared_tmp (v INT); INSERT INTO #mars_shared_tmp VALUES (777); \
+                 SELECT TOP (5000) REPLICATE(N'T', 400) AS pad \
+                 FROM sys.all_objects a CROSS JOIN sys.all_objects b"
+                    .to_string(),
+                (),
+            )
+            .await?;
+        if !matches!(created, StatementResult::Rows) {
+            assert!(r1.advance_to_rows().await?);
+        }
         r2.execute("SELECT v FROM #mars_shared_tmp".to_string(), ())
             .await?;
+        assert_eq!(client.active_mars_request_count(), 2);
         assert_eq!(expect_int(&r2.next_row().await?.unwrap()), 777);
         r2.close_query().await?;
+        r1.close_query().await?;
 
         // Batch-scoped T-SQL BEGIN TRAN left unclosed in a MARS batch triggers SQL Server error 3997.
         let mut r_tran = client.create_request()?;
@@ -416,7 +454,8 @@ mod mars_live_tests {
         warm2.execute("SELECT 2".to_string(), ()).await?;
         warm1.close_query().await?;
         warm2.close_query().await?;
-        assert!(client.mars_cached_session_count() >= 2);
+        let cached = client.mars_cached_session_count();
+        assert!(cached >= 2);
         client.try_prepare_reset_connection(false)?;
         let (mut r3, _) = client
             .execute_request("SELECT DB_NAME()".to_string(), ())
@@ -425,6 +464,10 @@ mod mars_live_tests {
         assert_eq!(expect_str(&row3, 0), "master");
         r3.close_query().await?;
         assert!(!client.reset_pending());
+        assert!(
+            client.mars_cached_session_count() >= cached,
+            "the reset kept the cached sessions"
+        );
 
         // Exercise TWO concurrent sessions right after RESETCONNECTION to prove pre-cached SMP
         // sessions remain usable on real SQL Server!
@@ -469,12 +512,14 @@ mod mars_live_tests {
         r2.close_query().await?;
         // The change read last, until a request admitted alone asks.
         assert_eq!(client.current_database(), "msdb");
+        assert!(!client.is_environment_known());
 
         let (mut next, _) = client
             .execute_request("SELECT DB_NAME()".to_string(), ())
             .await?;
         let server_database = expect_str(&next.next_row().await?.unwrap(), 0);
         next.close_query().await?;
+        assert!(client.is_environment_known());
         assert_eq!(server_database, "msdb");
         assert_eq!(client.current_database(), server_database);
 
@@ -614,22 +659,43 @@ mod mars_live_tests {
             client.close_connection().await?;
         }
 
-        // The USE batch ends on the server before the SET LANGUAGE batch starts,
-        // but its change is read after the other's.
+        // A change only a request admitted after it overlapped: the USE batch
+        // ends first, and the second, which changed nothing, ends last.
         let mut client = connect_mars(EncryptionSetting::On).await?;
-        let mut use_db = client.create_request()?;
-        let mut set_language = client.create_request()?;
-        use_db
+        let mut first = client.create_request()?;
+        let mut second = client.create_request()?;
+        first
+            .execute(format!("{STALLED}; USE tempdb; SELECT 1"), ())
+            .await?;
+        second.execute(STALLED.to_string(), ()).await?;
+        first.close_query().await?;
+        second.close_query().await?;
+        assert!(!client.is_environment_known());
+        let server = environment_after(&mut client).await?;
+        assert_eq!(
+            (server.0.as_str(), server.1.as_str()),
+            ("master", "us_english")
+        );
+        drop((first, second));
+        client.close_connection().await?;
+
+        // The first USE batch ends on the server before the second starts, but
+        // its change is read after the other's.
+        let mut client = connect_mars(EncryptionSetting::On).await?;
+        let mut use_tempdb = client.create_request()?;
+        let mut use_msdb = client.create_request()?;
+        use_tempdb
             .execute("SELECT 1; USE tempdb; SELECT 2".to_string(), ())
             .await?;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        set_language
-            .execute("SET LANGUAGE Deutsch; SELECT 1".to_string(), ())
+        use_msdb
+            .execute("USE msdb; SELECT 1".to_string(), ())
             .await?;
-        set_language.close_query().await?;
-        use_db.close_query().await?;
-        environment_after(&mut client).await?;
-        drop((use_db, set_language));
+        use_msdb.close_query().await?;
+        use_tempdb.close_query().await?;
+        let server = environment_after(&mut client).await?;
+        assert_eq!(server.0, "msdb", "the tempdb batch ended first");
+        drop((use_tempdb, use_msdb));
         client.close_connection().await?;
         Ok(())
     }
@@ -723,35 +789,48 @@ mod mars_live_tests {
     async fn live_mars_per_sid_cancel_preserves_sibling() -> Result<(), Box<dyn std::error::Error>>
     {
         let mut client = connect_mars(EncryptionSetting::On).await?;
+        client
+            .execute("CREATE TABLE #after_cancel (v INT)".to_string(), ())
+            .await?;
+        client.close_query().await?;
         let mut r_slow = client.create_request()?;
-        let mut r_fast = client.create_request()?;
+        let mut r_sibling = client.create_request()?;
 
+        // Both stall mid-result on SMP flow control, so at the cancel the server
+        // is still running r_slow's batch and sending r_sibling's rows.
         r_slow
             .execute(
                 "SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'Z', 400) AS pad \
+                 FROM sys.all_objects a CROSS JOIN sys.all_objects b; \
+                 INSERT INTO #after_cancel VALUES (1)"
+                    .to_string(),
+                (),
+            )
+            .await?;
+        r_sibling
+            .execute(
+                "SELECT TOP (2000) CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS INT) AS n, REPLICATE(N'Y', 400) AS pad \
                  FROM sys.all_objects a CROSS JOIN sys.all_objects b"
                     .to_string(),
                 (),
             )
             .await?;
-        r_fast
-            .execute(
-                "SELECT v FROM (VALUES (10),(20),(30)) AS t(v) ORDER BY v".to_string(),
-                (),
-            )
-            .await?;
 
         assert!(r_slow.next_row().await?.is_some());
-        assert_eq!(expect_int(&r_fast.next_row().await?.unwrap()), 10);
+        assert_eq!(expect_int(&r_sibling.next_row().await?.unwrap()), 1);
 
         r_slow.abandon_query(10).await?;
         assert!(!r_slow.has_open_batch());
 
-        assert_eq!(expect_int(&r_fast.next_row().await?.unwrap()), 20);
-        assert_eq!(expect_int(&r_fast.next_row().await?.unwrap()), 30);
-        assert!(r_fast.next_row().await?.is_none());
-        r_fast.close_query().await?;
+        for n in 2..=2000 {
+            assert_eq!(expect_int(&r_sibling.next_row().await?.unwrap()), n);
+        }
+        assert!(r_sibling.next_row().await?.is_none());
+        r_sibling.close_query().await?;
 
+        // ATTENTION stopped the batch before its INSERT; a drain would have run it.
+        let row = first_row(&mut client, "SELECT COUNT(*) FROM #after_cancel").await?;
+        assert_eq!(expect_int(&row), 0);
         assert!(!client.is_connection_dead());
         client.close_connection().await?;
         Ok(())
@@ -829,7 +908,9 @@ mod mars_live_tests {
         let mut orphan1 = None;
         let mut orphan2 = None;
 
-        // Prepared, then reused through their handles.
+        // Prepared, then reused through their handles: a statement prepared
+        // again would get a new id.
+        let mut prepared_ids = None;
         for (a, b) in [(10, 21), (5, 4)] {
             r1.execute_prepared(&mut stmt1, int("@a", a), &mut orphan1, ())
                 .await?;
@@ -839,6 +920,8 @@ mod mars_live_tests {
             assert_eq!(expect_int(&r2.next_row().await?.unwrap()), b * 2);
             r1.close_query().await?;
             r2.close_query().await?;
+            let ids = (stmt1.id(), stmt2.id());
+            assert_eq!(*prepared_ids.get_or_insert(ids), ids);
         }
 
         client.try_prepare_reset_connection(false)?;
