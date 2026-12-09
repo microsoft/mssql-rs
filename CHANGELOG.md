@@ -457,3 +457,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   debug builds panicked and release builds read the rest of the stream as one
   packet. A header-only handshake packet (Length 8) is now skipped instead of
   ending the handshake as if the server had closed the connection (#983).
+
+- `mssql-tds`: a TDS 7.x TLS handshake now completes when the network splits a
+  server packet's 8-byte header across reads. Before, the client panicked:
+  debug builds on an integer underflow, release builds on a failed assertion
+  after the partial header was overwritten.
