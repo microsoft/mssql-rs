@@ -5424,18 +5424,6 @@
       "placeholders": []
     },
     {
-      "id": "diagnose.error.localdb_version_not_installed",
-      "message": "the requested version of LocalDB is not installed",
-      "translation": "the requested version of LocalDB is not installed",
-      "placeholders": []
-    },
-    {
-      "id": "diagnose.error.localdb_version_too_low",
-      "message": "the installed version of LocalDB is lower than the one requested",
-      "translation": "the installed version of LocalDB is lower than the one requested",
-      "placeholders": []
-    },
-    {
       "id": "diagnose.error.localdb_sql_server_failed",
       "message": "SQL Server failed to start for the LocalDB instance; see the Windows Application event log",
       "translation": "SQL Server failed to start for the LocalDB instance; see the Windows Application event log",
@@ -5457,6 +5445,18 @@
       "id": "diagnose.error.localdb_wait_timeout",
       "message": "LocalDB timed out waiting for another operation; try again",
       "translation": "LocalDB timed out waiting for another operation; try again",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.localdb_auto_instance_failed",
+      "message": "the automatic LocalDB instance could not be created; see the Windows Application event log",
+      "translation": "the automatic LocalDB instance could not be created; see the Windows Application event log",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.localdb_path_too_long",
+      "message": "the path of the LocalDB instance's folder is too long; use a shorter path",
+      "translation": "the path of the LocalDB instance's folder is too long; use a shorter path",
       "placeholders": []
     }
   ]

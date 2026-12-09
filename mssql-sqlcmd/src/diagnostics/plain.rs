@@ -89,7 +89,13 @@ struct LocalDbStatus {
     english: &'static str,
 }
 
-/// The documented statuses a user can hit and act on.
+/// The statuses `LocalDBStartInstance` or `LocalDBGetInstanceInfo` document
+/// as returned (the only LocalDB calls the client library makes) that a user
+/// can act on, with the documented action when it is short. Statuses with no
+/// documented action, or that report a bug in the caller (invalid parameter,
+/// insufficient buffer), and the internal error are not mapped: they keep the
+/// generic sentence. Sources: the two function pages under
+/// <https://learn.microsoft.com/en-us/sql/relational-databases/express-localdb-instance-apis/>.
 const LOCALDB_STATUSES: [LocalDbStatus; 9] = [
     LocalDbStatus {
         code: 0x89C5_0107,
@@ -108,18 +114,6 @@ const LOCALDB_STATUSES: [LocalDbStatus; 9] = [
         name: "LOCALDB_ERROR_NOT_INSTALLED",
         id: "diagnose.error.localdb_not_installed",
         english: "LocalDB is not installed on this computer",
-    },
-    LocalDbStatus {
-        code: 0x89C5_010D,
-        name: "LOCALDB_ERROR_UNKNOWN_VERSION",
-        id: "diagnose.error.localdb_version_not_installed",
-        english: "the requested version of LocalDB is not installed",
-    },
-    LocalDbStatus {
-        code: 0x89C5_0111,
-        name: "LOCALDB_ERROR_VERSION_REQUESTED_NOT_INSTALLED",
-        id: "diagnose.error.localdb_version_too_low",
-        english: "the installed version of LocalDB is lower than the one requested",
     },
     LocalDbStatus {
         code: 0x89C5_010A,
@@ -147,6 +141,19 @@ const LOCALDB_STATUSES: [LocalDbStatus; 9] = [
         name: "LOCALDB_ERROR_WAIT_TIMEOUT",
         id: "diagnose.error.localdb_wait_timeout",
         english: "LocalDB timed out waiting for another operation; try again",
+    },
+    LocalDbStatus {
+        code: 0x89C5_0118,
+        name: "LOCALDB_ERROR_AUTO_INSTANCE_CREATE_FAILED",
+        id: "diagnose.error.localdb_auto_instance_failed",
+        english: "the automatic LocalDB instance could not be created; see the Windows \
+                  Application event log",
+    },
+    LocalDbStatus {
+        code: 0x89C5_0104,
+        name: "LOCALDB_ERROR_INSTANCE_FOLDER_PATH_TOO_LONG",
+        id: "diagnose.error.localdb_path_too_long",
+        english: "the path of the LocalDB instance's folder is too long; use a shorter path",
     },
 ];
 
@@ -690,6 +697,16 @@ mod tests {
                 "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C5010A",
                 "SQL Server failed to start for the LocalDB instance; see the Windows \
                  Application event log",
+            ),
+            (
+                "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C50118",
+                "the automatic LocalDB instance could not be created; see the Windows \
+                 Application event log",
+            ),
+            // A status the called functions do not return is not mapped.
+            (
+                "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C5010D",
+                "the LocalDB instance could not be started",
             ),
             (
                 "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C5FFFF",
