@@ -12,6 +12,10 @@ use super::*;
 #[tokio::test(start_paused = true)]
 async fn stamping_waits_for_a_transaction_request_within_its_bounds() {
     let (mut primary, mars, _peer) = mars_primary();
+    let admitted = mars.admit_request(None, true, None, None).await.unwrap();
+    let state = primary.mars_state.as_mut().unwrap();
+    state.request_interval = Some(admitted.token.interval());
+    state.primary_token = Some(admitted.token);
 
     let transaction_request = Arc::clone(&mars.txn_barrier).write_owned().await;
     let released = tokio::spawn(async move {
@@ -74,6 +78,10 @@ async fn stamping_waits_for_a_transaction_request_within_its_bounds() {
 #[tokio::test(start_paused = true)]
 async fn an_absolute_deadline_ends_the_wait_before_the_budget() {
     let (mut primary, mars, _peer) = mars_primary();
+    let admitted = mars.admit_request(None, true, None, None).await.unwrap();
+    let state = primary.mars_state.as_mut().unwrap();
+    state.request_interval = Some(admitted.token.interval());
+    state.primary_token = Some(admitted.token);
     let transaction_request = Arc::clone(&mars.txn_barrier).write_owned().await;
     let started = tokio::time::Instant::now();
     let deadline = (started + Duration::from_secs(1)).into_std();
