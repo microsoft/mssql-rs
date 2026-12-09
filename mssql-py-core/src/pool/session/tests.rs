@@ -206,6 +206,56 @@ async fn managed_identity_hit_is_token_free_and_expiry_replaces_with_the_current
 }
 
 #[tokio::test(start_paused = true)]
+async fn managed_identity_expiring_during_reset_is_replaced() {
+    let manager = manager(1);
+    let spec = managed_identity_spec();
+    let gate = Arc::new(Semaphore::new(1));
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let client = tds_client_from_tokens_gated(
+        vec![
+            done_no_more(),
+            env_change_reset_connection(),
+            done_more_with_count(0),
+            done_no_more(),
+        ],
+        gate.clone(),
+        destroyed.clone(),
+    );
+    let first = Factory::new(vec![token_connection(client, 302)]);
+    manager
+        .acquire(
+            key(),
+            &spec,
+            &first,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .return_quiescent()
+        .unwrap();
+    let current = Factory::new(vec![token_connection(
+        tds_client_from_tokens(vec![done_no_more()]),
+        3600,
+    )]);
+    let mut acquire = Box::pin(manager.acquire(
+        key(),
+        &spec,
+        &current,
+        isolation(),
+        control(CancellationToken::new()),
+    ));
+    // Passes the checkout check, then crosses the margin while the reset is gated.
+    assert!(poll(acquire.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    gate.add_permits(3);
+    let _lease = acquire.await.unwrap().unwrap();
+    assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    assert_eq!(current.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn managed_identity_expiring_during_initialization_is_not_published_or_retried() {
     let manager = manager(1);
     let spec = managed_identity_spec();
