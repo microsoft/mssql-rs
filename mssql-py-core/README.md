@@ -53,8 +53,9 @@ For SDK authors integrating the native runtime:
   use native input-hint triples. Construction validates declarations without
   iterating rows. After exclusive connection admission, synchronous producers run
   on the initiating event-loop thread with its Python context; keep them
-  short-running. Driver-owned iterator references are also released on that loop,
-  so interrupted generators can finalize there. Keep the loop running through
+  short-running. Driver-owned source and iterator references are also released on
+  that loop, even if execution fails before the first pull, so interrupted
+  generators can finalize there. Keep the loop running through
   cancellation settlement. Only one converted row is retained across network waits,
   without holding the GIL. JSON cells require `_JsonSnapshot` or SQL NULL (`None`).
   This adapter's JSON columns use NVARCHAR(MAX) metadata and UTF-16LE cells on the wire,

@@ -36,7 +36,7 @@ use crate::async_session::{
     AsyncConnectionState, CursorId, ExecuteClaim, OperationId, PreflightTask, SessionOperationGuard,
 };
 use crate::async_tracing::{in_cursor_operation_span, record_result_set_status};
-use crate::async_tvp::{RowStream, StreamingExecution};
+use crate::async_tvp::{StreamingExecution, prepare_streams};
 use crate::row_writer::PyRowWriter;
 use crate::types::ParameterHint;
 
@@ -478,12 +478,11 @@ async fn send_tvp_rows(
         let position = execution
             .streams
             .iter()
-            .position(|stream| stream.name == param_name)
+            .position(|(name, _)| *name == param_name)
             .ok_or_else(|| {
                 Error::UsageError("No Python row source for streamed TVP".to_string())
             })?;
-        let stream = RowStream::new(execution.streams.remove(position).source, &execution.locals)
-            .map_err(&mut preserve_error)?;
+        let (_, stream) = execution.streams.remove(position);
         while let Some(values) = stream.next(execution).await.map_err(&mut preserve_error)? {
             client.write_streamed_tvp_cells(&values).await?;
         }
@@ -901,11 +900,7 @@ pub(crate) fn execute<'py>(
     let mut streams = Vec::new();
     let (operation, rpc_parameters, parameter_signature) =
         bind_parameters(operation, parameters, input_sizes.as_deref(), &mut streams)?;
-    let locals = if streams.is_empty() {
-        None
-    } else {
-        Some(pyo3_async_runtimes::tokio::get_current_locals(py)?)
-    };
+    let streams = prepare_streams(py, streams)?;
     let claim = session_state
         .claim_execute(cursor_id)
         .map_err(map_claim_error)?;
@@ -940,9 +935,8 @@ pub(crate) fn execute<'py>(
     );
     query_control.register_execute(operation_id);
     let worker_control = query_control.clone();
-    request.streaming = locals.map(|locals| StreamingExecution {
+    request.streaming = (!streams.is_empty()).then(|| StreamingExecution {
         streams,
-        locals,
         control: worker_control.clone(),
     });
 

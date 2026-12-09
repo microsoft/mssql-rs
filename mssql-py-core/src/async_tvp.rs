@@ -87,9 +87,22 @@ pub(crate) struct StreamingTvp {
 }
 
 pub(crate) struct StreamingExecution {
-    pub(crate) streams: Vec<StreamingTvp>,
-    pub(crate) locals: TaskLocals,
+    pub(crate) streams: Vec<(String, RowStream)>,
     pub(crate) control: Arc<QueryControl>,
+}
+
+pub(crate) fn prepare_streams(
+    py: Python<'_>,
+    streams: Vec<StreamingTvp>,
+) -> PyResult<Vec<(String, RowStream)>> {
+    if streams.is_empty() {
+        return Ok(Vec::new());
+    }
+    let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
+    streams
+        .into_iter()
+        .map(|stream| Ok((stream.name, RowStream::new(stream.source, &locals)?)))
+        .collect()
 }
 
 #[pyclass]
@@ -441,10 +454,10 @@ mod tests {
     ) -> PyResult<Bound<'py, PyAny>> {
         let execution = StreamingExecution {
             streams: Vec::new(),
-            locals: pyo3_async_runtimes::tokio::get_current_locals(py)?,
             control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
         };
-        let stream = RowStream::new(source, &execution.locals)?;
+        let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
+        let stream = RowStream::new(source, &locals)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut count = 0;
             while let Some(row) = stream.next(&execution).await? {
@@ -544,10 +557,10 @@ asyncio.run(run())
     ) -> PyResult<Bound<'py, PyAny>> {
         let execution = StreamingExecution {
             streams: Vec::new(),
-            locals: pyo3_async_runtimes::tokio::get_current_locals(py)?,
             control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
         };
-        let stream = RowStream::new(source, &execution.locals)?;
+        let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
+        let stream = RowStream::new(source, &locals)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             stream.next(&execution).await?;
             if cancel {
@@ -639,9 +652,9 @@ asyncio.run(run())
             event_loop.call_method0("close").unwrap();
             let execution = StreamingExecution {
                 streams: Vec::new(),
-                locals: TaskLocals::new(event_loop),
                 control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
             };
+            let locals = TaskLocals::new(event_loop);
             let columns = PyTuple::new(py, [244]).unwrap();
             let source = Py::new(
                 py,
@@ -649,7 +662,7 @@ asyncio.run(run())
                     .unwrap(),
             )
             .unwrap();
-            let stream = RowStream::new(source.clone_ref(py), &execution.locals).unwrap();
+            let stream = RowStream::new(source.clone_ref(py), &locals).unwrap();
             (stream, execution, source)
         });
         let error = stream.next(&execution).await.unwrap_err();
@@ -658,6 +671,98 @@ asyncio.run(run())
         Python::attach(|py| {
             assert!(error.is_instance_of::<PyRuntimeError>(py));
             assert!(error.to_string().contains("Event loop is closed"));
+        });
+    }
+
+    #[pyfunction]
+    fn abandon_pending<'py>(
+        py: Python<'py>,
+        sources: Vec<Py<PyStreamingTableValuedParameter>>,
+        pull_first: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut execution = StreamingExecution {
+            streams: prepare_streams(
+                py,
+                sources
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, source)| StreamingTvp {
+                        name: format!("@p{index}"),
+                        source,
+                    })
+                    .collect(),
+            )?,
+            control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let result = if pull_first {
+                let (_, stream) = execution.streams.remove(0);
+                stream.next(&execution).await.map(|_| ())
+            } else {
+                Ok(())
+            };
+            drop(execution);
+            Python::attach(|_| {});
+            result
+        })
+    }
+
+    #[test]
+    fn pending_sources_finalize_on_their_loop_before_their_first_pull() {
+        crate::async_runtime::init();
+        Python::attach(|py| {
+            let globals = globals(py);
+            let module = PyModule::new(py, "_stream_test").unwrap();
+            module
+                .add_function(wrap_pyfunction!(abandon_pending, &module).unwrap())
+                .unwrap();
+            globals
+                .set_item(
+                    "abandon_pending",
+                    module.getattr("abandon_pending").unwrap(),
+                )
+                .unwrap();
+            py.run(
+                c"
+import asyncio, contextvars, threading
+context = contextvars.ContextVar('pending_context', default='wrong-context')
+async def run():
+    thread = threading.get_ident()
+    context.set('request')
+    finalized = []
+    def pending_source():
+        def rows():
+            try:
+                yield [Snapshot('[1]')]
+                raise AssertionError('pending source was consumed')
+            finally:
+                finalized.append((threading.get_ident(), context.get()))
+        source = rows()
+        next(source)
+        return TVP('dbo.T', [244], source)
+    error = KeyboardInterrupt('first producer failed')
+    class Broken:
+        def __iter__(self):
+            raise error
+    for pull_first in [False, True]:
+        finalized.clear()
+        try:
+            await abandon_pending(
+                [TVP('dbo.T', [244], Broken()), pending_source(), pending_source()],
+                pull_first,
+            )
+        except BaseException as caught:
+            assert pull_first and caught is error
+        else:
+            assert not pull_first
+        await asyncio.sleep(0)
+        assert finalized == [(thread, 'request')] * 2, (finalized, thread)
+asyncio.run(run())
+",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
         });
     }
 }
