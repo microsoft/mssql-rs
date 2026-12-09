@@ -2693,7 +2693,7 @@ mod tests {
                 .with_info_tokens(vec![InfoMessage::new(50001, 10, "note")])
         };
         let trailing = [InfoMessage::new(50002, 10, "after")];
-        // TokenType, Status, CurCmd and DoneRowCount (MS-TDS 2.2.7.5-2.2.7.7).
+        // TokenType, Status, CurCmd and DoneRowCount (MS-TDS 2.2.7.6-2.2.7.8).
         let done = |token: TokenType, status: u16, cur_cmd: u16| {
             let mut bytes = vec![token as u8];
             bytes.extend(status.to_le_bytes());
