@@ -2305,6 +2305,206 @@ async fn mock_mars_request_bulk_copy_claims_the_connection_after_a_primary_curso
     let _ = server_handle.await;
 }
 
+/// `(packet type, transaction descriptor)` of each request the connection that
+/// session recovery opened received, in order (`MS-TDS 2.2.5.3.2`).
+async fn requests_on_the_recovered_connection(
+    store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+) -> Vec<(u8, u64)> {
+    let guard = store.lock().await;
+    let recovered = guard
+        .all()
+        .keys()
+        .copied()
+        .find(|&id| guard.login_details(id).is_some_and(|d| d.recovery_login))
+        .expect("a recovery login");
+    guard
+        .smp_details(recovered)
+        .expect("smp details")
+        .tds_packets
+        .iter()
+        .filter_map(|p| p.transaction_descriptor.map(|(d, _)| (p.packet_type, d)))
+        .collect()
+}
+
+fn is_revoked<T>(result: &mssql_tds::core::TdsResult<T>) -> bool {
+    matches!(result, Err(Error::UsageError(message)) if message.contains("revoked"))
+}
+
+/// How a test ends the connection's transaction. The `*_shared` calls are
+/// py-core's `commit` and `rollback` under MARS and mssql-rs's; the primary
+/// client's are mssql-js's, mssql-odbc's and py-core's async close.
+#[derive(Debug, Clone, Copy)]
+enum TransactionEnd {
+    CommitShared,
+    RollbackShared,
+    Commit,
+    Rollback,
+}
+
+/// A request whose BEGIN recovers an idle broken connection is the request that
+/// recovered it, as one whose command does: it stays bound to the recovered
+/// connection and runs its next command in the transaction it began, while a
+/// request created before the recovery stays revoked and sends nothing. That
+/// transaction is the connection's: a request created after the recovery joins
+/// it, and the connection's COMMIT or ROLLBACK, as each binding sends it, ends
+/// it. On both BEGIN entry points.
+#[tokio::test]
+async fn mock_mars_request_begin_that_recovers_the_connection_keeps_its_request() {
+    for (if_none, end) in [
+        (true, TransactionEnd::CommitShared),
+        (false, TransactionEnd::Commit),
+        (true, TransactionEnd::RollbackShared),
+        (false, TransactionEnd::Rollback),
+    ] {
+        let row = format!("if none: {if_none}, {end:?}");
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        {
+            let mut reg = registry.lock().await;
+            reg.register("SELECT 1", int_rows_response("v", &[1]));
+            reg.set_session_recovery(true);
+        }
+        let mut ctx = mars_context(addr);
+        ctx.connect_retry_count = 1;
+        ctx.connect_retry_interval = 0;
+        let mut client = connect_client(ctx, addr).await.expect("MARS connect");
+        let mut request = client.create_request().unwrap();
+        let mut sibling = client.create_request().unwrap();
+        client.abort_mars_transport();
+        assert!(client.mars_awaits_recovery());
+
+        if if_none {
+            assert!(
+                request
+                    .begin_transaction_if_none(TransactionIsolationLevel::ReadCommitted, None, ())
+                    .await
+                    .unwrap()
+            );
+        } else {
+            request
+                .begin_transaction_with_options(TransactionIsolationLevel::ReadCommitted, None, ())
+                .await
+                .unwrap();
+        }
+        assert_eq!(client.connection_recovery_count(), 1, "{row}");
+        assert!(client.has_active_transaction(), "{row}");
+
+        let read = async |request: &mut mssql_tds::connection::tds_client::TdsRequest| {
+            request.execute("SELECT 1".to_string(), ()).await?;
+            let row = request.next_row().await?.expect("a row");
+            request.close_query().await?;
+            Ok::<_, Error>(expect_int(&row))
+        };
+        let ran = read(&mut request).await;
+        assert!(matches!(ran, Ok(1)), "{row}: {ran:?}");
+        let mut late = client.create_request().unwrap();
+        assert_eq!(
+            request.checkout_generation(),
+            late.checkout_generation(),
+            "{row}: the BEGIN bound its request to the recovered connection"
+        );
+        assert!(
+            !late
+                .begin_transaction_if_none(TransactionIsolationLevel::ReadCommitted, None, ())
+                .await
+                .unwrap(),
+            "{row}: a request created after the recovery joins the transaction"
+        );
+        assert!(matches!(read(&mut late).await, Ok(1)), "{row}");
+        let stale = sibling.execute("SELECT 1".to_string(), ()).await;
+        assert!(is_revoked(&stale), "{row}: {stale:?}");
+        match end {
+            TransactionEnd::CommitShared => client.commit_transaction_shared(None, ()).await,
+            TransactionEnd::RollbackShared => client.rollback_transaction_shared(None, ()).await,
+            TransactionEnd::Commit => client.commit_transaction(None, None).await,
+            TransactionEnd::Rollback => client.rollback_transaction(None, None).await,
+        }
+        .unwrap();
+        assert!(!client.has_active_transaction(), "{row}");
+
+        // MS-TDS 2.2.5.3.2: the BEGIN goes out in autocommit mode, so with descriptor 0.
+        let record = requests_on_the_recovered_connection(&store).await;
+        assert!(
+            matches!(
+                record.as_slice(),
+                [(0x0E, 0), (0x01, a), (0x01, b), (0x0E, c)] if *a != 0 && a == b && b == c
+            ),
+            "{row}: the BEGIN, both requests' batches and the transaction's end, under one \
+             descriptor, and nothing from the revoked request: {record:?}"
+        );
+
+        drop((request, sibling, late));
+        let _ = client.close_connection().await;
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+    }
+}
+
+/// Of two requests whose BEGINs find an idle broken connection together, only
+/// the one that recovers it is rebound. The other was created before the
+/// recovery: it is refused as revoked once the connection is recovered, even
+/// though its own check passed while the recovery ran, and sends nothing. On
+/// both BEGIN entry points.
+#[tokio::test]
+async fn mock_mars_requests_beginning_together_rebind_only_the_one_that_recovers() {
+    for if_none in [true, false] {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        {
+            let mut reg = registry.lock().await;
+            reg.register("SELECT 1", int_rows_response("v", &[1]));
+            reg.set_session_recovery(true);
+        }
+        let mut ctx = mars_context(addr);
+        ctx.connect_retry_count = 1;
+        ctx.connect_retry_interval = 0;
+        let mut client = connect_client(ctx, addr).await.expect("MARS connect");
+        let mut first = client.create_request().unwrap();
+        let mut second = client.create_request().unwrap();
+        client.abort_mars_transport();
+        assert!(client.mars_awaits_recovery());
+
+        let begin = async |request: &mut mssql_tds::connection::tds_client::TdsRequest| {
+            let isolation = TransactionIsolationLevel::ReadCommitted;
+            if if_none {
+                request.begin_transaction_if_none(isolation, None, ()).await
+            } else {
+                request
+                    .begin_transaction_with_options(isolation, None, ())
+                    .await
+                    .map(|()| true)
+            }
+        };
+        // Each BEGIN checks its generation before either yields to the recovery's I/O.
+        let (began_first, began_second) = tokio::join!(begin(&mut first), begin(&mut second));
+        assert_eq!(client.connection_recovery_count(), 1, "if none: {if_none}");
+        let (recovered, refused) = match (&began_first, &began_second) {
+            (Ok(true), other) if is_revoked(other) => (&mut first, &mut second),
+            (other, Ok(true)) if is_revoked(other) => (&mut second, &mut first),
+            _ => panic!(
+                "if none: {if_none}: one BEGIN recovers and begins, the other is revoked: \
+                 {began_first:?}, {began_second:?}"
+            ),
+        };
+        recovered.execute("SELECT 1".to_string(), ()).await.unwrap();
+        recovered.close_query().await.unwrap();
+        let stale = refused.execute("SELECT 1".to_string(), ()).await;
+        assert!(is_revoked(&stale), "if none: {if_none}: {stale:?}");
+        let record = requests_on_the_recovered_connection(&store).await;
+        assert!(
+            matches!(record.as_slice(), [(0x0E, 0), (0x01, descriptor)] if *descriptor != 0),
+            "if none: {if_none}: one BEGIN and the recovering request's batch in its \
+             transaction: {record:?}"
+        );
+
+        client.commit_transaction_shared(None, ()).await.unwrap();
+        drop((first, second));
+        let _ = client.close_connection().await;
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+    }
+}
+
 /// A command sent by each path that waits for the transaction lock.
 #[derive(Debug, Clone, Copy)]
 enum LockedCommand {

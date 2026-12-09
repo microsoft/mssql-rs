@@ -2932,8 +2932,14 @@ impl MarsConnection {
         options: ExecuteOptions<'_>,
         owner: &Weak<()>,
     ) -> impl Future<Output = TdsResult<()>> + Send + '_ {
-        let sent =
-            self.send_shared_transaction_request(transaction_params, options, owner, false, None);
+        let sent = self.send_shared_transaction_request(
+            transaction_params,
+            options,
+            owner,
+            None,
+            false,
+            None,
+        );
         async move { sent.await.result.map(|_| ()) }
     }
 
@@ -2941,6 +2947,13 @@ impl MarsConnection {
     /// under `txn_barrier`'s write lock. With `unless_active`, nothing is sent
     /// and `false` returned if a transaction is active once the lock is held, so
     /// concurrent callers begin at most one transaction between them.
+    ///
+    /// `caller_generation` binds the admission to a [`TdsRequest`]'s checkout
+    /// generation, as [`admit_request`](Self::admit_request) does: a BEGIN that
+    /// recovers the connection reports the new generation in
+    /// [`SharedTransactionOutcome::generation`] so that request alone is rebound,
+    /// and a request revoked meanwhile fails as revoked. `None` for callers
+    /// without a generation (the primary client and [`MarsHandle`]).
     ///
     /// One deadline, the earlier of the command timeout's and
     /// `operation_deadline`, bounds admission, the wait for settlements, the
@@ -2950,6 +2963,7 @@ impl MarsConnection {
         transaction_params: TransactionManagementType,
         options: ExecuteOptions<'_>,
         owner: &Weak<()>,
+        caller_generation: Option<u64>,
         unless_active: bool,
         operation_deadline: Option<std::time::Instant>,
     ) -> impl Future<Output = SharedTransactionOutcome> + Send + '_ {
@@ -2964,14 +2978,21 @@ impl MarsConnection {
         async move {
             let mut info_messages = Vec::new();
             let mut began_transaction = false;
+            let mut generation = None;
             let result = async {
                 self.check_internal_transaction(&owner)?;
                 // Admitted before locking: a reset carrier this request waits for
                 // needs the read lock to send, so holding the write lock across
                 // admission deadlocks.
                 let admitted = self
-                    .admit_request_until(None, allow_recovery, deadline, cancel.as_ref())
+                    .admit_request_until(
+                        caller_generation,
+                        allow_recovery,
+                        deadline,
+                        cancel.as_ref(),
+                    )
                     .await?;
+                generation = Some(admitted.generation);
                 // A bulk copy's claim counts only admitted requests, so a claim
                 // taken while this one waited above left it unseen. Checked again
                 // now that it is counted, one of the two refuses the other.
@@ -3037,6 +3058,7 @@ impl MarsConnection {
                 result,
                 info_messages,
                 began_transaction,
+                generation,
             }
         }
     }
@@ -3051,6 +3073,10 @@ pub(crate) struct SharedTransactionOutcome {
     /// The request began a transaction, even if it then failed: a BEGIN whose
     /// transaction ENVCHANGE arrived before its timeout did.
     pub(crate) began_transaction: bool,
+    /// The connection generation the request was admitted at, `None` if it was
+    /// not admitted: a BEGIN that recovered the connection was admitted at the
+    /// new one.
+    pub(crate) generation: Option<u64>,
 }
 
 /// Retires the connection when a transaction manager request is dropped after it
@@ -4202,10 +4228,16 @@ impl TdsRequest {
             ),
             options,
             &Weak::new(),
+            Some(self.checkout_generation),
             unless_active,
             None,
         ))
         .await;
+        // A BEGIN that recovered the connection rebinds this request, as a
+        // command's admission does; requests created before it stay revoked.
+        if let Some(generation) = outcome.generation {
+            self.checkout_generation = generation;
+        }
         self.record_info_messages(outcome.info_messages);
         outcome.result
     }
