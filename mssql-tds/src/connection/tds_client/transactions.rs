@@ -446,6 +446,11 @@ impl TdsClient {
             ));
         }
         self.begin_command();
+        // A MARS primary holds a session only while a command runs, so this one
+        // is admitted like any other; without recovery, as without MARS.
+        if self.mars.is_some() {
+            self.check_connection(None, None, false, None).await?;
+        }
         let mars_txn_guard = self.stamp_mars_transaction(&mut None, None).await?;
         let transaction = TransactionManagementRequest::new(
             TransactionManagementType::GetDtcAddress,
@@ -462,6 +467,7 @@ impl TdsClient {
         if metadata.is_none() {
             self.execution_context.set_has_open_batch(false);
             self.current_metadata = None;
+            self.release_mars_primary_session_if_clean();
         } else {
             self.current_metadata = metadata;
             self.execution_context.set_has_open_batch(true);

@@ -1714,6 +1714,10 @@ impl TdsClient {
         let Some(mars) = self.mars.as_ref() else {
             return Ok(None);
         };
+        debug_assert!(
+            !self.mars_primary_idle(),
+            "a MARS primary command must be admitted before it sends"
+        );
         mars.check_internal_transaction(self.internal_txn_owner())?;
         let started_and_budget = send_timeout.and_then(NonZeroU32::new).map(|seconds| {
             let started = tokio::time::Instant::now();
@@ -2194,6 +2198,14 @@ impl TdsClient {
         self.mars_state
             .as_ref()
             .is_some_and(|s| !s.is_child_session && s.primary_token.is_some())
+    }
+
+    /// Whether this is a MARS primary between commands: its transport is a
+    /// parked placeholder, and a command must be admitted to get a session.
+    fn mars_primary_idle(&self) -> bool {
+        self.mars_state
+            .as_ref()
+            .is_some_and(|s| !s.is_child_session && s.primary_token.is_none())
     }
 
     /// Holds the primary's session and admission until the returned guard drops

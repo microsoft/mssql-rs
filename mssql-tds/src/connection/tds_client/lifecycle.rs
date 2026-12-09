@@ -237,6 +237,10 @@ impl TdsClient {
     /// Draining is required before reuse because ATTENTION is asynchronous; a
     /// later command would otherwise consume bytes from the cancelled response.
     ///
+    /// A MARS primary between commands holds no session and has no request to
+    /// cancel, so it sends nothing and returns `Ok(true)`, as an idle connection's
+    /// server acknowledges one.
+    ///
     /// # Arguments
     ///
     /// * `timeout` - Maximum time for sending ATTENTION and draining through its
@@ -250,6 +254,10 @@ impl TdsClient {
     #[instrument(skip(self), level = "info")]
     pub async fn send_attention_with_timeout(&mut self, timeout: Duration) -> TdsResult<bool> {
         self.interrupted_read_settled = false;
+        if self.mars_primary_idle() && !self.is_connection_dead() {
+            self.normalize_after_attention();
+            return Ok(true);
+        }
         let parser_context = match self.current_metadata.as_ref() {
             Some(metadata) => ParserContext::ColumnMetadata(Arc::clone(metadata), None),
             None => ParserContext::ColumnEncryption(

@@ -421,6 +421,302 @@ async fn mock_mars_primary_releases_its_session_where_the_response_ends() {
     let _ = server_handle.await;
 }
 
+/// Reads every remaining result of the client's command.
+async fn drain_results(client: &mut TdsClient) -> mssql_tds::core::TdsResult<()> {
+    loop {
+        while client.next_row().await?.is_some() {}
+        if !client.advance_to_rows().await? {
+            return Ok(());
+        }
+    }
+}
+
+/// Request messages of `packet_type` the mock received: packets carrying EOM
+/// (`MS-TDS 2.2.3.1.2`).
+async fn request_count(
+    store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+    packet_type: u8,
+) -> usize {
+    first_smp_details(store)
+        .await
+        .tds_packets
+        .iter()
+        .filter(|p| p.packet_type == packet_type && p.status & 0x01 != 0)
+        .count()
+}
+
+/// The ways a command leaves a `TdsClient`, each driven as a caller would.
+#[derive(Debug, Clone, Copy)]
+enum SendEntryPoint {
+    Execute,
+    InitializeSession,
+    SpExecuteSql,
+    StreamedSpExecuteSql,
+    StoredProcedure,
+    Prepared,
+    StreamedPrepared,
+    PreparedBatch,
+    DtcAddress,
+    Transaction,
+    Savepoint,
+    Attention,
+    TestUtilPrepared,
+    TestUtilPreparedBatch,
+}
+
+impl SendEntryPoint {
+    const ALL: [Self; 14] = [
+        Self::Execute,
+        Self::InitializeSession,
+        Self::SpExecuteSql,
+        Self::StreamedSpExecuteSql,
+        Self::StoredProcedure,
+        Self::Prepared,
+        Self::StreamedPrepared,
+        Self::PreparedBatch,
+        Self::DtcAddress,
+        Self::Transaction,
+        Self::Savepoint,
+        Self::Attention,
+        Self::TestUtilPrepared,
+        Self::TestUtilPreparedBatch,
+    ];
+
+    /// The packet type of the requests one call sends, how many it sends, and
+    /// whether its command gives its session back where its response ends.
+    /// `sp_unprepare`'s response is drained, and its session given back by the
+    /// next command or idle check.
+    fn expected(self) -> (u8, usize, bool) {
+        match self {
+            Self::Execute | Self::InitializeSession => (0x01, 1, true),
+            Self::SpExecuteSql | Self::StreamedSpExecuteSql | Self::StoredProcedure => {
+                (0x03, 1, true)
+            }
+            Self::StreamedPrepared => (0x03, 2, false),
+            Self::Prepared
+            | Self::PreparedBatch
+            | Self::TestUtilPrepared
+            | Self::TestUtilPreparedBatch => (0x03, 3, false),
+            Self::DtcAddress => (0x0E, 1, true),
+            Self::Transaction => (0x0E, 2, true),
+            Self::Savepoint => (0x0E, 3, true),
+            Self::Attention => (0x06, 0, true),
+        }
+    }
+
+    async fn call(self, client: &mut TdsClient) -> mssql_tds::core::TdsResult<()> {
+        use mssql_tds::connection::tds_client::{PreparedStatement, StreamedParamStatus};
+        use mssql_tds::message::parameters::rpc_parameters::{
+            RpcParameter, StatusFlags, StreamedSqlType,
+        };
+        let streamed = || {
+            RpcParameter::data_at_exec(
+                Some("@v".to_string()),
+                StatusFlags::NONE,
+                StreamedSqlType::NVarcharMax,
+            )
+        };
+        let mut statement = PreparedStatement::new("SELECT 1");
+        let mut orphaned = None;
+        match self {
+            Self::Execute => {
+                client.execute("SELECT 1".to_string(), ()).await?;
+                drain_results(client).await?;
+            }
+            Self::InitializeSession => {
+                client
+                    .initialize_session(TransactionIsolationLevel::ReadCommitted, ())
+                    .await?;
+            }
+            Self::SpExecuteSql => {
+                client
+                    .execute_sp_executesql("SELECT 1".to_string(), Vec::new(), ())
+                    .await?;
+                drain_results(client).await?;
+            }
+            Self::StreamedSpExecuteSql => {
+                let status = client
+                    .begin_sp_executesql(
+                        "SELECT 1 WHERE @v IS NOT NULL".to_string(),
+                        vec![streamed()],
+                        (),
+                    )
+                    .await?;
+                assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+                client.write_streamed_chunk(&[0x41, 0x00]).await?;
+                let status = client.end_streamed_param().await?;
+                assert!(matches!(status, StreamedParamStatus::Complete(_)));
+                drain_results(client).await?;
+            }
+            Self::StoredProcedure => {
+                client
+                    .execute_stored_procedure("dbo.p".to_string(), None, None, ())
+                    .await?;
+                drain_results(client).await?;
+            }
+            Self::Prepared => {
+                for _ in 0..2 {
+                    client
+                        .execute_prepared(&mut statement, Vec::new(), &mut orphaned, ())
+                        .await?;
+                    drain_results(client).await?;
+                }
+                client.unprepare(statement.take_id().unwrap(), ()).await?;
+            }
+            Self::StreamedPrepared => {
+                let mut statement = PreparedStatement::new("SELECT 1 WHERE @v IS NOT NULL");
+                let status = client
+                    .begin_execute_prepared(&mut statement, vec![streamed()], &mut orphaned, ())
+                    .await?;
+                assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+                client.write_streamed_chunk(&[0x41, 0x00]).await?;
+                let status = client
+                    .end_execute_prepared_param(&mut statement, &mut orphaned)
+                    .await?;
+                assert!(matches!(status, StreamedParamStatus::Complete(_)));
+                drain_results(client).await?;
+                client.unprepare(statement.take_id().unwrap(), ()).await?;
+            }
+            Self::PreparedBatch => {
+                client
+                    .execute_prepared(&mut statement, Vec::new(), &mut orphaned, ())
+                    .await?;
+                drain_results(client).await?;
+                client
+                    .execute_prepared_batch(
+                        &mut statement,
+                        vec![Ok((0, Vec::new()))],
+                        &mut orphaned,
+                        (),
+                    )
+                    .await?;
+                client.unprepare(statement.take_id().unwrap(), ()).await?;
+            }
+            Self::DtcAddress => {
+                client.get_dtc_address().await?;
+                drain_results(client).await?;
+            }
+            Self::Transaction => {
+                client
+                    .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+                    .await?;
+                client.commit_transaction(None, None).await?;
+            }
+            Self::Savepoint => {
+                assert!(
+                    client
+                        .begin_transaction_if_none(
+                            TransactionIsolationLevel::ReadCommitted,
+                            None,
+                            ()
+                        )
+                        .await?
+                );
+                client.save_transaction("sp".to_string()).await?;
+                client.rollback_transaction(None, None).await?;
+            }
+            Self::Attention => {
+                assert!(
+                    client
+                        .send_attention_with_timeout(Duration::from_secs(2))
+                        .await?
+                );
+            }
+            Self::TestUtilPrepared => {
+                let (id, _) = client
+                    .execute_sp_prepexec_for_test(
+                        "SELECT 1".to_string(),
+                        Vec::new(),
+                        &mut orphaned,
+                        (),
+                    )
+                    .await?;
+                drain_results(client).await?;
+                client
+                    .execute_sp_execute_for_test(id, None, None, ())
+                    .await?;
+                drain_results(client).await?;
+                client.execute_sp_unprepare_for_test(id, ()).await?;
+            }
+            Self::TestUtilPreparedBatch => {
+                let (id, _) = client
+                    .execute_sp_prepexec_for_test(
+                        "SELECT 1".to_string(),
+                        Vec::new(),
+                        &mut orphaned,
+                        (),
+                    )
+                    .await?;
+                drain_results(client).await?;
+                client
+                    .execute_sp_execute_batch_for_test(id, vec![Ok((0, Vec::new()))])
+                    .await?;
+                client.execute_sp_unprepare_for_test(id, ()).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A MARS primary holds a session only while a command runs, so every command
+/// must be admitted before it sends, whichever entry point sends it: before
+/// the connection's first command and after a command gave its session back,
+/// each reaches the server and the connection stays usable and alive. The
+/// oracle is the mock's record of the requests it received.
+#[tokio::test]
+async fn mock_mars_idle_primary_admits_every_send_entry_point() {
+    let mut failures = Vec::new();
+    for entry_point in SendEntryPoint::ALL {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        registry
+            .lock()
+            .await
+            .register("SELECT 1", int_rows_response("v", &[1]));
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        let (packet_type, per_call, releases) = entry_point.expected();
+        for when in ["first", "after a released session"] {
+            if when != "first" {
+                let used = async {
+                    client.execute("SELECT 1".to_string(), ()).await?;
+                    drain_results(&mut client).await
+                }
+                .await;
+                if let Err(error) = used {
+                    failures.push(format!("{entry_point:?}: the next command failed: {error}"));
+                    break;
+                }
+            }
+            let before = request_count(&store, packet_type).await;
+            let outcome = entry_point.call(&mut client).await;
+            let sent = request_count(&store, packet_type).await - before;
+            let released = !releases || client.active_mars_request_count() == 0;
+            let dead = client.is_connection_dead();
+            let idle = client.wait_for_mars_idle(Some(5), None).await;
+            let seen = (
+                outcome.map_err(|e| e.to_string()),
+                sent,
+                released,
+                dead,
+                idle.map_err(|e| e.to_string()),
+                client.active_mars_request_count(),
+            );
+            if seen != (Ok(()), per_call, true, false, Ok(()), 0) {
+                failures.push(format!(
+                    "{entry_point:?} {when}: (outcome, requests, released, dead, idle wait, \
+                     active) = {seen:?}"
+                ));
+            }
+        }
+        let _ = client.close_connection().await;
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// A request's results belong to the request, not to the session it borrowed:
 /// once its response ends and the session goes back to the cache, it still
 /// reports that response's messages and counts, until its next command.

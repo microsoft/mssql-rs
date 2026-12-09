@@ -963,7 +963,8 @@ impl TdsClient {
         statement_id: StatementId,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        self.execute_sp_unprepare(statement_id, false, options)
+        let (options, command_started) = self.admit_mars_rpc_for_test(options.into()).await?;
+        self.execute_sp_unprepare(statement_id, command_started, options)
             .await
     }
 
@@ -976,9 +977,17 @@ impl TdsClient {
         orphan: &mut Option<StatementId>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<(StatementId, StatementResult)> {
+        let (options, command_started) = self.admit_mars_rpc_for_test(options.into()).await?;
         let mut issued_id = None;
         let result = self
-            .execute_sp_prepexec(sql, named_params, &mut issued_id, orphan, false, options)
+            .execute_sp_prepexec(
+                sql,
+                named_params,
+                &mut issued_id,
+                orphan,
+                command_started,
+                options,
+            )
             .await?;
         Ok((
             issued_id.expect("a successful sp_prepexec always reports its id"),
@@ -995,14 +1004,39 @@ impl TdsClient {
         named_parameters: Option<Vec<RpcParameter>>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
+        let (options, command_started) = self.admit_mars_rpc_for_test(options.into()).await?;
         self.execute_sp_execute(
             statement_id,
             positional_parameters,
             named_parameters,
             ValueBinding::ByName,
-            false,
+            command_started,
             options,
         )
         .await
+    }
+
+    /// Opens and admits the command of a test-util helper that drives an
+    /// internal RPC directly, on a MARS primary, which holds no session between
+    /// commands; `true` when it did. Like those RPCs, it never recovers.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) async fn admit_mars_rpc_for_test<'a>(
+        &mut self,
+        mut options: ExecuteOptions<'a>,
+    ) -> TdsResult<(ExecuteOptions<'a>, bool)> {
+        if self.mars.is_none() {
+            return Ok((options, false));
+        }
+        if self.command_is_busy() {
+            return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
+        }
+        self.begin_command();
+        let elapsed = self
+            .check_connection(options.timeout, options.cancel, false, None)
+            .await?;
+        options.timeout = Self::deduct_timeout(options.timeout, elapsed)
+            .into_timeout()?
+            .seconds();
+        Ok((options, true))
     }
 }

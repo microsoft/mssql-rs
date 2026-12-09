@@ -128,8 +128,13 @@ impl TdsClient {
     where
         I: IntoIterator<Item = TdsResult<(usize, Vec<RpcParameter>)>>,
     {
-        self.begin_command();
-        self.execute_sp_execute_batch(statement_id, rows, ExecuteOptions::default(), false)
+        let (options, command_started) = self
+            .admit_mars_rpc_for_test(ExecuteOptions::default())
+            .await?;
+        if !command_started {
+            self.begin_command();
+        }
+        self.execute_sp_execute_batch(statement_id, rows, options, false)
             .await
     }
 
