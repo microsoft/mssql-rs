@@ -2038,6 +2038,67 @@ mod tests {
         }
     }
 
+    /// Waits for the driver task to end. Only the task holds the stream strongly,
+    /// and it publishes how it ended before it lets the stream go.
+    async fn driver_ended(mux: &SmpMultiplexer) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mux.read_cell().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the driver task ends");
+    }
+
+    /// A failure hook registered after the driver published the failure still runs,
+    /// once, and its probe still answers whether a session retired the connection:
+    /// the driver task can fail before its caller registers the hook.
+    #[tokio::test]
+    async fn a_failure_hook_registered_after_the_failure_runs_once() {
+        for retired in [false, true] {
+            let (client_io, server_io) = tokio::io::duplex(1024);
+            let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+            let session = mux.open_session().unwrap();
+            // The peer's end of stream, or a retirement, ends the driver task.
+            let _peer = if retired {
+                session.retire_connection();
+                Some(server_io)
+            } else {
+                drop(server_io);
+                None
+            };
+            driver_ended(&mux).await;
+            assert!(mux.is_dead());
+
+            let probes = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = Arc::clone(&probes);
+            mux.set_on_physical_failure(move |retired| seen.lock().unwrap().push(retired()));
+            assert_eq!(*probes.lock().unwrap(), [retired], "retired: {retired}");
+            mux.abort();
+            assert_eq!(probes.lock().unwrap().len(), 1, "retired: {retired}");
+        }
+    }
+
+    /// The failure hook runs exactly once however its registration races the
+    /// driver task's first poll: registered right after `start`, as
+    /// `MarsConnection` registers it, on a runtime whose other workers can run the
+    /// task first and find the end of stream.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failure_hook_registered_right_after_start_never_misses_an_immediate_eof() {
+        for iteration in 0..1000 {
+            let (client_io, server_io) = tokio::io::duplex(1024);
+            drop(server_io);
+            let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+            let fired = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&fired);
+            mux.set_on_physical_failure(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            });
+            driver_ended(&mux).await;
+            assert_eq!(fired.load(Ordering::SeqCst), 1, "iteration {iteration}");
+        }
+    }
+
     /// Custom Stream simulating Windows `SchannelTlsStream`: returns partial writes
     /// and `Poll::Pending` mid-frame, and PANICS/FAILS if `poll_flush` is ever called
     /// between a pending `poll_write` and its completion retry.

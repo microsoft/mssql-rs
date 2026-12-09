@@ -631,7 +631,9 @@ impl SmpMultiplexer {
 
     /// Registers a one-shot callback fired atomically on the first physical
     /// transport failure (before waking sessions), with a probe answering whether
-    /// a session retired the connection (see [`PhysicalFailureHook`]).
+    /// a session retired the connection (see [`PhysicalFailureHook`]). A callback
+    /// registered after the failure was published runs at once, on the caller's
+    /// thread: the driver task can fail before its caller registers.
     pub(crate) fn set_on_physical_failure(
         &self,
         hook: impl Fn(&dyn Fn() -> bool) + Send + Sync + 'static,
@@ -641,7 +643,14 @@ impl SmpMultiplexer {
             .on_physical_failure
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *slot = Some(Box::new(hook));
+        // `mark_dead` publishes `dead` before it takes the hook under this lock, so
+        // the hook runs exactly once: there, or here.
+        if !self.shared.dead.load(Ordering::Acquire) {
+            *slot = Some(Box::new(hook));
+            return;
+        }
+        drop(slot);
+        hook(&|| self.shared.retire_requested());
     }
 
     pub(crate) fn runtime_handle(&self) -> &tokio::runtime::Handle {
