@@ -186,7 +186,10 @@ pub struct SmpMockConfig {
     /// it receives on that SID, sending the withheld ACKs and acknowledging
     /// normally afterwards.
     pub stall_ack_release_after: Option<std::time::Duration>,
-    /// Optional SID on which server sends `FIN` immediately after sending its response.
+    /// Optional SID on which the server closes the session with `FIN`
+    /// (MC-SMP 3.1.4.4) after a response, once the session owes nothing else: a
+    /// held last packet, or an ATTENTION's acknowledgment still in flight, goes
+    /// out first.
     pub server_fin_after_response_on_sid: Option<u16>,
     /// Ends every response with a payload-free end-of-message packet, the final
     /// DONE arriving in a packet without EOM, as a server whose last token fills
@@ -427,6 +430,11 @@ impl ServerSmpSession {
     }
 
     fn enqueue_tds_response(&mut self, response: BytesMut, config: &SmpMockConfig) {
+        debug_assert!(
+            !self.fin_sent,
+            "output queued on SID {} after its FIN",
+            self.sid
+        );
         debug_assert_packets_fit(&response);
         if config.emit_zero_byte_data_before_response {
             self.pending_sends.push_back(Bytes::new());
@@ -942,12 +950,11 @@ async fn flush_all_outbound<W: AsyncWrite + Unpin>(
             );
             write_smp_frame(writer, hdr, &payload).await?;
         }
-        // A held last packet goes out before the FIN (MC-SMP 3.1.5.1.1: no DATA
-        // follows a FIN).
-        if session.pending_sends.is_empty()
-            && session.held_eom.is_none()
-            && session.pending_server_fin
-        {
+        // Whatever the session still owes goes out before its FIN, a held last
+        // packet or an ATTENTION's acknowledgment still in flight included: a
+        // peer receiving DATA, or a second FIN, after a FIN SHOULD close the
+        // connection (MC-SMP 3.1.5.1.1, 3.1.5.1.3).
+        if session.pending_server_fin && !session.request_pending() {
             session.pending_server_fin = false;
             session.fin_sent = true;
             // A FIN's WNDW grants credit like any packet's (MC-SMP 2.2.1), so it is
@@ -3098,6 +3105,179 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// A frame the mock sends: a DATA frame's SEQNUM, TDS status and first
+    /// token, or a FIN's SEQNUM.
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        Data(u32, u8, Option<u8>),
+        Fin(u32),
+    }
+
+    /// Every DATA and FIN frame the mock sends on SID 0 until it is quiet for
+    /// `quiet` or closes.
+    async fn sent_on_sid_0<R: AsyncRead + Unpin>(r: &mut R, quiet: Duration) -> Vec<Sent> {
+        let mut sent = Vec::new();
+        while let Ok(Some((hdr, body))) = tokio::time::timeout(quiet, try_read_frame(r)).await {
+            match hdr.flags {
+                SmpFlags::Data if hdr.sid == 0 => sent.push(Sent::Data(
+                    hdr.seqnum,
+                    body[1],
+                    body.get(PACKET_HEADER_SIZE).copied(),
+                )),
+                SmpFlags::Fin if hdr.sid == 0 => sent.push(Sent::Fin(hdr.seqnum)),
+                _ => {}
+            }
+        }
+        sent
+    }
+
+    /// The mock's own send order when it closes a session (MC-SMP 3.1.4.4):
+    /// whatever the session still owes, an ATTENTION's acknowledgment
+    /// included, goes out before one FIN, and nothing follows it, since a peer
+    /// that receives DATA or a second FIN after a FIN SHOULD close the
+    /// connection (MC-SMP 3.1.5.1.1, 3.1.5.1.3). Each FIN trigger meets each
+    /// way the response can be held and each kind of acknowledgment.
+    #[tokio::test]
+    async fn a_server_fin_follows_everything_its_session_owes() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Trigger {
+            Config,
+            Registry,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Hold {
+            Nothing,
+            /// `empty_eom_delay` holds the response's last packet.
+            HeldEom,
+            /// The client opens its window only after the request.
+            ClosedWindow,
+            /// The response is still being produced when the ATTENTION arrives.
+            InFlight,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Ack {
+            NoAttention,
+            Immediate,
+            Delayed,
+        }
+        const COLMETADATA: Option<u8> = Some(0x81);
+        const DONE: Option<u8> = Some(0xFD);
+        const EOM: u8 = 0x01;
+        const MORE: u8 = 0x00;
+        let expected = |trigger: Trigger, hold: Hold, ack: Ack| {
+            use Sent::{Data, Fin};
+            match (hold, ack) {
+                (Hold::HeldEom, Ack::NoAttention) => {
+                    vec![Data(1, MORE, COLMETADATA), Data(2, EOM, None), Fin(2)]
+                }
+                // The acknowledgment continues the response's message, which
+                // its own held EOM ends: a client reads through to DONE_ATTN
+                // (MS-TDS 4.19.2).
+                (Hold::HeldEom, Ack::Immediate) => vec![
+                    Data(1, MORE, COLMETADATA),
+                    Data(2, MORE, DONE),
+                    Data(3, EOM, None),
+                    Fin(3),
+                ],
+                (Hold::HeldEom, Ack::Delayed) => vec![
+                    Data(1, MORE, COLMETADATA),
+                    Data(2, EOM, None),
+                    Data(3, MORE, DONE),
+                    Data(4, EOM, None),
+                    Fin(4),
+                ],
+                (_, Ack::NoAttention) => vec![Data(1, EOM, COLMETADATA), Fin(1)],
+                // The ATTENTION ends the query before its response, so the
+                // registry's FIN, which follows that response, never comes.
+                (Hold::InFlight, _) if trigger == Trigger::Registry => vec![Data(1, EOM, DONE)],
+                (Hold::InFlight, _) => vec![Data(1, EOM, DONE), Fin(1)],
+                _ => vec![Data(1, EOM, COLMETADATA), Data(2, EOM, DONE), Fin(2)],
+            }
+        };
+
+        let batch = build_sql_batch_packet("SELECT 1").to_vec();
+        let attention = tds_packet(0x06, 0x01, &[]);
+        let mut rows = Vec::new();
+        for trigger in [Trigger::Config, Trigger::Registry] {
+            for hold in [
+                Hold::Nothing,
+                Hold::HeldEom,
+                Hold::ClosedWindow,
+                Hold::InFlight,
+            ] {
+                for ack in [Ack::NoAttention, Ack::Immediate, Ack::Delayed] {
+                    let request = match ack {
+                        Ack::NoAttention => batch.clone(),
+                        Ack::Immediate | Ack::Delayed => [&batch[..], &attention[..]].concat(),
+                    };
+                    rows.push(tokio::spawn(async move {
+                        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+                        {
+                            let mut registry = registry.lock().await;
+                            if hold == Hold::InFlight {
+                                registry.register(
+                                    "SELECT 1",
+                                    QueryResponse::select_one()
+                                        .with_delay(Duration::from_millis(200)),
+                                );
+                            }
+                            if ack == Ack::Delayed {
+                                registry.register(
+                                    ATTENTION_DELAY_KEY,
+                                    QueryResponse::select_one()
+                                        .with_delay(Duration::from_millis(300)),
+                                );
+                            }
+                            if trigger == Trigger::Registry {
+                                registry.fin_session_after("SELECT 1");
+                            }
+                        }
+                        let config = SmpMockConfig {
+                            server_fin_after_response_on_sid: (trigger == Trigger::Config)
+                                .then_some(0),
+                            empty_eom_after_response: hold == Hold::HeldEom,
+                            empty_eom_delay: (hold == Hold::HeldEom)
+                                .then_some(Duration::from_millis(100)),
+                            ..Default::default()
+                        };
+                        let (mut client_io, server_task) = spawn_mock_with(config, registry);
+                        let window = if hold == Hold::ClosedWindow { 0 } else { 4 };
+                        write_frame(&mut client_io, SmpHeader::syn(0, window), &[]).await;
+                        let hdr = SmpHeader::data(0, request.len(), 1, window);
+                        write_frame(&mut client_io, hdr, &request).await;
+                        if hold == Hold::ClosedWindow {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            write_frame(&mut client_io, SmpHeader::ack(0, 1, 4), &[]).await;
+                        }
+                        let sent = sent_on_sid_0(&mut client_io, Duration::from_millis(600)).await;
+                        drop(client_io);
+                        let (result, details) = server_task.await.unwrap();
+                        result.unwrap();
+                        assert_eq!(details.protocol_violations, Vec::<String>::new());
+                        ((trigger, hold, ack), sent)
+                    }));
+                }
+            }
+        }
+        let total = rows.len();
+        let mut wrong = Vec::new();
+        for row in rows {
+            let ((trigger, hold, ack), sent) = row.await.unwrap();
+            let want = expected(trigger, hold, ack);
+            if sent != want {
+                wrong.push(format!(
+                    "{trigger:?}, {hold:?}, {ack:?}: sent {sent:?}, expected {want:?}"
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {total} rows differ:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
     }
 
     /// LOGINACK's TDS version values (MS-TDS 2.2.7.14, product behavior note

@@ -534,7 +534,9 @@ impl QueryRegistry {
     }
 
     /// Under MARS, closes the session that ran `query` with a server `FIN`
-    /// (`MC-SMP 3.1.5.1.3`) once its response is sent. Applies to SQL batches.
+    /// (`MC-SMP 3.1.4.4`) once its response, and an ATTENTION's acknowledgment
+    /// the session still owes, are sent. A query an ATTENTION cancels gets no
+    /// `FIN`. Applies to SQL batches.
     pub fn fin_session_after(&mut self, query: impl Into<String>) {
         self.fin_queries.insert(query.into().to_uppercase());
     }

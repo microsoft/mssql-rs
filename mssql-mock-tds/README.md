@@ -265,7 +265,9 @@ set's metadata. `set_data_classification_ack` (`DataClassificationAck`) controls
 how Login7's Data Classification request is acknowledged; with
 `set_session_recovery` and `close_connection_after`, tests can drive session
 recovery. Under MARS, `fin_session_after` closes the session that answered a
-SQL batch with a server `FIN` once its response is sent. A request sent before
+SQL batch with a server `FIN` once its response, and an ATTENTION's
+acknowledgment the session still owes, are sent; a batch an ATTENTION cancels
+gets no `FIN`. A request sent before
 the response to the previous one ended waits for that response, as MS-TDS
 3.3.5.9 asks of a server; under MARS it is also recorded in
 `SmpConnectionDetails::protocol_violations`. Under MARS from TDS 7.3 on, a
