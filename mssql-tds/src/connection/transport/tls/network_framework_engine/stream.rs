@@ -795,6 +795,10 @@ impl Stream for NwStream {
 
     fn tls_handshake_completed(&mut self) {}
 
+    fn is_tls(&self) -> bool {
+        true
+    }
+
     // A read keeps a receive outstanding even while the stream is idle, so a
     // server hanging up shows up here without anyone reading.
     fn is_connection_dead(&self) -> bool {

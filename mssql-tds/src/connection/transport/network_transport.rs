@@ -1115,6 +1115,15 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         None
     }
+
+    /// Whether this stream is TLS-encrypted, which makes every write its own
+    /// record (or records) on the wire. SQL Server parses each TLS record as
+    /// whole `[MC-SMP]` frames of at most one packet in total, so the SMP driver
+    /// never merges frames into one write on such a stream; see
+    /// `docs/protocols/spec-ambiguities.md` (MC-SMP 2.1).
+    fn is_tls(&self) -> bool {
+        false
+    }
 }
 
 impl Stream for TcpStream {
@@ -1164,6 +1173,10 @@ impl Stream for Box<dyn Stream> {
 
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         (**self).channel_binding_token()
+    }
+
+    fn is_tls(&self) -> bool {
+        (**self).is_tls()
     }
 }
 
@@ -1268,6 +1281,10 @@ impl Stream for SharedStream {
     /// Exposes the physical stream's TLS channel binding for authentication.
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         self.lock().channel_binding_token()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.lock().is_tls()
     }
 }
 
