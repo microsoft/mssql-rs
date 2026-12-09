@@ -170,7 +170,9 @@ what diagnose does not do for it, and does not try to evaluate it (work item
 passes the request fields below: that integration is separate and pending.
 
 - `authentication` `MSSQL_SQLCMD_AUTH_OTHER` with `authentication_name`
-  (required, not empty) is the method's name; the name of a method the library
+  (required: not empty, not only whitespace; surrounding whitespace is
+  trimmed and the name is reported trimmed) is the method's name; the name of
+  a method the library
   evaluates (`SqlPassword`, `ActiveDirectoryPassword`,
   `ActiveDirectoryIntegrated`, in any case) is invalid with it
   (`MSSQL_SQLCMD_INVALID_ARGUMENT`): the caller passes those as their own

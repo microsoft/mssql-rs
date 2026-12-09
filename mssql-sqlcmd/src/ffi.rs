@@ -850,9 +850,11 @@ pub const MSSQL_SQLCMD_AUTH_ENTRA_INTEGRATED: i32 = 4;
 /// A login method from outside the ones above, which today only a data source
 /// can give (`-D`, Linux and macOS: its `Authentication` keyword, e.g.
 /// `ActiveDirectoryMsi`). `authentication_name` is required (not null, not
-/// empty) and names the method; `authentication_source` and its name say where
-/// it came from. The name of a method the library evaluates (`SqlPassword`,
-/// `ActiveDirectoryPassword`, `ActiveDirectoryIntegrated`, in any case) is
+/// empty, not only whitespace) and names the method; surrounding whitespace is
+/// trimmed (the name is reported trimmed). `authentication_source` and its name
+/// say where it came from. The name of a method the library evaluates
+/// (`SqlPassword`, `ActiveDirectoryPassword`, `ActiveDirectoryIntegrated`, in
+/// any case) is
 /// invalid here: the caller passes those as their own `authentication` values.
 /// sqlcmd's driver logs in with it. diagnose reports the method
 /// by name, makes no login of its own, assumes nothing about `user` and
@@ -1171,8 +1173,10 @@ pub struct MssqlSqlcmdDiagnosticsRequest {
     pub ip_address_preference_source_name: MssqlSqlcmdText,
     pub transparent_network_ip_resolution_source_name: MssqlSqlcmdText,
     /// The method name for [`MSSQL_SQLCMD_AUTH_OTHER`], e.g.
-    /// `ActiveDirectoryMsi`; required (not null, not empty) with it, ignored
-    /// otherwise. The name of a method the library evaluates (`SqlPassword`,
+    /// `ActiveDirectoryMsi`; required (not null, not empty, not only
+    /// whitespace) with it, ignored otherwise; surrounding whitespace is
+    /// trimmed (the name is reported trimmed). The name of a method the
+    /// library evaluates (`SqlPassword`,
     /// `ActiveDirectoryPassword`, `ActiveDirectoryIntegrated`) is invalid
     /// with it. The method's source is `authentication_source` and
     /// `authentication_source_name`.
