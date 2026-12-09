@@ -4292,8 +4292,10 @@ pub(crate) fn column_value_to_text(v: &ColumnValues) -> Result<String, TextError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::odbc_types::{
+        SQL_ATTR_ROW_ARRAY_SIZE, SQL_NO_DATA, SQL_NTS, SQL_NULL_HANDLE, SqlInteger,
+    };
     use crate::api::odbc_types::{SQL_C_SLONG, SQL_C_TYPE_TIMESTAMP, SqlSsTime2Struct};
-    use crate::api::odbc_types::{SQL_NO_DATA, SQL_NTS, SQL_NULL_HANDLE};
     use crate::handles::DbcHandle;
     use crate::handles::stmt::BufferedGetDataRow;
     use crate::test_support::TestHandles;
@@ -4908,6 +4910,173 @@ mod tests {
         assert_eq!(ret, SQL_ERROR);
         let s = stmt_handle.inner.lock().unwrap();
         assert_last_diag(&s.diag_records, ERR_INVALID_DESCRIPTOR_INDEX);
+    }
+
+    // AB#49810: `SQL_GETDATA_EXTENSIONS` advertises no `SQL_GD_*` extension.
+    // Each `getdata_extensions_*` test drives one through the exported API and
+    // pins the refusal, so implementing an extension fails its test here until
+    // `SQL_GETDATA_EXTENSIONS_SUPPORTED` says so too. Every call returns from
+    // the statement or cursor state, so the mock answers only the one query.
+
+    const GETDATA_EXTENSIONS_QUERY: &str = "SELECT getdata_extensions";
+
+    /// Three int columns over two rows, `[10, 20, 30]` and `[11, 21, 31]`.
+    fn getdata_extensions_server(h: &TestHandles) -> crate::test_support::MockServer {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let columns = ["c1", "c2", "c3"]
+            .map(|name| ColumnDefinition::new(name, SqlDataType::Int))
+            .to_vec();
+        let rows = [[10, 20, 30], [11, 21, 31]]
+            .map(|row| Row::new(row.map(ColumnValue::Int).to_vec()))
+            .to_vec();
+        crate::test_support::connect_mock_server(
+            dbc,
+            GETDATA_EXTENSIONS_QUERY,
+            QueryResponse::new(columns, rows),
+        )
+    }
+
+    fn getdata_extensions_execute(h: &TestHandles) {
+        let sql: Vec<u16> = GETDATA_EXTENSIONS_QUERY.encode_utf16().collect();
+        let rc = unsafe {
+            crate::api::exports::SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len() as SqlInteger)
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+    }
+
+    fn getdata_extensions_bind(
+        h: &TestHandles,
+        column: SqlUSmallInt,
+        values: &mut [i32],
+        indicators: &mut [SqlLen],
+    ) {
+        let rc = unsafe {
+            crate::api::exports::SQLBindCol(
+                h.stmt,
+                column,
+                SQL_C_SLONG,
+                values.as_mut_ptr().cast(),
+                0,
+                indicators.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+    }
+
+    /// `SQLGetData` of one column as `SQL_C_SLONG` into sentinel-filled outputs.
+    fn getdata_extensions_read(h: &TestHandles, column: SqlUSmallInt) -> (SqlReturn, i32, SqlLen) {
+        let mut value = -1_i32;
+        let mut indicator: SqlLen = -99;
+        let rc = unsafe {
+            crate::api::exports::SQLGetData(
+                h.stmt,
+                column,
+                SQL_C_SLONG,
+                (&raw mut value).cast(),
+                0,
+                &mut indicator,
+            )
+        };
+        (rc, value, indicator)
+    }
+
+    fn getdata_extensions_last_state(h: &TestHandles) -> [u8; 5] {
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.inner
+            .lock()
+            .unwrap()
+            .diag_records
+            .last()
+            .unwrap()
+            .sql_state
+    }
+
+    /// No `SQL_GD_ANY_ORDER`: unbound columns are read in increasing order.
+    /// Matches msodbcsql's default (`sqlcdata.cpp:415-430`).
+    #[test]
+    fn getdata_extensions_any_order_refuses_an_earlier_column() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let _server = getdata_extensions_server(&h);
+        getdata_extensions_execute(&h);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+
+        assert_eq!(getdata_extensions_read(&h, 2), (SQL_SUCCESS, 20, 4));
+        assert_eq!(getdata_extensions_read(&h, 1), (SQL_ERROR, -1, -99));
+        assert_eq!(getdata_extensions_last_state(&h), *b"07009");
+    }
+
+    /// No `SQL_GD_ANY_COLUMN`: an unbound column before the last bound one is
+    /// refused, while one after it is still read. Matches msodbcsql's default.
+    #[test]
+    fn getdata_extensions_any_column_refuses_a_column_before_a_bound_one() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let _server = getdata_extensions_server(&h);
+        let (mut bound, mut indicator) = ([-1_i32], [-99 as SqlLen]);
+        getdata_extensions_bind(&h, 2, &mut bound, &mut indicator);
+        getdata_extensions_execute(&h);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+        assert_eq!((bound, indicator), ([20], [4]));
+
+        assert_eq!(getdata_extensions_read(&h, 1), (SQL_ERROR, -1, -99));
+        assert_eq!(getdata_extensions_last_state(&h), *b"07009");
+        assert_eq!(getdata_extensions_read(&h, 3), (SQL_SUCCESS, 30, 4));
+    }
+
+    /// No `SQL_GD_BOUND`: a bound column is never returned again. This driver
+    /// answers `SQL_NO_DATA`, as for a column `SQLGetData` already finished;
+    /// msodbcsql answers `07009` (AB#51614).
+    #[test]
+    fn getdata_extensions_bound_does_not_return_a_bound_column() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let _server = getdata_extensions_server(&h);
+        let (mut bound, mut indicator) = ([-1_i32], [-99 as SqlLen]);
+        getdata_extensions_bind(&h, 1, &mut bound, &mut indicator);
+        getdata_extensions_execute(&h);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+        assert_eq!((bound, indicator), ([10], [4]));
+
+        assert_eq!(getdata_extensions_read(&h, 1), (SQL_NO_DATA, -1, -99));
+        assert_eq!(getdata_extensions_read(&h, 2), (SQL_SUCCESS, 20, 4));
+    }
+
+    /// No `SQL_GD_BLOCK`: a multi-row rowset leaves no row for `SQLGetData`.
+    /// This driver answers `24000`; msodbcsql answers `HY109` for a
+    /// forward-only cursor (`sqlcdata.cpp:275-281`, AB#51614).
+    #[test]
+    fn getdata_extensions_block_refuses_a_multi_row_rowset() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let _server = getdata_extensions_server(&h);
+        let rc = unsafe {
+            crate::api::exports::SQLSetStmtAttrW(
+                h.stmt,
+                SQL_ATTR_ROW_ARRAY_SIZE,
+                std::ptr::without_provenance_mut(2),
+                0,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        let (mut bound, mut indicators) = ([-1_i32; 2], [-99 as SqlLen; 2]);
+        getdata_extensions_bind(&h, 1, &mut bound, &mut indicators);
+        getdata_extensions_execute(&h);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+        assert_eq!((bound, indicators), ([10, 11], [4, 4]));
+
+        assert_eq!(getdata_extensions_read(&h, 2), (SQL_ERROR, -1, -99));
+        assert_eq!(getdata_extensions_last_state(&h), *b"24000");
     }
 
     /// Re-requesting the most recently retrieved column (cursor == its ordinal)

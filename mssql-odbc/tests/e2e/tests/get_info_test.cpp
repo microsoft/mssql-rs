@@ -18,10 +18,21 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <string>
 
+// An ODBC 3.8 constant that older unixODBC headers omit.
+#ifndef SQL_GD_OUTPUT_PARAMS
+#define SQL_GD_OUTPUT_PARAMS 0x00000010L
+#endif
+
 namespace {
+
+bool ComparingMsodbcsql() {
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    return target && std::string(target) == "msodbcsql";
+}
 
 // Reads a wide-string info type and returns the decoded value. |rc| and the
 // reported byte length are reported back so callers can assert on them.
@@ -1085,6 +1096,46 @@ TEST_F(GetInfoLiveTest, WorkItem47996CapabilitiesDescribeThisDriver) {
         EXPECT_EQ(SQL_SUCCESS, rc) << c.name;
         EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUINTEGER)), len) << c.name;
     }
+}
+
+// AB#49810: SQL_GETDATA_EXTENSIONS, asserted for each driver (capability ledger
+// in docs/sql-get-info-plan.md). msodbcsql reports SQL_GD_BLOCK, plus
+// SQL_GD_OUTPUT_PARAMS for an ODBC 3.8 application, and adds SQL_GD_ANY_COLUMN,
+// SQL_GD_ANY_ORDER and SQL_GD_BOUND only when SQL_COPT_SS_GETDATA_EXTENSIONS is
+// set (sqlcinfo.cpp:784-800). This driver implements no extension, so it
+// reports 0; the GetDataExtensions* tests in get_data_test.cpp show each
+// refusal.
+ODBC_TEST_F(GetInfoLiveTest, GetDataExtensionsDescribeEachDriver) {
+    SQLCHAR version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                  SQL_HANDLE_DBC, dbc_);
+    RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+
+    SQLRETURN rc = SQL_ERROR;
+    SQLSMALLINT len = -1;
+    const SQLUINTEGER expected =
+        ComparingMsodbcsql() ? SQL_GD_BLOCK | SQL_GD_OUTPUT_PARAMS : 0u;
+    EXPECT_EQ(expected, GetInfoU32(dbc_, SQL_GETDATA_EXTENSIONS, &rc, &len));
+    EXPECT_EQ(SQL_SUCCESS, rc);
+    EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUINTEGER)), len);
+}
+
+// The same for an ODBC 3.0 application: msodbcsql leaves out
+// SQL_GD_OUTPUT_PARAMS, a 3.8 feature (sqlcinfo.cpp:786-790). This driver
+// reports 0 under both versions; once it streams output parameters, it reports
+// SQL_GD_OUTPUT_PARAMS only for ODBC 3.8, as the ledger records.
+TEST_F(GetInfoLiveTest, GetDataExtensionsFollowTheApplicationOdbcVersion) {
+    ProbeConnection odbc3;
+    ASSERT_TRUE(odbc3.Open(ODBCTestUtils::BuildConnectionString()))
+        << "ODBC 3.0 connection failed: "
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, odbc3.dbc);
+
+    SQLRETURN rc = SQL_ERROR;
+    SQLSMALLINT len = -1;
+    const SQLUINTEGER expected = ComparingMsodbcsql() ? SQL_GD_BLOCK : 0u;
+    EXPECT_EQ(expected, GetInfoU32(odbc3.dbc, SQL_GETDATA_EXTENSIONS, &rc, &len));
+    EXPECT_EQ(SQL_SUCCESS, rc);
+    EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUINTEGER)), len);
 }
 
 // AB#47996: information types that carry a `SQLUSMALLINT`.

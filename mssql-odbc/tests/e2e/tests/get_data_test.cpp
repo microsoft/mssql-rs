@@ -1848,6 +1848,150 @@ ODBC_TEST_F_MODES(GetDataLiveTest, ColumnWiseAscending, odbc_concurrency::kAllMo
     SQLCloseCursor(stmt_);
 }
 
+// AB#49810: SQL_GETDATA_EXTENSIONS. Each test below pins one SQL_GD_* extension
+// this driver does not implement, which is why it reports an empty mask
+// (get_info_test.cpp, GetDataExtensionsDescribeEachDriver). msodbcsql
+// implements SQL_GD_ANY_COLUMN, SQL_GD_ANY_ORDER and SQL_GD_BOUND only behind
+// SQL_COPT_SS_GETDATA_EXTENSIONS, which defaults off (sqlcinfo.cpp:784-800,
+// sqlcconn.cpp:5780-5781), so by default it refuses the same calls. Where the
+// two drivers refuse with different results, the test asserts each driver's
+// result (AB#51614; capability ledger in docs/sql-get-info-plan.md).
+namespace {
+constexpr const char* kGetDataExtensionsQuery =
+    "SELECT CAST(10 AS INT) AS c1, CAST(20 AS INT) AS c2, CAST(30 AS INT) AS c3 "
+    "UNION ALL SELECT 11, 21, 31";
+
+struct SlongRead {
+    SQLRETURN rc;
+    SQLINTEGER value;
+    SQLLEN indicator;
+};
+
+// SQLGetData of one column as SQL_C_SLONG into sentinel-filled outputs.
+SlongRead ReadSlong(SQLHSTMT stmt, SQLUSMALLINT column) {
+    SlongRead read{SQL_SUCCESS, -1, -99};
+    read.rc = SQLGetData(stmt, column, SQL_C_SLONG, &read.value, 0, &read.indicator);
+    return read;
+}
+
+bool ComparingMsodbcsql() {
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    return target && std::string(target) == "msodbcsql";
+}
+}  // namespace
+
+// No SQL_GD_ANY_ORDER: unbound columns are read in increasing order.
+ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsAnEarlierColumnIsRejected,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(ExecDirect(kGetDataExtensionsQuery), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+
+    SlongRead read = ReadSlong(stmt_, 2);
+    EXPECT_SQL_OK(read.rc, SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(20, read.value);
+
+    read = ReadSlong(stmt_, 1);
+    EXPECT_EQ(SQL_ERROR, read.rc);
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07009");
+    EXPECT_EQ(-1, read.value);
+    EXPECT_EQ(-99, read.indicator);
+
+    SQLCloseCursor(stmt_);
+}
+
+// No SQL_GD_ANY_COLUMN: an unbound column before the last bound one is refused;
+// one after it is still read.
+ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsAColumnBeforeABoundOneIsRejected,
+                  odbc_concurrency::kAllModes) {
+    SQLINTEGER bound = -1;
+    SQLLEN boundIndicator = -99;
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 2, SQL_C_SLONG, &bound, 0, &boundIndicator),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(ExecDirect(kGetDataExtensionsQuery), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(20, bound);
+
+    SlongRead read = ReadSlong(stmt_, 1);
+    EXPECT_EQ(SQL_ERROR, read.rc);
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07009");
+    EXPECT_EQ(-1, read.value);
+    EXPECT_EQ(-99, read.indicator);
+
+    read = ReadSlong(stmt_, 3);
+    EXPECT_SQL_OK(read.rc, SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(30, read.value);
+
+    SQLCloseCursor(stmt_);
+    EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+}
+
+// No SQL_GD_BOUND: SQLGetData does not return a bound column. msodbcsql reports
+// 07009; this driver reports SQL_NO_DATA, as for a column SQLGetData already
+// finished (AB#51614). The next unbound column is still read.
+ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsABoundColumnIsNotReturned,
+                  odbc_concurrency::kAllModes) {
+    SQLINTEGER bound = -1;
+    SQLLEN boundIndicator = -99;
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, &bound, 0, &boundIndicator),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(ExecDirect(kGetDataExtensionsQuery), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(10, bound);
+
+    SlongRead read = ReadSlong(stmt_, 1);
+    if (ComparingMsodbcsql()) {
+        EXPECT_EQ(SQL_ERROR, read.rc);
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07009");
+    } else {
+        EXPECT_EQ(SQL_NO_DATA, read.rc);
+    }
+    EXPECT_EQ(-1, read.value);
+    EXPECT_EQ(-99, read.indicator);
+
+    read = ReadSlong(stmt_, 2);
+    EXPECT_SQL_OK(read.rc, SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(20, read.value);
+
+    SQLCloseCursor(stmt_);
+    EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+}
+
+// No SQL_GD_BLOCK: SQLGetData needs a one-row rowset on a forward-only cursor.
+// msodbcsql reports HY109 (sqlcdata.cpp:275-281); this driver reports 24000
+// (AB#51614).
+ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsAMultiRowRowsetIsRejected,
+                  odbc_concurrency::kAllModes) {
+    SQLINTEGER bound[2] = {-1, -1};
+    SQLLEN boundIndicators[2] = {-99, -99};
+    SQLULEN fetched = 0;
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                 reinterpret_cast<SQLPOINTER>(2), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, &fetched, 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, bound, 0, boundIndicators),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(ExecDirect(kGetDataExtensionsQuery), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(2u, fetched);
+    EXPECT_EQ(10, bound[0]);
+    EXPECT_EQ(11, bound[1]);
+
+    const SlongRead read = ReadSlong(stmt_, 2);
+    EXPECT_EQ(SQL_ERROR, read.rc);
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, ComparingMsodbcsql() ? "HY109" : "24000");
+    EXPECT_EQ(-1, read.value);
+    EXPECT_EQ(-99, read.indicator);
+
+    SQLCloseCursor(stmt_);
+    EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+    EXPECT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, nullptr, 0),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                 reinterpret_cast<SQLPOINTER>(1), 0),
+                  SQL_HANDLE_STMT, stmt_);
+}
+
 // Re-requesting a column strictly earlier than the last one retrieved is
 // backward retrieval, which this forward-only driver rejects (SQLSTATE 07009).
 // Re-requesting the column just retrieved is not backward movement, but its data
