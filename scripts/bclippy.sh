@@ -12,4 +12,9 @@ cd mssql-py-core
 cargo fetch
 cargo clippy --frozen --all-features --all-targets -- -D warnings
 
+echo "Running cargo clippy on mssql-mock-tds-py..."
+cd ../mssql-mock-tds-py
+cargo fetch
+cargo clippy --frozen --all-features --all-targets -- -D warnings
+
 echo "✓ All clippy checks passed!"
