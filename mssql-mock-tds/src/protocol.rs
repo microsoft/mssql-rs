@@ -169,6 +169,8 @@ pub enum TokenType {
     Error = 0xAA,
     Info = 0xAB,
     FeatureExtAck = 0xAE,
+    ReturnStatus = 0x79,
+    ReturnValue = 0xAC,
 }
 
 /// Session recovery feature extension ID
@@ -774,20 +776,23 @@ pub fn build_login_ack() -> BytesMut {
 /// always passes `DONE_FINAL`) and [`build_attention_ack_packet`] (which needs
 /// `DONE_ATTN` instead).
 pub(crate) fn build_done_token_with_status(status: u16, row_count: u64) -> BytesMut {
+    // CurCmd: SELECT (0xC1)
+    build_done_family_token(TokenType::Done, status, 0x00C1, row_count)
+}
+
+/// A DONE, DONEINPROC or DONEPROC token (MS-TDS 2.2.7.6-2.2.7.8), which share
+/// one layout.
+fn build_done_family_token(
+    token: TokenType,
+    status: u16,
+    cur_cmd: u16,
+    row_count: u64,
+) -> BytesMut {
     let mut token_data = BytesMut::new();
-
-    // DONE token (0xFD)
-    token_data.put_u8(TokenType::Done as u8);
-
-    // Status - little-endian
+    token_data.put_u8(token as u8);
     token_data.put_u16_le(status);
-
-    // CurCmd: SELECT (0xC1) - little-endian
-    token_data.put_u16_le(0x00C1);
-
-    // RowCount (8 bytes)
+    token_data.put_u16_le(cur_cmd);
     token_data.put_u64_le(row_count);
-
     token_data
 }
 
@@ -1089,6 +1094,86 @@ pub fn build_query_results(
         return wrap_in_packet(PacketType::TabularResult, result);
     }
 
+    append_result_sets(
+        &mut result,
+        response,
+        data_classification,
+        following,
+        trailing_info,
+        TokenType::Done,
+        false,
+    );
+    wrap_in_packet(PacketType::TabularResult, result)
+}
+
+/// The answer to `sp_prepexec` or `sp_execute` running `response`
+/// (MS-TDS 2.2.2.5-2.2.2.7): its result sets as [`build_query_results`] sends
+/// them but each closed by DONEINPROC, then the procedure's RETURNSTATUS,
+/// `sp_prepexec`'s `@handle` output parameter when `handle` is given, and
+/// DONEPROC. A terminal error is answered as by [`build_query_results`].
+pub fn build_procedure_results(
+    response: &crate::query_response::QueryResponse,
+    data_classification: &[u8],
+    following: &[crate::query_response::ResultSetResponse],
+    trailing_info: &[crate::query_response::InfoMessage],
+    handle: Option<i32>,
+) -> BytesMut {
+    if response.terminal_error.is_some() {
+        return build_query_results(response, data_classification, following, trailing_info);
+    }
+    let mut result = BytesMut::new();
+    append_result_sets(
+        &mut result,
+        response,
+        data_classification,
+        following,
+        trailing_info,
+        TokenType::DoneInProc,
+        true,
+    );
+    append_procedure_end(&mut result, handle);
+    wrap_in_packet(PacketType::TabularResult, result)
+}
+
+/// The answer to a procedure that returns no rows, such as `sp_unprepare`.
+pub fn build_procedure_done_response() -> BytesMut {
+    let mut result = BytesMut::new();
+    append_procedure_end(&mut result, None);
+    wrap_in_packet(PacketType::TabularResult, result)
+}
+
+/// The answer to a request the mock has nothing registered for: a lone DONE.
+pub fn build_done_response() -> BytesMut {
+    wrap_in_packet(PacketType::TabularResult, build_done_token(0))
+}
+
+/// RETURNSTATUS 0, the `@handle` output parameter when there is one, and
+/// DONEPROC under `CurCmd` 0xE0, as in the RPC response of MS-TDS 4.9.
+fn append_procedure_end(result: &mut BytesMut, handle: Option<i32>) {
+    result.extend_from_slice(&build_return_status_token(0));
+    if let Some(handle) = handle {
+        result.extend_from_slice(&build_int_return_value_token(0, "@handle", handle));
+    }
+    result.extend_from_slice(&build_done_family_token(
+        TokenType::DoneProc,
+        0x0000,
+        0x00E0,
+        0,
+    ));
+}
+
+/// Appends `response`'s result set, preceded by its leading error, and each of
+/// `following`. Every set is closed by `done`, which carries `DONE_MORE`
+/// unless it closes the last set and `more_after_last` is false.
+fn append_result_sets(
+    result: &mut BytesMut,
+    response: &crate::query_response::QueryResponse,
+    data_classification: &[u8],
+    following: &[crate::query_response::ResultSetResponse],
+    trailing_info: &[crate::query_response::InfoMessage],
+    done: TokenType,
+    more_after_last: bool,
+) {
     // A statement-scoped error preceding the result set: emit the ERROR token
     // and its DONE (MORE) before the ColMetadata so the row set still streams.
     if let Some(leading_error) = &response.leading_error {
@@ -1104,24 +1189,58 @@ pub fn build_query_results(
     for (index, (set, data_classification)) in sets.enumerate() {
         let is_last = index == last;
         append_result_set(
-            &mut result,
+            result,
             set,
             data_classification,
             if is_last { trailing_info } else { &[] },
-            !is_last,
+            !is_last || more_after_last,
+            done,
         );
     }
-    wrap_in_packet(PacketType::TabularResult, result)
+}
+
+/// RETURNSTATUS (MS-TDS 2.2.7.18).
+fn build_return_status_token(status: i32) -> BytesMut {
+    let mut token = BytesMut::with_capacity(5);
+    token.put_u8(TokenType::ReturnStatus as u8);
+    token.put_i32_le(status);
+    token
+}
+
+/// INTN's TYPE_INFO type (MS-TDS 2.2.5.4.3), the nullable INT of every handle.
+pub(crate) const INTN: u8 = 0x26;
+
+/// RETURNVALUE (MS-TDS 2.2.7.19) carrying the nullable INT output parameter
+/// `name` at `ordinal`.
+fn build_int_return_value_token(ordinal: u16, name: &str, value: i32) -> BytesMut {
+    let mut token = BytesMut::new();
+    token.put_u8(TokenType::ReturnValue as u8);
+    token.put_u16_le(ordinal);
+    let name: Vec<u16> = name.encode_utf16().collect();
+    token.put_u8(name.len() as u8);
+    for unit in name {
+        token.put_u16_le(unit);
+    }
+    token.put_u8(0x01); // Status: an output parameter.
+    token.put_u32_le(0); // UserType
+    token.put_u16_le(0x0001); // Flags: fNullable
+    token.put_u8(INTN);
+    token.put_u8(4); // TYPE_INFO: maximum length
+    token.put_u8(4); // Value length
+    token.put_i32_le(value);
+    token
 }
 
 /// Appends ColMetadata, an optional DATACLASSIFICATION token, rows,
-/// `trailing_info`, and the DONE closing the set.
+/// `trailing_info`, and the `done` token (DONE, or DONEINPROC inside a
+/// procedure) closing the set.
 fn append_result_set(
     result: &mut BytesMut,
     response: &crate::query_response::QueryResponse,
     data_classification: &[u8],
     trailing_info: &[crate::query_response::InfoMessage],
     more: bool,
+    done: TokenType,
 ) {
     result.put_u8(TokenType::ColMetadata as u8);
     result.put_u16_le(response.columns.len() as u16); // Column count
@@ -1190,8 +1309,10 @@ fn append_result_set(
     }
 
     let status = if more { DONE_MORE } else { 0x0000 };
-    result.extend_from_slice(&build_done_token_with_status(
+    result.extend_from_slice(&build_done_family_token(
+        done,
         status,
+        0x00C1,
         response.rows.len() as u64,
     ));
 }

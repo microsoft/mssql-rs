@@ -19,12 +19,14 @@
 //! }
 //! ```
 
+pub mod prepared;
 pub mod protocol;
 pub mod query_response;
 pub mod server;
 pub mod tds_tls_wrapper;
 pub mod tls_helper;
 
+pub use prepared::{RpcProcCall, SP_EXECUTE, SP_PREPEXEC, SP_UNPREPARE};
 pub use query_response::{
     ATTENTION_DELAY_KEY, ColumnDefinition, ColumnValue, DataClassificationAck, InfoMessage,
     LOGIN_DELAY_KEY, LeadingError, QueryRegistry, QueryResponse, RPC_DELAY_KEY, ResultSetResponse,

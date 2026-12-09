@@ -21,6 +21,9 @@ not as a database or authentication service.
 - **Authentication testing:** username/password and FedAuth login flows,
   including received-token inspection; credentials are not validated.
 - **Custom results:** register query responses with column metadata and rows.
+- **Prepared execution:** `sp_prepexec` of a registered query returns an
+  `@handle` that `sp_execute` runs and `sp_unprepare` frees, on any session of
+  the connection.
 - **Data types:** `tinyint`, `smallint`, `int`, `bigint`, `nvarchar`, and chunked
   `nvarchar(max)`, `varchar(max)`, and `varbinary(max)` values, including NULLs.
 - **Fault injection:** response delays, informational messages, errors, and
@@ -237,7 +240,8 @@ async fn configure(server: &MockTdsServer) {
 Use `with_info_tokens` for messages before rows, `with_leading_error` for an
 error followed by a result set, and `register_with_trailing_info` for messages
 after rows. `LOGIN_DELAY_KEY`, `RPC_DELAY_KEY`, and `TM_BEGIN_DELAY_KEY` delay
-login, unmatched RPCs, and transaction-begin replies respectively.
+login, RPCs no registration answers (including `sp_unprepare`), and
+transaction-begin replies respectively.
 
 `register_with_data_classification` and `register_result_sets` (with
 `ResultSetResponse`) send raw DATACLASSIFICATION token bytes after a result
@@ -252,7 +256,7 @@ recovery.
 |---|---|
 | SQL execution | No SQL engine or persistent data. Batch matching is case-insensitive and exact after parsing; no regex or wildcard matching. |
 | Unregistered requests | Unmatched SQL batches and RPCs return an empty DONE response, not an unknown-query error. Register expected responses explicitly. |
-| RPC | Matches registered text as uppercase UTF-16LE bytes within the raw request; send uppercase SQL on this path. No general parameter decoder, stored-procedure execution, or cursor engine. |
+| RPC | Matches registered text as uppercase UTF-16LE bytes within the raw request; send uppercase SQL on this path. `sp_prepexec`, `sp_execute`, and `sp_unprepare` share the connection's handles; a handle the mock did not issue is matched by text like any other RPC. No general parameter decoder, stored-procedure execution, or cursor engine. |
 | Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Isolation and data changes are not enforced. |
 | Types and metadata | Only the types above are exposed; metadata is simplified, not a full SQL Server schema model. |
 | Packet sizes | Responses are not fragmented. Keep each complete response within the advertised 4096-byte packet size, including the 8-byte header and all tokens; clients such as `TdsClient` reject larger packets. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
