@@ -1,8 +1,9 @@
 #!/bin/bash
 
-# Run cargo fmt on both workspace and mssql-py-core
+# Run cargo fmt on the workspace, mssql-py-core and mssql-mock-tds-py
 cargo fmt
 cd mssql-py-core && cargo fmt && cd ..
+cd mssql-mock-tds-py && cargo fmt && cd ..
 
 # Check if there are any unstaged changes after formatting
 if ! git diff --quiet -- '*.rs'; then
