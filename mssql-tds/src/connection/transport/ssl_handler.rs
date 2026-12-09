@@ -264,7 +264,8 @@ impl<S: Stream> TlsOverTdsStream<S> {
     ) -> Poll<std::io::Result<()>> {
         let wanted_count =
             std::cmp::min(buf.remaining(), self.remaining_read_packet_payload_length);
-        let mut read_buffer = buf.take(wanted_count);
+        // `buf.advance` below panics past `buf`'s initialized bytes, so read into initialized ones.
+        let mut read_buffer = ReadBuf::new(buf.initialize_unfilled_to(wanted_count));
         let result = AsyncRead::poll_read(Pin::new(&mut self.wrapped_stream), cx, &mut read_buffer);
         match result {
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -965,5 +966,16 @@ mod tests {
                 "packet split after {split} bytes"
             );
         }
+    }
+
+    /// `read_to_end` passes a `ReadBuf` whose unfilled part is uninitialized.
+    #[tokio::test]
+    async fn handshake_read_fills_an_uninitialized_buffer() {
+        let mut stream = handshake_stream_after(&HANDSHAKE_PACKET).await;
+
+        let mut tls_bytes = Vec::new();
+        stream.read_to_end(&mut tls_bytes).await.unwrap();
+
+        assert_eq!(tls_bytes, [0x16, 0x03, 0x03]);
     }
 }
