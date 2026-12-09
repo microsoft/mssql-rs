@@ -193,6 +193,9 @@ def verify_managed_identity_pool_keys(same_key):
     check = TestCase()
     parser = _ConnectionStringParser(validate_keywords=True)
 
+    # Released mssql-python (v1.19.0) still rejects non-SqlPassword auth in
+    # build_async_connection_context, so adapt with the helper it delegates to.
+    # Switch to the async builder once a release supports managed identity.
     def adapt(value):
         return helpers.connstr_to_pycore_params(parser._parse(value), strict=True)
 
