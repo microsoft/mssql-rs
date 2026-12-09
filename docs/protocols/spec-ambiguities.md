@@ -26,6 +26,7 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
+| `MS-TDS` | `2.2.1.7` | The answer to a withdrawn message | SQL Server answers a withdrawn SQL batch with a single `DONE_ERROR` but a withdrawn bulk load's data with `INFO` 3621 first, so a withdrawal settles on a `DONE_ERROR` after nothing but `INFO` tokens, and any other answer retires the connection |
 | `MS-TDS` | `2.2.1.7` / `3.2.5.9` | The reset acknowledgment of a cancelled carrier | SQL Server sends ENVCHANGE 18 ahead of DONE_ATTN, and may finish a request an ATTENTION follows at once before acknowledging it; `mssql-mock-tds` cancels at once and sends the acknowledgment a cancelled request still owes ahead of its DONE_ATTN |
 | `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` | `mssql-mock-tds` checks the Transaction Descriptor header's presence and size, not its values: `Microsoft.Data.SqlClient` sends its open-result count, so a second concurrent autocommit reader carries `2` |
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection and records the violation; SQL Server's error is unverified |
@@ -33,6 +34,36 @@ and pin them with a unit test rather than adding ledger noise.
 | `MC-SMP` | `2.1` | SMP frames over a TLS-encrypted connection | SQL Server parses each TLS record as whole SMP frames totalling at most one packet plus its SMP header and resets the connection otherwise, so over TLS each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; MARS starts at ~512 KiB of credit, grows to ~8 MiB and ACKs every half window while a reader keeps up, and keeps 4 packets / ACK every 2 for other peers |
 | `MC-SMP` | `3.3.2.2` | SID of a new session | SQL Server closes the connection on a `SYN` whose SID skips past one above the highest SID opened (closed lower SIDs may be reused), so SIDs are allocated in sequence and each `SYN` is queued under the allocation lock |
+
+## MS-TDS 2.2.1.7 — The answer to a withdrawn message
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.1.7` has a client end a partly sent message with
+a packet carrying `IGNORE` and `EOM`, and the server then "returns a table response with a single
+DONE token ... that has a status of DONE_ERROR". It does not single out a bulk load's data message
+(`BulkLoad`, `0x07`), which the server starts loading before the message is complete.
+
+**What really happens.** On SQL Server 2025, with TLS off and on:
+- A SQL batch withdrawn while it is still being sent is answered by a single `DONE` with
+  `DONE_ERROR`, as the spec says.
+- A bulk load's data withdrawn after 20,000 rows were sent is answered by an `INFO` token first
+  (Msg 3621, class 0, "The statement has been terminated."), then by a `DONE` with `DONE_ERROR`
+  and without `MORE`, `ATTN` or `SRVERROR`. No row of it is loaded.
+
+**Resolution (what we do).** A settlement without parser state takes as the answer to a withdrawal
+a `DONE` with `DONE_ERROR` and without `MORE`, `ATTN` or `SRVERROR`, preceded by nothing but `INFO`
+tokens, at most 8 KiB in all. Any other answer retires the connection, an `ERROR`, `ENVCHANGE` or
+`SESSIONSTATE` token among it included: nothing then shows the withdrawal left the session as it
+was.
+
+**Authoritative source.** Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`):
+`test_mars_live::live_mars_request_dropped_mid_send_is_withdrawn` (a 16 MiB batch dropped while it
+was sent) and `live_mars_bulk_copy_dropped_before_or_during_its_data_is_settled` (a bulk copy
+dropped while its source stalled after 20,000 rows), whose answer was captured in a driver trace.
+
+**Pinned by.** `mssql-tds/src/connection/transport/network_transport.rs` (`answers_withdrawal`,
+`drain_unparsed`) + `a_smp_session_holding_part_of_a_message_is_withdrawn` (the captured answer,
+split across packets), `an_oversized_withdrawal_answer_is_refused`; `mssql-tds/tests/test_mars_live.rs`
++ the two tests above.
 
 ## MS-TDS 2.2.1.7 / 3.2.5.9 — The reset acknowledgment of a cancelled carrier
 

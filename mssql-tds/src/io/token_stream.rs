@@ -457,6 +457,18 @@ fn extract_row_context(context: &ParserContext) -> TdsResult<RowDecodeContext<'_
     }
 }
 
+/// Reads a DONE or DONEPROC and reports one that ends the response (see
+/// `DoneToken::ends_response`) to the reader. DONEINPROC never ends one.
+async fn read_response_done<R: TdsPacketReader + Send + Sync>(
+    reader: &mut R,
+) -> TdsResult<crate::token::tokens::DoneToken> {
+    let done = read_done_token(reader).await?;
+    if done.ends_response() {
+        reader.note_response_done();
+    }
+    Ok(done)
+}
+
 pub(crate) async fn dispatch_token<R: TdsPacketReader + Send + Sync>(
     reader: &mut R,
     registry: &impl TokenParserRegistry,
@@ -473,9 +485,9 @@ pub(crate) async fn dispatch_token<R: TdsPacketReader + Send + Sync>(
     match parser {
         TokenParsers::EnvChange(parser) => parser.parse(reader, context).await,
         TokenParsers::LoginAck(parser) => parser.parse(reader, context).await,
-        TokenParsers::Done(_) => read_done_token(reader).await.map(Tokens::Done),
+        TokenParsers::Done(_) => read_response_done(reader).await.map(Tokens::Done),
         TokenParsers::DoneInProc(_) => read_done_token(reader).await.map(Tokens::DoneInProc),
-        TokenParsers::DoneProc(_) => read_done_token(reader).await.map(Tokens::DoneProc),
+        TokenParsers::DoneProc(_) => read_response_done(reader).await.map(Tokens::DoneProc),
         TokenParsers::Info(parser) => parser.parse(reader, context).await,
         TokenParsers::Error(parser) => parser.parse(reader, context).await,
         TokenParsers::FedAuthInfo(parser) => parser.parse(reader, context).await,
