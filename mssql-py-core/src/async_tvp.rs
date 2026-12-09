@@ -10,6 +10,7 @@ use mssql_tds::datatypes::sqltypes::SqlType;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator};
+use pyo3::{PyTraverseError, PyVisit};
 use pyo3_async_runtimes::TaskLocals;
 use tokio::sync::oneshot;
 
@@ -32,6 +33,10 @@ pub(crate) struct PyStreamingTableValuedParameter {
 
 #[pymethods]
 impl PyStreamingTableValuedParameter {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.rows)
+    }
+
     #[new]
     fn new(type_name: String, columns: &Bound<'_, PyAny>, rows: Py<PyAny>) -> PyResult<Self> {
         let type_name = parse_tvp_type_name(type_name, None)?;
@@ -336,6 +341,37 @@ mod tests {
             .set_item("Snapshot", py.get_type::<JsonSnapshot>())
             .unwrap();
         globals
+    }
+
+    #[test]
+    fn streaming_adapter_row_source_cycles_are_collectable() {
+        Python::attach(|py| {
+            let globals = globals(py);
+            py.run(
+                c"
+import gc
+import weakref
+
+class Rows:
+    def __iter__(self):
+        raise AssertionError('consumed')
+
+rows = Rows()
+reference = weakref.ref(rows)
+tvp = TVP('dbo.T', [244], rows)
+rows.adapter = tvp
+del rows
+gc.collect()
+assert reference() is not None
+del tvp
+gc.collect()
+assert reference() is None
+",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
     }
 
     #[test]
