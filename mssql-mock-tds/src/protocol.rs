@@ -157,6 +157,14 @@ impl PacketHeader {
                 "TDS packet length {length} is shorter than its {PACKET_HEADER_SIZE}-byte header"
             )));
         }
+        // MS-TDS 2.2.3.1.3 caps a packet at 4,096 bytes until login negotiates
+        // the size, and the mock's login ENVCHANGE keeps 4,096 (MS-TDS 2.2.7.9).
+        if usize::from(length) > MAX_PACKET_SIZE {
+            return Err(ProtocolError::Protocol(format!(
+                "TDS packet length {length} is longer than the {MAX_PACKET_SIZE} bytes the mock \
+                 negotiates"
+            )));
+        }
         let spid = buf.get_u16();
         let packet_id = buf.get_u8();
         let window = buf.get_u8();
@@ -1953,6 +1961,30 @@ mod tests {
         assert_eq!(header.packet_type, PacketType::SqlBatch);
         assert!(header.status.is_end_of_message());
         assert_eq!(header.length, 100);
+    }
+
+    /// A packet's Length counts its 8-byte header and stays within the 4,096
+    /// bytes the mock negotiates, which are also the limit before login
+    /// (MS-TDS 2.2.3.1.3); its login ENVCHANGE grants no other size (2.2.7.9).
+    #[test]
+    fn packet_header_length_stays_within_the_negotiated_packet_size() {
+        for (length, valid) in [
+            (7, false),
+            (8, true),
+            (4096, true),
+            (4097, false),
+            (u16::MAX, false),
+        ] {
+            let [high, low] = u16::to_be_bytes(length);
+            let header = [0x01, 0x01, high, low, 0, 0, 1, 0];
+            match PacketHeader::parse(&mut &header[..]) {
+                Ok(header) => assert!(valid && header.length == length, "length {length}"),
+                Err(ProtocolError::Protocol(message)) => {
+                    assert!(!valid && message.contains(&length.to_string()), "{message}")
+                }
+                Err(other) => panic!("length {length}: {other:?}"),
+            }
+        }
     }
 
     #[test]

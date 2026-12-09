@@ -106,6 +106,28 @@ fn registry() -> QueryRegistry {
     registry
 }
 
+/// `SELECT A` padded with spaces to `units` UTF-16 code units.
+fn padded_query(units: usize) -> String {
+    format!("SELECT A{}", " ".repeat(units - 8))
+}
+
+// MS-TDS 2.2.6.7: `query` after BATCH_A's autocommit ALL_HEADERS (2.2.5.3.2).
+fn batch_body(query: &str) -> Vec<u8> {
+    let mut body = BATCH_A[8..30].to_vec();
+    body.extend(query.encode_utf16().flat_map(u16::to_le_bytes));
+    body
+}
+
+// MS-TDS 2.2.3.1: a SQL batch packet carrying `body`, with Status `status`.
+fn batch_packet(status: u8, body: &[u8]) -> Vec<u8> {
+    let length = u16::try_from(8 + body.len()).unwrap();
+    let mut packet = vec![0x01, status];
+    packet.extend_from_slice(&length.to_be_bytes());
+    packet.extend_from_slice(&[0, 0, 1, 0]);
+    packet.extend_from_slice(body);
+    packet
+}
+
 fn assert_parse_error(packet: &[u8]) {
     // MS-TDS 2.2.7.10 and 2.2.7.6: ERROR and terminal DONE_ERROR.
     assert_eq!(packet.len(), 150);
@@ -391,6 +413,22 @@ async fn raw_peer_protocol_errors_close_the_transport() {
             [frame(1, 0, 0, 4, &[]), frame(1, 0, 0, 4, &[])].concat(),
             "Duplicate SMP SYN for active SID 0",
         ),
+        // MS-TDS 2.2.3.1.3: past the 4,096 bytes the login granted.
+        (
+            [
+                frame(1, 0, 0, 4, &[]),
+                frame(
+                    8,
+                    0,
+                    1,
+                    4,
+                    &batch_packet(0x01, &batch_body(&padded_query(2485))),
+                ),
+            ]
+            .concat(),
+            "Unsupported TDS packet on SID 0: Protocol error: TDS packet length 5000 is longer \
+             than the 4096 bytes the mock negotiates",
+        ),
     ];
     for (bytes, expected) in cases {
         let (mut client, task) = start_engine(SmpMockConfig::default(), registry());
@@ -403,6 +441,35 @@ async fn raw_peer_protocol_errors_close_the_transport() {
         let mut byte = [0];
         assert_eq!(client.read(&mut byte).await.unwrap(), 0);
     }
+}
+
+/// A DATA frame may carry several TDS packets (MC-SMP 2.2.1): a batch sent as a
+/// full 4,096-byte packet and its EOM packet, in one frame longer than 4,096
+/// bytes, is answered as usual (MS-TDS 2.2.3.1.3).
+#[tokio::test]
+async fn raw_peer_sends_a_frame_of_several_full_packets() {
+    let query = padded_query(2100);
+    let body = batch_body(&query);
+    let (first, last) = body.split_at(4096 - 8);
+    let packets = [batch_packet(0x00, first), batch_packet(0x01, last)].concat();
+    let mut registry = registry();
+    registry.register(query, rows(&[11, 12]));
+    let (mut client, task) = start_engine(SmpMockConfig::default(), registry);
+    client
+        .write_all(&[frame(1, 0, 0, 4, &[]), frame(8, 0, 1, 4, &packets)].concat())
+        .await
+        .unwrap();
+
+    let (_, payload) = read_frame(&mut client).await;
+    assert_eq!(payload, RESULT_A);
+    drop(client);
+    let (result, details) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+    result.unwrap();
+    assert!(
+        details.protocol_violations.is_empty(),
+        "{:?}",
+        details.protocol_violations
+    );
 }
 
 #[tokio::test]

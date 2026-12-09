@@ -1760,6 +1760,16 @@ mod tests {
         let data = |sid, seqnum, wndw| {
             frame_bytes(SmpHeader::data(sid, batch.len(), seqnum, wndw), &batch)
         };
+        // A 5,000-byte SQL batch packet, past the 4,096 bytes the login
+        // granted (MS-TDS 2.2.3.1.3).
+        let mut padded = tm_body(0, 0)[..22].to_vec();
+        padded.extend(
+            format!("SELECT 1{}", " ".repeat(2477))
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        let oversized = tds_packet(0x01, 0x01, &padded);
+        assert_eq!(oversized.len(), 5000);
         let cases = [
             ("Invalid SMP SMID", vec![bad_smid]),
             ("Invalid SMP control flags", vec![bad_flags]),
@@ -1784,6 +1794,13 @@ mod tests {
             ("SMP DATA for unknown SID", vec![data(1, 1, 4)]),
             ("SMP DATA SEQNUM error", vec![syn.clone(), data(0, 2, 4)]),
             ("SMP DATA WNDW regressed", vec![syn.clone(), data(0, 1, 3)]),
+            (
+                "longer than the 4096 bytes",
+                vec![
+                    syn.clone(),
+                    frame_bytes(SmpHeader::data(0, oversized.len(), 1, 4), &oversized),
+                ],
+            ),
         ];
         let mut unrecorded = Vec::new();
         for (expected, frames) in cases {

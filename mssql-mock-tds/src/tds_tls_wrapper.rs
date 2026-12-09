@@ -11,6 +11,7 @@
 //! but after the handshake completes, raw TLS records (Application Data 0x17) are sent
 //! directly without TDS wrapping.
 
+use crate::protocol::MAX_PACKET_SIZE;
 use bytes::{Buf, BufMut, BytesMut};
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
@@ -242,7 +243,9 @@ impl AsyncRead for TdsTlsWrapper {
                         packet_type, length
                     );
 
-                    if length < TDS_HEADER_SIZE {
+                    // MS-TDS 2.2.3.1.3: Length counts the 8-byte header, and a
+                    // packet sent before login is at most 4,096 bytes.
+                    if !(TDS_HEADER_SIZE..=MAX_PACKET_SIZE).contains(&length) {
                         return Poll::Ready(Err(io::Error::new(
                             ErrorKind::InvalidData,
                             format!("Invalid TDS packet length: {}", length),
@@ -387,24 +390,31 @@ impl AsyncWrite for TdsTlsWrapper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    /// A handshake packet whose Length is below the eight bytes it counts
-    /// (MS-TDS 2.2.3.1.3) fails the read instead of underflowing the payload size.
+    /// A handshake packet whose Length is below the eight bytes it counts, or
+    /// above the 4,096 bytes allowed before login (MS-TDS 2.2.3.1.3), fails
+    /// the read at once instead of underflowing the payload size or waiting
+    /// for bytes that are not owed.
     #[tokio::test]
-    async fn handshake_packet_shorter_than_its_header_is_rejected() {
-        for length in [0, 1, 7] {
+    async fn handshake_packet_length_out_of_bounds_is_rejected() {
+        for length in [0u16, 1, 7, 4097, u16::MAX] {
+            let [high, low] = length.to_be_bytes();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut client = TcpStream::connect(listener.local_addr().unwrap())
                 .await
                 .unwrap();
             let mut wrapper = TdsTlsWrapper::new(listener.accept().await.unwrap().0);
             client
-                .write_all(&[TDS_PRELOGIN, 0x01, 0, length, 0, 0, 1, 0])
+                .write_all(&[TDS_PRELOGIN, 0x01, high, low, 0, 0, 1, 0])
                 .await
                 .unwrap();
-            let error = wrapper.read(&mut [0u8; 64]).await.unwrap_err();
+            let error = tokio::time::timeout(Duration::from_secs(5), wrapper.read(&mut [0u8; 64]))
+                .await
+                .expect("the read fails at once")
+                .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidData, "length {length}");
         }
     }

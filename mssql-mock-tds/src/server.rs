@@ -1913,9 +1913,10 @@ mod tests {
         );
     }
 
-    /// A header whose Length is below the eight bytes it counts (MS-TDS 2.2.3.1.3).
-    fn short_header(packet_type: PacketType, length: u8) -> [u8; PACKET_HEADER_SIZE] {
-        [packet_type as u8, 0x01, 0, length, 0, 0, 1, 0]
+    /// A lone header whose Length is `length` (MS-TDS 2.2.3.1.3).
+    fn header_of_length(packet_type: PacketType, length: u16) -> [u8; PACKET_HEADER_SIZE] {
+        let [high, low] = length.to_be_bytes();
+        [packet_type as u8, 0x01, high, low, 0, 0, 1, 0]
     }
 
     /// ALL_HEADERS holding one autocommit TransactionDescriptor header
@@ -2010,11 +2011,12 @@ mod tests {
         client
     }
 
-    /// A header shorter than itself closes the connection without a reply at
-    /// every stage before SMP starts, and the server still records the closed
-    /// transport.
+    /// A header whose Length is shorter than the header itself, or longer than
+    /// the 4,096 bytes the mock negotiates (MS-TDS 2.2.3.1.3), closes the
+    /// connection without a reply at every stage before SMP starts, and the
+    /// server still records the closed transport.
     #[tokio::test]
-    async fn a_header_shorter_than_itself_closes_the_connection_at_every_stage() {
+    async fn a_header_length_out_of_bounds_closes_the_connection_at_every_stage() {
         let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr();
         let store = server.connection_store();
@@ -2038,10 +2040,10 @@ mod tests {
         let mut failures = Vec::new();
         let mut conn_id = 0;
         for (stage, packet_type) in cases {
-            for length in [0, 1, 7] {
+            for length in [0, 1, 7, 4097, u16::MAX] {
                 let mut client = client_at(addr, stage, &store, conn_id).await;
                 client
-                    .write_all(&short_header(packet_type, length))
+                    .write_all(&header_of_length(packet_type, length))
                     .await
                     .unwrap();
                 let mut reply = [0u8; 64];
@@ -2062,9 +2064,9 @@ mod tests {
 
     /// Strict TLS reads PRELOGIN with its own reader, after the TLS handshake.
     #[test]
-    fn strict_prelogin_reader_rejects_a_header_shorter_than_itself() {
-        for length in [0, 1, 7] {
-            let mut buffer = BytesMut::from(&short_header(PacketType::PreLogin, length)[..]);
+    fn strict_prelogin_reader_rejects_a_header_length_out_of_bounds() {
+        for length in [0, 1, 7, 4097, u16::MAX] {
+            let mut buffer = BytesMut::from(&header_of_length(PacketType::PreLogin, length)[..]);
             assert!(
                 take_prelogin_packet(&mut buffer).is_err(),
                 "length {length}"
