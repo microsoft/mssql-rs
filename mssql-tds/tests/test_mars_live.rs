@@ -948,16 +948,25 @@ mod mars_live_tests {
         Ok(rows)
     }
 
-    /// Window growth needs a block of packets read at 32 MiB/s or faster, so a
-    /// debug build on a loaded or remote host may never grow. Growth counts are
-    /// asserted exactly only when the whole read, first row included, ran at one
-    /// and a half times that rate.
+    /// Window growth needs a block of one session's packets read at 32 MiB/s or
+    /// faster (`SmpSessionCore::count_toward_growth`), so a debug build on a
+    /// loaded or remote host may never grow. Growth counts are asserted exactly
+    /// only when a session's whole read, first row included, ran at one and a
+    /// half times that rate.
     const FAST_READ_BYTES_PER_SEC: f64 = 48.0 * 1024.0 * 1024.0;
 
-    /// Whether `rows` rows were read fast enough for window growth to be
-    /// deterministic.
+    /// Whether one session read `rows` rows fast enough for its window growth to
+    /// be deterministic. Readers that share the connection's time each count only
+    /// their own rows, as growth is judged per session.
     fn read_was_fast(rows: usize, elapsed: std::time::Duration) -> bool {
         (rows * 8000) as f64 / elapsed.as_secs_f64() >= FAST_READ_BYTES_PER_SEC
+    }
+
+    /// Whether the server earns a growing receive window: SQL Server 2017 or
+    /// later. Other servers keep four packets and never grow
+    /// (spec-ambiguities.md, MC-SMP 3.1.3.1).
+    fn earns_window_growth(client: &TdsClient) -> bool {
+        client.server_version().is_some_and(|v| v.major >= 14)
     }
 
     /// Asserts `growths` is `expected` after a fast read and at most `expected`
@@ -980,6 +989,7 @@ mod mars_live_tests {
         for encryption in [EncryptionSetting::PreferOff, EncryptionSetting::On] {
             let mut client = connect_mars(encryption).await?;
             let growths = |client: &TdsClient| client.mars_window_growths().expect("MARS");
+            let expected = if earns_window_growth(&client) { 2 } else { 0 };
 
             let mut req = client.create_request()?;
             for round in 0..2 {
@@ -991,7 +1001,7 @@ mod mars_live_tests {
                 req.close_query().await?;
                 assert_growths(
                     growths(&client) - before,
-                    2,
+                    expected,
                     fast,
                     &format!("{encryption:?} request {round}"),
                 );
@@ -1008,7 +1018,7 @@ mod mars_live_tests {
             }
             assert_growths(
                 growths(&client) - before,
-                2,
+                expected,
                 read_was_fast(2 * LARGE_ROWS, started.elapsed()),
                 &format!("{encryption:?} lease"),
             );
@@ -1040,12 +1050,21 @@ mod mars_live_tests {
         }
         assert!(r1.next_row().await?.is_none());
         assert!(r2.next_row().await?.is_none());
-        let fast = read_was_fast(2 * LARGE_ROWS, started.elapsed());
+        // Each reader's window grows on its own rate, so the gate counts one
+        // reader's rows. The readers share one growth pool: fast, they take at
+        // least two growth steps, and until a session closes and returns its
+        // growth, the pool caps them at three together where pools of their own
+        // would allow four.
+        let fast = read_was_fast(LARGE_ROWS, started.elapsed());
+        let grew = client.mars_window_growths().expect("MARS") - before;
+        let expected = match (earns_window_growth(&client), fast) {
+            (false, _) => 0..=0,
+            (true, true) => 2..=3,
+            (true, false) => 0..=3,
+        };
+        assert!(expected.contains(&grew), "fast {fast}: {grew} growth steps");
         r1.close_query().await?;
         r2.close_query().await?;
-        if fast {
-            assert!(client.mars_window_growths().expect("MARS") > before);
-        }
 
         assert_eq!(read_large(&mut paused).await?, LARGE_ROWS);
         paused.close_query().await?;
