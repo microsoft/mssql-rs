@@ -432,6 +432,17 @@ on; these guarantees were verified against msodbcsql's behavior.
   `secondary_lookup::cache_is_current` do, and test it inside that window
   (`test_support::mars_switch_undone_by_a_sibling`), not only after the next
   statement's resync.
+- **Do not trust a session SET the driver sent under MARS**: the same copy-back
+  restores SET options, which send no ENVCHANGE, so `is_environment_known()`
+  cannot vouch for them. Under MARS take no same-value shortcut or cache hit
+  for such a SET unless `TdsClient::has_run_alone()`, read once the SET's
+  response has ended, says it overlapped no other request:
+  `SQL_ATTR_TXN_ISOLATION` sends every SET, as msodbcsql does, and
+  `apply_statement_options` caches a TEXTSIZE only then
+  ([registry entry 50](../../mssql-odbc/docs/parity-deviations.md)).
+  Test it beside another request
+  (`test_support::mars_sibling_with_rows_pending`) and with one admitted
+  while the SET runs.
 - **APD before IPD**: `SQLBindParameter`'s `bind_param_records` and
   `exec_common::snapshot_bound_params` are the only places in this crate that
   hold two DESC locks at once. Both lock APD before IPD, and that must stay the

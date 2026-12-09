@@ -1716,3 +1716,50 @@ msodbcsql build is measured.
     `case ENV_DATABASE`; `sqlcinfo.cpp`, `SQL_DATA_SOURCE_READ_ONLY`). The
     `*_after_a_mars_copy_back` unit tests pin this driver's side of both.
     Recorded by the change author; maintainer sign-off is pending review.
+
+50. **Under MARS, a `SET TEXTSIZE` that overlapped another request is sent
+    again by the next statement.** SQL Server copies a MARS request's whole
+    environment back when it ends, SET options included, with no ENVCHANGE
+    ([MS-TDS 2.2.7.9 under MARS](../../docs/protocols/spec-ambiguities.md)), so
+    a request that overlapped the driver's SET can undo it after that SET ends.
+    msodbcsql's `CheckOptions` sends `SET TEXTSIZE` only when the statement's
+    `SQL_ATTR_MAX_LENGTH` differs from the connection's `cchTextsize`
+    (`Sql/Ntdbms/sqlncli/odbc/sqlccmd.cpp:10583-10594`, `:10646`), which it
+    updates once the SET succeeds (`:10690-10697`). After an undo it keeps
+    skipping the SET, so statements run with the copied-back size: one asking
+    for no limit reads `varchar(max)`, `nvarchar(max)`, `varbinary(max)`, `text`
+    and `ntext` values truncated, with no diagnostic. Under MARS this driver
+    caches a TEXTSIZE it sent only if the SET ran alone: no other request was
+    running when the statement's session was admitted, and none was admitted
+    before the SET's response ended (`TdsClient::has_run_alone`). Otherwise the
+    next statement sends it again. A SET that ran alone cannot be undone and is
+    cached as msodbcsql caches it, so only a statement after an overlapped SET
+    pays a round trip msodbcsql does not. Statements that keep the login's
+    TEXTSIZE, which the driver never sent, send no SET on either driver. A
+    statement can still read an undone size if a request that overlapped its
+    SET ends between that SET and the statement; its next execute sets the size
+    again. The same copy-back is why this driver sends a same-value
+    `SQL_ATTR_TXN_ISOLATION` under MARS. That matches msodbcsql, which sends
+    every isolation SET (`sqlcmisc.cpp:1807-1822`), so it is not a deviation;
+    without MARS the same-value shortcut remains the gap tracked in
+    [#798](https://github.com/microsoft/mssql-rs/issues/798).
+
+    **Evidence level: source reading, not measured.** The msodbcsql paths are
+    read at master `0a67531419bbf3cc59d8833ba3159299ad4b6d51`. That the
+    copy-back restores SET options follows the SQL Server team's description,
+    which the ledger entry cites, and the measured database and language cases;
+    TEXTSIZE and isolation have not been measured. `MaxLengthIsSetAgainAfterMarsCopyBack`
+    (`attributes_test.cpp`, variation 67) asserts this driver's TEXTSIZE after
+    the copy-back and records msodbcsql's, and `SetTxnIsolationAgainAfterMarsCopyBack`
+    (variation 66) asserts the re-set level on both drivers; neither has been
+    run live yet. `a_mars_textsize_is_sent_again_after_a_sibling_ends`,
+    `a_mars_textsize_overlapped_while_it_runs_is_sent_again`,
+    `a_mars_textsize_set_alone_is_not_sent_again`,
+    `mars_statements_at_the_login_textsize_send_no_set` and
+    `a_mars_isolation_set_is_sent_again_after_a_sibling_ends`
+    (`mssql-odbc/src/api/txn.rs`) pin this driver's side, and
+    `a_lease_has_run_alone_until_another_request_overlaps_it`
+    (`mssql-tds/src/connection/mars.rs`) pins the overlap it reads. Recorded by
+    the change author for [#981](https://github.com/microsoft/mssql-rs/issues/981)
+    and [#980](https://github.com/microsoft/mssql-rs/issues/980); maintainer
+    sign-off is pending review.

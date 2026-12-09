@@ -539,7 +539,9 @@ pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlRet
 ///
 /// With an unchanged TEXTSIZE, both steady states
 /// (autocommit on, and manual-commit with a transaction already open and
-/// recorded) cost exactly one lock and no network round trip. The DBC lock is
+/// recorded) cost exactly one lock and no network round trip. Under MARS a
+/// TEXTSIZE whose SET overlapped another request is sent again by the next
+/// statement (see below). The DBC lock is
 /// never held across the `begin_transaction` await.
 pub(super) fn apply_statement_options(
     dbc: &DbcHandle,
@@ -596,6 +598,12 @@ pub(super) fn apply_statement_options(
             .await?;
         client.close_query().await
     });
+    // Under MARS a request that overlapped this SET copies its older TEXTSIZE
+    // back when it ends, with no ENVCHANGE (spec-ambiguities.md, MS-TDS 2.2.7.9
+    // under MARS). The value is cached only if the SET ran alone; otherwise the
+    // next statement sends it again, where msodbcsql trusts its cache
+    // (parity-deviations.md, 50).
+    let final_on_server = client.has_run_alone();
     let mut state = dbc.inner.lock().map_err(|_| {
         mssql_tds::error::Error::ImplementationError("connection state is poisoned".to_owned())
     })?;
@@ -607,7 +615,7 @@ pub(super) fn apply_statement_options(
         ));
     }
     // A cancelled SET may already have been applied on the server.
-    state.applied_max_length = result.is_ok().then_some(requested);
+    state.applied_max_length = (result.is_ok() && final_on_server).then_some(requested);
     result
 }
 
@@ -1203,7 +1211,13 @@ pub(super) fn set_txn_isolation(dbc: &DbcHandle, value: u64) -> SqlReturn {
         // never saw, so the cached value is no longer evidence about the server.
         // Forcing this batch to emit is what returns the session to the level
         // the new borrower asked for.
-        if level == state.txn_isolation && !state.server_isolation_unknown {
+        //
+        // It is never taken under MARS, as msodbcsql never takes one: a request
+        // that overlapped the SET copies its older isolation level back when it
+        // ends, with no ENVCHANGE (spec-ambiguities.md, MS-TDS 2.2.7.9 under
+        // MARS), so the cached level does not show what the session has (#980).
+        if level == state.txn_isolation && !state.server_isolation_unknown && !state.wire.is_mars()
+        {
             debug!(value, "{OP}: already at this isolation level");
             return SQL_SUCCESS;
         }
@@ -1522,7 +1536,7 @@ mod tests {
     use crate::api::odbc_types::{
         SQL_ATTR_AUTOCOMMIT, SQL_ATTR_CONNECTION_DEAD, SQL_ATTR_CONNECTION_TIMEOUT,
         SQL_ATTR_RESET_CONNECTION, SQL_ATTR_TXN_ISOLATION, SQL_CD_FALSE, SQL_CD_TRUE, SQL_COMMIT,
-        SQL_HANDLE_DBC, SQL_ROLLBACK, SqlInteger, SqlPointer,
+        SQL_HANDLE_DBC, SQL_ROLLBACK, SqlHandle, SqlInteger, SqlPointer,
     };
     use crate::test_support::{
         MockServer, TestHandles, connect_mock_server, connect_to_mock_with,
@@ -2546,6 +2560,182 @@ mod tests {
             )
         });
         assert_eq!((value, length), (1, 4));
+    }
+
+    fn exec_and_close(stmt: SqlHandle, sql: &str) {
+        let sql: Vec<u16> = sql.encode_utf16().collect();
+        let len = SqlInteger::try_from(sql.len()).unwrap();
+        assert_eq!(
+            unsafe { crate::api::SQLExecDirectW(stmt, sql.as_ptr(), len) },
+            SQL_SUCCESS
+        );
+        assert_eq!(unsafe { crate::api::SQLCloseCursor(stmt) }, SQL_SUCCESS);
+    }
+
+    /// Under MARS the SET runs beside the sibling's batch, which copies its own
+    /// isolation level back when it ends. Setting the level the driver still
+    /// reports must reach the server, as it does on msodbcsql, rather than take
+    /// the cached-value shortcut (#980).
+    #[test]
+    fn a_mars_isolation_set_is_sent_again_after_a_sibling_ends() {
+        use crate::test_support::mars_sibling_with_rows_pending;
+
+        let server = MockServer::start();
+        let mut h = TestHandles::with_env_dbc();
+        let sibling = mars_sibling_with_rows_pending(&mut h, &server, |_| {});
+
+        let sent = server.mars_sql_batch_count();
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE),
+            SQL_SUCCESS
+        );
+        assert_eq!(server.mars_sql_batch_count() - sent, 1);
+        assert_eq!(unsafe { crate::api::SQLCloseCursor(sibling) }, SQL_SUCCESS);
+
+        let sent = server.mars_sql_batch_count();
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            server.mars_sql_batch_count() - sent,
+            1,
+            "the level the sibling's batch may have undone is set again"
+        );
+        assert_eq!(get_attr(&h, SQL_ATTR_TXN_ISOLATION), SQL_TXN_SERIALIZABLE);
+    }
+
+    /// Under MARS a statement's TEXTSIZE, sent beside another statement's
+    /// batch, can be undone when that batch ends and copies its own TEXTSIZE
+    /// back, so the next execute sends it again where msodbcsql trusts its
+    /// cache (#981; parity-deviations.md, 50).
+    #[test]
+    fn a_mars_textsize_is_sent_again_after_a_sibling_ends() {
+        use crate::api::odbc_types::SQL_ATTR_MAX_LENGTH;
+        use crate::test_support::mars_sibling_with_rows_pending;
+
+        let server = MockServer::start();
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc_stmt();
+        let sibling = mars_sibling_with_rows_pending(&mut h, &server, |stmt| {
+            assert_eq!(
+                unsafe {
+                    crate::api::SQLSetStmtAttrW(stmt, SQL_ATTR_MAX_LENGTH, 8000usize as _, 0)
+                },
+                SQL_SUCCESS
+            );
+        });
+        let batches_to_execute = || {
+            let sent = server.mars_sql_batch_count();
+            exec_and_close(h.stmt, "SELECT 1");
+            server.mars_sql_batch_count() - sent
+        };
+
+        assert_eq!(
+            batches_to_execute(),
+            2,
+            "SET TEXTSIZE -1 runs beside the sibling's batch, then SELECT 1"
+        );
+        assert_eq!(unsafe { crate::api::SQLCloseCursor(sibling) }, SQL_SUCCESS);
+        assert_eq!(
+            batches_to_execute(),
+            2,
+            "the TEXTSIZE the sibling's batch may have copied back is set again"
+        );
+    }
+
+    /// A TEXTSIZE whose SET ran alone is final: nothing was running to copy an
+    /// older one back, so the next execute sends no SET, as on msodbcsql.
+    #[test]
+    fn a_mars_textsize_set_alone_is_not_sent_again() {
+        use crate::api::odbc_types::SQL_ATTR_MAX_LENGTH;
+
+        let server = MockServer::start();
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { crate::api::SQLSetStmtAttrW(h.stmt, SQL_ATTR_MAX_LENGTH, 8000usize as _, 0) },
+            SQL_SUCCESS
+        );
+        let batches_to_execute = || {
+            let sent = server.mars_sql_batch_count();
+            exec_and_close(h.stmt, "SELECT 1");
+            server.mars_sql_batch_count() - sent
+        };
+
+        assert_eq!(batches_to_execute(), 2, "SET TEXTSIZE 8000, then SELECT 1");
+        assert_eq!(batches_to_execute(), 1, "the TEXTSIZE set alone is kept");
+    }
+
+    /// The SET is judged once its response has ended: a request admitted while
+    /// it still ran overlaps it too, so its TEXTSIZE is sent again.
+    #[test]
+    fn a_mars_textsize_overlapped_while_it_runs_is_sent_again() {
+        use crate::api::odbc_types::SQL_ATTR_MAX_LENGTH;
+
+        let server = MockServer::start();
+        server.register_query(
+            "SET TEXTSIZE 8000",
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_millis(300)),
+        );
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { crate::api::SQLSetStmtAttrW(h.stmt, SQL_ATTR_MAX_LENGTH, 8000usize as _, 0) },
+            SQL_SUCCESS
+        );
+        let other = h.alloc_extra_stmt();
+
+        let sent = server.mars_sql_batch_count();
+        let raw = h.stmt as usize;
+        std::thread::scope(|scope| {
+            let setting = scope.spawn(move || exec_and_close(raw as SqlHandle, "SELECT 1"));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while server.mars_sql_batch_count() == sent {
+                assert!(
+                    Instant::now() < deadline,
+                    "the SET never reached the server"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            exec_and_close(other, "SELECT 1");
+            setting.join().unwrap();
+        });
+
+        let sent = server.mars_sql_batch_count();
+        exec_and_close(h.stmt, "SELECT 1");
+        assert_eq!(
+            server.mars_sql_batch_count() - sent,
+            2,
+            "the SET another request overlapped while it ran is sent again"
+        );
+    }
+
+    /// Only a TEXTSIZE the driver sent can be undone. Under MARS, statements
+    /// that keep the login's TEXTSIZE send no SET at all.
+    #[test]
+    fn mars_statements_at_the_login_textsize_send_no_set() {
+        let server = MockServer::start();
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let other = h.alloc_extra_stmt();
+        for stmt in [h.stmt, other, h.stmt] {
+            let sent = server.mars_sql_batch_count();
+            exec_and_close(stmt, "SELECT 1");
+            assert_eq!(server.mars_sql_batch_count() - sent, 1);
+        }
     }
 
     #[test]

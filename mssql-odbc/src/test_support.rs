@@ -857,28 +857,26 @@ pub(crate) fn mars_dbc_awaiting_env_resync(
     (h, server)
 }
 
-/// The query [`mars_switch_undone_by_a_sibling`] leaves rows of pending while
-/// the catalog switches; it answers 1, 2 and 3.
+/// The query [`mars_sibling_with_rows_pending`] leaves rows of pending; it
+/// answers 1, 2 and 3.
 pub(crate) const MARS_SIBLING_QUERY: &str = "SELECT n FROM sibling";
 
-/// Connects `h` with MARS to `server` and leaves it naming a database the
-/// server has left. `SQL_ATTR_CURRENT_CATALOG` switches to `tempdb` while a
-/// statement running [`MARS_SIBLING_QUERY`] has rows pending, `while_switched`
-/// runs, and closing that statement ends a batch that copies its own database,
-/// `master`, back with no ENVCHANGE (`docs/protocols/spec-ambiguities.md`,
-/// MS-TDS 2.2.7.9 under MARS). The driver still names `tempdb`, with the
-/// environment uncertain, and the resync a request admitted alone sends answers
-/// `master`.
-pub(crate) fn mars_switch_undone_by_a_sibling(
+/// Connects `h` with MARS to `server` and runs [`MARS_SIBLING_QUERY`] on a new
+/// statement, set up first by `prepare`, leaving its rows pending. Its batch is
+/// still running while what follows sends requests on other sessions, and
+/// closing the statement ends it: on SQL Server that copies the environment the
+/// batch started with back, with no ENVCHANGE
+/// (`docs/protocols/spec-ambiguities.md`, MS-TDS 2.2.7.9 under MARS). Returns
+/// the statement.
+pub(crate) fn mars_sibling_with_rows_pending(
     h: &mut TestHandles,
     server: &MockServer,
-    while_switched: impl FnOnce(&mut TestHandles),
-) {
-    use crate::api::odbc_types::{SQL_ATTR_CURRENT_CATALOG, SQL_NTS, SqlInteger, SqlPointer};
-    use crate::api::{SQLCloseCursor, SQLExecDirectW, SQLFetch, SQLSetConnectAttrW};
+    prepare: impl FnOnce(SqlHandle),
+) -> SqlHandle {
+    use crate::api::odbc_types::SqlInteger;
+    use crate::api::{SQLExecDirectW, SQLFetch};
     use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
 
-    server.set_database_change("USE [tempdb]", "tempdb");
     server.register_query(
         MARS_SIBLING_QUERY,
         QueryResponse::new(
@@ -888,6 +886,39 @@ pub(crate) fn mars_switch_undone_by_a_sibling(
                 .collect(),
         ),
     );
+    assert_eq!(
+        connect_to_mock_with(h, server, ";MARS_Connection=Yes"),
+        SQL_SUCCESS
+    );
+    let sibling = h.alloc_extra_stmt();
+    prepare(sibling);
+    let sql: Vec<SqlWChar> = MARS_SIBLING_QUERY.encode_utf16().collect();
+    let len = SqlInteger::try_from(sql.len()).unwrap();
+    assert_eq!(
+        unsafe { SQLExecDirectW(sibling, sql.as_ptr(), len) },
+        SQL_SUCCESS
+    );
+    assert_eq!(unsafe { SQLFetch(sibling) }, SQL_SUCCESS);
+    sibling
+}
+
+/// Connects `h` with MARS to `server` and leaves it naming a database the
+/// server has left. `SQL_ATTR_CURRENT_CATALOG` switches to `tempdb` while
+/// [`mars_sibling_with_rows_pending`]'s statement has rows pending,
+/// `while_switched` runs, and closing that statement ends a batch that copies
+/// its own database, `master`, back. The driver still names `tempdb`, with the
+/// environment uncertain, and the resync a request admitted alone sends answers
+/// `master`.
+pub(crate) fn mars_switch_undone_by_a_sibling(
+    h: &mut TestHandles,
+    server: &MockServer,
+    while_switched: impl FnOnce(&mut TestHandles),
+) {
+    use crate::api::odbc_types::{SQL_ATTR_CURRENT_CATALOG, SQL_NTS, SqlInteger, SqlPointer};
+    use crate::api::{SQLCloseCursor, SQLSetConnectAttrW};
+    use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+    server.set_database_change("USE [tempdb]", "tempdb");
     server.register_query(
         "SELECT DB_NAME(), @@LANGUAGE, CAST(NULL AS varchar(1))",
         QueryResponse::new(
@@ -903,18 +934,7 @@ pub(crate) fn mars_switch_undone_by_a_sibling(
             ])],
         ),
     );
-    assert_eq!(
-        connect_to_mock_with(h, server, ";MARS_Connection=Yes"),
-        SQL_SUCCESS
-    );
-    let sibling = h.alloc_extra_stmt();
-    let sql: Vec<SqlWChar> = MARS_SIBLING_QUERY.encode_utf16().collect();
-    let len = SqlInteger::try_from(sql.len()).unwrap();
-    assert_eq!(
-        unsafe { SQLExecDirectW(sibling, sql.as_ptr(), len) },
-        SQL_SUCCESS
-    );
-    assert_eq!(unsafe { SQLFetch(sibling) }, SQL_SUCCESS);
+    let sibling = mars_sibling_with_rows_pending(h, server, |_| {});
     let catalog: Vec<SqlWChar> = "tempdb\0".encode_utf16().collect();
     assert_eq!(
         unsafe {

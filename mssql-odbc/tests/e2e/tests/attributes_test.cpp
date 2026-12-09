@@ -2721,3 +2721,115 @@ ODBC_TEST_F(AttributesTest, ConnectionIntegerGetsReportTheValueWidth) {
         EXPECT_EQ(static_cast<SQLINTEGER>(sizeof(SQLUINTEGER)), written);
     }
 }
+
+namespace {
+
+// Connects `mars` with MARS_Connection=Yes and leaves its statement, with
+// SQL_ATTR_MAX_LENGTH `max_length` (0 keeps the default), on the first of more
+// rows than any receive window holds, so its batch is still running on the
+// server while the caller sends requests on other sessions.
+bool ConnectMarsWithRowsPending(SQLHENV env, AccessModeConnection& mars,
+                                SQLULEN max_length) {
+    const auto ok = [](SQLRETURN rc, SQLSMALLINT type, SQLHANDLE handle) {
+        EXPECT_SQL_OK(rc, type, handle);
+        return SQL_SUCCEEDED(rc);
+    };
+    auto connstr = ODBCTestUtils::ToSqlTStr("MARS_Connection=Yes;") +
+                   ODBCTestUtils::BuildConnectionString();
+    SqlTString sql = ODBCTestUtils::ToSqlTStr(
+        "SELECT TOP 200000 a.object_id FROM sys.all_objects a "
+        "CROSS JOIN sys.all_objects b");
+    return ok(SQLAllocHandle(SQL_HANDLE_DBC, env, &mars.dbc), SQL_HANDLE_ENV, env) &&
+           ok(SQLDriverConnect(mars.dbc, nullptr, connstr.data(), SQL_NTS,
+                               nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT),
+              SQL_HANDLE_DBC, mars.dbc) &&
+           ok(SQLAllocHandle(SQL_HANDLE_STMT, mars.dbc, &mars.stmt),
+              SQL_HANDLE_DBC, mars.dbc) &&
+           (max_length == 0 ||
+            ok(SQLSetStmtAttr(mars.stmt, SQL_ATTR_MAX_LENGTH,
+                              reinterpret_cast<SQLPOINTER>(max_length), 0),
+               SQL_HANDLE_STMT, mars.stmt)) &&
+           ok(SQLExecDirect(mars.stmt, sql.data(), SQL_NTS), SQL_HANDLE_STMT,
+              mars.stmt) &&
+           ok(SQLFetch(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+}
+
+SQLINTEGER MarsScalarInt(SQLHSTMT stmt, const std::string& query) {
+    SqlTString sql = ODBCTestUtils::ToSqlTStr(query);
+    EXPECT_SQL_OK(SQLExecDirect(stmt, sql.data(), SQL_NTS), SQL_HANDLE_STMT, stmt);
+    EXPECT_SQL_OK(SQLFetch(stmt), SQL_HANDLE_STMT, stmt);
+    SQLINTEGER value = 0;
+    EXPECT_SQL_OK(SQLGetData(stmt, 1, SQL_C_SLONG, &value, sizeof(value), nullptr),
+                  SQL_HANDLE_STMT, stmt);
+    SQLCloseCursor(stmt);
+    return value;
+}
+
+} // namespace
+
+// -------------------------------------------------------------------
+// Variation 66 - under MARS the isolation SET runs beside another statement's
+// pending rows, and that statement's batch copies its own isolation level back
+// when it ends: SQL Server merges every set option back ("Introducing Multiple
+// Active Result Sets (MARS) (2)"; docs/protocols/spec-ambiguities.md,
+// MS-TDS 2.2.7.9 under MARS), measured for the database, not yet for isolation.
+// Setting the level both drivers still report then reaches the server:
+// msodbcsql sends every isolation SET (sqlcmisc.cpp, SQL_ATTR_TXN_ISOLATION),
+// and this driver takes no same-value shortcut under MARS (#980). The level the
+// copy-back left is recorded until it is measured.
+// -------------------------------------------------------------------
+ODBC_TEST_F(AttributesTest, SetTxnIsolationAgainAfterMarsCopyBack) {
+    AccessModeConnection mars;
+    ASSERT_TRUE(ConnectMarsWithRowsPending(env_, mars, 0));
+    SQLHSTMT probe = SQL_NULL_HSTMT;
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, mars.dbc, &probe),
+                  SQL_HANDLE_DBC, mars.dbc);
+    const auto isolation = [&] {
+        return MarsScalarInt(probe,
+                             "SELECT CAST(transaction_isolation_level AS int) "
+                             "FROM sys.dm_exec_requests WHERE session_id = @@SPID "
+                             "AND request_id = CURRENT_REQUEST_ID()");
+    };
+    const auto serializable = [&] {
+        return SQLSetConnectAttr(
+            mars.dbc, SQL_ATTR_TXN_ISOLATION,
+            reinterpret_cast<SQLPOINTER>(static_cast<SQLULEN>(SQL_TXN_SERIALIZABLE)),
+            SQL_IS_UINTEGER);
+    };
+
+    EXPECT_SQL_OK(serializable(), SQL_HANDLE_DBC, mars.dbc);
+    EXPECT_SQL_OK(SQLCloseCursor(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+    RecordProperty("isolation_after_copy_back", static_cast<int>(isolation()));
+    EXPECT_SQL_OK(serializable(), SQL_HANDLE_DBC, mars.dbc);
+    EXPECT_EQ(4, isolation());
+    SQLFreeHandle(SQL_HANDLE_STMT, probe);
+}
+
+// -------------------------------------------------------------------
+// Variation 67 - under MARS a statement's TEXTSIZE, sent beside another
+// statement's pending rows, can be undone the same way when that statement's
+// batch ends and copies its own TEXTSIZE back (as in 66, not yet measured).
+// The next execute sends it again here, so the statement reads the unlimited
+// size it asked for (#981). msodbcsql trusts the TEXTSIZE it last sent
+// (sqlccmd.cpp, CheckOptions) and skips the SET, so its second read shows
+// what the copy-back left; it is recorded until measured (parity-deviations
+// entry 50).
+// -------------------------------------------------------------------
+ODBC_TEST_F(AttributesTest, MaxLengthIsSetAgainAfterMarsCopyBack) {
+    AccessModeConnection mars;
+    ASSERT_TRUE(ConnectMarsWithRowsPending(env_, mars, 8000));
+    SQLHSTMT unlimited = SQL_NULL_HSTMT;
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, mars.dbc, &unlimited),
+                  SQL_HANDLE_DBC, mars.dbc);
+
+    EXPECT_EQ(-1, MarsScalarInt(unlimited, "SELECT @@TEXTSIZE"));
+    EXPECT_SQL_OK(SQLCloseCursor(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+    const SQLINTEGER after = MarsScalarInt(unlimited, "SELECT @@TEXTSIZE");
+    const char* leg = std::getenv("ODBC_TEST_TARGET");
+    if (leg && std::string(leg) == "msodbcsql") {
+        RecordProperty("textsize_after_copy_back", static_cast<int>(after));
+    } else {
+        EXPECT_EQ(-1, after);
+    }
+    SQLFreeHandle(SQL_HANDLE_STMT, unlimited);
+}
