@@ -215,8 +215,7 @@ wrappers (the number is in the record's `osError` and the Errors line's
 `system error`); no platform function name, hex status or type name reaches
 the text report. The JSON report keeps `tlsFailure` and its `phases` as they
 are, and its `errors[].message` has the same plain wording for the records of
-diagnose's own checks (`tls`, `client`, `sspi`, `gssapi`, `superseded` ones
-included), with the platform's symbolic status of a TLS failure, when the
+diagnose's own checks (`tls`, `client`, `sspi`, `gssapi`), with the platform's symbolic status of a TLS failure, when the
 library gives one, in the record's `code` (`SEC_E_UNTRUSTED_ROOT`); no string
 anywhere in the JSON carries the library's text. A period is never added after
 a URL a message ends with.
@@ -679,7 +678,13 @@ FAILED; TLS failure: untrusted certificate chain" when it failed), with no
 "diagnose's own check" wrapper and nothing when it has no phases; whenever the
 row shows details of diagnose's own attempt, the Limitations say once that the
 evidence comes from diagnose's own connection. The JSON check keeps every
-phase, the login's included.
+phase, the login's included. The errors of diagnose's own attempts after
+sqlcmd's own connection failed, the evidence login and the handshake that stops
+before the login alike, are not recorded: the JSON `errors` lists what the text
+report prints (the driver's records and the preliminary checks' own), and what
+those attempts found stays in the findings (a failed handshake's reason, with
+its symbolic status), the check's fields and phases (`tlsFailure`,
+`failedPhase`, `diagnosticClient`), the classification and the limitations.
 No finding compares the two connections beyond the cases where the server
 refuses sqlcmd's connection but accepts diagnose's.
 

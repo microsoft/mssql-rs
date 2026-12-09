@@ -4772,9 +4772,11 @@ impl Diagnosis {
                 self.spn_source = SPN_SERVER_SPN;
             }
             let tds = self.checks.drain(checks..).next();
-            for error in &mut self.errors[errors..] {
-                error.superseded = true;
-            }
+            // What diagnose's own login found stays in the findings, the
+            // check's fields and phases and the classification, but its
+            // errors are not recorded: sqlcmd's own connection failed, and
+            // its records are the report's errors.
+            self.errors.truncate(errors);
             // The result is the driver's: mssql-tds's own outcome is evidence.
             self.authentication = Some(auth);
             self.server = None;
@@ -11160,13 +11162,13 @@ pub(crate) mod tests {
         );
         let driver = report.errors.iter().find(|e| e.source == "driver").unwrap();
         assert!(!driver.superseded);
-        let evidence: Vec<&ErrorRecord> = report
-            .errors
-            .iter()
-            .filter(|e| e.source != "driver")
-            .collect();
-        assert!(!evidence.is_empty(), "{:#?}", report.errors);
-        assert!(evidence.iter().all(|e| e.superseded), "{evidence:#?}");
+        // The evidence login's own errors are not recorded: the driver's are
+        // the report's, and the login's facts are in the check.
+        assert!(
+            report.errors.iter().all(|e| e.source == "driver"),
+            "{:#?}",
+            report.errors
+        );
         assert_eq!(report.outcome, DiagnosticOutcome::IssueDetected);
         let session = report
             .checks
@@ -11214,13 +11216,11 @@ pub(crate) mod tests {
         assert_eq!(driver.number, Some(17892));
         assert_eq!(driver.sql_state.as_deref(), Some("42000"));
         assert!(!driver.superseded);
-        let evidence: Vec<&ErrorRecord> = report
-            .errors
-            .iter()
-            .filter(|e| e.source != "driver")
-            .collect();
-        assert!(!evidence.is_empty(), "{report:#?}");
-        assert!(evidence.iter().all(|e| e.superseded));
+        assert!(
+            report.errors.iter().all(|e| e.source == "driver"),
+            "{:#?}",
+            report.errors
+        );
         let session = report
             .checks
             .iter()
@@ -20556,6 +20556,7 @@ pub(crate) mod tests {
             report.findings
         );
         assert_eq!(report.errors.len(), 1, "{:#?}", report.errors);
+        assert_eq!(report.errors[0].source, "driver");
         eprintln!("{}", report::text(&report));
     }
 
@@ -20582,6 +20583,8 @@ pub(crate) mod tests {
         assert_eq!(said.len(), 1, "{:#?}", report.findings);
         assert!(said[0].starts_with(HANDSHAKE_FAILED), "{said:?}");
         assert_eq!(report.exit_code(), 0);
+        // The failed handshake is a finding only: it leaves no error record.
+        assert!(report.errors.is_empty(), "{:#?}", report.errors);
     }
 
     /// A handshake that is not answered within the time limit is said so in
@@ -20599,6 +20602,11 @@ pub(crate) mod tests {
         let report = run(refused);
         assert_eq!(handshake_findings(&report), [HANDSHAKE_TIMED_OUT]);
         assert_eq!(report.authentication, Some(AuthOutcome::Failed));
+        assert!(
+            report.errors.iter().all(|e| e.source == "driver"),
+            "{:#?}",
+            report.errors
+        );
         let finding = report
             .findings
             .iter()
@@ -20617,6 +20625,7 @@ pub(crate) mod tests {
         let report = run(connected);
         assert_eq!(handshake_findings(&report), [HANDSHAKE_TIMED_OUT]);
         assert_eq!(report.outcome, DiagnosticOutcome::Passed, "{report:#?}");
+        assert!(report.errors.is_empty(), "{:#?}", report.errors);
     }
 
     /// When sqlcmd's own connection fails and diagnose's own login connects
@@ -20743,7 +20752,41 @@ pub(crate) mod tests {
             .filter(|l| l.id == Some("diagnose.limitation.diagnostic_client"))
             .count();
         assert_eq!(own, 1, "{:#?}", report.limitations);
-        eprintln!("{text}");
+        // The evidence login's own errors are not recorded: the JSON lists
+        // exactly the errors the text prints, the driver's, with no
+        // superseded record, while the finding keeps the status.
+        let json = report::json(&report).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let listed = value["errors"].as_array().unwrap();
+        let printed: Vec<&ErrorRecord> = report
+            .errors
+            .iter()
+            .filter(|e| !e.superseded && (e.source != "driver" || e.printed.is_some()))
+            .collect();
+        assert!(!printed.is_empty(), "{:#?}", report.errors);
+        assert_eq!(listed.len(), printed.len(), "{json}");
+        for (record, error) in listed.iter().zip(&printed) {
+            assert_eq!(record["source"], "driver", "{json}");
+            assert!(record.get("superseded").is_none(), "{json}");
+            assert_eq!(
+                record["message"],
+                error.message.render("en-US").as_str(),
+                "{json}"
+            );
+            assert!(text.contains(&*error.message.render("en-US")), "{text}");
+        }
+        assert!(!json.contains("\"fromMessageText\""), "{json}");
+        let finding = report
+            .findings
+            .iter()
+            .map(|f| f.text.render("en-US"))
+            .find(|f| f.starts_with("The TLS handshake failed"))
+            .unwrap_or_else(|| panic!("{:#?}", report.findings));
+        if cfg!(windows) {
+            assert!(finding.contains("(SEC_E_UNTRUSTED_ROOT)"), "{finding}");
+        }
+        assert!(plain::leaks(&json).is_empty(), "{json}");
+        eprintln!("{text}\n{json}");
     }
 
     /// A failed handshake of diagnose's own is not reported twice, nor when

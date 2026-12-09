@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-sqlcmd`: sqlcmd diagnose no longer records the errors of its own
+  evidence attempts after sqlcmd's own connection failed. The evidence login
+  and the TLS-only handshake still add their findings (for example "The TLS
+  handshake failed: ... (SEC_E_UNTRUSTED_ROOT)."), the connection attempt's
+  `tlsFailure`, `failedPhase`, `diagnosticClient` and phases, the
+  classification and the limitations, but their errors no longer appear in
+  the JSON `errors` as `superseded` records: it lists the errors the text
+  report prints (the driver's records and the preliminary checks' own). Keys,
+  values and `contractVersion` (`1.0`) are unchanged; other `superseded`
+  records (a transport sqlcmd moved past) are kept as before.
+
 - `mssql-sqlcmd`: sqlcmd diagnose shows TLS and client failures in plain
   words. A TLS failure reads "The TLS handshake failed: the server's
   certificate chain was issued by an authority that is not trusted
