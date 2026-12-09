@@ -16,19 +16,15 @@ use tracing::{debug, warn};
 
 use crate::prepared::{PreparedPlans, RpcProcCall};
 use crate::protocol::{
-    PACKET_HEADER_SIZE, PacketHeader, PacketStatus, PacketType, ProtocolError, TM_BEGIN_NEW_XACT,
-    TM_BEGIN_XACT, TM_COMMIT_XACT, TM_ROLLBACK_XACT, build_attention_ack_packet,
-    build_commit_without_transaction_tokens, build_done_token, build_done_token_with_status,
-    build_error_response, build_query_results, build_terminal_error_tokens,
-    build_transaction_manager_response_for, build_update_count_response, parse_sql_batch,
-    parse_transaction_descriptor_header, parse_transaction_manager_flags,
-    parse_transaction_manager_request, prepend_env_changes, prepend_info_tokens,
+    PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError, TM_BEGIN_XACT, TM_COMMIT_XACT,
+    TM_ROLLBACK_XACT, answer_transaction_manager_request, build_attention_ack_packet,
+    build_done_token, build_done_token_with_status, build_error_response, build_query_results,
+    build_reset_connection_envchange_token, build_update_count_response, debug_assert_packets_fit,
+    frame_message, frame_packets, parse_sql_batch, parse_transaction_descriptor_header,
+    parse_transaction_manager_flags, parse_transaction_manager_request, prepend_env_changes,
     prepend_reset_connection_ack,
 };
-use crate::query_response::{
-    ATTENTION_DELAY_KEY, QueryRegistry, TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY,
-    TM_COMMIT_DELAY_KEY, TM_COMMIT_ERROR_KEY, TM_INFO_KEY, TM_ROLLBACK_DELAY_KEY, TerminalError,
-};
+use crate::query_response::{ATTENTION_DELAY_KEY, QueryRegistry, TerminalError};
 
 /// `MC-SMP 2.2.1`: SMP magic byte (`SMID`).
 pub const SMP_ID: u8 = 0x53;
@@ -354,6 +350,7 @@ impl ServerSmpSession {
     }
 
     fn enqueue_tds_response(&mut self, response: BytesMut, config: &SmpMockConfig) {
+        debug_assert_packets_fit(&response);
         if config.emit_zero_byte_data_before_response {
             self.pending_sends.push_back(Bytes::new());
         }
@@ -1036,8 +1033,9 @@ async fn process_session_tds_packets(
                 // MS-TDS 2.2.5.3.2).
                 let refusal = match request_type {
                     _ if !requests_pending_elsewhere => None,
-                    TM_COMMIT_XACT | TM_ROLLBACK_XACT => Some((
+                    TM_COMMIT_XACT | TM_ROLLBACK_XACT => Some(TerminalError::new(
                         3981,
+                        16,
                         "The transaction operation cannot be performed because there are \
                          pending requests working on this transaction.",
                     )),
@@ -1045,96 +1043,35 @@ async fn process_session_tds_packets(
                         if parse_transaction_descriptor_header(packet_body)
                             .is_some_and(|(descriptor, _)| descriptor == 0) =>
                     {
-                        Some((
+                        Some(TerminalError::new(
                             3988,
+                            16,
                             "New transaction is not allowed because there are other threads \
                              running in the session.",
                         ))
                     }
                     _ => None,
                 };
-                if let Some((number, message)) = refusal {
-                    let tokens =
-                        build_terminal_error_tokens(&TerminalError::new(number, 16, message));
-                    let total = (PACKET_HEADER_SIZE + tokens.len()) as u16;
-                    let mut pkt = BytesMut::with_capacity(total as usize);
-                    PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
-                    pkt.extend_from_slice(&tokens);
-                    let resp = if wants_reset_ack {
-                        prepend_reset_connection_ack(pkt)
-                    } else {
-                        pkt
-                    };
-                    dispatch_response(
-                        session,
-                        resp_tx,
-                        config,
-                        sid,
-                        None,
-                        resp,
-                        AfterResponse::Nothing,
-                    );
-                    continue;
-                }
-                let delay_key = match request_type {
-                    TM_BEGIN_XACT => Some(TM_BEGIN_DELAY_KEY),
-                    TM_COMMIT_XACT => Some(TM_COMMIT_DELAY_KEY),
-                    TM_ROLLBACK_XACT => Some(TM_ROLLBACK_DELAY_KEY),
-                    _ => None,
-                };
-                let delay = if let Some(key) = delay_key {
-                    query_registry.lock().await.get(key).and_then(|r| r.delay)
+                let answer = answer_transaction_manager_request(
+                    &*query_registry.lock().await,
+                    request_type,
+                    flags,
+                    refusal.as_ref(),
+                );
+                let tokens = if wants_reset_ack {
+                    let mut tokens = build_reset_connection_envchange_token();
+                    tokens.extend_from_slice(&answer.tokens);
+                    tokens
                 } else {
-                    None
+                    answer.tokens
                 };
-                let commit_fails = request_type == TM_COMMIT_XACT
-                    && query_registry
-                        .lock()
-                        .await
-                        .get(TM_COMMIT_ERROR_KEY)
-                        .is_some();
-                let tokens = if commit_fails {
-                    build_commit_without_transaction_tokens()
-                } else {
-                    build_transaction_manager_response_for(
-                        request_type,
-                        flags.is_some_and(|f| f & TM_BEGIN_NEW_XACT != 0),
-                    )
-                };
-                let tm_info = query_registry
-                    .lock()
-                    .await
-                    .get(TM_INFO_KEY)
-                    .map(|r| r.info_tokens.clone());
-                let tokens = match tm_info {
-                    Some(info) => prepend_info_tokens(&info, tokens),
-                    None => tokens,
-                };
-                let total = (PACKET_HEADER_SIZE + tokens.len()) as u16;
-                let mut pkt = BytesMut::with_capacity(total as usize);
-                PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
-                pkt.extend_from_slice(&tokens);
-                let resp = if wants_reset_ack {
-                    prepend_reset_connection_ack(pkt)
-                } else {
-                    pkt
-                };
-                let completion_delay = if request_type == TM_BEGIN_XACT && !commit_fails {
-                    query_registry
-                        .lock()
-                        .await
-                        .get(TM_BEGIN_COMPLETION_DELAY_KEY)
-                        .and_then(|r| r.delay)
-                } else {
-                    None
-                };
-                match completion_delay {
+                match answer.completion_delay {
                     Some(completion_delay) => dispatch_begun_then_done(
                         session,
                         resp_tx,
                         sid,
-                        delay,
-                        resp,
+                        answer.delay,
+                        tokens,
                         completion_delay,
                     ),
                     None => dispatch_response(
@@ -1142,8 +1079,8 @@ async fn process_session_tds_packets(
                         resp_tx,
                         config,
                         sid,
-                        delay,
-                        resp,
+                        answer.delay,
+                        frame_message(PacketType::TabularResult, tokens),
                         AfterResponse::Nothing,
                     ),
                 }
@@ -1219,33 +1156,22 @@ fn dispatch_response(
     }
 }
 
-/// Sends a one-packet BEGIN response (after `delay`) in two parts, as
-/// [`TM_BEGIN_COMPLETION_DELAY_KEY`] asks: its transaction ENVCHANGE in a packet
-/// without EOM, then its final DONE once `completion_delay` passes. The request
-/// stays in flight in between, so an ATTENTION then cancels only the DONE: the
-/// transaction has begun.
+/// Sends a BEGIN response's `tokens` (after `delay`) in two parts, as
+/// [`TM_BEGIN_COMPLETION_DELAY_KEY`](crate::query_response::TM_BEGIN_COMPLETION_DELAY_KEY)
+/// asks: everything before its final DONE in packets without EOM, then the DONE
+/// once `completion_delay` passes. The request stays in flight in between, so an
+/// ATTENTION then cancels only the DONE: the transaction has begun.
 fn dispatch_begun_then_done(
     session: &mut ServerSmpSession,
     resp_tx: &mpsc::UnboundedSender<CompletedResponse>,
     sid: u16,
     delay: Option<Duration>,
-    response: BytesMut,
+    tokens: BytesMut,
     completion_delay: Duration,
 ) {
-    let packet = |payload: &[u8], id: u8, last: bool| {
-        let total = (PACKET_HEADER_SIZE + payload.len()) as u16;
-        let mut header = PacketHeader::new(PacketType::TabularResult, total, id);
-        if !last {
-            header.status = PacketStatus::normal();
-        }
-        let mut packet = BytesMut::with_capacity(usize::from(total));
-        header.write(&mut packet);
-        packet.extend_from_slice(payload);
-        packet
-    };
-    let split = response.len() - build_done_token(0).len();
-    let begun = packet(&response[PACKET_HEADER_SIZE..split], 1, false);
-    let done = packet(&response[split..], 2, true);
+    let split = tokens.len() - build_done_token(0).len();
+    let (begun, next_id) = frame_packets(PacketType::TabularResult, &tokens[..split], 1, false);
+    let (done, _) = frame_packets(PacketType::TabularResult, &tokens[split..], next_id, true);
     let tx = resp_tx.clone();
     let handle = tokio::spawn(async move {
         if let Some(delay) = delay {
@@ -1271,7 +1197,11 @@ fn dispatch_begun_then_done(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query_response::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+    use crate::protocol::test_oracle::{message_payload, token_names};
+    use crate::query_response::{
+        ColumnDefinition, ColumnValue, InfoMessage, QueryResponse, Row, SqlDataType,
+        TM_BEGIN_COMPLETION_DELAY_KEY, TM_COMMIT_DELAY_KEY, TM_INFO_KEY,
+    };
 
     async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, hdr: SmpHeader, payload: &[u8]) {
         let mut raw = [0u8; SMP_HEADER_SIZE];
@@ -1817,115 +1747,207 @@ mod tests {
         assert_eq!(details.smp_fin_count, 1);
     }
 
-    #[tokio::test]
-    async fn commit_while_another_request_has_unsent_output_fails_with_3981() {
-        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
-        let rows: Vec<Row> = (0..10_000)
-            .map(|i| Row::new(vec![ColumnValue::Int(i)]))
-            .collect();
-        registry.lock().await.register(
-            "SELECT BIG",
-            QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
-        );
-        let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
-        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
-        write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
-        // SID 0's result outgrows the client's window of four frames and stalls.
-        let big = build_sql_batch_packet("SELECT BIG");
-        write_frame(&mut client_io, SmpHeader::data(0, big.len(), 1, 4), &big).await;
-
-        let mut commit_body = Vec::new();
-        commit_body.extend_from_slice(&22u32.to_le_bytes());
-        commit_body.extend_from_slice(&18u32.to_le_bytes());
-        commit_body.extend_from_slice(&2u16.to_le_bytes());
-        commit_body.extend_from_slice(&0x55u64.to_le_bytes());
-        commit_body.extend_from_slice(&1u32.to_le_bytes());
-        commit_body.extend_from_slice(&TM_COMMIT_XACT.to_le_bytes());
-        commit_body.extend_from_slice(&[0, 0]); // no name, no new transaction
-        let commit = tds_packet(PacketType::TransactionManager as u8, 0x01, &commit_body);
-        write_frame(
-            &mut client_io,
-            SmpHeader::data(1, commit.len(), 1, 4),
-            &commit,
-        )
-        .await;
-
-        let answer = loop {
-            let (hdr, body) = read_frame_within(&mut client_io).await;
-            if hdr.sid == 1 {
-                break body;
-            }
-        };
-        assert_eq!(answer[PACKET_HEADER_SIZE], 0xAA, "ERROR token");
-        let number = u32::from_le_bytes(
-            answer[PACKET_HEADER_SIZE + 3..PACKET_HEADER_SIZE + 7]
-                .try_into()
-                .unwrap(),
-        );
-        assert_eq!(number, 3981);
-
-        drop(client_io);
-        let (result, _) = server_task.await.unwrap();
-        result.unwrap();
+    /// The ALL_HEADERS and body of a transaction manager request of
+    /// `request_type` under `descriptor`, naming nothing and setting no flags.
+    fn tm_body(request_type: u16, descriptor: u64) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&22u32.to_le_bytes());
+        body.extend_from_slice(&18u32.to_le_bytes());
+        body.extend_from_slice(&2u16.to_le_bytes());
+        body.extend_from_slice(&descriptor.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&request_type.to_le_bytes());
+        body.extend_from_slice(&[0, 0]);
+        body
     }
 
-    /// As SQL Server 2025 answers it, a BEGIN outside a transaction fails with
-    /// 3988 while another request has unsent output. One inside a transaction
-    /// was not measured, so it is answered as usual.
+    fn tm_info(message: String) -> QueryResponse {
+        QueryResponse::new(Vec::new(), Vec::new())
+            .with_info_tokens(vec![InfoMessage::new(50010, 10, message)])
+    }
+
+    /// The packets of the next whole message the mock sends on `sid`.
+    async fn message_on<R: AsyncRead + Unpin>(r: &mut R, sid: u16) -> Vec<u8> {
+        let mut wire = Vec::new();
+        loop {
+            let (hdr, body) = read_frame_within(r).await;
+            if hdr.sid == sid && hdr.flags == SmpFlags::Data {
+                wire.extend_from_slice(&body);
+                if body[1] & 0x01 != 0 {
+                    return wire;
+                }
+            }
+        }
+    }
+
+    /// A COMMIT fails with 3981 while another session's result stalls on the
+    /// client's window. The refusal is a transaction manager response like any
+    /// other: `TM_INFO_KEY`'s INFO precedes it however long it is, and
+    /// `TM_COMMIT_DELAY_KEY` holds it back.
     #[tokio::test]
-    async fn begin_outside_a_transaction_while_another_request_has_unsent_output_fails_with_3988() {
-        for (descriptor, refused) in [(0u64, true), (0x55, false)] {
+    async fn commit_while_another_request_has_unsent_output_fails_with_3981() {
+        let delay = Duration::from_millis(300);
+        for (info, delayed) in [(None, false), (Some("x".repeat(3000)), false), (None, true)] {
             let registry = Arc::new(Mutex::new(QueryRegistry::new()));
             let rows: Vec<Row> = (0..10_000)
                 .map(|i| Row::new(vec![ColumnValue::Int(i)]))
                 .collect();
-            registry.lock().await.register(
-                "SELECT BIG",
-                QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
-            );
+            {
+                let mut registry = registry.lock().await;
+                registry.register(
+                    "SELECT BIG",
+                    QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
+                );
+                if let Some(info) = &info {
+                    registry.register(TM_INFO_KEY, tm_info(info.clone()));
+                }
+                if delayed {
+                    registry.register(
+                        TM_COMMIT_DELAY_KEY,
+                        QueryResponse::new(Vec::new(), Vec::new()).with_delay(delay),
+                    );
+                }
+            }
             let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
             write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
             write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
+            // SID 0's result outgrows the client's window of four frames and stalls.
             let big = build_sql_batch_packet("SELECT BIG");
             write_frame(&mut client_io, SmpHeader::data(0, big.len(), 1, 4), &big).await;
 
-            let mut begin_body = Vec::new();
-            begin_body.extend_from_slice(&22u32.to_le_bytes());
-            begin_body.extend_from_slice(&18u32.to_le_bytes());
-            begin_body.extend_from_slice(&2u16.to_le_bytes());
-            begin_body.extend_from_slice(&descriptor.to_le_bytes());
-            begin_body.extend_from_slice(&1u32.to_le_bytes());
-            begin_body.extend_from_slice(&TM_BEGIN_XACT.to_le_bytes());
-            begin_body.extend_from_slice(&[0, 0]); // isolation level, no name
-            let begin = tds_packet(PacketType::TransactionManager as u8, 0x01, &begin_body);
+            let commit = tds_packet(
+                PacketType::TransactionManager as u8,
+                0x01,
+                &tm_body(TM_COMMIT_XACT, 0x55),
+            );
+            let sent = tokio::time::Instant::now();
             write_frame(
                 &mut client_io,
-                SmpHeader::data(1, begin.len(), 1, 4),
-                &begin,
+                SmpHeader::data(1, commit.len(), 1, 4),
+                &commit,
             )
             .await;
 
-            let answer = loop {
-                let (hdr, body) = read_frame_within(&mut client_io).await;
-                if hdr.sid == 1 {
-                    break body;
-                }
-            };
-            if refused {
-                assert_eq!(answer[PACKET_HEADER_SIZE], 0xAA, "ERROR token");
-                let number = u32::from_le_bytes(
-                    answer[PACKET_HEADER_SIZE + 3..PACKET_HEADER_SIZE + 7]
-                        .try_into()
-                        .unwrap(),
-                );
-                assert_eq!(number, 3988);
-            } else {
-                assert_eq!(answer[PACKET_HEADER_SIZE], 0xE3, "ENVCHANGE beginning it");
+            let answer = message_on(&mut client_io, 1).await;
+            let waited = sent.elapsed();
+            let mut expected = vec!["ERROR 3981", "DONE"];
+            if info.is_some() {
+                expected.insert(0, "INFO 50010");
             }
+            assert_eq!(token_names(&message_payload(&answer)), expected);
+            assert!(!delayed || waited >= delay, "answered after {waited:?}");
 
             drop(client_io);
             let (result, _) = server_task.await.unwrap();
             result.unwrap();
+        }
+    }
+
+    /// As SQL Server 2025 answers it, a BEGIN outside a transaction fails with
+    /// 3988 while another request has unsent output. One inside a transaction
+    /// was not measured, so it is answered as usual. Either way
+    /// `TM_INFO_KEY`'s INFO comes first.
+    #[tokio::test]
+    async fn begin_outside_a_transaction_while_another_request_has_unsent_output_fails_with_3988() {
+        for (descriptor, refused) in [(0u64, true), (0x55, false)] {
+            for with_info in [false, true] {
+                let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+                let rows: Vec<Row> = (0..10_000)
+                    .map(|i| Row::new(vec![ColumnValue::Int(i)]))
+                    .collect();
+                {
+                    let mut registry = registry.lock().await;
+                    registry.register(
+                        "SELECT BIG",
+                        QueryResponse::new(
+                            vec![ColumnDefinition::new("n", SqlDataType::Int)],
+                            rows,
+                        ),
+                    );
+                    if with_info {
+                        registry.register(TM_INFO_KEY, tm_info("tm info".to_string()));
+                    }
+                }
+                let (mut client_io, server_task) =
+                    spawn_mock_with(SmpMockConfig::default(), registry);
+                write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+                write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
+                let big = build_sql_batch_packet("SELECT BIG");
+                write_frame(&mut client_io, SmpHeader::data(0, big.len(), 1, 4), &big).await;
+
+                let begin = tds_packet(
+                    PacketType::TransactionManager as u8,
+                    0x01,
+                    &tm_body(TM_BEGIN_XACT, descriptor),
+                );
+                write_frame(
+                    &mut client_io,
+                    SmpHeader::data(1, begin.len(), 1, 4),
+                    &begin,
+                )
+                .await;
+
+                let answer = message_on(&mut client_io, 1).await;
+                let mut expected = vec![if refused { "ERROR 3988" } else { "ENVCHANGE" }, "DONE"];
+                if with_info {
+                    expected.insert(0, "INFO 50010");
+                }
+                assert_eq!(
+                    token_names(&message_payload(&answer)),
+                    expected,
+                    "descriptor {descriptor:#x}"
+                );
+
+                drop(client_io);
+                let (result, _) = server_task.await.unwrap();
+                result.unwrap();
+            }
+        }
+    }
+
+    /// A transaction response that outgrows one packet, here through a long
+    /// `TM_INFO_KEY` message, is framed into packets that fit the 4096 bytes
+    /// the login granted, also when `TM_BEGIN_COMPLETION_DELAY_KEY` sends it in
+    /// two parts after a RESETCONNECTION acknowledgment.
+    #[tokio::test]
+    async fn transaction_response_with_a_long_info_message_spans_packets() {
+        for (held_done, reset) in [(false, false), (true, false), (true, true)] {
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            {
+                let mut registry = registry.lock().await;
+                registry.register(TM_INFO_KEY, tm_info("x".repeat(3000)));
+                if held_done {
+                    registry.register(
+                        TM_BEGIN_COMPLETION_DELAY_KEY,
+                        QueryResponse::new(Vec::new(), Vec::new())
+                            .with_delay(Duration::from_millis(10)),
+                    );
+                }
+            }
+            let (mut client_io, _server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+            write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+            let status = if reset { 0x09 } else { 0x01 };
+            let begin = tds_packet(
+                PacketType::TransactionManager as u8,
+                status,
+                &tm_body(TM_BEGIN_XACT, 0),
+            );
+            write_frame(
+                &mut client_io,
+                SmpHeader::data(0, begin.len(), 1, 4),
+                &begin,
+            )
+            .await;
+
+            let mut expected = vec!["INFO 50010", "ENVCHANGE", "DONE"];
+            if reset {
+                expected.insert(0, "ENVCHANGE");
+            }
+            assert_eq!(
+                token_names(&message_payload(&message_on(&mut client_io, 0).await)),
+                expected,
+                "DONE held back: {held_done}, RESETCONNECTION: {reset}"
+            );
         }
     }
 }

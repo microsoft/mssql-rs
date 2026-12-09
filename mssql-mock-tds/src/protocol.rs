@@ -3,8 +3,13 @@
 
 //! TDS Protocol implementation for the mock server
 
+use crate::query_response::{
+    QueryRegistry, TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY,
+    TM_COMMIT_ERROR_KEY, TM_INFO_KEY, TM_ROLLBACK_DELAY_KEY, TerminalError,
+};
 use bytes::{Buf, BufMut, BytesMut};
 use std::io;
+use std::time::Duration;
 use thiserror::Error;
 use tracing::debug;
 
@@ -1180,6 +1185,62 @@ pub fn prepend_info_tokens(
     prefixed
 }
 
+/// A transaction manager response (MS-TDS 2.2.6.9) as the registered `TM_*`
+/// keys shape it.
+pub(crate) struct TransactionManagerAnswer {
+    /// How long the request's delay key holds the response back.
+    pub(crate) delay: Option<Duration>,
+    /// [`TM_INFO_KEY`]'s INFO tokens, then the outcome's.
+    pub(crate) tokens: BytesMut,
+    /// How long [`TM_BEGIN_COMPLETION_DELAY_KEY`] holds back a BEGIN's final
+    /// DONE after the rest of its response.
+    pub(crate) completion_delay: Option<Duration>,
+}
+
+/// Answers a transaction manager request, or refuses it with `refusal`. Every
+/// outcome takes its delay and [`TM_INFO_KEY`]'s INFO from `registry`, as
+/// those keys promise for failures too.
+pub(crate) fn answer_transaction_manager_request(
+    registry: &QueryRegistry,
+    request_type: u16,
+    flags: Option<u8>,
+    refusal: Option<&TerminalError>,
+) -> TransactionManagerAnswer {
+    let delay_key = match request_type {
+        TM_BEGIN_XACT => Some(TM_BEGIN_DELAY_KEY),
+        TM_COMMIT_XACT => Some(TM_COMMIT_DELAY_KEY),
+        TM_ROLLBACK_XACT => Some(TM_ROLLBACK_DELAY_KEY),
+        _ => None,
+    };
+    let delay = delay_key
+        .and_then(|key| registry.get(key))
+        .and_then(|response| response.delay);
+    let outcome = match refusal {
+        Some(error) => build_terminal_error_tokens(error),
+        None if request_type == TM_COMMIT_XACT && registry.get(TM_COMMIT_ERROR_KEY).is_some() => {
+            build_commit_without_transaction_tokens()
+        }
+        None => build_transaction_manager_response_for(
+            request_type,
+            flags.is_some_and(|flags| flags & TM_BEGIN_NEW_XACT != 0),
+        ),
+    };
+    let tokens = match registry.get(TM_INFO_KEY) {
+        Some(info) => prepend_info_tokens(&info.info_tokens, outcome),
+        None => outcome,
+    };
+    // A refused BEGIN begins nothing, so it has no ENVCHANGE to send early.
+    let completion_delay = (request_type == TM_BEGIN_XACT && refusal.is_none())
+        .then(|| registry.get(TM_BEGIN_COMPLETION_DELAY_KEY))
+        .flatten()
+        .and_then(|response| response.delay);
+    TransactionManagerAnswer {
+        delay,
+        tokens,
+        completion_delay,
+    }
+}
+
 /// Build a raw ERROR token (0xAA) followed by a DONE token carrying only the
 /// ERROR flag. Models a statement that fails outright — no MORE flag, no
 /// further result set — e.g. SQL Server error 1222 on a lock-timed-out
@@ -1502,26 +1563,59 @@ pub fn build_error_response(message: &str) -> BytesMut {
 }
 
 /// MS-TDS 2.2.3.1.2-.5: length and ID are per packet; only the last carries EOM.
-fn frame_message(packet_type: PacketType, data: BytesMut) -> BytesMut {
+pub(crate) fn frame_message(packet_type: PacketType, data: BytesMut) -> BytesMut {
+    frame_packets(packet_type, &data, 1, true).0
+}
+
+/// Frames `data` into packets of at most [`MAX_PACKET_SIZE`] numbered from
+/// `first_id`. Only an `ends_message` part marks its last packet EOM, so a
+/// message can go out in parts. Returns the packets and the ID the next part
+/// starts from.
+pub(crate) fn frame_packets(
+    packet_type: PacketType,
+    data: &[u8],
+    first_id: u8,
+    ends_message: bool,
+) -> (BytesMut, u8) {
     let max_payload = MAX_PACKET_SIZE - PACKET_HEADER_SIZE;
     let count = data.len().div_ceil(max_payload).max(1);
     let mut out = BytesMut::with_capacity(data.len() + count * PACKET_HEADER_SIZE);
-    let mut remaining = data.as_ref();
-    for index in 0..count {
+    let mut remaining = data;
+    let mut id = first_id;
+    for _ in 0..count {
         let (chunk, rest) = remaining.split_at(remaining.len().min(max_payload));
-        let mut header = PacketHeader::new(
-            packet_type,
-            (PACKET_HEADER_SIZE + chunk.len()) as u16,
-            (index as u8).wrapping_add(1),
-        );
-        if !rest.is_empty() {
+        let mut header =
+            PacketHeader::new(packet_type, (PACKET_HEADER_SIZE + chunk.len()) as u16, id);
+        if !(ends_message && rest.is_empty()) {
             header.status = PacketStatus::normal();
         }
         header.write(&mut out);
         out.extend_from_slice(chunk);
         remaining = rest;
+        id = id.wrapping_add(1);
     }
-    out
+    (out, id)
+}
+
+/// Asserts, in debug builds, that every packet of a response fits the
+/// [`MAX_PACKET_SIZE`] the login ENVCHANGE grants, so a response framed as one
+/// oversized packet fails every test that draws it.
+pub(crate) fn debug_assert_packets_fit(packets: &[u8]) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let mut rest = packets;
+    while rest.len() >= PACKET_HEADER_SIZE {
+        let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+        assert!(
+            length <= MAX_PACKET_SIZE,
+            "the mock framed a {length}-byte TDS packet, above the {MAX_PACKET_SIZE} bytes it granted"
+        );
+        if length < PACKET_HEADER_SIZE || length > rest.len() {
+            return;
+        }
+        rest = &rest[length..];
+    }
 }
 
 /// EnvChange subtype for Routing
@@ -1781,6 +1875,65 @@ pub fn parse_transaction_descriptor_header(data: &[u8]) -> Option<(u64, u32)> {
     }
 
     None
+}
+
+/// Test oracles for the mock's responses, written from MS-TDS rather than
+/// from the code that frames them.
+#[cfg(test)]
+pub(crate) mod test_oracle {
+    use super::{MAX_PACKET_SIZE, PACKET_HEADER_SIZE};
+
+    /// The payload of `wire`, one message framed as MS-TDS 2.2.3.1 requires:
+    /// every packet within the [`MAX_PACKET_SIZE`] the mock grants, packet IDs
+    /// counting up by one from 1, and EOM on the last packet only.
+    pub(crate) fn message_payload(wire: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        let mut rest = wire;
+        let mut id = 1u8;
+        loop {
+            assert!(rest.len() >= PACKET_HEADER_SIZE, "no EOM in {wire:02X?}");
+            let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+            assert!(
+                (PACKET_HEADER_SIZE..=MAX_PACKET_SIZE).contains(&length) && length <= rest.len(),
+                "packet {id} has Length {length}"
+            );
+            assert_eq!(rest[6], id, "packet ID");
+            payload.extend_from_slice(&rest[PACKET_HEADER_SIZE..length]);
+            let ends_message = rest[1] & 0x01 != 0;
+            rest = &rest[length..];
+            if ends_message {
+                assert!(
+                    rest.is_empty(),
+                    "{} bytes follow the EOM packet",
+                    rest.len()
+                );
+                return payload;
+            }
+            id = id.wrapping_add(1);
+        }
+    }
+
+    /// `tokens` as `"INFO 50010"`, `"ERROR 3981"`, `"ENVCHANGE"` and `"DONE"`:
+    /// ERROR, INFO and ENVCHANGE span a USHORT length, and a DONE twelve bytes
+    /// after its type (MS-TDS 2.2.7).
+    pub(crate) fn token_names(mut tokens: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        while let Some(&token) = tokens.first() {
+            let length =
+                |tokens: &[u8]| 3 + usize::from(u16::from_le_bytes([tokens[1], tokens[2]]));
+            let number = |tokens: &[u8]| u32::from_le_bytes(tokens[3..7].try_into().unwrap());
+            let (name, size) = match token {
+                0xAA => (format!("ERROR {}", number(tokens)), length(tokens)),
+                0xAB => (format!("INFO {}", number(tokens)), length(tokens)),
+                0xE3 => ("ENVCHANGE".to_string(), length(tokens)),
+                0xFD => ("DONE".to_string(), 13),
+                other => panic!("unexpected token 0x{other:02X}"),
+            };
+            names.push(name);
+            tokens = &tokens[size..];
+        }
+        names
+    }
 }
 
 #[cfg(test)]

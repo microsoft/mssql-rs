@@ -6,21 +6,18 @@
 use crate::prepared::PreparedPlans;
 use crate::protocol::{
     FEATURE_EXT_DATA_CLASSIFICATION, FEATURE_EXT_ENHANCED_ROUTING, FEATURE_EXT_JSON,
-    FEATURE_EXT_SESSION_RECOVERY, PACKET_HEADER_SIZE, PacketHeader, PacketStatus, PacketType,
-    ProtocolError, TM_BEGIN_NEW_XACT, TM_BEGIN_XACT, TM_COMMIT_XACT, TM_ROLLBACK_XACT,
-    build_attention_ack_packet, build_commit_without_transaction_tokens, build_done_token,
+    FEATURE_EXT_SESSION_RECOVERY, PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError,
+    answer_transaction_manager_request, build_attention_ack_packet, build_done_token,
     build_error_response, build_feature_ext_ack, build_feature_ext_ack_fedauth,
     build_fedauth_challenge_response, build_login_ack_with_version, build_prelogin_response_full,
-    build_query_results, build_routing_login_response, build_transaction_manager_response_for,
-    build_update_count_response, parse_fedauth_token, parse_login7, parse_prelogin_mars_requested,
-    parse_sql_batch, parse_transaction_descriptor_header, parse_transaction_manager_flags,
-    parse_transaction_manager_request, prepend_env_changes, prepend_info_tokens,
+    build_query_results, build_routing_login_response, build_update_count_response,
+    debug_assert_packets_fit, frame_message, frame_packets, parse_fedauth_token, parse_login7,
+    parse_prelogin_mars_requested, parse_sql_batch, parse_transaction_descriptor_header,
+    parse_transaction_manager_flags, parse_transaction_manager_request, prepend_env_changes,
     prepend_reset_connection_ack,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry,
-    TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY, TM_COMMIT_ERROR_KEY,
-    TM_INFO_KEY, TM_ROLLBACK_DELAY_KEY,
 };
 use crate::smp::{SmpConnectionDetails, SmpMockConfig, run_smp_connection};
 use bytes::BytesMut;
@@ -375,12 +372,7 @@ impl ConnectionProcessor {
             response.extend_from_slice(&build_feature_ext_ack(&acknowledged));
         }
         response.extend_from_slice(&build_done_token(0));
-
-        let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
-        let mut packet = BytesMut::with_capacity(total_length as usize);
-        PacketHeader::new(PacketType::TabularResult, total_length, 1).write(&mut packet);
-        packet.extend_from_slice(&response);
-        packet
+        frame_message(PacketType::TabularResult, response)
     }
 
     /// Waits out `delay` (if any) before a registered response is sent,
@@ -828,85 +820,39 @@ impl ConnectionProcessor {
                     .push((request_type, flags));
                 self.record_to_store().await;
 
-                let delay_key = match request_type {
-                    TM_BEGIN_XACT => Some(TM_BEGIN_DELAY_KEY),
-                    TM_COMMIT_XACT => Some(TM_COMMIT_DELAY_KEY),
-                    TM_ROLLBACK_XACT => Some(TM_ROLLBACK_DELAY_KEY),
-                    _ => None,
-                };
-                if let Some(delay_key) = delay_key {
-                    let delay = self
-                        .query_registry
-                        .lock()
-                        .await
-                        .get(delay_key)
-                        .and_then(|r| r.delay);
-                    match self.wait_out_delay_or_attention(socket, delay).await? {
+                let answer = answer_transaction_manager_request(
+                    &*self.query_registry.lock().await,
+                    request_type,
+                    flags,
+                    None,
+                );
+                match self
+                    .wait_out_delay_or_attention(socket, answer.delay)
+                    .await?
+                {
+                    DelayOutcome::Attention(ack) => return Ok(Some(ack)),
+                    DelayOutcome::Closed => return Ok(None),
+                    DelayOutcome::Elapsed => {}
+                }
+                let mut tokens = answer.tokens;
+                let mut first_id = 1;
+                if let Some(delay) = answer.completion_delay {
+                    let begun = tokens.split_to(tokens.len() - build_done_token(0).len());
+                    let (packets, next_id) =
+                        frame_packets(PacketType::TabularResult, &begun, first_id, false);
+                    socket.write_all(&packets).await?;
+                    socket.flush().await?;
+                    first_id = next_id;
+                    match self
+                        .wait_out_delay_or_attention(socket, Some(delay))
+                        .await?
+                    {
                         DelayOutcome::Attention(ack) => return Ok(Some(ack)),
                         DelayOutcome::Closed => return Ok(None),
                         DelayOutcome::Elapsed => {}
                     }
                 }
-
-                let commit_fails = request_type == TM_COMMIT_XACT
-                    && self
-                        .query_registry
-                        .lock()
-                        .await
-                        .get(TM_COMMIT_ERROR_KEY)
-                        .is_some();
-                let mut tokens = if commit_fails {
-                    build_commit_without_transaction_tokens()
-                } else {
-                    build_transaction_manager_response_for(
-                        request_type,
-                        flags.is_some_and(|flags| flags & TM_BEGIN_NEW_XACT != 0),
-                    )
-                };
-                let tm_info = self
-                    .query_registry
-                    .lock()
-                    .await
-                    .get(TM_INFO_KEY)
-                    .map(|r| r.info_tokens.clone());
-                if let Some(info) = tm_info {
-                    tokens = prepend_info_tokens(&info, tokens);
-                }
-                let mut packet_id = 1;
-                if request_type == TM_BEGIN_XACT {
-                    let delay = self
-                        .query_registry
-                        .lock()
-                        .await
-                        .get(TM_BEGIN_COMPLETION_DELAY_KEY)
-                        .and_then(|r| r.delay);
-                    if delay.is_some() {
-                        let envchange = tokens.split_to(tokens.len() - build_done_token(0).len());
-                        let length = (PACKET_HEADER_SIZE + envchange.len()) as u16;
-                        let mut packet = BytesMut::with_capacity(usize::from(length));
-                        let mut header = PacketHeader::new(PacketType::TabularResult, length, 1);
-                        header.status = PacketStatus::normal();
-                        header.write(&mut packet);
-                        packet.extend_from_slice(&envchange);
-                        socket.write_all(&packet).await?;
-                        socket.flush().await?;
-                        packet_id = 2;
-                        match self.wait_out_delay_or_attention(socket, delay).await? {
-                            DelayOutcome::Attention(ack) => return Ok(Some(ack)),
-                            DelayOutcome::Closed => return Ok(None),
-                            DelayOutcome::Elapsed => {}
-                        }
-                    }
-                }
-
-                let total_length = (PACKET_HEADER_SIZE + tokens.len()) as u16;
-                let mut packet = BytesMut::with_capacity(total_length as usize);
-                let resp_header =
-                    PacketHeader::new(PacketType::TabularResult, total_length, packet_id);
-                resp_header.write(&mut packet);
-                packet.extend_from_slice(&tokens);
-
-                Some(packet)
+                Some(frame_packets(PacketType::TabularResult, &tokens, first_id, true).0)
             }
 
             _ => {
@@ -926,11 +872,15 @@ impl ConnectionProcessor {
                 header.packet_type,
                 PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
             );
-        Ok(if acknowledges_reset {
+        let response = if acknowledges_reset {
             response.map(prepend_reset_connection_ack)
         } else {
             response
-        })
+        };
+        if let Some(response) = &response {
+            debug_assert_packets_fit(response);
+        }
+        Ok(response)
     }
 
     /// Checks whether a complete `Attention` (0x06) packet is now sitting at
@@ -2108,5 +2058,86 @@ mod tests {
                 "length {length}"
             );
         }
+    }
+
+    /// A transaction response that outgrows one packet, here through a long
+    /// `TM_INFO_KEY` message, is framed into packets that fit the 4096 bytes
+    /// the login granted, also when `TM_BEGIN_COMPLETION_DELAY_KEY` sends it in
+    /// two parts.
+    #[tokio::test]
+    async fn transaction_response_with_a_long_info_message_spans_packets() {
+        use crate::protocol::TM_BEGIN_XACT;
+        use crate::protocol::test_oracle::{message_payload, token_names};
+        use crate::query_response::{
+            InfoMessage, QueryResponse, TM_BEGIN_COMPLETION_DELAY_KEY, TM_INFO_KEY,
+        };
+
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        registry.lock().await.register(
+            TM_INFO_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_info_tokens(vec![InfoMessage::new(
+                50010,
+                10,
+                "x".repeat(3000),
+            )]),
+        );
+        let mut processor = ConnectionProcessor::new(
+            0,
+            "127.0.0.1:1".parse().unwrap(),
+            Arc::clone(&registry),
+            None,
+        );
+        processor.is_authenticated = true;
+        let mut body = autocommit_all_headers();
+        body.extend_from_slice(&TM_BEGIN_XACT.to_le_bytes());
+        body.extend_from_slice(&[0, 0]); // isolation level, no name
+        let begin = packet(PacketType::TransactionManager, 0x01, &body);
+
+        for held_done in [false, true] {
+            if held_done {
+                registry.lock().await.register(
+                    TM_BEGIN_COMPLETION_DELAY_KEY,
+                    QueryResponse::new(Vec::new(), Vec::new())
+                        .with_delay(Duration::from_millis(10)),
+                );
+            }
+            let (mut client, mut socket) = tokio::io::duplex(64 * 1024);
+            processor.buffer_mut().extend_from_slice(&begin);
+            let last_part = processor
+                .process_packet(&mut socket)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(socket);
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).await.unwrap();
+            wire.extend_from_slice(&last_part);
+            assert_eq!(
+                token_names(&message_payload(&wire)),
+                ["INFO 50010", "ENVCHANGE", "DONE"],
+                "DONE held back: {held_done}"
+            );
+        }
+    }
+
+    /// A login response that outgrows one packet, here through a long JSON
+    /// FEATUREEXTACK payload, is framed into packets that fit.
+    #[tokio::test]
+    async fn login_response_with_a_long_feature_ack_spans_packets() {
+        use crate::protocol::test_oracle::message_payload;
+
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        registry.lock().await.set_json_ack(Some(vec![0x01; 5000]));
+        let mut processor =
+            ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+        processor.requested_feature_ids = vec![FEATURE_EXT_JSON];
+
+        let payload = message_payload(&processor.login_response_packet(false).await);
+        let done = &payload[payload.len() - build_done_token(0).len()..];
+        assert!(
+            payload.len() > 5000 && done[0] == 0xFD,
+            "{} bytes",
+            payload.len()
+        );
     }
 }
