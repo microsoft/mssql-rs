@@ -766,10 +766,11 @@ fn sql_free_stmt_reset_params_safe(stmt: &StmtHandle) -> SqlReturn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::get_info::assert_getdata_extension_not_advertised;
     use crate::api::odbc_types::{
         SQL_C_BINARY, SQL_C_CHAR, SQL_C_SLONG, SQL_CA_SS_SCHEMA_NAME, SQL_CA_SS_UDT_CATALOG_NAME,
-        SQL_GUID, SQL_INTEGER, SQL_NTS, SQL_NULL_DATA, SQL_NULL_HANDLE, SQL_PARAM_OUTPUT,
-        SQL_SS_TABLE, SQL_SS_UDT, SQL_VARBINARY, SQL_VARCHAR,
+        SQL_GD_OUTPUT_PARAMS, SQL_GUID, SQL_INTEGER, SQL_NTS, SQL_NULL_DATA, SQL_NULL_HANDLE,
+        SQL_PARAM_OUTPUT, SQL_SS_TABLE, SQL_SS_UDT, SQL_VARBINARY, SQL_VARCHAR,
     };
     use crate::handles::handle_from_raw;
     use crate::test_support::TestHandles;
@@ -851,7 +852,8 @@ mod tests {
     }
 
     /// Data-at-execution *output* is a separate feature; ODBC's streamed
-    /// directions stay refused rather than silently behaving like plain output.
+    /// directions stay refused rather than silently behaving like plain output,
+    /// and `SQL_GETDATA_EXTENSIONS` does not claim `SQL_GD_OUTPUT_PARAMS`.
     #[test]
     fn streamed_output_directions_are_refused() {
         for direction in [SQL_PARAM_OUTPUT_STREAM, SQL_PARAM_INPUT_OUTPUT_STREAM] {
@@ -876,6 +878,8 @@ mod tests {
             let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
             let state = stmt.inner.lock().unwrap();
             assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HYC00);
+            drop(state);
+            assert_getdata_extension_not_advertised(h.dbc, SQL_GD_OUTPUT_PARAMS);
         }
     }
 

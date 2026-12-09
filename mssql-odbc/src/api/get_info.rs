@@ -1702,6 +1702,26 @@ fn char_set_display_name(char_set: &str) -> String {
     }
 }
 
+/// Asserts `SQLGetInfoW(SQL_GETDATA_EXTENSIONS)` leaves `extension` clear. A
+/// test that pins an extension's refusal calls this, so implementing the
+/// behavior and advertising its bit must change together.
+#[cfg(test)]
+pub(super) fn assert_getdata_extension_not_advertised(dbc: SqlHandle, extension: u32) {
+    let mut mask = u32::MAX;
+    let mut len: SqlSmallInt = -1;
+    let rc = unsafe {
+        sql_get_info_w(
+            dbc,
+            SQL_GETDATA_EXTENSIONS,
+            (&raw mut mask).cast(),
+            0,
+            &mut len,
+        )
+    };
+    assert_eq!((rc, len), (SQL_SUCCESS, 4));
+    assert_eq!(mask & extension, 0, "SQL_GETDATA_EXTENSIONS = {mask:#x}");
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;

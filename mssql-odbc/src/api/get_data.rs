@@ -4292,8 +4292,10 @@ pub(crate) fn column_value_to_text(v: &ColumnValues) -> Result<String, TextError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::get_info::assert_getdata_extension_not_advertised;
     use crate::api::odbc_types::{
-        SQL_ATTR_ROW_ARRAY_SIZE, SQL_NO_DATA, SQL_NTS, SQL_NULL_HANDLE, SqlInteger,
+        SQL_ATTR_ROW_ARRAY_SIZE, SQL_GD_ANY_COLUMN, SQL_GD_ANY_ORDER, SQL_GD_BLOCK, SQL_GD_BOUND,
+        SQL_NO_DATA, SQL_NTS, SQL_NULL_HANDLE, SqlInteger,
     };
     use crate::api::odbc_types::{SQL_C_SLONG, SQL_C_TYPE_TIMESTAMP, SqlSsTime2Struct};
     use crate::handles::DbcHandle;
@@ -4913,10 +4915,11 @@ mod tests {
     }
 
     // AB#49810: `SQL_GETDATA_EXTENSIONS` advertises no `SQL_GD_*` extension.
-    // Each `getdata_extensions_*` test drives one through the exported API and
-    // pins the refusal, so implementing an extension fails its test here until
-    // `SQL_GETDATA_EXTENSIONS_SUPPORTED` says so too. Every call returns from
-    // the statement or cursor state, so the mock answers only the one query.
+    // Each `getdata_extensions_*` test drives one through the exported API,
+    // pins the refusal, and checks that the reported mask leaves its bit clear,
+    // so the refusal and the mask can only change together. Every call returns
+    // from the statement or cursor state, so the mock answers only the one
+    // query.
 
     const GETDATA_EXTENSIONS_QUERY: &str = "SELECT getdata_extensions";
 
@@ -5008,6 +5011,7 @@ mod tests {
         assert_eq!(getdata_extensions_read(&h, 2), (SQL_SUCCESS, 20, 4));
         assert_eq!(getdata_extensions_read(&h, 1), (SQL_ERROR, -1, -99));
         assert_eq!(getdata_extensions_last_state(&h), *b"07009");
+        assert_getdata_extension_not_advertised(h.dbc, SQL_GD_ANY_ORDER);
     }
 
     /// No `SQL_GD_ANY_COLUMN`: an unbound column before the last bound one is
@@ -5028,6 +5032,7 @@ mod tests {
         assert_eq!(getdata_extensions_read(&h, 1), (SQL_ERROR, -1, -99));
         assert_eq!(getdata_extensions_last_state(&h), *b"07009");
         assert_eq!(getdata_extensions_read(&h, 3), (SQL_SUCCESS, 30, 4));
+        assert_getdata_extension_not_advertised(h.dbc, SQL_GD_ANY_COLUMN);
     }
 
     /// No `SQL_GD_BOUND`: a bound column is never returned again. This driver
@@ -5048,6 +5053,7 @@ mod tests {
 
         assert_eq!(getdata_extensions_read(&h, 1), (SQL_NO_DATA, -1, -99));
         assert_eq!(getdata_extensions_read(&h, 2), (SQL_SUCCESS, 20, 4));
+        assert_getdata_extension_not_advertised(h.dbc, SQL_GD_BOUND);
     }
 
     /// No `SQL_GD_BLOCK`: a multi-row rowset leaves no row for `SQLGetData`.
@@ -5077,6 +5083,7 @@ mod tests {
 
         assert_eq!(getdata_extensions_read(&h, 2), (SQL_ERROR, -1, -99));
         assert_eq!(getdata_extensions_last_state(&h), *b"24000");
+        assert_getdata_extension_not_advertised(h.dbc, SQL_GD_BLOCK);
     }
 
     /// Re-requesting the most recently retrieved column (cursor == its ordinal)

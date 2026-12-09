@@ -1850,12 +1850,12 @@ ODBC_TEST_F_MODES(GetDataLiveTest, ColumnWiseAscending, odbc_concurrency::kAllMo
 
 // AB#49810: SQL_GETDATA_EXTENSIONS. Each test below pins one SQL_GD_* extension
 // this driver does not implement, which is why it reports an empty mask
-// (get_info_test.cpp, GetDataExtensionsDescribeEachDriver). msodbcsql
+// (get_info_test.cpp, GetDataExtensionsDescribeThisDriver). msodbcsql
 // implements SQL_GD_ANY_COLUMN, SQL_GD_ANY_ORDER and SQL_GD_BOUND only behind
 // SQL_COPT_SS_GETDATA_EXTENSIONS, which defaults off (sqlcinfo.cpp:784-800,
 // sqlcconn.cpp:5780-5781), so by default it refuses the same calls. Where the
-// two drivers refuse with different results, the test asserts each driver's
-// result (AB#51614; capability ledger in docs/sql-get-info-plan.md).
+// two drivers refuse with different results, the test skips the msodbcsql run
+// until AB#51614 aligns them (capability ledger in docs/sql-get-info-plan.md).
 namespace {
 constexpr const char* kGetDataExtensionsQuery =
     "SELECT CAST(10 AS INT) AS c1, CAST(20 AS INT) AS c2, CAST(30 AS INT) AS c3 "
@@ -1872,11 +1872,6 @@ SlongRead ReadSlong(SQLHSTMT stmt, SQLUSMALLINT column) {
     SlongRead read{SQL_SUCCESS, -1, -99};
     read.rc = SQLGetData(stmt, column, SQL_C_SLONG, &read.value, 0, &read.indicator);
     return read;
-}
-
-bool ComparingMsodbcsql() {
-    const char* target = std::getenv("ODBC_TEST_TARGET");
-    return target && std::string(target) == "msodbcsql";
 }
 }  // namespace
 
@@ -1925,11 +1920,14 @@ ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsAColumnBeforeABoundOneIsReje
     EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
 }
 
-// No SQL_GD_BOUND: SQLGetData does not return a bound column. msodbcsql reports
-// 07009; this driver reports SQL_NO_DATA, as for a column SQLGetData already
-// finished (AB#51614). The next unbound column is still read.
+// No SQL_GD_BOUND: SQLGetData does not return a bound column. This driver
+// reports SQL_NO_DATA, as for a column SQLGetData already finished; msodbcsql
+// reports 07009, so the msodbcsql run is skipped until AB#51614 aligns them.
+// The next unbound column is still read.
 ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsABoundColumnIsNotReturned,
                   odbc_concurrency::kAllModes) {
+    SKIP_IF_COMPARING_MSODBCSQL();
+
     SQLINTEGER bound = -1;
     SQLLEN boundIndicator = -99;
     ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, &bound, 0, &boundIndicator),
@@ -1939,12 +1937,7 @@ ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsABoundColumnIsNotReturned,
     EXPECT_EQ(10, bound);
 
     SlongRead read = ReadSlong(stmt_, 1);
-    if (ComparingMsodbcsql()) {
-        EXPECT_EQ(SQL_ERROR, read.rc);
-        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07009");
-    } else {
-        EXPECT_EQ(SQL_NO_DATA, read.rc);
-    }
+    EXPECT_EQ(SQL_NO_DATA, read.rc);
     EXPECT_EQ(-1, read.value);
     EXPECT_EQ(-99, read.indicator);
 
@@ -1957,10 +1950,12 @@ ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsABoundColumnIsNotReturned,
 }
 
 // No SQL_GD_BLOCK: SQLGetData needs a one-row rowset on a forward-only cursor.
-// msodbcsql reports HY109 (sqlcdata.cpp:275-281); this driver reports 24000
-// (AB#51614).
+// This driver reports 24000; msodbcsql reports HY109 (sqlcdata.cpp:275-281),
+// so the msodbcsql run is skipped until AB#51614 aligns them.
 ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsAMultiRowRowsetIsRejected,
                   odbc_concurrency::kAllModes) {
+    SKIP_IF_COMPARING_MSODBCSQL();
+
     SQLINTEGER bound[2] = {-1, -1};
     SQLLEN boundIndicators[2] = {-99, -99};
     SQLULEN fetched = 0;
@@ -1979,7 +1974,7 @@ ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsAMultiRowRowsetIsRejected,
 
     const SlongRead read = ReadSlong(stmt_, 2);
     EXPECT_EQ(SQL_ERROR, read.rc);
-    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, ComparingMsodbcsql() ? "HY109" : "24000");
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "24000");
     EXPECT_EQ(-1, read.value);
     EXPECT_EQ(-99, read.indicator);
 

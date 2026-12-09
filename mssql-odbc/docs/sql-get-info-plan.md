@@ -293,10 +293,12 @@ driver; the driver core returns `HY096` as a backstop
 `SQL_GETDATA_EXTENSIONS` is pinned at both levels. In Rust,
 `getdata_extensions_advertises_no_extension` checks the value under ODBC 3.0
 and 3.8, and `getdata_extensions_option_is_refused_and_leaves_the_mask_empty`
-checks the option. The `getdata_extensions_*` tests in `get_data.rs` check
-each missing extension against the mock server. In E2E,
-`GetDataExtensionsDescribeEachDriver` and
-`GetDataExtensionsFollowTheApplicationOdbcVersion` assert each driver's mask
-explicitly, as the ledger requires. The four `GetDataExtensions*` cases in
-`get_data_test.cpp` run the same accesses on both drivers in every connection
-mode.
+checks the option. The `getdata_extensions_*` tests in `get_data.rs` and
+`streamed_output_directions_are_refused` in `bind_param.rs` each check one
+missing extension's refusal and that the reported mask leaves its bit clear.
+In E2E, `GetDataExtensionsLeaveTheOptInBitsClear` runs on both drivers under
+ODBC 3.8 and 3.0, and `GetDataExtensionsDescribeThisDriver` pins this driver's
+`0`. The four `GetDataExtensions*` cases in `get_data_test.cpp` run in every
+connection mode. The any-order and any-column cases run on both drivers. The
+bound and block cases skip the msodbcsql run until AB#51614 aligns their
+results.
