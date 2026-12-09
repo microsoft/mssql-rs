@@ -1,0 +1,62 @@
+parameters:
+  - name: linuxImage
+    type: string
+
+jobs:
+  - job: MarsBindingBenchmarks
+    displayName: MARS binding workloads over TCP
+    timeoutInMinutes: 120
+    pool:
+      name: RUST-X64-WUS3
+      demands:
+        - imageOverride -equals ${{ parameters.linuxImage }}
+    variables:
+      ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
+    steps:
+      - checkout: self
+        persistCredentials: false
+      - template: install-dependencies.yml
+        parameters:
+          osType: Linux
+          enableJsDeps: true
+      - template: cargo-authenticate-template.yml
+        parameters:
+          osType: Linux
+      - template: sql-setup-template.yml
+        parameters:
+          buildTarget: Linux
+      - bash: |
+          set -euo pipefail
+          cargo fetch
+          python3 -m venv "$AGENT_TEMPDIRECTORY/mars-bindings"
+          source "$AGENT_TEMPDIRECTORY/mars-bindings/bin/activate"
+          python -m pip install 'maturin>=1.4,<2' pytest pytest-asyncio python-dotenv
+          (cd mssql-py-core && maturin develop --release)
+          export PATH="$HOME/.local/share/fnm:$PATH"
+          eval "$(fnm env --shell bash)"
+          fnm use 20
+          (cd mssql-js && yarn install --immutable && yarn build && yarn buildapi)
+        displayName: Build release binding benchmarks
+      - bash: |
+          set -euo pipefail
+          source "$AGENT_TEMPDIRECTORY/mars-bindings/bin/activate"
+          export PATH="$HOME/.local/share/fnm:$PATH"
+          eval "$(fnm env --shell bash)"
+          fnm use 20
+          args=()
+          if [[ "$BUILD_REASON" == PullRequest ]]; then args+=(--smoke); fi
+          python scripts/run_mars_binding_benchmarks.py "${args[@]}" --out "$RESULTS"
+        displayName: Run and verify ordinary pairs and overlapping requests
+        env:
+          RESULTS: $(Build.ArtifactStagingDirectory)/mars-bindings
+          BUILD_REASON: $(Build.Reason)
+          SQL_PASSWORD: $(SQL_PASSWORD)
+          DB_HOST: localhost
+          DB_PORT: '1433'
+          DB_USERNAME: sa
+          TRUST_SERVER_CERTIFICATE: 'true'
+      - task: PublishPipelineArtifact@1
+        condition: succeededOrFailed()
+        inputs:
+          targetPath: $(Build.ArtifactStagingDirectory)/mars-bindings
+          artifactName: mars-binding-results

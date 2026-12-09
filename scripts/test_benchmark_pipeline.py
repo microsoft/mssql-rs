@@ -103,6 +103,66 @@ def test_bash_script_uses_lf_newlines(run_script, tmp_path):
     assert b"\r" not in (tmp_path / "run-step.sh").read_bytes()
 
 
+@pytest.mark.parametrize("reason, expected", [
+    ("PullRequest", ["--smoke"]), ("Schedule", []), ("Manual", []),
+])
+def test_mars_binding_job_dispatches_real_template(run_script, reason, expected):
+    pipeline = yaml.safe_load((_ROOT / ".pipeline/benchmark-pipeline.yml").read_text(encoding="utf-8"))
+    job = next(item for item in pipeline["stages"][0]["jobs"] if "template" in item)
+    template = yaml.safe_load((_ROOT / ".pipeline" / job["template"]).read_text(encoding="utf-8"))
+    run = next(s for s in template["jobs"][0]["steps"] if "run_mars_binding_benchmarks.py" in s.get("bash", ""))
+    result, _ = run_script(
+        'source() { :; }\nfnm() { :; }\npython() { printf "arg:%s\\n" "$@"; }\n' + run["bash"],
+        AGENT_TEMPDIRECTORY="unused", BUILD_REASON=reason, RESULTS="results with spaces",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "arg:" + arg for arg in ["scripts/run_mars_binding_benchmarks.py", *expected, "--out", "results with spaces"]
+    ]
+
+
+def test_windows_native_perf_launcher_is_not_the_bench_profile_executable(tmp_path):
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if os.name != "nt" and not (shell and shutil.which("cargo")):
+        pytest.skip("Requires PowerShell and Cargo to exercise the Windows launcher")
+    assert shell, "The Windows lab launcher requires PowerShell"
+    shutil.copyfile(_ROOT / "rust-toolchain.toml", tmp_path / "rust-toolchain.toml")
+    (tmp_path / "Cargo.toml").write_text(
+        '[workspace]\n[package]\nname = "mssql-tds-bench"\nversion = "0.0.0"\nedition = "2024"\n'
+        '[[bin]]\nname = "native-perf"\npath = "probe.rs"\n', encoding="utf-8",
+    )
+    (tmp_path / "probe.rs").write_text(
+        'fn main() {\n'
+        '    println!("{}", std::env::current_exe().unwrap().display());\n'
+        '    for arg in std::env::args().skip(1) { println!("{arg}"); }\n}\n',
+        encoding="utf-8",
+    )
+    runner = _ROOT / "mssql-tds-bench/perf-lab/run-benchmarks.ps1"
+    env = {**os.environ, "RUNNER": str(runner), "CARGO_TARGET_DIR": str(tmp_path / "target"),
+           "CARGO_NET_OFFLINE": "true"}
+
+    def output(*cmd):
+        result = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=90)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.splitlines()
+
+    # Load just the launcher: the full lab script swaps source trees and needs SQL Server.
+    launcher, *args = output(shell, "-NoProfile", "-Command", r"""
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:RUNNER, [ref]$null, [ref]$null)
+foreach ($name in 'Invoke-Native', 'Invoke-NativePerf') {
+    $fn = $ast.Find({ param($n)
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name
+    }, $true)
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+Invoke-NativePerf pairs full 'results with spaces'
+""")
+    assert args == ["pairs", "full", "results with spaces"]
+    bench, = output("cargo", "run", "--quiet", "--profile", "bench", "--bin", "native-perf")
+    assert not Path(launcher).samefile(bench), f"the nested benchmark build would replace {launcher}"
+
+
 def test_fixture_inputs_survive_launcher_environment_loss(run_script, tmp_path, monkeypatch):
     original_run = subprocess.run
 

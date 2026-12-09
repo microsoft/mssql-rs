@@ -53,7 +53,8 @@ extends:
     testScript: mssql-tds-bench/perf-lab/run-benchmarks.ps1
     testScriptArgs: none
     testResultsSubDir: results
-    testTimeoutMinutes: 120
+    # Include both native screens and their confirmation pairs, as on Linux.
+    testTimeoutMinutes: 600
     steps:
       - bash: |
           set -euo pipefail

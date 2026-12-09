@@ -11,6 +11,7 @@
 //! - `single_insert`         — one INSERT into a session temp table.
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use mssql_tds::connection::tds_client::StatementResult;
 use mssql_tds_bench::{
     bench_env, connect, create_mixed_rows_table, criterion_config, drain, runtime, try_connect,
 };
@@ -30,7 +31,7 @@ fn simple_select_one_row(c: &mut Criterion) {
                     .execute("SELECT 1".to_string(), ())
                     .await
                     .expect("execute failed");
-                drain(&mut client).await;
+                assert_eq!(drain(&mut client).await, 1);
             });
         });
     });
@@ -63,7 +64,7 @@ fn select_n_rows(c: &mut Criterion) {
                         .execute(query.clone(), ())
                         .await
                         .expect("execute failed");
-                    drain(&mut client).await;
+                    assert_eq!(drain(&mut client).await, n);
                 });
             });
         });
@@ -116,12 +117,20 @@ fn single_insert(c: &mut Criterion) {
             |_| {
                 rt.block_on(async {
                     let mut conn = client.borrow_mut();
-                    conn.execute(
-                        "INSERT INTO #bench_insert (id, name) VALUES (1, N'benchmark')".to_string(),
-                        (),
-                    )
-                    .await
-                    .expect("insert failed");
+                    let result = conn
+                        .execute(
+                            "INSERT INTO #bench_insert (id, name) VALUES (1, N'benchmark')"
+                                .to_string(),
+                            (),
+                        )
+                        .await
+                        .expect("insert failed");
+                    assert_eq!(
+                        result,
+                        StatementResult::NoRows {
+                            rows_affected: Some(1)
+                        }
+                    );
                     conn.close_query().await.expect("close_query failed");
                 });
             },

@@ -69,6 +69,7 @@ export TRUST_SERVER_CERTIFICATE="${TRUST_SERVER_CERTIFICATE:-true}"
 # unreachable server would skip every benchmark, leave comparison.txt empty, and
 # the gate would pass spuriously green.
 export BENCH_REQUIRE_SERVER=1
+export BENCH_MARS=off
 
 # --- SQL Server configuration snapshot (validate the instance is tuned) ---
 # Dump effective memory / MAXDOP / cost-threshold / affinity, tempdb placement,
@@ -216,7 +217,7 @@ fi
 warmup_pass() {
     echo ">>> Warm-up pass (discarded)${1:+ [$1]}..."
     BENCH_WARMUP_SECS=1 BENCH_SECS=1 BENCH_SAMPLES=10 \
-        "${BENCH_PREFIX[@]}" cargo bench -p mssql-tds-bench -- --save-baseline warmup ${1:+"$1"} >/dev/null 2>&1 || true
+        "${BENCH_PREFIX[@]}" cargo bench -p mssql-tds-bench -- --save-baseline warmup ${1:+"$1"} >/dev/null
 }
 
 # --- Build both sides, then interleave per bench binary --------------------
@@ -236,7 +237,7 @@ warmup_pass() {
 # with no diagnostics.
 compile_benches() {
     echo ">>> Compiling $2 bench binaries ($1)..."
-    if ! CARGO_TARGET_DIR="$1" cargo bench -p mssql-tds-bench --no-run; then
+    if ! CARGO_TARGET_DIR="$1" cargo bench -p mssql-tds-bench --no-run "${@:3}"; then
         echo "ERROR: $2 bench compilation failed — see the cargo errors above." >&2
         exit 1
     fi
@@ -244,7 +245,7 @@ compile_benches() {
 
 # Print "<bench-name><TAB><exe-path>" for each built bench binary. $1 = target dir.
 bench_bins() {
-    CARGO_TARGET_DIR="$1" cargo bench -p mssql-tds-bench --no-run --message-format=json 2>/dev/null \
+    CARGO_TARGET_DIR="$1" cargo bench -p mssql-tds-bench --no-run "${@:2}" --message-format=json 2>/dev/null \
         | python3 -c 'import sys, json
 for line in sys.stdin:
     line = line.strip()
@@ -342,8 +343,8 @@ echo ">>> Building baseline bench binaries (target-base/)..."
 # it ahead of the swap is safe.
 trap 'restore_candidate 2>/dev/null || true; git worktree remove --force "$BASELINE_TREE" 2>/dev/null || true' EXIT
 swap_to_baseline
-compile_benches "$REPO_ROOT/target-base" "baseline"
-BASE_BINS="$(bench_bins "$REPO_ROOT/target-base")"
+compile_benches "$REPO_ROOT/target-base" "baseline" --no-default-features
+BASE_BINS="$(bench_bins "$REPO_ROOT/target-base" --no-default-features)"
 restore_candidate
 git worktree remove --force "$BASELINE_TREE" || true
 trap - EXIT
@@ -359,7 +360,7 @@ interleave_run() {
     while IFS=$'\t' read -r bname cpath; do
         [ -n "$bname" ] || continue
         bpath=$(printf '%s\n' "$BASE_BINS" | awk -F'\t' -v n="$bname" '$1==n{print $2}')
-        [ -n "$bpath" ] || { echo ">>> WARN: no baseline binary for '$bname'; skipping"; continue; }
+        [ -n "$bpath" ] || { echo "ERROR: missing OFF baseline binary for '$bname'" >&2; exit 1; }
         echo ">>> [$bname] candidate..."
         "${BENCH_PREFIX[@]}" "$cpath" --bench --save-baseline "$cand_name" ${filter:+"$filter"}
         echo ">>> [$bname] baseline..."
@@ -368,6 +369,12 @@ interleave_run() {
     unset CRITERION_HOME
 }
 
+native_perf() {
+    "${BENCH_PREFIX[@]}" cargo run --quiet --release -p mssql-tds-bench --bin native-perf -- "$@"
+}
+
+# Refuse old samples that could fill a missing half of today's comparison.
+mkdir "$REPO_ROOT/target/criterion"
 # Warm-up once to prime SQL Server's buffer pool and the OS page cache; because
 # interleaving keeps each candidate/baseline pair adjacent, one warm-up suffices.
 warmup_pass
@@ -380,6 +387,7 @@ cpu_sample "interleave-end" || true
 # --- Compare (both baselines live in the shared target/criterion) ---
 echo ">>> Comparing base -> candidate..."
 critcmp base candidate | tee "$RESULTS_DIR/comparison.txt"
+native_perf check "$REPO_ROOT/target/criterion" fixed base candidate "$RESULTS_DIR/comparison.txt"
 
 THR="${BENCH_REGRESSION_RATIO:-1.05}"
 # Improvements are verified at the SAME magnitude as regressions by default: a
@@ -498,6 +506,8 @@ if [ -n "$VERIFY_IDS" ]; then
         echo ">>> Auto-confirm re-run ${run}/${CONFIRM_RUNS}..."
         interleave_run "candidate_confirm${run}" "base_confirm${run}" "$FILTER"
         critcmp "base_confirm${run}" "candidate_confirm${run}" | tee "$RESULTS_DIR/confirm-run${run}.txt"
+        mapfile -t expected <<< "$VERIFY_IDS"
+        native_perf check "$REPO_ROOT/target/criterion" fixed "base_confirm${run}" "candidate_confirm${run}" "$RESULTS_DIR/confirm-run${run}.txt" "${expected[@]}"
         regression_pairs "$RESULTS_DIR/confirm-run${run}.txt" >> "$TALLY_FILE"
         improvement_pairs "$RESULTS_DIR/confirm-run${run}.txt" >> "$IMP_TALLY_FILE"
     done
@@ -706,7 +716,11 @@ echo "===== end summary.md ====="
 echo ""
 
 # Archive the raw Criterion data for offline analysis.
-cp -r target/criterion "$RESULTS_DIR/criterion" 2>/dev/null || true
+cp -r target/criterion "$RESULTS_DIR/criterion"
+
+# Separate from the pinned OFF comparison: same candidate binary and SQL on
+# both sides, alternating which negotiated mode runs first.
+native_perf pairs full "$RESULTS_DIR"
 
 echo ">>> Done. Results in ${RESULTS_DIR}"
 
