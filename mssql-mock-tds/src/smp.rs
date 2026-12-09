@@ -813,16 +813,6 @@ async fn process_session_tds_packets(
             }
         };
         let length = usize::from(header.length);
-        // MS-TDS 2.2.3.1.3: Length counts the 8-byte header.
-        if length < PACKET_HEADER_SIZE {
-            return Err(record_violation(
-                details,
-                format!(
-                    "TDS packet length {length} on SID {} is shorter than its header",
-                    session.sid
-                ),
-            ));
-        }
         if session.tds_buffer.len() < length {
             break;
         }

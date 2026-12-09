@@ -383,3 +383,29 @@ impl AsyncWrite for TdsTlsWrapper {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// A handshake packet whose Length is below the eight bytes it counts
+    /// (MS-TDS 2.2.3.1.3) fails the read instead of underflowing the payload size.
+    #[tokio::test]
+    async fn handshake_packet_shorter_than_its_header_is_rejected() {
+        for length in [0, 1, 7] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let mut wrapper = TdsTlsWrapper::new(listener.accept().await.unwrap().0);
+            client
+                .write_all(&[TDS_PRELOGIN, 0x01, 0, length, 0, 0, 1, 0])
+                .await
+                .unwrap();
+            let error = wrapper.read(&mut [0u8; 64]).await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "length {length}");
+        }
+    }
+}

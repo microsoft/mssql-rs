@@ -440,6 +440,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   units, and a SQL batch whose text has an odd byte count is rejected instead
   of truncated.
 
+- `mssql-mock-tds`: a TDS packet whose header gives a Length shorter than the
+  8-byte header now closes the connection. Before, such a Login7 or request
+  packet panicked the connection task, so the closed transport went
+  unrecorded, or the mock answered or waited on the same bytes forever.
+
 - `mssql-tds`: a parallel TCP connect now aborts its remaining attempts when it is cancelled
   or the login deadline expires. Before, those attempts kept their sockets
   open until the OS connect timeout (AB#49293).

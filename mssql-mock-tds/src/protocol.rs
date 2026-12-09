@@ -145,6 +145,13 @@ impl PacketHeader {
         let packet_type = PacketType::try_from(buf.get_u8())?;
         let status = PacketStatus(buf.get_u8());
         let length = buf.get_u16();
+        // MS-TDS 2.2.3.1.3: Length counts the 8-byte header, so every caller
+        // can slice the body and consume the packet without a check of its own.
+        if usize::from(length) < PACKET_HEADER_SIZE {
+            return Err(ProtocolError::Protocol(format!(
+                "TDS packet length {length} is shorter than its {PACKET_HEADER_SIZE}-byte header"
+            )));
+        }
         let spid = buf.get_u16();
         let packet_id = buf.get_u8();
         let window = buf.get_u8();

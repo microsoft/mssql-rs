@@ -10,12 +10,10 @@ use crate::protocol::{
     ProtocolError, TM_BEGIN_NEW_XACT, TM_BEGIN_XACT, TM_COMMIT_XACT, TM_ROLLBACK_XACT,
     build_attention_ack_packet, build_commit_without_transaction_tokens, build_done_token,
     build_error_response, build_feature_ext_ack, build_feature_ext_ack_fedauth,
-    build_fedauth_challenge_response, build_login_ack, build_login_ack_with_version,
-    build_prelogin_response, build_prelogin_response_full, build_query_results,
-    build_routing_login_response, build_transaction_manager_response,
-    build_transaction_manager_response_for, build_update_count_response, parse_fedauth_token,
-    parse_login7, parse_login7_auth, parse_prelogin_mars_requested, parse_sql_batch,
-    parse_transaction_descriptor_header, parse_transaction_manager_flags,
+    build_fedauth_challenge_response, build_login_ack_with_version, build_prelogin_response_full,
+    build_query_results, build_routing_login_response, build_transaction_manager_response_for,
+    build_update_count_response, parse_fedauth_token, parse_login7, parse_prelogin_mars_requested,
+    parse_sql_batch, parse_transaction_descriptor_header, parse_transaction_manager_flags,
     parse_transaction_manager_request, prepend_env_changes, prepend_info_tokens,
     prepend_reset_connection_ack,
 };
@@ -470,16 +468,9 @@ impl ConnectionProcessor {
                 return Ok(None);
             }
 
-            let header = {
-                let mut buf_clone = self.buffer.clone();
-                match PacketHeader::parse(&mut buf_clone) {
-                    Ok(h) => h,
-                    Err(e) => {
-                        warn!("Failed to parse packet header: {}", e);
-                        return Ok(None);
-                    }
-                }
-            };
+            // An unparsable header never completes, so close the connection
+            // rather than wait on it.
+            let header = PacketHeader::parse(&mut &self.buffer[..])?;
 
             if self.buffer.len() < header.length as usize {
                 debug!(
@@ -948,20 +939,15 @@ impl ConnectionProcessor {
     /// consumes it and returns its acknowledgment packet. Returns `Ok(None)`
     /// without consuming anything when the buffer holds an incomplete packet
     /// or a packet of any other type, leaving it for the next ordinary
-    /// [`process_packet`] call.
+    /// [`process_packet`] call, and an error for a header that can't frame a
+    /// packet.
     ///
     /// [`process_packet`]: Self::process_packet
     fn try_take_attention(&mut self) -> Result<Option<BytesMut>, ProtocolError> {
         if self.buffer.len() < PACKET_HEADER_SIZE {
             return Ok(None);
         }
-        let header = {
-            let mut buf_clone = self.buffer.clone();
-            match PacketHeader::parse(&mut buf_clone) {
-                Ok(h) => h,
-                Err(_) => return Ok(None),
-            }
-        };
+        let header = PacketHeader::parse(&mut &self.buffer[..])?;
         if header.packet_type != PacketType::Attention || self.buffer.len() < header.length as usize
         {
             return Ok(None);
@@ -1608,6 +1594,20 @@ where
     res
 }
 
+/// Splits a complete PreLogin packet off the front of `buffer`. Returns `None`
+/// while the packet is incomplete or another packet type comes first.
+fn take_prelogin_packet(buffer: &mut BytesMut) -> Result<Option<BytesMut>, ProtocolError> {
+    if buffer.len() < PACKET_HEADER_SIZE {
+        return Ok(None);
+    }
+    let header = PacketHeader::parse(&mut &buffer[..])?;
+    let length = usize::from(header.length);
+    if header.packet_type != PacketType::PreLogin || buffer.len() < length {
+        return Ok(None);
+    }
+    Ok(Some(buffer.split_to(length)))
+}
+
 /// Handle strict mode encrypted connection (TDS 8.0)
 /// In strict mode, TLS is established first, then PreLogin and all other TDS packets
 /// are exchanged over the encrypted channel.
@@ -1646,41 +1646,27 @@ async fn handle_strict_encrypted_connection(
 
         // In strict mode, we need to handle PreLogin first, then other packets
         if !prelogin_handled {
-            // Check if we have enough data for a packet header
-            if processor.buffer_mut().len() >= PACKET_HEADER_SIZE {
-                let mut buf_clone = processor.buffer_mut().clone();
-                if let Ok(header) = PacketHeader::parse(&mut buf_clone)
-                    && header.packet_type == PacketType::PreLogin
-                {
-                    // Wait for full PreLogin packet
-                    if processor.buffer_mut().len() >= header.length as usize {
-                        debug!("Handling PreLogin in strict mode");
-                        let pkt = processor.buffer_mut().split_to(header.length as usize);
-                        let client_mars = parse_prelogin_mars_requested(&pkt[PACKET_HEADER_SIZE..]);
-                        let mars_negotiated = client_mars && smp_config.mars_supported;
-                        processor.smp_details.mars_negotiated = mars_negotiated;
+            if let Some(pkt) = take_prelogin_packet(processor.buffer_mut())? {
+                debug!("Handling PreLogin in strict mode");
+                let client_mars = parse_prelogin_mars_requested(&pkt[PACKET_HEADER_SIZE..]);
+                let mars_negotiated = client_mars && smp_config.mars_supported;
+                processor.smp_details.mars_negotiated = mars_negotiated;
 
-                        // Send PreLogin response - strict mode already has encryption, always include FedAuth
-                        let response = build_prelogin_response_full(
-                            true,
-                            true,
-                            mars_negotiated,
-                            smp_config.prelogin_major_version,
-                        );
-                        debug!(
-                            "Sending {} bytes PreLogin response (strict mode)",
-                            response.len()
-                        );
-                        socket.write_all(&response).await?;
-                        prelogin_handled = true;
-                        continue;
-                    }
-                }
+                // Send PreLogin response - strict mode already has encryption, always include FedAuth
+                let response = build_prelogin_response_full(
+                    true,
+                    true,
+                    mars_negotiated,
+                    smp_config.prelogin_major_version,
+                );
+                debug!(
+                    "Sending {} bytes PreLogin response (strict mode)",
+                    response.len()
+                );
+                socket.write_all(&response).await?;
+                prelogin_handled = true;
             }
-            // If we got here and haven't handled PreLogin yet, continue reading
-            if !prelogin_handled {
-                continue;
-            }
+            continue;
         }
 
         // Process other packets (Login7, SqlBatch, etc.)
@@ -1873,196 +1859,6 @@ async fn handle_unencrypted_connection(
     Ok(())
 }
 
-/// Handle a single client connection (legacy, non-TLS)
-#[allow(dead_code)]
-async fn handle_connection(
-    mut socket: TcpStream,
-    addr: SocketAddr,
-    query_registry: Arc<Mutex<QueryRegistry>>,
-) -> Result<(), ProtocolError> {
-    let mut buffer = BytesMut::with_capacity(4096);
-    let mut is_authenticated = false;
-
-    loop {
-        // Read data from socket
-        let n = socket.read_buf(&mut buffer).await?;
-
-        if n == 0 {
-            debug!("Connection closed by client {}", addr);
-            break;
-        }
-
-        debug!("Received {} bytes from {}", n, addr);
-
-        // Process all complete packets in the buffer
-        while buffer.len() >= PACKET_HEADER_SIZE {
-            // Parse packet header
-            let header = {
-                let mut buf_clone = buffer.clone();
-                match PacketHeader::parse(&mut buf_clone) {
-                    Ok(h) => h,
-                    Err(e) => {
-                        warn!("Failed to parse packet header: {}", e);
-                        break;
-                    }
-                }
-            };
-
-            // Check if we have the full packet
-            if buffer.len() < header.length as usize {
-                debug!(
-                    "Incomplete packet: have {} bytes, need {}",
-                    buffer.len(),
-                    header.length
-                );
-                break;
-            }
-
-            // Extract the complete packet
-            let packet_data = buffer.split_to(header.length as usize);
-
-            // Process the packet
-            let response = match header.packet_type {
-                PacketType::PreLogin => {
-                    debug!("Handling PreLogin");
-                    Some(build_prelogin_response())
-                }
-
-                PacketType::Login7 => {
-                    debug!("Handling Login7");
-                    let packet_body = &packet_data[PACKET_HEADER_SIZE..];
-                    let _auth_info = parse_login7_auth(packet_body);
-                    is_authenticated = true;
-
-                    // Build response with LoginAck + EnvChange + Done
-                    let mut response = build_login_ack();
-                    response.extend_from_slice(&build_done_token(0));
-
-                    // Wrap in packet
-                    let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
-                    let mut packet = BytesMut::with_capacity(total_length as usize);
-                    let resp_header = PacketHeader::new(PacketType::TabularResult, total_length, 1);
-                    resp_header.write(&mut packet);
-                    packet.extend_from_slice(&response);
-
-                    Some(packet)
-                }
-
-                PacketType::SqlBatch => {
-                    if !is_authenticated {
-                        warn!("Received SQL batch before authentication");
-                        Some(build_error_response("Not authenticated"))
-                    } else {
-                        debug!("Handling SQL batch");
-
-                        // Extract packet body (skip header)
-                        let packet_body = &packet_data[PACKET_HEADER_SIZE..];
-
-                        // Parse SQL
-                        match parse_sql_batch(packet_body) {
-                            Ok(sql) => {
-                                info!("Executing SQL: {}", sql);
-
-                                // Look up query in registry
-                                let registry = query_registry.lock().await;
-                                if let Some(response) = registry.get(&sql) {
-                                    Some(build_query_results(
-                                        response,
-                                        registry.data_classification(&sql),
-                                        registry.following_result_sets(&sql),
-                                        registry.trailing_info(&sql),
-                                    ))
-                                } else if sql.to_uppercase().starts_with("SELECT") {
-                                    // Return empty result set with DONE for unknown SELECT queries
-                                    let mut response = BytesMut::new();
-                                    response.extend_from_slice(&build_done_token(0));
-
-                                    let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
-                                    let mut packet = BytesMut::with_capacity(total_length as usize);
-                                    let resp_header = PacketHeader::new(
-                                        PacketType::TabularResult,
-                                        total_length,
-                                        1,
-                                    );
-                                    resp_header.write(&mut packet);
-                                    packet.extend_from_slice(&response);
-
-                                    Some(packet)
-                                } else {
-                                    // For other commands, just return DONE
-                                    let response = build_done_token(0);
-
-                                    let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
-                                    let mut packet = BytesMut::with_capacity(total_length as usize);
-                                    let resp_header = PacketHeader::new(
-                                        PacketType::TabularResult,
-                                        total_length,
-                                        1,
-                                    );
-                                    resp_header.write(&mut packet);
-                                    packet.extend_from_slice(&response);
-
-                                    Some(packet)
-                                }
-                            }
-                            Err(e) => {
-                                error!("Failed to parse SQL batch: {}", e);
-                                Some(build_error_response("Failed to parse SQL"))
-                            }
-                        }
-                    }
-                }
-
-                PacketType::RpcRequest => {
-                    debug!("Handling RPC request (not fully implemented)");
-                    // Just return DONE for now
-                    let response = build_done_token(0);
-
-                    let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
-                    let mut packet = BytesMut::with_capacity(total_length as usize);
-                    let resp_header = PacketHeader::new(PacketType::TabularResult, total_length, 1);
-                    resp_header.write(&mut packet);
-                    packet.extend_from_slice(&response);
-
-                    Some(packet)
-                }
-
-                PacketType::TransactionManager => {
-                    let packet_body = &packet_data[PACKET_HEADER_SIZE..];
-                    let request_type = parse_transaction_manager_request(packet_body).unwrap_or(0);
-                    debug!(
-                        "Handling TransactionManager request (type {})",
-                        request_type
-                    );
-
-                    let tokens = build_transaction_manager_response(request_type);
-
-                    let total_length = (PACKET_HEADER_SIZE + tokens.len()) as u16;
-                    let mut packet = BytesMut::with_capacity(total_length as usize);
-                    let resp_header = PacketHeader::new(PacketType::TabularResult, total_length, 1);
-                    resp_header.write(&mut packet);
-                    packet.extend_from_slice(&tokens);
-
-                    Some(packet)
-                }
-
-                _ => {
-                    warn!("Unhandled packet type: {:?}", header.packet_type);
-                    None
-                }
-            };
-
-            // Send response if we have one
-            if let Some(response_data) = response {
-                debug!("Sending {} bytes response", response_data.len());
-                socket.write_all(&response_data).await?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2153,5 +1949,164 @@ mod tests {
             first_token_of_reply(&mut processor, &[select_one]).await.0,
             COLMETADATA
         );
+    }
+
+    /// A header whose Length is below the eight bytes it counts (MS-TDS 2.2.3.1.3).
+    fn short_header(packet_type: PacketType, length: u8) -> [u8; PACKET_HEADER_SIZE] {
+        [packet_type as u8, 0x01, 0, length, 0, 0, 1, 0]
+    }
+
+    /// ALL_HEADERS holding one autocommit TransactionDescriptor header
+    /// (MS-TDS 2.2.5.3.2).
+    fn autocommit_all_headers() -> Vec<u8> {
+        let mut headers = 22u32.to_le_bytes().to_vec();
+        headers.extend_from_slice(&18u32.to_le_bytes());
+        headers.extend_from_slice(&2u16.to_le_bytes());
+        headers.extend_from_slice(&0u64.to_le_bytes());
+        headers.extend_from_slice(&1u32.to_le_bytes());
+        headers
+    }
+
+    async fn read_message(client: &mut TcpStream) {
+        loop {
+            let mut header = [0u8; PACKET_HEADER_SIZE];
+            client.read_exact(&mut header).await.unwrap();
+            let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+            let mut body = vec![0u8; length - PACKET_HEADER_SIZE];
+            client.read_exact(&mut body).await.unwrap();
+            if header[1] & 0x01 != 0 {
+                return;
+            }
+        }
+    }
+
+    async fn transport_closed(store: &Arc<Mutex<ConnectionStore>>, conn_id: u64) -> bool {
+        for _ in 0..100 {
+            if store.lock().await.is_transport_closed(conn_id) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// How far a client gets before it sends a malformed header.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stage {
+        Connected,
+        PreLoginDone,
+        LoggedIn,
+        BatchDelayed,
+    }
+
+    const DELAYED: &str = "SELECT 'delayed'";
+
+    async fn client_at(
+        addr: SocketAddr,
+        stage: Stage,
+        store: &Arc<Mutex<ConnectionStore>>,
+        conn_id: u64,
+    ) -> TcpStream {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        if stage == Stage::Connected {
+            return client;
+        }
+        // The mock reads only PRELOGIN's MARS option, so the option table's
+        // terminator alone (MS-TDS 2.2.6.5) gets a client to login.
+        let prelogin = packet(PacketType::PreLogin, 0x01, &[0xFF]);
+        client.write_all(&prelogin).await.unwrap();
+        read_message(&mut client).await;
+        if stage == Stage::PreLoginDone {
+            return client;
+        }
+        client
+            .write_all(&packet(PacketType::Login7, 0x01, &[]))
+            .await
+            .unwrap();
+        read_message(&mut client).await;
+        if stage == Stage::BatchDelayed {
+            let mut body = autocommit_all_headers();
+            body.extend(DELAYED.encode_utf16().flat_map(u16::to_le_bytes));
+            client
+                .write_all(&packet(PacketType::SqlBatch, 0x01, &body))
+                .await
+                .unwrap();
+            // The batch's header is published just before its delay starts,
+            // so whatever is sent next arrives while the delay is running.
+            for _ in 0..100 {
+                let store = store.lock().await;
+                if store
+                    .get(conn_id)
+                    .is_some_and(|info| !info.transaction_descriptor_headers.is_empty())
+                {
+                    break;
+                }
+                drop(store);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        client
+    }
+
+    /// A header shorter than itself closes the connection without a reply at
+    /// every stage before SMP starts, and the server still records the closed
+    /// transport.
+    #[tokio::test]
+    async fn a_header_shorter_than_itself_closes_the_connection_at_every_stage() {
+        let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr();
+        let store = server.connection_store();
+        server.query_registry().lock().await.register(
+            DELAYED,
+            crate::query_response::QueryResponse::select_one().with_delay(Duration::from_secs(30)),
+        );
+        tokio::spawn(server.run());
+
+        let cases = [
+            (Stage::Connected, PacketType::PreLogin),
+            (Stage::PreLoginDone, PacketType::Login7),
+            (Stage::LoggedIn, PacketType::SqlBatch),
+            (Stage::LoggedIn, PacketType::RpcRequest),
+            (Stage::LoggedIn, PacketType::TransactionManager),
+            (Stage::LoggedIn, PacketType::BulkLoad),
+            (Stage::LoggedIn, PacketType::FedAuthToken),
+            (Stage::LoggedIn, PacketType::Attention),
+            (Stage::BatchDelayed, PacketType::Attention),
+        ];
+        let mut failures = Vec::new();
+        let mut conn_id = 0;
+        for (stage, packet_type) in cases {
+            for length in [0, 1, 7] {
+                let mut client = client_at(addr, stage, &store, conn_id).await;
+                client
+                    .write_all(&short_header(packet_type, length))
+                    .await
+                    .unwrap();
+                let mut reply = [0u8; 64];
+                let read =
+                    tokio::time::timeout(Duration::from_secs(5), client.read(&mut reply)).await;
+                let closed = transport_closed(&store, conn_id).await;
+                if !matches!(read, Ok(Ok(0))) || !closed {
+                    failures.push(format!(
+                        "{stage:?} then {packet_type:?} of length {length}: \
+                         read {read:?}, transport recorded closed: {closed}"
+                    ));
+                }
+                conn_id += 1;
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Strict TLS reads PRELOGIN with its own reader, after the TLS handshake.
+    #[test]
+    fn strict_prelogin_reader_rejects_a_header_shorter_than_itself() {
+        for length in [0, 1, 7] {
+            let mut buffer = BytesMut::from(&short_header(PacketType::PreLogin, length)[..]);
+            assert!(
+                take_prelogin_packet(&mut buffer).is_err(),
+                "length {length}"
+            );
+        }
     }
 }
