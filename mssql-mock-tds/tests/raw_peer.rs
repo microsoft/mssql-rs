@@ -408,6 +408,11 @@ enum Outcome {
     Recorded(&'static str),
 }
 
+/// A row of `raw_peer_frames_follow_every_mc_smp_receive_rule`: the rule, the
+/// mock's configuration, the bytes the client sends, every frame the mock sends
+/// back, and the outcome.
+type RuleRow = (&'static str, SmpMockConfig, Vec<u8>, Vec<Sent>, Outcome);
+
 // MC-SMP 2.2.1: a header whose LENGTH is given, not derived from a payload.
 fn header(flags: u8, sid: u16, length: u32, seq: u32, window: u32) -> Vec<u8> {
     let mut bytes = vec![0x53, flags];
@@ -483,7 +488,7 @@ async fn raw_peer_frames_follow_every_mc_smp_receive_rule() {
     let mut bad_smid = open.clone();
     bad_smid[0] = 0x52;
 
-    let rows: Vec<(&str, SmpMockConfig, Vec<u8>, Vec<Sent>, Outcome)> = vec![
+    let rows: Vec<RuleRow> = vec![
         // Header.
         (
             "2.2.1 MUST: SMID is 0x53",
@@ -594,14 +599,14 @@ async fn raw_peer_frames_follow_every_mc_smp_receive_rule() {
         (
             "3.1.5.1 MUST: SYN for an established session",
             plain(),
-            then(&open, &[open.clone()]),
+            then(&open, std::slice::from_ref(&open)),
             vec![],
             Closed("Duplicate SMP SYN for active SID 0"),
         ),
         (
             "3.1.5.1 MUST: SYN for a session in FIN SENT",
             fin_after(),
-            then(&fin_sent, &[open.clone()]),
+            then(&fin_sent, std::slice::from_ref(&open)),
             answered.clone(),
             Closed("Duplicate SMP SYN for active SID 0"),
         ),
