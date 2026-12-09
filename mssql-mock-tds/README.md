@@ -292,7 +292,6 @@ From the repository root:
 ```sh
 cargo nextest run --frozen -p mssql-mock-tds
 cargo nextest run --frozen -p mssql-tds --test test_mock_server
-cargo nextest run --frozen -p mssql-tds --test test_mars
 ```
 
 The mock crate includes fixed-byte TDS cases and a raw SMP peer independent of
