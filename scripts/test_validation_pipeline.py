@@ -35,6 +35,14 @@ def load_template(name):
     return yaml.safe_load((_TEMPLATES / name).read_text(encoding="utf-8"))
 
 
+def native_test_steps(template):
+    return [
+        item
+        for step in template["steps"]
+        for item in step.get("${{ if eq(parameters.enableTests, true) }}", [])
+    ]
+
+
 def test_shared_validation_has_no_branch_specific_jobs():
     pipeline = yaml.safe_load(
         (_ROOT / ".pipeline" / "validation-pipeline.yml").read_text(encoding="utf-8")
@@ -256,11 +264,7 @@ def test_container_tests_fetch_locked_dependencies_before_frozen_run(tmp_path, f
 
 
 def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
-    steps = next(
-        step["${{ if eq(parameters.enableTests, true) }}"]
-        for step in load_template("build-template.yml")["steps"]
-        if "${{ if eq(parameters.enableTests, true) }}" in step
-    )
+    steps = native_test_steps(load_template("build-template.yml"))
     run = next(
         step for step in steps
         if isinstance(step, dict)
@@ -283,6 +287,9 @@ def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
         "DB_PORT": "1433",
         "DB_USERNAME": "sa",
         "TRUST_SERVER_CERTIFICATE": "true",
+        "${{ if eq(parameters.runSqlPoolKeyTests, true) }}": {
+            "PYO3_PYTHON": "$(POOL_KEY_PYTHON)"
+        },
     }
     publish = next(
         step for step in steps
@@ -1344,19 +1351,6 @@ def test_macos_startup_budgets_allow_a_full_retry_and_fit_outer_limits():
     rust = next(step for step in tests["steps"] if step.get("template") == "build-template.yml")
     python = load_template("test-mssql-python-macos-template.yml")["steps"]
     before_test_steps = rust["parameters"]["beforeTestSteps"]
-    cancellation_tests = next(
-        step for step in before_test_steps
-        if step.get("displayName") == "Run deterministic transport cancellation tests (macOS, pre-SQL)"
-    )
-    assert cancellation_tests["displayName"] == (
-        "Run deterministic transport cancellation tests (macOS, pre-SQL)"
-    )
-    assert cancellation_tests["timeoutInMinutes"] == 15
-    assert "cancellation_preserves_a_parser_paused_mid_row" in cancellation_tests["script"]
-    assert (
-        "attention_timeout_while_draining_after_a_partial_row_retires_the_connection"
-        in cancellation_tests["script"]
-    )
     joins = [
         next(step for step in before_test_steps if step.get("displayName") == "Wait for Colima and SQL Server"),
         next(step for step in python if step.get("displayName") == "Wait for Colima and SQL Server"),
@@ -1582,10 +1576,7 @@ def test_build_template_test_overlap_parameters():
     assert params["backgroundCoverageReport"] == {
         "name": "backgroundCoverageReport", "type": "boolean", "default": False,
     }
-    steps = next(
-        step["${{ if eq(parameters.enableTests, true) }}"] for step in template["steps"]
-        if isinstance(step, dict) and "${{ if eq(parameters.enableTests, true) }}" in step
-    )
+    steps = native_test_steps(template)
     keys = [
         step if isinstance(step, str) else next(iter(step)) if len(step) == 1 else None
         for step in steps
@@ -2204,10 +2195,6 @@ def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
     assert rust["parameters"]["prebuildTests"] is True
     assert rust["parameters"]["backgroundCoverageReport"] is True
     before_test_steps = rust["parameters"]["beforeTestSteps"]
-    cancellation_tests = next(
-        step for step in before_test_steps
-        if step.get("displayName") == "Run deterministic transport cancellation tests (macOS, pre-SQL)"
-    )
     join_sql = next(
         step for step in before_test_steps
         if step.get("displayName") == "Wait for Colima and SQL Server"
@@ -2216,15 +2203,7 @@ def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
         step for step in before_test_steps
         if step.get("displayName") == "Verify macOS SQL Server before tests"
     )
-    assert cancellation_tests["displayName"] == (
-        "Run deterministic transport cancellation tests (macOS, pre-SQL)"
-    )
-    assert cancellation_tests["condition"] == _PR
-    assert "cancellation_preserves_a_parser_paused_mid_row" in cancellation_tests["script"]
-    assert (
-        "attention_timeout_while_draining_after_a_partial_row_retires_the_connection"
-        in cancellation_tests["script"]
-    )
+    assert before_test_steps == [join_sql, verify]
     assert join_sql["script"] == (
         'bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300'
     )
@@ -2308,40 +2287,54 @@ def test_windows_and_macos_run_python_lifecycle_tests():
     build = next(stage for stage in stages if stage["stage"] == "Build")
     jobs = {job.get("job"): job for job in build["jobs"]}
 
-    for job_name, display_name, publish_name, command_key in (
-        (
-            "Build_Windows",
-            "Run Python lifecycle tests (Windows)",
-            "Publish Python lifecycle test results (Windows)",
-            "pwsh",
-        ),
-        (
-            "Test_MacOS",
-            "Run Python lifecycle tests (macOS)",
-            "Publish Python lifecycle test results (macOS)",
-            "script",
-        ),
-    ):
-        step = next(
-            item for item in jobs[job_name]["steps"]
-            if item.get("displayName") == display_name
-        )
-        publish = next(
-            item for item in jobs[job_name]["steps"]
-            if item.get("displayName") == publish_name
-        )
-        assert command_key in step
-        assert "tests/run_platform_lifecycle_tests.py" in step[command_key]
-        assert step["condition"] == _PR
-        assert step["timeoutInMinutes"] == 20
-        assert step["env"] == {
-            "SQL_SERVER": "localhost,1433",
-            "SQL_DATABASE": "master",
-            "DB_USERNAME": "sa",
-            "SQL_PASSWORD": "$(SQL_PASSWORD)",
-            "TRUST_SERVER_CERTIFICATE": "true",
-        }
-        assert jobs[job_name]["steps"].index(step) < jobs[job_name]["steps"].index(publish)
+    windows = jobs["Build_Windows"]["steps"]
+    step = next(
+        item for item in windows
+        if item.get("displayName") == "Run Python lifecycle tests (Windows)"
+    )
+    assert "tests/run_platform_lifecycle_tests.py" in step["pwsh"]
+    assert step["condition"] == _PR
+    assert step["timeoutInMinutes"] == 20
+    assert step["env"] == {
+        "SQL_SERVER": "localhost,1433",
+        "SQL_DATABASE": "master",
+        "DB_USERNAME": "sa",
+        "SQL_PASSWORD": "$(SQL_PASSWORD)",
+        "TRUST_SERVER_CERTIFICATE": "true",
+    }
+    windows_publish = next(
+        item for item in windows
+        if item.get("displayName") == "Publish Python lifecycle test results (Windows)"
+    )
+    assert windows.index(step) < windows.index(windows_publish)
+
+    macos = jobs["Test_MacOS"]["steps"]
+    template = next(item for item in macos if item.get("template") == "build-template.yml")
+    assert template["parameters"]["runRecoveryAuthTests"] is True
+    assert template["parameters"]["includePythonLifecycleTests"] is True
+    assert all("maturin develop" not in item.get("script", "") for item in macos)
+    recovery = next(
+        group["${{ if eq(parameters.runRecoveryAuthTests, true) }}"]
+        for group in load_template("build-template.yml")["steps"]
+        if "${{ if eq(parameters.runRecoveryAuthTests, true) }}" in group
+    )
+    combined = next(item for item in recovery if "run_recovery_auth_tests.py" in item.get("pwsh", ""))
+    pr_lifecycle = (
+        "${{ if and(eq(parameters.includePythonLifecycleTests, true), "
+        "eq(variables['Build.Reason'], 'PullRequest')) }}"
+    )
+    assert combined[pr_lifecycle]["env"] == {
+        "RUN_PLATFORM_LIFECYCLE_TESTS": "true",
+        "LIFECYCLE_SQL_PASSWORD": "$(SQL_PASSWORD)",
+    }
+    assert "env" not in combined
+    assert "env" not in combined["${{ else }}"]
+    lifecycle_publish = "${{ if eq(parameters.includePythonLifecycleTests, true) }}"
+    publish_step = next(item for item in recovery if lifecycle_publish in item)
+    assert recovery.index(combined) < recovery.index(publish_step)
+    macos_publish, = publish_step[lifecycle_publish]
+
+    for publish in (windows_publish, macos_publish):
         assert publish["task"] == "PublishTestResults@2"
         assert publish["condition"] == (
             "and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))"
