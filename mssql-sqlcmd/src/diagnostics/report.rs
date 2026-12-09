@@ -1070,14 +1070,16 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                 ));
             }
             if let Some(tls) = check.field("tlsFailure") {
-                parts.push(match super::plain::tls_row_phrase(tls) {
-                    Some(phrase) => tr(
-                        locale,
-                        "diagnose.detail.tls_failure_plain",
-                        &[("reason", &phrase.render(locale))],
-                    ),
-                    None => tr(locale, "diagnose.detail.tls_failure_unspecified", &[]),
-                });
+                parts.push(
+                    match super::plain::tls_row_phrase(tls, check.field(super::TLS_ROW_REASON)) {
+                        Some(phrase) => tr(
+                            locale,
+                            "diagnose.detail.tls_failure_plain",
+                            &[("reason", &phrase.render(locale))],
+                        ),
+                        None => tr(locale, "diagnose.detail.tls_failure_unspecified", &[]),
+                    },
+                );
             }
             let spn = named(r, "spn");
             if !spn.is_empty() {
@@ -2267,6 +2269,10 @@ impl CheckView {
         // are gathered under the first occurrence.
         let mut fields: Vec<(&'static str, FieldValue)> = Vec::new();
         for field in &check.fields {
+            // Row-only: the text report's phrase, not part of the contract.
+            if field.key == super::TLS_ROW_REASON {
+                continue;
+            }
             if fields.iter().any(|(key, _)| *key == field.key) {
                 continue;
             }

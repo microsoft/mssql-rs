@@ -1,3 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 //! End-user wording for failures of diagnose's own checks.
 //!
 //! The client library's errors (`mssql_tds::error::Error`) are written for
@@ -185,33 +188,58 @@ impl TlsReason {
 }
 
 /// The short phrase for the Connection attempt row's TLS failure, from the
-/// category token the JSON keeps (`tlsFailure`).
-pub(super) fn tls_row_phrase(category: &str) -> Option<LocalizedText> {
-    let (id, english) = match category {
-        "expired" => (
+/// category token the JSON keeps (`tlsFailure`), unless the typed error says
+/// more: `row_reason` (see [`tls_row_reason`]) names a failure the category
+/// folds into `trustChain`.
+pub(super) fn tls_row_phrase(category: &str, row_reason: Option<&str>) -> Option<LocalizedText> {
+    let (id, english) = match (row_reason, category) {
+        (Some(PINNED_CERTIFICATE_DIFFERS), _) => (
+            "diagnose.tls_failure.pinned_certificate_differs",
+            "certificate differs from the certificate file",
+        ),
+        (Some(NO_CERTIFICATE), _) => (
+            "diagnose.tls_failure.no_certificate",
+            "no server certificate presented",
+        ),
+        (_, "expired") => (
             "diagnose.tls_failure.outside_validity",
             "certificate expired or not yet valid",
         ),
-        "trustChain" => (
+        (_, "trustChain") => (
             "diagnose.tls_failure.untrusted_chain",
             "untrusted certificate chain",
         ),
-        "hostnameMismatch" => (
+        (_, "hostnameMismatch") => (
             "diagnose.tls_failure.name_mismatch",
             "certificate does not name the host",
         ),
-        "protocol" => (
+        (_, "protocol") => (
             "diagnose.tls_failure.protocol",
             "no common protocol version",
         ),
-        "cipher" => ("diagnose.tls_failure.cipher", "no common cipher suite"),
-        "reset" => (
+        (_, "cipher") => ("diagnose.tls_failure.cipher", "no common cipher suite"),
+        (_, "reset") => (
             "diagnose.tls_failure.connection_ended",
             "connection ended during the handshake",
         ),
         _ => return None,
     };
     Some(LocalizedText::new(id, english, vec![]))
+}
+
+/// The row-only value for a typed TLS failure that the JSON's `tlsFailure`
+/// category (`trustChain`) does not tell apart from an untrusted chain.
+const PINNED_CERTIFICATE_DIFFERS: &str = "pinnedCertificateDiffers";
+const NO_CERTIFICATE: &str = "noCertificate";
+
+/// The typed reason for the row's phrase, kept in a check field the JSON
+/// leaves out, when `error` is one the category `trustChain` also covers.
+pub(super) fn tls_row_reason(error: &Error) -> Option<&'static str> {
+    match error {
+        Error::CertificateMismatch => Some(PINNED_CERTIFICATE_DIFFERS),
+        Error::NoServerCertificate => Some(NO_CERTIFICATE),
+        _ => None,
+    }
 }
 
 /// What a failed TLS handshake says in the error chain and where the text
@@ -345,6 +373,10 @@ pub(super) fn security_text(error: &SecurityError) -> LocalizedText {
     LocalizedText::new(id, english, vec![])
 }
 
+/// The catalog id of the sentence that quotes the operating system's reason a
+/// certificate file could not be read.
+pub(super) const CERTIFICATE_FILE_UNREADABLE: &str = "diagnose.error.certificate_file_unreadable";
+
 /// A client failure in plain words, from its type. The operating system's and
 /// SQL Server's own messages stay as they are (without Rust's wrappers); the
 /// client library's text is never echoed.
@@ -353,6 +385,16 @@ pub(super) fn error_text(error: &Error) -> LocalizedText {
         Error::Io(io) => os_words(&io.to_string()),
         Error::SqlServerError { .. } => LocalizedText::literal(error.to_string()),
         Error::Security(security) => security_text(security),
+        // Not a TLS error, but the certificate file could not be read: the
+        // operating system's words say why, the path is labelled elsewhere.
+        Error::CertificateFileIoError { error, .. } => {
+            let reason = os_text(error);
+            LocalizedText::new(
+                CERTIFICATE_FILE_UNREADABLE,
+                format!("the server certificate file that was given could not be read: {reason}"),
+                vec![("reason", reason)],
+            )
+        }
         Error::TimeoutError(_) => LocalizedText::new(
             "diagnose.error.client_timed_out",
             "the operation did not finish within the time limit",
@@ -578,14 +620,68 @@ mod tests {
             "cipher",
             "reset",
         ] {
-            let phrase = tls_row_phrase(category).unwrap().render("en-US");
+            let phrase = tls_row_phrase(category, None).unwrap().render("en-US");
             assert!(!phrase.is_empty() && leaks(&phrase).is_empty(), "{phrase}");
             assert!(
                 !phrase.contains("trustChain") && !phrase.contains("hostnameMismatch"),
                 "{phrase}"
             );
         }
-        assert!(tls_row_phrase("other").is_none());
+        assert!(tls_row_phrase("other", None).is_none());
+        // A typed failure the `trustChain` category also covers has its own
+        // phrase, and is not called an untrusted chain.
+        for (error, phrase) in [
+            (
+                Error::CertificateMismatch,
+                "certificate differs from the certificate file",
+            ),
+            (
+                Error::NoServerCertificate,
+                "no server certificate presented",
+            ),
+        ] {
+            let reason = tls_row_reason(&error);
+            assert!(reason.is_some(), "{error}");
+            assert_eq!(
+                tls_row_phrase("trustChain", reason)
+                    .unwrap()
+                    .render("en-US"),
+                phrase
+            );
+        }
+        assert_eq!(tls_row_reason(&tls_error("SEC_E_UNTRUSTED_ROOT")), None);
+        assert_eq!(
+            tls_row_phrase("trustChain", None).unwrap().render("en-US"),
+            "untrusted certificate chain"
+        );
+    }
+
+    /// A certificate file that could not be read says so, with the operating
+    /// system's reason and neither Rust's wrappers nor the path.
+    #[test]
+    fn an_unreadable_certificate_file_says_why() {
+        let error = Error::CertificateFileIoError {
+            path: std::path::PathBuf::from("C:\\certs\\server.pem"),
+            error: "IO error: Access is denied. (os error 5)".to_string(),
+        };
+        let text = error_text(&error);
+        assert_eq!(
+            text.render("en-US"),
+            "the server certificate file that was given could not be read: Access is denied"
+        );
+        assert!(!text.is_literal() && text.quotes_outside_text());
+        assert!(leaks(&text.render("en-US")).is_empty(), "{text}");
+        assert!(!text.render("en-US").contains("server.pem"));
+        // The other certificate file errors keep their wording.
+        let path = std::path::PathBuf::from("server.pem");
+        assert_eq!(
+            TlsReason::of(&Error::CertificateNotFound { path: path.clone() }),
+            Some(TlsReason::CertificateFileNotFound)
+        );
+        assert_eq!(
+            error_text(&Error::InvalidCertificateFormat { path }).render("en-US"),
+            TlsReason::CertificateFileInvalid.text().render("en-US")
+        );
     }
 
     /// A client failure is worded from its type, never from the library's

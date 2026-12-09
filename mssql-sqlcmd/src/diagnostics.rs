@@ -655,9 +655,14 @@ pub(crate) fn date_of(timestamp: &str) -> &str {
 /// check of sqlcmd's driver after the driver failed, in the order shown. A
 /// field `connection_attempt`, `redirect_evidence` or `certificate_evidence`
 /// produces is dropped on that path unless it is named here.
-const DRIVER_EVIDENCE_FIELDS: [&str; 18] = [
+/// The check field that carries the typed reason of a TLS failure for the
+/// text report's row (see [`plain::tls_row_reason`]); the JSON leaves it out.
+const TLS_ROW_REASON: &str = "tlsRowReason";
+
+const DRIVER_EVIDENCE_FIELDS: [&str; 19] = [
     "failedPhase",
     "tlsFailure",
+    TLS_ROW_REASON,
     "fedAuthRequired",
     "redirected",
     "redirectTarget",
@@ -961,6 +966,13 @@ impl LocalizedText {
     /// Text as it came, from outside sqlcmd's catalog.
     fn is_literal(&self) -> bool {
         self.id.is_none()
+    }
+
+    /// Text that is, or quotes in its own sentence, words from outside
+    /// sqlcmd (the operating system's), which may hold names sqlcmd cannot
+    /// recognize.
+    fn quotes_outside_text(&self) -> bool {
+        self.is_literal() || self.id == Some(plain::CERTIFICATE_FILE_UNREADABLE)
     }
 
     pub fn render(&self, locale: &str) -> String {
@@ -2287,7 +2299,7 @@ impl Diagnosis {
         text: LocalizedText,
         quoted: &LocalizedText,
     ) {
-        if quoted.is_literal() {
+        if quoted.quotes_outside_text() {
             self.quoting_finding(certainty, check, text);
         } else {
             self.finding(certainty, check, text);
@@ -6490,6 +6502,9 @@ impl Diagnosis {
                 }
                 if let Some(category) = classified.tls_category {
                     check.fields.push(Field::plain("tlsFailure", category));
+                    if let Some(reason) = plain::tls_row_reason(error) {
+                        check.fields.push(Field::plain(TLS_ROW_REASON, reason));
+                    }
                     // The certificate the stack rejected is not given up, and
                     // diagnose never accepts one it cannot validate to look at
                     // it (FR-055).
@@ -6916,7 +6931,7 @@ impl Diagnosis {
                                 ),
                                 vec![LocalizedArg::localized_text("error", &plain)],
                             ),
-                            plain.is_literal(),
+                            plain.quotes_outside_text(),
                         )
                     }
                 }
@@ -19307,6 +19322,10 @@ pub(crate) mod tests {
             Error::CertificateMismatch,
             Error::NoServerCertificate,
             Error::CertificateNotFound { path: path.clone() },
+            Error::CertificateFileIoError {
+                path: path.clone(),
+                error: "IO error: Access is denied. (os error 5)".into(),
+            },
             Error::InvalidCertificateFormat { path },
             Error::Io(std::io::Error::from_raw_os_error(if cfg!(windows) {
                 10054
@@ -19376,6 +19395,103 @@ pub(crate) mod tests {
             stages,
             Ended::Failed(error),
         )
+    }
+
+    /// The Connection attempt row follows the typed reason of a TLS failure:
+    /// a pinned certificate that differs, or none presented, is not called an
+    /// untrusted chain, though the JSON's `tlsFailure` category is the same
+    /// `trustChain`; a real untrusted chain keeps its phrase.
+    #[test]
+    fn the_tls_row_follows_the_typed_reason_while_the_json_category_stays() {
+        let row_of = |error: Error| {
+            let stages = Stages::new()
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    0,
+                    1,
+                    &[(cs::HOST, "127.0.0.1"), (cs::ADDRESSES, "127.0.0.1")],
+                )
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    1,
+                    2,
+                    &[(cs::ADDRESS, "127.0.0.1"), (cs::PORT, "1433")],
+                )
+                .add(Stage::Prelogin, Some(true), 2, 3, &[])
+                .add(Stage::Tls, Some(false), 3, 8, &[]);
+            let report = observed(
+                request("tcp:127.0.0.1,1433", Depth::ConnectionAttempt),
+                stages,
+                Ended::Failed(error),
+            );
+            let text = report::text(&report);
+            let row = text
+                .lines()
+                .find(|l| l.starts_with("  Connection attempt"))
+                .unwrap()
+                .to_string();
+            let json = report::json(&report).unwrap();
+            assert!(json.contains("\"tlsFailure\": \"trustChain\""), "{json}");
+            assert!(!json.contains("tlsRowReason"), "{json}");
+            (row, text)
+        };
+        for (error, phrase) in [
+            (
+                Error::CertificateMismatch,
+                "TLS failure: certificate differs from the certificate file",
+            ),
+            (
+                Error::NoServerCertificate,
+                "TLS failure: no server certificate presented",
+            ),
+        ] {
+            let (row, text) = row_of(error);
+            assert!(row.contains(phrase), "{row}");
+            assert!(!text.contains("untrusted certificate chain"), "{text}");
+        }
+        let (row, _) = row_of(Error::TlsHandshakeError {
+            source: "InitializeSecurityContextW failed: SEC_E_UNTRUSTED_ROOT (status=0x80090325)"
+                .into(),
+            expected_host: "127.0.0.1".to_string(),
+        });
+        assert!(
+            row.contains("TLS failure: untrusted certificate chain"),
+            "{row}"
+        );
+    }
+
+    /// A certificate file that could not be read is worded with the operating
+    /// system's reason in the text and the JSON, flagged for review.
+    #[test]
+    fn an_unreadable_certificate_file_is_reported_with_the_systems_reason() {
+        let report = report_of_failure(Error::CertificateFileIoError {
+            path: std::path::PathBuf::from("C:\\certs\\server.pem"),
+            error: "IO error: Access is denied. (os error 5)".to_string(),
+        });
+        let sentence =
+            "the server certificate file that was given could not be read: Access is denied";
+        let text = report::text(&report);
+        assert!(text.contains(sentence), "{text}");
+        assert!(plain::leaks(&text).is_empty(), "{text}");
+        assert!(!text.contains("server.pem"), "{text}");
+        let json = report::json(&report).unwrap();
+        assert!(plain::leaks(&json).is_empty(), "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let record = value["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["source"] == "client")
+            .unwrap_or_else(|| panic!("{json}"));
+        assert_eq!(record["message"], sentence, "{record}");
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.text.contains(sentence))
+            .unwrap_or_else(|| panic!("{:#?}", report.findings));
+        assert!(finding.quotes_message, "{finding:#?}");
     }
 
     /// No text report of a failure of diagnose's own checks shows the client

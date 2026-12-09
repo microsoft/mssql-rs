@@ -5353,6 +5353,33 @@
           "expr": "number"
         }
       ]
+    },
+    {
+      "id": "diagnose.tls_failure.pinned_certificate_differs",
+      "message": "certificate differs from the certificate file",
+      "translation": "certificate differs from the certificate file",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_failure.no_certificate",
+      "message": "no server certificate presented",
+      "translation": "no server certificate presented",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.certificate_file_unreadable",
+      "message": "the server certificate file that was given could not be read: {reason}",
+      "translation": "the server certificate file that was given could not be read: {reason}",
+      "placeholders": [
+        {
+          "id": "reason",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "reason"
+        }
+      ]
     }
   ]
 }

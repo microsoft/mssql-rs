@@ -209,7 +209,12 @@ client library's text: a TLS failure reads "The TLS handshake failed: the
 server's certificate chain was issued by an authority that is not trusted
 (SEC_E_UNTRUSTED_ROOT)." (one sentence per kind of failure, and the platform's
 symbolic status, when the library gives one, in parentheses); the Connection
-attempt row says "TLS failure: untrusted certificate chain"; the operating
+attempt row says "TLS failure: untrusted certificate chain" (for a pinned
+certificate that differs from the server's, "TLS failure: certificate differs
+from the certificate file", and for no certificate, "TLS failure: no server
+certificate presented", though their JSON `tlsFailure` is also `trustChain`); a
+server certificate file that could not be read reads "the server certificate
+file that was given could not be read: <the operating system's reason>"; the operating
 system's own message is shown without Rust's `IO error:` and `(os error N)`
 wrappers (the number is in the record's `osError` and the Errors line's
 `system error`); no platform function name, hex status or type name reaches

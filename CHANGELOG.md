@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-sqlcmd`: sqlcmd diagnose's Connection attempt row no longer calls a
+  pinned certificate that differs from the server's, or a server that
+  presented none, an "untrusted certificate chain": it says "TLS failure:
+  certificate differs from the certificate file" or "TLS failure: no server
+  certificate presented" (the JSON `tlsFailure` stays `trustChain`, unchanged).
+  A server certificate file that could not be read now reads "the server
+  certificate file that was given could not be read: <the operating system's
+  reason>" instead of "the check could not be completed", in the text and JSON
+  reports. New message ids are appended to the catalog.
+
 - `mssql-sqlcmd`: sqlcmd diagnose no longer records the errors of its own
   evidence attempts after sqlcmd's own connection failed. The evidence login
   and the TLS-only handshake still add their findings (for example "The TLS
