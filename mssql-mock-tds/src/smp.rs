@@ -3300,6 +3300,33 @@ mod tests {
         );
     }
 
+    /// `close_connection_after` and `fin_session_after` on the same batch: the
+    /// response goes out and the connection closes, with no FIN first.
+    #[tokio::test]
+    async fn close_connection_after_takes_precedence_over_fin_session_after() {
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut registry = registry.lock().await;
+            registry.close_connection_after("SELECT 1");
+            registry.fin_session_after("SELECT 1");
+        }
+        let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        let batch = build_sql_batch_packet("SELECT 1");
+        let hdr = SmpHeader::data(0, batch.len(), 1, 4);
+        write_frame(&mut client_io, hdr, &batch).await;
+        assert_eq!(
+            sent_on_sid_0(&mut client_io, Duration::from_millis(600)).await,
+            [Sent::Data(1, 0x01, Some(0x81))]
+        );
+        let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("the mock closed the connection")
+            .unwrap();
+        result.unwrap();
+        assert_eq!(details.protocol_violations, Vec::<String>::new());
+    }
+
     /// LOGINACK's TDS version values (MS-TDS 2.2.7.14, product behavior note
     /// 72) before TDS 7.3 exempt a client from sending full packets
     /// (MS-TDS 2.2.3.1.3); TDS 8.0 is 0x08000000.

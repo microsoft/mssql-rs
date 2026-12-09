@@ -536,7 +536,9 @@ impl QueryRegistry {
     /// Under MARS, closes the session that ran `query` with a server `FIN`
     /// (`MC-SMP 3.1.4.4`) once its response, and an ATTENTION's acknowledgment
     /// the session still owes, are sent. A query an ATTENTION cancels gets no
-    /// `FIN`. Applies to SQL batches.
+    /// `FIN`, and one also given
+    /// [`close_connection_after`](Self::close_connection_after) closes the
+    /// connection instead, with no `FIN` first. Applies to SQL batches.
     pub fn fin_session_after(&mut self, query: impl Into<String>) {
         self.fin_queries.insert(query.into().to_uppercase());
     }
@@ -919,6 +921,44 @@ mod tests {
             registry.trailing_info("SELECT trailing").is_empty(),
             "the replacing response must not inherit the old warnings"
         );
+    }
+
+    /// `register` also clears every per-query setting made before it, as its
+    /// documentation says, so a re-registered query starts plain. Each setting
+    /// is checked as set first, so a cleared one proves the reset.
+    #[test]
+    fn register_clears_every_per_query_setting() {
+        const QUERY: &str = "UPDATE T SET A = 1";
+        let mut registry = QueryRegistry::new();
+        registry.register(QUERY, QueryResponse::select_one());
+        registry.close_connection_after(QUERY);
+        registry.fin_session_after(QUERY);
+        registry.set_database_change(QUERY, "tempdb");
+        registry.set_language_change(QUERY, "Deutsch");
+        registry.set_update_count(QUERY, 3);
+        let settings = |registry: &QueryRegistry| {
+            (
+                registry.closes_connection_after(QUERY),
+                registry.fins_session_after(QUERY),
+                registry.database_change(QUERY).map(str::to_owned),
+                registry.language_change(QUERY).map(str::to_owned),
+                registry.update_count(QUERY),
+            )
+        };
+        assert_eq!(
+            settings(&registry),
+            (
+                true,
+                true,
+                Some("tempdb".to_owned()),
+                Some("Deutsch".to_owned()),
+                Some(3)
+            )
+        );
+
+        registry.register(QUERY, QueryResponse::select_one());
+
+        assert_eq!(settings(&registry), (false, false, None, None, None));
     }
 
     /// The same key re-registered with new trailing info must carry only the
