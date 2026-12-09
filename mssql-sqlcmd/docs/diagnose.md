@@ -225,7 +225,7 @@ system's own message is shown without Rust's `IO error:` and `(os error N)`
 wrappers (the number is in the record's `osError` and the Errors line's
 `system error`); an I/O error the client library builds itself, not the
 operating system, is worded plainly too ("the LocalDB instance could not be
-started", "LocalDB could not be loaded on this computer", or, for any other
+started" (with the documented LocalDB statuses a user can act on worded as such, such as "the LocalDB instance does not exist; check the instance name" or "LocalDB is not installed on this computer", and their symbolic name, such as `LOCALDB_ERROR_UNKNOWN_INSTANCE`, as the JSON record's `code`), "LocalDB could not be loaded on this computer", or, for any other
 text that names a library function or a hex code, "an input or output operation
 failed"); no platform function name, hex status or type name reaches
 the text report. The JSON report keeps `tlsFailure` and its `phases` as they

@@ -7750,12 +7750,17 @@ fn error_records(error: &Error, plain: &LocalizedText, check: CheckId) -> Vec<Er
             })
             .collect(),
         Error::Io(io) => {
-            // The operating system's words; its code is in `os_error`.
-            let mut record = ErrorRecord::new("os", check, "");
-            record.message = plain::os_words(&io.to_string());
-            record.os_error = io.raw_os_error();
-            record.code = Some(TcpResult::from_io(io).name().to_string());
-            vec![record]
+            // `plain` holds the words: the operating system's own, or a
+            // sentence for the client library's own I/O text. The code is the
+            // LocalDB status's name when the text carries a documented one,
+            // else the connect result; the operating system's code, when
+            // there is one, is in `os_error`.
+            let library_text = io.to_string();
+            let code = plain::localdb_status_name(&library_text)
+                .unwrap_or_else(|| TcpResult::from_io(io).name());
+            let mut records = worded("os", Some(code));
+            records[0].os_error = io.raw_os_error();
+            records
         }
         // The Kerberos library's own error keeps its words, which the
         // library gives for people; the package's records are in plain words.
@@ -19631,34 +19636,47 @@ pub(crate) mod tests {
     }
 
     /// A LocalDB instance that does not start is worded in plain words in the
-    /// finding, the Errors list and the JSON record: no function name or hex
-    /// code of the library (`sqlcmd diagnose -S "(localdb)\typo"`).
+    /// finding, the Errors list and the JSON record, with the status's name as
+    /// the record's code: no function name or hex code of the library
+    /// (`sqlcmd diagnose -S "(localdb)\typo"`).
     #[test]
     fn a_localdb_start_failure_is_reported_in_plain_words() {
-        let sentence = "the LocalDB instance could not be started";
-        let report = report_of_failure(Error::Io(std::io::Error::other(
-            "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C50107",
-        )));
-        let text = report::text(&report);
-        assert!(plain::leaks(&text).is_empty(), "{text}");
-        assert!(text.contains(sentence), "{text}");
-        let finding = report
-            .findings
-            .iter()
-            .map(|f| f.text.render("en-US"))
-            .find(|f| f.contains(sentence))
-            .unwrap_or_else(|| panic!("{:#?}", report.findings));
-        assert!(!finding.contains("0x"), "{finding}");
-        let json = report::json(&report).unwrap();
-        assert!(plain::leaks(&json).is_empty(), "{json}");
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let record = value["errors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["source"] == "os")
-            .unwrap_or_else(|| panic!("{json}"));
-        assert_eq!(record["message"], sentence, "{record}");
+        for (raw, sentence, code) in [
+            (
+                "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C50107",
+                "the LocalDB instance does not exist; check the instance name",
+                "LOCALDB_ERROR_UNKNOWN_INSTANCE",
+            ),
+            (
+                "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C5FFFF",
+                "the LocalDB instance could not be started",
+                "failed",
+            ),
+        ] {
+            let report = report_of_failure(Error::Io(std::io::Error::other(raw)));
+            let text = report::text(&report);
+            assert!(plain::leaks(&text).is_empty(), "{text}");
+            assert!(text.contains(sentence), "{text}");
+            let finding = report
+                .findings
+                .iter()
+                .map(|f| f.text.render("en-US"))
+                .find(|f| f.contains(sentence))
+                .unwrap_or_else(|| panic!("{:#?}", report.findings));
+            assert!(!finding.contains("0x"), "{finding}");
+            let json = report::json(&report).unwrap();
+            assert!(plain::leaks(&json).is_empty(), "{json}");
+            assert!(!json.contains("0x89C5"), "{json}");
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let record = value["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["source"] == "os")
+                .unwrap_or_else(|| panic!("{json}"));
+            assert_eq!(record["message"], sentence, "{record}");
+            assert_eq!(record["code"], code, "{record}");
+        }
     }
 
     /// No text report of a failure of diagnose's own checks shows the client

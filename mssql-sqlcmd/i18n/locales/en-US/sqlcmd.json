@@ -5404,6 +5404,60 @@
       "message": "an input or output operation failed",
       "translation": "an input or output operation failed",
       "placeholders": []
+    },
+    {
+      "id": "diagnose.error.localdb_unknown_instance",
+      "message": "the LocalDB instance does not exist; check the instance name",
+      "translation": "the LocalDB instance does not exist; check the instance name",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.localdb_invalid_instance_name",
+      "message": "the LocalDB instance name contains invalid characters or is too long",
+      "translation": "the LocalDB instance name contains invalid characters or is too long",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.localdb_not_installed",
+      "message": "LocalDB is not installed on this computer",
+      "translation": "LocalDB is not installed on this computer",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.localdb_version_not_installed",
+      "message": "the requested version of LocalDB is not installed",
+      "translation": "the requested version of LocalDB is not installed",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.localdb_version_too_low",
+      "message": "the installed version of LocalDB is lower than the one requested",
+      "translation": "the installed version of LocalDB is lower than the one requested",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.localdb_sql_server_failed",
+      "message": "SQL Server failed to start for the LocalDB instance; see the Windows Application event log",
+      "translation": "SQL Server failed to start for the LocalDB instance; see the Windows Application event log",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.localdb_cannot_create_process",
+      "message": "the SQL Server process for the LocalDB instance could not be created; see the Windows Application event log",
+      "translation": "the SQL Server process for the LocalDB instance could not be created; see the Windows Application event log",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.localdb_instance_corrupt",
+      "message": "the LocalDB instance's configuration is corrupted; repair or delete the instance",
+      "translation": "the LocalDB instance's configuration is corrupted; repair or delete the instance",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.error.localdb_wait_timeout",
+      "message": "LocalDB timed out waiting for another operation; try again",
+      "translation": "LocalDB timed out waiting for another operation; try again",
+      "placeholders": []
     }
   ]
 }

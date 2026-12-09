@@ -14,7 +14,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   (for example `sqlcmd diagnose -S "(localdb)\typo"`), no longer show the
   library function names or the hex error code ("the LocalDB instance could
   not be started"), and any other I/O text naming a library function or a hex
-  code reads "an input or output operation failed". The operating system's own
+  code reads "an input or output operation failed". The documented LocalDB
+  statuses a user can act on say why (for example "the LocalDB instance does
+  not exist; check the instance name", "LocalDB is not installed on this
+  computer"), and the JSON `os` record's `code` is the status's name (such as
+  `LOCALDB_ERROR_UNKNOWN_INSTANCE`), never the hex value. The operating system's own
   words are unchanged. New message ids are appended to the catalog.
 
 - `mssql-sqlcmd`: sqlcmd diagnose's Connection attempt row no longer calls a

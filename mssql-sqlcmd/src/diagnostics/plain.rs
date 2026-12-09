@@ -48,28 +48,138 @@ pub(super) fn os_text(text: &str) -> String {
 }
 
 /// The operating system's words for a failure, as the system gave them,
-/// unless the text is the client library's own (see [`tds_io_words`]) or names
-/// its internals (function names, hex codes), which a plain sentence replaces.
+/// unless the text is the client library's own (see [`plain_or`]), which a
+/// plain sentence replaces.
 pub(super) fn os_words(text: &str) -> LocalizedText {
-    let words = os_text(text);
-    if let Some(known) = tds_io_words(&words) {
-        known
-    } else if carries_internals(&words) {
+    plain_or(text, || {
         LocalizedText::new(
             "diagnose.error.io_failed",
             "an input or output operation failed",
             vec![],
         )
+    })
+}
+
+/// The words for an I/O failure's text: the operating system's own, without
+/// Rust's wrappers, as the system gave them; a sentence for a text the client
+/// library builds itself (the LocalDB ones, see [`tds_io_words`]); and
+/// `fallback` for any other text that names the library's internals (function
+/// names, hex codes).
+fn plain_or(text: &str, fallback: impl FnOnce() -> LocalizedText) -> LocalizedText {
+    let words = os_text(text);
+    if let Some(known) = tds_io_words(&words) {
+        known
+    } else if carries_internals(&words) {
+        fallback()
     } else {
         LocalizedText::literal(words)
     }
 }
 
+/// A status LocalDB's instance API returns, as the client library writes it
+/// after `error code: 0x` (an HRESULT whose low word is the status's event
+/// ID, as documented in "LocalDB error message reference",
+/// <https://learn.microsoft.com/en-us/sql/relational-databases/express-localdb-error-messages/sql-server-express-localdb-reference-error-messages>),
+/// with the plain sentence for it, which gives the documented user action
+/// when it is short.
+struct LocalDbStatus {
+    code: u32,
+    name: &'static str,
+    id: &'static str,
+    english: &'static str,
+}
+
+/// The documented statuses a user can hit and act on.
+const LOCALDB_STATUSES: [LocalDbStatus; 9] = [
+    LocalDbStatus {
+        code: 0x89C5_0107,
+        name: "LOCALDB_ERROR_UNKNOWN_INSTANCE",
+        id: "diagnose.error.localdb_unknown_instance",
+        english: "the LocalDB instance does not exist; check the instance name",
+    },
+    LocalDbStatus {
+        code: 0x89C5_011B,
+        name: "LOCALDB_ERROR_INVALID_INSTANCE_NAME",
+        id: "diagnose.error.localdb_invalid_instance_name",
+        english: "the LocalDB instance name contains invalid characters or is too long",
+    },
+    LocalDbStatus {
+        code: 0x89C5_0116,
+        name: "LOCALDB_ERROR_NOT_INSTALLED",
+        id: "diagnose.error.localdb_not_installed",
+        english: "LocalDB is not installed on this computer",
+    },
+    LocalDbStatus {
+        code: 0x89C5_010D,
+        name: "LOCALDB_ERROR_UNKNOWN_VERSION",
+        id: "diagnose.error.localdb_version_not_installed",
+        english: "the requested version of LocalDB is not installed",
+    },
+    LocalDbStatus {
+        code: 0x89C5_0111,
+        name: "LOCALDB_ERROR_VERSION_REQUESTED_NOT_INSTALLED",
+        id: "diagnose.error.localdb_version_too_low",
+        english: "the installed version of LocalDB is lower than the one requested",
+    },
+    LocalDbStatus {
+        code: 0x89C5_010A,
+        name: "LOCALDB_ERROR_SQL_SERVER_STARTUP_FAILED",
+        id: "diagnose.error.localdb_sql_server_failed",
+        english: "SQL Server failed to start for the LocalDB instance; see the Windows \
+                  Application event log",
+    },
+    LocalDbStatus {
+        code: 0x89C5_010C,
+        name: "LOCALDB_ERROR_CANNOT_CREATE_SQL_PROCESS",
+        id: "diagnose.error.localdb_cannot_create_process",
+        english: "the SQL Server process for the LocalDB instance could not be created; see \
+                  the Windows Application event log",
+    },
+    LocalDbStatus {
+        code: 0x89C5_010B,
+        name: "LOCALDB_ERROR_INSTANCE_CONFIGURATION_CORRUPT",
+        id: "diagnose.error.localdb_instance_corrupt",
+        english: "the LocalDB instance's configuration is corrupted; repair or delete the \
+                  instance",
+    },
+    LocalDbStatus {
+        code: 0x89C5_0115,
+        name: "LOCALDB_ERROR_WAIT_TIMEOUT",
+        id: "diagnose.error.localdb_wait_timeout",
+        english: "LocalDB timed out waiting for another operation; try again",
+    },
+];
+
+/// The documented status a LocalDB start or query failure's text carries
+/// (`... with error code: 0x89C50107`), when it is one of
+/// [`LOCALDB_STATUSES`].
+fn localdb_status(text: &str) -> Option<&'static LocalDbStatus> {
+    if !(text.starts_with("LocalDBStartInstance failed")
+        || text.starts_with("LocalDBGetInstanceInfo failed"))
+    {
+        return None;
+    }
+    let digits = text.split_once("error code: 0x")?.1;
+    let hex: String = digits.chars().take_while(char::is_ascii_hexdigit).collect();
+    let code = u32::from_str_radix(&hex, 16).ok()?;
+    LOCALDB_STATUSES.iter().find(|status| status.code == code)
+}
+
+/// The symbolic name of the LocalDB status an I/O error's text carries, for
+/// the record's `code`, as a TLS record carries `SEC_E_UNTRUSTED_ROOT`.
+pub(super) fn localdb_status_name(text: &str) -> Option<&'static str> {
+    localdb_status(&os_text(text)).map(|status| status.name)
+}
+
 /// The words for an I/O error the client library builds itself (LocalDB's
 /// start, query and load failures), which are not the operating system's:
-/// they name library functions and hex codes. The instance is named in the
+/// they name library functions and hex codes. A start or query failure with a
+/// documented status says what it means; the instance is named in the
 /// check's fields.
 fn tds_io_words(text: &str) -> Option<LocalizedText> {
+    if let Some(status) = localdb_status(text) {
+        return Some(LocalizedText::new(status.id, status.english, vec![]));
+    }
     let (id, english) = if text.starts_with("LocalDBStartInstance failed") {
         (
             "diagnose.error.localdb_start_failed",
@@ -482,21 +592,17 @@ pub(super) fn error_text(error: &Error) -> LocalizedText {
 }
 
 /// A failed connection phase in plain words, from the text the client
-/// recorded for it (no typed error is known): a handshake's reason, the
-/// operating system's words without Rust's wrappers, or the phase's name when
-/// the text names the library's internals.
+/// recorded for it (no typed error is known): a handshake's reason, or an I/O
+/// error's words as [`os_words`] gives them (the operating system's without
+/// Rust's wrappers, or a LocalDB sentence), with the phase's name when the
+/// text names the library's internals.
 pub(super) fn phase_words(stage: Stage, text: &str) -> LocalizedText {
     if stage == Stage::Tls {
         return tls_words(TlsReason::of_text(text), symbolic_status(text));
     }
-    let words = os_text(text);
-    if let Some(known) = tds_io_words(&words) {
-        known
-    } else if carries_internals(&words) {
+    plain_or(text, || {
         LocalizedText::new(stage.title_id(), stage.title_english(), vec![])
-    } else {
-        LocalizedText::literal(words)
-    }
+    })
 }
 
 /// Text from the client library or the platform that must not reach a
@@ -574,6 +680,19 @@ mod tests {
         for (raw, expected) in [
             (
                 "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C50107",
+                "the LocalDB instance does not exist; check the instance name",
+            ),
+            (
+                "LocalDBGetInstanceInfo failed for instance 'typo' with error code: 0x89C50116",
+                "LocalDB is not installed on this computer",
+            ),
+            (
+                "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C5010A",
+                "SQL Server failed to start for the LocalDB instance; see the Windows \
+                 Application event log",
+            ),
+            (
+                "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C5FFFF",
                 "the LocalDB instance could not be started",
             ),
             (
@@ -610,6 +729,36 @@ mod tests {
             assert!(!carries_internals(&text.render("en-US")), "{raw}");
         }
         assert!(!leaks("LocalDBStartInstance failed with error code: 0x89C50107").is_empty());
+        // The status's name, for the record's code, only for a documented one.
+        for (raw, name) in [
+            (
+                "IO error: LocalDBStartInstance failed for instance 'x' with error code: 0x89C50107",
+                Some("LOCALDB_ERROR_UNKNOWN_INSTANCE"),
+            ),
+            (
+                "LocalDBGetInstanceInfo failed for instance 'x' with error code: 0x89C50116",
+                Some("LOCALDB_ERROR_NOT_INSTALLED"),
+            ),
+            (
+                "LocalDBStartInstance failed for instance 'x' with error code: 0x89C5FFFF",
+                None,
+            ),
+            ("refused with error code: 0x89C50107", None),
+        ] {
+            assert_eq!(localdb_status_name(raw), name, "{raw}");
+        }
+        // Every mapped status is documented, distinct, and in plain words.
+        let mut seen = std::collections::HashSet::new();
+        for status in &LOCALDB_STATUSES {
+            assert!(seen.insert((status.code, status.id)), "{}", status.name);
+            assert!(status.name.starts_with("LOCALDB_ERROR_"), "{}", status.name);
+            assert!(!carries_internals(status.english), "{}", status.english);
+            let raw = format!(
+                "LocalDBStartInstance failed for instance 'x' with error code: 0x{:08X}",
+                status.code
+            );
+            assert_eq!(os_words(&raw).render("en-US"), status.english);
+        }
         // A stage's text is worded the same way; one that names internals but
         // is not the library's LocalDB text gives the phase's name.
         assert_eq!(
