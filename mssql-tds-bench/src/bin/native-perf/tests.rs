@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::{Gate, allocations, check_historical};
+use super::{Gate, MockEvidence, allocations, check_historical, mock_evidence};
 use serde_json::json;
 use std::{fs, path::Path};
 
@@ -131,5 +131,60 @@ fn every_counted_workload_needs_valid_allocation_counts() {
     assert!(
         allocations(path, "mars_off", &ids).is_err(),
         "the other mode has no record"
+    );
+}
+
+const OFF: (bool, &[u16]) = (false, &[]);
+
+#[test]
+fn mock_overlap_evidence_comes_only_from_the_overlap_benchmarks() {
+    // Ordinary ON legs opened sessions one after another, while the overlap
+    // benchmarks were serialized onto one session at a time.
+    let error = mock_evidence(
+        [OFF, (true, &[0, 1][..]), (true, &[0, 1, 2, 3][..])],
+        [(true, &[0][..]), (true, &[0, 0][..])],
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        error,
+        "mock saw 0 two-SID and 0 four-SID connections in the overlap benchmarks"
+    );
+}
+
+#[test]
+fn mock_off_evidence_comes_only_from_the_ordinary_legs() {
+    // Every ordinary leg negotiated MARS; the one connection without it came
+    // from the overlap benchmarks.
+    let error = mock_evidence(
+        [(true, &[0][..]), (true, &[0][..])],
+        [OFF, (true, &[0, 1][..]), (true, &[0, 1, 2, 3][..])],
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        error,
+        "mock saw no connection without MARS in the ordinary legs"
+    );
+}
+
+#[test]
+fn mock_evidence_counts_each_phase_by_its_own_connections() {
+    let ordinary = [OFF, OFF, (true, &[0][..]), (true, &[0, 1][..])];
+    let overlap = [
+        (true, &[0, 1][..]),
+        (true, &[1, 0][..]),
+        (true, &[0, 0][..]),
+        (true, &[0, 1, 2][..]),
+        (true, &[0, 1, 2, 3, 4][..]),
+        OFF,
+    ];
+    assert_eq!(
+        mock_evidence(ordinary, overlap).unwrap(),
+        MockEvidence {
+            off: 2,
+            two_sid: 2,
+            four_sid: 1,
+        }
     );
 }

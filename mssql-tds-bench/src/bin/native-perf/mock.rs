@@ -1,12 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::{Result, read_json, run_modes};
+use super::{MockEvidence, Result, mock_evidence, read_json, run_modes};
 use mssql_mock_tds::{
     ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SmpMockConfig, SqlDataType,
 };
 use serde_json::json;
-use std::{fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path};
 
 pub(super) fn run(results: &Path) -> Result<()> {
     let runtime = mssql_tds_bench::runtime();
@@ -40,37 +40,38 @@ pub(super) fn run(results: &Path) -> Result<()> {
     });
     let (shutdown, rx) = tokio::sync::oneshot::channel();
     let server_task = runtime.spawn(server.run_with_shutdown(rx));
-    let evidence = run_modes("mock-smoke", results, Some(address));
+    // The mock records each connection at login, so when the overlap benchmarks start, the
+    // store holds every connection of the ordinary legs, whose processes have exited.
+    let mut ordinary = BTreeSet::new();
+    let evidence = run_modes("mock-smoke", results, Some(address), || {
+        ordinary = runtime
+            .block_on(store.lock())
+            .all()
+            .keys()
+            .copied()
+            .collect();
+    });
     shutdown
         .send(())
         .map_err(|_| "mock server exited before shutdown")?;
     runtime.block_on(server_task)??;
     evidence?;
     let store = runtime.block_on(store.lock());
-    let mut plain = 0;
-    let mut overlapping = 0;
-    let mut parallel = 0;
+    let (mut ordinary_legs, mut overlap) = (Vec::new(), Vec::new());
     for id in store.all().keys() {
         let smp = store.smp_details(*id).ok_or("missing mock telemetry")?;
-        if !smp.mars_negotiated {
-            plain += 1;
-        }
-        if smp.mars_negotiated
-            && smp.opened_sids.len() == 2
-            && smp.opened_sids[0] != smp.opened_sids[1]
-        {
-            overlapping += 1;
-        }
-        let distinct: std::collections::BTreeSet<_> = smp.opened_sids.iter().collect();
-        if smp.mars_negotiated && distinct.len() >= 4 {
-            parallel += 1;
-        }
+        let phase = if ordinary.contains(id) {
+            &mut ordinary_legs
+        } else {
+            &mut overlap
+        };
+        phase.push((smp.mars_negotiated, smp.opened_sids.as_slice()));
     }
-    if plain == 0 || overlapping == 0 || parallel == 0 {
-        return Err(
-            "mock did not observe ordinary, two-SID and four-SID physical connections".into(),
-        );
-    }
+    let MockEvidence {
+        off,
+        two_sid,
+        four_sid,
+    } = mock_evidence(ordinary_legs, overlap)?;
     let path = results.join("mars-results.json");
     let mut report = read_json(&path)?;
     let counted = report["overlap"]
@@ -80,9 +81,9 @@ pub(super) fn run(results: &Path) -> Result<()> {
         return Err("overlap workloads were reported without allocation counts".into());
     }
     report["mock_telemetry"] = json!({
-        "off_physical_connections": plain,
-        "distinct_two_sid_physical_connections": overlapping,
-        "four_sid_physical_connections": parallel,
+        "off_physical_connections": off,
+        "distinct_two_sid_physical_connections": two_sid,
+        "four_sid_physical_connections": four_sid,
         "smp_chunk_bytes": 192,
         "rows_per_request": 16,
         "payload_bytes_per_row": 200
@@ -90,7 +91,7 @@ pub(super) fn run(results: &Path) -> Result<()> {
     report["status"] = json!("complete");
     fs::write(path, serde_json::to_vec_pretty(&report)?)?;
     println!(
-        "Mock independently observed {plain} OFF, {overlapping} two-SID and {parallel} four-SID TCP connections."
+        "Mock independently observed {off} OFF TCP connections in the ordinary legs, and {two_sid} two-SID and {four_sid} four-SID ones in the overlap benchmarks."
     );
     Ok(())
 }

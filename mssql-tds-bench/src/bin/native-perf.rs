@@ -453,7 +453,12 @@ impl Gate {
     }
 }
 
-fn run_modes(scope: &str, results: &Path, mock: Option<SocketAddr>) -> Result<()> {
+fn run_modes(
+    scope: &str,
+    results: &Path,
+    mock: Option<SocketAddr>,
+    before_overlap: impl FnOnce(),
+) -> Result<()> {
     let smoke = scope != "full";
     let run_args = Run { smoke, mock };
     let suites: Vec<Suite> = match (scope, mock.is_some()) {
@@ -600,6 +605,7 @@ fn run_modes(scope: &str, results: &Path, mock: Option<SocketAddr>) -> Result<()
         }
         write(&report)?;
     }
+    before_overlap();
     for (id, sample) in measure(
         &bins[OVERLAP.0],
         &home.join("overlap"),
@@ -627,12 +633,56 @@ fn run_modes(scope: &str, results: &Path, mock: Option<SocketAddr>) -> Result<()
     Ok(())
 }
 
+/// Mock-smoke telemetry, counted per phase (#979): connections without MARS only from the
+/// ordinary legs, and two- and four-SID connections only from the overlap benchmarks.
+#[cfg(any(test, feature = "mock-smoke"))]
+#[derive(Debug, PartialEq)]
+struct MockEvidence {
+    off: usize,
+    two_sid: usize,
+    four_sid: usize,
+}
+
+/// Takes `(MARS negotiated, SIDs opened)` for each connection of the ordinary legs and of
+/// the overlap benchmarks. `opened_sids` records every SID a connection ever opened, so an
+/// ordinary leg that opened sessions one after another could otherwise stand in for overlap.
+#[cfg(any(test, feature = "mock-smoke"))]
+fn mock_evidence<'a>(
+    ordinary: impl IntoIterator<Item = (bool, &'a [u16])>,
+    overlap: impl IntoIterator<Item = (bool, &'a [u16])>,
+) -> Result<MockEvidence> {
+    let off = ordinary.into_iter().filter(|&(mars, _)| !mars).count();
+    let (mut two_sid, mut four_sid) = (0, 0);
+    for (mars, sids) in overlap {
+        if mars && sids.len() == 2 && sids[0] != sids[1] {
+            two_sid += 1;
+        }
+        if mars && sids.iter().collect::<BTreeSet<_>>().len() >= 4 {
+            four_sid += 1;
+        }
+    }
+    if off == 0 {
+        return Err("mock saw no connection without MARS in the ordinary legs".into());
+    }
+    if two_sid == 0 || four_sid == 0 {
+        return Err(format!(
+            "mock saw {two_sid} two-SID and {four_sid} four-SID connections in the overlap benchmarks"
+        )
+        .into());
+    }
+    Ok(MockEvidence {
+        off,
+        two_sid,
+        four_sid,
+    })
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         #[cfg(feature = "mock-smoke")]
         [cmd, scope, out] if cmd == "pairs" && scope == "mock-smoke" => mock::run(Path::new(out)),
-        [cmd, scope, out] if cmd == "pairs" => run_modes(scope, Path::new(out), None),
+        [cmd, scope, out] if cmd == "pairs" => run_modes(scope, Path::new(out), None, || {}),
         [cmd, home, suite, left, right, table, ids @ ..] if cmd == "check" =>
             check_historical(Path::new(home), suite, left, right, Path::new(table), ids),
         _ => Err("usage: native-perf pairs <smoke|full|mock-smoke> RESULTS | check HOME <fixed|perf> LEFT RIGHT CRITCMP [IDs...]".into()),
