@@ -94,14 +94,27 @@ pub(crate) struct StreamingExecution {
 
 #[pyclass]
 struct RowProducer {
-    source: Py<PyStreamingTableValuedParameter>,
+    source: Option<Py<PyStreamingTableValuedParameter>>,
     iterator: Option<Py<PyIterator>>,
     row_index: usize,
 }
 
+#[pymethods]
+impl RowProducer {
+    fn __call__(&mut self) {
+        // Last-reference release can run a generator's finally block.
+        self.iterator = None;
+        self.source = None;
+    }
+}
+
 impl RowProducer {
     fn next(&mut self, py: Python<'_>) -> PyResult<Option<Vec<SqlType>>> {
-        let source = self.source.get();
+        let source = self
+            .source
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("TVP row producer was released"))?
+            .get();
         if self.iterator.is_none() {
             if source.started.swap(true, Ordering::AcqRel) {
                 return Err(PyRuntimeError::new_err(
@@ -196,26 +209,33 @@ impl RowRequest {
 
 pub(crate) struct RowStream {
     producer: Py<RowProducer>,
+    event_loop: Py<PyAny>,
+    context_kwargs: Py<PyDict>,
 }
 
 impl RowStream {
-    pub(crate) fn new(source: Py<PyStreamingTableValuedParameter>) -> PyResult<Self> {
+    pub(crate) fn new(
+        source: Py<PyStreamingTableValuedParameter>,
+        locals: &TaskLocals,
+    ) -> PyResult<Self> {
         Python::attach(|py| {
+            let context_kwargs = PyDict::new(py);
+            context_kwargs.set_item("context", locals.context(py))?;
             Ok(Self {
                 producer: Py::new(
                     py,
                     RowProducer {
-                        source,
+                        source: Some(source),
                         iterator: None,
                         row_index: 0,
                     },
                 )?,
+                event_loop: locals.event_loop(py).unbind(),
+                context_kwargs: context_kwargs.unbind(),
             })
         })
     }
-}
 
-impl RowStream {
     pub(crate) async fn next(
         &self,
         execution: &StreamingExecution,
@@ -230,12 +250,10 @@ impl RowStream {
                     control: execution.control.clone(),
                 },
             )?;
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("context", execution.locals.context(py))?;
-            execution.locals.event_loop(py).call_method(
+            self.event_loop.bind(py).call_method(
                 "call_soon_threadsafe",
                 (request,),
-                Some(&kwargs),
+                Some(self.context_kwargs.bind(py)),
             )?;
             Ok::<_, PyErr>(())
         })?;
@@ -243,6 +261,24 @@ impl RowStream {
             biased;
             () = execution.control.cancelled() => Err(PyRuntimeError::new_err("TVP sending was cancelled")),
             result = receiver => result.map_err(|_| PyRuntimeError::new_err("TVP row dispatcher ended without a result"))?,
+        }
+    }
+}
+
+impl Drop for RowStream {
+    fn drop(&mut self) {
+        if Python::try_attach(|py| {
+            if let Err(error) = self.event_loop.bind(py).call_method(
+                "call_soon_threadsafe",
+                (self.producer.bind(py),),
+                Some(self.context_kwargs.bind(py)),
+            ) {
+                tracing::error!(%error, "Failed to release TVP row producer on its event loop");
+            }
+        })
+        .is_none()
+        {
+            tracing::warn!("Python is unavailable while releasing TVP row producer");
         }
     }
 }
@@ -321,7 +357,7 @@ mod tests {
             py.run(c"error = KeyboardInterrupt('original')\ndef rows():\n yield [Snapshot(' {\"a\":1,\"a\":2} '), None]\n raise error\ntvp = TVP('dbo.T', [244,244], rows())", Some(&globals), None).unwrap();
             let source = globals.get_item("tvp").unwrap().unwrap().extract().unwrap();
             let mut producer = RowProducer {
-                source,
+                source: Some(source),
                 iterator: None,
                 row_index: 0,
             };
@@ -408,7 +444,7 @@ mod tests {
             locals: pyo3_async_runtimes::tokio::get_current_locals(py)?,
             control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
         };
-        let stream = RowStream::new(source)?;
+        let stream = RowStream::new(source, &execution.locals)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut count = 0;
             while let Some(row) = stream.next(&execution).await? {
@@ -478,16 +514,150 @@ asyncio.run(run())
                     .unwrap(),
             )
             .unwrap();
-            let stream = RowStream::new(source.clone_ref(py)).unwrap();
+            let producer = Py::new(
+                py,
+                RowProducer {
+                    source: Some(source.clone_ref(py)),
+                    iterator: None,
+                    row_index: 0,
+                },
+            )
+            .unwrap();
             let (sender, receiver) = oneshot::channel();
             drop(receiver);
             RowRequest {
-                producer: stream.producer,
+                producer,
                 sender: Some(sender),
                 control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
             }
             .__call__(py);
             assert!(!source.get().started.load(Ordering::Acquire));
+        });
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (source, cancel = false))]
+    fn stop_after_one<'py>(
+        py: Python<'py>,
+        source: Py<PyStreamingTableValuedParameter>,
+        cancel: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let execution = StreamingExecution {
+            streams: Vec::new(),
+            locals: pyo3_async_runtimes::tokio::get_current_locals(py)?,
+            control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
+        };
+        let stream = RowStream::new(source, &execution.locals)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            stream.next(&execution).await?;
+            if cancel {
+                execution.control.cancel();
+                assert!(stream.next(&execution).await.is_err());
+            }
+            drop(stream);
+            Python::attach(|_| {});
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn interrupted_producer_finalizes_on_its_event_loop_thread() {
+        crate::async_runtime::init();
+        Python::attach(|py| {
+            let globals = globals(py);
+            let module = PyModule::new(py, "_stream_test").unwrap();
+            module
+                .add_function(wrap_pyfunction!(stop_after_one, &module).unwrap())
+                .unwrap();
+            module
+                .add_function(wrap_pyfunction!(consume, &module).unwrap())
+                .unwrap();
+            globals
+                .set_item("stop_after_one", module.getattr("stop_after_one").unwrap())
+                .unwrap();
+            globals
+                .set_item("consume", module.getattr("consume").unwrap())
+                .unwrap();
+            py.run(
+                c"
+import asyncio, contextvars, threading
+context = contextvars.ContextVar('producer_context')
+async def run():
+    thread = threading.get_ident()
+    context.set('request')
+    finalized = []
+    def rows():
+        try:
+            yield [Snapshot('[1]')]
+            yield [Snapshot('[2]')]
+        finally:
+            finalized.append((threading.get_ident(), context.get()))
+    for cancel in [False, True]:
+        finalized.clear()
+        await stop_after_one(TVP('dbo.T', [244], rows()), cancel)
+        await asyncio.sleep(0)
+        assert finalized == [(thread, 'request')], (finalized, thread)
+    finalized.clear()
+    retained = rows()
+    await stop_after_one(TVP('dbo.T', [244], retained))
+    assert finalized == []
+    assert next(retained)[0] is not None
+    retained.close()
+    assert finalized == [(thread, 'request')]
+    finalized.clear()
+    error = KeyboardInterrupt('original')
+    def broken_rows():
+        try:
+            yield [Snapshot('[1]')]
+            raise error
+        finally:
+            finalized.append((threading.get_ident(), context.get()))
+    try:
+        await consume(TVP('dbo.T', [244], broken_rows()))
+    except BaseException as caught:
+        assert caught is error
+    else:
+        raise AssertionError('producer exception was lost')
+    assert finalized == [(thread, 'request')]
+asyncio.run(run())
+",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn closed_loop_rejects_dispatch_without_consuming_or_panicking_on_drop() {
+        let (stream, execution, source) = Python::attach(|py| {
+            let event_loop = py
+                .import("asyncio")
+                .unwrap()
+                .call_method0("new_event_loop")
+                .unwrap();
+            event_loop.call_method0("close").unwrap();
+            let execution = StreamingExecution {
+                streams: Vec::new(),
+                locals: TaskLocals::new(event_loop),
+                control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
+            };
+            let columns = PyTuple::new(py, [244]).unwrap();
+            let source = Py::new(
+                py,
+                PyStreamingTableValuedParameter::new("dbo.T".into(), columns.as_any(), py.None())
+                    .unwrap(),
+            )
+            .unwrap();
+            let stream = RowStream::new(source.clone_ref(py), &execution.locals).unwrap();
+            (stream, execution, source)
+        });
+        let error = stream.next(&execution).await.unwrap_err();
+        drop(stream);
+        assert!(!source.get().started.load(Ordering::Acquire));
+        Python::attach(|py| {
+            assert!(error.is_instance_of::<PyRuntimeError>(py));
+            assert!(error.to_string().contains("Event loop is closed"));
         });
     }
 }

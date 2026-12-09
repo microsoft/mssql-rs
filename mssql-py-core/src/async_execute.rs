@@ -482,7 +482,7 @@ async fn send_tvp_rows(
             .ok_or_else(|| {
                 Error::UsageError("No Python row source for streamed TVP".to_string())
             })?;
-        let stream = RowStream::new(execution.streams.remove(position).source)
+        let stream = RowStream::new(execution.streams.remove(position).source, &execution.locals)
             .map_err(&mut preserve_error)?;
         while let Some(values) = stream.next(execution).await.map_err(&mut preserve_error)? {
             client.write_streamed_tvp_cells(&values).await?;
