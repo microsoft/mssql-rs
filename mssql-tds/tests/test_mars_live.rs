@@ -393,10 +393,8 @@ mod mars_live_tests {
         let err = r_tran.execute("BEGIN TRAN; SELECT 1".to_string(), ()).await;
         let tran_err = match err {
             Err(e) => Err(e),
-            Ok(_) => {
-                while r_tran.next_row().await.unwrap_or(None).is_some() {}
-                r_tran.close_query().await
-            }
+            // close_query reports the errors it drains past, wherever 3997 lands.
+            Ok(_) => r_tran.close_query().await,
         };
         match tran_err {
             Err(Error::SqlServerError { diagnostics }) => {
