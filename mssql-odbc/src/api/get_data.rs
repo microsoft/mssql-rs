@@ -1060,7 +1060,7 @@ fn finish_get_data(
     let Ok(mut dbc_state) = dbc.inner.lock() else {
         return rc;
     };
-    if dbc_state.wire.statement_owner() != Some(statement_handle) {
+    if !dbc_state.wire.owns_statement(statement_handle) {
         return rc;
     }
     let Ok(client) = dbc_state.wire.claim(

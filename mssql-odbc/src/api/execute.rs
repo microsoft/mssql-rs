@@ -244,8 +244,18 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             mut orphaned,
             query_timeout,
         }) => {
-            let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute") {
-                Ok(client) => client,
+            let budget = query_timeout;
+            let started = Instant::now();
+            let (mut client, _) = match claim_connection(
+                dbc,
+                stmt,
+                statement_handle,
+                "SQLExecute",
+                budget,
+                started,
+                &cancel_handle,
+            ) {
+                Ok(claimed) => claimed,
                 Err(rc) => {
                     // Staging moved the prepared statement (and any pending orphan) out;
                     // a failed connection claim runs nothing, so put them back so the
@@ -258,14 +268,13 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                     return rc;
                 }
             };
-            let started = Instant::now();
 
             if let Err(e) = apply_statement_options(
                 dbc,
                 stmt,
                 &mut client,
                 "SQLExecute",
-                query_timeout,
+                budget,
                 started,
                 &cancel_handle,
             ) {
@@ -285,7 +294,7 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             // of that begin is deducted before `execute_prepared` runs; an
             // already-exhausted budget fails immediately with HYT00 instead of
             // sending the execute unbounded.
-            let query_timeout = match deduct_query_timeout(query_timeout, started.elapsed()) {
+            let query_timeout = match deduct_query_timeout(budget, started.elapsed()) {
                 Ok(remaining) => remaining,
                 Err(()) => {
                     if let Ok(mut stmt_state) = stmt.inner.lock() {
@@ -359,8 +368,18 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             mut orphaned,
             query_timeout,
         }) => {
-            let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute") {
-                Ok(client) => client,
+            let budget = query_timeout;
+            let started = Instant::now();
+            let (mut client, _) = match claim_connection(
+                dbc,
+                stmt,
+                statement_handle,
+                "SQLExecute",
+                budget,
+                started,
+                &cancel_handle,
+            ) {
+                Ok(claimed) => claimed,
                 Err(rc) => {
                     // Same restore-on-failure contract as the non-streaming arm:
                     // nothing ran, so the statement must stay prepared.
@@ -371,14 +390,13 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                     return rc;
                 }
             };
-            let started = Instant::now();
 
             if let Err(e) = apply_statement_options(
                 dbc,
                 stmt,
                 &mut client,
                 "SQLExecute",
-                query_timeout,
+                budget,
                 started,
                 &cancel_handle,
             ) {
@@ -392,7 +410,7 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             // See the non-streaming arm above: the implicit transaction begin is
             // charged against the same `SQL_ATTR_QUERY_TIMEOUT` budget as the
             // streamed execute that follows.
-            let query_timeout = match deduct_query_timeout(query_timeout, started.elapsed()) {
+            let query_timeout = match deduct_query_timeout(budget, started.elapsed()) {
                 Ok(remaining) => remaining,
                 Err(()) => {
                     if let Ok(mut stmt_state) = stmt.inner.lock() {
@@ -519,8 +537,18 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                 return SQL_SUCCESS;
             }
 
-            let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute") {
-                Ok(client) => client,
+            let budget = query_timeout;
+            let started = Instant::now();
+            let (mut client, _) = match claim_connection(
+                dbc,
+                stmt,
+                statement_handle,
+                "SQLExecute",
+                budget,
+                started,
+                &cancel_handle,
+            ) {
+                Ok(claimed) => claimed,
                 Err(rc) => {
                     if let Ok(mut stmt_state) = stmt.inner.lock() {
                         stmt_state.prepared = Some(prepared);
@@ -529,13 +557,12 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                     return rc;
                 }
             };
-            let started = Instant::now();
             if let Err(e) = apply_statement_options(
                 dbc,
                 stmt,
                 &mut client,
                 "SQLExecute",
-                query_timeout,
+                budget,
                 started,
                 &cancel_handle,
             ) {
@@ -545,7 +572,7 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                 }
                 return fail_with_tds(dbc, stmt, statement_handle, client, &e);
             }
-            let query_timeout = match deduct_query_timeout(query_timeout, started.elapsed()) {
+            let query_timeout = match deduct_query_timeout(budget, started.elapsed()) {
                 Ok(remaining) => remaining,
                 Err(()) => {
                     if let Ok(mut stmt_state) = stmt.inner.lock() {

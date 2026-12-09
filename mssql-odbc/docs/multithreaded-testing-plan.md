@@ -417,4 +417,4 @@ Tracked under AB#49256:
 
 - **Disconnect or free during use:** scenario 16, once handle lifetimes are
   reference-counted or generation-checked.
-- **Async execution and MARS:** once the driver supports them.
+- **Async execution:** once the driver supports it. MARS concurrency scenarios are in `docs/mars-test-plan.md`.

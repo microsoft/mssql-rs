@@ -412,7 +412,7 @@ mod tests {
             assert_eq!(SQL_SUCCESS, unsafe { crate::api::SQLFetch(h.stmt) });
             assert_eq!(SQL_NO_DATA, unsafe { crate::api::SQLFetch(h.stmt) });
             assert!(stmt.inner.lock().unwrap().batch_exhausted);
-            let (client, _, _) = try_claim_idle_dbc_client(dbc).unwrap();
+            let (client, _, _, _) = try_claim_idle_dbc_client(dbc, 0).unwrap();
             let rc = unsafe {
                 if cancel {
                     crate::api::SQLCancel(h.stmt)

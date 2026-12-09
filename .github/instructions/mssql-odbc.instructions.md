@@ -413,6 +413,14 @@ on; these guarantees were verified against msodbcsql's behavior.
   ([#441](https://github.com/microsoft/mssql-rs/issues/441)). unixODBC's
   `Threading=1` locks STMT and DESC independently, so Windows DM serialization
   is not a portable substitute for this guard.
+- **Revalidate after waiting without the DBC lock**: an operation that releases
+  the DBC mutex to wait (e.g. async MARS admission) can return to a handle that
+  was disconnected and reconnected meanwhile. Anything captured before the wait
+  (connection handles, sessions, cached values) must be checked against the
+  current connection at the shared point that adopts it, not in each caller —
+  `ConnectionWire::register_async_mars_lease` refuses sessions from a replaced
+  connection. Tests must perform a real reconnect *between* the off-lock
+  acquisition and that adoption point, not only after it.
 - **APD before IPD**: `SQLBindParameter`'s `bind_param_records` and
   `exec_common::snapshot_bound_params` are the only places in this crate that
   hold two DESC locks at once. Both lock APD before IPD, and that must stay the

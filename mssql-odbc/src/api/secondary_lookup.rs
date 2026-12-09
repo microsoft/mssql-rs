@@ -22,7 +22,7 @@ pub(super) enum Route {
 }
 
 pub(super) fn select_route(state: &DbcState, client: &TdsClient) -> Option<Route> {
-    if state.wire.statement_owner().is_none() {
+    if client.is_mars_enabled() || state.wire.statement_owner().is_none() {
         return Some(Route::Session);
     }
     let context = client.secondary_client_context()?;
@@ -31,7 +31,7 @@ pub(super) fn select_route(state: &DbcState, client: &TdsClient) -> Option<Route
     }
     Some(Route::Secondary {
         context: Box::new(context),
-        catalog: client.database().to_owned(),
+        catalog: client.current_database().into_owned(),
         database_change_count: client.database_change_count(),
     })
 }
@@ -41,7 +41,8 @@ pub(super) fn cache_is_current(
     database_change_count: u64,
     client: &TdsClient,
 ) -> bool {
-    catalog == client.database() && database_change_count == client.database_change_count()
+    catalog == client.current_database().as_ref()
+        && database_change_count == client.database_change_count()
 }
 
 // SpawnConnection does not replay Authentication, so metadata must not prompt.

@@ -1126,7 +1126,8 @@ fn fill_rowset(
             return SQL_ERROR;
         };
 
-        if let Some(busy_stmt) = dbc_state.wire.statement_owner()
+        if !dbc_state.wire.is_mars()
+            && let Some(busy_stmt) = dbc_state.wire.statement_owner()
             && busy_stmt != statement_handle
         {
             drop(dbc_state);
@@ -1136,7 +1137,7 @@ fn fill_rowset(
             return SQL_ERROR;
         }
 
-        if dbc_state.wire.statement_owner().is_none() {
+        if !dbc_state.wire.owns_statement(statement_handle) {
             // Already drained by an earlier fetch; the cursor stays open until
             // it is explicitly closed, so this is SQL_NO_DATA rather than an
             // error. Report a zero-row rowset so the caller sees the count.
@@ -6377,7 +6378,8 @@ mod tests {
         }
 
         let stmt_b_handle = unsafe { handle_from_raw::<StmtHandle>(stmt_b) };
-        let claimed = crate::api::exec_common::claim_connection(dbc, stmt_b_handle, stmt_b, "test");
+        let claimed =
+            crate::api::exec_common::claim_connection_unbounded(dbc, stmt_b_handle, stmt_b, "test");
         assert!(
             claimed.is_ok(),
             "statement B must claim the connection instead of seeing HY000 busy"

@@ -12,6 +12,39 @@
 
 class SharedConnectionBusyLiveTest : public ConnectionBusyLiveTest {};
 
+class SharedMarsConnectionLiveTest : public ConnectionBusyLiveTest {
+protected:
+    void SetUp() override {
+        ODBCTest::SetUp();
+        if (!ODBCTestConfig::Instance().HasConnection()) {
+            GTEST_SKIP() << "No connection configured";
+        }
+        Connect("MARS_Connection=Yes;");
+    }
+};
+
+TEST_F(SharedMarsConnectionLiveTest, ClosingOneStatementPreservesItsSibling) {
+    auto other = AllocStmt();
+    ASSERT_TRUE(other != SQL_NULL_HSTMT);
+    ASSERT_SQL_OK(Run(stmt_, "SELECT n FROM (VALUES (11),(12)) AS a(n) ORDER BY n"),
+                  SQL_HANDLE_STMT, stmt_);
+    const auto fetch = [](SQLHSTMT stmt, SQLINTEGER expected) {
+        ASSERT_SQL_OK(SQLFetch(stmt), SQL_HANDLE_STMT, stmt);
+        SQLINTEGER value = -1;
+        SQLLEN size = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt, 1, SQL_C_SLONG, &value, sizeof(value), &size),
+                      SQL_HANDLE_STMT, stmt);
+        EXPECT_EQ(expected, value);
+    };
+    ASSERT_NO_FATAL_FAILURE(fetch(stmt_, 11));
+    ASSERT_SQL_OK(Run(other, "SELECT n FROM (VALUES (21),(22)) AS b(n) ORDER BY n"),
+                  SQL_HANDLE_STMT, other);
+    ASSERT_NO_FATAL_FAILURE(fetch(other, 21));
+    ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+    ASSERT_NO_FATAL_FAILURE(fetch(other, 22));
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(other));
+}
+
 namespace {
 
 // An execute waits out the other workers' round trips, so a budget that

@@ -226,6 +226,14 @@ One short-locked state machine coordinates liveness, `active_requests` (user req
 
 ---
 
+## 6. Connection Pooling & Consumer Crate Integration
+
+MARS connections have full parity with existing in-process connection pooling, kept in **separate pools/partitions from non-MARS connections**:
+
+- **`mssql-odbc` (`mssqlodbc`):** `MARS_Connection=Yes|No` and symmetric `SQL_COPT_SS_MARS_ENABLED` (1224; `HY011` once connected, `HY092` for a value above `SQL_MARS_ENABLED_YES`, as msodbcsql 18.07 answers); `SQL_ACTIVE_STATEMENTS` stays 1 under MARS, as msodbcsql reports. `ConnectionWire` checks out `WireLease`s, so no DBC lock is held during I/O, and gives each `HSTMT` its own MARS slot (`MarsStmtSlot`, which reserves a `MarsSessionLease`); `StmtHandle::begin_operation` tracks a statement call without holding a mutex across I/O. Handles are validated against the `LIVE_HANDLES` registry; refcounted handle lifetimes, which would stop `SQLDisconnect` freeing a statement whose call is still running, remain a TODO in `disconnect.rs` (address reuse is #422). `SQLDisconnect` refuses while a user transaction is open (`25000`), then frees statements and descriptors under the DBC lock and uninstalls the wire, which makes any outstanding lease stale. `SQLEndTran`, `SQL_ATTR_RESET_CONNECTION` pooling, same-connection secondary lookups (`secondary_lookup`), `msodbcsql` parity.
+
+---
+
 ## 7. Slice-by-Slice Implementation Roadmap
 
 | Slice | Scope & Deliverables | Depends On | Primary Validation |

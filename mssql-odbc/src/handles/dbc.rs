@@ -110,6 +110,8 @@ pub(crate) struct VendorConnOverrides {
     pub(crate) integrated_security: Option<u32>,
     /// `SQL_COPT_SS_MULTISUBNET_FAILOVER` (1248): `0` or `1`.
     pub(crate) multi_subnet_failover: Option<u32>,
+    /// `SQL_COPT_SS_MARS_ENABLED` (1224): `0` (`SQL_MARS_ENABLED_NO`) or `1` (`SQL_MARS_ENABLED_YES`).
+    pub(crate) mars_enabled: Option<u32>,
     /// Raw pointer-sized attribute; only SQL_XL_ON enables MAX. Get returns
     /// its low SQLUINTEGER, matching msodbcsql's dwOptions/GetParamValue pair.
     pub(crate) long_as_max: Option<usize>,

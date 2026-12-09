@@ -424,6 +424,40 @@ pub(crate) struct MockServer {
 }
 
 impl MockServer {
+    pub(crate) fn start() -> Self {
+        Self::start_with_smp_config(mssql_mock_tds::SmpMockConfig::default())
+    }
+
+    /// [`start`](Self::start) with the MARS / `[MC-SMP]` behavior `config`.
+    pub(crate) fn start_with_smp_config(config: mssql_mock_tds::SmpMockConfig) -> Self {
+        let server_runtime =
+            tokio::runtime::Runtime::new().expect("failed to build mock-server runtime");
+        let (address, shutdown_tx, server_handle, query_registry, connection_store) =
+            server_runtime.block_on(async {
+                let server = mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
+                    .await
+                    .expect("failed to start mock server")
+                    .with_smp_config(config);
+                let addr = server.local_addr();
+                let registry = server.query_registry();
+                let connections = server.connection_store();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let handle = tokio::spawn(async move {
+                    let _ = server.run_with_shutdown(rx).await;
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                (addr, tx, handle, registry, connections)
+            });
+        Self {
+            address,
+            shutdown_tx: Some(shutdown_tx),
+            server_handle: Some(server_handle),
+            server_runtime,
+            query_registry,
+            connection_store,
+        }
+    }
+
     pub(crate) fn local_addr(&self) -> std::net::SocketAddr {
         self.address
     }
@@ -441,6 +475,17 @@ impl MockServer {
         });
     }
 
+    /// Makes the answer to the SQL batch `query` change the database to
+    /// `database`, as `USE` does.
+    pub(crate) fn set_database_change(&self, query: &str, database: &str) {
+        self.server_runtime.block_on(async {
+            self.query_registry
+                .lock()
+                .await
+                .set_database_change(query, database);
+        });
+    }
+
     /// Registers a delay for the server's answer to the TDS Transaction
     /// Manager `Begin` request — the implicit transaction begin an
     /// autocommit-off connection issues before its first statement. Lets a
@@ -450,6 +495,16 @@ impl MockServer {
         self.server_runtime.block_on(async {
             self.query_registry.lock().await.register(
                 mssql_mock_tds::TM_BEGIN_DELAY_KEY,
+                mssql_mock_tds::QueryResponse::select_one().with_delay(delay),
+            );
+        });
+    }
+
+    /// Holds BEGIN's DONE back for `delay` after its transaction ENVCHANGE.
+    pub(crate) fn set_tm_begin_completion_delay(&self, delay: std::time::Duration) {
+        self.server_runtime.block_on(async {
+            self.query_registry.lock().await.register(
+                mssql_mock_tds::TM_BEGIN_COMPLETION_DELAY_KEY,
                 mssql_mock_tds::QueryResponse::select_one().with_delay(delay),
             );
         });
@@ -479,6 +534,32 @@ impl MockServer {
         })
     }
 
+    /// Types of the TransactionManager requests that arrived while a request on
+    /// another MARS session was still pending.
+    pub(crate) fn tm_requests_beside_pending(&self) -> Vec<u16> {
+        self.server_runtime.block_on(async {
+            let store = self.connection_store.lock().await;
+            store
+                .all()
+                .keys()
+                .filter_map(|&id| store.smp_details(id))
+                .flat_map(|smp| smp.tm_requests_beside_pending.iter().copied())
+                .collect()
+        })
+    }
+
+    /// SMP / MARS wire telemetry across all accepted connections.
+    pub(crate) fn smp_details(&self) -> Vec<mssql_mock_tds::SmpConnectionDetails> {
+        self.server_runtime.block_on(async {
+            let store = self.connection_store.lock().await;
+            store
+                .all()
+                .keys()
+                .filter_map(|&id| store.smp_details(id).cloned())
+                .collect()
+        })
+    }
+
     /// The ALL_HEADERS transaction descriptor of every batch and RPC.
     pub(crate) fn request_transaction_descriptors(&self) -> Vec<u64> {
         self.server_runtime.block_on(async {
@@ -489,6 +570,31 @@ impl MockServer {
                 .flat_map(|info| info.transaction_descriptor_headers.iter().map(|h| h.0))
                 .collect()
         })
+    }
+
+    /// Waits until the server has received `count` MARS requests carrying a
+    /// reset (`MS-TDS 2.2.3.1.2`); fails after 5 s.
+    pub(crate) fn wait_for_mars_resets(&self, count: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let seen: u64 = self.server_runtime.block_on(async {
+                let store = self.connection_store.lock().await;
+                store
+                    .all()
+                    .keys()
+                    .filter_map(|&id| store.smp_details(id))
+                    .map(|smp| smp.reset_connection_count)
+                    .sum()
+            });
+            if seen >= count {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the server saw {seen} of {count} resets"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     /// Registers a delay for the server's answer to any RPC request that
@@ -593,6 +699,147 @@ pub(crate) fn connect_mock_server(
     response: mssql_mock_tds::QueryResponse,
 ) -> MockServer {
     connect_mock_server_with_trailing_info(dbc, query, response, Vec::new())
+}
+
+/// `SQLDriverConnectW` from `h`'s DBC to `server`, with `options` (each
+/// starting with `;`) appended to the connection string.
+pub(crate) fn connect_to_mock_with(
+    h: &TestHandles,
+    server: &MockServer,
+    options: &str,
+) -> crate::api::odbc_types::SqlReturn {
+    let address = server.local_addr();
+    let connection_string = cs(&format!(
+        "Server=tcp:{},{};UID=sa;<PW>=unused-by-the-mock-server;\
+         Encrypt=No;TrustServerCertificate=Yes;ConnectRetryCount=0{options}",
+        address.ip(),
+        address.port()
+    ));
+    let connection_string: Vec<u16> = connection_string.encode_utf16().collect();
+    unsafe {
+        crate::api::SQLDriverConnectW(
+            h.dbc,
+            std::ptr::null_mut(),
+            connection_string.as_ptr(),
+            connection_string.len().try_into().unwrap(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            crate::api::odbc_types::SQL_DRIVER_NOPROMPT,
+        )
+    }
+}
+
+/// Connects `h` with MARS to a mock whose `SELECT BIG` outruns the receive
+/// window, then drops a session after its first row, as releasing a
+/// statement's lease mid-response does: the session settles in the
+/// background (ATTENTION, then a DONE_ATTN delayed by `attention_delay`).
+pub(crate) fn mars_dbc_with_a_settling_session(
+    attention_delay: std::time::Duration,
+) -> (TestHandles, MockServer) {
+    use mssql_mock_tds::{
+        ATTENTION_DELAY_KEY, ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType,
+    };
+    use mssql_tds::connection::tds_client::ResultSet;
+
+    let server = MockServer::start();
+    server.register_query(
+        "SELECT BIG",
+        QueryResponse::new(
+            vec![ColumnDefinition::new("v", SqlDataType::Int)],
+            (0..100_000)
+                .map(|v| Row::new(vec![ColumnValue::Int(v)]))
+                .collect(),
+        ),
+    );
+    server.register_query(
+        ATTENTION_DELAY_KEY,
+        QueryResponse::select_one().with_delay(attention_delay),
+    );
+    let h = TestHandles::with_env_dbc_stmt();
+    assert_eq!(
+        connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+        crate::api::odbc_types::SQL_SUCCESS
+    );
+    let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+    let mars = dbc.inner.lock().unwrap().wire.mars_handle().expect("MARS");
+    dbc.runtime.block_on(async {
+        let mut session = mars.acquire_session(true, None, None).await.unwrap();
+        session.execute("SELECT BIG".to_string(), ()).await.unwrap();
+        session.next_row().await.unwrap().expect("first row");
+    });
+    let state = dbc.inner.lock().unwrap();
+    assert_eq!(state.wire.client().unwrap().active_mars_request_count(), 1);
+    drop(state);
+    (h, server)
+}
+
+/// Connects `h` with MARS, then leaves the environment uncertain with no
+/// request running: a `USE` overlapped another session's request, so which
+/// database the server ended in is unknown until a request admitted alone asks
+/// (`SELECT DB_NAME(), ...`, answered after `resync_delay`). The next claim
+/// then needs asynchronous admission.
+pub(crate) fn mars_dbc_awaiting_env_resync(
+    resync_delay: std::time::Duration,
+) -> (TestHandles, MockServer) {
+    use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+    use mssql_tds::connection::tds_client::ResultSet;
+
+    let server = MockServer::start();
+    server.set_database_change("USE [tempdb]", "tempdb");
+    server.register_query(
+        "SELECT A",
+        QueryResponse::new(
+            vec![ColumnDefinition::new("a", SqlDataType::Int)],
+            (0..3)
+                .map(|v| Row::new(vec![ColumnValue::Int(v)]))
+                .collect(),
+        ),
+    );
+    server.register_query(
+        "SELECT DB_NAME(), @@LANGUAGE, CAST(NULL AS varchar(1))",
+        QueryResponse::new(
+            vec![
+                ColumnDefinition::new("", SqlDataType::NVarChar),
+                ColumnDefinition::new("", SqlDataType::NVarChar),
+                ColumnDefinition::new("", SqlDataType::NVarChar),
+            ],
+            vec![Row::new(vec![
+                ColumnValue::NVarChar("tempdb".to_string()),
+                ColumnValue::NVarChar("us_english".to_string()),
+                ColumnValue::NVarChar(String::new()),
+            ])],
+        )
+        .with_delay(resync_delay),
+    );
+    let h = TestHandles::with_env_dbc_stmt();
+    assert_eq!(
+        connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+        crate::api::odbc_types::SQL_SUCCESS
+    );
+    let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+    let mars = dbc.inner.lock().unwrap().wire.mars_handle().expect("MARS");
+    dbc.runtime.block_on(async {
+        let mut running = mars.acquire_session(true, None, None).await.unwrap();
+        running.execute("SELECT A".to_string(), ()).await.unwrap();
+        running.next_row().await.unwrap().expect("first row");
+
+        let mut switching = mars.acquire_session(true, None, None).await.unwrap();
+        switching
+            .execute("USE [tempdb]".to_string(), ())
+            .await
+            .unwrap();
+        switching.close_query().await.unwrap();
+        switching.release();
+
+        running.close_query().await.unwrap();
+        running.release();
+    });
+    assert!(
+        mars.try_acquire_session_now().unwrap().is_none(),
+        "the overlapped USE must leave the environment awaiting a resync"
+    );
+    (h, server)
 }
 
 /// [`connect_mock_server`], with info tokens emitted after the response's last
