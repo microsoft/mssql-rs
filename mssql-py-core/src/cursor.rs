@@ -40,6 +40,18 @@ fn mars_bulk_copy_start_error(error: mssql_tds::error::Error) -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to start MARS bulk copy: {error}"))
 }
 
+/// Gives back the session a MARS bulk copy was admitted on. The copy runs on
+/// the request's session client, past the request's own release points, so the
+/// admission would otherwise outlive it and keep the connection from being
+/// idle, as a sibling's internal-transaction bulk copy and idle recovery need.
+fn release_mars_session(py: Python<'_>, runtime_handle: &Handle, request: &Arc<Mutex<TdsRequest>>) {
+    let released =
+        py.detach(|| runtime_handle.block_on(async { request.lock().await.close_query().await }));
+    if let Err(error) = released {
+        error!("bulkcopy: could not give the MARS session back: {}", error);
+    }
+}
+
 /// The calls the cursor makes on the connection's own client or on its MARS
 /// request's session, so both run one body per method.
 trait CursorTarget {
@@ -668,7 +680,12 @@ impl PyCoreCursor {
             );
 
             Ok::<_, PyErr>(bulk_result)
-        })?;
+        });
+        drop(mars_guard);
+        if let Some(request) = &self.mars_request {
+            release_mars_session(py, &runtime_handle, request);
+        }
+        let result = result?;
 
         // Convert result to Python dict
         let py_result = PyDict::new(py);
@@ -895,7 +912,11 @@ impl PyCoreCursor {
 
                 Ok::<_, PyErr>(bulk_result)
             })
-        })?;
+        });
+        if let Some(request) = &mars_request {
+            release_mars_session(py, &runtime_handle, request);
+        }
+        let result = result?;
 
         let py_result = PyDict::new(py);
         py_result.set_item("rows_copied", result.rows_affected)?;
@@ -1416,6 +1437,12 @@ impl PyCoreCursor {
         }
     }
 
+    /// The request this cursor runs on under MARS, which its connection drains
+    /// before COMMIT or ROLLBACK.
+    pub(crate) fn mars_request(&self) -> Option<&Arc<Mutex<TdsRequest>>> {
+        self.mars_request.as_ref()
+    }
+
     /// Coerce a Python source object into a `pyarrow.RecordBatchReader`.
     ///
     /// Accepted shapes (in priority order):
@@ -1716,6 +1743,107 @@ enum ColumnMapping {
     ByName { source: String, destination: String },
     /// Map by column ordinal (0-based)
     ByOrdinal { source: usize, destination: String },
+}
+
+/// A MARS client connected to `mssql-mock-tds` on a runtime of its own, as the
+/// sync cursor and connection drive it, with `setup` filling the registry.
+#[cfg(test)]
+pub(crate) struct SyncMarsMock {
+    pub(crate) runtime: tokio::runtime::Runtime,
+    pub(crate) client: Arc<Mutex<TdsClient>>,
+    pub(crate) store: Arc<Mutex<mssql_mock_tds::ConnectionStore>>,
+    pub(crate) shutdown: tokio::sync::oneshot::Sender<()>,
+}
+
+#[cfg(test)]
+impl SyncMarsMock {
+    pub(crate) fn start(setup: impl FnOnce(&mut mssql_mock_tds::QueryRegistry)) -> Self {
+        use mssql_mock_tds::{MockTdsServer, SmpMockConfig};
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (client, store, shutdown) = runtime.block_on(async {
+            let server = MockTdsServer::new("127.0.0.1:0")
+                .await
+                .expect("bind mock server")
+                .with_smp_config(SmpMockConfig::default());
+            let addr = server.local_addr();
+            setup(&mut *server.query_registry().lock().await);
+            let store = server.connection_store();
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+            let mut ctx = ClientContext::default();
+            ctx.user_name = "sa".to_string();
+            ctx.password = "MockPass123!".to_string();
+            ctx.database = "master".to_string();
+            ctx.encryption_options = EncryptionOptions {
+                mode: EncryptionSetting::PreferOff,
+                trust_server_certificate: true,
+                host_name_in_cert: None,
+                server_certificate: None,
+            };
+            ctx.mars_enabled = true;
+            let datasource = format!("tcp:{},{}", addr.ip(), addr.port());
+            let client = TdsConnectionProvider {}
+                .create_client(ctx, &datasource, None)
+                .await
+                .expect("MARS connect");
+            (client, store, shutdown)
+        });
+        Self {
+            runtime,
+            client: Arc::new(Mutex::new(client)),
+            store,
+            shutdown,
+        }
+    }
+
+    pub(crate) fn cursor(&self) -> PyCoreCursor {
+        let request = self
+            .runtime
+            .block_on(async { self.client.lock().await.create_request() })
+            .unwrap();
+        PyCoreCursor::new_mars(
+            Arc::clone(&self.client),
+            request,
+            self.runtime.handle().clone(),
+        )
+    }
+
+    pub(crate) fn active_requests(&self) -> usize {
+        self.runtime
+            .block_on(async { self.client.lock().await.active_mars_request_count() })
+    }
+}
+
+/// A one-column `INT` result for [`SyncMarsMock`]'s registry.
+#[cfg(test)]
+pub(crate) fn mock_int_rows(column: &str, values: &[i32]) -> mssql_mock_tds::QueryResponse {
+    use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+    QueryResponse::new(
+        vec![ColumnDefinition::new(column, SqlDataType::Int)],
+        values
+            .iter()
+            .map(|&v| Row::new(vec![ColumnValue::Int(v)]))
+            .collect(),
+    )
+}
+
+/// A MARS request dropped with unread results inside a transaction retires the
+/// connection, so a cursor collected without `close()` drains its request
+/// first, off the collecting thread, as the async cursor's finalizer does.
+impl Drop for PyCoreCursor {
+    fn drop(&mut self) {
+        if let Some(request) = self.mars_request.take() {
+            self.runtime_handle.spawn(async move {
+                if let Err(error) = request.lock().await.close_query().await {
+                    error!("cursor drop: could not drain the MARS request: {}", error);
+                }
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2182,5 +2310,146 @@ mod tests {
             client.lock().await.close_connection().await.unwrap();
         });
         let _ = shutdown.send(());
+    }
+
+    /// `[dbo].[t]`'s destination metadata batch, as `mssql-tds` builds it
+    /// (`metadata_retriever.rs`, `build_table_metadata_query`).
+    const DBO_T_METADATA_QUERY: &str = r#"SELECT @@TRANCOUNT;
+
+DECLARE @Column_Names NVARCHAR(MAX) = NULL;
+DECLARE @object_id INT = OBJECT_ID(N'[dbo].[t]');
+DECLARE @sql NVARCHAR(MAX);
+SET @sql = N'SELECT @CN = COALESCE(@CN + N'', '', N'''') + QUOTENAME([name]) FROM sys.all_columns WHERE [object_id] = @ObjId';
+IF EXISTS (SELECT TOP 1 * FROM sys.all_columns WHERE [object_id] = OBJECT_ID('sys.all_columns') AND [name] = 'graph_type')
+    SET @sql = @sql + N' AND COALESCE([graph_type], 0) NOT IN (1, 3, 4, 6, 7)';
+SET @sql = @sql + N' ORDER BY [column_id] ASC';
+EXEC sp_executesql @sql, N'@CN NVARCHAR(MAX) OUTPUT, @ObjId INT', @CN = @Column_Names OUTPUT, @ObjId = @object_id;
+
+SELECT @Column_Names = COALESCE(@Column_Names, '*');
+
+SET FMTONLY ON;
+EXEC(N'SELECT ' + @Column_Names + N' FROM [dbo].[t]');
+SET FMTONLY OFF;
+
+EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
+
+    /// Answers `dbo.t`'s metadata lookup: `@@TRANCOUNT` 0, then one `INT`
+    /// column `id`, which has no collation.
+    fn register_dbo_t(registry: &mut mssql_mock_tds::QueryRegistry) {
+        use mssql_mock_tds::ResultSetResponse;
+        registry.register_result_sets(
+            DBO_T_METADATA_QUERY,
+            vec![
+                ResultSetResponse::new(super::mock_int_rows("", &[0]), Vec::new()),
+                ResultSetResponse::new(super::mock_int_rows("id", &[]), Vec::new()),
+                ResultSetResponse::new(super::mock_int_rows("colid", &[]), Vec::new()),
+            ],
+        );
+    }
+
+    /// A MARS bulk copy gives back the session it was admitted on, whether it
+    /// copies its rows or fails after admission, through both entry points. A
+    /// held session keeps a sibling's internal-transaction bulk copy out and
+    /// turns an idle failure unrecoverable.
+    #[test]
+    fn mars_bulkcopy_gives_its_session_back_whether_it_copies_or_fails() {
+        let mock = super::SyncMarsMock::start(register_dbo_t);
+        for arrow in [false, true] {
+            for (table, copies) in [("dbo.t", true), ("T", false)] {
+                let mut cursor = mock.cursor();
+                let result = Python::attach(|py| {
+                    let copied = if arrow {
+                        let globals = pyo3::types::PyDict::new(py);
+                        globals
+                            .set_item("pa", py.import("pyarrow").unwrap())
+                            .unwrap();
+                        let source = py
+                            .eval(
+                                c"pa.table({'id': pa.array([1], pa.int32())})",
+                                Some(&globals),
+                                None,
+                            )
+                            .unwrap();
+                        cursor.bulkcopy_arrow(
+                            py,
+                            table.to_string(),
+                            &source,
+                            0,
+                            1,
+                            None,
+                            false,
+                            false,
+                            false,
+                            false,
+                            false,
+                            false,
+                            None,
+                        )
+                    } else {
+                        let rows = pyo3::types::PyList::new(py, [(1,)]).unwrap();
+                        let rows = rows.as_any().try_iter().unwrap();
+                        cursor.bulkcopy(
+                            py,
+                            table.to_string(),
+                            &rows,
+                            0,
+                            1,
+                            None,
+                            false,
+                            false,
+                            false,
+                            false,
+                            false,
+                            false,
+                            None,
+                        )
+                    };
+                    copied.map(drop).map_err(|error| error.to_string())
+                });
+                assert_eq!(result.is_ok(), copies, "arrow {arrow}, {table}: {result:?}");
+                assert_eq!(
+                    mock.active_requests(),
+                    0,
+                    "arrow {arrow}, {table}: {result:?}"
+                );
+            }
+        }
+    }
+
+    /// A cursor collected with unread rows inside a transaction drains its MARS
+    /// request instead of dropping it, which would retire the connection under
+    /// its sibling cursors.
+    #[test]
+    fn mars_cursor_dropped_with_unread_rows_in_a_transaction_keeps_the_connection() {
+        use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+        let big: Vec<i32> = (0..100_000).collect();
+        let mock = super::SyncMarsMock::start(|registry| {
+            registry.register("SELECT BIG", super::mock_int_rows("n", &big));
+            registry.register("SELECT 1", super::mock_int_rows("n", &[1]));
+        });
+        mock.runtime.block_on(async {
+            mock.client
+                .lock()
+                .await
+                .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+                .await
+                .expect("BEGIN")
+        });
+        let mut dropped = mock.cursor();
+        let mut sibling = mock.cursor();
+        Python::attach(|py| {
+            dropped.execute(py, "SELECT BIG".to_string(), None).unwrap();
+            assert!(dropped.fetchone(py).unwrap().is_some());
+        });
+        drop(dropped);
+
+        let ran = Python::attach(|py| sibling.execute(py, "SELECT 1".to_string(), None))
+            .map_err(|error| error.to_string());
+        assert!(ran.is_ok(), "{ran:?}");
+        assert!(
+            !mock
+                .runtime
+                .block_on(async { mock.client.lock().await.is_connection_dead() })
+        );
     }
 }

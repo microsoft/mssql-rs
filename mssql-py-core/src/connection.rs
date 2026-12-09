@@ -4,6 +4,7 @@
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use std::sync::{Mutex as StdMutex, Weak};
 use std::{path::PathBuf, sync::Arc};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
@@ -13,9 +14,9 @@ use crate::odbc_auth::odbc_authentication_validator::validate_auth;
 use crate::python_logger_adapter::scoped_tracing_bridge;
 use mssql_tds::{
     connection::client_context::{ClientContext, IPAddressPreference},
-    connection::tds_client::TdsClient,
+    connection::tds_client::{TdsClient, TdsRequest},
     connection_provider::tds_connection_provider::TdsConnectionProvider,
-    core::{EncryptionOptions, EncryptionSetting},
+    core::{EncryptionOptions, EncryptionSetting, TdsResult},
     message::login_options::ApplicationIntent,
 };
 
@@ -28,6 +29,9 @@ pub struct PyCoreConnection {
     tds_client: Option<Arc<Mutex<TdsClient>>>,
     mars_enabled: bool,
     is_closed: bool,
+    /// The requests of this connection's MARS cursors, drained before COMMIT
+    /// and ROLLBACK.
+    mars_requests: StdMutex<Vec<Weak<Mutex<TdsRequest>>>>,
 }
 
 #[pymethods]
@@ -86,6 +90,7 @@ impl PyCoreConnection {
                     tds_client: Some(Arc::new(Mutex::new(client))),
                     mars_enabled,
                     is_closed: false,
+                    mars_requests: StdMutex::default(),
                 })
             }
             Err(e) => {
@@ -130,11 +135,14 @@ impl PyCoreConnection {
                     .map_err(|e| {
                         PyRuntimeError::new_err(format!("Failed to create MARS cursor: {e}"))
                     })?;
-                return Ok(crate::cursor::PyCoreCursor::new_mars(
-                    client.clone(),
-                    req,
-                    handle,
-                ));
+                let cursor = crate::cursor::PyCoreCursor::new_mars(client.clone(), req, handle);
+                if let Some(request) = cursor.mars_request() {
+                    self.mars_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(Arc::downgrade(request));
+                }
+                return Ok(cursor);
             }
             Ok(crate::cursor::PyCoreCursor::new(client.clone(), handle))
         } else {
@@ -155,6 +163,7 @@ impl PyCoreConnection {
         if let Some(client) = self.tds_client.clone() {
             let handle = self.runtime().handle().clone();
             let is_mars = self.mars_enabled;
+            let cursors = self.live_mars_requests();
             py.detach(|| {
                 handle.block_on(async {
                     let mut guard = client.lock().await;
@@ -162,6 +171,7 @@ impl PyCoreConnection {
                         return Ok(());
                     }
                     if is_mars {
+                        drain_mars_requests(&cursors).await?;
                         guard.commit_transaction_shared(None, ()).await
                     } else {
                         guard.commit_transaction(None, None).await
@@ -181,6 +191,7 @@ impl PyCoreConnection {
         if let Some(client) = self.tds_client.clone() {
             let handle = self.runtime().handle().clone();
             let is_mars = self.mars_enabled;
+            let cursors = self.live_mars_requests();
             py.detach(|| {
                 handle.block_on(async {
                     let mut guard = client.lock().await;
@@ -188,6 +199,7 @@ impl PyCoreConnection {
                         return Ok(());
                     }
                     if is_mars {
+                        drain_mars_requests(&cursors).await?;
                         guard.rollback_transaction_shared(None, ()).await
                     } else {
                         guard.rollback_transaction(None, None).await
@@ -214,6 +226,16 @@ impl PyCoreConnection {
     }
 }
 
+/// SQL Server refuses COMMIT and ROLLBACK while a request of the transaction
+/// has unread results (error 3981), so a transaction ends only after every
+/// cursor's request is drained, as on the async connection.
+async fn drain_mars_requests(requests: &[Arc<Mutex<TdsRequest>>]) -> TdsResult<()> {
+    for request in requests {
+        request.lock().await.close_query().await?;
+    }
+    Ok(())
+}
+
 impl Drop for PyCoreConnection {
     fn drop(&mut self) {
         // Python GC can finalize a previous connection from a bulk producer's
@@ -231,6 +253,12 @@ impl PyCoreConnection {
         self.runtime
             .as_ref()
             .expect("runtime is present until drop")
+    }
+
+    fn live_mars_requests(&self) -> Vec<Arc<Mutex<TdsRequest>>> {
+        let mut requests = self.mars_requests.lock().unwrap_or_else(|e| e.into_inner());
+        requests.retain(|request| request.strong_count() > 0);
+        requests.iter().filter_map(Weak::upgrade).collect()
     }
 
     /// Convert Python dict (ClientContext fields) to Rust ClientContext
@@ -655,6 +683,7 @@ mod tests {
             tds_client: None,
             mars_enabled: false,
             is_closed: true,
+            mars_requests: StdMutex::default(),
         };
         drop(connection);
     }
@@ -826,5 +855,80 @@ mod tests {
                 assert!(error.is_instance_of::<PyTypeError>(py));
             }
         });
+    }
+
+    /// COMMIT and ROLLBACK under MARS drain the cursors' unread results first:
+    /// SQL Server refuses either while a request of the transaction still has
+    /// pending results (error 3981), as the async connection's do.
+    #[test]
+    fn mars_commit_and_rollback_drain_the_cursors_first() {
+        use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+        // MS-TDS 2.2.6.9: transaction manager RequestType values.
+        const TM_COMMIT_XACT: u16 = 7;
+        const TM_ROLLBACK_XACT: u16 = 8;
+        let big: Vec<i32> = (0..100_000).collect();
+        for (commit, request_type) in [(true, TM_COMMIT_XACT), (false, TM_ROLLBACK_XACT)] {
+            let crate::cursor::SyncMarsMock {
+                runtime,
+                client,
+                store,
+                shutdown,
+            } = crate::cursor::SyncMarsMock::start(|registry| {
+                registry.register("SELECT BIG", crate::cursor::mock_int_rows("n", &big));
+            });
+            let mut connection = PyCoreConnection {
+                runtime: Some(runtime),
+                tds_client: Some(Arc::clone(&client)),
+                mars_enabled: true,
+                is_closed: false,
+                mars_requests: StdMutex::default(),
+            };
+            connection.runtime().block_on(async {
+                client
+                    .lock()
+                    .await
+                    .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+                    .await
+                    .expect("BEGIN")
+            });
+            let ended = Python::attach(|py| {
+                let cursor = Py::new(py, connection.cursor(py).unwrap()).unwrap();
+                cursor.call_method1(py, "execute", ("SELECT BIG",)).unwrap();
+                assert!(!cursor.call_method0(py, "fetchone").unwrap().is_none(py));
+                let ended = if commit {
+                    connection.commit(py)
+                } else {
+                    connection.rollback(py)
+                };
+                drop(cursor);
+                ended.map_err(|error| error.to_string())
+            });
+            let (sent, beside_pending) = connection.runtime().block_on(async {
+                let store = store.lock().await;
+                let sent: Vec<u16> = store
+                    .all()
+                    .values()
+                    .flat_map(|info| info.transaction_manager_requests.iter().map(|r| r.0))
+                    .collect();
+                let beside: Vec<u16> = store
+                    .all()
+                    .keys()
+                    .filter_map(|&id| store.smp_details(id))
+                    .flat_map(|smp| smp.tm_requests_beside_pending.iter().copied())
+                    .collect();
+                (sent, beside)
+            });
+            assert!(ended.is_ok(), "commit {commit}: {ended:?}");
+            assert_eq!(
+                sent.last(),
+                Some(&request_type),
+                "commit {commit}: {sent:?}"
+            );
+            assert!(
+                beside_pending.is_empty(),
+                "commit {commit}: {beside_pending:?}"
+            );
+            drop(shutdown);
+        }
     }
 }
