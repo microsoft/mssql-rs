@@ -1813,6 +1813,179 @@ async fn mock_mars_leased_begin_dropped_before_its_response_retires_the_connecti
     let _ = server_handle.await;
 }
 
+/// A one-column INT bulk-copy row that, given a gate, signals when it is
+/// reached and then waits before it is written.
+struct GatedIntRow {
+    value: i32,
+    gate: Option<(
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    )>,
+}
+
+#[async_trait::async_trait]
+impl mssql_tds::connection::bulk_copy::BulkLoadRow for GatedIntRow {
+    async fn write_to_packet(
+        &self,
+        writer: &mut mssql_tds::message::bulk_load::StreamingBulkLoadWriter<'_>,
+        column_index: &mut usize,
+    ) -> mssql_tds::core::TdsResult<()> {
+        if let Some((reached, release)) = &self.gate {
+            reached.notify_one();
+            release.notified().await;
+        }
+        writer
+            .write_column_value(*column_index, &ColumnValues::Int(self.value))
+            .await?;
+        *column_index += 1;
+        Ok(())
+    }
+}
+
+fn int_destination() -> Vec<mssql_tds::datatypes::bulk_copy_metadata::BulkCopyColumnMetadata> {
+    use mssql_tds::datatypes::bulk_copy_metadata::{BulkCopyColumnMetadata, SqlDbType};
+    vec![BulkCopyColumnMetadata::new(
+        "id",
+        SqlDbType::Int,
+        SqlDbType::Int.to_tds_type(),
+    )]
+}
+
+/// The packet types of the requests that carried a transaction descriptor
+/// other than 0 in their `ALL_HEADERS` (`MS-TDS 2.2.5.3.2`), in arrival order.
+async fn requests_in_a_transaction(
+    store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+) -> Vec<u8> {
+    first_smp_details(store)
+        .await
+        .tds_packets
+        .iter()
+        .filter(|p| {
+            p.transaction_descriptor
+                .is_some_and(|(descriptor, _)| descriptor != 0)
+        })
+        .map(|p| p.packet_type)
+        .collect()
+}
+
+/// A bulk copy's internal transaction is connection-wide, so its claim on the
+/// connection ends only with the transaction. A batch whose future is dropped
+/// after its transaction began, on the primary client or on a request, retires
+/// the connection: a sibling request must not run inside a transaction no one
+/// will finish, or commit the batch's partial rows. Only the batch's own
+/// `INSERT BULK` may carry the transaction.
+#[tokio::test]
+async fn mock_mars_dropped_bulk_copy_retires_the_connection_its_transaction_holds() {
+    for on_request in [false, true] {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        registry
+            .lock()
+            .await
+            .register("SELECT 1", int_rows_response("v", &[1]));
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        let mut sibling = client.create_request().unwrap();
+        let mut owner = client.create_request().unwrap();
+        let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gate = Some((
+            std::sync::Arc::clone(&reached),
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+        ));
+        {
+            let bulk = if on_request {
+                owner.bulk_copy("dbo.t").await.unwrap()
+            } else {
+                mssql_tds::connection::bulk_copy::BulkCopy::new(&mut client, "dbo.t")
+            };
+            let mut bulk = bulk
+                .use_internal_transaction(true)
+                .with_destination_metadata_for_test(int_destination());
+            tokio::select! {
+                copied = bulk.write_to_server_zerocopy([GatedIntRow { value: 1, gate }]) => {
+                    panic!("on a request: {on_request}: the row is held: {copied:?}")
+                }
+                _ = reached.notified() => {}
+            }
+        }
+
+        let ran = sibling.execute("SELECT 1".to_string(), ()).await;
+        assert!(
+            matches!(ran, Err(Error::ConnectionClosed(_))),
+            "on a request: {on_request}: {ran:?}"
+        );
+        assert_eq!(
+            requests_in_a_transaction(&store).await,
+            [0x01],
+            "on a request: {on_request}: only the INSERT BULK runs in the batch's transaction"
+        );
+
+        drop((sibling, owner, client));
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+    }
+}
+
+/// A batch's claim retires the connection only if the batch returns with its
+/// transaction still open. A batch that commits ends the claim cleanly, and a
+/// sibling then runs outside any transaction. A batch whose COMMIT fails without
+/// ending the transaction returns with it open: without an operation deadline
+/// the bulk copy leaves the rollback to its caller, as on a plain connection.
+/// Under MARS a sibling would then run inside it once the claim ended, so the
+/// connection is retired.
+#[tokio::test]
+async fn mock_mars_bulk_copy_returning_with_its_transaction_open_retires_the_connection() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    registry
+        .lock()
+        .await
+        .register("SELECT 1", int_rows_response("v", &[1]));
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut sibling = client.create_request().unwrap();
+    let copy = async |client: &mut TdsClient| {
+        mssql_tds::connection::bulk_copy::BulkCopy::new(client, "dbo.t")
+            .use_internal_transaction(true)
+            .with_destination_metadata_for_test(int_destination())
+            .write_to_server_zerocopy([GatedIntRow {
+                value: 1,
+                gate: None,
+            }])
+            .await
+    };
+
+    copy(&mut client).await.unwrap();
+    assert_eq!(
+        sibling.execute("SELECT 1".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    sibling.close_query().await.unwrap();
+
+    registry.lock().await.register(
+        mssql_mock_tds::TM_COMMIT_ERROR_KEY,
+        QueryResponse::new(Vec::new(), Vec::new()),
+    );
+    let copied = copy(&mut client).await;
+    assert!(
+        matches!(copied, Err(Error::SqlServerError { .. })),
+        "{copied:?}"
+    );
+    let ran = sibling.execute("SELECT 1".to_string(), ()).await;
+    assert!(matches!(ran, Err(Error::ConnectionClosed(_))), "{ran:?}");
+    assert_eq!(
+        requests_in_a_transaction(&store).await,
+        [0x01, 0x0E, 0x01, 0x0E],
+        "only each batch's INSERT BULK and COMMIT run in its transaction"
+    );
+
+    drop((sibling, client));
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 /// A response whose final DONE arrives in a packet without EOM, followed by a
 /// packet carrying only EOM, has ended when that DONE is read: its outputs are
 /// kept and its session is cached once the last packet is read, with no

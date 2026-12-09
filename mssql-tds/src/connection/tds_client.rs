@@ -5,8 +5,8 @@ use crate::connection::bulk_copy::{BulkCopyOptions, BulkLoadRow, ResolvedColumnM
 use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
 use crate::connection::client_context::{ClientContext, ExecutionColumnEncryptionSetting};
 use crate::connection::mars::{
-    ActiveRequestToken, CachedDescribe, EnvFields, MarsConnection, RequestInterval,
-    ResetCarrierGuard,
+    ActiveRequestToken, CachedDescribe, EnvFields, InternalTransactionClaim, MarsConnection,
+    RequestInterval, ResetCarrierGuard,
 };
 use crate::connection::session_recovery::{RecoveryContext, SessionRecoveryData};
 use crate::connection::transport::any_transport::AnyTransport;
@@ -1761,7 +1761,9 @@ impl TdsClient {
 
     /// Claims the MARS connection for one batch of a bulk copy's internal
     /// transaction; requests from other sessions are refused until the returned
-    /// claim drops. `None` on a connection without MARS.
+    /// claim drops, which retires the connection if the batch's transaction may
+    /// still be open then (see [`InternalTransactionClaim`]). `None` on a
+    /// connection without MARS.
     ///
     /// Requests that finished or were dropped while their sessions still settle
     /// are not the application's to finish: the claim waits for those
@@ -1769,7 +1771,7 @@ impl TdsClient {
     pub(crate) async fn claim_internal_mars_transaction(
         &mut self,
         deadline: Option<tokio::time::Instant>,
-    ) -> TdsResult<Option<Arc<()>>> {
+    ) -> TdsResult<Option<InternalTransactionClaim>> {
         let Some(mars) = self.mars.clone() else {
             return Ok(None);
         };
@@ -1786,7 +1788,7 @@ impl TdsClient {
         };
         let claim = mars.claim_internal_transaction(own_requests)?;
         state.internal_txn_owner = Arc::downgrade(&claim);
-        Ok(Some(claim))
+        Ok(Some(InternalTransactionClaim::new(mars, claim)))
     }
 
     pub(crate) fn begin_mars_operation(&mut self) {

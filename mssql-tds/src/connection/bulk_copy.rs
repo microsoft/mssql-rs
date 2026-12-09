@@ -1280,8 +1280,9 @@ impl<'a> BulkCopy<'a> {
             // This mirrors .NET SqlBulkCopy.CopyBatchesAsync behavior
             // ═══════════════════════════════════════════════════════════════════
             // On MARS the transaction is connection-wide, so the batch holds the
-            // connection's claim until it commits or rolls back.
-            let _internal_txn = if use_internal_transaction {
+            // connection's claim until it commits or rolls back; a claim dropped
+            // with the transaction still open retires the connection.
+            let mut internal_txn = if use_internal_transaction {
                 let claim_deadline = crate::connection::mars::earliest_deadline(
                     operation_deadline.map(tokio::time::Instant::from_std),
                     crate::connection::mars::command_deadline(timeout_sec),
@@ -1311,6 +1312,9 @@ impl<'a> BulkCopy<'a> {
                 None
             };
             if use_internal_transaction {
+                if let Some(claim) = internal_txn.as_mut() {
+                    claim.arm();
+                }
                 let result = self
                     .client
                     .execute_transaction_request(

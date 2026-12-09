@@ -3074,6 +3074,47 @@ impl Drop for TmRequestInFlight<'_> {
     }
 }
 
+/// One bulk-copy batch's claim on a MARS connection for its internal
+/// transaction (see [`MarsConnection::claim_internal_transaction`]). The
+/// transaction is connection-wide, so once the batch may have begun it the claim
+/// ends only with it: dropped while the connection still tracks an open
+/// transaction (the bulk copy's future dropped, or an error left it open), it
+/// retires the connection rather than let other sessions' requests run inside a
+/// transaction no one will finish. A `BEGIN` dropped before its response was
+/// read retires the connection through [`TmRequestInFlight`].
+pub(crate) struct InternalTransactionClaim {
+    mars: Arc<MarsConnection>,
+    _claim: Arc<()>,
+    armed: bool,
+}
+
+impl InternalTransactionClaim {
+    pub(crate) fn new(mars: Arc<MarsConnection>, claim: Arc<()>) -> Self {
+        Self {
+            mars,
+            _claim: claim,
+            armed: false,
+        }
+    }
+
+    /// Called before the batch's `BEGIN` is sent. The claim keeps every other
+    /// session out, so a transaction open from here on is the batch's.
+    pub(crate) fn arm(&mut self) {
+        self.armed = true;
+    }
+}
+
+impl Drop for InternalTransactionClaim {
+    fn drop(&mut self) {
+        if self.armed && self.mars.current_transaction_descriptor() != 0 {
+            warn!(
+                "A bulk copy's internal transaction may still be open on a MARS connection; retiring physical connection"
+            );
+            self.mars.mark_unrecoverable();
+        }
+    }
+}
+
 /// A session client the connection runs a request of its own on (the
 /// environment resync's probe). However that request ends, its session is
 /// settled like a dropped request's; if its future is dropped first, this
