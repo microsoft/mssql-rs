@@ -253,9 +253,10 @@ pub(crate) unsafe fn bound_param_to_rpc(
     udt_names: Option<&UdtNames>,
     long_as_max: bool,
 ) -> Result<(RpcParameter, ConvOk), ParamBuildError> {
-    let ((value, type_metadata), outcome) =
-        unsafe { bound_param_to_value_with_outcome(param, udt_names) }?;
-    let value = unsafe { declare_null_vector_from_struct(param, value) }?;
+    let ((value, type_metadata), outcome) = match unsafe { null_vector_from_struct(param) }? {
+        Some(value) => ((value, None), ConvOk::Exact),
+        None => unsafe { bound_param_to_value_with_outcome(param, udt_names) }?,
+    };
     // BY_REF_VALUE is what makes the server send a RETURNVALUE token back for
     // this parameter; without it an OUTPUT binding would be sent as a plain
     // input and silently produce nothing.
@@ -327,19 +328,15 @@ pub(crate) unsafe fn buffered_dae_template(
 
 /// msodbcsql declares a NULL input vector from its bound struct whenever the
 /// value pointer is set (`sqlccmd.cpp:7740-7842`), so the declaration matches
-/// the dimension `SQL_CA_SS_VECTOR_DIMENSION` reports. A NULL value pointer
-/// keeps the `ColumnSize` shape. TVP cells are left alone: their column
-/// definitions fix the shape.
+/// the dimension `SQL_CA_SS_VECTOR_DIMENSION` reports. Like a value, it never
+/// reads `ColumnSize` or `DecimalDigits` there (`CheckSqlPrecScale` has no
+/// vector check, `sqlcdesc.cpp:11834`). Returns `None` for every other binding:
+/// a NULL value pointer keeps the `ColumnSize` shape, and TVP cells are left
+/// alone because their column definitions fix the shape.
 ///
 /// # Safety
 /// A non-null value pointer must address a readable vector struct.
-unsafe fn declare_null_vector_from_struct(
-    param: &BoundParam,
-    value: SqlType,
-) -> Result<SqlType, ParamBuildError> {
-    let SqlType::Vector(None, ..) = value else {
-        return Ok(value);
-    };
+unsafe fn null_vector_from_struct(param: &BoundParam) -> Result<Option<SqlType>, ParamBuildError> {
     let null_with_struct = param.sql_type == SQL_SS_VECTOR
         && !is_output_only(param.input_output_type)
         && matches!(param.c_type, SQL_C_SS_VECTOR | SQL_C_BINARY)
@@ -347,13 +344,13 @@ unsafe fn declare_null_vector_from_struct(
         && !param.strlen_or_ind_ptr.is_null()
         && unsafe { param.strlen_or_ind_ptr.read_unaligned() } == SQL_NULL_DATA;
     if !null_with_struct {
-        return Ok(value);
+        return Ok(None);
     }
     let (dimensions, base_type) = unsafe {
         crate::conversion::vector::read_null_shape(param.parameter_value_ptr, param.buffer_length)
     }
     .map_err(ParamBuildError::Vector)?;
-    Ok(SqlType::Vector(None, dimensions, base_type))
+    Ok(Some(SqlType::Vector(None, dimensions, base_type)))
 }
 
 /// Reads the application's value buffer and produces the corresponding
@@ -8352,6 +8349,7 @@ mod tests {
     #[test]
     fn a_null_vector_with_a_struct_is_declared_from_the_struct() {
         use crate::conversion::vector::{VectorError, buffer_size};
+        use mssql_tds::test_client_support::rpc_parameter_declaration;
         let mut values = [0.0f32; 4];
         let mut header = SqlSsVectorLayout {
             dimensions: 4,
@@ -8377,8 +8375,10 @@ mod tests {
             octet_length_ptr: indicator_ptr,
         };
         let declare = |param: &BoundParam| unsafe {
-            let (value, _) = typed_null(param.sql_type, param.column_size, 0, None).unwrap();
-            declare_null_vector_from_struct(param, value)
+            match null_vector_from_struct(param)? {
+                Some(value) => Ok(value),
+                None => typed_null(param.sql_type, param.column_size, 0, None).map(|v| v.0),
+            }
         };
         let shape = |result: Result<SqlType, ParamBuildError>| match result {
             Ok(SqlType::Vector(None, dimensions, base)) => Ok((dimensions, base)),
@@ -8391,6 +8391,18 @@ mod tests {
             shape(declare(&param(buffer_size(4)))),
             Ok((4, VectorBaseType::Float16))
         );
+        for (column_size, decimal_digits) in [(0, 0), (17, 0), (buffer_size(4), 5)] {
+            let mut binding = param(buffer_size(4));
+            binding.column_size = column_size;
+            binding.decimal_digits = decimal_digits;
+            let (rpc, _) =
+                unsafe { bound_param_to_rpc(Some("@P1".into()), &binding, None, false) }.unwrap();
+            assert_eq!(
+                rpc_parameter_declaration(&rpc).unwrap(),
+                "vector(4, float16)",
+                "ColumnSize {column_size} / DecimalDigits {decimal_digits} are not read"
+            );
+        }
         assert_eq!(
             shape(declare(&param(buffer_size(3)))),
             Err(VectorError::BufferSize)

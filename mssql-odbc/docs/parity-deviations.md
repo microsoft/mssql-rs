@@ -1688,7 +1688,8 @@ msodbcsql build is measured.
     record stops answering `SQL_CA_SS_VECTOR_DIMENSION`. This driver declares
     `vector` with the `ColumnSize`/`DecimalDigits` shape, so `SELECT ?`
     describes as a vector and the IPD keeps reporting 0. A NULL with a struct
-    is declared from the struct in both drivers. Inserting the NULL into a
+    is declared from the struct in both drivers, without reading
+    `ColumnSize`/`DecimalDigits`. Inserting the NULL into a
     vector column works in both. mssql-python always binds a struct, so it
     never takes this path.
 
