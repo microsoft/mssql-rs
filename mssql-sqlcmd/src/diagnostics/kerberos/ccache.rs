@@ -35,15 +35,25 @@ pub(super) fn read(spn: Option<String>) -> Credentials {
 /// The cache `KRB5CCNAME` names, as its name alone shows it, or the
 /// configured default, whose type and file the library has to tell.
 fn named_store(named: Option<&str>) -> Store {
-    let (kind, path) = named.map_or((None, None), |name| {
-        let (kind, residual) = split_name(name);
-        let path = cache_path(&kind, residual);
-        (Some(kind), path)
-    });
+    named.map_or(
+        Store::Cache {
+            kind: None,
+            path: None,
+            named: false,
+        },
+        |name| name_store(name, true),
+    )
+}
+
+/// The cache `name` names, as its name alone shows it: its type, and the
+/// file of a `FILE` or `DIR` cache; `named`, by `KRB5CCNAME`.
+fn name_store(name: &str, named: bool) -> Store {
+    let (kind, residual) = split_name(name);
+    let path = cache_path(&kind, residual);
     Store::Cache {
-        kind,
+        kind: Some(kind),
         path,
-        named: named.is_some(),
+        named,
     }
 }
 
@@ -75,7 +85,7 @@ mod mit {
         Credentials, Failure, Listed, State, Store, TICKET_FLAG_INVALID, Ticket, no_cache,
         ticket_encryption,
     };
-    use super::{cache_path, named_store};
+    use super::{cache_path, name_store, named_store};
 
     type Code = i32;
     type Context = *mut c_void;
@@ -339,6 +349,14 @@ mod mit {
         let mut raw: Ccache = null_mut();
         let code = open(library, context, &mut raw);
         if code != 0 {
+            // A default cache that does not open is still the configured
+            // one, as its name shows it: its file is then labeled wherever
+            // the library's words name it, as a `DIR` collection's do.
+            if named.is_none()
+                && let Some(default) = krb5.default_name()
+            {
+                credentials.store = name_store(&default, false);
+            }
             // A DIR collection whose directory does not exist fails here.
             if no_cache(code) {
                 credentials.state = State::NoCache;
@@ -421,6 +439,19 @@ mod mit {
                 return Err(code);
             }
             Ok(Self { library, context })
+        }
+
+        /// The context's default cache name: `KRB5CCNAME`'s, else the
+        /// configured one.
+        fn default_name(&self) -> Option<String> {
+            // SAFETY: a live context; the name is the context's own.
+            let name = unsafe { (self.library.cc_default_name)(self.context) };
+            // SAFETY: krb5 returns a C string it owns.
+            (!name.is_null()).then(|| {
+                unsafe { CStr::from_ptr(name) }
+                    .to_string_lossy()
+                    .into_owned()
+            })
         }
 
         fn failure(&self, code: Code) -> Failure {
@@ -1010,5 +1041,48 @@ mod tests {
             message.contains("tktdefault") && !message.contains("tktother"),
             "{message}"
         );
+    }
+
+    /// A default cache the library cannot open, with no `KRB5CCNAME`, is the
+    /// configured one: its type and directory, which a report labels
+    /// wherever the library's words name it, as they name a `DIR`
+    /// collection's malformed `primary` file. Where the library is not
+    /// installed, nothing is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_default_cache_that_does_not_open_keeps_its_configured_path() {
+        use super::super::credentials::Failure;
+
+        let (name, directory) = collection(
+            "malformed",
+            &[(
+                "tktdefault",
+                file_cache(None, "testuser@EXAMPLE.LOCAL", &[]),
+            )],
+        );
+        std::fs::write(directory.join("primary"), "not a cache\n").unwrap();
+        let read = mit::read_in_collection(None, &name);
+        std::fs::remove_dir_all(&directory).unwrap();
+        let Some(read) = read else {
+            return;
+        };
+        let directory = directory.display().to_string();
+        assert_eq!(read.state, State::Unreadable, "{read:#?}");
+        assert_eq!(
+            read.store,
+            Store::Cache {
+                kind: Some("DIR".to_string()),
+                path: Some(directory.clone()),
+                named: false,
+            }
+        );
+        let Some(Failure::Krb5 {
+            message: Some(message),
+            ..
+        }) = &read.failure
+        else {
+            panic!("{read:#?}");
+        };
+        assert!(message.contains(&directory), "{message}");
     }
 }

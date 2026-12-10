@@ -346,7 +346,8 @@ or reading a key: `kerberosCredentialsSource` says where (`KRB5CCNAME`,
 `defaultCache`, or Windows' `logonSession`). On Linux, MIT krb5's own
 library (`libkrb5.so.3`, loaded at run time) gives the cache's
 `kerberosCacheType` (`FILE`, `DIR`, `KCM`, `KEYRING`...), its file
-(`kerberosCache`, a label) and its tickets. That cache is the default one, the
+(`kerberosCache`, a label; of a default cache that does not open, as its
+configured name shows them) and its tickets. That cache is the default one, the
 primary cache of a `DIR`, `KCM` or `KEYRING` collection; when the collection
 holds other caches, which the Kerberos library can choose for the server
 instead, or its other caches could not all be listed (their code follows the
