@@ -666,7 +666,7 @@ impl Credentials {
             .service_ticket
             .flatten()
             .and_then(|t| t.encryption)
-            .filter(|etype| matches!(etype, 1 | 2 | 3 | 16 | 23 | 24))?;
+            .filter(|etype| matches!(etype, 1 | 2 | 3 | 5 | 7 | 16 | 23 | 24))?;
         let encryption = encryption_type_name(encryption);
         Some(LocalizedText::new(
             "diagnose.finding.kerberos_service_ticket_deprecated_etype",
@@ -826,7 +826,10 @@ pub(crate) fn names_spn(server: &str, spn: &str) -> bool {
 }
 
 /// Whether `server`, a ticket's service principal, is for the service a
-/// host-based `spn` (`service@host`) names, on another host name.
+/// host-based `spn` (`service@host`) names, on another host name: the
+/// `service/host` principal the Kerberos library makes for the SPN when it
+/// canonicalizes the host name, without a port or instance or another
+/// component, which it never adds.
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 fn for_another_host(server: &str, spn: &str) -> bool {
     let Some((service, host)) = spn
@@ -837,7 +840,9 @@ fn for_another_host(server: &str, spn: &str) -> bool {
     };
     let name = server.rsplit_once('@').map_or(server, |(name, _)| name);
     name.split_once('/').is_some_and(|(other, other_host)| {
-        same_name(other, service) && !same_name(other_host, &host.to_ascii_lowercase())
+        !other_host.contains(['/', ':'])
+            && same_name(other, service)
+            && !same_name(other_host, &host.to_ascii_lowercase())
     })
 }
 
@@ -847,6 +852,8 @@ pub(crate) fn encryption_type_name(etype: i32) -> String {
         1 => "des-cbc-crc",
         2 => "des-cbc-md4",
         3 => "des-cbc-md5",
+        5 => "des3-cbc-md5",
+        7 => "des3-cbc-sha1",
         16 => "des3-cbc-sha1-kd",
         17 => "aes128-cts-hmac-sha1-96",
         18 => "aes256-cts-hmac-sha1-96",
@@ -1568,6 +1575,23 @@ mod tests {
             ported.missing_ticket_finding().and_then(|text| text.id),
             Some("diagnose.finding.kerberos_no_tgt")
         );
+        // A host-based SPN is asked for without a port, on the host name or
+        // its canonical one: a valid ticket for the service with a port, or
+        // with another component, is not one the login could have used.
+        for server in [
+            "MSSQLSvc/sql:1433@EXAMPLE.LOCAL",
+            "MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL",
+            "MSSQLSvc/sql.example.local/extra@EXAMPLE.LOCAL",
+        ] {
+            let mut read = cache(false);
+            read.read_tickets(&[listed(server, 200, false, 18)], Some("MSSQLSvc@sql"));
+            assert!(!read.valid_ticket_for_another_host, "{server}: {read:#?}");
+            assert_eq!(
+                read.missing_ticket_finding().and_then(|text| text.id),
+                Some("diagnose.finding.kerberos_no_tgt"),
+                "{server}"
+            );
+        }
 
         let mut primary = cache(false);
         primary.read_tickets(&[tgt], None);
@@ -1755,6 +1779,18 @@ mod tests {
         let rc4 = with(23).unwrap();
         assert!(rc4.contains("encrypted with rc4-hmac"), "{rc4:?}");
         assert!(with(3).is_some());
+        // RFC 8429's triple DES types, with and without a key derivation.
+        for (etype, name) in [
+            (5, "des3-cbc-md5"),
+            (7, "des3-cbc-sha1"),
+            (16, "des3-cbc-sha1-kd"),
+        ] {
+            let found = with(etype).unwrap();
+            assert!(
+                found.contains(&format!("encrypted with {name},")),
+                "{found:?}"
+            );
+        }
         assert_eq!(with(18), None);
         assert_eq!(with(17), None);
     }

@@ -24424,19 +24424,31 @@ pub(crate) mod tests {
                     .collect();
                 assert_eq!(shown, [&field], "{attempt:#?}");
             }
-            let current = |records: &[ErrorRecord]| -> Vec<(&'static str, Option<String>)> {
+            // The read is recorded once, as current: the JSON keeps every
+            // error, a superseded one too, and holds no other copy of it.
+            let kerberos = |records: &[ErrorRecord]| -> Vec<(bool, Option<String>)> {
                 records
                     .iter()
-                    .filter(|r| r.source == "kerberos" && !r.superseded)
-                    .map(|r| (r.source, r.code.clone()))
+                    .filter(|r| r.source == "kerberos")
+                    .map(|r| (r.superseded, r.code.clone()))
                     .collect()
             };
+            let expected_records = kerberos(&expected.records(CheckId::ConnectionAttempt));
             assert_eq!(
-                current(&report.errors),
-                current(&expected.records(CheckId::ConnectionAttempt)),
+                kerberos(&report.errors),
+                expected_records,
                 "{:#?}",
                 report.errors
             );
+            let json: serde_json::Value =
+                serde_json::from_str(&report::json(&report).unwrap()).unwrap();
+            let in_json = json["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["source"] == "kerberos")
+                .count();
+            assert_eq!(in_json, expected_records.len(), "{json:#}");
             assert!(
                 attempt
                     .field("spn")

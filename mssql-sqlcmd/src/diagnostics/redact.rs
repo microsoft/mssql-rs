@@ -74,7 +74,8 @@ pub struct Redactor {
     /// (category, case-folded value) to label.
     labels: HashMap<(Category, String), String>,
     counts: HashMap<Category, usize>,
-    /// Every value seen, with its label, for redacting free text.
+    /// Every value seen that free text can name, with its label, for
+    /// redacting free text.
     known: Vec<(String, String)>,
 }
 
@@ -121,7 +122,13 @@ impl Redactor {
         *count += 1;
         let label = format!("{prefix}-{count}");
         self.labels.insert(key, label.clone());
-        self.known.push((value.to_string(), label.clone()));
+        // A name with no letter or digit (`-S .`) names nothing in free text
+        // and would match every `.`; its structured fields still get their
+        // label. A path is one whatever its characters (`/---`), and the
+        // Kerberos library's words quote it as it is.
+        if category == Category::Path || value.chars().any(char::is_alphanumeric) {
+            self.known.push((value.to_string(), label.clone()));
+        }
         label
     }
 
@@ -134,14 +141,7 @@ impl Redactor {
         if self.reveal {
             return text.to_string();
         }
-        // A value with no letter or digit (`-S .`) names nothing in free
-        // text and would match every `.`; its structured fields still get
-        // their label.
-        let mut known: Vec<&(String, String)> = self
-            .known
-            .iter()
-            .filter(|(value, _)| value.chars().any(char::is_alphanumeric))
-            .collect();
+        let mut known: Vec<&(String, String)> = self.known.iter().collect();
         known.sort_by_key(|(value, _)| std::cmp::Reverse(fold(value).chars().count()));
         let mut out = String::with_capacity(text.len());
         let mut at = 0;
@@ -347,6 +347,18 @@ mod tests {
         assert_eq!(
             r.text("Login failed (error 18456). dba refused . (os error 10061)."),
             "Login failed (error 18456). user-1 refused . (os error 10061)."
+        );
+    }
+
+    /// A path with no letter or digit is still replaced wherever a message
+    /// quotes it, as the Kerberos library's words quote a cache's file.
+    #[test]
+    fn a_path_without_letters_or_digits_is_matched_in_text() {
+        let mut r = Redactor::new(false);
+        assert_eq!(r.name(Category::Path, "/---"), "path-1");
+        assert_eq!(
+            r.text("Credentials cache permissions incorrect (filename: /---)"),
+            "Credentials cache permissions incorrect (filename: path-1)"
         );
     }
 }

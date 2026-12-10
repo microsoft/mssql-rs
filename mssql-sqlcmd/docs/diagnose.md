@@ -520,7 +520,8 @@ security package failed at the login without a code that explains it, and the
 cache held no valid ticket-granting ticket and no valid service ticket for the
 SPN, the login had no Kerberos credentials to present: a confirmed finding. It
 is not drawn when the login may have used other credentials: a valid ticket for
-a host-based SPN's service on another host name, which the Kerberos library can
+a host-based SPN's service on another host name (`service/host`, without a
+port or another component), which the Kerberos library can
 canonicalize the SPN's host name to, a valid service ticket when the SPN the
 login requested is not known, a valid ticket-granting ticket for another
 realm, which a login to a server in that realm can use (a limitation says
