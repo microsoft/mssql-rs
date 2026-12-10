@@ -256,14 +256,15 @@ pub struct SmpConnectionDetails {
     /// end its message but is shorter than the packet size (MS-TDS 2.2.3.1.3),
     /// once per message; a packet whose Status sets IGNORE without EOM, sets
     /// both reset bits, or sets a reset bit outside the first packet of a batch,
-    /// RPC or transaction manager request (MS-TDS 2.2.3.1.2); a batch, RPC or
-    /// transaction manager request whose ALL_HEADERS breaks MS-TDS 2.2.5.3 to
-    /// 2.2.5.3.3, a batch whose SQLText has an odd byte count (MS-TDS 2.2.6.7),
-    /// and a transaction manager request whose RequestType is missing or
-    /// undefined (MS-TDS 2.2.6.9), where a request with a Trace Activity header
-    /// below TDS 7.4 is also rejected with an error, as MS-TDS 2.2.5.3.3
-    /// requires; a SYN whose SEQNUM is not 0 (MC-SMP 2.2.2, 3.2.4.1); and a FIN
-    /// whose SEQNUM is not the last DATA's (MC-SMP 2.2.1, 3.1.5.1.3).
+    /// RPC or transaction manager request (MS-TDS 2.2.3.1.2); an ATTENTION that
+    /// carries data (MS-TDS 2.2.3.1.1); a batch, RPC or transaction manager
+    /// request whose ALL_HEADERS breaks MS-TDS 2.2.5.3 to 2.2.5.3.3, a batch
+    /// whose SQLText has an odd byte count (MS-TDS 2.2.6.7), and a transaction
+    /// manager request whose RequestType is missing or undefined (MS-TDS
+    /// 2.2.6.9), where a request with a Trace Activity header below TDS 7.4 is
+    /// also rejected with an error, as MS-TDS 2.2.5.3.3 requires; a SYN whose
+    /// SEQNUM is not 0 (MC-SMP 2.2.2, 3.2.4.1); and a FIN whose SEQNUM is not
+    /// the last DATA's (MC-SMP 2.2.1, 3.1.5.1.3).
     pub protocol_violations: Vec<String>,
     /// `(SID, call)` of each RPC request calling a procedure by `ProcID`, in
     /// arrival order (MS-TDS 2.2.6.6), such as `sp_prepexec`, `sp_execute` or
@@ -1233,6 +1234,16 @@ async fn process_session_tds_packets(
 
         match header.packet_type {
             PacketType::Attention => {
+                // An attention signal carries no data (MS-TDS 2.2.3.1.1). SQL
+                // Server's reaction to one that does is unverified, so the mock
+                // records it and acknowledges the attention as before.
+                if !packet_body.is_empty() {
+                    details.protocol_violations.push(format!(
+                        "Attention packet on SID {sid} carries {} bytes of data, where an \
+                         attention signal has none (MS-TDS 2.2.3.1.1)",
+                        packet_body.len()
+                    ));
+                }
                 session.abort_in_flight();
                 let delay = query_registry
                     .lock()
@@ -3738,6 +3749,71 @@ mod tests {
             );
             let expected = (
                 tokens.iter().map(ToString::to_string).collect(),
+                violations,
+                true,
+            );
+            if observed != expected {
+                failures.push(format!(
+                    "{case}\n  expected {expected:?}\n  observed {observed:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// An attention signal carries no data (MS-TDS 2.2.3.1.1). SQL Server's
+    /// reaction to one that does is unverified, so the mock records it and
+    /// acknowledges the attention as before.
+    #[tokio::test]
+    async fn an_attention_signal_carries_no_data() {
+        // DONE (0xFD) with Status DONE_ATTN, 0x0020 (MS-TDS 2.2.7.6).
+        const DONE_ATTN: [u8; 3] = [0xFD, 0x20, 0x00];
+        let data = |bytes: usize| {
+            format!(
+                "Attention packet on SID 0 carries {bytes} bytes of data, where an attention \
+                 signal has none (MS-TDS 2.2.3.1.1)"
+            )
+        };
+        // Only a batch, RPC or transaction manager request carries a reset bit
+        // (MS-TDS 2.2.3.1.2): a breach in the same packet the data must not mask.
+        let reset_bit = "Attention packet on SID 0 sets a reset bit, which only a batch, RPC or \
+                         transaction manager request carries (MS-TDS 2.2.3.1.2)";
+        let cases = [
+            ("no data", 0x01, vec![], vec![]),
+            ("1 byte", 0x01, vec![0], vec![data(1)]),
+            ("8 bytes", 0x01, vec![0; 8], vec![data(8)]),
+            (
+                "8 bytes and a reset bit",
+                0x09,
+                vec![0; 8],
+                vec![reset_bit.to_string(), data(8)],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (case, status, body, violations) in cases {
+            let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+            let mut wndw = 4;
+            write_frame(&mut client_io, SmpHeader::syn(0, wndw), &[]).await;
+            let packet = tds_packet(PacketType::Attention as u8, status, &body);
+            let hdr = SmpHeader::data(0, packet.len(), 1, wndw);
+            write_frame(&mut client_io, hdr, &packet).await;
+            let mut wire = Vec::new();
+            read_messages(&mut client_io, 1, &mut wndw, &mut wire, 1).await;
+            drop(client_io);
+            let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("the mock ends with its connection")
+                .unwrap();
+            let payload = message_payload(&wire);
+            let observed = (
+                payload.get(..3).map(<[u8]>::to_vec),
+                token_names(&payload),
+                details.protocol_violations,
+                result.is_ok(),
+            );
+            let expected = (
+                Some(DONE_ATTN.to_vec()),
+                vec!["DONE".to_string()],
                 violations,
                 true,
             );

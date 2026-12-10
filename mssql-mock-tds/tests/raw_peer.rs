@@ -922,6 +922,21 @@ async fn raw_peer_frames_follow_every_mc_smp_receive_rule() {
             vec![(DATA, 0, 1, 5, 21)],
             Recorded("SqlBatch packet on SID 0 sets IGNORE without EOM (MS-TDS 2.2.3.1.2)"),
         ),
+        // The attention's acknowledgment: a 13-byte DONE with DONE_ATTN
+        // (MS-TDS 2.2.7.6) in an 8-byte packet header.
+        (
+            "MS-TDS 2.2.3.1.1: an attention signal carries no data",
+            plain(),
+            then(
+                &open,
+                &[frame(DATA, 0, 1, 4, &request_packet(0x06, 0x01, &[0; 4]))],
+            ),
+            vec![(DATA, 0, 1, 5, 21)],
+            Recorded(
+                "Attention packet on SID 0 carries 4 bytes of data, where an attention signal \
+                 has none (MS-TDS 2.2.3.1.1)",
+            ),
+        ),
         // Answers: BATCH_A's 47 bytes, a parse error's 150 (MS-TDS 2.2.7.10,
         // 2.2.7.6), and a transaction manager request's 13-byte DONE in an
         // 8-byte packet header.
