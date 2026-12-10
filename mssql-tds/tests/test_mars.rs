@@ -308,7 +308,7 @@ async fn mock_mars_primary_client_backward_compat_and_cache() {
 /// checked: by the idle wait, a recycle, or a reset.
 #[tokio::test]
 async fn mock_mars_primary_releases_its_session_where_the_response_ends() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     let values: Vec<i32> = (0..100_000).collect();
     {
@@ -415,6 +415,11 @@ async fn mock_mars_primary_releases_its_session_where_the_response_ends() {
         }
         assert_released(&client, check);
     }
+    // Each command ran on the session the login opened: given back, it was
+    // reused, not closed and opened again.
+    let smp = first_smp_details(&store).await;
+    assert_eq!(smp.opened_sids, vec![0], "{smp:?}");
+    assert!(smp.fin_sids.is_empty(), "{smp:?}");
 
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
@@ -2074,6 +2079,10 @@ async fn mock_mars_primary_command_dropped_before_its_response_settles_its_sessi
                 .unwrap();
             assert_eq!(expect_int(&next.next_row().await.unwrap().unwrap()), 9);
             next.close_query().await.unwrap();
+            // Each settled session was cached and reused, not closed and opened again.
+            let smp = first_smp_details(&store).await;
+            assert_eq!(smp.opened_sids, vec![0], "{smp:?}");
+            assert!(smp.fin_sids.is_empty(), "{smp:?}");
         }
         let _ = client.close_connection().await;
     }
