@@ -32,6 +32,13 @@ RESULTS_DIR="$REPO_ROOT/results"
 BASELINE_FILE="$REPO_ROOT/mssql-tds-bench/perf-lab/baseline-commit.txt"
 mkdir -p "$RESULTS_DIR"
 
+# The kernel the run measured on, in the log and with the results.
+record_host_kernel() {
+    uname -a > "$1/host.txt"
+    echo ">>> Host kernel: $(cat "$1/host.txt")"
+}
+record_host_kernel "$RESULTS_DIR"
+
 # CPU telemetry: bracketed average-frequency/temperature samples written around
 # each measured pass so we can validate whether CPU frequency or thermals differ
 # between the candidate and baseline passes (the Linux control for the Windows

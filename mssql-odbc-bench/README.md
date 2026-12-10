@@ -631,8 +631,9 @@ versions in `results/odbc-context.txt`.
 Both runners capture a SQL Server configuration snapshot with sqlcmd (the shared
 `mssql-tds-bench/perf-lab/sql-config-dump.sql`) to `results/sql-config.txt`, and
 bracket the initial pass and every confirmation round with CPU
-frequency/utilization samples in `results/cpu-telemetry.csv`. Both honor
-`PERF_CLIENT_CPUS`/`BENCH_CPUS` for client CPU pinning.
+frequency/utilization samples in `results/cpu-telemetry.csv`. Both record the
+host's kernel in `results/odbc-context.txt`: `uname -a` on Linux, `ver`'s build
+on Windows. Both honor `PERF_CLIENT_CPUS`/`BENCH_CPUS` for client CPU pinning.
 
 Large-buffer allocation is tuned per platform because each retrieval allocates
 bound rowset buffers for up to 600 columns by 1000 rows. Linux raises

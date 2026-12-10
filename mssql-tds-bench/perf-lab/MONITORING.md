@@ -21,7 +21,9 @@ of workloads that need four new pairs, not just first-pass sampling time.
 `run-benchmarks.sh` / `.ps1` echo the generated `summary.md` into the "Run tests
 on perf VM" step log, fenced by `===== summary.md =====` markers, so triage needs
 no artifact download. The same file is also published in the `perf-results`
-artifact and rendered on the run's Summary tab.
+artifact and rendered on the run's Summary tab. The host's kernel, `uname -a` on
+Linux and `ver`'s build on Windows, is in `host.txt` and in the step log as
+`>>> Host kernel:`.
 
 `summary.md` concerns the pinned **OFF** gate only. For the independent
 same-candidate gate, inspect `mars-results.json` and the raw `mars-criterion`

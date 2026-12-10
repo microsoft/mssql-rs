@@ -848,6 +848,8 @@ try {
     $RustcVersion = (Invoke-Native { rustc -Vv } | Out-String).TrimEnd()
     $CargoVersion = (Invoke-Native { cargo -V } | Out-String).TrimEnd()
     $CMakeVersion = (Invoke-Native { & $CMake --version } | Out-String).TrimEnd()
+    # The kernel, as Linux records `uname -a`: Windows' build, update revision included.
+    $WindowsVersion = (Invoke-Native { cmd /c ver } | Out-String).Trim()
     $context = @(
         "candidate_commit=$CandidateCommit",
         "baseline_commit=$BaselineCommit",
@@ -871,6 +873,7 @@ try {
         "numpy_version=$script:NumpyVersion",
         "scipy_version=$script:ScipyVersion",
         "timestamp_utc=$([DateTime]::UtcNow.ToString('o'))",
+        $WindowsVersion,
         $RustcVersion,
         $CargoVersion,
         $CMakeVersion

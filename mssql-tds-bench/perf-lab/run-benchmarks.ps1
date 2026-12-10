@@ -186,6 +186,17 @@ $ResultsDir = Join-Path $RepoRoot 'results'
 $BaselineFile = Join-Path $RepoRoot 'mssql-tds-bench/perf-lab/baseline-commit.txt'
 New-Item -ItemType Directory -Force -Path $ResultsDir | Out-Null
 
+# The kernel the run measured on, in the log and with the results: Windows'
+# build, update revision included.
+function Write-HostKernel {
+    param([Parameter(Mandatory)][string]$ResultsDir)
+    $kernel = (cmd /c ver | Out-String).Trim()
+    [System.IO.File]::WriteAllText(
+        (Join-Path $ResultsDir 'host.txt'), "$kernel`n", (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host ">>> Host kernel: $kernel"
+}
+Write-HostKernel $ResultsDir
+
 # CPU telemetry file: bracketed effective-frequency/busy/temp samples written
 # around each measured pass (see Write-CpuSample) so we can validate whether CPU
 # frequency or contention differs between the candidate and baseline passes.

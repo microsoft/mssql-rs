@@ -270,6 +270,49 @@ if ($bins['probe'] -ne 'probe') { throw 'the bench binary was not parsed' }
     ]
 
 
+def test_linux_tds_lab_keeps_its_hosts_kernel_with_the_results(run_script, tmp_path):
+    runner = _ROOT / "mssql-tds-bench/perf-lab/run-benchmarks.sh"
+    lines = [line.strip() for line in runner.read_text(encoding="utf-8").splitlines()]
+    assert lines.count('record_host_kernel "$RESULTS_DIR"') == 1
+    result, _ = run_script(_shell_functions("record_host_kernel", runner=runner)
+                           + "mkdir results\nrecord_host_kernel results\nuname -a > kernel.txt\n")
+    assert result.returncode == 0, result.stdout + result.stderr
+    kernel = (tmp_path / "kernel.txt").read_text(encoding="utf-8").strip()
+    assert kernel
+    assert (tmp_path / "results" / "host.txt").read_text(encoding="utf-8") == f"{kernel}\n"
+    assert result.stdout == f">>> Host kernel: {kernel}\n"
+
+
+def test_windows_tds_lab_keeps_its_hosts_build_with_the_results(tmp_path):
+    runner = _ROOT / "mssql-tds-bench/perf-lab/run-benchmarks.ps1"
+    lines = [line.strip() for line in runner.read_text(encoding="utf-8").splitlines()]
+    assert lines.count("Write-HostKernel $ResultsDir") == 1
+    if os.name != "nt":
+        pytest.skip("Requires the Windows build that `ver` reports")
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    assert shell, "The Windows lab runner requires PowerShell"
+    results = tmp_path / "results"
+    results.mkdir()
+    env = {**os.environ, "RUNNER": str(runner), "RESULTS": str(results)}
+    # Load just the record: the full lab script swaps source trees and needs SQL Server.
+    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", r"""
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:RUNNER, [ref]$null, [ref]$null)
+$fn = $ast.Find({ param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-HostKernel'
+}, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+Write-HostKernel $env:RESULTS
+"""], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    record = (results / "host.txt").read_text(encoding="utf-8")
+    # The OS's own version, not `ver`'s, is the oracle for the build.
+    version = sys.getwindowsversion()
+    match = re.fullmatch(r"Microsoft Windows \[\S+ (\d+\.\d+\.\d+)\.\d+\]\n", record)
+    assert match and match.group(1) == f"{version.major}.{version.minor}.{version.build}", record
+    assert result.stdout.splitlines() == [f">>> Host kernel: {record.strip()}"]
+
+
 def test_scheduled_mars_targets_match_both_fuzz_manifests_and_have_seeds():
     stages = yaml.safe_load((_ROOT / ".pipeline/templates/validation-stages.yml").read_text(encoding="utf-8"))
     fuzz = next(stage for stage in stages["stages"] if stage["displayName"] == "Fuzz Testing Stage")
@@ -437,8 +480,8 @@ _RECORDER = (
 )
 
 
-def _shell_functions(*names):
-    text = (_ODBC_LAB / "run-benchmarks.sh").read_text(encoding="utf-8")
+def _shell_functions(*names, runner=_ODBC_LAB / "run-benchmarks.sh"):
+    text = runner.read_text(encoding="utf-8")
     return "".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, re.M | re.S).group(0) for name in names)
 
 
@@ -596,6 +639,19 @@ def test_odbc_lab_records_the_pinned_toolchain_both_drivers_built_with(runner, r
     assert [re.fullmatch(build, line) and re.fullmatch(build, line).group(1) for line in builds] == [
         "candidate", "baseline"]
     assert [line for line in lines if "driver_toolchain=" in line] == [record]
+
+
+@pytest.mark.parametrize("runner, record", [
+    ("run-benchmarks.sh", "uname -a"),
+    ("run-benchmarks.ps1", "$WindowsVersion,"),
+])
+def test_odbc_lab_context_records_its_hosts_kernel(runner, record):
+    text = (_ODBC_LAB / runner).read_text(encoding="utf-8")
+    start = text.index("candidate_commit=")
+    context = text[start:text.index("odbc-context.txt", start)]
+    assert [line.strip() for line in context.splitlines()].count(record) == 1
+    if runner.endswith(".ps1"):
+        assert "$WindowsVersion = (Invoke-Native { cmd /c ver } | Out-String).Trim()" in text
 
 
 def test_linux_odbc_lab_passes_leg_arguments_and_reads_knobs_in_base_10(run_script):

@@ -835,10 +835,8 @@ fn run_modes(
         let version = client
             .server_version()
             .ok_or("server did not report a version")?;
-        format!(
-            "{}.{}.{}.{}",
-            version.major, version.minor, version.build, version.revision
-        )
+        // LOGINACK's ProgVersion carries no revision (MS-TDS 2.2.7.14).
+        format!("{}.{}.{}", version.major, version.minor, version.build)
     };
     let bins = binaries(&[suites.as_slice(), &[OVERLAP]].concat())?;
     let driver = DriverVersion::from_cargo_version();
