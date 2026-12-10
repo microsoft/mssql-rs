@@ -101,13 +101,15 @@ tokens, at most 8 KiB in all. Any other answer retires the connection, an `ERROR
 `SESSIONSTATE` token among it included: nothing then shows the withdrawal left the session as it
 was.
 
-**Authoritative source.** Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`): a
-16 MiB batch dropped while it was sent, and a bulk copy dropped while its source stalled after 20,000
-rows, whose answer was captured in a driver trace.
+**Authoritative source.** Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`):
+`test_mars_live::live_mars_request_dropped_mid_send_is_withdrawn` (a 16 MiB batch dropped while it
+was sent) and `live_mars_bulk_copy_dropped_before_or_during_its_data_is_settled` (a bulk copy
+dropped while its source stalled after 20,000 rows), whose answer was captured in a driver trace.
 
 **Pinned by.** `mssql-tds/src/connection/transport/network_transport.rs` (`answers_withdrawal`,
 `drain_unparsed`) + `a_smp_session_holding_part_of_a_message_is_withdrawn` (the captured answer,
-split across packets), `an_oversized_withdrawal_answer_is_refused`.
+split across packets), `an_oversized_withdrawal_answer_is_refused`; `mssql-tds/tests/test_mars_live.rs`
++ the two tests above.
 
 ## MS-TDS 2.2.1.7 / 3.2.5.9 — The reset acknowledgment of a cancelled carrier
 
@@ -514,7 +516,10 @@ and an ACK every 2, and never grows. With it, a 4 MiB read through a MARS reques
 `mssql-tds/src/connection/mars.rs` + `recv_window_targets_bytes_only_on_verified_servers`,
 `grown_sessions_are_closed_instead_of_cached`; `mssql-tds/tests/test_mars.rs` +
 `mock_mars_sessions_advertise_the_window_their_server_version_earns` (major versions 10–19, on the
-first connection and the one session recovery opens).
+first connection and the one session recovery opens);
+live `mssql-tds/tests/test_mars_live.rs` on each version, including
+`live_mars_large_reads_grow_per_request_and_keep_growth_per_lease` and
+`live_mars_interleaved_large_reads_share_window_growth`.
 
 ## MC-SMP 3.1.4.4 — `FIN` on a session whose request is still running
 
