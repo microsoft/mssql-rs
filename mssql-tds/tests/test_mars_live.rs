@@ -33,6 +33,19 @@ mod mars_live_tests {
         init_tracing();
     }
 
+    /// 10,000 rows for results that outrun the receive window, read from no
+    /// catalog: a result stalled mid-scan of `sys.all_objects` holds a key lock
+    /// on the catalog, and a parallel test's temp-table cleanup (`droptemp` on
+    /// `tempdb.sys.sysschobjs`) deadlocked with it (Msg 1205).
+    macro_rules! stall_rows {
+        () => {
+            "(VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d0(n) \
+             CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d1(n) \
+             CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d2(n) \
+             CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d3(n)"
+        };
+    }
+
     async fn connect_mars(
         encryption_mode: EncryptionSetting,
     ) -> mssql_tds::core::TdsResult<TdsClient> {
@@ -126,10 +139,14 @@ mod mars_live_tests {
         // Each result, about 1 MB, is more than the 64 packets a session's window
         // starts with on SQL Server 2017+ (and the 4 of other servers), so the
         // server sends it only as the client's window updates arrive.
-        let sql1 = "SELECT TOP (1000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'A', 500) AS pad \
-                    FROM sys.all_objects a CROSS JOIN sys.all_objects b";
-        let sql2 = "SELECT TOP (1000) CAST(1000 + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS INT) AS n, REPLICATE(N'B', 500) AS pad \
-                    FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+        let sql1 = concat!(
+            "SELECT TOP (1000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'A', 500) AS pad FROM ",
+            stall_rows!()
+        );
+        let sql2 = concat!(
+            "SELECT TOP (1000) CAST(1000 + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS INT) AS n, REPLICATE(N'B', 500) AS pad FROM ",
+            stall_rows!()
+        );
         let growths_before = client.mars_window_growths().expect("MARS");
 
         assert_eq!(
@@ -200,10 +217,12 @@ mod mars_live_tests {
         let mut r_ins = client.create_request()?;
         let inserted = r_ins
             .execute(
-                "INSERT INTO #mars_txn_test VALUES (42); \
-                 SELECT TOP (5000) REPLICATE(N'I', 400) AS pad \
-                 FROM sys.all_objects a CROSS JOIN sys.all_objects b"
-                    .to_string(),
+                concat!(
+                    "INSERT INTO #mars_txn_test VALUES (42); \
+                     SELECT TOP (5000) REPLICATE(N'I', 400) AS pad FROM ",
+                    stall_rows!()
+                )
+                .to_string(),
                 (),
             )
             .await?;
@@ -226,9 +245,11 @@ mod mars_live_tests {
         let mut r_open = client.create_request()?;
         r_open
             .execute(
-                "SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'X', 400) AS pad \
-                 FROM sys.all_objects a CROSS JOIN sys.all_objects b"
-                    .to_string(),
+                concat!(
+                    "SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'X', 400) AS pad FROM ",
+                    stall_rows!()
+                )
+                .to_string(),
                 (),
             )
             .await?;
@@ -354,9 +375,11 @@ mod mars_live_tests {
         let mut r_open = client.create_request()?;
         r_open
             .execute(
-                "SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'X', 400) AS pad \
-                 FROM sys.all_objects a CROSS JOIN sys.all_objects b"
-                    .to_string(),
+                concat!(
+                    "SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'X', 400) AS pad FROM ",
+                    stall_rows!()
+                )
+                .to_string(),
                 (),
             )
             .await?;
@@ -409,9 +432,11 @@ mod mars_live_tests {
         // is genuinely still mid-batch on SQL Server when r2 starts!
         let first = r1
             .execute(
-                "USE tempdb; SELECT TOP (5000) DB_NAME() AS db, REPLICATE(N'P', 400) AS pad \
-                 FROM sys.all_objects a CROSS JOIN sys.all_objects b"
-                    .to_string(),
+                concat!(
+                    "USE tempdb; SELECT TOP (5000) DB_NAME() AS db, REPLICATE(N'P', 400) AS pad FROM ",
+                    stall_rows!()
+                )
+                .to_string(),
                 (),
             )
             .await?;
@@ -442,10 +467,12 @@ mod mars_live_tests {
         // session of its own.
         let created = r1
             .execute(
-                "CREATE TABLE #mars_shared_tmp (v INT); INSERT INTO #mars_shared_tmp VALUES (777); \
-                 SELECT TOP (5000) REPLICATE(N'T', 400) AS pad \
-                 FROM sys.all_objects a CROSS JOIN sys.all_objects b"
-                    .to_string(),
+                concat!(
+                    "CREATE TABLE #mars_shared_tmp (v INT); INSERT INTO #mars_shared_tmp VALUES (777); \
+                     SELECT TOP (5000) REPLICATE(N'T', 400) AS pad FROM ",
+                    stall_rows!()
+                )
+                .to_string(),
                 (),
             )
             .await?;
@@ -531,8 +558,11 @@ mod mars_live_tests {
             let result = request
                 .execute(
                     format!(
-                        "USE {database}; SELECT TOP (5000) DB_NAME() AS db, REPLICATE(N'P', 400) AS pad \
-                         FROM sys.all_objects a CROSS JOIN sys.all_objects b"
+                        concat!(
+                            "USE {database}; SELECT TOP (5000) DB_NAME() AS db, REPLICATE(N'P', 400) AS pad FROM ",
+                            stall_rows!()
+                        ),
+                        database = database
                     ),
                     (),
                 )
@@ -570,8 +600,10 @@ mod mars_live_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         const DATABASE: &str = "mars_resync_collation";
         // Stalls mid-result on SMP flow control until it is read.
-        const STALLED: &str = "SELECT TOP (5000) REPLICATE(N'P', 400) AS pad \
-                               FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+        const STALLED: &str = concat!(
+            "SELECT TOP (5000) REPLICATE(N'P', 400) AS pad FROM ",
+            stall_rows!()
+        );
         /// The collation a plain connection's `USE` reports in `ENVCHANGE`.
         async fn collation_of(
             client: &mut TdsClient,
@@ -643,8 +675,10 @@ mod mars_live_tests {
     async fn live_mars_environment_follows_the_request_that_ends_last()
     -> Result<(), Box<dyn std::error::Error>> {
         // Stalls mid-result on SMP flow control until it is read.
-        const STALLED: &str = "SELECT TOP (5000) REPLICATE(N'P', 400) AS pad \
-                               FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+        const STALLED: &str = concat!(
+            "SELECT TOP (5000) REPLICATE(N'P', 400) AS pad FROM ",
+            stall_rows!()
+        );
         async fn environment_after(
             client: &mut TdsClient,
         ) -> Result<(String, String), Box<dyn std::error::Error>> {
@@ -833,18 +867,22 @@ mod mars_live_tests {
         // is still running r_slow's batch and sending r_sibling's rows.
         r_slow
             .execute(
-                "SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'Z', 400) AS pad \
-                 FROM sys.all_objects a CROSS JOIN sys.all_objects b; \
-                 INSERT INTO #after_cancel VALUES (1)"
-                    .to_string(),
+                concat!(
+                    "SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'Z', 400) AS pad FROM ",
+                    stall_rows!(),
+                    "; INSERT INTO #after_cancel VALUES (1)"
+                )
+                .to_string(),
                 (),
             )
             .await?;
         r_sibling
             .execute(
-                "SELECT TOP (2000) CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS INT) AS n, REPLICATE(N'Y', 400) AS pad \
-                 FROM sys.all_objects a CROSS JOIN sys.all_objects b"
-                    .to_string(),
+                concat!(
+                    "SELECT TOP (2000) CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS INT) AS n, REPLICATE(N'Y', 400) AS pad FROM ",
+                    stall_rows!()
+                )
+                .to_string(),
                 (),
             )
             .await?;
@@ -1039,8 +1077,10 @@ mod mars_live_tests {
     }
 
     /// 2048 rows of 8000 bytes (16 MiB) from a row source every supported version has.
-    const LARGE_READ: &str = "SELECT TOP (2048) CAST(REPLICATE('x', 8000) AS VARBINARY(8000)) AS v \
-                              FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+    const LARGE_READ: &str = concat!(
+        "SELECT TOP (2048) CAST(REPLICATE('x', 8000) AS VARBINARY(8000)) AS v FROM ",
+        stall_rows!()
+    );
     const LARGE_ROWS: usize = 2048;
 
     fn check_large_row(row: &[ColumnValues]) {
