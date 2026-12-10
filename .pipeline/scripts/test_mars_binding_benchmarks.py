@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -89,3 +91,34 @@ class MockSmokeEvidenceTests(unittest.TestCase):
         self.assertEqual(summary["status"], "smoke passed")
         self.assertEqual(summary["bindings"]["python"]["mock_negotiated_and_distinct_sids"],
                          {"off": [[False, 0]], "on": [[True, 1]], "overlap": [[True, 2]]})
+
+    def test_legs_run_one_at_a_time(self):
+        # The workloads' catalog row sources deadlock beside another session's DDL.
+        server = SimpleNamespace(connections=[])
+        server.get_connections = lambda: list(server.connections)
+        running, legs = threading.Lock(), []
+        opened = {"off": (False, []), "on": (True, [0]), "overlap": (True, [0, 1])}
+
+        def measure(binding, mode, directory, smoke, rust):
+            if not running.acquire(blocking=False):
+                raise AssertionError(f"{binding}/{mode} started while another leg ran")
+            try:
+                time.sleep(0.01)
+                negotiated, sids = opened[mode]
+                server.connections.append(SimpleNamespace(
+                    addr=f"127.0.0.1:{50000 + len(server.connections)}",
+                    mars_negotiated=negotiated, opened_sids=sids))
+                legs.append((binding, mode))
+                return dict.fromkeys(runner.WORKLOADS[binding][mode == "overlap"])
+            finally:
+                running.release()
+
+        env = {"DB_HOST": "127.0.0.1", "DB_PORT": "1433", "DB_INTEGRATED_SECURITY": "false"}
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(runner, "measure", measure), \
+                mock.patch.object(runner, "rust_binary", lambda: "row_streaming"), \
+                mock.patch.dict(os.environ, env):
+            os.environ.pop("DB_NAMED_PIPE", None)
+            runner.run(SimpleNamespace(out=Path(temp) / "out", smoke=True, fixture="mock"),
+                       list(runner.WORKLOADS), server)
+        self.assertEqual(legs, [(binding, mode) for binding in runner.WORKLOADS
+                                for mode in ("off", "on", "overlap")])

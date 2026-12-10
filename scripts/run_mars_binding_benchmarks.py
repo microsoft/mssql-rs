@@ -223,6 +223,9 @@ def run(args, bindings, server):
     if args.fixture == "sql-server":
         report["server_version"] = sql_version()
     rust = rust_binary() if "rust" in bindings else None
+    # Legs run one at a time: the Python and JS workloads read master's catalog
+    # (sys.all_objects, sys.columns) as a row source, which another session's DDL could
+    # deadlock (Msg 1205). Keeping that row source keeps earlier baselines comparable.
     for binding in bindings:
         # Per leg, so sessions an ON leg opened one after another cannot stand in for the overlap.
         contacts = {"off": [], "on": [], "overlap": []}

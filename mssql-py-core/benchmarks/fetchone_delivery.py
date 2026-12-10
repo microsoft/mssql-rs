@@ -86,6 +86,8 @@ async def measure(rows, samples, warmups, batch_size, mars):
 
 async def measure_overlap(connection, rows, samples, warmups, batch_size):
     cursors = [connection.cursor(), connection.cursor()]
+    # The ordinary loop's catalog row source, so baselines stay comparable; the binding
+    # runner never runs it beside another session's DDL, which could deadlock it.
     queries = [
         f"SELECT TOP ({rows}) {offset} + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n "
         "FROM sys.all_objects a CROSS JOIN sys.all_objects b ORDER BY n OPTION (MAXDOP 1)"
