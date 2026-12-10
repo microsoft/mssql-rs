@@ -407,8 +407,8 @@ impl<'a> PacketWriter<'a> {
         self.populate_header_and_send(true, true).await
     }
 
-    /// Sends the message as one packet that carries no data, as a message type
-    /// defined without any requires, such as ATTENTION (MS-TDS 2.2.3.1.1).
+    /// Sends the message as one header-only packet, for a message type that
+    /// carries no data, such as ATTENTION (MS-TDS 2.2.3.1.1).
     /// [`TdsPacketWriter::finalize`] sends nothing for a message without data.
     pub(crate) async fn finalize_without_data(&mut self) -> TdsResult<()> {
         debug_assert!(self.is_first_packet && self.position() == 0);
