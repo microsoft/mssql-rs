@@ -6773,6 +6773,38 @@ async fn mock_mars_response_ending_in_an_empty_packet_keeps_its_outputs() {
     let _ = server_handle.await;
 }
 
+/// Fails on any rule the mock recorded the client breaking on the test's
+/// connections (`SmpConnectionDetails::protocol_violations`), once each has
+/// ended: a breach that closes a connection is recorded as it ends.
+async fn assert_no_protocol_violations(
+    store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        {
+            let store = store.lock().await;
+            let ids: Vec<u64> = store.all().keys().copied().collect();
+            if ids.iter().all(|&id| store.is_transport_closed(id)) {
+                for id in ids {
+                    if let Some(smp) = store.smp_details(id) {
+                        assert!(
+                            smp.protocol_violations.is_empty(),
+                            "connection {id}: {:?}",
+                            smp.protocol_violations
+                        );
+                    }
+                }
+                return;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a connection is still open"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// Over each way a response can end: EOM with its final DONE, a payload-free
 /// EOM packet right after it, or one the server holds back. No transaction
 /// request reaches the server while another session's response is unfinished.
@@ -6849,12 +6881,13 @@ async fn mock_mars_shared_transaction_begin_commit_rollback() {
         client.close_connection().await.unwrap();
         let _ = shutdown_tx.send(());
         let _ = server_handle.await;
+        assert_no_protocol_violations(&store).await;
     }
 }
 
 #[tokio::test]
 async fn mock_mars_non_mars_client_rejects_create_request() {
-    let (addr, _reg, _store, shutdown_tx, server_handle) =
+    let (addr, _reg, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     let mut ctx = mars_context(addr);
     ctx.mars_enabled = false;
@@ -6866,6 +6899,7 @@ async fn mock_mars_non_mars_client_rejects_create_request() {
 
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 #[tokio::test]
@@ -6908,6 +6942,7 @@ async fn mock_mars_server_fin_after_response_opens_fresh_sid() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 
     let smp = first_smp_details(&store).await;
     assert_eq!(
@@ -6927,7 +6962,7 @@ async fn mock_mars_server_fin_follows_a_held_final_packet() {
         empty_eom_delay: Some(Duration::from_millis(200)),
         ..Default::default()
     };
-    let (addr, registry, _store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+    let (addr, registry, store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
     registry
         .lock()
         .await
@@ -6956,6 +6991,7 @@ async fn mock_mars_server_fin_follows_a_held_final_packet() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// Polls `ready` until it holds; fails after 5 s.
@@ -6975,6 +7011,7 @@ async fn transaction_beside_a_session_the_server_closes(
 ) -> (
     TdsClient,
     TdsRequest,
+    std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
     oneshot::Sender<()>,
     tokio::task::JoinHandle<std::io::Result<()>>,
 ) {
@@ -6982,7 +7019,7 @@ async fn transaction_beside_a_session_the_server_closes(
         empty_eom_after_response: empty_eom,
         ..Default::default()
     };
-    let (addr, registry, _store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+    let (addr, registry, store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
     {
         let mut reg = registry.lock().await;
         reg.register("SELECT 1", int_rows_response("v", &[1]));
@@ -6998,7 +7035,7 @@ async fn transaction_beside_a_session_the_server_closes(
         .unwrap();
     let mut holder = client.create_request().unwrap();
     holder.execute("SELECT 1".to_string(), ()).await.unwrap();
-    (client, holder, shutdown_tx, server_handle)
+    (client, holder, store, shutdown_tx, server_handle)
 }
 
 /// After the response ended, the server's FIN leaves nothing unread: the
@@ -7008,6 +7045,7 @@ async fn transaction_beside_a_session_the_server_closes(
 async fn assert_closed_session_settled_cleanly(
     mut client: TdsClient,
     mut holder: TdsRequest,
+    store: std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
     shutdown_tx: oneshot::Sender<()>,
     server_handle: tokio::task::JoinHandle<std::io::Result<()>>,
 ) {
@@ -7027,12 +7065,13 @@ async fn assert_closed_session_settled_cleanly(
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 #[tokio::test]
 async fn mock_mars_server_fin_after_a_request_read_its_response_closes_cleanly() {
     for (empty_eom, dropped) in [(false, false), (true, false), (false, true), (true, true)] {
-        let (client, holder, shutdown_tx, server_handle) =
+        let (client, holder, store, shutdown_tx, server_handle) =
             transaction_beside_a_session_the_server_closes(empty_eom).await;
         let mut request = client.create_request().unwrap();
         request.execute("SELECT 2".to_string(), ()).await.unwrap();
@@ -7053,7 +7092,8 @@ async fn mock_mars_server_fin_after_a_request_read_its_response_closes_cleanly()
             request.close_query().await.unwrap();
             Some(request)
         };
-        assert_closed_session_settled_cleanly(client, holder, shutdown_tx, server_handle).await;
+        assert_closed_session_settled_cleanly(client, holder, store, shutdown_tx, server_handle)
+            .await;
         drop(request);
     }
 }
@@ -7061,7 +7101,7 @@ async fn mock_mars_server_fin_after_a_request_read_its_response_closes_cleanly()
 #[tokio::test]
 async fn mock_mars_server_fin_after_a_primary_command_read_its_response_closes_cleanly() {
     for empty_eom in [false, true] {
-        let (mut client, holder, shutdown_tx, server_handle) =
+        let (mut client, holder, store, shutdown_tx, server_handle) =
             transaction_beside_a_session_the_server_closes(empty_eom).await;
         client.execute("SELECT 2".to_string(), ()).await.unwrap();
         assert_eq!(expect_int(&client.next_row().await.unwrap().unwrap()), 2);
@@ -7071,7 +7111,8 @@ async fn mock_mars_server_fin_after_a_primary_command_read_its_response_closes_c
         )
         .await;
         client.close_query().await.unwrap();
-        assert_closed_session_settled_cleanly(client, holder, shutdown_tx, server_handle).await;
+        assert_closed_session_settled_cleanly(client, holder, store, shutdown_tx, server_handle)
+            .await;
     }
 }
 
@@ -7132,6 +7173,7 @@ async fn mock_mars_per_sid_cancel_preserves_sibling_requests() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A MARS request cancelled by its command timeout or by its CancelHandle
@@ -7243,6 +7285,7 @@ async fn mock_mars_cancelled_request_waits_for_its_acknowledgement_alone() {
         drop(client);
         let _ = shutdown_tx.send(());
         let _ = server_handle.await;
+        assert_no_protocol_violations(&store).await;
     }
 }
 
@@ -7274,6 +7317,7 @@ async fn mock_mars_primary_closed_mid_response_closes_gracefully() {
     assert_eq!(smp.fin_sids, smp.opened_sids, "{smp:?}");
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A cancellation the server does not acknowledge within its bound retires the
@@ -7347,11 +7391,12 @@ async fn mock_mars_unacknowledged_cancellation_retires_the_connection_while_its_
     drop(client);
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 #[tokio::test]
 async fn mock_mars_dirty_drop_in_active_transaction_fails_closed() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     {
         let mut reg = registry.lock().await;
@@ -7382,11 +7427,12 @@ async fn mock_mars_dirty_drop_in_active_transaction_fails_closed() {
     let _ = client.close_connection().await;
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 #[tokio::test]
 async fn mock_mars_fatal_error_severity_20_retires_connection() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     {
         let mut reg = registry.lock().await;
@@ -7414,6 +7460,7 @@ async fn mock_mars_fatal_error_severity_20_retires_connection() {
     let _ = client.close_connection().await;
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 #[tokio::test]
@@ -7459,6 +7506,7 @@ async fn mock_mars_reset_connection_skip_tran_preserves_transaction() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A transaction request admitted behind a reset carrier must not hold the
@@ -7510,6 +7558,7 @@ async fn mock_mars_transaction_request_admits_before_locking_out_a_reset_carrier
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// The primary acknowledges a reset it carried as soon as the token arrives, so
@@ -7558,6 +7607,7 @@ async fn mock_mars_primary_acknowledges_its_reset_before_draining() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// Admission behind a reset carrier is part of the command, so the command's
@@ -7565,7 +7615,7 @@ async fn mock_mars_primary_acknowledges_its_reset_before_draining() {
 #[tokio::test]
 async fn mock_mars_admission_behind_a_reset_honours_the_command_timeout() {
     let carrier_delay = Duration::from_secs(3);
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     {
         let mut reg = registry.lock().await;
@@ -7608,6 +7658,7 @@ async fn mock_mars_admission_behind_a_reset_honours_the_command_timeout() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A server error on a transaction request that carried an acknowledged reset
@@ -7651,6 +7702,7 @@ async fn mock_mars_failed_transaction_request_settles_its_reset_and_session() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A transaction request runs on a session of its own that goes back to the
@@ -7659,7 +7711,7 @@ async fn mock_mars_failed_transaction_request_settles_its_reset_and_session() {
 /// on a plain connection.
 #[tokio::test]
 async fn mock_mars_primary_transaction_requests_keep_their_info_messages() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     let tm_info = |message: &str| {
         QueryResponse::new(Vec::new(), Vec::new())
@@ -7727,13 +7779,14 @@ async fn mock_mars_primary_transaction_requests_keep_their_info_messages() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A request that begins a shared transaction reports the INFO that came with
 /// the response, beside whatever its last statement left.
 #[tokio::test]
 async fn mock_mars_request_begin_transaction_keeps_its_info_messages() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     {
         let mut reg = registry.lock().await;
@@ -7776,6 +7829,7 @@ async fn mock_mars_request_begin_transaction_keeps_its_info_messages() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A COMMIT whose future is dropped after the server received it may have ended
@@ -7820,6 +7874,7 @@ async fn mock_mars_transaction_request_dropped_after_send_retires_the_connection
     let _ = client.close_connection().await;
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A transaction manager request holds the transaction barrier for its whole
@@ -7901,6 +7956,7 @@ async fn mock_mars_request_behind_a_transaction_request_keeps_its_own_bounds() {
     let _ = client.close_connection().await;
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A COMMIT dropped while it still waits for the transaction barrier has sent
@@ -7955,6 +8011,7 @@ async fn mock_mars_transaction_request_dropped_before_send_keeps_the_connection(
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// Time spent waiting for admission comes out of the command's budget, so a
@@ -8014,6 +8071,7 @@ async fn mock_mars_admission_wait_is_charged_to_the_command_timeout() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 const ENV_PROBE: &str = "SELECT DB_NAME(), @@LANGUAGE, CAST(NULL AS varchar(1))";
@@ -8085,7 +8143,7 @@ async fn overlap_database_changes(
 
 #[tokio::test]
 async fn mock_mars_uncertain_environment_is_resynced_before_the_next_request() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     let mut client = connect_client(mars_context(addr), addr)
         .await
@@ -8111,6 +8169,7 @@ async fn mock_mars_uncertain_environment_is_resynced_before_the_next_request() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// The resync is part of the command that needs it: its query ends with the
@@ -8191,6 +8250,7 @@ async fn mock_mars_environment_resync_is_bounded_by_the_command() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A resync that completes is charged to the command that needed it, once: the
@@ -8199,7 +8259,7 @@ async fn mock_mars_environment_resync_is_bounded_by_the_command() {
 #[tokio::test]
 async fn mock_mars_completed_resync_is_charged_to_the_command_once() {
     for primary in [false, true] {
-        let (addr, registry, _store, shutdown_tx, server_handle) =
+        let (addr, registry, store, shutdown_tx, server_handle) =
             start_mars_server(SmpMockConfig::default()).await;
         {
             let mut reg = registry.lock().await;
@@ -8257,6 +8317,7 @@ async fn mock_mars_completed_resync_is_charged_to_the_command_once() {
         client.close_connection().await.unwrap();
         let _ = shutdown_tx.send(());
         let _ = server_handle.await;
+        assert_no_protocol_violations(&store).await;
     }
 }
 
@@ -8304,6 +8365,7 @@ async fn mock_mars_environment_resync_discards_an_answer_made_stale_meanwhile() 
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// SQL Server copies a MARS request's whole environment back when the request
@@ -8374,6 +8436,7 @@ async fn mock_mars_change_beside_a_running_request_is_resynced_once_alone() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A batch publishes only the settings it changed: the rest of its copy of
@@ -8384,7 +8447,7 @@ async fn mock_mars_batch_publishes_only_the_settings_it_changed() {
     let set_language = "SET LANGUAGE Deutsch; SELECT 1";
     let use_tempdb = "USE tempdb; SELECT 1";
     for language_ends_first in [false, true] {
-        let (addr, registry, _store, shutdown_tx, server_handle) =
+        let (addr, registry, store, shutdown_tx, server_handle) =
             start_mars_server(SmpMockConfig::default()).await;
         {
             let mut reg = registry.lock().await;
@@ -8420,6 +8483,7 @@ async fn mock_mars_batch_publishes_only_the_settings_it_changed() {
         client.close_connection().await.unwrap();
         let _ = shutdown_tx.send(());
         let _ = server_handle.await;
+        assert_no_protocol_violations(&store).await;
     }
 }
 
@@ -8498,6 +8562,7 @@ async fn mock_mars_isolated_changes_are_final() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// Inside a transaction an uncertain environment stays uncertain instead of
@@ -8538,6 +8603,7 @@ async fn mock_mars_uncertain_environment_waits_for_the_transaction_to_end() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// Transaction manager `BEGIN` requests (`MS-TDS 2.2.6.9`) the server received.
@@ -8625,6 +8691,7 @@ async fn mock_mars_concurrent_begins_if_none_begin_one_transaction() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// `TdsRequest` handles beginning a transaction unless one is active, at the
@@ -8671,6 +8738,7 @@ async fn mock_mars_concurrent_request_begins_if_none_begin_one_transaction() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// What one login does with a [`ScriptedCredential`].
@@ -8840,6 +8908,7 @@ async fn mock_mars_recovery_follows_the_plain_reconnect_policy() {
         client.close_connection().await.unwrap();
         let _ = shutdown_tx.send(());
         let _ = server_handle.await;
+        assert_no_protocol_violations(&store).await;
     }
 }
 
@@ -8920,6 +8989,7 @@ async fn mock_mars_reset_of_a_broken_idle_connection_is_satisfied_by_recovery() 
         client.close_connection().await.unwrap();
         let _ = shutdown_tx.send(());
         let _ = server_handle.await;
+        assert_no_protocol_violations(&store).await;
     }
 }
 
@@ -8931,7 +9001,7 @@ async fn mock_mars_primary_hands_back_a_reset_it_never_sent() {
     use mssql_tds::datatypes::sqltypes::SqlType;
     use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
 
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     registry.lock().await.set_session_recovery(true);
     let mut ctx = mars_context(addr);
@@ -8970,6 +9040,7 @@ async fn mock_mars_primary_hands_back_a_reset_it_never_sent() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 #[tokio::test]
@@ -9041,6 +9112,7 @@ async fn mock_mars_reset_connection_gates_sibling_until_ack() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// The mock negotiates 4096-byte packets (README): 4088 payload bytes each.
@@ -9097,6 +9169,7 @@ async fn mock_mars_multi_packet_request_waits_for_send_window() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 #[tokio::test]
@@ -9149,6 +9222,7 @@ async fn mock_mars_request_ending_on_packet_boundary_sends_empty_eom() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// No ACKs on the first session until `release` after its first DATA frame.
@@ -9209,6 +9283,7 @@ async fn mock_mars_request_timed_out_on_stalled_window_is_withdrawn() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 #[tokio::test]
@@ -9250,6 +9325,7 @@ async fn mock_mars_withdrawn_reset_carrier_rearms_the_reset() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A request dropped partway through sending its message: the server holds part
@@ -9314,6 +9390,7 @@ async fn mock_mars_request_dropped_mid_send_is_withdrawn() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 #[tokio::test]
@@ -9368,6 +9445,7 @@ async fn mock_mars_request_blocked_before_its_first_packet_sends_nothing() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// 20,000 bytes in three uneven PLP chunks: the value spans several 4096-byte
@@ -9456,6 +9534,7 @@ async fn mock_mars_reads_match_registered_data_across_frame_layouts() {
         client.close_connection().await.unwrap();
         let _ = shutdown_tx.send(());
         let _ = server_handle.await;
+        assert_no_protocol_violations(&store).await;
     }
 }
 
@@ -9509,6 +9588,7 @@ async fn mock_mars_requests_carry_shared_transaction_descriptor() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 struct BulkIntRow {
@@ -9616,6 +9696,7 @@ async fn mock_mars_internal_bulk_transaction_requires_exclusive_use() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// Looks up the destination while another session begins a transaction.
@@ -9685,6 +9766,7 @@ async fn mock_mars_internal_bulk_transaction_rejects_a_transaction_begun_during_
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// While a bulk copy's internal transaction is open, requests from other
@@ -9759,6 +9841,7 @@ async fn mock_mars_internal_bulk_transaction_refuses_other_sessions() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// `(packet type, transaction descriptor)` of every request's `ALL_HEADERS`, in order.
@@ -9867,6 +9950,7 @@ async fn mock_mars_leased_requests_carry_the_current_transaction() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A streamed request keeps its transaction stamp until its end-of-message is
@@ -9936,6 +10020,7 @@ async fn mock_mars_commit_waits_for_a_parked_streamed_request() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A bulk copy in the connection's transaction keeps it stamped until its rows'
@@ -10008,6 +10093,7 @@ async fn mock_mars_commit_waits_for_a_bulk_copy_to_send_its_rows() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A bulk copy whose timeout started early stamps its batch within that
@@ -10072,6 +10158,7 @@ async fn mock_mars_bulk_copy_waits_for_a_transaction_request_only_until_its_dead
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 fn int_param(
@@ -10165,6 +10252,7 @@ async fn mock_mars_sessions_share_prepared_statement_handles() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// Without MARS the mock runs a prepared statement by its handle too: the
@@ -10173,7 +10261,7 @@ async fn mock_mars_sessions_share_prepared_statement_handles() {
 async fn mock_prepared_statement_runs_by_its_handle_without_mars() {
     use mssql_tds::connection::tds_client::PreparedStatement;
 
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     registry
         .lock()
@@ -10203,6 +10291,7 @@ async fn mock_prepared_statement_runs_by_its_handle_without_mars() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// Responses whose final DONE arrives in a packet without EOM, the server
@@ -10296,6 +10385,7 @@ async fn mock_mars_transaction_requests_wait_for_finished_responses() {
             client.close_connection().await.unwrap();
             let _ = shutdown_tx.send(());
             let _ = server_handle.await;
+            assert_no_protocol_violations(&store).await;
         }
     }
 }
@@ -10338,6 +10428,7 @@ async fn mock_mars_session_lease_commit_waits_for_a_siblings_finished_response()
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A leased session's own transaction request reads the packet that ends its
@@ -10364,6 +10455,7 @@ async fn mock_mars_session_lease_transaction_request_reads_its_response_end() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A leased session's transaction request whose final DONE arrives within
@@ -10372,7 +10464,7 @@ async fn mock_mars_session_lease_transaction_request_reads_its_response_end() {
 /// within its own budget, once the outcome is known.
 #[tokio::test]
 async fn mock_mars_session_lease_transaction_outcome_stands_when_its_response_ends_late() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(delayed_tail(Duration::from_millis(900))).await;
     registry.lock().await.register(
         mssql_mock_tds::TM_COMMIT_DELAY_KEY,
@@ -10410,6 +10502,7 @@ async fn mock_mars_session_lease_transaction_outcome_stands_when_its_response_en
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A BEGIN that times out after its response began the transaction (its
@@ -10421,7 +10514,7 @@ async fn mock_mars_session_lease_transaction_outcome_stands_when_its_response_en
 async fn mock_mars_begin_failing_after_it_began_a_transaction_reports_it() {
     for leased in [false, true] {
         for (began, beside_active) in [(false, false), (true, false), (false, true)] {
-            let (addr, registry, _store, shutdown_tx, server_handle) =
+            let (addr, registry, store, shutdown_tx, server_handle) =
                 start_mars_server(SmpMockConfig::default()).await;
             let mut client = connect_client(mars_context(addr), addr)
                 .await
@@ -10483,6 +10576,7 @@ async fn mock_mars_begin_failing_after_it_began_a_transaction_reports_it() {
             let _ = client.close_connection().await;
             let _ = shutdown_tx.send(());
             let _ = server_handle.await;
+            assert_no_protocol_violations(&store).await;
         }
     }
 }
@@ -10491,7 +10585,7 @@ async fn mock_mars_begin_failing_after_it_began_a_transaction_reports_it() {
 /// nothing, not the transaction an earlier call began.
 #[tokio::test]
 async fn mock_mars_refused_transaction_call_reports_no_transaction_began() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     registry
         .lock()
@@ -10520,6 +10614,7 @@ async fn mock_mars_refused_transaction_call_reports_no_transaction_began() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A BEGIN outside a transaction while a request the application still holds
@@ -10528,7 +10623,7 @@ async fn mock_mars_refused_transaction_call_reports_no_transaction_began() {
 /// only requests the application let go of are waited for.
 #[tokio::test]
 async fn mock_mars_begin_beside_a_held_pending_result_fails_with_3988() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     let rows: Vec<i32> = (0..100_000).collect();
     registry
@@ -10569,6 +10664,7 @@ async fn mock_mars_begin_beside_a_held_pending_result_fails_with_3988() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A transaction request the server refuses because a held request still has
@@ -10576,7 +10672,7 @@ async fn mock_mars_begin_beside_a_held_pending_result_fails_with_3988() {
 /// any failed transaction request does.
 #[tokio::test]
 async fn mock_mars_refused_transaction_request_keeps_its_info_messages() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     let rows: Vec<i32> = (0..100_000).collect();
     {
@@ -10625,6 +10721,7 @@ async fn mock_mars_refused_transaction_request_keeps_its_info_messages() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A transaction manager response whose final DONE arrives before the packet
@@ -10655,6 +10752,7 @@ async fn mock_mars_transaction_response_tail_keeps_its_session() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A bulk copy's internal transaction needs the connection to itself, but a
@@ -10697,6 +10795,7 @@ async fn mock_mars_internal_bulk_transaction_waits_for_a_finished_siblings_tail(
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// A bulk copy on the primary client commits its internal transaction only once
@@ -10731,6 +10830,7 @@ async fn mock_mars_primary_internal_bulk_transaction_waits_for_its_own_tail() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    assert_no_protocol_violations(&store).await;
 }
 
 /// The wait for finished requests' responses counts against a transaction
@@ -10744,7 +10844,7 @@ async fn mock_mars_transaction_request_timeout_covers_its_settlement_wait() {
     // and one answered in 300 ms fits.
     for leased in [false, true] {
         for (answer, fits) in [(tail, false), (Duration::from_millis(300), true)] {
-            let (addr, registry, _store, shutdown_tx, server_handle) =
+            let (addr, registry, store, shutdown_tx, server_handle) =
                 start_mars_server(delayed_tail(tail)).await;
             {
                 let mut registry = registry.lock().await;
@@ -10815,6 +10915,7 @@ async fn mock_mars_transaction_request_timeout_covers_its_settlement_wait() {
             let _ = client.close_connection().await;
             let _ = shutdown_tx.send(());
             let _ = server_handle.await;
+            assert_no_protocol_violations(&store).await;
         }
     }
 }

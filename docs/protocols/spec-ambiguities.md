@@ -154,7 +154,10 @@ deferrals above.
 against live SQL Server; `mssql-tds/src/connection/tds_client/response.rs`
 (`apply_attention_settlement`) + `mssql-tds/tests/test_mars.rs`
 `mock_mars_reset_is_settled_however_its_carrier_ends`, whose carriers cancelled or timed out before
-the acknowledgment keep the connection, on the MARS primary, a request and a lease.
+the acknowledgment keep the connection, on the MARS primary, a request and a lease;
+`mssql-tds/tests/test_mars_live.rs` + `live_mars_cancelled_reset_carrier_settles_its_reset`, against
+live SQL Server under MARS, cancelled before its first row and after it, on a request, the primary
+and a lease.
 
 ## MS-TDS 2.2.3.1.2 — `RESETCONNECTION` with cached idle MARS `[MC-SMP]` sessions
 

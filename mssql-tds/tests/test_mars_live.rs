@@ -19,10 +19,11 @@ mod mars_live_tests {
     use mssql_tds::connection::bulk_copy::{BulkCopy, BulkLoadRow};
     use mssql_tds::connection::client_context::{ClientContext, TdsAuthenticationMethod};
     use mssql_tds::connection::tds_client::{
-        PreparedStatement, ResultSet, StatementResult, StreamedParamStatus, TdsClient,
+        ExecuteOptions, PreparedStatement, ResultSet, StatementResult, StreamedParamStatus,
+        TdsClient,
     };
     use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
-    use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+    use mssql_tds::core::{CancelHandle, EncryptionOptions, EncryptionSetting};
     use mssql_tds::datatypes::column_values::ColumnValues;
     use mssql_tds::datatypes::sqltypes::SqlType;
     use mssql_tds::error::Error;
@@ -545,6 +546,172 @@ mod mars_live_tests {
         post2.close_query().await?;
 
         client.close_connection().await?;
+        Ok(())
+    }
+
+    /// Polls `sys.dm_exec_requests` on `monitor`, a connection of its own, every
+    /// 10 ms until `done` accepts how many requests SQL Server runs on session
+    /// `spid` that match `filter`; fails after 10 s.
+    async fn until_server_requests(
+        monitor: &mut TdsClient,
+        spid: i32,
+        filter: &str,
+        done: impl Fn(i32) -> bool,
+        what: &str,
+    ) {
+        let count =
+            format!("SELECT COUNT(*) FROM sys.dm_exec_requests WHERE session_id = {spid}{filter}");
+        let polled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let row = first_row(monitor, &count)
+                    .await
+                    .expect("the monitor's query");
+                if done(expect_int(&row)) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(polled.is_ok(), "the server never showed {what}");
+    }
+
+    /// Returns once SQL Server runs a `WAITFOR` on session `spid`. An ATTENTION
+    /// that arrives before the server runs the request may be acknowledged only
+    /// once the request ends (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.1.7 /
+    /// 3.2.5.9), so a test cancels a running request once it sees it run, never
+    /// after a fixed time.
+    async fn until_waitfor_runs(monitor: &mut TdsClient, spid: i32) {
+        until_server_requests(
+            monitor,
+            spid,
+            " AND wait_type = 'WAITFOR'",
+            |running| running > 0,
+            "the WAITFOR running",
+        )
+        .await;
+    }
+
+    /// Cancels a command cancelled before its rows once the server runs its
+    /// `WAITFOR`; one cancelled after its first row needs no wait.
+    async fn cancel_once_running(
+        monitor: &mut TdsClient,
+        spid: i32,
+        cancel: &CancelHandle,
+        before_rows: bool,
+    ) {
+        if before_rows {
+            until_waitfor_runs(monitor, spid).await;
+            cancel.cancel();
+        }
+    }
+
+    /// The error that ended a cancelled command: its own when it was cancelled
+    /// before its rows, else the read's once the first row came and it was
+    /// cancelled.
+    async fn read_until_cancelled(
+        rs: &mut impl ResultSet,
+        executed: mssql_tds::core::TdsResult<StatementResult>,
+        cancel: &CancelHandle,
+    ) -> mssql_tds::core::TdsResult<()> {
+        executed?;
+        rs.next_row().await?.expect("a first row");
+        cancel.cancel();
+        while rs.next_row().await?.is_some() {}
+        Ok(())
+    }
+
+    /// A request carrying a reset that ATTENTION cancels, before its first row
+    /// or after it, settles the reset: SQL Server resets the session before it
+    /// runs the request (MS-TDS 2.2.3.1.2) and acknowledges that ahead of the
+    /// attention's DONE (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.1.7 /
+    /// 3.2.5.9), so the connection stays usable and the reset took effect. On a
+    /// request, the primary and a leased session.
+    #[tokio::test]
+    async fn live_mars_cancelled_reset_carrier_settles_its_reset()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const TEMP_TABLE: &str = "SELECT OBJECT_ID('tempdb..#before_reset')";
+        let mut monitor = connect_mars(EncryptionSetting::PreferOff).await?;
+        for path in ["request", "primary", "lease"] {
+            for before_rows in [true, false] {
+                let case = format!("{path}, cancelled before its rows: {before_rows}");
+                let mut client = connect_mars(EncryptionSetting::PreferOff).await?;
+                record_transport(EncryptionSetting::PreferOff, &client);
+                let spid = expect_int(&first_row(&mut client, "SELECT CAST(@@SPID AS int)").await?);
+                client
+                    .execute("CREATE TABLE #before_reset (v INT)".to_string(), ())
+                    .await?;
+                client.close_query().await?;
+                let row = first_row(&mut client, TEMP_TABLE).await?;
+                assert!(
+                    matches!(row.first(), Some(ColumnValues::Int(_))),
+                    "{case}: {row:?}"
+                );
+                client.try_prepare_reset_connection(false)?;
+
+                let sql = if before_rows {
+                    "WAITFOR DELAY '00:00:30'; SELECT 1".to_string()
+                } else {
+                    concat!(
+                        "SELECT TOP (5000) d0.n, REPLICATE(N'R', 400) AS pad FROM ",
+                        stall_rows!()
+                    )
+                    .to_string()
+                };
+                let cancel = CancelHandle::new();
+                let options = ExecuteOptions {
+                    cancel: Some(&cancel),
+                    ..Default::default()
+                };
+                let cancelled = match path {
+                    "request" => {
+                        let mut request = client.create_request()?;
+                        let (executed, ()) = tokio::join!(
+                            request.execute(sql, options),
+                            cancel_once_running(&mut monitor, spid, &cancel, before_rows)
+                        );
+                        let cancelled = read_until_cancelled(&mut request, executed, &cancel).await;
+                        request.close_query().await?;
+                        cancelled
+                    }
+                    "primary" => {
+                        let (executed, ()) = tokio::join!(
+                            client.execute(sql, options),
+                            cancel_once_running(&mut monitor, spid, &cancel, before_rows)
+                        );
+                        let cancelled = read_until_cancelled(&mut client, executed, &cancel).await;
+                        client.close_query().await?;
+                        cancelled
+                    }
+                    _ => {
+                        let handle = client.mars_handle().expect("MARS");
+                        let mut lease = handle.acquire_session(false, None, None).await?;
+                        let (executed, ()) = tokio::join!(
+                            lease.execute(sql, options),
+                            cancel_once_running(&mut monitor, spid, &cancel, before_rows)
+                        );
+                        let cancelled = read_until_cancelled(&mut *lease, executed, &cancel).await;
+                        lease.close_query().await?;
+                        lease.sync_post_token_state();
+                        lease.release();
+                        cancelled
+                    }
+                };
+                assert!(
+                    matches!(cancelled, Err(Error::OperationCancelledError(_))),
+                    "{case}: {cancelled:?}"
+                );
+                assert!(!client.is_connection_dead(), "{case}");
+                assert!(!client.reset_pending(), "{case}");
+                let row = first_row(&mut client, TEMP_TABLE).await?;
+                assert!(
+                    matches!(row.first(), Some(ColumnValues::Null)),
+                    "{case}: the reset dropped the temp table, {row:?}"
+                );
+                client.close_connection().await?;
+            }
+        }
+        monitor.close_connection().await?;
         Ok(())
     }
 
