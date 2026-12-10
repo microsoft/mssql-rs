@@ -2273,13 +2273,13 @@ impl NetworkTransport {
         self.smp_settlement() == SmpSettlement::Clean
     }
 
-    /// True when this transport's `[MC-SMP]` session holds a grown receive window,
-    /// which the MARS session cache never keeps.
-    pub(crate) fn smp_holds_grown_window(&self) -> bool {
-        matches!(
-            self.stream.as_ref(),
-            Some(TransportIo::Smp(smp)) if smp.session.holds_grown_window()
-        )
+    /// Receive-window growth this transport's `[MC-SMP]` session holds, in
+    /// packets; `0` without one.
+    pub(crate) fn smp_granted_growth(&self) -> u32 {
+        match self.stream.as_ref() {
+            Some(TransportIo::Smp(smp)) => smp.session.granted_growth(),
+            _ => 0,
+        }
     }
 
     /// Frees this transport's `[MC-SMP]` receive arena before the session idles
@@ -2298,6 +2298,11 @@ impl NetworkTransport {
     #[cfg(test)]
     pub(crate) fn smp_recv_arena_capacity(&self) -> Option<usize> {
         self.smp_session().map(SmpSession::recv_arena_capacity)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn smp_session_for_test(&self) -> &SmpSession {
+        self.smp_session().expect("an [MC-SMP] transport")
     }
 
     /// The server closed this transport's `[MC-SMP]` session. While a response

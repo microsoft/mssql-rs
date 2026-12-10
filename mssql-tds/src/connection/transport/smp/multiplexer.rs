@@ -955,14 +955,14 @@ impl SmpSession {
         core.state == SmpSessionState::FinReceived && core.recv_queue.is_empty()
     }
 
-    /// True while this session holds receive-window growth borrowed from its
-    /// connection's pool.
-    pub(crate) fn holds_grown_window(&self) -> bool {
+    /// Receive-window growth this session holds, borrowed from its connection's
+    /// pool, in packets.
+    pub(crate) fn granted_growth(&self) -> u32 {
         self.entry
             .core
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .holds_grown_window()
+            .granted_growth()
     }
 
     /// Frees the session's receive arena when nothing is queued for its reader.

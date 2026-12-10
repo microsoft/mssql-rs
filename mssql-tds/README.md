@@ -122,7 +122,12 @@ results were discarded. Requests also support streamed prepared parameters and
 table-valued parameter cells; use the same prepared statement and orphan slot
 through the begin/end calls. A reset or another request's session recovery revokes
 the requests created before it, and `is_generation_current()` reports that
-without running a command. See the
+without running a command. Each session gets about 512 KiB of receive credit,
+and a session whose reader keeps up grows it to about 8 MiB from a
+per-connection pool. A reused session keeps that growth, so a request on it can
+buffer up to 8 MiB even when read slowly, and a connection buffers at most
+512 KiB per active request plus the 7.5 MiB pool (at the default packet size).
+See the
 [MARS design](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-design.md)
 for the session lifecycle, flow control and transaction rules, and the
 [MARS customer guide](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-customer-guide.md)

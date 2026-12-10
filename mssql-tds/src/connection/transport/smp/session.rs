@@ -345,9 +345,9 @@ impl SmpSessionCore {
         Self::new(sid, window.into(), Arc::new(SmpRecvGrowthPool::new(0)))
     }
 
-    /// True while the session holds window growth borrowed from its pool.
-    pub(crate) fn holds_grown_window(&self) -> bool {
-        self.granted > 0
+    /// Window growth this session holds, borrowed from its pool.
+    pub(crate) fn granted_growth(&self) -> u32 {
+        self.granted
     }
 
     /// True if a caller can reserve a new outbound `DATA` send slot without blocking.

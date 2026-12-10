@@ -38,7 +38,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | `NEWVALUE` is 0 bytes and `OLDVALUE` is the 8-byte LE ended transaction descriptor (matching the section table, not the contradictory prose note) |
 | `MS-TDS` | `2.2.7.9` | Environment `ENVCHANGE`s under MARS | Every MARS request copies its whole environment back to the connection when it ends, changed or not, with no `ENVCHANGE` for that overwrite; a batch publishes only the fields it changed, a change whose request overlapped another's leaves the environment uncertain, and only a request admitted alone asks the server; the shared describe cache keeps only answers from a request that overlapped no other, and a cached SET option is final only from such a request |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
-| `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; MARS starts at ~512 KiB of credit, grows to ~8 MiB and ACKs every half window while a reader keeps up, and keeps 4 packets / ACK every 2 for other peers |
+| `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; MARS starts at ~512 KiB of credit, grows to ~8 MiB and ACKs every half window while a reader keeps up, keeps a grown session's window for the next request through the session cache, and keeps 4 packets / ACK every 2 for other peers |
 | `MC-SMP` | `3.1.4.4` | `FIN` on a session whose request is still running | SQL Server kills the server session and fails the connection's next request with Msg 596, so a session whose request may still run is cancelled, withdrawn or read to its end instead, and the connection is retired, never recovered, when that cannot be done |
 | `MC-SMP` | `3.3.2.2` | SID of a new session | SQL Server closes the connection on a `SYN` whose SID skips past one above the highest SID opened (closed lower SIDs may be reused), so SIDs are allocated in sequence and each `SYN` is queued under the allocation lock |
 
@@ -508,7 +508,11 @@ every quarter window (at least every 2 packets). A session whose reader retrieve
 the current response at 32 MiB/s or faster grows its window ×4, up to `8 MiB / packet_size` packets
 (at most 1024), advertises the growth at once, and then ACKs every half window. Growth comes from a
 per-connection pool, so the sessions of one connection together hold at most one grown window
-beyond their base windows. One queued ACK per session is stamped with the latest window. Every
+beyond their base windows. A grown session keeps its growth in the MARS session cache, where it
+has no request and SQL Server sends nothing on it; the next large read reuses it at the grown
+window instead of opening a new session that ramps up from the base window again. The cache keeps
+one grown session, and growth returns to the pool when its session closes. One queued ACK per
+session is stamped with the latest window. Every
 other peer, including Azure SQL Database's fixed `12.0` version, keeps the spec default of 4 packets
 and an ACK every 2, and never grows. With it, a 4 MiB read through a MARS request runs at
 535 / 354 MiB/s (TLS off / on) on SQL Server 2025, against 539 / 403 MiB/s over plain TDS.
@@ -530,11 +534,15 @@ sizes 8,000 and 16,368.
 `wide_receive_window_streams_without_acks_and_acks_every_quarter`,
 `fast_reader_advertises_a_grown_window`, `slow_reader_keeps_its_base_window`;
 `mssql-tds/src/connection/mars.rs` + `recv_window_targets_bytes_only_on_verified_servers`,
-`grown_sessions_are_closed_instead_of_cached`; `mssql-tds/tests/test_mars.rs` +
+`grown_sessions_are_cached_with_their_growth_and_handed_out_first`,
+`the_cache_keeps_the_grown_session_holding_the_most_growth`,
+`a_grown_session_displaces_the_oldest_entry_of_a_full_cache`,
+`a_cached_grown_session_the_server_closes_returns_its_growth`,
+`session_clients_cache_their_grown_sessions`; `mssql-tds/tests/test_mars.rs` +
 `mock_mars_sessions_advertise_the_window_their_server_version_earns` (major versions 10–19, on the
 first connection and the one session recovery opens);
 live `mssql-tds/tests/test_mars_live.rs` on each version, including
-`live_mars_large_reads_grow_per_request_and_keep_growth_per_lease` and
+`live_mars_large_reads_keep_their_grown_window_across_requests` and
 `live_mars_interleaved_large_reads_share_window_growth`. The send window:
 `mssql-tds/src/connection/transport/smp/driver.rs` +
 `send_blocks_at_window_and_wakes_on_ack_and_cancel_writes_zero_bytes`, and

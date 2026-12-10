@@ -485,6 +485,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   allocating one per packet; a connection keeps at most four such buffers,
   each no larger than the largest packet it carried.
 
+- `mssql-tds`: a MARS session whose receive window grew keeps its growth in
+  the session cache and is reused first, instead of being closed, so the next
+  large read starts at the grown window rather than on a new session that
+  ramps up from 512 KiB again. With TLS, a 1 MiB read through the primary
+  client took 6.0 ms instead of 10.6 ms (7.6 ms without MARS) on SQL Server
+  2025. A request on that session can buffer up to 8 MiB when read slowly;
+  the cache keeps one such session, so a connection still holds at most one
+  grown window.
+
 ### Removed
 
 - `mssql-tds`: the public `connection::odbc_authentication_transformer`,
