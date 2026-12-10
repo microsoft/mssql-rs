@@ -1674,6 +1674,12 @@ enum CarrierEnd {
     /// Part of it was on the wire when it was withdrawn with `EOM | IGNORE`, so
     /// the server ignored all of it, reset bit included (`MS-TDS 2.2.3.1.2`).
     Withdrawn,
+    /// Cancelled with ATTENTION while the server holds its response back: the
+    /// acknowledgement comes ahead of the attention's DONE, in the drain
+    /// (`MS-TDS 2.2.1.7 / 3.2.5.9`, `docs/protocols/spec-ambiguities.md`).
+    CancelledBeforeTheAcknowledgement,
+    /// Ended the same way by its command timeout.
+    TimedOutBeforeTheAcknowledgement,
     /// Cancelled with ATTENTION once its response, which opens with the reset's
     /// acknowledgement, began.
     CancelledAfterTheAcknowledgement,
@@ -1683,10 +1689,12 @@ enum CarrierEnd {
 }
 
 impl CarrierEnd {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Answered,
         Self::Failed,
         Self::Withdrawn,
+        Self::CancelledBeforeTheAcknowledgement,
+        Self::TimedOutBeforeTheAcknowledgement,
         Self::CancelledAfterTheAcknowledgement,
         Self::DroppedAwaitingTheResponse,
     ];
@@ -1701,13 +1709,26 @@ impl CarrierEnd {
                 error,
                 Error::OperationCancelledError(_) | Error::UsageError(_)
             ),
-            (Self::CancelledAfterTheAcknowledgement, Some(Err(error))) => {
-                matches!(error, Error::OperationCancelledError(_))
+            (
+                Self::CancelledBeforeTheAcknowledgement | Self::CancelledAfterTheAcknowledgement,
+                Some(Err(error)),
+            ) => matches!(error, Error::OperationCancelledError(_)),
+            (Self::TimedOutBeforeTheAcknowledgement, Some(Err(error))) => {
+                matches!(error, Error::TimeoutError(_))
             }
             (Self::DroppedAwaitingTheResponse, None) => true,
             _ => false,
         }
     }
+}
+
+/// What carries a connection reset: the reset's row of the exit matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Carrier {
+    Primary,
+    Request,
+    /// A session leased with `MarsHandle::acquire_session`.
+    Lease,
 }
 
 /// The streamed statement a carrier withdraws.
@@ -1724,15 +1745,27 @@ fn streamed_value() -> mssql_tds::message::parameters::rpc_parameters::RpcParame
     )
 }
 
-/// Ends the primary's reset-carrying command the way `end` says, as a caller
-/// would; `None` when the call was dropped.
-async fn end_primary_carrier(
+/// A one-second command timeout, which expires while the server holds back the
+/// response to `SELECT SLOW`.
+fn timing_out() -> ExecuteOptions<'static> {
+    ExecuteOptions {
+        timeout: Some(1),
+        ..Default::default()
+    }
+}
+
+/// Ends a client's reset-carrying command, the primary's or a lease's, the way
+/// `end` says, as a caller would; `None` when the call was dropped.
+async fn end_client_carrier(
     end: CarrierEnd,
     client: &mut TdsClient,
     store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
 ) -> Option<mssql_tds::core::TdsResult<()>> {
     use mssql_tds::connection::tds_client::StreamedParamStatus;
-    let mut cancel = CancelHandle::new();
+    let mut cancel = match end {
+        CarrierEnd::CancelledBeforeTheAcknowledgement => cancel_once_received(store).await,
+        _ => CancelHandle::new(),
+    };
     // A configured budget is what lets a cancelled write withdraw the request.
     cancel.set_cancel_timeout_secs(5);
     let cancellable = ExecuteOptions {
@@ -1763,6 +1796,14 @@ async fn end_primary_carrier(
                 cancel.cancel();
                 client.write_streamed_chunk(&[0x41, 0x00]).await
             }
+            CarrierEnd::CancelledBeforeTheAcknowledgement => client
+                .execute("SELECT SLOW".to_string(), cancellable)
+                .await
+                .map(drop),
+            CarrierEnd::TimedOutBeforeTheAcknowledgement => client
+                .execute("SELECT SLOW".to_string(), timing_out())
+                .await
+                .map(drop),
             CarrierEnd::CancelledAfterTheAcknowledgement => {
                 client
                     .execute("SELECT BIG".to_string(), cancellable)
@@ -1785,14 +1826,17 @@ async fn end_primary_carrier(
     }
 }
 
-/// [`end_primary_carrier`] for a request's command.
+/// [`end_client_carrier`] for a request's command.
 async fn end_request_carrier(
     end: CarrierEnd,
     request: &mut mssql_tds::connection::mars::TdsRequest,
     store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
 ) -> Option<mssql_tds::core::TdsResult<()>> {
     use mssql_tds::connection::tds_client::StreamedParamStatus;
-    let mut cancel = CancelHandle::new();
+    let mut cancel = match end {
+        CarrierEnd::CancelledBeforeTheAcknowledgement => cancel_once_received(store).await,
+        _ => CancelHandle::new(),
+    };
     // A configured budget is what lets a cancelled write withdraw the request.
     cancel.set_cancel_timeout_secs(5);
     let cancellable = ExecuteOptions {
@@ -1823,6 +1867,14 @@ async fn end_request_carrier(
                 cancel.cancel();
                 request.write_streamed_chunk(&[0x41, 0x00]).await
             }
+            CarrierEnd::CancelledBeforeTheAcknowledgement => request
+                .execute("SELECT SLOW".to_string(), cancellable)
+                .await
+                .map(drop),
+            CarrierEnd::TimedOutBeforeTheAcknowledgement => request
+                .execute("SELECT SLOW".to_string(), timing_out())
+                .await
+                .map(drop),
             CarrierEnd::CancelledAfterTheAcknowledgement => {
                 request
                     .execute("SELECT BIG".to_string(), cancellable)
@@ -1846,9 +1898,9 @@ async fn end_request_carrier(
 }
 
 /// Arms a connection reset, ends the request that carries it the way `end`
-/// says, on the primary or on a request, then sends the next request the same
-/// way; returns what went wrong, if anything.
-async fn reset_carrier_ending(end: CarrierEnd, on_request: bool) -> Option<String> {
+/// says, on `carrier`, then sends the next request the same way; returns what
+/// went wrong, if anything.
+async fn reset_carrier_ending(end: CarrierEnd, carrier: Carrier) -> Option<String> {
     let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     let values: Vec<i32> = (0..100_000).collect();
@@ -1866,20 +1918,29 @@ async fn reset_carrier_ending(end: CarrierEnd, on_request: bool) -> Option<Strin
         // More than the 64-frame receive window, so the response is still
         // arriving when it is cancelled.
         reg.register("SELECT BIG", int_rows_response("v", &values));
+        // Held back well past the one-second timeout of `timing_out`.
         reg.register(
             "SELECT SLOW",
-            int_rows_response("v", &[1]).with_delay(Duration::from_secs(3)),
+            int_rows_response("v", &[1]).with_delay(Duration::from_secs(10)),
         );
     }
     let mut client = connect_client(mars_context(addr), addr)
         .await
         .expect("MARS connect");
+    let handle = client.mars_handle().unwrap();
     client.try_prepare_reset_connection(false).unwrap();
     // Created once the reset is armed, which revokes the requests before it.
-    let mut request = on_request.then(|| client.create_request().unwrap());
-    let ended = match request.as_mut() {
-        Some(request) => end_request_carrier(end, request, &store).await,
-        None => end_primary_carrier(end, &mut client, &store).await,
+    let mut request = (carrier == Carrier::Request).then(|| client.create_request().unwrap());
+    let ended = match carrier {
+        Carrier::Primary => end_client_carrier(end, &mut client, &store).await,
+        Carrier::Request => end_request_carrier(end, request.as_mut().unwrap(), &store).await,
+        Carrier::Lease => {
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            let ended = end_client_carrier(end, &mut lease, &store).await;
+            // A lease settles its reset as it gives its session back.
+            lease.release();
+            ended
+        }
     };
     if end == CarrierEnd::DroppedAwaitingTheResponse {
         // A dropped request's session is settled in the background.
@@ -1890,17 +1951,26 @@ async fn reset_carrier_ending(end: CarrierEnd, on_request: bool) -> Option<Strin
     }
     let pending = client.reset_pending();
     let next = async {
-        let row = match request.as_mut() {
-            Some(request) => {
+        let row = match carrier {
+            Carrier::Primary => {
+                client.execute("SELECT 9".to_string(), ()).await?;
+                let row = client.next_row().await?;
+                client.close_query().await?;
+                row
+            }
+            Carrier::Request => {
+                let request = request.as_mut().unwrap();
                 request.execute("SELECT 9".to_string(), ()).await?;
                 let row = request.next_row().await?;
                 request.close_query().await?;
                 row
             }
-            None => {
-                client.execute("SELECT 9".to_string(), ()).await?;
-                let row = client.next_row().await?;
-                client.close_query().await?;
+            Carrier::Lease => {
+                let mut lease = handle.acquire_session(false, None, None).await?;
+                lease.execute("SELECT 9".to_string(), ()).await?;
+                let row = lease.next_row().await?;
+                lease.close_query().await?;
+                lease.release();
                 row
             }
         };
@@ -1934,28 +2004,32 @@ async fn reset_carrier_ending(end: CarrierEnd, on_request: bool) -> Option<Strin
     };
     (seen != expected || bits != expected_bits || !objections.is_empty()).then(|| {
         format!(
-            "{end:?} (on a request: {on_request}): (ended this way, reset pending, next \
-             request, dead, reset pending after it) = {seen:?} after {ended:?}; next: \
-             {next:?}; reset bits {bits:?}; the server recorded {objections:?}"
+            "{end:?} on the {carrier:?}: (ended this way, reset pending, next request, dead, \
+             reset pending after it) = {seen:?} after {ended:?}; next: {next:?}; reset bits \
+             {bits:?}; the server recorded {objections:?}"
         )
     })
 }
 
 /// A connection reset is settled however the request carrying it ends, on the
-/// primary and on a request, and the next request shows it. Read to its end,
-/// failing after its acknowledgement or cancelled after it, the reset is done:
-/// the next request carries no reset bit. Withdrawn with `EOM | IGNORE`, it was
-/// ignored with the rest of the message, so it is armed again and the next
-/// request carries it (`MS-TDS 2.2.3.1.2`). Dropped while the server runs it,
-/// its acknowledgement is never read, so the connection is retired
-/// (`ResetCarrierGuard`) and the next request refused.
+/// primary, on a request and on a leased session, and the next request shows
+/// it. Read to its end, failing after its acknowledgement, or ended with
+/// ATTENTION by a cancellation or its timeout, before its response began or
+/// after, the reset is done: the next request carries no reset bit. SQL Server
+/// acknowledges the reset of a request cancelled before its response ahead of
+/// the attention's DONE (`MS-TDS 2.2.1.7 / 3.2.5.9`,
+/// `docs/protocols/spec-ambiguities.md`), so the drain settles it. Withdrawn
+/// with `EOM | IGNORE`, it was ignored with the rest of the message, so it is
+/// armed again and the next request carries it (`MS-TDS 2.2.3.1.2`). Dropped
+/// while the server runs it, its acknowledgement is never read, so the
+/// connection is retired (`ResetCarrierGuard`) and the next request refused.
 #[tokio::test]
 async fn mock_mars_reset_is_settled_however_its_carrier_ends() {
-    let rows = CarrierEnd::ALL
-        .into_iter()
-        .flat_map(|end| [(end, false), (end, true)]);
+    let rows = CarrierEnd::ALL.into_iter().flat_map(|end| {
+        [Carrier::Primary, Carrier::Request, Carrier::Lease].map(|carrier| (end, carrier))
+    });
     let failures: Vec<String> = futures::future::join_all(
-        rows.map(|(end, on_request)| Box::pin(reset_carrier_ending(end, on_request))),
+        rows.map(|(end, carrier)| Box::pin(reset_carrier_ending(end, carrier))),
     )
     .await
     .into_iter()

@@ -149,7 +149,10 @@ deferrals above.
 `a_cancelled_request_still_acknowledges_its_reset`; `mssql-mock-tds/src/server.rs`
 (`wait_out_delay_or_attention`) + `a_cancelled_request_still_acknowledges_its_reset`;
 `mssql-tds/tests/test_reset_connection.rs` + `cancelled_request_still_acknowledges_its_reset`,
-against live SQL Server.
+against live SQL Server; `mssql-tds/src/connection/tds_client/response.rs`
+(`apply_attention_settlement`) + `mssql-tds/tests/test_mars.rs`
+`mock_mars_reset_is_settled_however_its_carrier_ends`, whose carriers cancelled or timed out before
+the acknowledgment keep the connection, on the MARS primary, a request and a lease.
 
 ## MS-TDS 2.2.3.1.2 — `RESETCONNECTION` with cached idle MARS `[MC-SMP]` sessions
 
