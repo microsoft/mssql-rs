@@ -157,15 +157,118 @@ text report's depth line names each (`; SPN <spn>`,
 carries `serverSpn`, `attachDbFile`, `serverCertificate`, `failoverPartner`,
 `ipAddressPreference` and `transparentNetworkIpResolution`, left out when not
 given, and connection input's `sources` their origins.
-`RegPrecedence` and `ClientCertificate` remain refused by native diagnosis.
-These are unresolved limitations, tracked under work item 50978, not approved
-exceptions: `RegPrecedence=Yes` lets data source keywords
-override sqlcmd's own connection settings, which diagnose does not reproduce;
-`mssql-tds` has no client-certificate (mutual TLS) support.
+`RegPrecedence` remains refused by native diagnosis. It is an unresolved
+limitation, tracked under work item 50978, not an approved exception:
+`RegPrecedence=Yes` lets data source keywords
+override sqlcmd's own connection settings, which diagnose does not reproduce.
+
+A data source can also set a login method from outside the modeled ones
+(`Authentication`, e.g. `ActiveDirectoryMsi`) and a client certificate
+(`ClientCertificate`, mutual TLS). The library can now report either, say
+what diagnose does not do for it, and does not try to evaluate it (work item
+50978). Native sqlcmd still refuses these data sources until its own change
+passes the request fields below: that integration is separate and pending.
+
+- `authentication` `MSSQL_SQLCMD_AUTH_OTHER` with `authentication_name`
+  (required: not empty, not only whitespace; surrounding whitespace is
+  trimmed and the name is reported trimmed) is the method's name; the name of
+  a method the library
+  evaluates (`SqlPassword`, `ActiveDirectoryPassword`,
+  `ActiveDirectoryIntegrated`, in any case) is invalid with it
+  (`MSSQL_SQLCMD_INVALID_ARGUMENT`): the caller passes those as their own
+  `authentication` values. Its source is
+  `authentication_source` (the data source) and `authentication_source_name`.
+  The depth line, the login line and the JSON `login.method` name it. The
+  library makes no login of its own with it, not even to compare with a
+  failed driver connection, and assumes nothing about `user` and `password`
+  (they may be absent, are ignored and never shown). A limitation says that
+  diagnose does not test the method itself and that sqlcmd's own connection
+  attempt (`driver_connect`) shows whether it works. A refused
+  login is placed in the driver or the server, undetermined, since the
+  method's own area is not modeled. Without `driver_connect` the checks go as
+  far as the transport (nothing is sent on it), the connection attempt is
+  `skipped` as `notSupported`, and the execution is `partial`.
+- `client_certificate_set` (0 or 1, never the value, which can carry the
+  private key's password; the data source is its source, so it needs a found
+  `dsn_status`) makes the diagnostic client skip every TLS handshake of its
+  own: the extra `DiagnosticStop::Tls` connection and the login of the
+  diagnostic client after a driver failure, which needs the handshake. No
+  pre-login or TLS timing and no certificate details are reported from the
+  client, and nothing but the transport reaches the server. A limitation says
+  that diagnose cannot present a client certificate and so ran no TLS check of
+  its own, and that sqlcmd's own connection attempt shows whether the
+  connection works; the report names the key
+  `ClientCertificate`, never a value. With strict encryption (TDS 8.0)
+  opening the transport includes the handshake, so the network checks still
+  make one, without the certificate; a second limitation says so, and no
+  certificate details are reported from it. Without `driver_connect` the
+  connection attempt is `notSupported`, as above.
+
+Report messages speak from the user's point of view: "sqlcmd's own
+connection" is the connection sqlcmd makes for a query (made through the ODBC
+driver), and "diagnose's own check" or "a separate connection made by
+diagnose" is the extra evidence connection (made with `mssql-tds`); the
+two stay distinguishable, as the specification requires, without naming the
+components. A driver's or a server's own error text is quoted as it is. A
+failure of diagnose's own checks is worded from its type, never from the
+client library's text: a TLS failure reads "The TLS handshake failed: the
+server's certificate chain was issued by an authority that is not trusted
+(SEC_E_UNTRUSTED_ROOT)." (one sentence per kind of failure, and the platform's
+symbolic status, when the library gives one, in parentheses); the Connection
+attempt row says "TLS failure: untrusted certificate chain" (for a pinned
+certificate that differs from the server's, "TLS failure: certificate differs
+from the certificate file", and for no certificate, "TLS failure: no server
+certificate presented", though their JSON `tlsFailure` is also `trustChain`; and, on macOS,
+for a certificate valid for longer than its trust policy allows (more than 825
+days, or 398 for one from a root that ships with macOS), "TLS failure:
+certificate valid for longer than allowed" with `trustChain` too and the
+status's name `errSecCertificateValidityPeriodTooLong` as the record's `code`); a
+server certificate file that could not be read reads "the server certificate
+file that was given could not be read: <the operating system's reason>"; the operating
+system's own message is shown without Rust's `IO error:` and `(os error N)`
+wrappers (the number is in the record's `osError` and the Errors line's
+`system error`); an I/O error the client library builds itself, not the
+operating system, is worded plainly too ("the LocalDB instance could not be
+started", "LocalDB could not be loaded on this computer", or, for any other
+text that names a library function or a hex code, "an input or output operation
+failed"); no platform function name, hex status or type name reaches
+the text report. A LocalDB start or query failure with a documented status a
+user can act on gets that status's sentence instead ("the LocalDB instance
+does not exist; check the instance name"), and the JSON record's `code` is the
+status's name (`LOCALDB_ERROR_UNKNOWN_INSTANCE`); other statuses keep the
+generic sentence, and `code` is `failed`. The JSON report keeps
+`tlsFailure` and its `phases` as they
+are, and its `errors[].message` has the same plain wording for the records of
+diagnose's own checks (`tls`, `client`, `sspi`, `gssapi`), with the platform's symbolic status of a TLS failure, when the
+library gives one, in the record's `code` (`SEC_E_UNTRUSTED_ROOT`); no string
+anywhere in the JSON carries the library's text. A period is never added after
+a URL a message ends with.
+
+Both limitations are stated once the checks they concern are asked for (the
+connection attempt, or with strict encryption the network checks), in the
+`limitations` of the text and the JSON report, which carry the same prose.
+`contractVersion` stays `1.0`.
 Certificate and redirect evidence comes from the diagnostic client (`mssql-tds`),
 never from the ODBC driver, which reports only its result. When the driver
-fails after its transport opened, the client's own attempt provides it. When
-the driver connects over TCP, the certificate is the one the client's
+fails after its transport opened, the client's own attempt provides it, except
+where it would only repeat what the driver did: after a refused login or
+database (an error SQL Server itself sent, such as 18456 or 4060) no second
+login is made, and for a login method diagnose does not model (such as a data
+source's `ActiveDirectoryMsi`) it makes none. Then, as after a driver success,
+the certificate and the pre-login and TLS times come from the one more
+connection described below, which goes only as far as the TLS handshake and
+never logs in, whatever the driver failed with, once the TCP connection was
+reached. The failure's classification, findings, errors and exit code are
+unchanged, and no connection is made when the TCP connection was not reached,
+when the driver could not be loaded or after a cancel. When that handshake
+itself fails or runs out of time, after a driver failure or a success alike,
+the connection attempt gets one informational finding ("A TLS handshake made
+by diagnose itself did not complete: <the client's reason>." or "... did not
+complete within the time limit."), which claims no cause and does not change
+the driver's result; the reason is quoted, so it is flagged for review before
+sharing. None is added when the handshake is not made (Strict encryption, a
+client certificate, a cancel) or when the connection attempt already reports
+the failed handshake. When the driver connects over TCP, the certificate is the one the client's
 preliminary attempt saw (with Strict encryption its transport includes the
 handshake) or, when it saw none, the one from one more connection that goes
 only as far as the TLS handshake (`DiagnosticStop::Tls`) and never logs in, so
@@ -328,8 +431,32 @@ driver failed and the diagnostic client then logged in for evidence and
 requested it; or `serverSpn`, the given `ServerSPN`, which sqlcmd's own driver
 is given too, also after the diagnostic client logged in for evidence. The
 driver forms its own SPN and reports neither it nor the package it negotiated,
-and a limitation says so; with a `ServerSPN`, the limitation says only that the
-driver does not report the package it negotiated.
+and a limitation says so (it says sqlcmd's own connection forms its own SPN);
+with a `ServerSPN`, the limitation says only that sqlcmd's own connection does
+not report the package it negotiated.
+These Kerberos entries (`spn`, `spnSource`, the client's Kerberos credentials
+with their records and findings, and the limitations about the SPN, the
+credentials and Kerberos encryption types) appear only for endpoints where
+Kerberos can apply, and the credentials are not read, nor the SPN looked up,
+for others. Where the login's
+endpoint is this computer over shared memory (no protocol prefix and a local
+name, or the driver reporting shared memory), or, on Windows only, the
+loopback over TCP (`localhost`, `.`, `(local)` or a loopback address; after a
+routing redirect, the host the last redirect named), the login ends on NTLM
+(Windows' Negotiate asks for the SPN first and falls back to NTLM, without an
+SPN, for a connection to this computer), so none of them is shown. When
+diagnose's own login to such an endpoint reports its security context, that
+decides: one that recorded its SPN, negotiated Kerberos, and did not end on NTLM or
+retry without the SPN, keeps the SPN, the credentials and the limitations;
+without such a login (only sqlcmd's own connection ran) the endpoint decides,
+as observed (shared memory and loopback TCP both ended on NTLM). The clock
+limitation is not shown for such an endpoint, as a clock difference matters only to
+Kerberos. Off Windows (Linux, macOS) a loopback login still uses
+Kerberos: GSSAPI forms an SPN for it, so the evidence stays. This computer's
+own name over TCP is an ordinary host: it keeps them. The transport is the one
+the driver reported or, when it reported none, the one the client's
+preliminary attempt ended on, or else where the client goes first. SQL login,
+access token and Microsoft Entra reports are unchanged.
 For the diagnostic client's own attempt it reports `securityPackage`, the
 package asked for (`Negotiate` on Windows, `Kerberos` elsewhere), also when its
 security context could not be made, and, once the
@@ -394,7 +521,8 @@ security package failed at the login without a code that explains it, and the
 cache held no valid ticket-granting ticket and no valid service ticket for the
 SPN, the login had no Kerberos credentials to present: a confirmed finding. It
 is not drawn when the login may have used other credentials: a valid ticket for
-a host-based SPN's service on another host name, which the Kerberos library can
+a host-based SPN's service on another host name (`service/host`, without a
+port or another component), which the Kerberos library can
 canonicalize the SPN's host name to, a valid service ticket when the SPN the
 login requested is not known, a valid ticket-granting ticket for another
 realm, which a login to a server in that realm can use (a limitation says
@@ -483,7 +611,8 @@ confirmed finding unless the client already reported that Negotiate chose it.
 sqlcmd's own driver connection runs native's fixed three-column query, so it
 reports no scheme. Session validation compares SQL Server's clock with this
 computer's, also when it reports no offset: a limitation says it is not the
-KDC's time. The report adds:
+KDC's time (not shown for a local endpoint, as above, where Kerberos does not
+apply). The report adds:
 
 - `executionStatus` (`completed`, `partial`, `canceled`, `failed`,
   `invalidInvocation`) and `diagnosticOutcome` (`passed`, `issueDetected`,
@@ -503,8 +632,9 @@ KDC's time. The report adds:
   one given its class's (42000 for classes 11 to 18, then HY000, then 01000),
   otherwise as received, not by class. In text, an error the driver has a
   wording for is printed as sqlcmd prints it
-  (`Sqlcmd: Error: mssql-tds : ...`), once when several addresses give the
-  same line; any other error is printed with its
+  (`Sqlcmd: Error: sqlcmd diagnose : ...` for an error of diagnose's own
+  checks), once when several addresses give the
+  same line, ending in one period; any other error is printed with its
   identifiers (SQL Server error, state and class, operating-system error,
   symbolic code). The JSON report keeps every error with its identifiers, the
   driver's wording as `errors[].text`, and `fromMessageText` where a
@@ -522,7 +652,8 @@ KDC's time. The report adds:
   (a read that failed, summarized as such in pre-login and login);
 - the specialist domain for a support handoff (`connectivity.network`,
   `security.tlsCertificate`, `security.authentication.sql`, ..., or
-  `undetermined` with candidates), never presented as a root cause; unless a
+  `undetermined` with candidates; the text report names them in words, such as
+  `not determined (could be: driver, network, SQL Server)`), never presented as a root cause; unless a
   diagnosed check named it, the text and `specialistDomain.note` say it is the
   area for a support handoff, not a confirmed cause;
 - limitations, such as the connection client used;
@@ -538,10 +669,11 @@ Both reports follow sqlcmd's locale (see [localization](localization.md)). In
 JSON only sqlcmd's own prose is translated: `sharingWarning`,
 `exitCategory.meaning`, `checks[].detail`, `findings[].text`, `limitations`, `reviewBeforeSharing`,
 `specialistDomain.note`, `client.osVersion`'s wording and sqlcmd's own
-`errors[].message`. Keys, ids, names, codes, statuses, exit codes and
+`errors[].message` (which includes the plain wording of diagnose's own TLS,
+client and security errors). Keys, ids, names, codes, statuses, exit codes and
 `contractVersion` are the same in every locale, as are texts sqlcmd does not
-own: SQL Server's, the operating system's and `mssql-tds`'s messages as
-received, and the driver's wording in `errors[].text`.
+own: SQL Server's and the operating system's messages as received, and the
+driver's wording in `errors[].text`.
 
 FR-097 observations are separate from required checks. After an observed
 session transport loss, `outOfScopeObservations` identifies recurrence/source
@@ -564,11 +696,18 @@ user names, Kerberos principals and logon accounts, and file paths (a Kerberos
 credentials cache's) are replaced with labels (`database-1`, `user-1`,
 `path-1`) that are stable within one run only, in the text and JSON report
 alike, and in error text where they appear as whole words. `--local-detail`
-shows them as they are (JSON `localDetail: true`). Text sqlcmd cannot
-classify, such as error messages, is flagged for review before sharing
-(the text report's note, and `reviewBeforeSharing` in JSON, in the text
-report's words: the errors note when the JSON has errors, and the findings
-note when a finding quotes a message), with or without local detail.
+shows them as they are (JSON `localDetail: true`); the text report's line
+about how they are shown is printed only when the run has a database or user
+name (a Kerberos principal or logon account is one). Text sqlcmd cannot
+classify, such as error messages, is flagged for review before sharing (the
+text report's note, on its own line after the list, and
+`reviewBeforeSharing` in JSON: the JSON keeps every error, a superseded one or
+a driver record sqlcmd does not print too, and shows its text, so it has the
+errors note whenever it holds any error (it covers the findings too), and
+otherwise the findings note when a finding quotes a message; the text report
+prints the errors note only when it prints an error, and otherwise the
+findings note when a finding quotes a message),
+with or without local detail.
 Certificate subject and SAN names and connection-option file paths
 (`AttachDBFileName`, `ServerCertificate`) are labelled the same way
 (`certificate-1`, `file-1`). The password is never part of the report, and
@@ -661,9 +800,27 @@ operation to finish before freeing its handles or callback state. A driver
 that does not honor statement cancellation may still wait for its configured
 timeout. Checks that have finished are retained; checks not started are marked
 canceled.
-`connectionAttempt.driver` names the ODBC driver. When a diagnostic evidence
+When a diagnostic evidence
 login was necessary, `connectionAttempt.diagnosticClient` says whether it
-connected or failed; it never replaces the authoritative ODBC result.
+connected or failed; it never replaces the authoritative ODBC result. No JSON
+key and no line of the text report carries the driver's product name (the
+driver's own messages, quoted as they are, can). In the text report, the
+Connection attempt row shows that evidence login's phases as an ordinary row
+does, whatever its outcome ("pre-login 4 ms, TLS 14 ms; certificate valid
+until ..." when it connected, without the login time; "pre-login 1 ms, TLS 5 ms
+FAILED; TLS failure: untrusted certificate chain" when it failed), with no
+"diagnose's own check" wrapper and nothing when it has no phases; whenever the
+row shows details of diagnose's own attempt, the Limitations say once that the
+evidence comes from diagnose's own connection. The JSON check keeps every
+phase, the login's included. The errors of diagnose's own attempts after
+sqlcmd's own connection failed, the evidence login and the handshake that stops
+before the login alike, are not recorded: the JSON `errors` lists what the text
+report prints (the driver's records and the preliminary checks' own), and what
+those attempts found stays in the findings (a failed handshake's reason, with
+its symbolic status), the check's fields and phases (`tlsFailure`,
+`failedPhase`, `diagnosticClient`), the classification and the limitations.
+No finding compares the two connections beyond the cases where the server
+refuses sqlcmd's connection but accepts diagnose's.
 
 `mssql-tds` is 64-bit only, so 32-bit builds (`win-x86`) leave diagnose out:
 there `mssql_sqlcmd_diagnostics_run` returns `MSSQL_SQLCMD_UNSUPPORTED`.

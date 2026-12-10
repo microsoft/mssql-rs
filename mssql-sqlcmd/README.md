@@ -45,7 +45,8 @@ The package does not supply automatic MSBuild integration.
 
 ## JSON output
 
-The formatter collects batches, result sets, row counts, and diagnostics into
+The formatter collects batches, result sets, row counts, server lists
+(`sqlcmd -L`), and diagnostics into
 a versioned JSON document. SQL values are strings, SQL NULL is JSON `null`,
 and batch text is included only when echo is enabled (`-e`).
 
