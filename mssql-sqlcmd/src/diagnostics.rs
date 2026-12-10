@@ -47,6 +47,7 @@ pub mod driver;
 pub mod driver_text;
 pub mod entra;
 mod kerberos;
+mod plain;
 pub mod redact;
 pub mod report;
 pub mod stages;
@@ -97,12 +98,17 @@ pub enum Authentication {
     /// authentication (Kerberos off Windows) otherwise, as the ODBC driver
     /// decides.
     EntraIntegrated,
+    /// A login method from outside the ones above, named by the data source's
+    /// `Authentication` keyword (e.g. `ActiveDirectoryMsi`). sqlcmd's ODBC
+    /// driver logs in with it; diagnose does not evaluate it, makes no login
+    /// of its own with it and assumes nothing about a login or password.
+    Other { name: String },
 }
 
 fn own_connection_succeeded_skip() -> Skip {
     Skip::not_applicable(
         "diagnose.skip.own_connection_succeeded",
-        "the preliminary diagnostic-client checks did not prevent sqlcmd's own connection \
+        "diagnose's preliminary checks did not prevent sqlcmd's own connection \
          from succeeding; its transport was not exposed",
         vec![],
     )
@@ -124,18 +130,20 @@ impl std::fmt::Debug for Authentication {
                 f.debug_struct("EntraAccessToken").finish_non_exhaustive()
             }
             Authentication::EntraIntegrated => f.write_str("EntraIntegrated"),
+            Authentication::Other { name } => f.debug_struct("Other").field("name", name).finish(),
         }
     }
 }
 impl Authentication {
     /// The method's name, as the `--format json` document names it.
-    pub fn name(&self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             Authentication::SqlPassword { .. } => "SqlPassword",
             Authentication::Integrated => "Integrated",
             Authentication::EntraPassword { .. } => "ActiveDirectoryPassword",
             Authentication::EntraAccessToken { .. } => "ActiveDirectoryAccessToken",
             Authentication::EntraIntegrated => "ActiveDirectoryIntegrated",
+            Authentication::Other { name } => name,
         }
     }
 
@@ -220,6 +228,8 @@ fn authentication_domains(
         (Authentication::EntraPassword { .. } | Authentication::EntraAccessToken { .. }, _)
         | (Authentication::EntraIntegrated, Some(IntegratedChoice::Entra)) => &[ENTRA_DOMAIN],
         (Authentication::EntraIntegrated, None) => &[ENTRA_DOMAIN, INTEGRATED_DOMAIN],
+        // Not modeled: the login can fail in the driver or at the server.
+        (Authentication::Other { .. }, _) => &["client.driver", "target.sqlServer"],
     }
 }
 
@@ -553,9 +563,22 @@ pub struct Request {
     /// The data source's `TransparentNetworkIPResolution` (`Some(true)` for
     /// `Enabled`): shown, but the diagnostic client does not model it.
     pub transparent_network_ip_resolution: Option<bool>,
+    /// The data source sets `ClientCertificate` (mutual TLS), which the
+    /// diagnostic client does not support: it makes no TLS handshake of its
+    /// own. Only whether it is set: its value can carry the private key's
+    /// password and is never given. The source is the data source, `dsn`.
+    pub client_certificate_set: bool,
 }
 
 impl Request {
+    /// Whether the diagnostic client may log in: not with a login method it
+    /// does not model, nor where it would need a TLS handshake with a client
+    /// certificate it does not support. Then only sqlcmd's own driver
+    /// connection evaluates the login.
+    fn logs_in_itself(&self) -> bool {
+        !matches!(self.authentication, Authentication::Other { .. }) && !self.client_certificate_set
+    }
+
     fn dedicated_admin_effective(&self) -> bool {
         self.dedicated_admin && self.dsn.is_none()
     }
@@ -628,13 +651,18 @@ pub(crate) fn date_of(timestamp: &str) -> &str {
     timestamp.get(..10).unwrap_or(timestamp)
 }
 
+/// The check field that carries the reason of a TLS failure for the
+/// text report's row (see [`plain::tls_row_reason`]); the JSON leaves it out.
+const TLS_ROW_REASON: &str = "tlsRowReason";
+
 /// The fields of the diagnostic client's own attempt that are shown on the
 /// check of sqlcmd's driver after the driver failed, in the order shown. A
 /// field `connection_attempt`, `redirect_evidence` or `certificate_evidence`
 /// produces is dropped on that path unless it is named here.
-const DRIVER_EVIDENCE_FIELDS: [&str; 18] = [
+const DRIVER_EVIDENCE_FIELDS: [&str; 19] = [
     "failedPhase",
     "tlsFailure",
+    TLS_ROW_REASON,
     "fedAuthRequired",
     "redirected",
     "redirectTarget",
@@ -938,6 +966,13 @@ impl LocalizedText {
     /// Text as it came, from outside sqlcmd's catalog.
     fn is_literal(&self) -> bool {
         self.id.is_none()
+    }
+
+    /// Text that is, or quotes in its own sentence, words from outside
+    /// sqlcmd (the operating system's), which may hold names sqlcmd cannot
+    /// recognize.
+    fn quotes_outside_text(&self) -> bool {
+        self.is_literal() || self.id == Some(plain::CERTIFICATE_FILE_UNREADABLE)
     }
 
     pub fn render(&self, locale: &str) -> String {
@@ -1372,7 +1407,13 @@ pub struct ErrorRecord {
     pub os_error: Option<i32>,
     /// A stable symbolic identifier, e.g. `refused` or `invalidPort`.
     pub code: Option<String>,
+    /// The words both reports show: plain, without the client library's or the
+    /// platform's function names, hex statuses and Rust wrappers. The
+    /// operating system's and the server's own words are kept as they are.
     pub message: LocalizedText,
+    /// The client library's own text for a TLS failure, kept only to read the
+    /// driver's wording from (see [`driver_text`]); no report shows it.
+    pub library_text: Option<String>,
     /// What a normal sqlcmd run prints for the same event, in the ODBC
     /// driver's wording (see [`driver_text`]); `None` when it has no equivalent.
     pub text: Option<LocalizedText>,
@@ -1401,6 +1442,7 @@ impl ErrorRecord {
             os_error: None,
             code: None,
             message: LocalizedText::literal(message.into()),
+            library_text: None,
             text: None,
             sql_state: None,
             printed: None,
@@ -1836,10 +1878,11 @@ fn run_prepared(
                 }),
                 Err(error) => {
                     diagnosis.status = ExecutionStatus::Failed;
+                    let words = plain::os_text(&error.to_string());
                     diagnosis.limitation_text(LocalizedText::new(
                         "diagnose.limitation.async_runtime",
-                        format!("The diagnosis could not start its async runtime: {error}."),
-                        vec![("error", error.to_string())],
+                        format!("The diagnosis could not start its async runtime: {words}."),
+                        vec![("error", words)],
                     ));
                 }
             }
@@ -1896,6 +1939,14 @@ struct Diagnosis {
     /// Where [`spn`](Self::spn) came from: `requested`, as a client recorded
     /// requesting it at login, or `derived` from the endpoint by diagnose.
     spn_source: &'static str,
+    /// Whether the login's endpoint is this computer in a way Kerberos does
+    /// not apply to (shared memory, or loopback over TCP), decided with the
+    /// connection attempt: no SPN, ticket cache or KDC is then involved.
+    local_endpoint: bool,
+    /// How the login's endpoint is classified as local or not (see
+    /// [`classify_endpoint`]); tests, whose mock servers are on the loopback,
+    /// set their own.
+    endpoint_classifier: EndpointClassifier,
     /// What the diagnostic client's security context reported at login.
     login_security: Option<kerberos::LoginSecurity>,
     /// The transport the run ended on, for wording its errors: the last one
@@ -2101,6 +2152,8 @@ impl Diagnosis {
             server: None,
             spn: None,
             spn_source: SPN_REQUESTED,
+            local_endpoint: false,
+            endpoint_classifier: classify_endpoint,
             login_security: None,
             transport: None,
             own_failure: None,
@@ -2114,9 +2167,11 @@ impl Diagnosis {
         }
     }
 
-    /// The words for `error`: sqlcmd's own, from the catalog, when it is the
-    /// time limit sqlcmd itself found ran out (see [`own_timeout`]); else the
-    /// client's, operating system's or server's, as they are.
+    /// The words for `error` in both reports: sqlcmd's own, from the
+    /// catalog, when it is the time limit sqlcmd itself found ran out (see
+    /// [`own_timeout`]); else plain words from its type (see [`plain`]), with
+    /// the operating system's and the server's messages as they are. The
+    /// client library's own text is never reported.
     fn failure_text(&self, error: &Error) -> LocalizedText {
         match &self.own_failure {
             Some(text)
@@ -2125,7 +2180,7 @@ impl Diagnosis {
             {
                 text.clone()
             }
-            _ => LocalizedText::literal(error.to_string()),
+            _ => plain::error_text(error),
         }
     }
 
@@ -2242,10 +2297,26 @@ impl Diagnosis {
         text: LocalizedText,
         quoted: &LocalizedText,
     ) {
-        if quoted.is_literal() {
+        if quoted.quotes_outside_text() {
             self.quoting_finding(certainty, check, text);
         } else {
             self.finding(certainty, check, text);
+        }
+    }
+
+    /// A finding for a classified failure, flagged for review when
+    /// `quotes_error` (see [`Classified::quotes_error`]).
+    fn classified_finding(
+        &mut self,
+        certainty: Certainty,
+        check: CheckId,
+        finding: LocalizedText,
+        quotes_error: bool,
+    ) {
+        if quotes_error {
+            self.quoting_finding(certainty, check, finding);
+        } else {
+            self.finding(certainty, check, finding);
         }
     }
 
@@ -2267,6 +2338,83 @@ impl Diagnosis {
                 self.checks.push(Check::skipped(*id, skip.clone()));
             }
         }
+    }
+
+    /// What the diagnostic client does not do for a login method it does not
+    /// model (`Authentication::Other`) or a client certificate (mutual TLS)
+    /// the data source sets, said once the checks that would have used it are
+    /// asked for. Neither value other than the method's name is ever given:
+    /// a certificate's value can carry its private key's password.
+    fn unmodeled_login_limitations(&mut self) {
+        if let Authentication::Other { name } = &self.request.authentication
+            && self.wants(Depth::ConnectionAttempt)
+        {
+            let method = name.clone();
+            let tail = "sqlcmd's own connection attempt shows whether it works.";
+            self.limitation_text(match self.request.sources.dsn_name(|s| &s.authentication) {
+                Some(dsn) => LocalizedText::new(
+                    "diagnose.limitation.authentication_not_evaluated",
+                    format!(
+                        "The data source {dsn} sets Authentication={method}. diagnose does not test this login method itself: {tail}"
+                    ),
+                    vec![("dsn", dsn), ("method", method)],
+                ),
+                None => LocalizedText::new(
+                    "diagnose.limitation.authentication_not_evaluated_unsourced",
+                    format!("The login method is {method}. diagnose does not test it itself: {tail}"),
+                    vec![("method", method)],
+                ),
+            });
+        }
+        if self.request.client_certificate_set {
+            let strict = self.request.encrypt == Encrypt::Strict;
+            if self.wants(Depth::ConnectionAttempt)
+                || (strict && self.wants(Depth::NetworkReachability))
+            {
+                let dsn = self
+                    .request
+                    .dsn
+                    .as_ref()
+                    .map(|dsn| dsn.name.clone())
+                    .unwrap_or_default();
+                self.limitation_text(LocalizedText::new(
+                    "diagnose.limitation.client_certificate",
+                    format!(
+                        "The data source {dsn} sets ClientCertificate. diagnose cannot present a client certificate, so it did not run its own TLS check and shows no server certificate details or TLS timing; sqlcmd's own connection attempt shows whether the connection works."
+                    ),
+                    vec![("dsn", dsn)],
+                ));
+            }
+            // With strict encryption (TDS 8.0) opening the transport includes
+            // the handshake.
+            if strict && self.wants(Depth::NetworkReachability) {
+                self.limitation_text(LocalizedText::new(
+                    "diagnose.limitation.client_certificate_strict_transport",
+                    "With strict encryption (-Ns) the connection starts with the TLS handshake, so diagnose's network checks made one without the client certificate. No certificate details are shown from it, and a failure there does not mean sqlcmd's own connection fails.",
+                    vec![],
+                ));
+            }
+        }
+    }
+
+    /// The connection attempt when sqlcmd's own driver made none and the
+    /// diagnostic client cannot log in (see `Request::logs_in_itself`): the
+    /// login is not evaluated, and the execution is partial.
+    fn login_not_evaluated(&mut self) {
+        self.checks.push(Check::skipped(
+            CheckId::ConnectionAttempt,
+            Skip::NotSupported(LocalizedText::new(
+                "diagnose.skip.login_not_evaluated",
+                "diagnose cannot test this login method or these data source settings itself; only sqlcmd's own connection attempt checks them.",
+                vec![],
+            )),
+        ));
+        self.authentication = Some(AuthOutcome::NotEvaluated);
+        self.status = ExecutionStatus::Partial;
+        self.skip_rest(
+            CheckId::ConnectionAttempt,
+            &Skip::BlockedBy(CheckId::ConnectionAttempt),
+        );
     }
 
     /// The client makes one connection attempt, as a normal run does, and
@@ -2293,8 +2441,12 @@ impl Diagnosis {
             // diagnostic connection gives the network evidence, without
             // logging in.
             _ if driver.is_some() => Some(DiagnosticStop::Transport),
+            // The diagnostic client cannot log in with this request (see
+            // `Request::logs_in_itself`): it only opens the transport.
+            _ if !self.request.logs_in_itself() => Some(DiagnosticStop::Transport),
             Depth::ConnectionAttempt | Depth::SessionValidation => None,
         };
+        self.unmodeled_login_limitations();
         if self.request.multi_subnet_failover && self.wants(Depth::NetworkReachability) {
             self.multi_subnet_failover_limitation(driver.is_some());
         }
@@ -2302,14 +2454,14 @@ impl Diagnosis {
         if self.request.failover_partner.is_some() {
             self.limitation_text(LocalizedText::new(
                 "diagnose.limitation.failover_partner",
-                "The data source sets Failover_Partner. The diagnostic client (mssql-tds) does not fail over to a partner server, and the native ODBC driver on Linux and macOS, where a data source is read, does not support database mirroring, so the evidence is of the principal server only.",
+                "The data source sets Failover_Partner. diagnose's own checks do not fail over to a partner server, and sqlcmd's own connection on Linux and macOS, where a data source is read, does not support database mirroring, so the evidence is of the principal server only.",
                 vec![],
             ));
         }
         if self.request.transparent_network_ip_resolution == Some(true) {
             self.limitation_text(LocalizedText::new(
                 "diagnose.limitation.transparent_network_ip_resolution",
-                "The data source enables TransparentNetworkIPResolution. The ODBC driver honors it in sqlcmd's own connection; the diagnostic client (mssql-tds) does not model it and tries the server's addresses its own way.",
+                "The data source enables TransparentNetworkIPResolution. sqlcmd's own connection honors it; diagnose's own checks do not model it and try the server's addresses their own way.",
                 vec![],
             ));
         }
@@ -2642,6 +2794,17 @@ impl Diagnosis {
             }
             return;
         }
+        if !self.request.logs_in_itself() {
+            // A pipe or shared memory that did not open (or timed out) is
+            // the connection attempt's failure, which that check reports as
+            // it does for any request; nothing is sent to log in or to
+            // handshake, as the attempt stopped at the transport.
+            let pipe_failed = primary.is_some_and(|g| !g.is_tcp() && !g.opened());
+            if !pipe_failed {
+                self.login_not_evaluated();
+                return;
+            }
+        }
         let all_groups = transports(&all);
         self.connection_attempt(
             target,
@@ -2787,7 +2950,12 @@ impl Diagnosis {
         if carrier == CheckId::ConnectionAttempt {
             self.authentication = Some(classified.auth);
         }
-        self.finding_quoting(Certainty::Confirmed, carrier, classified.finding, &text);
+        self.classified_finding(
+            Certainty::Confirmed,
+            carrier,
+            classified.finding,
+            classified.quotes_error,
+        );
         self.errors
             .extend(classified.errors.into_iter().map(|mut record| {
                 record.check = carrier;
@@ -2905,7 +3073,7 @@ impl Diagnosis {
                             vec![("ms", deadline_ms.to_string())],
                         )
                     },
-                    |text| LocalizedText::literal(text.trim_end_matches('.')),
+                    |text| plain::os_words(text.trim_end_matches('.')),
                 ),
             )
         } else {
@@ -3420,9 +3588,8 @@ impl Diagnosis {
                         step.detail(connect_stage::IO_KIND),
                         step.os_error(),
                     );
-                    let message = LocalizedText::literal(
-                        step.detail(connect_stage::ERROR).unwrap_or(result.name()),
-                    );
+                    let message =
+                        plain::os_words(step.detail(connect_stage::ERROR).unwrap_or(result.name()));
                     (result, step.os_error(), Some(message))
                 }
                 // Abandoned: the attempt's time limit dropped it before it
@@ -3831,7 +3998,7 @@ impl Diagnosis {
             )
         } else {
             match (pipe.detail(connect_stage::ERROR), ended) {
-                (Some(error), _) => LocalizedText::literal(error),
+                (Some(error), _) => plain::os_words(error),
                 (None, Ended::Failed(error)) => self.failure_text(error),
                 (None, _) => {
                     LocalizedText::new("diagnose.error.not_opened", "it was not opened", vec![])
@@ -3933,7 +4100,7 @@ impl Diagnosis {
         for step in group.tcp.iter().filter(|s| s.ok != Some(true)) {
             let address = step.detail(connect_stage::ADDRESS).unwrap_or_default();
             let message = match step.detail(connect_stage::ERROR) {
-                Some(error) => LocalizedText::literal(error),
+                Some(error) => plain::os_words(error),
                 None => {
                     LocalizedText::new("diagnose.error.not_connected", "it did not connect", vec![])
                 }
@@ -4029,7 +4196,7 @@ impl Diagnosis {
             match group.pipe {
                 Some(pipe) if !group.opened() => {
                     let reason = match pipe.detail(connect_stage::ERROR) {
-                        Some(error) => LocalizedText::literal(error),
+                        Some(error) => plain::os_words(error),
                         None => LocalizedText::new(
                             "diagnose.error.not_opened",
                             "it was not opened",
@@ -4125,7 +4292,7 @@ impl Diagnosis {
                         })
                         .collect();
                     let phase_message = |step: &Step| match step.detail(connect_stage::ERROR) {
-                        Some(error) => LocalizedText::literal(error),
+                        Some(error) => plain::phase_words(step.stage, error),
                         None => LocalizedText::new(
                             step.stage.title_id(),
                             step.stage.title_english(),
@@ -4226,7 +4393,7 @@ impl Diagnosis {
                     check.id,
                     Skip::not_applicable(
                         "diagnose.skip.diagnostic_stage_not_observed",
-                        "the diagnostic client stopped before this stage; sqlcmd's own driver makes the connection attempt",
+                        "diagnose's own check stopped before this stage; sqlcmd's own connection makes the connection attempt",
                         vec![],
                     ),
                 );
@@ -4273,9 +4440,12 @@ impl Diagnosis {
         let mut check = Check::new(CheckId::ConnectionAttempt, Coverage::Passed);
         check.duration_ms = Some(outcome.connect_ms.min(millis(started)));
         check.deadline_ms = Some(self.request.timeout_ms());
-        if let Some(name) = &outcome.driver_name {
-            check.fields.push(Field::plain("driver", name.clone()));
-        }
+        self.local_endpoint = self.endpoint_is_local(
+            outcome
+                .cell(driver::column::TRANSPORT)
+                .map(driver::transport_name),
+            preliminary,
+        );
         if outcome.connected {
             self.errors
                 .extend(driver_records(&outcome, CheckId::ConnectionAttempt));
@@ -4288,9 +4458,9 @@ impl Diagnosis {
             }
             if self.request.authentication == Authentication::EntraIntegrated {
                 self.limitation_text(LocalizedText::new(
-                    "diagnose.limitation.integrated_choice_not_reported",
-                    "sqlcmd's driver does not report whether the ActiveDirectoryIntegrated login \
-                     used Microsoft Entra or Windows authentication (Kerberos off Windows).",
+                    "diagnose.limitation.integrated_choice_unreported",
+                    "sqlcmd does not say whether this -G login used Microsoft Entra or Windows \
+                     authentication (Kerberos on Linux and macOS).",
                     vec![],
                 ));
             }
@@ -4365,19 +4535,23 @@ impl Diagnosis {
         // SQL Server itself refused the connection: an error the server raised
         // has its number and a SQLSTATE the driver's own errors (08001, 08S01,
         // HYT00, IM...) do not use. The driver gives no severity at login.
-        let server_refused = records.iter().any(|r| {
+        let server_refused_by = |r: &ErrorRecord| {
             r.number.is_some()
                 && (r.class.is_some()
                     || r.sql_state
                         .as_deref()
                         .is_some_and(|s| matches!(s, "28000" | "42000" | "37000" | "08004")))
-        });
-        let refused_login = any_error(&LOGIN_ERRORS);
+        };
+        let server_refused = records.iter().any(server_refused_by);
+        // A database that could not be opened comes after a login that
+        // worked: the 18456 SQL Server sends with its 4060 is not an
+        // authentication failure.
         let refused_database = any_error(&DATABASE_ERRORS);
+        let refused_login = any_error(&LOGIN_ERRORS) && !refused_database;
         // 18452 is SQL Server refusing a login that used SSPI, but not of one
         // cause. An ActiveDirectoryIntegrated login gets the limitation once
         // the diagnostic client finds it to use SSPI, below.
-        let refused_18452 = any_error(&[18452]);
+        let refused_18452 = any_error(&[18452]) && !refused_database;
         if refused_18452 && self.logs_in_with_sspi() {
             self.limitation_text(kerberos::login_18452_limitation());
         }
@@ -4392,6 +4566,34 @@ impl Diagnosis {
         }
         let choice_open = self.request.authentication == Authentication::EntraIntegrated
             && self.integrated_choice.is_none();
+        // The finding quotes the record that decided the classification
+        // below, in the driver's order; with none, the first message.
+        let in_number =
+            |r: &ErrorRecord, numbers: &[u32]| r.number.is_some_and(|n| numbers.contains(&n));
+        let decided_by: Option<&ErrorRecord> = if refused_login {
+            records.iter().find(|r| in_number(r, &LOGIN_ERRORS))
+        } else if refused_database {
+            // Its finding is in sqlcmd's own words; nothing is quoted.
+            None
+        } else if token_failed {
+            records
+                .iter()
+                .find(|r| r.sql_state.as_deref() == Some(driver::ENTRA_TOKEN_FAILED))
+        } else if missing_driver {
+            records.iter().find(|r| {
+                r.sql_state
+                    .as_deref()
+                    .is_some_and(driver::driver_load_failure)
+            })
+        } else if server_refused {
+            records.iter().find(|r| server_refused_by(r))
+        } else {
+            None
+        };
+        let first = decided_by
+            .and_then(|r| r.text.clone())
+            .filter(|text| !text.render("en-US").is_empty())
+            .unwrap_or(first);
         let (coverage, domain, auth) = if refused_login {
             (
                 Coverage::Diagnosed,
@@ -4438,33 +4640,48 @@ impl Diagnosis {
         if token_failed {
             self.limitation_text(LocalizedText::new(
                 "diagnose.limitation.entra_token_failure_stage",
-                "sqlcmd's driver reports that it could not get a Microsoft Entra token (FA004); \
+                "sqlcmd's own connection reports that it could not get a Microsoft Entra token (FA004); \
                  its error does not tell acquiring the credential (a password, the Windows \
                  sign-in or a Kerberos ticket) apart from requesting the token.",
                 vec![],
             ));
         }
-        // The driver's own words, as they are: the finding quoting them is
+        // SQL Server accepted the login but not the database: said in
+        // diagnose's own words alone, as the driver's exact words are in the
+        // errors. Any other failure quotes the driver's words, which are
         // flagged for review.
-        let error = LocalizedArg::localized_text("error", &first);
-        let failed = match &outcome.driver_name {
-            Some(driver_name) => LocalizedText::new_with_args(
-                "diagnose.finding.driver_connection_failed",
-                format!("sqlcmd's own connection through {driver_name} failed: {first}"),
-                vec![LocalizedArg::text("driver", driver_name.clone()), error],
-            ),
-            None => LocalizedText::new_with_args(
-                "diagnose.finding.driver_connection_failed_unnamed",
-                format!("sqlcmd's own connection through its driver failed: {first}"),
-                vec![error],
-            ),
-        };
-        self.finding_quoting(
-            Certainty::Confirmed,
-            CheckId::ConnectionAttempt,
-            failed,
-            &first,
-        );
+        if refused_database {
+            self.finding(
+                Certainty::Confirmed,
+                CheckId::ConnectionAttempt,
+                LocalizedText::new(
+                    "diagnose.finding.database_not_opened",
+                    "SQL Server accepted the login but could not open the database: it may not \
+                     exist, or the login may have no access to it.",
+                    vec![],
+                ),
+            );
+        } else {
+            let error = LocalizedArg::localized_text("error", &first);
+            let failed = match &outcome.driver_name {
+                Some(_) => LocalizedText::new_with_args(
+                    "diagnose.finding.connection_to_server_failed",
+                    format!("sqlcmd's connection to the server failed: {first}"),
+                    vec![error],
+                ),
+                None => LocalizedText::new_with_args(
+                    "diagnose.finding.driver_connection_failed_unnamed",
+                    format!("sqlcmd's own connection failed: {first}"),
+                    vec![error],
+                ),
+            };
+            self.finding_quoting(
+                Certainty::Confirmed,
+                CheckId::ConnectionAttempt,
+                failed,
+                &first,
+            );
+        }
         self.errors.extend(records);
         // What the driver's own error shows goes on the check before the
         // diagnostic client's attempt, which a cancel can cut short: the stage
@@ -4506,6 +4723,7 @@ impl Diagnosis {
         // attempt shows the choice.
         let evidence = transport_opened
             && !missing_driver
+            && self.request.logs_in_itself()
             && (choice_open || !(refused_login || refused_database));
         // Whether the diagnostic client's login followed a routing redirect:
         // the SPN made for the endpoint is then the gateway's.
@@ -4520,20 +4738,53 @@ impl Diagnosis {
             // the client recorded requesting is the one shown. A given
             // ServerSPN is the driver's own and stays.
             let (transport, spn, spn_source) = (self.transport, self.spn.take(), self.spn_source);
+            let local_before = self.local_endpoint;
             let client = Box::pin(self.evidence_attempt(target)).await;
             self.transport = transport;
+            // The evidence login's own attempt classified its endpoint, which
+            // is another one than the driver's only after a routing redirect.
+            let redirected = last_redirect_host(self.recorder.steps().iter()).is_some();
+            if !redirected {
+                self.local_endpoint = local_before && !self.login_used_spn();
+            }
+            // Kerberos evidence the driver's check got before the redirect
+            // was known is of the gateway: a redirect to the loopback (on
+            // Windows) leaves none to show. The converse needs no change: the
+            // evidence login's own evidence (its SPN, ticket cache and
+            // limitations) is added when it is not local.
+            if self.local_endpoint && !local_before {
+                self.drop_kerberos_evidence(&mut check);
+            }
             match self.spn.take() {
-                Some(recorded) if self.request.server_spn.is_none() => {
+                Some(recorded) if self.request.server_spn.is_none() && !self.local_endpoint => {
                     diagnostic_client_spn(&mut check, &recorded);
                     self.spn = Some(recorded);
                     self.spn_source = SPN_DIAGNOSTIC_CLIENT;
                 }
                 _ => (self.spn, self.spn_source) = (spn, spn_source),
             }
-            let tds = self.checks.drain(checks..).next();
-            for error in &mut self.errors[errors..] {
-                error.superseded = true;
+            if self.local_endpoint {
+                self.spn = None;
+            } else if self.logs_in_with_sspi()
+                && let Some(given) = self.request.server_spn.clone()
+                && check.field("spn").is_none()
+            {
+                // The driver's own SPN, as given: shown once the final
+                // endpoint is one where Kerberos applies, also when the
+                // enrichment before the redirect had skipped a local one.
+                check
+                    .fields
+                    .push(Field::identifier("spn", given.clone(), Category::Spn));
+                check.fields.push(Field::plain("spnSource", SPN_SERVER_SPN));
+                self.spn = Some(given);
+                self.spn_source = SPN_SERVER_SPN;
             }
+            let tds = self.checks.drain(checks..).next();
+            // What diagnose's own login found stays in the findings, the
+            // check's fields and phases and the classification, but its
+            // errors are not recorded: sqlcmd's own connection failed, and
+            // its records are the report's errors.
+            self.errors.truncate(errors);
             // The result is the driver's: mssql-tds's own outcome is evidence.
             self.authentication = Some(auth);
             self.server = None;
@@ -4576,8 +4827,8 @@ impl Diagnosis {
                             CheckId::ConnectionAttempt,
                             LocalizedText::new(
                                 "diagnose.finding.server_refused_own_connection",
-                                "SQL Server refused sqlcmd's own connection but accepted the \
-                                 diagnostic client's (mssql-tds) with the same login and \
+                                "SQL Server refused sqlcmd's own connection but accepted a \
+                                 separate connection made by diagnose with the same login and \
                                  settings: the server treats the two connections differently.",
                                 vec![],
                             ),
@@ -4599,18 +4850,6 @@ impl Diagnosis {
                             "connectivity.network",
                             "target.sqlServer",
                         ]));
-                        self.finding(
-                            Certainty::Confirmed,
-                            CheckId::ConnectionAttempt,
-                            LocalizedText::new(
-                                "diagnose.finding.diagnostic_client_connected",
-                                "The diagnostic client (mssql-tds) connected to the same server \
-                                 with the same settings while sqlcmd's own driver connection \
-                                 failed. This difference does not establish the cause or rule \
-                                 out a server-side policy or a transient network failure.",
-                                vec![],
-                            ),
-                        );
                     }
                 } else if check.coverage == Coverage::Inconclusive && tds.coverage.failed() {
                     // Supplemental evidence can classify an undetermined driver failure.
@@ -4636,17 +4875,17 @@ impl Diagnosis {
                 match choice {
                     IntegratedChoice::Entra => LocalizedText::new(
                         "diagnose.finding.integrated_choice_entra",
-                        "The diagnostic client (mssql-tds) found that the server requires \
-                         Microsoft Entra on this encrypted connection; sqlcmd's driver, which \
-                         decides the same way, logs in with Microsoft Entra.",
+                        "A separate connection made by diagnose found that the server requires \
+                         Microsoft Entra on this encrypted connection; sqlcmd's own connection, \
+                         which decides the same way, logs in with Microsoft Entra.",
                         vec![],
                     ),
                     IntegratedChoice::Sspi => LocalizedText::new(
                         "diagnose.finding.integrated_choice_sspi",
-                        "The diagnostic client (mssql-tds) found that the server does not \
+                        "A separate connection made by diagnose found that the server does not \
                          require Microsoft Entra on this connection, or the connection is not \
-                         encrypted; sqlcmd's driver, which decides the same way, logs in with \
-                         Windows authentication (Kerberos off Windows).",
+                         encrypted; sqlcmd's own connection, which decides the same way, logs in \
+                         with Windows authentication (Kerberos off Windows).",
                         vec![],
                     ),
                 },
@@ -4662,7 +4901,34 @@ impl Diagnosis {
         if choice_open && refused_18452 && self.logs_in_with_sspi() {
             self.limitation_text(kerberos::login_18452_limitation());
         }
+        // The row shows details that came from diagnose's own attempt (its
+        // phases or certificate evidence), whatever its outcome: the
+        // Limitations say whose they are.
+        let own_details = check.field("diagnosticClient").is_some()
+            && (!check.subphases.is_empty()
+                || DRIVER_EVIDENCE_FIELDS
+                    .iter()
+                    .any(|key| check.field(key).is_some()));
         self.checks[driver_check] = check;
+        if own_details {
+            self.note_diagnostic_client();
+        }
+        // When diagnose makes no login of its own to show what the driver's
+        // attempt went through (a refused login or database is not repeated,
+        // and a login method diagnose does not model is not made), read the
+        // certificate and the pre-login and TLS times with a handshake that
+        // stops before logging in, as for a connected driver: no credentials
+        // are sent. It needs the TCP connection to have been reached.
+        if !missing_driver && !evidence && !cancel_requested() && endpoint.is_some() {
+            let transport = outcome
+                .cell(driver::column::TRANSPORT)
+                .map(driver::transport_name)
+                .filter(|transport| *transport != "other");
+            if on_the_tcp_path(transport, preliminary) {
+                self.certificate_from_steps(driver_check, preliminary);
+                self.certificate_attempt(driver_check).await;
+            }
+        }
         // The Kerberos evidence of a login found to use SSPI only now. After a
         // routing redirect the SPN is the one the client requested where it
         // was sent, if it got that far, never one made for the gateway. An SPN
@@ -4673,6 +4939,34 @@ impl Diagnosis {
             self.enrich_driver_check(driver_check, endpoint, evidence_left)
                 .await;
         }
+    }
+
+    /// Whether the login's endpoint is this computer in a way Kerberos does
+    /// not apply to: sqlcmd connected over shared memory, or, on Windows only,
+    /// over TCP to the loopback (Windows' Negotiate falls back to NTLM for a
+    /// connection to this computer; off Windows the GSSAPI login still forms
+    /// an SPN for the loopback). The transport is the one the driver
+    /// `reported` or, when it reported none (it failed, or named another one),
+    /// the one the preliminary attempt (`preliminary`) ended on, or else where
+    /// the client goes first. After a routing redirect the endpoint is the one
+    /// the last redirect named, not the target the run started from. This
+    /// computer's own name is local only for shared memory: over TCP it is an
+    /// ordinary host and Kerberos can apply.
+    fn endpoint_is_local(&self, reported: Option<&str>, preliminary: &[&Step]) -> bool {
+        (self.endpoint_classifier)(self.windows, self.target.as_ref(), reported, preliminary)
+    }
+
+    /// Whether the diagnostic connection's own login negotiated with the SPN
+    /// it asked for: its security context was made, so its SPN is recorded
+    /// (a context that cannot be made, or is not made in time, records only
+    /// the package asked for), and it neither ended on NTLM nor retried
+    /// without the SPN (what a Windows login to this computer does after the
+    /// SPN failed).
+    fn login_used_spn(&self) -> bool {
+        self.spn.is_some()
+            && self.login_security.as_ref().is_some_and(|security| {
+                !security.retried_without_spn && !security.negotiate_chose_ntlm()
+            })
     }
 
     /// Whether the login authenticates with SSPI (Kerberos off Windows): `-E`,
@@ -4694,13 +4988,40 @@ impl Diagnosis {
         }
     }
 
+    /// Takes back the Kerberos evidence of a check and the limitations about
+    /// it, once the endpoint it was shown for turns out to be a local one (a
+    /// routing redirect to the loopback): the SPN, its source, the ticket
+    /// cache, and the limitations about the SPN, the cache and encryption
+    /// types.
+    fn drop_kerberos_evidence(&mut self, check: &mut Check) {
+        check
+            .fields
+            .retain(|f| !matches!(f.key, "spn" | "spnSource" | "kerberosTicketCache"));
+        self.limitations.retain(|l| {
+            !l.id.is_some_and(|id| {
+                matches!(
+                    id,
+                    "diagnose.limitation.spn_is_server_spn"
+                        | "diagnose.limitation.spn_is_diagnostic_clients"
+                        | "diagnose.limitation.spn_not_canonicalized"
+                        | "diagnose.limitation.kerberos_spn_not_proof"
+                        | "diagnose.limitation.kerberos_cache_unverified"
+                        | "diagnose.limitation.kerberos_cache_not_checked"
+                        | "diagnose.limitation.kerberos_default_cache_only"
+                )
+            })
+        });
+    }
+
     async fn enrich_driver_check(
         &mut self,
         index: usize,
         endpoint: Option<&(String, u16)>,
         budget: Duration,
     ) {
-        if !self.logs_in_with_sspi() {
+        // Where Kerberos does not apply (a local endpoint) no SPN is
+        // requested and no ticket cache or KDC is involved: nothing to add.
+        if !self.logs_in_with_sspi() || self.local_endpoint {
             return;
         }
         // The callback's result is already stored if optional evidence is canceled.
@@ -4816,15 +5137,17 @@ impl Diagnosis {
         );
     }
 
-    /// After sqlcmd's own driver connected: `mssql-tds` connects once more,
-    /// only as far as the TLS handshake and never to log in, so the
+    /// After sqlcmd's own driver connected or failed: `mssql-tds` connects
+    /// once more, only as far as the TLS handshake and never to log in, so the
     /// certificate the server presents can be reported. It is a connection
     /// of its own, which the driver's does not stand for; a failure of it
-    /// is not the driver's result, so it adds nothing but the certificate.
+    /// is not the driver's result, so it adds nothing but an informational
+    /// finding that it did not complete.
     async fn certificate_attempt(&mut self, index: usize) {
         // The preliminary attempt already saw it (with Strict encryption its
         // transport includes the handshake): no second connection.
         if cancel_requested()
+            || self.request.client_certificate_set
             || self.request.encrypt == Encrypt::Strict
             || self.checks[index].field("certificateValidity").is_some()
         {
@@ -4833,7 +5156,7 @@ impl Diagnosis {
         self.recorder.clear();
         let context = self.client_context();
         let server = self.client_server.clone();
-        let _ = bounded(
+        let attempt = bounded(
             self.request.timeout() + Duration::from_secs(1),
             self.request.timeout().as_secs(),
             // Boxed: the client's connect future is large.
@@ -4848,6 +5171,65 @@ impl Diagnosis {
         let all: Vec<&Step> = steps.iter().collect();
         self.certificate_from_steps(index, &all);
         self.phases_from_steps(index, &all);
+        // A cancel can end the handshake: that is not a failure of it.
+        if cancel_requested() {
+            return;
+        }
+        let reason = match &attempt {
+            Ok(Ok(_)) => return,
+            Err(_) | Ok(Err(Error::TimeoutError(_))) => None,
+            Ok(Err(error)) => Some(plain::error_text(error)),
+        };
+        self.own_handshake_failed(reason);
+    }
+
+    /// Says that the TLS handshake diagnose made itself did not complete, for
+    /// `reason` (in plain words; the operating system's own are quoted) or,
+    /// with none, within the time limit. It claims no cause and the driver's
+    /// result stands. Not said twice: the connection attempt may already have
+    /// a finding of a failed handshake.
+    fn own_handshake_failed(&mut self, reason: Option<LocalizedText>) {
+        let said = |id: Option<&str>| {
+            id.is_some_and(|id| id.starts_with("diagnose.finding.tls_handshake_failed"))
+        };
+        if self
+            .findings
+            .iter()
+            .any(|f| f.check == CheckId::ConnectionAttempt && said(f.text.id))
+        {
+            return;
+        }
+        match reason {
+            Some(reason) => {
+                // The operating system's sentence ends with its own period.
+                let reason = if reason.is_literal() {
+                    LocalizedText::literal(reason.render("en-US").trim_end_matches(['.', ' ']))
+                } else {
+                    reason
+                };
+                let finding = LocalizedText::new_with_args(
+                    "diagnose.finding.tls_handshake_of_diagnose_failed",
+                    format!("A TLS handshake made by diagnose itself did not complete: {reason}."),
+                    vec![LocalizedArg::localized_text("reason", &reason)],
+                );
+                self.finding_quoting(
+                    Certainty::Informational,
+                    CheckId::ConnectionAttempt,
+                    finding,
+                    &reason,
+                );
+            }
+            None => self.finding(
+                Certainty::Informational,
+                CheckId::ConnectionAttempt,
+                LocalizedText::new(
+                    "diagnose.finding.tls_handshake_of_diagnose_timed_out",
+                    "A TLS handshake made by diagnose itself did not complete within the time \
+                     limit.",
+                    vec![],
+                ),
+            ),
+        }
     }
 
     /// Adds the pre-login and TLS times the diagnostic client measured in its
@@ -4882,8 +5264,10 @@ impl Diagnosis {
     /// none: the driver's result stays authoritative, and no login is made.
     fn certificate_from_steps(&mut self, index: usize, all: &[&Step]) {
         // After a redirect the evidence is the backend's: the preliminary
-        // attempt's certificate is the gateway's.
-        if self.checks[index].field("certificateValidity").is_some()
+        // attempt's certificate is the gateway's. With a client certificate
+        // the diagnostic client's handshake lacks it: not what sqlcmd's saw.
+        if self.request.client_certificate_set
+            || self.checks[index].field("certificateValidity").is_some()
             || self.checks[index].field("redirected").is_some()
         {
             return;
@@ -4900,7 +5284,7 @@ impl Diagnosis {
         if self.request.driver.is_some() {
             self.limitation_text(LocalizedText::new(
                 "diagnose.limitation.diagnostic_client",
-                "This evidence comes from the diagnostic client (mssql-tds), not from the ODBC driver sqlcmd uses for queries, so TLS and login behavior can differ from the connection a query would use.",
+                "This evidence comes from diagnose's own connection, not from the connection sqlcmd makes for a query, so TLS and login behavior can differ from the connection a query would use.",
                 vec![],
             ));
         }
@@ -5019,7 +5403,7 @@ impl Diagnosis {
         self.server_certificate_unusable = true;
         let seconds = self.request.timeout().as_secs();
         let limit = format!("{} MiB", MAX_SERVER_CERTIFICATE_FILE >> 20);
-        let tail = "so the diagnostic client did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.";
+        let tail = "so diagnose's own TLS check did not use it: its handshake is not compared with that certificate, and a failure of that handshake to trust the server's certificate says nothing about the file.";
         self.limitation_text(match unusable {
             CertificateFileUnusable::TimedOut => LocalizedText::new(
                 "diagnose.limitation.server_certificate_file_timed_out",
@@ -5364,11 +5748,12 @@ impl Diagnosis {
             }
             entra::TokenFileError::Unreadable(io) => {
                 record.os_error = io.raw_os_error();
+                let words = plain::strip_rust_wrappers(&io.to_string());
                 (
                     LocalizedText::new(
                         "diagnose.finding.access_token_file_unreadable",
-                        format!("The access token file given with -P could not be read: {io}"),
-                        vec![("error", io.to_string())],
+                        format!("The access token file given with -P could not be read: {words}"),
+                        vec![("error", words)],
                     ),
                     true,
                 )
@@ -5389,7 +5774,7 @@ impl Diagnosis {
             entra::TokenFileError::NotUtf16 => (
                 LocalizedText::new(
                     "diagnose.finding.access_token_file_not_utf16",
-                    "The access token file given with -P is not UTF-16LE text, the form in which sqlcmd passes the token to the driver.",
+                    "The access token file given with -P is not UTF-16LE text, the form sqlcmd expects for the token.",
                     vec![],
                 ),
                 false,
@@ -5607,6 +5992,9 @@ impl Diagnosis {
                 context.tds_authentication_method = method;
                 context.entra_integrated_sspi_fallback = true;
             }
+            // Never logged in with (`Request::logs_in_itself`): the context
+            // only serves the attempts that stop before login.
+            Authentication::Other { .. } => {}
         }
         if let Some(database) = &request.database {
             context.database = database.clone();
@@ -5677,16 +6065,16 @@ impl Diagnosis {
         self.limitation_text(if driver {
             LocalizedText::new(
                 "diagnose.limitation.multi_subnet_failover_evidence",
-                "sqlcmd's own connection used MultiSubnetFailover (-M); the diagnostic client's \
-                 (mssql-tds) evidence comes from connecting to the server's addresses over TCP \
-                 one at a time, not to all of them at once.",
+                "sqlcmd's own connection used MultiSubnetFailover (-M); diagnose's own network \
+                 checks connected to the server's addresses over TCP one at a time, not to \
+                 all of them at once.",
                 vec![],
             )
         } else {
             LocalizedText::new(
                 "diagnose.limitation.multi_subnet_failover",
                 "With MultiSubnetFailover (-M) sqlcmd connects to all of the server's addresses \
-                 at once; the diagnostic client (mssql-tds) did not use -M: it connected over \
+                 at once; diagnose's own checks did not use -M: they connected over \
                  TCP to the addresses one at a time.",
                 vec![],
             )
@@ -5980,6 +6368,7 @@ impl Diagnosis {
         if let Some(last) = last {
             self.transport = Some(last.protocol());
         }
+        self.local_endpoint = self.endpoint_is_local(None, all);
         // The SPN and security context are the login's on that transport too:
         // a gateway's login before a routing redirect is not the target's. A
         // login whose security context could not be made has only the package
@@ -5997,6 +6386,14 @@ impl Diagnosis {
             .map(str::to_string);
         self.spn_source = SPN_REQUESTED;
         self.login_security = login.and_then(kerberos::LoginSecurity::from_step);
+        // A Windows login to this computer asks for its SPN first and retries
+        // without it only after a failure, so the endpoint alone does not
+        // show that no SPN was used: when this login's own security context
+        // shows it negotiated with the SPN (and did not end on NTLM or retry
+        // without it), the Kerberos evidence is shown.
+        if self.local_endpoint && self.login_used_spn() {
+            self.local_endpoint = false;
+        }
         if let Some((required, choice)) = integrated {
             if let Some(required) = required {
                 check.fields.push(Field::plain("fedAuthRequired", required));
@@ -6013,9 +6410,9 @@ impl Diagnosis {
         if self.request.driver.is_none() {
             self.limitation_text(LocalizedText::new(
                 "diagnose.limitation.mssql_tds",
-                "The connection attempt is made with the mssql-tds client, which reports its \
-                 pre-login, TLS and login phases; it is not the ODBC driver sqlcmd uses for \
-                 queries, so TLS and login behavior can differ from a query run.",
+                "This connection attempt is diagnose's own, made separately from the connection \
+                 sqlcmd makes for a query. It reports its pre-login, TLS and login phases, but \
+                 TLS and login behavior can differ from a query run.",
                 vec![],
             ));
         }
@@ -6060,6 +6457,9 @@ impl Diagnosis {
                 }
                 if let Some(category) = classified.tls_category {
                     check.fields.push(Field::plain("tlsFailure", category));
+                    if let Some(reason) = plain::tls_row_reason(error) {
+                        check.fields.push(Field::plain(TLS_ROW_REASON, reason));
+                    }
                     // The certificate the stack rejected is not given up, and
                     // diagnose never accepts one it cannot validate to look at
                     // it (FR-055).
@@ -6104,11 +6504,11 @@ impl Diagnosis {
                     );
                 }
                 self.authentication = Some(classified.auth);
-                self.finding_quoting(
+                self.classified_finding(
                     Certainty::Confirmed,
                     CheckId::ConnectionAttempt,
                     classified.finding,
-                    &text,
+                    classified.quotes_error,
                 );
                 let mut errors = classified.errors;
                 // A pipe open the time limit abandoned, before any phase: the
@@ -6247,7 +6647,12 @@ impl Diagnosis {
     /// check that shows it. Where it looked (`KRB5CCNAME`, `default`, or the
     /// cache type), when it did.
     async fn kerberos_evidence(&mut self, check: &mut Check, budget: Duration) -> Option<String> {
+        // Where Kerberos does not apply (shared memory, loopback), no SPN is
+        // requested and no ticket cache or KDC is involved: none of it is
+        // shown.
+        let local = self.local_endpoint;
         if let Some(spn) = self.spn.clone()
+            && !local
             && check.field("spn").is_none()
         {
             check
@@ -6261,19 +6666,21 @@ impl Diagnosis {
             // The SPN and anything mssql-tds negotiated are its own, not what
             // sqlcmd's driver requested or negotiated; a given ServerSPN is
             // the driver's too.
-            if self.request.server_spn.is_some() {
+            if local {
+                // No SPN is shown, so none of its limitations applies.
+            } else if self.request.server_spn.is_some() {
                 self.limitation_text(LocalizedText::new(
                     "diagnose.limitation.spn_is_server_spn",
-                    "The SPN shown is the given ServerSPN, which sqlcmd's ODBC driver is also \
-                     given; the driver does not report the package it negotiated.",
+                    "The SPN shown is the given ServerSPN, which sqlcmd's own connection is also \
+                     given; sqlcmd's own connection does not report the package it negotiated.",
                     vec![],
                 ));
             } else if self.spn.is_some() {
                 self.limitation_text(LocalizedText::new(
                     "diagnose.limitation.spn_is_diagnostic_clients",
-                    "The SPN shown is the one the diagnostic client (mssql-tds) forms for this \
-                     endpoint; sqlcmd's ODBC driver forms its own SPN and does not report it, or \
-                     the package it negotiated.",
+                    "The SPN shown is the one diagnose forms for this endpoint; sqlcmd's own \
+                     connection forms its own SPN and does not report it, or the package it \
+                     negotiated.",
                     vec![],
                 ));
             }
@@ -6293,7 +6700,7 @@ impl Diagnosis {
                 check.fields.push(Field::plain("retriedWithoutSpn", "true"));
             }
         }
-        if check.field("kerberosTicketCache").is_some() {
+        if local || check.field("kerberosTicketCache").is_some() {
             return None;
         }
         let mut looked_in = None;
@@ -6432,8 +6839,8 @@ impl Diagnosis {
         // quoting it is flagged for review. The time-limit text is sqlcmd's.
         let (finding, quotes) = match error {
             Some(error) => {
-                let mut records =
-                    error_records(&error, &LocalizedText::literal(error.to_string()), id);
+                let plain = plain::error_text(&error);
+                let mut records = error_records(&error, &plain, id);
                 let lost = TransportLoss::from_error(&error);
                 // SQL Server's own error is about the server; a lost
                 // connection is the network's or the server's, which nothing
@@ -6472,14 +6879,14 @@ impl Diagnosis {
                     None => {
                         self.errors.extend(records);
                         (
-                            LocalizedText::new(
+                            LocalizedText::new_with_args(
                                 "diagnose.finding.session_query_failed",
                                 format!(
-                                    "The session was opened but a minimal query failed: {error}."
+                                    "The session was opened but a minimal query failed: {plain}."
                                 ),
-                                vec![("error", error.to_string())],
+                                vec![LocalizedArg::localized_text("error", &plain)],
                             ),
-                            true,
+                            plain.quotes_outside_text(),
                         )
                     }
                 }
@@ -6574,7 +6981,9 @@ impl Diagnosis {
         }
         if let Some(server_ms) = server_ms {
             let offset = server_ms - client_ms;
-            if self.logs_in_with_sspi() {
+            // Only a skew Kerberos would not tolerate matters, and Kerberos
+            // does not apply to a local endpoint: no limitation there.
+            if self.logs_in_with_sspi() && !self.local_endpoint {
                 self.limitation_text(LocalizedText::new(
                     "diagnose.limitation.clock_offset_not_kdc_time",
                     "Session validation compares SQL Server's clock with this computer's; it is \
@@ -6743,7 +7152,7 @@ fn resolver_failure(step: &Step) -> (&'static str, bool, LocalizedText) {
     } else {
         let text = error.unwrap_or_default();
         let (code, from_text) = dns_result_from(step.os_error(), text);
-        (code, from_text, LocalizedText::literal(text))
+        (code, from_text, plain::os_words(text))
     }
 }
 
@@ -7125,6 +7534,62 @@ fn last_redirect_end<'a>(steps: impl IntoIterator<Item = &'a Step>) -> Option<In
         .max()
 }
 
+/// The host the latest routing redirect named, when it named a host and a
+/// port: the endpoint the login ended on.
+fn last_redirect_host<'a>(steps: impl IntoIterator<Item = &'a Step>) -> Option<&'a str> {
+    steps
+        .into_iter()
+        .filter(|s| is_redirected_login(s) && s.detail(connect_stage::PORT).is_some())
+        .filter_map(|s| Some((s.ended, s.detail(connect_stage::HOST)?)))
+        .max_by_key(|(ended, _)| *ended)
+        .map(|(_, host)| host)
+}
+
+/// How the login's endpoint is classified: from whether the platform is
+/// Windows, the target, the transport the driver reported and the steps the
+/// preliminary attempt recorded; `true` when Kerberos does not apply to it
+/// (see [`Diagnosis::endpoint_is_local`]).
+type EndpointClassifier = fn(bool, Option<&Target>, Option<&str>, &[&Step]) -> bool;
+
+/// The real classifier of the login's endpoint, a pure function of its
+/// inputs.
+fn classify_endpoint(
+    windows: bool,
+    target: Option<&Target>,
+    reported: Option<&str>,
+    preliminary: &[&Step],
+) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    // A redirect that names a host without a port is no redirect here, as
+    // `redirect_hops` has it.
+    if let Some(host) = last_redirect_host(preliminary.iter().copied()) {
+        return windows && target::is_loopback_host(host);
+    }
+    let used = reported
+        .filter(|transport| *transport != "other")
+        .or_else(|| {
+            transports(preliminary)
+                .last()
+                .map(|transport| transport.protocol().name())
+        });
+    match used {
+        Some("sharedMemory") => true,
+        Some("tcp") => windows && target.is_loopback(),
+        Some(_) => false,
+        None => {
+            expected_pipe(target, windows) == Some(Protocol::SharedMemory)
+                || (windows
+                    && matches!(
+                        target.protocol,
+                        Protocol::Default | Protocol::Tcp | Protocol::Admin
+                    )
+                    && target.is_loopback())
+        }
+    }
+}
+
 /// The host and port each routing redirect named (`host:port`), in the order
 /// the client followed them.
 fn redirect_hops(steps: &[&Step]) -> Vec<String> {
@@ -7219,7 +7684,7 @@ fn driver_records(outcome: &driver::DriverOutcome, check: CheckId) -> Vec<ErrorR
 fn driver_could_not_run(status: i32) -> LocalizedText {
     LocalizedText::new(
         "diagnose.error.driver_connection_could_not_run",
-        format!("sqlcmd's driver connection could not run (status {status})"),
+        format!("sqlcmd's own connection could not run (status {status})"),
         vec![("status", status.to_string())],
     )
 }
@@ -7239,7 +7704,7 @@ fn first_driver_message(outcome: &driver::DriverOutcome, check: CheckId) -> Loca
         Some(message) => LocalizedText::literal(message),
         None => LocalizedText::new(
             "diagnose.error.no_driver_records",
-            "The driver returned no diagnostic message.",
+            "sqlcmd's own connection reported no diagnostic message.",
             vec![],
         ),
     }
@@ -7262,12 +7727,13 @@ fn driver_records_for_check(
 }
 
 /// Errors from the client, as error-chain records, every server error kept.
-/// `text` words the error (see `Diagnosis::failure_text`); the operating
-/// system's and the server's errors keep their own words.
-fn error_records(error: &Error, text: &LocalizedText, check: CheckId) -> Vec<ErrorRecord> {
+/// `plain` is the words both reports show for the error (see
+/// `Diagnosis::failure_text`): the client library's own text is not reported.
+/// The operating system's and the server's errors keep their own words.
+fn error_records(error: &Error, plain: &LocalizedText, check: CheckId) -> Vec<ErrorRecord> {
     let worded = |source, code: Option<&str>| {
         let mut record = ErrorRecord::new(source, check, String::new());
-        record.message = text.clone();
+        record.message = plain.clone();
         record.code = code.map(str::to_string);
         vec![record]
     };
@@ -7284,13 +7750,35 @@ fn error_records(error: &Error, text: &LocalizedText, check: CheckId) -> Vec<Err
             })
             .collect(),
         Error::Io(io) => {
-            let mut record = ErrorRecord::new("os", check, io.to_string());
-            record.os_error = io.raw_os_error();
-            record.code = Some(TcpResult::from_io(io).name().to_string());
-            vec![record]
+            // `plain` holds the words: the operating system's own, or a
+            // sentence for the client library's own I/O text. The code is the
+            // LocalDB status's name when the text carries a status `plain`
+            // maps, else the connect result of the error's kind and
+            // operating-system code (`failed` for the LocalDB texts, whose
+            // kinds name no connect result and which carry no
+            // operating-system code); the operating system's code, when there
+            // is one, is in `os_error`.
+            let library_text = io.to_string();
+            let code = plain::localdb_status_name(&library_text)
+                .unwrap_or_else(|| TcpResult::from_io(io).name());
+            let mut records = worded("os", Some(code));
+            records[0].os_error = io.raw_os_error();
+            records
         }
-        Error::Security(security) => kerberos::security_records(security, text, check),
-        _ if is_tls_error(error) => worded("tls", None),
+        // The Kerberos library's own error keeps its words, which the
+        // library gives for people; the package's records are in plain words.
+        Error::Security(security) => kerberos::security_records(security, plain, check),
+        _ if is_tls_error(error) => {
+            // The platform's symbolic status is the record's code; the text
+            // report names it in the reason.
+            let mut records = worded("tls", plain::tls_status(error).as_deref());
+            // A typed error's text can hold the user's certificate path: it
+            // is not read for the driver's wording either.
+            if plain::TlsReason::typed(error).is_none() {
+                records[0].library_text = Some(error.to_string());
+            }
+            records
+        }
         // The server closed the connection: a read that found its end.
         Error::ConnectionClosed(_) => worded("client", Some("connectionClosed")),
         // A time limit that ran out, as the session check marks its own.
@@ -7312,6 +7800,10 @@ struct Classified {
     tls_category: Option<&'static str>,
     from_message_text: bool,
     finding: LocalizedText,
+    /// The finding quotes the error's own words (the operating system's or
+    /// the server's), which may hold names sqlcmd cannot recognize: it is
+    /// flagged for review. A TLS failure in plain words quotes nothing.
+    quotes_error: bool,
     errors: Vec<ErrorRecord>,
     /// What the evidence does not establish.
     limitations: Vec<LocalizedText>,
@@ -7325,6 +7817,7 @@ fn classify_connection_error(
     choice: Option<IntegratedChoice>,
 ) -> Classified {
     let errors = error_records(error, text, CheckId::ConnectionAttempt);
+    let quotes_error = text.quotes_outside_text();
     let auth_domains = authentication_domains(authentication, choice);
     let reached_login = phase == Some(Stage::Login);
 
@@ -7362,6 +7855,7 @@ fn classify_connection_error(
             tls_category: None,
             from_message_text: false,
             limitations,
+            quotes_error,
             finding: match identifiers {
                 Some((state, class)) => LocalizedText::new_with_args(
                     "diagnose.finding.server_ended_login_with_identifiers",
@@ -7412,6 +7906,7 @@ fn classify_connection_error(
                     auth: AuthOutcome::Failed,
                     tls_category: None,
                     from_message_text: false,
+                    quotes_error,
                     finding: signal.finding(&code),
                     errors,
                     limitations: Vec::new(),
@@ -7423,10 +7918,11 @@ fn classify_connection_error(
                 auth: AuthOutcome::Failed,
                 tls_category: None,
                 from_message_text: false,
-                finding: LocalizedText::new(
+                quotes_error,
+                finding: LocalizedText::new_with_args(
                     "diagnose.finding.integrated_auth_client_failed",
-                    format!("Integrated authentication failed on the client: {security}"),
-                    vec![("error", security.to_string())],
+                    format!("Integrated authentication failed on the client: {text}"),
+                    vec![LocalizedArg::localized_text("error", text)],
                 ),
                 errors,
                 limitations: vec![kerberos::generic_failure_limitation()],
@@ -7435,7 +7931,8 @@ fn classify_connection_error(
     }
 
     if phase == Some(Stage::Tls) || is_tls_error(error) {
-        let category = tls_category(error);
+        let reason = plain::TlsReason::of(error);
+        let category = reason.and_then(plain::TlsReason::category);
         // The client's own certificate errors are definite evidence; a
         // category read from the error text is weaker.
         let typed = matches!(
@@ -7462,26 +7959,25 @@ fn classify_connection_error(
         for record in &mut errors {
             record.from_message_text |= from_message_text;
         }
+        let plain_failure = is_tls_error(error) || reason.is_some();
         return Classified {
             coverage,
             domain,
             auth: AuthOutcome::NotEvaluated,
             tls_category: category,
             from_message_text,
-            finding: match category {
-                Some(category) => LocalizedText::new_with_args(
-                    "diagnose.finding.tls_handshake_failed_with_category",
-                    format!("The TLS handshake failed ({category}): {text}"),
-                    vec![
-                        LocalizedArg::text("category", category.to_string()),
-                        LocalizedArg::localized_text("error", text),
-                    ],
-                ),
-                None => LocalizedText::new_with_args(
+            // A handshake failure in plain words quotes nothing.
+            quotes_error: quotes_error && !plain_failure,
+            finding: if plain_failure {
+                plain::tls_finding(error)
+            } else {
+                // The handshake ended for another reason, such as the time
+                // limit: that reason, in plain words.
+                LocalizedText::new_with_args(
                     "diagnose.finding.tls_handshake_failed",
                     format!("The TLS handshake failed: {text}"),
                     vec![LocalizedArg::localized_text("error", text)],
-                ),
+                )
             },
             errors,
             limitations: Vec::new(),
@@ -7505,6 +8001,7 @@ fn classify_connection_error(
         },
         tls_category: None,
         from_message_text: false,
+        quotes_error,
         finding: match phase {
             Some(phase) => LocalizedText::new_with_args(
                 "diagnose.finding.connection_attempt_failed_during_phase",
@@ -7707,6 +8204,10 @@ fn ssrp_local_failure(code: &str, os_error: Option<i32>) -> bool {
 /// the underlying error's text (`detail`), as evidence only: the client's
 /// own message also says what to do about it, and names the server.
 fn ssrp_problem_text(code: &str, detail: Option<&str>) -> LocalizedText {
+    // The underlying error's text is the operating system's, without Rust's
+    // wrappers.
+    let detail = detail.map(plain::os_text);
+    let detail = detail.as_deref();
     // A message with the underlying error's text, or without it.
     let detailed = |with: &'static str, english: &str, plain: &'static str| match detail {
         Some(detail) => LocalizedText::new(
@@ -7788,24 +8289,26 @@ fn is_tls_error(error: &Error) -> bool {
         .contains("tls handshake")
 }
 
-/// The kind of TLS failure: `expired`, `trustChain`, `hostnameMismatch`,
-/// `protocol`, `cipher`, or `reset` for a handshake the peer ended. Typed
-/// errors first, then the error text (Schannel and OpenSSL wording).
-fn tls_category(error: &Error) -> Option<&'static str> {
-    match error {
-        Error::CertificateExpired => return Some("expired"),
-        // A pinned certificate that differs from the server's is not the
-        // certificate the connection trusts; it says nothing about the name.
-        Error::CertificateMismatch => return Some("trustChain"),
-        Error::NoServerCertificate => return Some("trustChain"),
-        _ => {}
-    }
-    let text = error.to_string().to_ascii_lowercase();
+/// The kind of TLS failure a text names by Schannel's and OpenSSL's wording
+/// (and Security.framework's validity names): `expired`, `trustChain`,
+/// `hostnameMismatch`, `protocol`, `cipher`, or `reset` for a handshake the
+/// peer ended. Only [`plain::TlsReason::of_text`] reads it; the JSON's
+/// `tlsFailure` is the category of the reason.
+fn tls_category_by_needles(text: &str) -> Option<&'static str> {
+    let text = text.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| text.contains(n));
     if has(&[
         "sec_e_cert_expired",
         "certificate has expired",
         "cert_e_expired",
+        // Not yet valid is outside the validity period too. OpenSSL words it
+        // after "certificate verify failed", which the trust-chain check
+        // below would take, so it is looked for first; Security.framework
+        // names both by their status.
+        "not yet valid",
+        "not valid yet",
+        "cssmerr_tp_cert_expired",
+        "cssmerr_tp_cert_not_valid_yet",
     ]) {
         Some("expired")
     } else if has(&[
@@ -7869,11 +8372,24 @@ pub(crate) mod tests {
     ) -> Classified {
         classify_connection_error(
             error,
-            &LocalizedText::literal(error.to_string()),
+            &plain::error_text(error),
             phase,
             authentication,
             None,
         )
+    }
+
+    /// The endpoint classifier of tests, whose mock servers are on the
+    /// loopback: every endpoint is a remote one, where Kerberos applies,
+    /// unless a routing redirect names another.
+    fn remote_unless_redirected(
+        windows: bool,
+        target: Option<&Target>,
+        reported: Option<&str>,
+        steps: &[&Step],
+    ) -> bool {
+        last_redirect_host(steps.iter().copied()).is_some()
+            && classify_endpoint(windows, target, reported, steps)
     }
 
     pub(crate) fn request(server: &str, depth: Depth) -> Request {
@@ -7906,6 +8422,7 @@ pub(crate) mod tests {
             failover_partner: None,
             ip_address_preference: IpAddressPreference::Default,
             transparent_network_ip_resolution: None,
+            client_certificate_set: false,
         }
     }
 
@@ -8050,6 +8567,145 @@ pub(crate) mod tests {
         assert_eq!(c.auth, AuthOutcome::Succeeded);
     }
 
+    /// A certificate file that could not be read reaches the classifier
+    /// through the TLS phase (it is not a TLS error by type): its path gives
+    /// it no category, reason or status, and the finding quotes only the
+    /// operating system's reason.
+    #[test]
+    fn an_unreadable_certificate_file_in_the_tls_phase_has_no_reason_from_its_text() {
+        let error = Error::CertificateFileIoError {
+            path: "/certs/self-signed certificate SEC_E_UNTRUSTED_ROOT.pem".into(),
+            error: "Access is denied. (os error 5)".into(),
+        };
+        assert!(!is_tls_error(&error));
+        let classified = classify(&error, Some(Stage::Tls), &sql_login());
+        assert_eq!(classified.tls_category, None);
+        assert_eq!(classified.coverage, Coverage::Inconclusive);
+        assert!(!classified.from_message_text);
+        let finding = classified.finding.render("en-US");
+        assert!(
+            finding.contains("The TLS handshake failed: the server certificate file"),
+            "{finding}"
+        );
+        assert!(
+            !finding.contains("self-signed")
+                && !finding.contains("untrusted")
+                && !finding.contains("0x"),
+            "{finding}"
+        );
+        assert!(classified.errors.iter().all(|e| e.code.is_none()));
+    }
+
+    /// The path of a certificate file and the host a handshake names are the
+    /// user's input, not evidence: a path or host that holds a status or a
+    /// phrase the classifier looks for changes neither the JSON `tlsFailure`,
+    /// the `code`, nor the words of the reports. The guards in
+    /// `reason_and_status` are exercised directly in `plain.rs`.
+    #[test]
+    fn a_certificate_path_or_host_name_never_picks_the_tls_category() {
+        for needle in [
+            "self-signed certificate",
+            "not trusted",
+            "certificate verify failed",
+            "certificate has expired",
+            "SEC_E_UNTRUSTED_ROOT",
+            "error code -9807",
+            "invalid certificate chain",
+        ] {
+            let path = std::path::PathBuf::from(format!("/certs/{needle}.pem"));
+            for error in [
+                Error::CertificateNotFound { path: path.clone() },
+                Error::InvalidCertificateFormat { path: path.clone() },
+                Error::CertificateFileIoError {
+                    path: path.clone(),
+                    error: "Access is denied.".into(),
+                },
+            ] {
+                let classified = classify(&error, Some(Stage::Tls), &sql_login());
+                assert_eq!(classified.tls_category, None, "{error}");
+                assert!(!classified.from_message_text, "{error}");
+                assert!(
+                    classified.errors.iter().all(|e| !e.from_message_text),
+                    "{error}"
+                );
+                // No record has a status as its code, and nothing the
+                // reports word holds the path's words or a status.
+                let mut words = vec![classified.finding.render("en-US")];
+                for record in &classified.errors {
+                    assert_eq!(record.code, None, "{error}");
+                    assert!(record.library_text.is_none(), "{error}");
+                    words.push(record.message.render("en-US"));
+                }
+                words.push(plain::error_text(&error).render("en-US"));
+                for word in &words {
+                    assert!(
+                        !word.contains(needle) && !word.contains("(SEC_") && !word.contains("(err"),
+                        "{error}: {word}"
+                    );
+                }
+                let json = report::json(&report_of_failure(error)).unwrap();
+                assert!(!json.contains("tlsFailure"), "{json}");
+                assert!(!json.contains("trustChain"), "{json}");
+                assert!(!json.contains("\"code\": \"SEC_"), "{json}");
+                assert!(!json.contains("\"code\": \"errSS"), "{json}");
+            }
+        }
+
+        // A host that holds a needle: the reason and the status are those of
+        // the text after the host.
+        for (host, text, category, code) in [
+            (
+                "SEC_E_UNTRUSTED_ROOT",
+                "peer closed connection",
+                Some("reset"),
+                None,
+            ),
+            (
+                "sec_e_cert_expired",
+                "SEC_E_WRONG_PRINCIPAL",
+                Some("hostnameMismatch"),
+                Some("SEC_E_WRONG_PRINCIPAL"),
+            ),
+            ("not trusted", "something odd", None, None),
+            ("error code -9807", "something odd", None, None),
+            ("self-signed certificate", "something odd", None, None),
+            (
+                "certificate has expired",
+                "The validity period in the certificate exceeds the maximum allowed.",
+                Some("trustChain"),
+                Some("errSecCertificateValidityPeriodTooLong"),
+            ),
+        ] {
+            let on = |host: &str| Error::TlsHandshakeError {
+                source: text.into(),
+                expected_host: host.to_string(),
+            };
+            let error = on(host);
+            let classified = classify(&error, Some(Stage::Tls), &sql_login());
+            assert_eq!(classified.tls_category, category, "{host}: {text}");
+            let record = classified
+                .errors
+                .iter()
+                .find(|e| e.source == "tls")
+                .unwrap();
+            assert_eq!(record.code.as_deref(), code, "{host}: {text}");
+            // The words are those of an ordinary host.
+            let plain_host = on("db01");
+            assert_eq!(
+                classified.finding.render("en-US"),
+                classify(&plain_host, Some(Stage::Tls), &sql_login())
+                    .finding
+                    .render("en-US"),
+                "{host}: {text}"
+            );
+            assert_eq!(
+                plain::phase_words(Stage::Tls, &error.to_string()).render("en-US"),
+                plain::phase_words(Stage::Tls, &plain_host.to_string()).render("en-US"),
+                "{host}: {text}"
+            );
+        }
+    }
+
     #[test]
     fn tls_failures_are_classified_from_types_then_text() {
         // The client's typed certificate errors are diagnosed; a category
@@ -8086,12 +8742,13 @@ pub(crate) mod tests {
             untrusted.domain,
             Domain::specific("security.tlsCertificate")
         );
-        let qps_with_category = untrusted.finding.render("qps-ploc");
-        assert!(
-            qps_with_category.contains("(trustChain)"),
-            "{qps_with_category}"
+        let qps = untrusted.finding.render("qps-ploc");
+        assert!(qps.contains("[!!!"), "{qps}");
+        assert_eq!(
+            untrusted.finding.render("en-US"),
+            "The TLS handshake failed: the server's certificate chain was issued by an \
+             authority that is not trusted (SEC_E_UNTRUSTED_ROOT)."
         );
-        assert!(qps_with_category.contains("[!!!"), "{qps_with_category}");
         assert!(untrusted.from_message_text);
         assert!(untrusted.errors.iter().all(|e| e.from_message_text));
         assert_eq!(untrusted.auth, AuthOutcome::NotEvaluated);
@@ -8110,6 +8767,139 @@ pub(crate) mod tests {
         );
         assert_eq!(ip.tls_category, Some("hostnameMismatch"));
         assert_eq!(ip.coverage, Coverage::Classified);
+
+        // OpenSSL words a certificate that is not yet valid after "certificate
+        // verify failed": a validity failure, not an untrusted chain, which
+        // an unrelated verify failure still is.
+        for (text, category) in [
+            (
+                "error:0A000086:SSL routines::certificate verify failed:../ssl/statem/statem_clnt.c:1890: (certificate is not yet valid)",
+                "expired",
+            ),
+            (
+                "error:0A000086:SSL routines::certificate verify failed:../ssl/statem/statem_clnt.c:1890: (certificate has expired)",
+                "expired",
+            ),
+            (
+                "error:0A000086:SSL routines::certificate verify failed:../ssl/statem/statem_clnt.c:1890: (unable to get local issuer certificate)",
+                "trustChain",
+            ),
+        ] {
+            let classified = classify(
+                &Error::ImplementationError(text.to_string()),
+                Some(Stage::Tls),
+                &sql_login(),
+            );
+            assert_eq!(classified.tls_category, Some(category), "{text}");
+        }
+
+        // macOS: Security.framework's message for the status (the comment
+        // after the constant in SecBase.h) or `error code <N>`, as
+        // security-framework displays it. A status is a category and a
+        // symbolic name; the finding says it in words, with the name only.
+        for (message, category, name) in [
+            (
+                "invalid certificate chain",
+                "trustChain",
+                "errSSLXCertChainInvalid",
+            ),
+            (
+                "Invalid certificate chain",
+                "trustChain",
+                "errSSLXCertChainInvalid",
+            ),
+            (
+                "valid cert chain, untrusted root",
+                "trustChain",
+                "errSSLUnknownRootCert",
+            ),
+            (
+                "cert chain not verified by root",
+                "trustChain",
+                "errSSLNoRootCert",
+            ),
+            (
+                "The certificate was not trusted.",
+                "trustChain",
+                "errSecNotTrusted",
+            ),
+            ("chain had an expired cert", "expired", "errSSLCertExpired"),
+            (
+                "An expired certificate was detected.",
+                "expired",
+                "errSecCertificateExpired",
+            ),
+            (
+                "chain had a cert not yet valid",
+                "expired",
+                "errSSLCertNotYetValid",
+            ),
+            (
+                "The certificate is not yet valid.",
+                "expired",
+                "errSecCertificateNotValidYet",
+            ),
+            (
+                "peer host name mismatch",
+                "hostnameMismatch",
+                "errSSLHostNameMismatch",
+            ),
+            (
+                "A host name mismatch has occurred.",
+                "hostnameMismatch",
+                "errSecHostNameMismatch",
+            ),
+            ("error code -9807", "trustChain", "errSSLXCertChainInvalid"),
+            ("error code -9815", "expired", "errSSLCertNotYetValid"),
+            (
+                "TLS handshake failed for '127.0.0.1': The validity period in the certificate exceeds the maximum allowed.",
+                "trustChain",
+                "errSecCertificateValidityPeriodTooLong",
+            ),
+            (
+                "error code -67901",
+                "trustChain",
+                "errSecCertificateValidityPeriodTooLong",
+            ),
+        ] {
+            let error = Error::TlsHandshakeError {
+                source: message.into(),
+                expected_host: "127.0.0.1".to_string(),
+            };
+            let classified = classify(&error, Some(Stage::Tls), &sql_login());
+            assert_eq!(classified.tls_category, Some(category), "{message}");
+            assert_eq!(classified.coverage, Coverage::Classified, "{message}");
+            let finding = classified.finding.render("en-US");
+            assert!(
+                finding.contains(&format!("({name})")),
+                "{message}: {finding}"
+            );
+            assert!(
+                !finding.contains("-9")
+                    && !finding.contains("-67")
+                    && plain::leaks(&finding).is_empty(),
+                "{message}: {finding}"
+            );
+            let record = classified
+                .errors
+                .iter()
+                .find(|e| e.source == "tls")
+                .unwrap();
+            assert_eq!(record.code.as_deref(), Some(name), "{message}");
+        }
+        // A bare number that is not the status's is not read as one.
+        for message in [
+            "error code -98071",
+            "error code -9806",
+            "no certificate chain",
+        ] {
+            let error = Error::TlsHandshakeError {
+                source: message.into(),
+                expected_host: "127.0.0.1".to_string(),
+            };
+            let classified = classify(&error, Some(Stage::Tls), &sql_login());
+            assert_eq!(classified.tls_category, None, "{message}");
+        }
 
         let reset = classify(
             &Error::ImplementationError(
@@ -9802,6 +10592,7 @@ pub(crate) mod tests {
             let mut input = request("tcp:127.0.0.1,1433", Depth::SessionValidation);
             input.authentication = Authentication::Integrated;
             let mut diagnosis = Diagnosis::new(input);
+            diagnosis.endpoint_classifier = remote_unless_redirected;
             let target = self::input(&mut diagnosis).unwrap();
             diagnosis.ticket_cache = Some(delayed_cache);
             let mut outcome = driver_failure("28000", 18456, "Login failed");
@@ -10220,10 +11011,8 @@ pub(crate) mod tests {
             .iter()
             .find(|c| c.id == CheckId::ConnectionAttempt)
             .unwrap();
-        assert_eq!(
-            attempt.field("driver"),
-            Some("Microsoft ODBC Driver 18 for SQL Server")
-        );
+        // The driver's product name is in no field of the report.
+        assert_eq!(attempt.field("driver"), None);
         assert_eq!(attempt.field("transport"), Some("tcp"));
         let session = report
             .checks
@@ -10324,7 +11113,6 @@ pub(crate) mod tests {
         ));
         let mut request = request(&server, Depth::SessionValidation);
         request.driver = Some(hook);
-        let started = Instant::now();
         let report = run(request);
         assert_eq!(calls.lock().unwrap().len(), 1);
         let attempt = report
@@ -10349,14 +11137,303 @@ pub(crate) mod tests {
                  'sa'.."
             )
         );
-        // No second login: mssql-tds left no evidence errors, and the silent
-        // listener would have held it for the time limit.
+        // No second login: mssql-tds left no evidence errors and the check
+        // has no result of a login of diagnose's own. (The handshake that
+        // stops before the login is made, and holds for the time limit here.)
+        assert_eq!(attempt.field("diagnosticClient"), None, "{attempt:#?}");
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.text.render("en-US").starts_with(
+                    "sqlcmd's connection to the server failed: Login failed for user 'sa'."
+                )),
+            "{:#?}",
+            report.findings
+        );
         assert!(report.limitations.iter().all(|l| !l.contains("mssql-tds")));
         assert!(report.errors.iter().all(|e| !e.superseded));
-        assert!(
-            started.elapsed() < Duration::from_secs(15),
-            "{:?}",
-            started.elapsed()
+    }
+
+    /// A right password with a database that cannot be opened gets the
+    /// driver's 18456 and 4060 together: the database is what failed, in
+    /// either order, not the authentication. 18456 alone still is.
+    #[test]
+    fn a_login_refused_with_a_database_error_is_not_an_authentication_failure() {
+        let (_listener, server) = silent_listener();
+        let refused = || driver_failure("28000", 18456, "Login failed for user 'sa'.");
+        let database = || {
+            driver_failure(
+                "42000",
+                4060,
+                "Cannot open database \"nosuchdb\" requested by the login. The login failed.",
+            )
+        };
+        let both = |first: driver::DriverOutcome, second: driver::DriverOutcome| {
+            let mut outcome = first;
+            outcome.records.extend(second.records);
+            outcome
+        };
+        for outcome in [both(refused(), database()), both(database(), refused())] {
+            let (hook, calls) = fake_driver(outcome);
+            let mut request = request(&server, Depth::SessionValidation);
+            request.driver = Some(hook);
+            let report = run(request);
+            assert_eq!(calls.lock().unwrap().len(), 1);
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            assert_eq!(attempt.coverage, Coverage::Diagnosed, "{report:#?}");
+            assert_eq!(attempt.domain, Some(Domain::specific("target.sqlServer")));
+            assert_eq!(report.authentication, Some(AuthOutcome::Succeeded));
+            assert_eq!(report.outcome, DiagnosticOutcome::IssueDetected);
+            let numbers: Vec<_> = report.errors.iter().filter_map(|e| e.number).collect();
+            assert!(
+                numbers.contains(&18456) && numbers.contains(&4060),
+                "{numbers:?}"
+            );
+            let rendered = report::text(&report);
+            assert!(
+                rendered.contains("Login:     SqlPassword: succeeded"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("Specialist area: SQL Server"),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("SQL authentication"), "{rendered}");
+            assert!(rendered.contains("Login failed for user"), "{rendered}");
+            assert!(rendered.contains("Cannot open database"), "{rendered}");
+        }
+
+        // The SSPI refusal 18452 with a database error adds no limitation
+        // about the login; alone it does.
+        let limitation = kerberos::login_18452_limitation();
+        for (outcome, expected) in [
+            (driver_failure("28000", 18452, "Login failed."), true),
+            (
+                both(driver_failure("28000", 18452, "Login failed."), database()),
+                false,
+            ),
+        ] {
+            let (hook, _) = fake_driver(outcome);
+            let mut given = request(&server, Depth::ConnectionAttempt);
+            given.authentication = Authentication::Integrated;
+            given.driver = Some(hook);
+            let report = run_with(given, |diagnosis| diagnosis.windows = true);
+            assert_eq!(report.limitations.contains(&limitation), expected);
+        }
+    }
+
+    /// The finding for a failed driver connection quotes the record that
+    /// decided the classification, in the driver's order, and the first
+    /// message when none did; the errors keep every record in order.
+    #[test]
+    fn the_finding_quotes_the_driver_record_that_decided_the_classification() {
+        let (_listener, server) = silent_listener();
+        let records = |list: &[(&str, i32, &str)]| driver::DriverOutcome {
+            connect_ms: 12,
+            records: list
+                .iter()
+                .map(|(sql_state, native_error, message)| driver::DriverRecord {
+                    sql_state: (*sql_state).to_string(),
+                    native_error: *native_error,
+                    severity: (*native_error > 0).then_some(14),
+                    state: (*native_error > 0).then_some(1),
+                    message: (*message).to_string(),
+                    line: format!(
+                        "Sqlcmd: Error: Microsoft ODBC Driver 18 for SQL Server : {message}."
+                    ),
+                })
+                .collect(),
+            driver_name: Some("Microsoft ODBC Driver 18 for SQL Server".to_string()),
+            ..driver::DriverOutcome::default()
+        };
+        const LOGIN: &str = "Login failed for user 'sa'.";
+        const ATTRIBUTE: &str = "Driver's SQLSetConnectAttr failed";
+        const TOKEN: &str = "Could not get a Microsoft Entra token";
+        const TIMEOUT: &str = "TCP Provider: Timeout error [258].";
+        let cases: Vec<(&str, Authentication, driver::DriverOutcome, &str)> = vec![
+            (
+                "wrong password",
+                Authentication::SqlPassword {
+                    user: "sa".into(),
+                    password: "x".into(),
+                },
+                records(&[("28000", 18456, LOGIN)]),
+                LOGIN,
+            ),
+            (
+                "wrong password, then the attribute",
+                Authentication::SqlPassword {
+                    user: "sa".into(),
+                    password: "x".into(),
+                },
+                records(&[("28000", 18456, LOGIN), ("HY000", 0, ATTRIBUTE)]),
+                LOGIN,
+            ),
+            (
+                "Entra token failure",
+                entra_password(),
+                records(&[
+                    ("08001", 0, "Client unable to establish connection"),
+                    ("FA004", 0, TOKEN),
+                    ("HY000", 0, ATTRIBUTE),
+                ]),
+                TOKEN,
+            ),
+            (
+                "missing driver",
+                Authentication::Integrated,
+                records(&[
+                    ("HY000", 0, ATTRIBUTE),
+                    ("IM002", 0, "Data source name not found"),
+                ]),
+                "Data source name not found",
+            ),
+            (
+                "another server error",
+                Authentication::Integrated,
+                records(&[
+                    ("HY000", 0, ATTRIBUTE),
+                    ("42000", 233, "No process is on the other end of the pipe."),
+                ]),
+                "No process is on the other end of the pipe.",
+            ),
+            (
+                "timeout",
+                Authentication::Integrated,
+                records(&[
+                    ("08001", 0, TIMEOUT),
+                    ("HY000", 0, ATTRIBUTE),
+                    ("HYT00", 0, "Login timeout expired"),
+                ]),
+                TIMEOUT,
+            ),
+        ];
+        for (name, authentication, outcome, quoted) in cases {
+            let expected: Vec<String> = outcome.records.iter().map(|r| r.message.clone()).collect();
+            let (hook, _) = fake_driver(outcome);
+            let mut request = request(&server, Depth::ConnectionAttempt);
+            request.login_timeout_seconds = 1;
+            request.authentication = authentication;
+            request.driver = Some(hook);
+            let report = run(request);
+            let finding = report
+                .findings
+                .iter()
+                .find(|f| f.text.contains("sqlcmd's connection to the server failed"))
+                .unwrap_or_else(|| panic!("{name}: {:#?}", report.findings));
+            assert_eq!(
+                finding.text.render("en-US"),
+                format!("sqlcmd's connection to the server failed: {quoted}"),
+                "{name}"
+            );
+            assert!(finding.quotes_message, "{name}: {finding:#?}");
+            let messages: Vec<String> = report
+                .errors
+                .iter()
+                .filter(|e| e.source == "driver")
+                .map(|e| e.message.render("en-US"))
+                .collect();
+            assert_eq!(messages, expected, "{name}");
+        }
+    }
+
+    /// A database SQL Server would not open (4060, 4064) is said in
+    /// diagnose's own words alone, not flagged for review: the driver's exact
+    /// text is in the errors, which carry the review note. 18456 alone keeps
+    /// the quoted finding.
+    #[test]
+    fn a_database_that_cannot_be_opened_has_one_finding_in_diagnoses_own_words() {
+        let (_listener, server) = silent_listener();
+        let own_words = |report: &Report| -> Vec<(String, bool)> {
+            // The silent server never answers the handshake diagnose makes of
+            // its own: its informational finding is not the driver's.
+            report
+                .findings
+                .iter()
+                .filter(|f| {
+                    !f.text.id.is_some_and(|id| {
+                        id.starts_with("diagnose.finding.tls_handshake_of_diagnose")
+                    })
+                })
+                .map(|f| (f.text.render("en-US"), f.quotes_message))
+                .collect()
+        };
+        let run_with_records = |records: Vec<driver::DriverOutcome>| {
+            let mut outcome = driver::DriverOutcome::default();
+            for part in records {
+                outcome.connect_ms = part.connect_ms;
+                outcome.driver_name = part.driver_name;
+                outcome.records.extend(part.records);
+            }
+            let (hook, _) = fake_driver(outcome);
+            let mut request = request(&server, Depth::ConnectionAttempt);
+            request.login_timeout_seconds = 1;
+            request.driver = Some(hook);
+            run(request)
+        };
+        let login = || driver_failure("28000", 18456, "Login failed for user 'sa'.");
+        let own = "SQL Server accepted the login but could not open the database: it may not \
+                   exist, or the login may have no access to it.";
+        for (number, message) in [
+            (
+                4060,
+                "Cannot open database \"nosuchdb\" requested by the login. The login failed.",
+            ),
+            (4064, "Cannot open user default database. Login failed."),
+        ] {
+            let report = run_with_records(vec![login(), driver_failure("42000", number, message)]);
+            let findings = own_words(&report);
+            // Only the own-words finding: the exact driver text is in the errors.
+            assert_eq!(
+                findings,
+                [(own.to_string(), false)],
+                "{number}: {findings:#?}"
+            );
+            let rendered = report::text(&report);
+            assert!(
+                !rendered.contains("connection to the server failed"),
+                "{rendered}"
+            );
+            assert!(rendered.contains(message), "the errors keep it: {rendered}");
+            let note = "Review error messages before sharing: they may hold names sqlcmd cannot recognize.";
+            assert_eq!(rendered.matches(note).count(), 1, "{rendered}");
+            assert_eq!(rendered.matches("Review findings").count(), 0, "{rendered}");
+            let value: serde_json::Value =
+                serde_json::from_str(&report::json(&report).unwrap()).unwrap();
+            let texts: Vec<&str> = value["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|f| f["text"].as_str())
+                .filter(|text| !text.starts_with("A TLS handshake made by diagnose itself"))
+                .collect();
+            assert_eq!(texts, [own], "{number}");
+            assert_eq!(
+                value["reviewBeforeSharing"],
+                serde_json::json!([note]),
+                "{number}"
+            );
+            for internal in [
+                "mssql-tds",
+                "diagnostic client",
+                "ODBC driver",
+                "authoritative",
+            ] {
+                assert!(!own.contains(internal));
+            }
+        }
+
+        // 18456 alone keeps the quoted finding, flagged for review.
+        let report = run_with_records(vec![login()]);
+        assert_eq!(
+            own_words(&report),
+            [(
+                "sqlcmd's connection to the server failed: Login failed for user 'sa'.".to_string(),
+                true
+            )],
+            "{:#?}",
+            report.findings
         );
     }
 
@@ -10377,22 +11454,19 @@ pub(crate) mod tests {
         let finding = report
             .findings
             .iter()
-            .find(|f| {
-                f.text
-                    .contains("sqlcmd's own connection through its driver failed")
-            })
+            .find(|f| f.text.contains("sqlcmd's own connection failed"))
             .unwrap();
         assert!(
             finding
                 .text
-                .contains("sqlcmd's driver connection could not run (status -3)"),
+                .contains("sqlcmd's own connection could not run (status -3)"),
             "{finding:#?}"
         );
         assert!(!finding.quotes_message, "{finding:#?}");
         let error = report.errors.iter().find(|e| e.source == "driver").unwrap();
         assert_eq!(
             error.message.render("en-US"),
-            "sqlcmd's driver connection could not run (status -3)"
+            "sqlcmd's own connection could not run (status -3)"
         );
         assert!(error.printed.is_none());
         assert_eq!(report.outcome, DiagnosticOutcome::IssueDetected);
@@ -10421,13 +11495,13 @@ pub(crate) mod tests {
         );
         let driver = report.errors.iter().find(|e| e.source == "driver").unwrap();
         assert!(!driver.superseded);
-        let evidence: Vec<&ErrorRecord> = report
-            .errors
-            .iter()
-            .filter(|e| e.source != "driver")
-            .collect();
-        assert!(!evidence.is_empty(), "{:#?}", report.errors);
-        assert!(evidence.iter().all(|e| e.superseded), "{evidence:#?}");
+        // The evidence login's own errors are not recorded: the driver's are
+        // the report's, and the login's facts are in the check.
+        assert!(
+            report.errors.iter().all(|e| e.source == "driver"),
+            "{:#?}",
+            report.errors
+        );
         assert_eq!(report.outcome, DiagnosticOutcome::IssueDetected);
         let session = report
             .checks
@@ -10475,13 +11549,11 @@ pub(crate) mod tests {
         assert_eq!(driver.number, Some(17892));
         assert_eq!(driver.sql_state.as_deref(), Some("42000"));
         assert!(!driver.superseded);
-        let evidence: Vec<&ErrorRecord> = report
-            .errors
-            .iter()
-            .filter(|e| e.source != "driver")
-            .collect();
-        assert!(!evidence.is_empty(), "{report:#?}");
-        assert!(evidence.iter().all(|e| e.superseded));
+        assert!(
+            report.errors.iter().all(|e| e.source == "driver"),
+            "{:#?}",
+            report.errors
+        );
         let session = report
             .checks
             .iter()
@@ -10513,7 +11585,7 @@ pub(crate) mod tests {
             report
                 .limitations
                 .iter()
-                .any(|l| l.contains("mssql-tds client"))
+                .any(|l| l.contains("This connection attempt is diagnose's own"))
         };
         assert!(limitation(None));
         let (hook, calls) =
@@ -10625,7 +11697,7 @@ pub(crate) mod tests {
             ]))
         );
         assert!(
-            report.findings.iter().any(|f| f
+            report.findings.iter().all(|f| !f
                 .text
                 .contains("This difference does not establish the cause")),
             "{:#?}",
@@ -10690,9 +11762,13 @@ pub(crate) mod tests {
         assert_eq!(report.authentication, Some(AuthOutcome::Failed));
         assert_eq!(attempt.field("diagnosticClient"), Some("connected"));
         let text = report::text(&report);
-        assert!(text.contains("mssql-tds connected: pre-login"), "{text}");
-        // sqlcmd's driver made the attempt, not mssql-tds.
-        assert!(!text.contains("mssql-tds client"), "{text}");
+        assert!(text.contains("pre-login"), "{text}");
+        assert!(!text.contains("diagnose's own check:"), "{text}");
+        // sqlcmd's own connection made the attempt, not diagnose.
+        assert!(
+            !text.contains("This connection attempt is diagnose's own"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -11662,7 +12738,7 @@ pub(crate) mod tests {
                 not_found(),
                 failed(),
                 "nameResolutionFailed",
-                "the server name did not resolve: No such host is known. (os error 11001)",
+                "the server name did not resolve: No such host is known",
                 false,
             ),
             (
@@ -11948,7 +13024,7 @@ pub(crate) mod tests {
         for (stages, reason) in [
             (
                 unresolved_default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1500")]),
-                "No such host is known. (os error 11001)",
+                "No such host is known",
             ),
             (
                 cached_default_dac_stages(Some(true), &[RESOLVED, (cs::PORT, "1500")]),
@@ -14021,7 +15097,7 @@ pub(crate) mod tests {
         assert!(
             report.findings.iter().any(|f| f.text.render("en-US")
                 == "Shared memory to this computer opened, but the connection attempt over it \
-                    failed (The pipe is being closed.); without a protocol prefix sqlcmd then \
+                    failed (The pipe is being closed); without a protocol prefix sqlcmd then \
                     tries TCP, checked below."),
             "{:#?}",
             report.findings
@@ -14032,7 +15108,7 @@ pub(crate) mod tests {
             .find(|e| e.os_error == Some(232))
             .unwrap();
         assert!(phase.superseded, "{phase:#?}");
-        assert_eq!(phase.message.render("en-US"), "The pipe is being closed.");
+        assert_eq!(phase.message.render("en-US"), "The pipe is being closed");
         let attempt = checked(&report, CheckId::ConnectionAttempt);
         assert_eq!(attempt.field("transport"), None, "{attempt:#?}");
         assert_eq!(report.outcome, DiagnosticOutcome::Passed);
@@ -16541,7 +17617,11 @@ pub(crate) mod tests {
                 assert_eq!(errors.len(), 1, "{server}: {:#?}", report.errors);
                 assert_eq!(errors[0].check, id, "{server}");
                 assert_eq!(errors[0].code.as_deref(), Some("timedOut"), "{server}");
-                assert_eq!(errors[0].message.render("en-US"), error, "{server}");
+                assert_eq!(
+                    errors[0].message.render("en-US"),
+                    plain::os_text(error),
+                    "{server}"
+                );
                 // Worded as the driver words a pipe that did not open in
                 // time, as for the abandoned pipe: SNI's error 40 with
                 // `WaitNamedPipe`'s 121, `Login timeout expired` and the
@@ -16571,7 +17651,10 @@ pub(crate) mod tests {
                     report.errors
                 );
                 assert!(
-                    report.findings.iter().any(|f| f.text.contains(error)),
+                    report
+                        .findings
+                        .iter()
+                        .any(|f| f.text.contains(&plain::os_text(error))),
                     "{server}: {:#?}",
                     report.findings
                 );
@@ -16748,16 +17831,23 @@ pub(crate) mod tests {
         }
         assert_own_timeout_localized(&report, CheckId::ConnectionAttempt, "tcp:db01,1433");
 
-        // A client's own time-limit error stays what the client said.
+        // A client's own time-limit error is worded plainly, not as the
+        // client said it.
         let report = observed(
             request("tcp:db01,1433", Depth::SessionValidation),
             stages(),
             timed_out(),
         );
         assert!(
-            report.errors.iter().any(|e| e
+            report.errors.iter().any(|e| e.message.render("en-US")
+                == "the operation did not finish within the time limit"),
+            "{:#?}",
+            report.errors
+        );
+        assert!(
+            report.errors.iter().all(|e| !e
                 .message
-                .render("qps-ploc")
+                .render("en-US")
                 .contains("Timeout while connecting")),
             "{:#?}",
             report.errors
@@ -17059,6 +18149,82 @@ pub(crate) mod tests {
         assert_eq!(tcp.domain.as_ref().unwrap().primary, "client.platform");
         assert_eq!(report.execution_status, ExecutionStatus::Partial);
         assert_eq!(report.exit_code(), 3);
+    }
+
+    /// A pipe or shared memory that does not open, or does not answer in
+    /// time, is the connection attempt's failure also when the diagnostic
+    /// client cannot log in (a login method it does not model, a client
+    /// certificate) and sqlcmd's own driver made no attempt: it is not hidden
+    /// behind "login not evaluated", which is only for a transport that
+    /// opened. Nothing is probed beyond the transport either way.
+    #[test]
+    fn a_transport_failure_is_reported_when_the_login_cannot_be_evaluated() {
+        let pipe = r"\\.\pipe\SQLLocal\MSSQLSERVER";
+        let named = r"\\db01\pipe\sql\query";
+        let failures = || {
+            [
+                (
+                    request(&format!(r"np:{named}"), Depth::ConnectionAttempt),
+                    Stages::new().add(
+                        Stage::Pipe,
+                        Some(false),
+                        0,
+                        4,
+                        &[
+                            (cs::KIND, cs::KIND_NAMED_PIPE),
+                            (cs::PIPE_PATH, named),
+                            (cs::OS_ERROR, "2"),
+                            (
+                                cs::ERROR,
+                                "The system cannot find the file specified. (os error 2)",
+                            ),
+                        ],
+                    ),
+                    Ended::Failed(Error::Io(std::io::Error::from_raw_os_error(2))),
+                    None,
+                ),
+                (
+                    request("localhost", Depth::SessionValidation),
+                    Stages::new().add(
+                        Stage::Pipe,
+                        None,
+                        0,
+                        900,
+                        &[(cs::KIND, cs::KIND_SHARED_MEMORY), (cs::PIPE_PATH, pipe)],
+                    ),
+                    timed_out(),
+                    Some("sharedMemory"),
+                ),
+            ]
+        };
+        for index in 0..2 {
+            for (other, certificate) in [(true, false), (false, true), (true, true)] {
+                let (given, stages, ended, transport) = failures().into_iter().nth(index).unwrap();
+                let mut given = from_data_source(given);
+                if other {
+                    given.authentication = other_login();
+                }
+                given.client_certificate_set = certificate;
+                let report = observed(given, stages, ended);
+                let attempt = checked(&report, CheckId::ConnectionAttempt);
+                assert!(attempt.coverage.failed(), "{transport:?}: {report:#?}");
+                assert_eq!(attempt.field("transport"), transport, "{attempt:#?}");
+                assert!(
+                    report
+                        .errors
+                        .iter()
+                        .any(|e| !e.superseded && e.check == CheckId::ConnectionAttempt),
+                    "{transport:?}: {:#?}",
+                    report.errors
+                );
+                assert_ne!(report.outcome, DiagnosticOutcome::Passed);
+                // The transport opened is the other case: not evaluated.
+                assert!(
+                    !matches!(attempt.skip, Some(Skip::NotSupported(_))),
+                    "{attempt:#?}"
+                );
+            }
+        }
     }
 
     /// A pipe that is not there, with the real client: reachability fails
@@ -17787,9 +18953,7 @@ pub(crate) mod tests {
                 serde_json::from_str(&report::json(report).unwrap()).unwrap();
             value["reviewBeforeSharing"].clone()
         };
-        let report = failed(Some(Error::ProtocolError(
-            "the server on db01 closed the session".to_string(),
-        )));
+        let report = failed(Some(server_error(207, "Invalid column name 'sales'.")));
         let finding = report
             .findings
             .iter()
@@ -17798,13 +18962,9 @@ pub(crate) mod tests {
         assert!(finding.quotes_message, "{finding:#?}");
         let errors_note =
             "Review error messages before sharing: they may hold names sqlcmd cannot recognize.";
-        let findings_note =
-            "Review findings before sharing: they may hold names sqlcmd cannot recognize.";
-        // Each is flagged on its own: the error, and the finding quoting it.
-        assert_eq!(
-            review(&report),
-            serde_json::json!([errors_note, findings_note])
-        );
+        // One note, as the text prints it: the errors' note covers the
+        // finding quoting that error too.
+        assert_eq!(review(&report), serde_json::json!([errors_note]));
 
         let report = failed(None);
         let finding = report
@@ -18365,6 +19525,512 @@ pub(crate) mod tests {
         assert!(!unavailable(&pinned), "{:#?}", pinned.limitations);
     }
 
+    /// The text report of a TLS failure whose certificate chain is not
+    /// trusted is in plain words: no function name, status value or contract
+    /// token, in the Connection attempt row, the finding or the errors; the
+    /// JSON keeps its `tlsFailure` token, and its error record has the same
+    /// plain words with the symbolic status as its code.
+    #[test]
+    fn an_untrusted_chain_is_reported_in_plain_words() {
+        let raw = "TLS handshake failed for '127.0.0.1': InitializeSecurityContextW failed: \
+                   SEC_E_UNTRUSTED_ROOT (status=0x80090325)";
+        let stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "127.0.0.1"), (cs::ADDRESSES, "127.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                2,
+                &[(cs::ADDRESS, "127.0.0.1"), (cs::PORT, "1433")],
+            )
+            .add(Stage::Prelogin, Some(true), 2, 3, &[])
+            .add(Stage::Tls, Some(false), 3, 8, &[(cs::ERROR, raw)]);
+        let report = observed(
+            request("tcp:127.0.0.1,1433", Depth::ConnectionAttempt),
+            stages,
+            Ended::Failed(Error::TlsHandshakeError {
+                source:
+                    "InitializeSecurityContextW failed: SEC_E_UNTRUSTED_ROOT (status=0x80090325)"
+                        .into(),
+                expected_host: "127.0.0.1".to_string(),
+            }),
+        );
+        let text = report::text(&report);
+        assert!(
+            text.contains("TLS failure: untrusted certificate chain"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "[confirmed] The TLS handshake failed: the server's certificate chain was \
+                 issued by an authority that is not trusted (SEC_E_UNTRUSTED_ROOT)."
+            ),
+            "{text}"
+        );
+        assert!(plain::leaks(&text).is_empty(), "{text}");
+        assert!(!text.contains("trustChain"), "{text}");
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.text.contains("The TLS handshake failed"))
+            .unwrap();
+        assert!(!finding.quotes_message, "{finding:#?}");
+        // Classification is unchanged.
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.coverage, Coverage::Classified);
+        assert_eq!(attempt.field("tlsFailure"), Some("trustChain"));
+        // The JSON keeps the token, and its error record has the plain words
+        // the text report shows, with the symbolic status as its code.
+        let json = report::json(&report).unwrap();
+        assert!(json.contains("\"tlsFailure\": \"trustChain\""), "{json}");
+        assert!(plain::leaks(&json).is_empty(), "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let record = value["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["source"] == "tls")
+            .unwrap();
+        let reason = "the server's certificate chain was issued by an authority that is not \
+                      trusted (SEC_E_UNTRUSTED_ROOT)";
+        assert_eq!(record["message"], reason, "{record}");
+        assert_eq!(record["code"], "SEC_E_UNTRUSTED_ROOT", "{record}");
+        assert!(text.contains(reason), "{text}");
+        let texts: Vec<&str> = value["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["text"].as_str())
+            .collect();
+        assert!(
+            texts.iter().all(|t| plain::leaks(t).is_empty()),
+            "{texts:?}"
+        );
+        eprintln!("{text}");
+    }
+
+    /// The failures of diagnose's own checks the reports' wording is tested
+    /// with: TLS, certificate, operating system, client and security errors,
+    /// several with the platform's function names and hex statuses in their
+    /// text.
+    fn client_failures() -> Vec<Error> {
+        use mssql_tds::error::TimeoutErrorType;
+        use mssql_tds::security::SecurityError;
+        let tls = |text: &str| Error::TlsHandshakeError {
+            source: text.into(),
+            expected_host: "db01".to_string(),
+        };
+        let path = std::path::PathBuf::from("server.pem");
+        vec![
+            tls("InitializeSecurityContextW failed: SEC_E_UNTRUSTED_ROOT (status=0x80090325)"),
+            tls("InitializeSecurityContextW failed: SEC_E_WRONG_PRINCIPAL (status=0x80090322)"),
+            tls("InitializeSecurityContextW failed: CERT_E_EXPIRED (status=0x800B0101)"),
+            tls("InitializeSecurityContextW failed: unsupported protocol"),
+            tls("InitializeSecurityContextW failed: SEC_E_ALGORITHM_MISMATCH (status=0x80090331)"),
+            tls("InitializeSecurityContextW failed: peer closed connection"),
+            tls("InitializeSecurityContextW failed: SEC_E_INTERNAL_ERROR (status=0x80090304)"),
+            tls("something odd inside Some(x)"),
+            // macOS: a status the library shows by its number.
+            tls("error code -67901"),
+            Error::CertificateExpired,
+            Error::CertificateMismatch,
+            Error::NoServerCertificate,
+            Error::CertificateNotFound { path: path.clone() },
+            Error::CertificateFileIoError {
+                path: path.clone(),
+                error: "IO error: Access is denied. (os error 5)".into(),
+            },
+            Error::InvalidCertificateFormat { path },
+            Error::Io(std::io::Error::from_raw_os_error(if cfg!(windows) {
+                10054
+            } else {
+                104
+            })),
+            Error::TimeoutError(TimeoutErrorType::String("deadline has elapsed".into())),
+            Error::ConnectionClosed("Some(unexpected EOF)".into()),
+            Error::ConnectionError("Err(refused) Error::Odd".into()),
+            Error::ProtocolError("Error::Odd".into()),
+            Error::UsageError("Some(x)".into()),
+            Error::Security(SecurityError::AcquireCredentialsFailed {
+                code: 0x8009_030E,
+                message:
+                    "AcquireCredentialsHandleW failed: SEC_E_NO_CREDENTIALS (status=0x8009030E)"
+                        .into(),
+            }),
+            Error::Security(SecurityError::InitContextFailed {
+                code: 0x8009_0325,
+                message: "InitializeSecurityContextW failed (status=0x80090325)".into(),
+            }),
+            Error::Security(SecurityError::LoadLibraryFailed("secur32.dll".into())),
+            Error::Security(SecurityError::InternalError("gss_init_sec_context".into())),
+            Error::Security(SecurityError::InvalidToken),
+            Error::Io(std::io::Error::other(
+                "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C50107",
+            )),
+            Error::Io(std::io::Error::other(
+                "LocalDBGetInstanceInfo failed for instance 'typo' with error code: 0x89C50106",
+            )),
+            Error::Io(std::io::Error::other(
+                "Failed to load sqluserinstance.dll from 'x'. Error: not found (0x8007007E)",
+            )),
+            Error::Io(std::io::Error::other(
+                "QueryContextAttributesW(UNIQUE_BINDINGS) returned an empty buffer",
+            )),
+        ]
+    }
+
+    /// The report of a connection attempt that failed with `error`, at the
+    /// handshake for a TLS failure and at the login for any other.
+    fn report_of_failure(error: Error) -> Report {
+        let tls_failed = is_tls_error(&error)
+            || plain::TlsReason::of(&error)
+                .and_then(plain::TlsReason::category)
+                .is_some();
+        let mut stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                2,
+                &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+            )
+            .add(Stage::Prelogin, Some(true), 2, 3, &[]);
+        stages = if tls_failed {
+            stages.add(
+                Stage::Tls,
+                Some(false),
+                3,
+                8,
+                &[(cs::ERROR, "x (os error 10054)")],
+            )
+        } else {
+            stages.add(Stage::Tls, Some(true), 3, 5, &[]).add(
+                Stage::Login,
+                Some(false),
+                5,
+                6,
+                &[(cs::ERROR, "IO error: x (os error 1)")],
+            )
+        };
+        observed(
+            request("tcp:db01,1433", Depth::ConnectionAttempt),
+            stages,
+            Ended::Failed(error),
+        )
+    }
+
+    /// A certificate that is not yet valid (OpenSSL: "certificate verify
+    /// failed ... certificate is not yet valid") is a validity failure in the
+    /// finding, the row and the JSON alike, not an untrusted chain.
+    #[test]
+    fn a_not_yet_valid_certificate_is_a_validity_failure_everywhere() {
+        let stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "127.0.0.1"), (cs::ADDRESSES, "127.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                2,
+                &[(cs::ADDRESS, "127.0.0.1"), (cs::PORT, "1433")],
+            )
+            .add(Stage::Prelogin, Some(true), 2, 3, &[])
+            .add(Stage::Tls, Some(false), 3, 8, &[]);
+        let report = observed(
+            request("tcp:127.0.0.1,1433", Depth::ConnectionAttempt),
+            stages,
+            Ended::Failed(Error::TlsHandshakeError {
+                source: "error:0A000086:SSL routines::certificate verify failed: (certificate is \
+                         not yet valid)"
+                    .into(),
+                expected_host: "127.0.0.1".to_string(),
+            }),
+        );
+        let text = report::text(&report);
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("  Connection attempt"))
+            .unwrap();
+        assert!(
+            row.contains("TLS failure: certificate expired or not yet valid"),
+            "{row}"
+        );
+        assert!(!text.contains("untrusted certificate chain"), "{text}");
+        assert!(
+            text.contains(
+                "The TLS handshake failed: the server's certificate is outside its validity \
+                 period (it has expired or is not yet valid)."
+            ),
+            "{text}"
+        );
+        let json = report::json(&report).unwrap();
+        assert!(json.contains("\"tlsFailure\": \"expired\""), "{json}");
+        assert!(!json.contains("trustChain"), "{json}");
+    }
+
+    /// The Connection attempt row follows the reason of a TLS failure:
+    /// a pinned certificate that differs, or none presented, is not called an
+    /// untrusted chain, though the JSON's `tlsFailure` category is the same
+    /// `trustChain`; a real untrusted chain keeps its phrase.
+    #[test]
+    fn the_tls_row_follows_the_typed_reason_while_the_json_category_stays() {
+        let row_of = |error: Error| {
+            let stages = Stages::new()
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    0,
+                    1,
+                    &[(cs::HOST, "127.0.0.1"), (cs::ADDRESSES, "127.0.0.1")],
+                )
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    1,
+                    2,
+                    &[(cs::ADDRESS, "127.0.0.1"), (cs::PORT, "1433")],
+                )
+                .add(Stage::Prelogin, Some(true), 2, 3, &[])
+                .add(Stage::Tls, Some(false), 3, 8, &[]);
+            let report = observed(
+                request("tcp:127.0.0.1,1433", Depth::ConnectionAttempt),
+                stages,
+                Ended::Failed(error),
+            );
+            let text = report::text(&report);
+            let row = text
+                .lines()
+                .find(|l| l.starts_with("  Connection attempt"))
+                .unwrap()
+                .to_string();
+            let json = report::json(&report).unwrap();
+            assert!(json.contains("\"tlsFailure\": \"trustChain\""), "{json}");
+            assert!(!json.contains("tlsRowReason"), "{json}");
+            // The status's number, in either form, reaches no report.
+            for rendered in [&text, &json] {
+                // `leaks` finds the `error code -` form; the number is its
+                // own check.
+                assert!(!rendered.contains("-67901"), "{rendered}");
+                assert!(plain::leaks(rendered).is_empty(), "{rendered}");
+            }
+            (row, text)
+        };
+        let validity_too_long = "The TLS handshake failed: the server's certificate is valid for \
+                                 longer than this computer accepts \
+                                 (errSecCertificateValidityPeriodTooLong).";
+        let tls = |source: &str| Error::TlsHandshakeError {
+            source: source.into(),
+            expected_host: "127.0.0.1".to_string(),
+        };
+        for (error, phrase, finding) in [
+            (
+                Error::CertificateMismatch,
+                "TLS failure: certificate differs from the certificate file",
+                None,
+            ),
+            (
+                Error::NoServerCertificate,
+                "TLS failure: no server certificate presented",
+                None,
+            ),
+            // macOS (CI text): the certificate's validity period is longer
+            // than Apple's trust policy allows, by message and by number.
+            (
+                tls("The validity period in the certificate exceeds the maximum allowed."),
+                "TLS failure: certificate valid for longer than allowed",
+                Some(validity_too_long),
+            ),
+            (
+                tls("error code -67901"),
+                "TLS failure: certificate valid for longer than allowed",
+                Some(validity_too_long),
+            ),
+        ] {
+            let (row, text) = row_of(error);
+            assert!(row.contains(phrase), "{row}");
+            assert!(!text.contains("untrusted certificate chain"), "{text}");
+            if let Some(finding) = finding {
+                assert!(text.contains(finding), "{text}");
+            }
+        }
+        let (row, _) = row_of(Error::TlsHandshakeError {
+            source: "InitializeSecurityContextW failed: SEC_E_UNTRUSTED_ROOT (status=0x80090325)"
+                .into(),
+            expected_host: "127.0.0.1".to_string(),
+        });
+        assert!(
+            row.contains("TLS failure: untrusted certificate chain"),
+            "{row}"
+        );
+    }
+
+    /// A certificate file that could not be read is worded with the operating
+    /// system's reason in the text and the JSON, flagged for review.
+    #[test]
+    fn an_unreadable_certificate_file_is_reported_with_the_systems_reason() {
+        let report = report_of_failure(Error::CertificateFileIoError {
+            path: std::path::PathBuf::from("C:\\certs\\server.pem"),
+            error: "IO error: Access is denied. (os error 5)".to_string(),
+        });
+        let sentence =
+            "the server certificate file that was given could not be read: Access is denied";
+        let text = report::text(&report);
+        assert!(text.contains(sentence), "{text}");
+        assert!(plain::leaks(&text).is_empty(), "{text}");
+        assert!(!text.contains("server.pem"), "{text}");
+        let json = report::json(&report).unwrap();
+        assert!(plain::leaks(&json).is_empty(), "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let record = value["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["source"] == "client")
+            .unwrap_or_else(|| panic!("{json}"));
+        assert_eq!(record["message"], sentence, "{record}");
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.text.contains(sentence))
+            .unwrap_or_else(|| panic!("{:#?}", report.findings));
+        assert!(finding.quotes_message, "{finding:#?}");
+    }
+
+    /// A LocalDB instance that does not start is worded in plain words in the
+    /// finding, the Errors list and the JSON record, with the status's name as
+    /// the record's code: no function name or hex code of the library
+    /// (`sqlcmd diagnose -S "(localdb)\typo"`).
+    #[test]
+    fn a_localdb_start_failure_is_reported_in_plain_words() {
+        for (raw, sentence, code) in [
+            (
+                "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C50107",
+                "the LocalDB instance does not exist; check the instance name",
+                "LOCALDB_ERROR_UNKNOWN_INSTANCE",
+            ),
+            (
+                "LocalDBStartInstance failed for instance 'typo' with error code: 0x89C5FFFF",
+                "the LocalDB instance could not be started",
+                "failed",
+            ),
+            // The instance name is the user's: the status is the trailing one.
+            (
+                "LocalDBStartInstance failed for instance 'error code: 0x89C50107' with error code: 0x89C5011B",
+                "the LocalDB instance name contains invalid characters or is too long",
+                "LOCALDB_ERROR_INVALID_INSTANCE_NAME",
+            ),
+            (
+                "LocalDBGetInstanceInfo failed for instance 'x with error code: 0x89C50107' with error code: 0x89C5FFFF",
+                "the LocalDB instance's information could not be read",
+                "failed",
+            ),
+        ] {
+            let report = report_of_failure(Error::Io(std::io::Error::other(raw)));
+            let text = report::text(&report);
+            assert!(plain::leaks(&text).is_empty(), "{text}");
+            assert!(text.contains(sentence), "{text}");
+            let finding = report
+                .findings
+                .iter()
+                .map(|f| f.text.render("en-US"))
+                .find(|f| f.contains(sentence))
+                .unwrap_or_else(|| panic!("{:#?}", report.findings));
+            assert!(!finding.contains("0x"), "{finding}");
+            let json = report::json(&report).unwrap();
+            assert!(plain::leaks(&json).is_empty(), "{json}");
+            assert!(!json.contains("0x89C5"), "{json}");
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let record = value["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["source"] == "os")
+                .unwrap_or_else(|| panic!("{json}"));
+            assert_eq!(record["message"], sentence, "{record}");
+            assert_eq!(record["code"], code, "{record}");
+        }
+    }
+
+    /// No text report of a failure of diagnose's own checks shows the client
+    /// library's internals, whatever the error: platform function names, hex
+    /// statuses, Rust wrappers and type names.
+    #[test]
+    fn no_client_failure_leaks_internals_into_the_text_report() {
+        for error in client_failures() {
+            let label = format!("{error:?}");
+            let report = report_of_failure(error);
+            let text = report::text(&report);
+            assert!(plain::leaks(&text).is_empty(), "{label}: {text}");
+            for token in [
+                "trustChain",
+                "hostnameMismatch",
+                "notEvaluated",
+                "issueDetected",
+            ] {
+                assert!(!text.contains(token), "{label}: {token}\n{text}");
+            }
+            let json = report::json(&report).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            for key in ["findings", "limitations"] {
+                for entry in value[key].as_array().unwrap() {
+                    let prose = entry.as_str().or_else(|| entry["text"].as_str()).unwrap();
+                    assert!(plain::leaks(prose).is_empty(), "{label}: {key}: {prose}");
+                }
+            }
+        }
+    }
+
+    /// No string anywhere in the JSON report of a failure of diagnose's own
+    /// checks shows the client library's internals, and its error records
+    /// have the plain words the text report uses for the error, a TLS record
+    /// with the platform's symbolic status as its code.
+    #[test]
+    fn no_client_failure_leaks_internals_into_the_json_report() {
+        for error in client_failures() {
+            let label = format!("{error:?}");
+            let status = is_tls_error(&error)
+                .then(|| plain::tls_status(&error))
+                .flatten();
+            let words = plain::error_text(&error).render("en-US");
+            let report = report_of_failure(error);
+            let json = report::json(&report).unwrap();
+            assert!(plain::leaks(&json).is_empty(), "{label}: {json}");
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let records = value["errors"].as_array().unwrap();
+            assert!(!records.is_empty(), "{label}: {json}");
+            for record in records {
+                // The summaries the driver adds have a wording of their own.
+                let own = matches!(record["source"].as_str(), Some("tls" | "sspi" | "gssapi"))
+                    || (record["source"] == "client" && record["text"].is_null());
+                if own && record["superseded"].as_bool() != Some(true) {
+                    assert_eq!(record["message"], words.as_str(), "{label}: {record}");
+                }
+            }
+            if let Some(status) = status {
+                let record = records.iter().find(|e| e["source"] == "tls").unwrap();
+                assert_eq!(record["code"], status.as_str(), "{label}: {record}");
+            }
+        }
+    }
+
     /// The data source's ServerSPN, AttachDBFileName, ServerCertificate and
     /// IpAddressPreference reach the diagnostic client as the driver would
     /// use them (IPv4 first when none is given, as the driver does); without
@@ -18730,8 +20396,8 @@ pub(crate) mod tests {
         );
         assert!(
             report.limitations.iter().any(|l| l.contains(
-                "The SPN shown is the given ServerSPN, which sqlcmd's ODBC driver is also given; \
-                 the driver does not report the package it negotiated."
+                "The SPN shown is the given ServerSPN, which sqlcmd's own connection is also \
+                 given; sqlcmd's own connection does not report the package it negotiated."
             )),
             "{:#?}",
             report.limitations
@@ -18777,6 +20443,7 @@ pub(crate) mod tests {
             request.driver = Some(hook);
             request.server_spn = Some("MSSQLSvc/alias.contoso.com:1433".to_string());
             let report = run_with(request, |diagnosis| {
+                diagnosis.endpoint_classifier = remote_unless_redirected;
                 diagnosis.security_context_provider = Some(std::sync::Arc::new(MockCredentials));
             });
             assert_eq!(
@@ -18851,7 +20518,7 @@ pub(crate) mod tests {
         assert!(
             seen.limitations.iter().any(|l| l
                 .render("en-US")
-                .starts_with("This evidence comes from the diagnostic client")),
+                .starts_with("This evidence comes from diagnose's own connection")),
             "{:#?}",
             seen.limitations
         );
@@ -18904,6 +20571,1516 @@ pub(crate) mod tests {
             "{:#?}",
             store.all()
         );
+    }
+
+    /// A request as a data source that was found shapes it: its login method
+    /// and settings come from the data source `Prod`.
+    fn from_data_source(mut given: Request) -> Request {
+        given.dsn = Some(Dsn {
+            name: "Prod".to_string(),
+            status: DsnStatus::Found,
+        });
+        given.sources.authentication = Some(SettingOrigin::dsn("Prod"));
+        given
+    }
+
+    fn other_login() -> Authentication {
+        Authentication::Other {
+            name: "ActiveDirectoryMsi".to_string(),
+        }
+    }
+
+    fn has_limitation(report: &Report, id: &str) -> bool {
+        report.limitations.iter().any(|l| l.id == Some(id))
+    }
+
+    /// The connections the mock server saw reach pre-login, once it has had
+    /// time to record them.
+    fn connections(server: &EntraServer) -> Vec<mssql_mock_tds::ConnectionInfo> {
+        std::thread::sleep(Duration::from_millis(300));
+        server
+            .store
+            .blocking_lock()
+            .all()
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// A login method from outside the modeled ones is reported by name with
+    /// its source, and diagnose neither logs in itself nor shapes the
+    /// result: the driver's success is the success. Only the handshake that
+    /// shows the certificate is made, and it never logs in.
+    #[test]
+    fn another_login_method_after_a_driver_success_makes_no_login_of_its_own() {
+        let server = EntraServer::start();
+        let (hook, calls) = fake_driver(driver::DriverOutcome {
+            connected: true,
+            row: driver_row("TCP"),
+            ..driver::DriverOutcome::default()
+        });
+        let mut given = from_data_source(server.request(Depth::SessionValidation, other_login()));
+        given.driver = Some(hook);
+        let report = run(given);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(report.outcome, DiagnosticOutcome::Passed, "{report:#?}");
+        assert_eq!(report.authentication, Some(AuthOutcome::Succeeded));
+        assert!(
+            has_limitation(&report, "diagnose.limitation.authentication_not_evaluated"),
+            "{:#?}",
+            report.limitations
+        );
+        let text = report::text(&report);
+        assert!(
+            text.contains(
+                "The data source Prod sets Authentication=ActiveDirectoryMsi. diagnose does \
+                 not test this login method itself: sqlcmd's own connection attempt shows"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Login:     ActiveDirectoryMsi: succeeded"),
+            "{text}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&report::json(&report).unwrap()).unwrap();
+        assert_eq!(
+            json["login"],
+            serde_json::json!({ "method": "ActiveDirectoryMsi", "outcome": "succeeded" })
+        );
+        assert_eq!(json["target"].get("user"), None, "{json}");
+        let limitations = json["limitations"].as_array().unwrap();
+        assert!(
+            limitations.iter().any(|l| l
+                .as_str()
+                .unwrap()
+                .contains("Authentication=ActiveDirectoryMsi")),
+            "{limitations:?}"
+        );
+        assert!(
+            connections(&server).iter().all(|c| !c.authenticated),
+            "no login was made"
+        );
+    }
+
+    /// A failed driver connection with such a method is the driver's result,
+    /// quoted as it is: no login of the diagnostic client follows to compare
+    /// with, as one does for a modeled method after a failure that is not a
+    /// refused login. Only the handshake that stops before the login is made
+    /// to the server, once TCP was reached.
+    #[test]
+    fn another_login_method_the_driver_failed_with_gets_no_evidence_login() {
+        let server = EntraServer::start();
+        let (hook, _) = fake_driver(driver_failure(
+            "08S01",
+            0,
+            "TCP Provider: An existing connection was forcibly closed by the remote host.",
+        ));
+        let mut given = from_data_source(server.request(Depth::SessionValidation, other_login()));
+        given.driver = Some(hook);
+        let report = run(given);
+        assert_eq!(report.authentication, Some(AuthOutcome::NotEvaluated));
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("diagnosticClient"), None, "{attempt:#?}");
+        assert!(
+            has_limitation(&report, "diagnose.limitation.authentication_not_evaluated"),
+            "{:#?}",
+            report.limitations
+        );
+        let seen = connections(&server);
+        assert!(seen.iter().all(|c| !c.authenticated), "no login was made");
+        assert_eq!(seen.len(), 1, "only the handshake: {seen:#?}");
+    }
+
+    /// A refused login with such a method is the driver's result, placed in
+    /// the driver or the server, undetermined: the method's own area is not
+    /// modeled. The method's debug form shows its name.
+    #[test]
+    fn a_refused_login_with_another_method_is_undetermined_between_driver_and_server() {
+        assert_eq!(
+            format!("{:?}", other_login()),
+            r#"Other { name: "ActiveDirectoryMsi" }"#
+        );
+        let (_listener, server) = silent_listener();
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'app'.",
+        ));
+        let mut given = from_data_source(request(&server, Depth::ConnectionAttempt));
+        given.authentication = other_login();
+        given.driver = Some(hook);
+        let report = run(given);
+        assert_eq!(report.authentication, Some(AuthOutcome::Failed));
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.coverage, Coverage::Diagnosed, "{attempt:#?}");
+        assert_eq!(
+            attempt.domain,
+            Some(Domain::undetermined(&["client.driver", "target.sqlServer"]))
+        );
+    }
+
+    /// Without sqlcmd's own driver nothing evaluates the login: the checks up
+    /// to the transport run, the connection attempt is not supported, and the
+    /// execution is partial. Nothing is sent on the transport.
+    #[test]
+    fn another_login_method_without_a_driver_is_not_evaluated() {
+        let server = EntraServer::start();
+        let report = run(from_data_source(
+            server.request(Depth::SessionValidation, other_login()),
+        ));
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.coverage, Coverage::Skipped, "{report:#?}");
+        assert!(
+            matches!(attempt.skip, Some(Skip::NotSupported(_))),
+            "{attempt:#?}"
+        );
+        assert_eq!(
+            checked(&report, CheckId::SessionValidation).coverage,
+            Coverage::Skipped
+        );
+        assert_eq!(report.execution_status, ExecutionStatus::Partial);
+        assert_eq!(report.authentication, Some(AuthOutcome::NotEvaluated));
+        assert_eq!(
+            checked(&report, CheckId::TcpConnect).coverage,
+            Coverage::Passed,
+            "{report:#?}"
+        );
+        assert!(has_limitation(
+            &report,
+            "diagnose.limitation.authentication_not_evaluated"
+        ));
+        assert!(report.errors.is_empty(), "{:#?}", report.errors);
+        assert!(connections(&server).is_empty(), "nothing was sent");
+    }
+
+    /// A data source that sets a client certificate: the diagnostic client
+    /// makes no handshake of its own, so no pre-login or TLS timing and no
+    /// certificate is reported, and nothing reaches the server beyond the
+    /// transport; the driver's success stands.
+    #[test]
+    fn a_client_certificate_after_a_driver_success_makes_no_handshake() {
+        let outcome = || driver::DriverOutcome {
+            connected: true,
+            row: driver_row("TCP"),
+            ..driver::DriverOutcome::default()
+        };
+        // Without it the handshake that shows the certificate reaches
+        // pre-login.
+        let control = EntraServer::start();
+        let (hook, _) = fake_driver(outcome());
+        let mut given = control.request(Depth::SessionValidation, sql_login());
+        given.driver = Some(hook);
+        run(given);
+        assert_eq!(connections(&control).len(), 1);
+
+        let server = EntraServer::start();
+        let (hook, _) = fake_driver(outcome());
+        let mut given = from_data_source(server.request(Depth::SessionValidation, sql_login()));
+        given.client_certificate_set = true;
+        given.driver = Some(hook);
+        let report = run(given);
+        assert_eq!(report.outcome, DiagnosticOutcome::Passed, "{report:#?}");
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert!(attempt.subphases.is_empty(), "{attempt:#?}");
+        assert_eq!(attempt.field("certificateValidity"), None);
+        assert!(
+            has_limitation(&report, "diagnose.limitation.client_certificate"),
+            "{:#?}",
+            report.limitations
+        );
+        assert!(
+            !has_limitation(
+                &report,
+                "diagnose.limitation.client_certificate_strict_transport"
+            ),
+            "only a strict transport makes a handshake"
+        );
+        let text = report::text(&report);
+        assert!(
+            text.contains(
+                "The data source Prod sets ClientCertificate. diagnose cannot present a client \
+                 certificate, so it did not run its own TLS check"
+            ),
+            "{text}"
+        );
+        assert!(connections(&server).is_empty(), "no handshake, no login");
+    }
+
+    /// With a client certificate no login of the diagnostic client follows a
+    /// driver failure either: it would need the handshake. The driver's
+    /// failure is the result.
+    #[test]
+    fn a_client_certificate_after_a_driver_failure_gets_no_evidence_login() {
+        let server = EntraServer::start();
+        let (hook, _) = fake_driver(driver_failure(
+            "08S01",
+            0,
+            "TCP Provider: An existing connection was forcibly closed by the remote host.",
+        ));
+        let mut given = from_data_source(server.request(Depth::SessionValidation, sql_login()));
+        given.client_certificate_set = true;
+        given.driver = Some(hook);
+        let report = run(given);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("diagnosticClient"), None, "{attempt:#?}");
+        assert!(
+            report.errors.iter().all(|e| !e.superseded),
+            "{:#?}",
+            report.errors
+        );
+        assert!(connections(&server).is_empty(), "no handshake, no login");
+    }
+
+    const REFUSED_LOGIN_PASSWORD: &str = "Refused-Pw-4711";
+
+    /// A refused login or database request against `server`, as sqlcmd's own
+    /// driver reports it.
+    fn refused_request(server: &EntraServer, number: i32, encrypt: Encrypt) -> Request {
+        let (sql_state, message) = if number == 4060 {
+            (
+                "42000",
+                "Cannot open database \"nosuchdb\" requested by the login. The login failed.",
+            )
+        } else {
+            ("28000", "Login failed for user 'sa'.")
+        };
+        let (hook, _) = fake_driver(driver_failure(sql_state, number, message));
+        let mut given = server.request(
+            Depth::ConnectionAttempt,
+            Authentication::SqlPassword {
+                user: "sa".to_string(),
+                password: REFUSED_LOGIN_PASSWORD.to_string(),
+            },
+        );
+        given.encrypt = encrypt;
+        given.driver = Some(hook);
+        given
+    }
+
+    /// A server that encrypts, when its test certificate has been generated,
+    /// with the encryption its requests then ask for.
+    fn server_for_refused_requests() -> (EntraServer, Encrypt) {
+        match EntraServer::start_encrypting() {
+            Some(server) => (server, Encrypt::Mandatory),
+            None => (EntraServer::start(), Encrypt::Optional),
+        }
+    }
+
+    /// What a refused login or database shows of the handshake diagnose made
+    /// of its own, which stops before the login: the certificate and the
+    /// pre-login and TLS times, when the server encrypts. Nothing was sent to
+    /// log in with, and the password is not shown.
+    fn assert_handshake_shown_without_a_login(report: &Report, server: &EntraServer) {
+        let attempt = checked(report, CheckId::ConnectionAttempt);
+        let seen = connections(server);
+        assert!(seen.iter().all(|c| !c.authenticated), "{seen:#?}");
+        let text = report::text(report);
+        assert!(!text.contains(REFUSED_LOGIN_PASSWORD), "{text}");
+        assert!(
+            !report::json(report)
+                .unwrap()
+                .contains(REFUSED_LOGIN_PASSWORD)
+        );
+        if !test_certificate_present() {
+            return;
+        }
+        let phases: Vec<_> = attempt.subphases.iter().map(|s| s.stage).collect();
+        assert_eq!(phases, [Stage::Prelogin, Stage::Tls], "{attempt:#?}");
+        assert_eq!(attempt.field("certificateValidity"), Some("valid"));
+        assert!(
+            has_limitation(report, "diagnose.limitation.diagnostic_client"),
+            "{:#?}",
+            report.limitations
+        );
+        assert!(
+            text.contains("pre-login") && text.contains("certificate valid until"),
+            "{text}"
+        );
+    }
+
+    /// SQL Server refusing the login answered on the TCP path, so its
+    /// pre-login and TLS evidently worked: the connection attempt shows the
+    /// certificate and the times of a handshake of diagnose's own, as it does
+    /// after a driver success. The result is the driver's, unchanged.
+    #[test]
+    fn a_refused_login_shows_the_handshake_of_its_own() {
+        let (server, encrypt) = server_for_refused_requests();
+        let report = run(refused_request(&server, 18456, encrypt));
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.coverage, Coverage::Diagnosed, "{report:#?}");
+        assert_eq!(
+            attempt.domain,
+            Some(Domain::specific("security.authentication.sql"))
+        );
+        assert_eq!(attempt.field("diagnosticClient"), None, "{attempt:#?}");
+        assert_eq!(report.authentication, Some(AuthOutcome::Failed));
+        assert_eq!(report.exit_code(), 1);
+        assert_eq!(report.errors.len(), 1, "{:#?}", report.errors);
+        assert!(report.errors.iter().all(|e| !e.superseded));
+        assert_handshake_shown_without_a_login(&report, &server);
+    }
+
+    /// The same for a database the server would not open, which comes after a
+    /// login that worked: the classification and the finding, in diagnose's
+    /// own words, are unchanged.
+    #[test]
+    fn a_missing_database_shows_the_handshake_of_its_own() {
+        let (server, encrypt) = server_for_refused_requests();
+        let report = run(refused_request(&server, 4060, encrypt));
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.coverage, Coverage::Diagnosed, "{report:#?}");
+        assert_eq!(attempt.domain, Some(Domain::specific("target.sqlServer")));
+        assert_eq!(report.authentication, Some(AuthOutcome::Succeeded));
+        assert_eq!(report.findings.len(), 1, "{:#?}", report.findings);
+        assert!(
+            report.findings[0]
+                .text
+                .render("en-US")
+                .starts_with("SQL Server accepted the login but could not open the database"),
+            "{:#?}",
+            report.findings
+        );
+        assert_handshake_shown_without_a_login(&report, &server);
+    }
+
+    /// A failure that is not a server answer, from a login method diagnose
+    /// does not model (so it makes no login of its own), still reads the
+    /// certificate and the pre-login and TLS times with a handshake that
+    /// stops before the login, once the TCP connection was reached. The
+    /// driver's result is unchanged.
+    #[test]
+    fn a_login_method_diagnose_does_not_model_shows_the_handshake_of_its_own() {
+        let (server, encrypt) = server_for_refused_requests();
+        let (hook, _) = fake_driver(driver_failure("HYT00", 0, "Login timeout expired"));
+        let mut given = from_data_source(server.request(Depth::ConnectionAttempt, other_login()));
+        given.encrypt = encrypt;
+        given.driver = Some(hook);
+        let report = run(given);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.coverage, Coverage::Inconclusive, "{report:#?}");
+        assert_eq!(report.authentication, Some(AuthOutcome::NotEvaluated));
+        assert_eq!(attempt.field("diagnosticClient"), None, "{attempt:#?}");
+        assert!(handshake_findings(&report).is_empty(), "{report:#?}");
+        let seen = connections(&server);
+        assert!(seen.iter().all(|c| !c.authenticated), "{seen:#?}");
+        if test_certificate_present() {
+            let phases: Vec<_> = attempt.subphases.iter().map(|s| s.stage).collect();
+            assert_eq!(phases, [Stage::Prelogin, Stage::Tls], "{attempt:#?}");
+            assert_eq!(attempt.field("certificateValidity"), Some("valid"));
+            assert!(
+                has_limitation(&report, "diagnose.limitation.diagnostic_client"),
+                "{:#?}",
+                report.limitations
+            );
+        } else {
+            assert_eq!(seen.len(), 1, "the handshake reached pre-login: {seen:#?}");
+        }
+    }
+
+    /// The handshake of diagnose's own is not made with Strict encryption
+    /// (the preliminary transport made it) or a client certificate (which
+    /// the diagnostic client cannot present), and says nothing of failing.
+    #[test]
+    fn no_handshake_of_its_own_is_made_or_reported_failed_where_it_cannot_be() {
+        let closing = ClosingListener::start();
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'sa'.",
+        ));
+        let mut given = request(&closing.server, Depth::ConnectionAttempt);
+        given.encrypt = Encrypt::Strict;
+        given.driver = Some(hook);
+        let report = run(given);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert!(attempt.subphases.is_empty(), "{attempt:#?}");
+        assert!(handshake_findings(&report).is_empty(), "{report:#?}");
+
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'sa'.",
+        ));
+        let mut given = from_data_source(request(&closing.server, Depth::ConnectionAttempt));
+        given.client_certificate_set = true;
+        given.driver = Some(hook);
+        let report = run(given);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert!(attempt.subphases.is_empty(), "{attempt:#?}");
+        assert_eq!(attempt.field("certificateValidity"), None);
+        assert!(handshake_findings(&report).is_empty(), "{report:#?}");
+
+        // Nor with the endpoint reached by the same server: a refused login
+        // without encryption reaches pre-login once, but not with either.
+        let control = EntraServer::start();
+        run(refused_request(&control, 18456, Encrypt::Optional));
+        let seen = connections(&control);
+        assert_eq!(seen.len(), 1, "{seen:#?}");
+        let server = EntraServer::start();
+        let mut given = from_data_source(refused_request(&server, 18456, Encrypt::Optional));
+        given.client_certificate_set = true;
+        run(given);
+        assert!(connections(&server).is_empty(), "no handshake, no login");
+        let server = EntraServer::start();
+        run(refused_request(&server, 18456, Encrypt::Strict));
+        assert!(connections(&server).is_empty(), "no handshake of its own");
+    }
+
+    /// A TCP listener that accepts every connection and closes it at once:
+    /// a server that does not speak TDS.
+    struct ClosingListener {
+        server: String,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ClosingListener {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let server = format!("tcp:127.0.0.1,{}", listener.local_addr().unwrap().port());
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stopped = stop.clone();
+            let thread = std::thread::spawn(move || {
+                while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok(_) => {}
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            });
+            Self {
+                server,
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for ClosingListener {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// The texts of the findings that say a TLS handshake of diagnose's own
+    /// did not complete.
+    fn handshake_findings(report: &Report) -> Vec<String> {
+        report
+            .findings
+            .iter()
+            .filter(|f| {
+                f.text
+                    .id
+                    .is_some_and(|id| id.starts_with("diagnose.finding.tls_handshake_of_diagnose"))
+            })
+            .map(|f| f.text.render("en-US"))
+            .collect()
+    }
+
+    const HANDSHAKE_FAILED: &str = "A TLS handshake made by diagnose itself did not complete: ";
+    const HANDSHAKE_TIMED_OUT: &str =
+        "A TLS handshake made by diagnose itself did not complete within the time limit.";
+
+    /// A refused login whose server then does not complete the handshake of
+    /// diagnose's own: an informational finding with the reason, quoted and
+    /// flagged for review; no certificate details; the driver's result,
+    /// classification and exit code stay.
+    #[test]
+    fn a_refused_login_whose_handshake_of_its_own_fails_says_so() {
+        let closing = ClosingListener::start();
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'sa'.",
+        ));
+        let mut given = request(&closing.server, Depth::ConnectionAttempt);
+        given.driver = Some(hook);
+        let report = run(given);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.coverage, Coverage::Diagnosed, "{report:#?}");
+        assert_eq!(
+            attempt.domain,
+            Some(Domain::specific("security.authentication.sql"))
+        );
+        assert_eq!(report.authentication, Some(AuthOutcome::Failed));
+        assert_eq!(report.exit_code(), 1);
+        assert!(attempt.subphases.is_empty(), "{attempt:#?}");
+        assert_eq!(attempt.field("certificateValidity"), None);
+        let said = handshake_findings(&report);
+        assert_eq!(said.len(), 1, "{:#?}", report.findings);
+        assert!(
+            said[0].starts_with(HANDSHAKE_FAILED) && said[0].ends_with('.'),
+            "{said:?}"
+        );
+        assert!(
+            !said[0].contains("..") && !said[0].contains("sqlcmd's own"),
+            "{said:?}"
+        );
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.text.render("en-US") == said[0])
+            .unwrap();
+        assert_eq!(finding.certainty, Certainty::Informational);
+        assert_eq!(finding.check, CheckId::ConnectionAttempt);
+        assert!(finding.quotes_message);
+        for internal in [
+            "mssql-tds",
+            "diagnostic client",
+            "ODBC driver",
+            "authoritative",
+        ] {
+            assert!(!said[0].contains(internal), "{said:?}");
+        }
+        // The driver's own finding and error are still there.
+        assert!(
+            report.findings.iter().any(|f| f
+                .text
+                .render("en-US")
+                .starts_with("sqlcmd's connection to the server failed: Login failed")),
+            "{:#?}",
+            report.findings
+        );
+        assert_eq!(report.errors.len(), 1, "{:#?}", report.errors);
+        assert_eq!(report.errors[0].source, "driver");
+        eprintln!("{}", report::text(&report));
+    }
+
+    /// The same after a driver success: the handshake's failure is an
+    /// informational finding, and the connected result stands.
+    #[test]
+    fn a_connected_driver_whose_handshake_of_its_own_fails_says_so() {
+        let closing = ClosingListener::start();
+        let (hook, _) = fake_driver(driver::DriverOutcome {
+            connected: true,
+            row: driver_row("TCP"),
+            ..driver::DriverOutcome::default()
+        });
+        let mut given = request(&closing.server, Depth::SessionValidation);
+        given.driver = Some(hook);
+        let report = run(given);
+        assert_eq!(report.outcome, DiagnosticOutcome::Passed, "{report:#?}");
+        assert_eq!(report.authentication, Some(AuthOutcome::Succeeded));
+        assert_eq!(
+            checked(&report, CheckId::ConnectionAttempt).coverage,
+            Coverage::Passed
+        );
+        let said = handshake_findings(&report);
+        assert_eq!(said.len(), 1, "{:#?}", report.findings);
+        assert!(said[0].starts_with(HANDSHAKE_FAILED), "{said:?}");
+        assert_eq!(report.exit_code(), 0);
+        // The failed handshake is a finding only: it leaves no error record.
+        assert!(report.errors.is_empty(), "{:#?}", report.errors);
+    }
+
+    /// A handshake that is not answered within the time limit is said so in
+    /// its own words, after a driver failure and a success alike.
+    #[test]
+    fn a_handshake_of_its_own_that_runs_out_of_time_says_so() {
+        let (_listener, server) = silent_listener();
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'sa'.",
+        ));
+        let mut refused = request(&server, Depth::ConnectionAttempt);
+        refused.driver = Some(hook);
+        let report = run(refused);
+        assert_eq!(handshake_findings(&report), [HANDSHAKE_TIMED_OUT]);
+        assert_eq!(report.authentication, Some(AuthOutcome::Failed));
+        assert!(
+            report.errors.iter().all(|e| e.source == "driver"),
+            "{:#?}",
+            report.errors
+        );
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.text.render("en-US") == HANDSHAKE_TIMED_OUT)
+            .unwrap();
+        assert!(!finding.quotes_message);
+        assert_eq!(finding.certainty, Certainty::Informational);
+
+        let (hook, _) = fake_driver(driver::DriverOutcome {
+            connected: true,
+            row: driver_row("TCP"),
+            ..driver::DriverOutcome::default()
+        });
+        let mut connected = request(&server, Depth::SessionValidation);
+        connected.driver = Some(hook);
+        let report = run(connected);
+        assert_eq!(handshake_findings(&report), [HANDSHAKE_TIMED_OUT]);
+        assert_eq!(report.outcome, DiagnosticOutcome::Passed, "{report:#?}");
+        assert!(report.errors.is_empty(), "{:#?}", report.errors);
+    }
+
+    /// When sqlcmd's own connection fails and diagnose's own login connects
+    /// for evidence, the row shows the pre-login time as an ordinary row
+    /// does, with no wrapper and no login time, and no finding compares the
+    /// two connections; the JSON keeps every phase and no such finding.
+    #[test]
+    fn a_connected_evidence_login_reads_as_an_ordinary_row_without_a_comparison() {
+        let server = EntraServer::start();
+        let (hook, _) = fake_driver(driver_failure("HYT00", 0, "Login timeout expired"));
+        let mut given = server.request(Depth::ConnectionAttempt, sql_login());
+        given.driver = Some(hook);
+        let report = run(given);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("diagnosticClient"), Some("connected"));
+        let text = report::text(&report);
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("  Connection attempt"))
+            .unwrap();
+        assert!(row.contains("pre-login"), "{row}");
+        assert!(
+            !row.contains("diagnose's own check") && !row.contains(", login"),
+            "{row}"
+        );
+        assert!(
+            attempt.subphases.iter().any(|s| s.stage == Stage::Login),
+            "{attempt:#?}"
+        );
+        let json = report::json(&report).unwrap();
+        for rendered in [&text, &json] {
+            assert!(!rendered.contains("reached the same server"), "{rendered}");
+            assert!(
+                !rendered.contains("This difference does not establish"),
+                "{rendered}"
+            );
+        }
+        assert!(json.contains("\"phase\": \"login\""), "{json}");
+        eprintln!("{text}");
+    }
+
+    /// When diagnose's own evidence login failed, its phases still read as an
+    /// ordinary row's (no wrapper), and the Limitations say once that they
+    /// come from diagnose's own connection; a run whose row has no detail of
+    /// diagnose's own attempt has no such limitation.
+    #[test]
+    fn a_failed_evidence_login_reads_as_an_ordinary_row_with_the_attribution_once() {
+        let server = EntraServer::start();
+        let (hook, _) = fake_driver(driver_failure("HYT00", 0, "Login timeout expired"));
+        let mut given = server.request(Depth::ConnectionAttempt, sql_login());
+        given.encrypt = Encrypt::Mandatory;
+        given.driver = Some(hook);
+        let report = run(given);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("diagnosticClient"), Some("failed"));
+        assert!(!attempt.subphases.is_empty(), "{attempt:#?}");
+        let text = report::text(&report);
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("  Connection attempt"))
+            .unwrap();
+        assert!(
+            row.contains("pre-login") && !row.contains("diagnose's own check"),
+            "{row}"
+        );
+        let own: Vec<_> = report
+            .limitations
+            .iter()
+            .filter(|l| l.id == Some("diagnose.limitation.diagnostic_client"))
+            .collect();
+        assert_eq!(own.len(), 1, "{:#?}", report.limitations);
+
+        // A refused login without TLS shows nothing of diagnose's own
+        // attempt: no such limitation.
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'sa'.",
+        ));
+        let plain_server = EntraServer::start();
+        let mut given = plain_server.request(Depth::ConnectionAttempt, sql_login());
+        given.driver = Some(hook);
+        let report = run(given);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert!(attempt.subphases.is_empty(), "{attempt:#?}");
+        assert!(
+            !has_limitation(&report, "diagnose.limitation.diagnostic_client"),
+            "{:#?}",
+            report.limitations
+        );
+    }
+
+    /// The untrusted-chain run of a driver failure: diagnose's own login
+    /// fails in TLS, and its row reads as an ordinary row's with the plain
+    /// failure phrase, the Limitations saying once that the evidence is of
+    /// diagnose's own connection. Needs the mock server's test certificate.
+    #[test]
+    fn an_untrusted_chain_after_a_driver_failure_reads_as_an_ordinary_row() {
+        let Some(server) = EntraServer::start_encrypting() else {
+            return;
+        };
+        let (hook, _) = fake_driver(driver_failure("HYT00", 0, "Login timeout expired"));
+        let mut given = server.request(Depth::ConnectionAttempt, sql_login());
+        given.encrypt = Encrypt::Mandatory;
+        given.trust_server_certificate = false;
+        given.driver = Some(hook);
+        let report = run(given);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("diagnosticClient"), Some("failed"));
+        assert_eq!(attempt.field("failedPhase"), Some("tls"), "{attempt:#?}");
+        let text = report::text(&report);
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("  Connection attempt"))
+            .unwrap();
+        // The library's text for the failed handshake is in the TLS phase's
+        // details, which the debug output of the check shows: a platform
+        // whose wording is not classified shows it here.
+        // The mock server's test certificate is self-signed and issued for
+        // 3650 days (`scripts/generate_mock_tds_server_certs.sh`). The other
+        // platforms turn it down as an untrusted chain; macOS reports one
+        // status only, and for this certificate it is the validity period,
+        // which macOS limits to 825 days (398 for a certificate from a root
+        // that ships with macOS). The macOS expectation holds only while the
+        // script issues the certificate for more than 825 days.
+        let phrase = if cfg!(target_os = "macos") {
+            "; TLS failure: certificate valid for longer than allowed"
+        } else {
+            "; TLS failure: "
+        };
+        assert!(
+            row.contains("TLS ") && row.contains("FAILED") && row.contains(phrase),
+            "{row}\n{attempt:#?}"
+        );
+        assert!(!row.contains("diagnose's own check"), "{row}");
+        let own = report
+            .limitations
+            .iter()
+            .filter(|l| l.id == Some("diagnose.limitation.diagnostic_client"))
+            .count();
+        assert_eq!(own, 1, "{:#?}", report.limitations);
+        // The evidence login's own errors are not recorded: the JSON lists
+        // exactly the errors the text prints, the driver's, with no
+        // superseded record, while the finding keeps the status.
+        let json = report::json(&report).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let listed = value["errors"].as_array().unwrap();
+        let printed: Vec<&ErrorRecord> = report
+            .errors
+            .iter()
+            .filter(|e| !e.superseded && (e.source != "driver" || e.printed.is_some()))
+            .collect();
+        assert!(!printed.is_empty(), "{:#?}", report.errors);
+        assert_eq!(listed.len(), printed.len(), "{json}");
+        for (record, error) in listed.iter().zip(&printed) {
+            assert_eq!(record["source"], "driver", "{json}");
+            assert!(record.get("superseded").is_none(), "{json}");
+            assert_eq!(
+                record["message"],
+                error.message.render("en-US").as_str(),
+                "{json}"
+            );
+            assert!(text.contains(&*error.message.render("en-US")), "{text}");
+        }
+        assert!(!json.contains("\"fromMessageText\""), "{json}");
+        let finding = report
+            .findings
+            .iter()
+            .map(|f| f.text.render("en-US"))
+            .find(|f| f.starts_with("The TLS handshake failed"))
+            .unwrap_or_else(|| panic!("{:#?}", report.findings));
+        if cfg!(windows) {
+            assert!(finding.contains("(SEC_E_UNTRUSTED_ROOT)"), "{finding}");
+        }
+        assert!(plain::leaks(&json).is_empty(), "{json}");
+        eprintln!("{text}\n{json}");
+    }
+
+    /// A failed handshake of diagnose's own is not reported twice, nor when
+    /// the diagnostic client's login already reported TLS for the check.
+    #[test]
+    fn a_failed_handshake_is_not_reported_twice() {
+        // After a failure that is not a refused login, diagnose logs in
+        // itself for evidence; that attempt shows the TLS, and no handshake
+        // of its own is made.
+        let server = EntraServer::start();
+        let (hook, _) = fake_driver(driver_failure("HYT00", 0, "Login timeout expired"));
+        let mut given = server.request(Depth::ConnectionAttempt, sql_login());
+        given.driver = Some(hook);
+        let report = run(given);
+        assert_eq!(
+            checked(&report, CheckId::ConnectionAttempt).field("diagnosticClient"),
+            Some("connected"),
+            "{report:#?}"
+        );
+        assert!(handshake_findings(&report).is_empty(), "{report:#?}");
+
+        let mut diagnosis = Diagnosis::new(request("tcp:db01,1433", Depth::ConnectionAttempt));
+        diagnosis.finding(
+            Certainty::Confirmed,
+            CheckId::ConnectionAttempt,
+            LocalizedText::new_with_args(
+                "diagnose.finding.tls_handshake_failed",
+                "The TLS handshake failed: reset",
+                vec![LocalizedArg::text("error", "reset".to_string())],
+            ),
+        );
+        diagnosis.own_handshake_failed(Some(LocalizedText::literal("reset")));
+        diagnosis.own_handshake_failed(None);
+        assert_eq!(diagnosis.findings.len(), 1, "{:#?}", diagnosis.findings);
+    }
+
+    /// Without a driver, a client certificate stops the diagnostic client
+    /// before pre-login too, and the login is not evaluated.
+    #[test]
+    fn a_client_certificate_without_a_driver_is_not_evaluated() {
+        let server = EntraServer::start();
+        let mut given = from_data_source(server.request(Depth::SessionValidation, sql_login()));
+        given.client_certificate_set = true;
+        let report = run(given);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert!(
+            matches!(attempt.skip, Some(Skip::NotSupported(_))),
+            "{attempt:#?}"
+        );
+        assert_eq!(report.execution_status, ExecutionStatus::Partial);
+        assert!(has_limitation(
+            &report,
+            "diagnose.limitation.client_certificate"
+        ));
+        assert!(connections(&server).is_empty(), "nothing was sent");
+    }
+
+    /// The limitations are stated once the checks they concern are asked for:
+    /// a login method at the connection attempt, a client certificate there
+    /// too, or at the network checks when strict encryption makes opening
+    /// the transport a handshake.
+    #[test]
+    fn the_limitations_follow_the_depth() {
+        const AUTH: &str = "diagnose.limitation.authentication_not_evaluated";
+        const CERT: &str = "diagnose.limitation.client_certificate";
+        const STRICT: &str = "diagnose.limitation.client_certificate_strict_transport";
+        let found = |depth, encrypt, other: bool, cert: bool| {
+            let mut given = from_data_source(request("tcp:db01,1433", depth));
+            given.encrypt = encrypt;
+            given.client_certificate_set = cert;
+            if other {
+                given.authentication = other_login();
+            }
+            let mut diagnosis = Diagnosis::new(given);
+            diagnosis.unmodeled_login_limitations();
+            [AUTH, CERT, STRICT]
+                .into_iter()
+                .filter(|id| diagnosis.limitations.iter().any(|l| l.id == Some(*id)))
+                .collect::<Vec<_>>()
+        };
+        use Depth::*;
+        use Encrypt::*;
+        for depth in [ConnectionInput, EndpointResolution, NetworkReachability] {
+            assert_eq!(found(depth, Mandatory, true, true), Vec::<&str>::new());
+        }
+        assert_eq!(
+            found(NetworkReachability, Strict, true, true),
+            [CERT, STRICT]
+        );
+        assert_eq!(found(ConnectionAttempt, Mandatory, true, false), [AUTH]);
+        assert_eq!(found(ConnectionAttempt, Mandatory, false, true), [CERT]);
+        assert_eq!(
+            found(SessionValidation, Strict, true, true),
+            [AUTH, CERT, STRICT]
+        );
+        assert_eq!(
+            found(SessionValidation, Mandatory, false, false),
+            Vec::<&str>::new()
+        );
+    }
+
+    /// A login method that does not come from a data source is still named,
+    /// without the data source in its limitation.
+    #[test]
+    fn a_login_method_without_a_data_source_is_still_named() {
+        let mut given = request("tcp:db01,1433", Depth::ConnectionAttempt);
+        given.authentication = other_login();
+        let mut diagnosis = Diagnosis::new(given);
+        diagnosis.unmodeled_login_limitations();
+        assert_eq!(
+            diagnosis.limitations[0].render("en-US"),
+            "The login method is ActiveDirectoryMsi. diagnose does not test it itself: sqlcmd's own connection attempt shows whether it works."
+        );
+    }
+
+    /// A report of an integrated login over a driver connection that
+    /// succeeded on `server` over `transport` (the driver's `Net_transport`).
+    fn local_integrated_report(server: &str, transport: &str) -> Report {
+        let (hook, _) = fake_driver(driver::DriverOutcome {
+            connected: true,
+            row: driver_row(transport),
+            ..driver::DriverOutcome::default()
+        });
+        let mut given = request(server, Depth::SessionValidation);
+        given.authentication = Authentication::Integrated;
+        given.driver = Some(hook);
+        run_with(given, |diagnosis| diagnosis.windows = true)
+    }
+
+    const KERBEROS_ONLY: [&str; 6] = [
+        "diagnose.limitation.spn_is_diagnostic_clients",
+        "diagnose.limitation.spn_is_server_spn",
+        "diagnose.limitation.kerberos_spn_not_proof",
+        "diagnose.limitation.kerberos_cache_unverified",
+        "diagnose.limitation.kerberos_cache_not_checked",
+        "diagnose.limitation.clock_offset_not_kdc_time",
+    ];
+
+    /// An integrated login whose endpoint is this computer over shared
+    /// memory, or the loopback over TCP, involves no SPN, ticket cache or KDC:
+    /// none is shown, nor the limitations about them, nor one about the
+    /// clock (a skew matters only to Kerberos). The clock comparison and its
+    /// evidence and session validation stay.
+    #[test]
+    fn a_local_integrated_login_shows_no_kerberos_evidence() {
+        for (server, transport) in [
+            ("localhost", "Shared memory"),
+            (".", "Shared memory"),
+            ("tcp:localhost,1433", "TCP"),
+            ("tcp:127.0.0.1,1433", "TCP"),
+            ("tcp:[::1],1433", "TCP"),
+        ] {
+            let report = local_integrated_report(server, transport);
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            for key in ["spn", "spnSource", "kerberosTicketCache"] {
+                assert_eq!(attempt.field(key), None, "{server}: {attempt:#?}");
+            }
+            for id in KERBEROS_ONLY {
+                assert!(!has_limitation(&report, id), "{server}: {id}");
+            }
+            assert!(
+                !has_limitation(&report, "diagnose.limitation.clock_offset_not_kdc_time"),
+                "{server}: {:#?}",
+                report.limitations
+            );
+            let session = checked(&report, CheckId::SessionValidation);
+            assert_eq!(session.coverage, Coverage::Passed, "{server}: {session:#?}");
+            assert!(session.field("clockOffsetMs").is_some(), "{session:#?}");
+            for rendered in [report::text(&report), report::json(&report).unwrap()] {
+                for absent in [
+                    "SPN",
+                    "spn",
+                    "ticket cache",
+                    "KDC",
+                    "Kerberos encryption",
+                    "keeps its time",
+                ] {
+                    assert!(!rendered.contains(absent), "{server}: {absent}: {rendered}");
+                }
+            }
+        }
+    }
+
+    /// A failed driver attempt to this computer shows no Kerberos evidence,
+    /// and neither does one that succeeded: the removed "package not reported"
+    /// limitation is stated for neither.
+    #[test]
+    fn a_failed_local_driver_attempt_has_no_kerberos_evidence() {
+        // A port nothing listens on: no login of the diagnostic client follows.
+        for server in ["tcp:127.0.0.1,1", "tcp:localhost,1"] {
+            let (hook, _) = fake_driver(driver_failure("HY000", 0, "Cannot generate SSPI context"));
+            let mut given = request(server, Depth::ConnectionAttempt);
+            given.authentication = Authentication::Integrated;
+            given.driver = Some(hook);
+            let report = run_with(given, |diagnosis| diagnosis.windows = true);
+            assert_eq!(report.authentication, Some(AuthOutcome::NotEvaluated));
+            for id in KERBEROS_ONLY
+                .into_iter()
+                .chain(["diagnose.limitation.driver_package_not_reported"])
+            {
+                assert!(!has_limitation(&report, id), "{server}: {id}");
+            }
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            assert_eq!(attempt.field("spn"), None, "{server}: {attempt:#?}");
+            let report = local_integrated_report(server, "TCP");
+            assert!(!has_limitation(
+                &report,
+                "diagnose.limitation.driver_package_not_reported"
+            ));
+        }
+    }
+
+    /// A remote endpoint keeps the Kerberos evidence and limitations, as does
+    /// a SQL login's report its own (none of them).
+    #[test]
+    fn a_remote_integrated_login_keeps_its_kerberos_evidence() {
+        let server = EntraServer::start();
+        let (hook, _) = fake_driver(driver::DriverOutcome {
+            connected: true,
+            row: driver_row("TCP"),
+            ..driver::DriverOutcome::default()
+        });
+        let mut given = server.request(Depth::SessionValidation, Authentication::Integrated);
+        given.driver = Some(hook);
+        let report = run_with(given, |diagnosis| {
+            diagnosis.endpoint_classifier = remote_unless_redirected;
+            diagnosis.ticket_cache = Some(|| ("found", "KRB5CCNAME".to_string()));
+        });
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("spnSource"), Some("derived"), "{attempt:#?}");
+        assert!(attempt.field("spn").is_some());
+        assert_eq!(attempt.field("kerberosTicketCache"), Some("found"));
+        for id in [
+            "diagnose.limitation.spn_is_diagnostic_clients",
+            "diagnose.limitation.kerberos_spn_not_proof",
+            "diagnose.limitation.clock_offset_not_kdc_time",
+        ] {
+            assert!(
+                has_limitation(&report, id),
+                "{id}: {:#?}",
+                report.limitations
+            );
+        }
+        let (hook, _) = fake_driver(driver::DriverOutcome {
+            connected: true,
+            row: driver_row("Shared memory"),
+            ..driver::DriverOutcome::default()
+        });
+        let mut sql = request("localhost", Depth::SessionValidation);
+        sql.driver = Some(hook);
+        let report = run_with(sql, |diagnosis| diagnosis.windows = true);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("spn"), None);
+        for id in KERBEROS_ONLY {
+            assert!(!has_limitation(&report, id), "{id}");
+        }
+    }
+
+    /// Which endpoints are local, from the transport the driver reported or,
+    /// when it reported none, the one the client goes to first. This
+    /// computer's own name is local over shared memory only.
+    #[test]
+    fn only_shared_memory_and_the_loopback_are_local_endpoints() {
+        let own = mssql_tds::connection::this_computer_name().unwrap_or_else(|| "myhost".into());
+        for (server, windows, reported, local) in [
+            ("localhost", true, Some("sharedMemory"), true),
+            ("localhost", true, None, true),
+            (own.as_str(), true, None, true),
+            (own.as_str(), true, Some("sharedMemory"), true),
+            (own.as_str(), true, Some("tcp"), false),
+            (own.as_str(), false, None, false),
+            ("tcp:localhost,1433", true, None, true),
+            // Off Windows a loopback login still uses Kerberos (GSSAPI forms
+            // an SPN for it): only Windows' fallback to NTLM is a local login.
+            ("tcp:localhost,1433", false, Some("tcp"), false),
+            ("tcp:127.0.0.1,1433", false, None, false),
+            ("localhost,1433", false, None, false),
+            ("localhost,1433", true, None, true),
+            ("tcp:127.0.0.2,1433", true, Some("tcp"), true),
+            ("tcp:(local),1433", true, Some("tcp"), true),
+            ("tcp:db01,1433", true, Some("tcp"), false),
+            ("db01", true, None, false),
+            (r"np:\\.\pipe\sql\query", true, Some("namedPipe"), false),
+            (r"np:\\.\pipe\sql\query", true, None, false),
+            ("(localdb)\\MSSQLLocalDB", true, None, false),
+        ] {
+            let mut diagnosis = Diagnosis::new(request(server, Depth::SessionValidation));
+            diagnosis.windows = windows;
+            input(&mut diagnosis).unwrap();
+            assert_eq!(
+                classify_endpoint(diagnosis.windows, diagnosis.target.as_ref(), reported, &[]),
+                local,
+                "{server} windows={windows} reported={reported:?}"
+            );
+        }
+    }
+
+    /// The host of the latest redirect that named a host and a port is the
+    /// last of `redirect_hops`; a redirect without a port is none.
+    #[test]
+    fn the_last_redirect_host_is_the_last_hop_named() {
+        let stages = Stages::new()
+            .add(
+                Stage::Login,
+                Some(true),
+                0,
+                2,
+                &[(cs::REDIRECTED, "true"), (cs::HOST, "a"), (cs::PORT, "1")],
+            )
+            .add(
+                Stage::Login,
+                Some(true),
+                2,
+                4,
+                &[(cs::REDIRECTED, "true"), (cs::HOST, "b"), (cs::PORT, "2")],
+            )
+            .add(
+                Stage::Login,
+                Some(true),
+                4,
+                6,
+                &[(cs::REDIRECTED, "true"), (cs::HOST, "no-port")],
+            );
+        let all: Vec<&Step> = stages.list.iter().collect();
+        assert_eq!(redirect_hops(&all), ["a:1", "b:2"]);
+        assert_eq!(last_redirect_host(stages.list.iter()), Some("b"));
+        assert_eq!(last_redirect_host(std::iter::empty()), None);
+    }
+
+    /// After a routing redirect the login is of the endpoint the redirect
+    /// named, not of the target the run started from: a loopback target
+    /// redirected to a remote host keeps the Kerberos evidence, and a remote
+    /// one redirected to the loopback (on Windows) does not.
+    #[test]
+    fn a_redirect_decides_the_endpoint_the_login_is_of() {
+        let redirected = |to: &str| {
+            Stages::new()
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    0,
+                    1,
+                    &[(cs::ADDRESS, "127.0.0.1"), (cs::PORT, "1433")],
+                )
+                .add(
+                    Stage::Login,
+                    Some(true),
+                    1,
+                    3,
+                    &[(cs::REDIRECTED, "true"), (cs::HOST, to), (cs::PORT, "1433")],
+                )
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    3,
+                    4,
+                    &[(cs::ADDRESS, "10.0.0.5"), (cs::PORT, "1433")],
+                )
+        };
+        for (server, to, windows, local) in [
+            ("tcp:localhost,1433", "db02.contoso.com", true, false),
+            ("tcp:localhost,1433", "127.0.0.1", true, true),
+            ("tcp:db01,1433", "localhost", true, true),
+            ("tcp:db01,1433", "localhost", false, false),
+        ] {
+            let stages = redirected(to);
+            let all: Vec<&Step> = stages.list.iter().collect();
+            let mut diagnosis = Diagnosis::new(request(server, Depth::ConnectionAttempt));
+            diagnosis.windows = windows;
+            input(&mut diagnosis).unwrap();
+            assert_eq!(
+                classify_endpoint(
+                    diagnosis.windows,
+                    diagnosis.target.as_ref(),
+                    Some("tcp"),
+                    &all
+                ),
+                local,
+                "{server} -> {to} windows={windows}"
+            );
+            // The test classifier is the real one once a redirect names the
+            // endpoint, and a remote one before.
+            assert_eq!(
+                remote_unless_redirected(
+                    diagnosis.windows,
+                    diagnosis.target.as_ref(),
+                    Some("tcp"),
+                    &all
+                ),
+                local
+            );
+            assert!(!remote_unless_redirected(
+                diagnosis.windows,
+                diagnosis.target.as_ref(),
+                Some("tcp"),
+                &[]
+            ));
+        }
+
+        // The Kerberos evidence of the redirected login is kept.
+        let stages = redirected("db02.contoso.com");
+        let all: Vec<&Step> = stages.list.iter().collect();
+        let mut given = request("tcp:localhost,1433", Depth::ConnectionAttempt);
+        given.authentication = Authentication::Integrated;
+        let (hook, _) = fake_driver(driver_failure("HY000", 0, "Cannot generate SSPI context"));
+        let mut diagnosis = Diagnosis::new(given);
+        diagnosis.windows = true;
+        diagnosis.ticket_cache = Some(|| ("found", "KRB5CCNAME".to_string()));
+        let target = input(&mut diagnosis).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(diagnosis.driver_attempt(hook, &target, None, &all));
+        let report = diagnosis.finish(0, 0);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("kerberosTicketCache"), Some("found"));
+        assert!(has_limitation(
+            &report,
+            "diagnose.limitation.kerberos_spn_not_proof"
+        ));
+    }
+
+    /// A refused-by-transport driver connection is followed by a login of the
+    /// diagnostic client, which a routing redirect can send to another
+    /// endpoint than the one the driver's check was first classified for. The
+    /// Kerberos evidence follows the final endpoint, both ways: a gateway
+    /// redirecting to the loopback (Windows) leaves none, though the driver's
+    /// check had it before the redirect was known; a loopback target
+    /// redirected to another host gets it.
+    #[test]
+    fn the_kerberos_evidence_follows_the_endpoint_an_evidence_redirect_ends_on() {
+        kerberos_evidence_after_an_evidence_redirect(None);
+    }
+
+    /// The same with an explicit `ServerSPN`, which the driver is given too:
+    /// where Kerberos applies at the end it is shown with its source
+    /// (`serverSpn`) and its limitation, also when the enrichment before the
+    /// redirect had skipped a local endpoint.
+    #[test]
+    fn a_given_server_spn_follows_the_endpoint_an_evidence_redirect_ends_on() {
+        kerberos_evidence_after_an_evidence_redirect(Some("MSSQLSvc/alias.contoso.com:1433"));
+    }
+
+    fn kerberos_evidence_after_an_evidence_redirect(server_spn: Option<&'static str>) {
+        const REMOTE_KERBEROS: [&str; 2] = [
+            "diagnose.limitation.spn_is_diagnostic_clients",
+            "diagnose.limitation.kerberos_spn_not_proof",
+        ];
+        let failing = || {
+            fake_driver(driver_failure(
+                "08S01",
+                0,
+                "TCP Provider: An existing connection was forcibly closed by the remote host.",
+            ))
+            .0
+        };
+        let prepare = |diagnosis: &mut Diagnosis| {
+            diagnosis.windows = true;
+            diagnosis.security_context_provider = Some(std::sync::Arc::new(MockCredentials));
+            diagnosis.ticket_cache = Some(|| ("found", "KRB5CCNAME".to_string()));
+        };
+
+        // Remote gateway, loopback backend: nothing of Kerberos is shown.
+        let backend = EntraServer::start();
+        let gateway = EntraServer::start_redirecting_to(Some(backend.port));
+        let mut given = gateway.request(Depth::ConnectionAttempt, Authentication::Integrated);
+        given.driver = Some(failing());
+        given.server_spn = server_spn.map(str::to_string);
+        let report = run_with(given, |diagnosis| {
+            prepare(diagnosis);
+            diagnosis.security_context_provider = Some(std::sync::Arc::new(NtlmFallback));
+            diagnosis.endpoint_classifier = remote_unless_redirected;
+        });
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("redirected"), Some("true"), "{report:#?}");
+        assert_eq!(
+            attempt.field("diagnosticClient"),
+            Some("connected"),
+            "{report:#?}"
+        );
+        for key in ["spn", "spnSource", "kerberosTicketCache"] {
+            assert_eq!(attempt.field(key), None, "{key}: {attempt:#?}");
+        }
+        for id in REMOTE_KERBEROS.into_iter().chain(KERBEROS_ONLY) {
+            assert!(
+                !has_limitation(&report, id),
+                "{id}: {:#?}",
+                report.limitations
+            );
+        }
+
+        // Loopback target, remote backend (named so it is not the loopback,
+        // though it reaches it): the evidence is shown.
+        let backend = EntraServer::start();
+        let gateway = EntraServer::start_redirecting_to_host("localhost.", backend.port);
+        let mut given = gateway.request(Depth::ConnectionAttempt, Authentication::Integrated);
+        given.driver = Some(failing());
+        given.server_spn = server_spn.map(str::to_string);
+        let report = run_with(given, prepare);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("redirected"), Some("true"), "{attempt:#?}");
+        assert_eq!(attempt.field("diagnosticClient"), Some("connected"));
+        match server_spn {
+            None => {
+                assert_eq!(attempt.field("spnSource"), Some("diagnosticClient"));
+                assert!(attempt.field("spn").is_some(), "{attempt:#?}");
+            }
+            Some(given) => {
+                assert_eq!(
+                    attempt.field("spnSource"),
+                    Some("serverSpn"),
+                    "{attempt:#?}"
+                );
+                assert_eq!(attempt.field("spn"), Some(given), "{attempt:#?}");
+                assert!(
+                    has_limitation(&report, "diagnose.limitation.spn_is_server_spn"),
+                    "{:#?}",
+                    report.limitations
+                );
+            }
+        }
+        assert_eq!(attempt.field("kerberosTicketCache"), Some("found"));
+        for id in REMOTE_KERBEROS {
+            if server_spn.is_some() && id == "diagnose.limitation.spn_is_diagnostic_clients" {
+                continue;
+            }
+            assert!(
+                has_limitation(&report, id),
+                "{id}: {:#?}",
+                report.limitations
+            );
+        }
+    }
+
+    /// A Windows login to this computer asks for its SPN first and retries
+    /// without it only after a failure: the Kerberos evidence of a login to
+    /// the loopback follows what that login's own security context shows. One
+    /// that negotiated Kerberos with the SPN keeps the SPN, the ticket cache
+    /// and the limitations; one that ended on NTLM, or retried without the SPN
+    /// (the observed case), shows none.
+    #[test]
+    fn a_loopback_login_shows_kerberos_evidence_only_when_it_used_the_spn() {
+        let login_ended = |details: &[(&'static str, &str)], ended: Ended| {
+            let mut given = request("tcp:localhost,1433", Depth::ConnectionAttempt);
+            given.authentication = Authentication::Integrated;
+            let stages = Stages::new()
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    0,
+                    1,
+                    &[(cs::HOST, "localhost"), (cs::ADDRESSES, "127.0.0.1")],
+                )
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    1,
+                    2,
+                    &[(cs::ADDRESS, "127.0.0.1"), (cs::PORT, "1433")],
+                )
+                .add(Stage::Prelogin, Some(true), 2, 3, &[])
+                .add(Stage::Login, Some(true), 3, 4, details);
+            observed_with(given, stages, ended, |diagnosis| {
+                diagnosis.ticket_cache = Some(|| ("found", "KRB5CCNAME".to_string()));
+            })
+        };
+        let login = |details: &[(&'static str, &str)]| login_ended(details, Ended::Connected);
+        let spn = (cs::SPN, "MSSQLSvc/localhost:1433");
+        let kerberos = [
+            spn,
+            (cs::PACKAGE, "Negotiate"),
+            (cs::NEGOTIATED_PACKAGE, "Kerberos"),
+            (cs::NEGOTIATION_COMPLETE, "true"),
+        ];
+        let report = login(&kerberos);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("spn"), Some("MSSQLSvc/localhost:1433"));
+        assert_eq!(attempt.field("kerberosTicketCache"), Some("found"));
+        assert!(has_limitation(
+            &report,
+            "diagnose.limitation.kerberos_spn_not_proof"
+        ));
+
+        for suppressed in [
+            vec![
+                spn,
+                (cs::PACKAGE, "Negotiate"),
+                (cs::NEGOTIATED_PACKAGE, "NTLM"),
+                (cs::NEGOTIATION_COMPLETE, "true"),
+            ],
+            vec![
+                spn,
+                (cs::PACKAGE, "Negotiate"),
+                (cs::NEGOTIATED_PACKAGE, "NTLM"),
+                (cs::NEGOTIATION_COMPLETE, "true"),
+                (cs::SPN_RETRY, "true"),
+            ],
+        ] {
+            let report = login(&suppressed);
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            for key in ["spn", "spnSource", "kerberosTicketCache"] {
+                assert_eq!(attempt.field(key), None, "{key}: {attempt:#?}");
+            }
+            assert!(!has_limitation(
+                &report,
+                "diagnose.limitation.kerberos_spn_not_proof"
+            ));
+        }
+
+        // A security context that cannot be made records only the package
+        // asked for, no SPN: nothing shows the login used one.
+        let report = login_ended(
+            &[(cs::PACKAGE, "Negotiate")],
+            Ended::Failed(Error::Security(
+                mssql_tds::security::SecurityError::AcquireCredentialsFailed {
+                    code: 0x8009_030E,
+                    message: "No credentials are available in the security package".to_string(),
+                },
+            )),
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        for key in ["spn", "spnSource", "kerberosTicketCache"] {
+            assert_eq!(attempt.field(key), None, "{key}: {attempt:#?}");
+        }
+        assert!(!has_limitation(
+            &report,
+            "diagnose.limitation.kerberos_spn_not_proof"
+        ));
+
+        // The same evidence after sqlcmd's own connection: the evidence login
+        // that negotiated Kerberos with the SPN shows it, whatever the
+        // endpoint.
+        let mut diagnosis = Diagnosis::new(request("tcp:localhost,1433", Depth::ConnectionAttempt));
+        diagnosis.windows = true;
+        input(&mut diagnosis).unwrap();
+        diagnosis.spn = Some("MSSQLSvc/localhost:1433".to_string());
+        diagnosis.login_security = Some(kerberos::LoginSecurity {
+            package: "Negotiate".to_string(),
+            negotiated: Some(("Kerberos".to_string(), true)),
+            retried_without_spn: false,
+        });
+        assert!(diagnosis.login_used_spn());
+        // Only the package recorded: no SPN, so nothing to show.
+        diagnosis.spn = None;
+        assert!(!diagnosis.login_used_spn());
+        diagnosis.spn = Some("MSSQLSvc/localhost:1433".to_string());
+        diagnosis
+            .login_security
+            .as_mut()
+            .unwrap()
+            .retried_without_spn = true;
+        assert!(!diagnosis.login_used_spn());
+        diagnosis.login_security = None;
+        assert!(!diagnosis.login_used_spn());
+    }
+
+    /// A `ServerSPN` the data source gives is only for a login that uses an
+    /// SPN: with SQL authentication, or Microsoft Entra, after a driver
+    /// failure the evidence login's report stays as it was, with no `spn`.
+    #[test]
+    fn a_given_server_spn_is_not_shown_for_a_login_without_an_spn() {
+        for authentication in [sql_login(), entra_password()] {
+            let name = authentication.name().to_string();
+            let server = EntraServer::start();
+            let (hook, _) = fake_driver(driver_failure(
+                "08S01",
+                0,
+                "TCP Provider: An existing connection was forcibly closed by the remote host.",
+            ));
+            let mut given = server.request(Depth::ConnectionAttempt, authentication);
+            given.driver = Some(hook);
+            given.server_spn = Some("MSSQLSvc/alias.contoso.com:1433".to_string());
+            let report = run_with(given, |diagnosis| {
+                diagnosis.windows = true;
+                diagnosis.endpoint_classifier = remote_unless_redirected;
+            });
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            assert!(attempt.field("diagnosticClient").is_some(), "{name}");
+            for key in ["spn", "spnSource"] {
+                assert_eq!(attempt.field(key), None, "{name} {key}: {attempt:#?}");
+            }
+            assert!(
+                !has_limitation(&report, "diagnose.limitation.spn_is_server_spn"),
+                "{name}: {:#?}",
+                report.limitations
+            );
+        }
     }
 
     /// The settings are reported with where they came from, a file path only
@@ -19895,8 +23072,8 @@ pub(crate) mod tests {
             (
                 odd.0.clone(),
                 "accessTokenFileNotUtf16",
-                "The access token file given with -P is not UTF-16LE text, the form in which \
-                 sqlcmd passes the token to the driver.",
+                "The access token file given with -P is not UTF-16LE text, the form sqlcmd \
+                 expects for the token.",
             ),
             (
                 large.0.clone(),
@@ -20182,9 +23359,10 @@ pub(crate) mod tests {
         let attempt = checked(&report, CheckId::ConnectionAttempt);
         assert_eq!(attempt.field("authenticationUsed"), None, "{attempt:#?}");
         assert!(
-            report.limitations.iter().any(|l| l
-                .render("en-US")
-                .starts_with("sqlcmd's driver does not report whether")),
+            report
+                .limitations
+                .iter()
+                .any(|l| l.render("en-US").starts_with("sqlcmd does not say whether")),
             "{:#?}",
             report.limitations
         );
@@ -20307,6 +23485,7 @@ pub(crate) mod tests {
         let mut request = server.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
         request.driver = Some(hook);
         let report = run_with(request, |diagnosis| {
+            diagnosis.endpoint_classifier = remote_unless_redirected;
             diagnosis.security_context_provider = Some(std::sync::Arc::new(NoCredentials));
         });
         let attempt = checked(&report, CheckId::ConnectionAttempt);
@@ -20326,7 +23505,7 @@ pub(crate) mod tests {
             .collect();
         assert!(
             findings.iter().any(|f| f.starts_with(
-                "The diagnostic client (mssql-tds) found that the server does not require \
+                "A separate connection made by diagnose found that the server does not require \
                  Microsoft Entra"
             )),
             "{findings:#?}"
@@ -20356,7 +23535,7 @@ pub(crate) mod tests {
                 .findings
                 .iter()
                 .any(|f| f.text.render("en-US").starts_with(
-                    "The diagnostic client (mssql-tds) found that the server does not"
+                    "A separate connection made by diagnose found that the server does not"
                 )),
             "{:#?}",
             report.findings
@@ -20382,6 +23561,30 @@ pub(crate) mod tests {
         {
             Ok(Box::new(
                 mssql_tds::security::mock::MockSecurityContext::single_round(b"t".to_vec()),
+            ))
+        }
+    }
+
+    /// A provider whose context ends on NTLM after retrying without its SPN,
+    /// as a Windows login to this computer does when the SPN fails.
+    struct NtlmFallback;
+
+    impl mssql_tds::security::SecurityContextProvider for NtlmFallback {
+        fn create_context(
+            &self,
+            _config: &mssql_tds::security::IntegratedAuthConfig,
+            _server: &str,
+            _port: u16,
+        ) -> Result<Box<dyn mssql_tds::security::SecurityContext>, mssql_tds::security::SecurityError>
+        {
+            Ok(Box::new(
+                mssql_tds::security::mock::MockSecurityContext::single_round(b"t".to_vec())
+                    .with_package_name("Negotiate".to_string())
+                    .with_negotiation(mssql_tds::security::Negotiation {
+                        package: Some("NTLM".to_string()),
+                        complete: true,
+                        retried_without_spn: true,
+                    }),
             ))
         }
     }
@@ -20594,7 +23797,7 @@ pub(crate) mod tests {
             .collect();
         assert!(
             findings.iter().any(|f| f.starts_with(
-                "The diagnostic client (mssql-tds) found that the server does not require \
+                "A separate connection made by diagnose found that the server does not require \
                  Microsoft Entra"
             )),
             "{findings:#?}"
@@ -20616,6 +23819,7 @@ pub(crate) mod tests {
         let mut request = server.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
         request.driver = Some(hook);
         let report = run_with(request, |diagnosis| {
+            diagnosis.endpoint_classifier = remote_unless_redirected;
             diagnosis.security_context_provider = Some(std::sync::Arc::new(MockCredentials));
         });
         let attempt = checked(&report, CheckId::ConnectionAttempt);
@@ -20668,6 +23872,7 @@ pub(crate) mod tests {
                 server.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
             request.driver = Some(hook);
             let report = run_with(request, |diagnosis| {
+                diagnosis.endpoint_classifier = remote_unless_redirected;
                 diagnosis.security_context_provider = Some(provider);
                 diagnosis.ticket_cache = Some(lookup);
             });
@@ -20959,9 +24164,50 @@ pub(crate) mod tests {
         assert!(report.errors.is_empty(), "{:#?}", report.errors);
     }
 
+    /// Where the test certificate of the mock server is, once
+    /// `scripts/generate_mock_tds_server_certs.*` has generated it: a PKCS#12
+    /// file on Windows, PEM files elsewhere.
+    fn test_certificates() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("mssql-tds")
+            .join("tests")
+            .join("test_certificates")
+    }
+
+    fn test_certificate_present() -> bool {
+        let directory = test_certificates();
+        if cfg!(windows) {
+            directory.join("identity.pfx").exists()
+        } else {
+            directory.join("valid_cert.pem").exists() && directory.join("key.pem").exists()
+        }
+    }
+
+    /// A mock server that encrypts the session with the test certificate.
+    async fn encrypting_mock_server() -> mssql_mock_tds::MockTdsServer {
+        let directory = test_certificates();
+        #[cfg(windows)]
+        let identity = mssql_mock_tds::load_identity_from_file(
+            directory.join("identity.pfx").to_str().unwrap(),
+            "",
+        )
+        .unwrap();
+        #[cfg(not(windows))]
+        let identity = mssql_mock_tds::create_test_identity(
+            &std::fs::read(directory.join("valid_cert.pem")).unwrap(),
+            &std::fs::read(directory.join("key.pem")).unwrap(),
+        )
+        .unwrap();
+        mssql_mock_tds::MockTdsServer::new_with_tls("127.0.0.1:0", Some(identity))
+            .await
+            .unwrap()
+    }
+
     /// A mock TDS server on its own thread, which answers a Microsoft Entra
-    /// login with the token it carries, or else asks for one. It has no TLS:
-    /// requests to it encrypt only if the server requires it (`-No`).
+    /// login with the token it carries, or else asks for one. It has no TLS
+    /// unless started encrypting: requests to it encrypt only if the server
+    /// requires it (`-No`).
     struct EntraServer {
         port: u16,
         store: std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
@@ -20971,24 +24217,42 @@ pub(crate) mod tests {
 
     impl EntraServer {
         fn start() -> Self {
-            Self::start_with(None)
+            Self::start_with(None, "127.0.0.1", false)
+        }
+
+        /// [`start`](Self::start), with the server encrypting the session with
+        /// the test certificate `scripts/generate_mock_tds_server_certs.*`
+        /// makes; `None` when it has not been generated.
+        fn start_encrypting() -> Option<Self> {
+            test_certificate_present().then(|| Self::start_with(None, "127.0.0.1", true))
         }
 
         /// [`start`](Self::start), routing every login with Enhanced Routing
         /// to the server on 127.0.0.1 at `port`, when one is given.
         fn start_routing(to: Option<u16>) -> Self {
-            Self::start_with(to.map(|port| (port, true)))
+            Self::start_with(to.map(|port| (port, true)), "127.0.0.1", false)
         }
 
         /// A server that sends every login to `redirect_to` on this host,
         /// as an Azure SQL gateway does, or answers it when `None`.
         fn start_redirecting_to(redirect_to: Option<u16>) -> Self {
-            Self::start_with(redirect_to.map(|port| (port, false)))
+            Self::start_with(redirect_to.map(|port| (port, false)), "127.0.0.1", false)
         }
 
-        /// `redirect_to` is the port to send logins to and whether the
-        /// redirection is Enhanced Routing.
-        fn start_with(redirect_to: Option<(u16, bool)>) -> Self {
+        /// [`start_redirecting_to`](Self::start_redirecting_to), naming the
+        /// backend as `host`, which must reach the loopback.
+        fn start_redirecting_to_host(host: &'static str, port: u16) -> Self {
+            Self::start_with(Some((port, false)), host, false)
+        }
+
+        /// `redirect_to` is the port to send logins to, at `host`, and whether
+        /// the redirection is Enhanced Routing; `encrypting` makes the server
+        /// encrypt the session.
+        fn start_with(
+            redirect_to: Option<(u16, bool)>,
+            host: &'static str,
+            encrypting: bool,
+        ) -> Self {
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
             let thread = std::thread::spawn(move || {
@@ -21001,22 +24265,19 @@ pub(crate) mod tests {
                         Some((port, true)) => {
                             mssql_mock_tds::MockTdsServer::new_with_redirection_config(
                                 "127.0.0.1:0",
-                                mssql_mock_tds::RedirectionConfig::enhanced(
-                                    "127.0.0.1",
-                                    port,
-                                    "routed",
-                                ),
+                                mssql_mock_tds::RedirectionConfig::enhanced(host, port, "routed"),
                             )
                             .await
                             .unwrap()
                         }
                         Some((port, false)) => mssql_mock_tds::MockTdsServer::new_with_redirection(
                             "127.0.0.1:0",
-                            "127.0.0.1",
+                            host,
                             port,
                         )
                         .await
                         .unwrap(),
+                        None if encrypting => encrypting_mock_server().await,
                         None => mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
                             .await
                             .unwrap(),
@@ -21135,7 +24396,7 @@ pub(crate) mod tests {
         let server = EntraServer::start();
         let methods = [entra_password()];
         for authentication in methods.clone() {
-            let method = authentication.name();
+            let method = authentication.name().to_string();
             let report = run(server.request(Depth::SessionValidation, authentication));
             let attempt = checked(&report, CheckId::ConnectionAttempt);
             assert_eq!(

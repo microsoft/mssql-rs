@@ -110,6 +110,26 @@ impl Target {
     pub fn is_local(&self) -> bool {
         matches!(self.host.as_str(), "127.0.0.1" | "::1") || self.is_local_name()
     }
+
+    /// Whether the host is the loopback: `localhost`, `.`, `(local)` or a
+    /// loopback address. Unlike [`is_local`](Self::is_local) it is not this
+    /// computer's own name, which resolves to an address Kerberos can apply
+    /// to.
+    pub fn is_loopback(&self) -> bool {
+        is_loopback_host(&self.host)
+    }
+}
+
+/// Whether `host` is the loopback: `localhost`, `.`, `(local)` or a loopback
+/// address (an IPv6 one possibly in brackets).
+pub fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host == "."
+        || host.eq_ignore_ascii_case("(local)")
+        || host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 /// Why the server string could not be used.
