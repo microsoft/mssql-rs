@@ -386,7 +386,7 @@ stages:
           python3 -m venv "$AGENT_TEMPDIRECTORY/pipeline-script-tests"
           TEST_PYTHON="$AGENT_TEMPDIRECTORY/pipeline-script-tests/bin/python"
           "$TEST_PYTHON" -m pip install --quiet pytest pyyaml
-          "$TEST_PYTHON" -m pytest scripts/test_docker_cargo_run.py -q
+          "$TEST_PYTHON" -m pytest scripts/test_docker_cargo_run.py scripts/test_pre_commit_hook.py -q
         displayName: Unit test Bash pipeline scripts
       - bash: |
           set -euo pipefail
