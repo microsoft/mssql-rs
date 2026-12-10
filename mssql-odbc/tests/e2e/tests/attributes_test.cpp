@@ -928,6 +928,24 @@ ODBC_TEST_F(AttributesTest, SetCurrentCatalogLeavesExhaustedCursorOpen) {
     EXPECT_TRUE(EqualsIgnoreCase(target, DbName()));
 }
 
+namespace {
+
+// More rows than any receive window holds, so a statement that read one is
+// still running on the server. They come from VALUES, not the catalog: a
+// result stalled mid-scan of sys.all_objects holds a key lock on the catalog
+// of the default tempdb, and DDL there from a suite CTest runs in parallel can
+// deadlock with it (Msg 1205).
+constexpr const char* kRowsPendingQuery =
+    "SELECT TOP 200000 d0.n FROM "
+    "(VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d0(n) "
+    "CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d1(n) "
+    "CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d2(n) "
+    "CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d3(n) "
+    "CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d4(n) "
+    "CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d5(n)";
+
+}  // namespace
+
 // -------------------------------------------------------------------
 // Variation 20c - under MARS the switch runs beside another statement's
 // pending rows, and that statement keeps fetching them. Measured on msodbcsql
@@ -952,9 +970,7 @@ ODBC_TEST_F(AttributesTest, SetCurrentCatalogUnderMarsKeepsPendingRows) {
 
     // More rows than any receive window holds, so the batch is still running
     // on the server when the switch ends.
-    SqlTString sql = ODBCTestUtils::ToSqlTStr(
-        "SELECT TOP 200000 a.object_id FROM sys.all_objects a "
-        "CROSS JOIN sys.all_objects b");
+    SqlTString sql = ODBCTestUtils::ToSqlTStr(kRowsPendingQuery);
     ASSERT_SQL_OK(SQLExecDirect(mars.stmt, sql.data(), SQL_NTS),
                   SQL_HANDLE_STMT, mars.stmt);
     ASSERT_SQL_OK(SQLFetch(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
@@ -1014,9 +1030,7 @@ ODBC_TEST_F(AttributesTest, SetCurrentCatalogAgainAfterMarsCopyBack) {
                   SQL_HANDLE_DBC, mars.dbc);
 
     // As in 20c: the batch is still running on the server when the switch ends.
-    SqlTString sql = ODBCTestUtils::ToSqlTStr(
-        "SELECT TOP 200000 a.object_id FROM sys.all_objects a "
-        "CROSS JOIN sys.all_objects b");
+    SqlTString sql = ODBCTestUtils::ToSqlTStr(kRowsPendingQuery);
     ASSERT_SQL_OK(SQLExecDirect(mars.stmt, sql.data(), SQL_NTS),
                   SQL_HANDLE_STMT, mars.stmt);
     ASSERT_SQL_OK(SQLFetch(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
@@ -2736,9 +2750,7 @@ bool ConnectMarsWithRowsPending(SQLHENV env, AccessModeConnection& mars,
     };
     auto connstr = ODBCTestUtils::ToSqlTStr("MARS_Connection=Yes;") +
                    ODBCTestUtils::BuildConnectionString();
-    SqlTString sql = ODBCTestUtils::ToSqlTStr(
-        "SELECT TOP 200000 a.object_id FROM sys.all_objects a "
-        "CROSS JOIN sys.all_objects b");
+    SqlTString sql = ODBCTestUtils::ToSqlTStr(kRowsPendingQuery);
     return ok(SQLAllocHandle(SQL_HANDLE_DBC, env, &mars.dbc), SQL_HANDLE_ENV, env) &&
            ok(SQLDriverConnect(mars.dbc, nullptr, connstr.data(), SQL_NTS,
                                nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT),
