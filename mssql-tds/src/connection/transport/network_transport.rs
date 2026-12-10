@@ -7376,7 +7376,7 @@ pub(crate) mod tests {
 
         assert_eq!(read_peer_frame(&mut server).await.unwrap().1[0], 0x04);
         let (_, attention) = read_peer_frame(&mut server).await.unwrap();
-        assert_eq!(attention, [0x06, 0x01, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00]);
+        assert_eq!(attention, crate::test_packet_support::ATTENTION_PACKET);
         let ack = done_of(TokenType::DoneProc, 0x0020);
         let messages: [Vec<u8>; 4] = [
             // The response ends before the server sees the ATTENTION.
@@ -7438,7 +7438,11 @@ pub(crate) mod tests {
             if !spent {
                 let _request = read_peer_frame(&mut server).await.unwrap();
                 let (_, attention) = read_peer_frame(&mut server).await.unwrap();
-                assert_eq!(attention[0], PacketType::Attention as u8, "{wait}");
+                assert_eq!(
+                    attention,
+                    crate::test_packet_support::ATTENTION_PACKET,
+                    "{wait}"
+                );
                 if wait.starts_with("nothing") {
                     tokio::time::sleep(BUDGET / 2).await;
                     let ack = tabular_packet(&done_token(0x0020), true);
@@ -7820,7 +7824,10 @@ pub(crate) mod tests {
         assert!(!transport.is_smp_clean());
         assert_eq!(transport.smp_settlement(), SmpSettlement::Attention);
         let settle = settle_in_background(transport).await;
-        assert_eq!(read_peer_frame(&mut server).await.unwrap().1[0], 0x06);
+        assert_eq!(
+            read_peer_frame(&mut server).await.unwrap().1,
+            crate::test_packet_support::ATTENTION_PACKET
+        );
         let ack = tabular_packet(&done_token(0x0020), true);
         write_smp_frame(
             &mut server,
@@ -8191,12 +8198,19 @@ pub(crate) mod tests {
                     let settle = settle_in_background(transport).await;
                     let _request = read_peer_frame(&mut server).await.unwrap();
                     let (_, sent) = read_peer_frame(&mut server).await.unwrap();
-                    let (kind, answer) = if withdrawn {
-                        (PacketType::TabularResult, done_token(0x0002))
+                    let (expected, answer) = if withdrawn {
+                        // The partial message's EOM | IGNORE terminator.
+                        (
+                            [0x04, 0x03, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00],
+                            done_token(0x0002),
+                        )
                     } else {
-                        (PacketType::Attention, done_token(0x0020))
+                        (
+                            crate::test_packet_support::ATTENTION_PACKET,
+                            done_token(0x0020),
+                        )
                     };
-                    assert_eq!(sent[0], kind as u8, "{previous}");
+                    assert_eq!(sent, expected, "{previous}");
                     let answer = tabular_packet(&answer, true);
                     write_smp_frame(
                         &mut server,
@@ -8324,8 +8338,8 @@ pub(crate) mod tests {
                 PacketType::TabularResult as u8
             );
             assert_eq!(
-                read_peer_frame(&mut server).await.unwrap().1[0],
-                PacketType::Attention as u8
+                read_peer_frame(&mut server).await.unwrap().1,
+                crate::test_packet_support::ATTENTION_PACKET
             );
             for (seqnum, packet) in (1..).zip([
                 tabular_packet(&done_token(0x0020), false),
