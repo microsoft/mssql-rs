@@ -617,9 +617,10 @@ pub(super) fn login_18452_limitation() -> LocalizedText {
 }
 
 /// The error-chain records of a security-package failure, outer first: the
-/// package's own status (SSPI's, or GSSAPI's major one), worded as `text`,
-/// then the Kerberos library's error GSSAPI gives as its minor status, in the
-/// library's words. A failure with no status is one client record.
+/// package's own status (SSPI's, or GSSAPI's major one), worded as `text` (in
+/// plain words), then the Kerberos library's error GSSAPI gives as its minor
+/// status, in the library's words. A failure with no status is one client
+/// record.
 pub(super) fn security_records(
     error: &SecurityError,
     text: &LocalizedText,
