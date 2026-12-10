@@ -62,6 +62,13 @@
 //!   process-wide by identity, so concurrent connections share one credential
 //!   and its token cache. The integrated factory caches nothing, matching
 //!   msodbcsql; the interactive factory reuses OneAuth's per-account context.
+//! - The integrated and interactive factories (and the Kerberos flow behind
+//!   integrated authentication off Windows) present msodbcsql's Entra
+//!   application id and redirect URI, with no way for the caller to choose
+//!   another. Tenants therefore see every consumer as the Microsoft ODBC Driver
+//!   for SQL Server in sign-in logs, and conditional-access policies match it
+//!   as that application. The service-principal and managed-identity factories
+//!   authenticate as the identity they were given and are unaffected.
 //! - The service-principal secret is sent to the authority the server names in
 //!   FEDAUTHINFO, which must be `https`. On a connection whose certificate is
 //!   not validated, a hostile server could redirect it; prefer strict or

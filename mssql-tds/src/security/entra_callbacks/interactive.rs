@@ -46,13 +46,16 @@ const PUBLIC_CLIENT_ID: &str = "2c1229aa-16c5-4ff5-b46b-4f7fe2a2a9c8";
 /// Hardcoded by msodbcsql at `Parse.cpp:3606`.
 const REDIRECT_URI: &str = "https://sqlaad/";
 
-/// Login timeout applied when the application has not set
-/// `SQL_ATTR_LOGIN_TIMEOUT`.
+/// Login timeout to apply, when the caller has not set
+/// [`ClientContext::login_timeout`](crate::connection::client_context::ClientContext::login_timeout),
+/// for a connection that uses [`InteractiveTokenFactory`].
 ///
 /// Interactive sign-in involves a human — reading a prompt, entering a
-/// password, completing MFA — so the 15-second ODBC default would abort almost
-/// every attempt. This raises only the overall login deadline; the per-attempt
-/// TCP connect timeout is untouched, so an unreachable server still fails fast.
+/// password, completing MFA — so the default 15-second login deadline would
+/// abort almost every attempt. This raises only the overall login deadline; the
+/// per-attempt TCP connect timeout is untouched, so an unreachable server still
+/// fails fast. The factory does not apply it; the consumer sets it on the
+/// context.
 pub const LOGIN_TIMEOUT_SECS: u32 = 330;
 
 /// Acquires access tokens by driving OneAuth's interactive sign-in.
@@ -61,9 +64,9 @@ pub const LOGIN_TIMEOUT_SECS: u32 = 330;
 /// server requests a federated token during login.
 #[derive(Clone)]
 pub struct InteractiveTokenFactory {
-    /// `UID` from the connection string, pre-filled into the sign-in prompt and
-    /// used as the token-cache key so a second connection for the same account
-    /// does not prompt again.
+    /// The account name pre-filled into the sign-in prompt and used as the
+    /// token-cache key, so a second connection for the same account does not
+    /// prompt again.
     login_hint: String,
     /// Server name, shown in the sign-in window title so a user facing several
     /// prompts can tell which connection raised each one.

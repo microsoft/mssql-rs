@@ -10,10 +10,10 @@
 //!   `azure-identity-cpp`) and the Azure SDK, the driver trusts the
 //!   server-provided authority but requires it to be `https`; the host is not
 //!   otherwise restricted. Residual risk: on a channel that is not
-//!   certificate-validated (`TrustServerCertificate=yes`), a rogue or
-//!   man-in-the-middle server could redirect the secret to an attacker-owned
-//!   authority — use `Encrypt=Strict` or a validated server certificate for
-//!   service-principal auth.
+//!   certificate-validated (`EncryptionOptions::trust_server_certificate` set),
+//!   a rogue or man-in-the-middle server could redirect the secret to an
+//!   attacker-owned authority — use `EncryptionSetting::Strict` or a validated
+//!   server certificate for service-principal auth.
 //! - The service-principal secret travels in the Azure SDK token-request body;
 //!   do not enable `azure_*` trace-level logging in production.
 //! - Credentials (including the service-principal secret) are cached
@@ -45,7 +45,11 @@ use crate::error::Error;
 /// Credentials used to acquire a token.
 ///
 /// Deliberately not `Debug`: the service-principal secret must never be logged.
+///
+/// Non-exhaustive so further credential kinds can be added without breaking
+/// callers that match on it; each variant can still be constructed directly.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum CredentialConfig {
     /// Service principal with a client secret.
     ServicePrincipalSecret {
