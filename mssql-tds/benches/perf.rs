@@ -38,6 +38,22 @@ use mssql_tds::{
     core::{EncryptionOptions, EncryptionSetting},
 };
 
+// mssql-tds-bench also builds this file, as `tds_perf` with its `mars-workloads`
+// feature, where native-perf's full runs record SQL Server's and the client's
+// CPU for `fetch_large_encrypted` (mssql-tds-bench/perf-lab/mars-gate-policy.md).
+// mssql-tds's own `perf` bench does not depend on mssql-tds-bench.
+#[cfg(feature = "mars-workloads")]
+use mssql_tds_bench::server_cpu::record_server_cpu;
+
+#[cfg(not(feature = "mars-workloads"))]
+fn record_server_cpu<T>(
+    _: &tokio::runtime::Runtime,
+    _: &str,
+    _: impl FnMut() -> T,
+    _: impl FnMut(T),
+) {
+}
+
 static QUERY_TO_BENCHMARK: &str = "SELECT * FROM sys.databases; select * from sys.columns";
 
 const ROW_COUNT: u64 = 10_000;
@@ -86,26 +102,37 @@ fn fetch_large_encrypted(c: &mut Criterion) {
         }
     };
 
+    let mut fetch = || {
+        rt.block_on(async {
+            client.execute(query.clone(), ()).await.unwrap();
+            let mut row_count = 0u64;
+            loop {
+                while client.next_row().await.unwrap().is_some() {
+                    row_count += 1;
+                }
+                if !client.advance_to_rows().await.unwrap() {
+                    break;
+                }
+            }
+            assert_eq!(row_count, fetch_rows);
+        });
+    };
     let mut group = c.benchmark_group("fetch_large_encrypted");
     group.throughput(Throughput::Bytes(fetch_rows * payload_len));
+    let mut measured = false;
     group.bench_function("fetch_large_encrypted", |b| {
-        b.iter(|| {
-            rt.block_on(async {
-                client.execute(query.clone(), ()).await.unwrap();
-                let mut row_count = 0u64;
-                loop {
-                    while client.next_row().await.unwrap().is_some() {
-                        row_count += 1;
-                    }
-                    if !client.advance_to_rows().await.unwrap() {
-                        break;
-                    }
-                }
-                assert_eq!(row_count, fetch_rows);
-            });
-        })
+        measured = true;
+        b.iter(&mut fetch);
     });
     group.finish();
+    if measured {
+        record_server_cpu(
+            &rt,
+            "fetch_large_encrypted/fetch_large_encrypted",
+            || (),
+            |()| fetch(),
+        );
+    }
 }
 
 fn connect_only(c: &mut Criterion) {

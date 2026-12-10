@@ -38,9 +38,9 @@ differently: after Criterion measures a workload, a separate pass runs it at
 least 3 times and for at least 2 seconds, between two reads of SQL Server's
 counters on a monitor connection with MARS off. For each pair:
 (ON SQL Server CPU − OFF SQL Server CPU) ÷ OFF wall time, per iteration of those
-passes. Only the `mars_workloads`, `prepared_params`, `packet_size_sensitivity`
-and `*/decode` workloads run the pass. The report shows the median share of
-both counters, which see different costs:
+passes. Only the `mars_workloads`, `prepared_params`, `packet_size_sensitivity`,
+`fetch_large_encrypted` and `*/decode` workloads run the pass. The report shows
+the median share of both counters, which see different costs:
 
 - `server_cpu_seconds`, SQL Server's schedulers' workers: statement execution,
   to the millisecond. It misses the socket I/O on SQL Server's other threads,
