@@ -51,6 +51,7 @@ use super::gssapi_ffi::{
     GssOid, GssOmUint32, get_gss_nt_service_name, get_gssapi_error, gss_delete_sec_context,
     gss_import_name, gss_init_sec_context, gss_release_buffer, gss_release_name, spnego_mechanism,
 };
+use crate::security::error::gssapi_status;
 use crate::security::{
     IntegratedAuthConfig, Negotiation, SecurityContext, SecurityError, SspiAuthToken,
     spn::make_spn_canonicalized,
@@ -125,6 +126,10 @@ pub struct GssapiContext {
 
     /// The mechanism gss_init_sec_context reported using, once it did.
     mechanism: Option<String>,
+
+    /// Whether the established context provides confidentiality (sealing),
+    /// as the library reported when it completed.
+    confidentiality: bool,
 }
 
 /// What a [GssapiContext] authenticates to, which fixes its mechanism and
@@ -137,17 +142,19 @@ enum ContextPurpose {
     /// HTTP Negotiate (RFC 4559): SPNEGO with mutual authentication and no
     /// delegation, so the TGT is never forwarded to the web server.
     HttpNegotiate,
-    /// A SASL GSSAPI bind to an LDAP server (RFC 4752): Kerberos with mutual
-    /// authentication, sequencing, integrity and confidentiality for the
-    /// security layer, and no delegation.
+    /// A SASL GSSAPI bind to an LDAP server (RFC 4752): Kerberos V5 itself,
+    /// with mutual authentication, sequencing, integrity and confidentiality
+    /// for the security layer, and no delegation. A completed context
+    /// without the first three is refused.
     Directory,
 }
 
 impl ContextPurpose {
     fn mechanism(self) -> GssOid {
         match self {
-            Self::TdsLogin | Self::Directory => GSS_C_NO_OID,
+            Self::TdsLogin => GSS_C_NO_OID,
             Self::HttpNegotiate => spnego_mechanism(),
+            Self::Directory => gssapi_ffi::kerberos_mechanism(),
         }
     }
 
@@ -216,6 +223,7 @@ impl GssapiContext {
             channel_bindings: config.channel_bindings.clone(),
             purpose: ContextPurpose::TdsLogin,
             mechanism: None,
+            confidentiality: false,
         })
     }
 
@@ -238,6 +246,7 @@ impl GssapiContext {
             channel_bindings: None,
             purpose: ContextPurpose::HttpNegotiate,
             mechanism: None,
+            confidentiality: false,
         })
     }
 
@@ -257,6 +266,7 @@ impl GssapiContext {
             channel_bindings: None,
             purpose: ContextPurpose::Directory,
             mechanism: None,
+            confidentiality: false,
         })
     }
 
@@ -289,6 +299,31 @@ impl GssapiContext {
                 "the security context is not established".to_string(),
             ))
         }
+    }
+
+    /// Whether the established context provides confidentiality, so that a
+    /// message can be sealed: for a SASL security layer, which RFC 4752 lets
+    /// offer it only then.
+    pub fn confidentiality(&self) -> bool {
+        self.is_complete && self.confidentiality
+    }
+
+    /// Takes the context as complete, as gss_init_sec_context reported it:
+    /// with `actual_mech` and `ret_flags`. A directory bind's context must
+    /// be one RFC 4752 lets a security layer be agreed on.
+    fn completed(
+        &mut self,
+        actual_mech: GssOid,
+        ret_flags: GssOmUint32,
+    ) -> Result<(), SecurityError> {
+        if self.purpose == ContextPurpose::Directory {
+            // SAFETY: the library's answer to the call that completed the
+            // context, or a test's.
+            let kerberos = unsafe { gssapi_ffi::is_kerberos_mechanism(actual_mech) };
+            self.confidentiality = directory_protection(kerberos, ret_flags)?;
+        }
+        self.is_complete = true;
+        Ok(())
     }
 
     /// Checks if GSSAPI is available on this system.
@@ -412,9 +447,8 @@ impl SecurityContext for GssapiContext {
             }
         }
 
-        // Update completion state
         if is_complete {
-            self.is_complete = true;
+            self.completed(actual_mech, ret_flags)?;
         }
 
         Ok(SspiAuthToken {
@@ -442,6 +476,41 @@ impl SecurityContext for GssapiContext {
             retried_without_spn: false,
         }
     }
+}
+
+/// Whether a completed SASL GSSAPI context (RFC 4752) is one a security
+/// layer can be agreed on: Kerberos V5, which the bind requests, mutually
+/// authenticated, with integrity and sequencing; and whether it also
+/// provides confidentiality. Another mechanism, or a context without one of
+/// those protections, is GSSAPI's own failure to give them.
+fn directory_protection(kerberos: bool, ret_flags: GssOmUint32) -> Result<bool, SecurityError> {
+    if !kerberos {
+        return Err(SecurityError::GssapiError {
+            major: gssapi_status::GSS_S_BAD_MECH,
+            minor: 0,
+            message: "The directory's security context did not use Kerberos V5".to_string(),
+        });
+    }
+    let missing: Vec<&str> = [
+        (GSS_C_MUTUAL_FLAG, "mutual authentication"),
+        (GSS_C_INTEG_FLAG, "integrity"),
+        (GSS_C_SEQUENCE_FLAG, "sequencing"),
+    ]
+    .into_iter()
+    .filter(|(flag, _)| ret_flags & flag == 0)
+    .map(|(_, name)| name)
+    .collect();
+    if !missing.is_empty() {
+        return Err(SecurityError::GssapiError {
+            major: gssapi_status::GSS_S_UNAVAILABLE,
+            minor: 0,
+            message: format!(
+                "The directory's security context lacks {}",
+                missing.join(", ")
+            ),
+        });
+    }
+    Ok(ret_flags & GSS_C_CONF_FLAG != 0)
 }
 
 /// The name of the GSSAPI mechanism whose OID the library wrote as `oid`:
@@ -739,8 +808,13 @@ mod tests {
         ] {
             assert_ne!(flags & wanted, 0, "{wanted}");
         }
-        // RFC 4752's GSSAPI mechanism is Kerberos itself, not SPNEGO.
-        assert!(ContextPurpose::Directory.mechanism().is_null());
+        // RFC 4752's GSSAPI mechanism is Kerberos V5 itself, not SPNEGO or
+        // the library's default.
+        assert!(unsafe {
+            gssapi_ffi::is_kerberos_mechanism(ContextPurpose::Directory.mechanism())
+        });
+        assert!(!unsafe { gssapi_ffi::is_kerberos_mechanism(spnego_mechanism()) });
+        assert!(!unsafe { gssapi_ffi::is_kerberos_mechanism(ptr::null_mut()) });
         if let Ok(mut ctx) = GssapiContext::for_ldap("dc.example.local") {
             assert_eq!(ctx.spn(), "ldap@dc.example.local");
             assert_eq!(ctx.package_name(), "Kerberos");
@@ -753,7 +827,70 @@ mod tests {
                 ctx.unwrap(b"token"),
                 Err(SecurityError::InternalError(_))
             ));
+            assert!(!ctx.confidentiality());
         }
+    }
+
+    /// A context for `purpose` as one under way, with no library state.
+    fn under_way(purpose: ContextPurpose) -> GssapiContext {
+        GssapiContext {
+            spn: "ldap@dc.example.local".to_string(),
+            imported_name: "ldap@dc.example.local".to_string(),
+            ctx_handle: GssCtxHandle::default(),
+            target_name: GssNameHandle::default(),
+            is_complete: false,
+            channel_bindings: None,
+            purpose,
+            mechanism: None,
+            confidentiality: false,
+        }
+    }
+
+    /// A directory bind's context completes only as one RFC 4752 lets a
+    /// security layer be agreed on: Kerberos V5's, mutually authenticated,
+    /// with integrity and sequencing, as the library reports it. Another
+    /// mechanism, or any of those missing, is refused and the context is
+    /// not taken as established; confidentiality is offered only when the
+    /// library reports it. Other contexts complete as the library says.
+    #[test]
+    fn a_directory_context_completes_only_with_kerberos_and_its_protections() {
+        let protections = GSS_C_MUTUAL_FLAG | GSS_C_INTEG_FLAG | GSS_C_SEQUENCE_FLAG;
+        let kerberos = gssapi_ffi::kerberos_mechanism();
+
+        let mut sealed = under_way(ContextPurpose::Directory);
+        sealed
+            .completed(kerberos, protections | GSS_C_CONF_FLAG)
+            .unwrap();
+        assert!(sealed.is_complete() && sealed.confidentiality());
+
+        let mut signed = under_way(ContextPurpose::Directory);
+        signed.completed(kerberos, protections).unwrap();
+        assert!(signed.is_complete() && !signed.confidentiality());
+
+        let mut other = under_way(ContextPurpose::Directory);
+        match other.completed(spnego_mechanism(), protections | GSS_C_CONF_FLAG) {
+            Err(SecurityError::GssapiError { major, .. }) => {
+                assert_eq!(major, gssapi_status::GSS_S_BAD_MECH)
+            }
+            result => panic!("{result:?}"),
+        }
+        assert!(!other.is_complete());
+
+        for missing in [GSS_C_MUTUAL_FLAG, GSS_C_INTEG_FLAG, GSS_C_SEQUENCE_FLAG] {
+            let mut lacking = under_way(ContextPurpose::Directory);
+            match lacking.completed(kerberos, (protections | GSS_C_CONF_FLAG) & !missing) {
+                Err(SecurityError::GssapiError { major, .. }) => {
+                    assert_eq!(major, gssapi_status::GSS_S_UNAVAILABLE, "{missing}")
+                }
+                result => panic!("{missing}: {result:?}"),
+            }
+            assert!(!lacking.is_complete(), "{missing}");
+            assert!(!lacking.confidentiality(), "{missing}");
+        }
+
+        let mut login = under_way(ContextPurpose::TdsLogin);
+        login.completed(ptr::null_mut(), GSS_C_MUTUAL_FLAG).unwrap();
+        assert!(login.is_complete());
     }
 
     #[test]

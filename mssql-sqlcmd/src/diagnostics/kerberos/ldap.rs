@@ -26,6 +26,10 @@ const MAX_MESSAGE: usize = 16 << 20;
 /// The most servers of each kind tried.
 const SERVERS_PER_KIND: usize = 3;
 
+/// The least time a connection to one server is given, however many are
+/// left to try: far more than a reachable server takes.
+const MIN_CONNECT: Duration = Duration::from_secs(1);
+
 /// The attributes read from an account.
 const ATTRIBUTES: [&str; 3] = [
     "sAMAccountName",
@@ -55,18 +59,34 @@ pub(super) fn lookup(query: Query) -> Lookup {
     let Some(realm) = realm.as_deref() else {
         return Lookup::NoCredentials;
     };
-    let servers = directory_servers(realm);
+    lookup_on(&directory_servers(realm), &query)
+}
+
+/// Looks the SPN up on the first of `servers` that takes the connection.
+/// Each connection has an equal share of the time left among the servers
+/// still to try, so that one whose port is filtered leaves time for the
+/// next; the bind and search have all that is left.
+fn lookup_on(servers: &[Server], query: &Query) -> Lookup {
     let mut unreachable = None;
-    for server in &servers {
-        if Instant::now() >= query.deadline {
+    for (tried, server) in servers.iter().enumerate() {
+        let Some(left) = left(query.deadline) else {
             break;
-        }
-        match Connection::open(server, query.deadline) {
+        };
+        let share = connect_share(left, servers.len() - tried);
+        match Connection::open(server, Instant::now() + share, query.deadline) {
             Ok(mut connection) => return connection.lookup(server, &query.spn),
             Err(failure) => unreachable = Some(failure),
         }
     }
     Lookup::NoDirectory(unreachable)
+}
+
+/// What of `left` a connection may take with `servers` still to try, this
+/// one included: an equal share, `MIN_CONNECT` at least, never more than
+/// `left`.
+fn connect_share(left: Duration, servers: usize) -> Duration {
+    let servers = u32::try_from(servers.max(1)).unwrap_or(u32::MAX);
+    (left / servers).max(MIN_CONNECT).min(left)
 }
 
 /// The realm of the default credentials as GSSAPI finds them for the bind,
@@ -387,15 +407,15 @@ fn search_request(base: &str, attribute: &str, value: &str, seconds: i64) -> Vec
 }
 
 /// The security layer RFC 4752 lets the client choose from the server's
-/// offer: confidentiality, else integrity; and the reply that chooses it,
-/// with the largest buffer the client takes (64 KiB) and no authorization
-/// identity. An offer of neither is refused: an answer that is not signed
-/// could be anyone's.
-fn choose_layer(offer: &[u8]) -> Option<(bool, [u8; 4])> {
+/// offer: confidentiality, when the established context provides it, else
+/// integrity; and the reply that chooses it, with the largest buffer the
+/// client takes (64 KiB) and no authorization identity. An offer of neither
+/// is refused: an answer that is not signed could be anyone's.
+fn choose_layer(offer: &[u8], confidentiality: bool) -> Option<(bool, [u8; 4])> {
     let [layers, _, _, _] = offer else {
         return None;
     };
-    let (chosen, seal) = if layers & 4 != 0 {
+    let (chosen, seal) = if layers & 4 != 0 && confidentiality {
         (4, true)
     } else if layers & 2 != 0 {
         (2, false)
@@ -405,10 +425,28 @@ fn choose_layer(offer: &[u8]) -> Option<(bool, [u8; 4])> {
     Some((seal, [chosen, 0x01, 0x00, 0x00]))
 }
 
+/// What a security layer needs of the established context: GSSAPI's wrap
+/// and unwrap, each saying whether the message was sealed.
+trait Protect {
+    fn wrap(&mut self, seal: bool, message: &[u8]) -> Result<(Vec<u8>, bool), SecurityError>;
+    fn unwrap(&mut self, token: &[u8]) -> Result<(Vec<u8>, bool), SecurityError>;
+}
+
+impl Protect for GssapiContext {
+    fn wrap(&mut self, seal: bool, message: &[u8]) -> Result<(Vec<u8>, bool), SecurityError> {
+        GssapiContext::wrap(self, seal, message)
+    }
+
+    fn unwrap(&mut self, token: &[u8]) -> Result<(Vec<u8>, bool), SecurityError> {
+        GssapiContext::unwrap(self, token)
+    }
+}
+
 /// The security layer a bind established: messages are signed, and sealed
-/// when `seal`.
+/// when `seal`, each one: a message on a sealed layer that the context did
+/// not seal is refused, sent or received.
 struct Layer {
-    context: GssapiContext,
+    context: Box<dyn Protect>,
     seal: bool,
 }
 
@@ -425,13 +463,15 @@ struct Connection {
 }
 
 impl Connection {
-    fn open(server: &Server, deadline: Instant) -> Result<Self, Failure> {
+    /// Connects to `server` by `connect_by`; the connection's reads and
+    /// writes are bounded by `deadline`.
+    fn open(server: &Server, connect_by: Instant, deadline: Instant) -> Result<Self, Failure> {
         let addresses = (server.host.as_str(), server.port)
             .to_socket_addrs()
             .map_err(os_failure)?;
         let mut last = None;
         for address in addresses {
-            let Some(left) = left(deadline) else {
+            let Some(left) = left(connect_by) else {
                 break;
             };
             match TcpStream::connect_timeout(&address, left) {
@@ -485,13 +525,16 @@ impl Connection {
                 }
                 14 => {
                     let (offer, _) = context.unwrap(&credentials).map_err(security_failure)?;
-                    let (seal, reply) =
-                        choose_layer(&offer).ok_or_else(|| Lookup::Failed(protocol_failure()))?;
+                    let (seal, reply) = choose_layer(&offer, context.confidentiality())
+                        .ok_or_else(|| Lookup::Failed(protocol_failure()))?;
                     let (wrapped, _) = context.wrap(false, &reply).map_err(security_failure)?;
                     let id = self.send(&bind_request(&wrapped)).map_err(Lookup::Failed)?;
                     match self.receive(id).map_err(Lookup::Failed)? {
                         Operation::Bind { result, .. } if result.code == 0 => {
-                            self.layer = Some(Layer { context, seal });
+                            self.layer = Some(Layer {
+                                context: Box::new(context),
+                                seal,
+                            });
                             return Ok(());
                         }
                         Operation::Bind { result, .. } => return Err(ldap_failure(result)),
@@ -552,10 +595,13 @@ impl Connection {
         let bytes = match &mut self.layer {
             None => message,
             Some(layer) => {
-                let (token, _) = layer
+                let (token, sealed) = layer
                     .context
                     .wrap(layer.seal, &message)
                     .map_err(Failure::Security)?;
+                if layer.seal && !sealed {
+                    return Err(not_sealed());
+                }
                 let mut framed = u32::try_from(token.len())
                     .map_err(|_| protocol_failure())?
                     .to_be_bytes()
@@ -605,7 +651,11 @@ impl Connection {
                 }
                 let mut token = vec![0u8; length];
                 read_exact(&mut self.stream, self.deadline, &mut token)?;
-                layer.context.unwrap(&token).map_err(Failure::Security)?.0
+                let (message, sealed) = layer.context.unwrap(&token).map_err(Failure::Security)?;
+                if layer.seal && !sealed {
+                    return Err(not_sealed());
+                }
+                message
             }
             None => {
                 let mut buffer = vec![0u8; 16 << 10];
@@ -673,6 +723,16 @@ fn protocol_failure() -> Failure {
         code: 2,
         message: None,
     }
+}
+
+/// A message the context did not seal on a sealed layer: GSSAPI's own
+/// failure to give the protection agreed.
+fn not_sealed() -> Failure {
+    Failure::Security(SecurityError::GssapiError {
+        major: 14 << 16, // GSS_S_BAD_QOP
+        minor: 0,
+        message: "A message on the sealed security layer was not sealed".to_string(),
+    })
 }
 
 fn ldap_failure(result: LdapResult) -> Lookup {
@@ -868,17 +928,102 @@ mod tests {
     #[test]
     fn the_strongest_layer_offered_is_chosen_and_none_is_refused() {
         assert_eq!(
-            choose_layer(&[0x07, 0x00, 0x10, 0x00]),
+            choose_layer(&[0x07, 0x00, 0x10, 0x00], true),
             Some((true, [0x04, 0x01, 0x00, 0x00]))
         );
         assert_eq!(
-            choose_layer(&[0x03, 0x00, 0x10, 0x00]),
+            choose_layer(&[0x03, 0x00, 0x10, 0x00], true),
             Some((false, [0x02, 0x01, 0x00, 0x00]))
         );
         // Neither signed nor sealed: refused.
-        assert_eq!(choose_layer(&[0x01, 0, 0, 0]), None);
-        assert_eq!(choose_layer(&[0x00, 0, 0, 0]), None);
-        assert_eq!(choose_layer(&[0x07, 0, 0]), None);
+        assert_eq!(choose_layer(&[0x01, 0, 0, 0], true), None);
+        assert_eq!(choose_layer(&[0x00, 0, 0, 0], true), None);
+        assert_eq!(choose_layer(&[0x07, 0, 0], true), None);
+        // Sealing only when the context provides confidentiality.
+        assert_eq!(
+            choose_layer(&[0x07, 0x00, 0x10, 0x00], false),
+            Some((false, [0x02, 0x01, 0x00, 0x00]))
+        );
+        assert_eq!(choose_layer(&[0x04, 0x00, 0x10, 0x00], false), None);
+    }
+
+    /// An established context that wraps and unwraps a message as it is,
+    /// saying it sealed it when `seals`.
+    struct Fake {
+        seals: bool,
+    }
+
+    impl Protect for Fake {
+        fn wrap(&mut self, _: bool, message: &[u8]) -> Result<(Vec<u8>, bool), SecurityError> {
+            Ok((message.to_vec(), self.seals))
+        }
+
+        fn unwrap(&mut self, token: &[u8]) -> Result<(Vec<u8>, bool), SecurityError> {
+            Ok((token.to_vec(), self.seals))
+        }
+    }
+
+    /// A server on this computer that sends `bytes` as soon as it accepts,
+    /// then holds the connection until the client is done.
+    fn sending_server(bytes: Vec<u8>) -> Server {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.write_all(&bytes);
+            let mut buffer = [0u8; 4096];
+            while matches!(stream.read(&mut buffer), Ok(read) if read > 0) {}
+        });
+        Server {
+            host: address.ip().to_string(),
+            port: address.port(),
+            scope: Scope::Domain,
+            base: String::new(),
+        }
+    }
+
+    /// Every message on a sealed layer is sealed: one the context did not
+    /// seal fails the lookup, sent or received, and none is taken. A signed
+    /// layer takes messages that are not sealed.
+    #[test]
+    fn a_sealed_layer_takes_no_message_the_context_did_not_seal() {
+        let done = message(1, &result(0x65, 0, "", &[]));
+        let mut framed = u32::try_from(done.len()).unwrap().to_be_bytes().to_vec();
+        framed.extend(&done);
+        let connect = |seals: bool, seal: bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut connection =
+                Connection::open(&sending_server(framed.clone()), deadline, deadline).unwrap();
+            connection.layer = Some(Layer {
+                context: Box::new(Fake { seals }),
+                seal,
+            });
+            connection
+        };
+        let gssapi_major = |failure: Failure| match failure {
+            Failure::Security(SecurityError::GssapiError { major, .. }) => Some(major),
+            _ => None,
+        };
+
+        let mut unsealed = connect(false, true);
+        assert_eq!(
+            unsealed.send(&[0x42, 0x00]).map_err(gssapi_major),
+            Err(Some(14 << 16))
+        );
+        assert_eq!(
+            unsealed.receive(1).map_err(gssapi_major),
+            Err(Some(14 << 16))
+        );
+
+        let mut sealed = connect(true, true);
+        assert!(sealed.send(&[0x42, 0x00]).is_ok());
+        assert!(matches!(sealed.receive(1), Ok(Operation::Done(_))));
+
+        let mut signed = connect(false, false);
+        assert!(signed.send(&[0x42, 0x00]).is_ok());
+        assert!(matches!(signed.receive(1), Ok(Operation::Done(_))));
     }
 
     /// A server on this computer that reads one message and answers it with
@@ -912,6 +1057,81 @@ mod tests {
         }
     }
 
+    /// A connection has an equal share of the time left among the servers
+    /// still to try, a second at least and never more than is left.
+    #[test]
+    fn each_connection_has_its_share_of_the_time_left() {
+        let seconds = Duration::from_secs;
+        assert_eq!(connect_share(seconds(9), 3), seconds(3));
+        assert_eq!(connect_share(seconds(9), 1), seconds(9));
+        assert_eq!(connect_share(seconds(4), 6), MIN_CONNECT);
+        assert_eq!(
+            connect_share(Duration::from_millis(500), 6),
+            Duration::from_millis(500)
+        );
+        assert_eq!(connect_share(seconds(9), 0), seconds(9));
+    }
+
+    /// A server on this computer whose port takes no more connections:
+    /// its queue is full, so that, as at a filtered port, a connection is
+    /// never completed. The connection that fills the queue is kept with it.
+    #[cfg(target_os = "linux")]
+    fn unconnectable_server() -> (Server, std::net::TcpListener, TcpStream) {
+        use std::os::fd::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // SAFETY: a listening socket: with no backlog, one connection fills
+        // its queue.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let address = listener.local_addr().unwrap();
+        let queued = TcpStream::connect(address).unwrap();
+        let server = Server {
+            host: address.ip().to_string(),
+            port: address.port(),
+            scope: Scope::Forest,
+            base: String::new(),
+        };
+        (server, listener, queued)
+    }
+
+    /// A server whose port never completes the connection does not take all
+    /// the time left: the next is connected to within it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_that_never_connects_leaves_time_for_the_next() {
+        let (unconnectable, _listener, _queued) = unconnectable_server();
+        let next = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = next.local_addr().unwrap();
+        let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reached_by = reached.clone();
+        std::thread::spawn(move || {
+            if next.accept().is_ok() {
+                reached_by.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let next = Server {
+            host: address.ip().to_string(),
+            port: address.port(),
+            scope: Scope::Forest,
+            base: String::new(),
+        };
+        let started = Instant::now();
+        let query = Query {
+            spn: "MSSQLSvc/sql.example.local:1433".to_string(),
+            realm: Some("EXAMPLE.LOCAL".to_string()),
+            credentials_unread: false,
+            deadline: started + Duration::from_secs(6),
+        };
+        let looked_up = lookup_on(&[unconnectable, next], &query);
+        assert!(
+            reached.load(std::sync::atomic::Ordering::SeqCst),
+            "{looked_up:?}"
+        );
+        assert!(
+            !matches!(looked_up, Lookup::NoDirectory(_)),
+            "{looked_up:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(6));
+    }
     /// More than one account is all a search needs: a server that sends
     /// more, ignoring the size limit, is not read any further.
     #[test]
@@ -926,8 +1146,10 @@ mod tests {
         let mut answer: Vec<u8> = ["a", "b", "c"].into_iter().flat_map(entry).collect();
         answer.extend(message(1, &result(0x65, 0, "", &[])));
         let server = answering_server(answer);
-        let mut connection =
-            Connection::open(&server, Instant::now() + Duration::from_secs(10)).unwrap();
+        let mut connection = {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            Connection::open(&server, deadline, deadline).unwrap()
+        };
         match connection.search(&server, "servicePrincipalName", "MSSQLSvc/sql:1433") {
             Ok(Lookup::Searched { scope, accounts }) => {
                 assert_eq!(scope, Scope::Domain);
@@ -949,8 +1171,10 @@ mod tests {
             return;
         }
         let server = answering_server(message(1, &result(0x61, 0, "", &[])));
-        let mut connection =
-            Connection::open(&server, Instant::now() + Duration::from_secs(10)).unwrap();
+        let mut connection = {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            Connection::open(&server, deadline, deadline).unwrap()
+        };
         match connection.bind("dc.example.local") {
             Err(Lookup::Failed(Failure::Ldap { code: 2, .. })) => {}
             other => panic!("{other:?}"),
@@ -1022,7 +1246,10 @@ mod tests {
         let expected = std::env::var("KERBEROS_TEST_SQL_ETYPES")
             .ok()
             .map(|types| types.parse::<u32>().unwrap());
-        let mut connection = Connection::open(&dc, deadline()).unwrap();
+        let mut connection = {
+            let deadline = deadline();
+            Connection::open(&dc, deadline, deadline).unwrap()
+        };
         match connection.lookup(&dc, "MSSQLSvc/sql.example.local:1433") {
             Lookup::Searched { scope, accounts } => {
                 assert_eq!(scope, Scope::Domain);
@@ -1032,7 +1259,10 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        let mut connection = Connection::open(&dc, deadline()).unwrap();
+        let mut connection = {
+            let deadline = deadline();
+            Connection::open(&dc, deadline, deadline).unwrap()
+        };
         connection.bind(&dc.host).unwrap();
         match connection.search(&dc, "objectClass", "computer") {
             Ok(Lookup::Searched { accounts, .. }) => {

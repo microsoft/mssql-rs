@@ -308,6 +308,39 @@ pub(super) fn spnego_mechanism() -> GssOid {
     &GSS_SPNEGO_MECHANISM_DESC.0 as *const GssOidDesc as *mut GssOidDesc
 }
 
+/// Kerberos V5 mechanism OID 1.2.840.113554.1.2.2 (RFC 4121), the one
+/// mechanism SASL GSSAPI (RFC 4752) uses.
+static GSS_KRB5_MECHANISM_BYTES: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
+
+static GSS_KRB5_MECHANISM_DESC: SyncOidDesc = SyncOidDesc(GssOidDesc {
+    length: 9,
+    elements: GSS_KRB5_MECHANISM_BYTES.as_ptr() as *mut c_void,
+});
+
+/// Returns the Kerberos V5 mechanism OID, static as SPNEGO's is.
+pub(super) fn kerberos_mechanism() -> GssOid {
+    &GSS_KRB5_MECHANISM_DESC.0 as *const GssOidDesc as *mut GssOidDesc
+}
+
+/// Whether `oid` is the Kerberos V5 mechanism's, by its bytes.
+///
+/// # Safety
+///
+/// `oid` is null or points to an OID descriptor whose `elements` hold
+/// `length` bytes, as the library's are.
+pub(super) unsafe fn is_kerberos_mechanism(oid: GssOid) -> bool {
+    if oid.is_null() {
+        return false;
+    }
+    // SAFETY: the caller's descriptor.
+    let oid = unsafe { &*oid };
+    oid.length as usize == GSS_KRB5_MECHANISM_BYTES.len()
+        && !oid.elements.is_null()
+        // SAFETY: `length` bytes, which the caller vouches for.
+        && unsafe { std::slice::from_raw_parts(oid.elements.cast::<u8>(), oid.length as usize) }
+            == GSS_KRB5_MECHANISM_BYTES
+}
+
 // =============================================================================
 // Static OID Definition (fallback)
 // =============================================================================
