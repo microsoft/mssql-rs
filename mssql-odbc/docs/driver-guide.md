@@ -74,6 +74,8 @@ Native scalar parameters accept `SQL_SS_JSON` (`-157`) with `SQL_C_CHAR`,
 Input, bound output, input/output, and typed NULLs use the native TDS JSON type.
 `ColumnSize` does not narrow a JSON declaration. SQL Server validates JSON
 syntax; the driver does not parse JSON documents.
+Materialized inputs use PLP chunks of at most 4 GiB - 1 byte; empty input sends
+only the terminator. Server JSON size limits still apply.
 
 Character inputs use the connection's client encoding for `SQL_C_CHAR` and
 UTF-16LE for `SQL_C_WCHAR`, then transmit UTF-8. UTF-8 client `SQL_C_CHAR`
