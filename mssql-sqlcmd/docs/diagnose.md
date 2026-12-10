@@ -232,7 +232,7 @@ the text report. A LocalDB start or query failure with a documented status a
 user can act on gets that status's sentence instead ("the LocalDB instance
 does not exist; check the instance name"), and the JSON record's `code` is the
 status's name (`LOCALDB_ERROR_UNKNOWN_INSTANCE`); other statuses keep the
-generic sentence and the connect result as `code`. The JSON report keeps
+generic sentence, and `code` is `failed`. The JSON report keeps
 `tlsFailure` and its `phases` as they
 are, and its `errors[].message` has the same plain wording for the records of
 diagnose's own checks (`tls`, `client`, `sspi`, `gssapi`), with the platform's symbolic status of a TLS failure, when the

@@ -7752,9 +7752,10 @@ fn error_records(error: &Error, plain: &LocalizedText, check: CheckId) -> Vec<Er
         Error::Io(io) => {
             // `plain` holds the words: the operating system's own, or a
             // sentence for the client library's own I/O text. The code is the
-            // LocalDB status's name when the text carries a documented one,
-            // else the connect result; the operating system's code, when
-            // there is one, is in `os_error`.
+            // LocalDB status's name when the text carries a status `plain`
+            // maps, else the connect result of the error (`failed` for the
+            // library's own texts, which carry no operating-system code); the
+            // operating system's code, when there is one, is in `os_error`.
             let library_text = io.to_string();
             let code = plain::localdb_status_name(&library_text)
                 .unwrap_or_else(|| TcpResult::from_io(io).name());

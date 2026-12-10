@@ -752,7 +752,7 @@ mod tests {
             assert!(!carries_internals(&text.render("en-US")), "{raw}");
         }
         assert!(!leaks("LocalDBStartInstance failed with error code: 0x89C50107").is_empty());
-        // The status's name, for the record's code, only for a documented one.
+        // The status's name, for the record's code, only for a mapped one.
         for (raw, name) in [
             (
                 "IO error: LocalDBStartInstance failed for instance 'x' with error code: 0x89C50107",
