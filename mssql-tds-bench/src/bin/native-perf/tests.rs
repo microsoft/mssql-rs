@@ -164,7 +164,7 @@ fn mars_pair(big_send_on_ns: f64, on_allocations: f64, tiny_on_ns: f64) -> Pair 
                 "on_over_off": big_send_on_ns / 5_090_000.0,
                 "mars_off_allocations": counts(128.0, 1_048_576.0),
                 "mars_on_allocations": counts(on_allocations, 2_712_985.6),
-                "send_window": {"packet_size": 8000, "batch_text_bytes": 1_048_602},
+                "send_window": {"packet_size": 8000, "request_bytes": 1_048_602},
             }),
         ),
         (
@@ -258,6 +258,91 @@ fn a_probe_prices_its_suspects_budget_without_votes_of_its_own() {
         );
         assert_eq!(pair["check"]["send_window"]["round_trip_ns"], 219_000.0);
     }
+}
+
+const NVARCHAR: &str = "prepared_params/nvarchar_1000";
+const PREPARED_EXECUTE: &str = "prepared_execute";
+
+/// A `query_prepared` pair: `nvarchar_1000` 20% slower with MARS on and
+/// `on_allocations` against 100 with it off, and `prepared_execute`'s round
+/// trip 10% slower.
+fn prepared_pair(on_allocations: f64) -> Pair {
+    let counts = |allocations: f64| json!({"iterations": 100, "allocations_per_iteration": allocations, "bytes_per_iteration": 4096.0});
+    Pair::from([
+        (
+            NVARCHAR.to_owned(),
+            json!({
+                "mars_off_ns": 530_000.0, "mars_on_ns": 636_000.0, "on_over_off": 1.2,
+                "mars_off_allocations": counts(100.0),
+                "mars_on_allocations": counts(on_allocations),
+                "send_window": {"packet_size": 8000,
+                                "request_bytes": mssql_tds_bench::prepared_params::NVARCHAR_1000_REQUEST_BYTES},
+            }),
+        ),
+        (
+            PREPARED_EXECUTE.to_owned(),
+            json!({"mars_off_ns": 140_000.0, "mars_on_ns": 154_000.0, "on_over_off": 1.1}),
+        ),
+    ])
+}
+
+#[test]
+fn the_prepared_execute_probe_keeps_its_own_verdict() {
+    let gate = Gate { runs: 4, quorum: 3 };
+    let rules = BTreeMap::from([(
+        NVARCHAR.to_owned(),
+        Rule {
+            allowance: json!({"class": "protocol_wait"}),
+            kind: Kind::SendWindow {
+                probe: PREPARED_EXECUTE.to_owned(),
+                ceiling_ns: Dec::of(160_000.0).unwrap(),
+                allocations: Dec::of(2.0).unwrap(),
+                kib: Dec::of(0.0).unwrap(),
+            },
+        },
+    )]);
+    let threshold = Dec::parse("1.05").unwrap();
+    let ids = [PREPARED_EXECUTE, NVARCHAR];
+    // An extra allocation per value makes nvarchar_1000 a suspect, and
+    // prepared_execute is one of its own.
+    let screening = prepared_pair(1102.0);
+    assert_eq!(
+        super::suspects(&ids, &screening, &rules, threshold).unwrap(),
+        [PREPARED_EXECUTE, NVARCHAR]
+    );
+    let confirmations = [1102.0, 1102.0, 102.0, 1102.0].map(prepared_pair);
+    let decided = decide(
+        &ids,
+        &screening,
+        &confirmations,
+        &rules,
+        threshold,
+        &gate,
+        false,
+    )
+    .unwrap();
+    let verdicts: Vec<_> = decided
+        .iter()
+        .map(|(id, verdict, workload)| (id.as_str(), *verdict, workload["hits"].clone()))
+        .collect();
+    assert_eq!(
+        verdicts,
+        [
+            (PREPARED_EXECUTE, "confirmed regression", json!(4)),
+            (NVARCHAR, "confirmed regression", json!(3)),
+        ]
+    );
+    assert!(
+        decided[0].2["confirmations"][0]["check"]
+            .get("allowance")
+            .is_none(),
+        "pricing a wait gives the probe no allowance"
+    );
+    // Its 154 µs with MARS on is over what its own gate admits: 147 µs.
+    let priced = &decided[1].2["screening"]["check"]["send_window"];
+    assert_eq!(priced["waits"], 2);
+    assert_eq!(priced["round_trip_ns"], 147_000.0);
+    assert_eq!(priced["round_trip_bound"], "probe MARS OFF × threshold");
 }
 
 #[test]
@@ -396,15 +481,15 @@ fn a_pair_takes_its_model_facts_from_the_mars_on_leg() {
         server_cpu: Some(json!({"iterations": 4, "wall_seconds": 2.0, "server_cpu_seconds": 1.0})),
         model: Some(model),
     };
-    let off = sample(4e6, json!({"packet_size": 4096, "batch_text_bytes": 1}));
+    let off = sample(4e6, json!({"packet_size": 4096, "request_bytes": 1}));
     let on = sample(
         6e6,
-        json!({"packet_size": 8000, "batch_text_bytes": 1_048_602}),
+        json!({"packet_size": 8000, "request_bytes": 1_048_602}),
     );
     let result = pair_result("mars_workloads/big_send", "off", &off, &on).unwrap();
     assert_eq!(
         result["send_window"],
-        json!({"packet_size": 8000, "batch_text_bytes": 1_048_602})
+        json!({"packet_size": 8000, "request_bytes": 1_048_602})
     );
     assert_eq!(result["on_over_off"], json!(1.5));
     assert_eq!(
@@ -439,13 +524,13 @@ fn send_window_facts_must_be_a_negotiated_packet_size_and_some_text() {
         records(dir.path(), "model", "mars_on", &ids, valid_model)
     };
     for size in [512, 8000, 32767] {
-        let facts = json!({"packet_size": size, "batch_text_bytes": 1});
+        let facts = json!({"packet_size": size, "request_bytes": 1});
         assert_eq!(read(facts.clone()).unwrap()[ids[0]], facts);
     }
     for facts in [
-        json!({"packet_size": 511, "batch_text_bytes": 1}),
-        json!({"packet_size": 32768, "batch_text_bytes": 1}),
-        json!({"packet_size": 8000, "batch_text_bytes": 0}),
+        json!({"packet_size": 511, "request_bytes": 1}),
+        json!({"packet_size": 32768, "request_bytes": 1}),
+        json!({"packet_size": 8000, "request_bytes": 0}),
         json!({"packet_size": 8000}),
     ] {
         assert!(read(facts.clone()).is_err(), "{facts}");

@@ -113,7 +113,7 @@ fn workloads(c: &mut Criterion) {
                 record(
                     "model",
                     &id,
-                    json!({"packet_size": target.client.packet_size(), "batch_text_bytes": sent_bytes}),
+                    json!({"packet_size": target.client.packet_size(), "request_bytes": sent_bytes}),
                 );
             }
         }

@@ -41,11 +41,14 @@ that file, so every move is reviewed and recorded in git history.
 | `mars_overlap` | two active requests on one physical connection, interleaved over 128 × 2 KiB tagged rows on each request, with cold and cached logical sessions; `parallel_4x`, four requests reading 5,000 × 200-byte rows each from their own tasks |
 | `mars_workloads` | one request at a time, on the client with MARS off and through a MARS request with it on: `tiny_cmd` (`SELECT 1`), `big_result` (20,000 × 200-byte rows, about 4 MiB) and `big_send` (a 1 MiB batch) |
 
-Both MARS benchmarks also count the heap allocations, and the bytes they
-request, of each workload iteration across every thread, the driver's tasks
-included: their binaries install `mssql_tds_bench::alloc::CountingAlloc` as
-the global allocator, and after Criterion measures a workload, a separate pass
-counts a fixed number of iterations outside its timing.
+Both MARS benchmarks, and `query_prepared` when `native-perf` builds it, also
+count the heap allocations, and the bytes they request, of each workload
+iteration across every thread, the driver's tasks included: their binaries
+install `mssql_tds_bench::alloc::CountingAlloc` as the global allocator, and
+after Criterion measures a workload, a separate pass counts a fixed number of
+iterations outside its timing. The allocator counts only during that pass, and
+the historical gate's builds of `query_prepared` (without the `mars-workloads`
+feature) do not install it.
 
 Each benchmark creates its own session temp tables / temp procedures, so **no
 server-side setup script is required** — the objects vanish when the connection
@@ -95,8 +98,8 @@ a binary the same candidate executable is used; screen order alternates by
 binary, then reverses on successive confirmation pairs. `mars-results.json`
 records OS, revision, driver/server versions, fixture, elapsed means (ns per
 iteration), throughput units/quantity, `on_over_off` and the verdict, and for
-the two MARS benchmarks the allocations and bytes allocated per iteration in
-each mode. The raw
+the benchmarks that count them the allocations and bytes allocated per iteration
+in each mode. The raw
 Criterion variants are named `mars_off` and `mars_on`, under `mars-criterion`.
 Overlap has no OFF counterpart. Missing samples or allocation counts,
 mismatched IDs or throughput units, a refused negotiation, and missing TCP SQL

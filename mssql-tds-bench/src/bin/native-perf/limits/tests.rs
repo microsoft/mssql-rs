@@ -3,6 +3,7 @@
 
 use super::{Dec, Kind, Pair, Rule, judge, rules, send_window_waits};
 use crate::{COUNTED, allowances::Allowances, paired};
+use mssql_tds_bench::prepared_params::NVARCHAR_1000_REQUEST_BYTES;
 use serde_json::{Value, json};
 use std::{cmp::Ordering, fs};
 
@@ -47,6 +48,13 @@ fn send_window_waits_follow_the_credit_arithmetic() {
     assert_eq!(send_window_waits(8000, 4 * 7992 - 21), (5, 1));
     assert_eq!(send_window_waits(8000, 5 * 7992 - 21), (6, 1));
     assert_eq!(send_window_waits(8000, 6 * 7992 - 21), (7, 2));
+    // nvarchar_1000's sp_execute, as the mock measured it: 7 packets of 8,000
+    // bytes (2 waits) or 4 of 16,368 (none), as 6/7's triage counted.
+    assert_eq!(send_window_waits(8000, NVARCHAR_1000_REQUEST_BYTES), (7, 2));
+    assert_eq!(
+        send_window_waits(16_368, NVARCHAR_1000_REQUEST_BYTES),
+        (4, 0)
+    );
 }
 
 fn pair(id: &str, result: Value) -> Pair {
@@ -118,7 +126,7 @@ fn big_send(on_ns: f64, on_allocations: f64, on_bytes: f64) -> Value {
         "mars_off_ns": 5_090_000.0, "mars_on_ns": on_ns,
         "mars_off_allocations": counts(128.0, 1_048_576.0),
         "mars_on_allocations": counts(on_allocations, on_bytes),
-        "send_window": {"packet_size": 8000, "batch_text_bytes": 1_048_602},
+        "send_window": {"packet_size": 8000, "request_bytes": 1_048_602},
     })
 }
 
@@ -179,7 +187,7 @@ fn the_send_window_budget_prices_each_wait_at_the_probe() {
     assert!(!exceeded, "{check}");
     assert_eq!(
         check["send_window"],
-        json!({"packet_size": 8000, "batch_text_bytes": 1_048_602, "packets": 132, "waits": 64,
+        json!({"packet_size": 8000, "request_bytes": 1_048_602, "packets": 132, "waits": 64,
                "round_trip_ns": 219_000.0, "round_trip_bound": "probe MARS ON"})
     );
     assert_eq!(check["limit"], json!(BUDGET_NS / 5_090_000.0));
@@ -195,7 +203,7 @@ fn a_pair_exactly_at_its_send_window_budget_passes() {
             "mars_off_ns": 2_000_000.0, "mars_on_ns": on_ns,
             "mars_off_allocations": {"iterations": 20, "allocations_per_iteration": 1.0, "bytes_per_iteration": 0.0},
             "mars_on_allocations": {"iterations": 20, "allocations_per_iteration": 1.0, "bytes_per_iteration": 0.0},
-            "send_window": {"packet_size": 16_368, "batch_text_bytes": 1_048_602},
+            "send_window": {"packet_size": 16_368, "request_bytes": 1_048_602},
         })
     };
     let (exceeded, check) = judge_big_send(&rule, workload(5_200_000.0), 100_000.0, 100_000.0);
@@ -259,7 +267,7 @@ fn an_allocation_free_regression_is_caught_only_above_the_time_budget() {
 }
 
 #[test]
-fn a_slower_probe_cannot_widen_the_budget() {
+fn a_slower_probe_widens_the_budget_only_to_its_clamps() {
     let bound = |ceiling_ns: f64, probe_off_ns: f64, probe_on_ns: f64| {
         let rule = send_window_rule(ceiling_ns, 145.0);
         let workload = big_send(8_380_000.0, CLEAN_ALLOCATIONS, CLEAN_BYTES);

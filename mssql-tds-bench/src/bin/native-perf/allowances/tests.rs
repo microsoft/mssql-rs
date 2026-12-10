@@ -135,6 +135,35 @@ fn the_committed_allowances_load_against_the_gate_catalog() {
 }
 
 #[test]
+fn a_prepared_workload_prices_its_waits_with_prepared_execute() {
+    let load_with = |probe: &str| {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        fs::write(dir.path().join("policy.md"), POLICY).unwrap();
+        let path = dir.path().join("allowances.json");
+        let mut entry = protocol_wait();
+        entry["round_trip_probe"] = json!(probe);
+        let document = json!({"policy": "policy.md",
+                              "allowances": {"prepared_params/nvarchar_1000": entry}});
+        fs::write(&path, document.to_string()).unwrap();
+        Allowances::load(&path, &paired(), &COUNTED)
+    };
+    let loaded = load_with("prepared_execute").unwrap();
+    assert_eq!(
+        loaded.entries["prepared_params/nvarchar_1000"].class,
+        Class::ProtocolWait {
+            probe: "prepared_execute".into()
+        }
+    );
+    let error = load_with("mars_workloads/tiny_cmd")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("'round_trip_probe' must be another workload of query_prepared"),
+        "{error}"
+    );
+}
+
+#[test]
 fn every_rule_rejects_its_own_violation() {
     let edit = |base: fn() -> Value, f: fn(&mut Value)| {
         let mut entry = base();

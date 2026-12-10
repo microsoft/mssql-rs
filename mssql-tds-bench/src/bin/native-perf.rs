@@ -122,7 +122,7 @@ const MARS_WORKLOADS: Suite = (
     ],
 );
 /// Suites whose benchmarks also count their allocations per iteration.
-const COUNTED: [&str; 2] = [MARS_WORKLOADS.0, OVERLAP.0];
+const COUNTED: [&str; 3] = [MARS_WORKLOADS.0, OVERLAP.0, "query_prepared"];
 /// SQL Server CPU counters `mssql_tds_bench::server_cpu` records: its
 /// schedulers' workers' and its whole process's. Each SQL Server CPU allowance
 /// names the one its cost shows in.
@@ -294,13 +294,13 @@ fn valid_server_cpu(record: &Value) -> bool {
 }
 
 /// The facts the send-window model needs from a MARS ON leg: the negotiated
-/// packet size (512 to 32767, `MS-TDS 2.2.7.9`) and the batch's UTF-16 text
-/// bytes.
+/// packet size (512 to 32767, `MS-TDS 2.2.7.9`) and the request's bytes after
+/// its `ALL_HEADERS`.
 fn valid_model(record: &Value) -> bool {
     record["packet_size"]
         .as_u64()
         .is_some_and(|size| (512..=32767).contains(&size))
-        && record["batch_text_bytes"].as_u64().is_some_and(|n| n > 0)
+        && record["request_bytes"].as_u64().is_some_and(|n| n > 0)
 }
 
 /// SQL Server's extra CPU per iteration with MARS on, as a percent of the MARS

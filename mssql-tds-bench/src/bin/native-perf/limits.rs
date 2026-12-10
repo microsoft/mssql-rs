@@ -123,14 +123,17 @@ const RATCHET_TOLERANCE: Dec = Dec { units: 3, scale: 2 };
 /// every 2 packets it retrieves (`MC-SMP 3.1.3.1`; see
 /// `docs/protocols/spec-ambiguities.md`, MC-SMP 3.1.3.1 / 3.1.5.2.3), so a
 /// request of P packets waits for ⌈(P − 4) / 2⌉ acknowledgements. Returns P and
-/// those waits for a SQL batch of `batch_text_bytes` of UTF-16 text.
-pub(super) fn send_window_waits(packet_size: u64, batch_text_bytes: u64) -> (u64, u64) {
-    // MS-TDS 2.2.5.3 / 2.2.5.3.2: the batch's ALL_HEADERS is its TotalLength and
-    // one transaction descriptor header (length, type, descriptor, request count).
+/// those waits for a request of `request_bytes` after its `ALL_HEADERS`: a SQL
+/// batch's UTF-16 text (`MS-TDS 2.2.6.7`), or an RPC's procedure, options and
+/// parameters (`MS-TDS 2.2.6.6`).
+pub(super) fn send_window_waits(packet_size: u64, request_bytes: u64) -> (u64, u64) {
+    // MS-TDS 2.2.5.3 / 2.2.5.3.2: the request's ALL_HEADERS is its TotalLength
+    // and one transaction descriptor header (length, type, descriptor, request
+    // count).
     const ALL_HEADERS: u64 = 4 + 4 + 2 + 8 + 4;
     // MS-TDS 2.2.3.1: every packet starts with an 8-byte header.
     const PACKET_HEADER: u64 = 8;
-    let packets = (ALL_HEADERS + batch_text_bytes).div_ceil(packet_size - PACKET_HEADER);
+    let packets = (ALL_HEADERS + request_bytes).div_ceil(packet_size - PACKET_HEADER);
     (packets, packets.saturating_sub(4).div_ceil(2))
 }
 
@@ -256,9 +259,9 @@ pub(super) fn judge(
             kib,
         }) => {
             let facts = &result["send_window"];
-            let (Some(packet_size), Some(text_bytes)) = (
+            let (Some(packet_size), Some(request_bytes)) = (
                 facts["packet_size"].as_u64(),
-                facts["batch_text_bytes"].as_u64(),
+                facts["request_bytes"].as_u64(),
             ) else {
                 return Err(needs("the send-window model's facts").into());
             };
@@ -267,7 +270,7 @@ pub(super) fn judge(
                 .ok_or_else(|| needs(&format!("its round-trip probe {probe}")))?;
             // The probe's own gate admits its MARS ON time up to OFF × the
             // threshold, and the ceiling bounds a slowdown of both modes, so a
-            // slower probe cannot widen the budget.
+            // slower probe raises the price of a wait only up to those bounds.
             let mut round_trip = (time(probe_result, "on")?, "probe MARS ON");
             for candidate in [
                 (
@@ -280,7 +283,7 @@ pub(super) fn judge(
                     round_trip = candidate;
                 }
             }
-            let (packets, waits) = send_window_waits(packet_size, text_bytes);
+            let (packets, waits) = send_window_waits(packet_size, request_bytes);
             let budget = off
                 .mul(threshold)?
                 .add(Dec::int(i128::from(waits)).mul(round_trip.0)?)?;
@@ -317,7 +320,7 @@ pub(super) fn judge(
             }
             let check = json!({
                 "send_window": {
-                    "packet_size": packet_size, "batch_text_bytes": text_bytes,
+                    "packet_size": packet_size, "request_bytes": request_bytes,
                     "packets": packets, "waits": waits,
                     "round_trip_ns": round_trip.0.to_f64(), "round_trip_bound": round_trip.1,
                 },

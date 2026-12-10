@@ -74,25 +74,33 @@ so a request of *P* packets waits for ⌈(*P* − 4) ÷ 2⌉ of its round trips.
 SQL Server paces those waits and spends little CPU on them, so a share cannot
 describe them, and they can exceed the 25% cap.
 
-- **Model.** `send_window`: a SQL batch of *b* bytes of UTF-16 text is
-  *P* = ⌈(22 + *b*) ÷ (packet size − 8)⌉ packets: its `ALL_HEADERS` holds one
-  transaction descriptor header (`MS-TDS 2.2.5.3.2`) and each packet an 8-byte
-  header (`MS-TDS 2.2.3.1`). The workload's MARS ON leg records its negotiated
-  packet size and *b*.
+- **Model.** `send_window`: a request of *b* bytes after its `ALL_HEADERS`,
+  a SQL batch's UTF-16 text (`MS-TDS 2.2.6.7`) or an RPC's procedure, options
+  and parameters (`MS-TDS 2.2.6.6`), is *P* = ⌈(22 + *b*) ÷ (packet size − 8)⌉
+  packets: its `ALL_HEADERS` holds one transaction descriptor header
+  (`MS-TDS 2.2.5.3.2`) and each packet an 8-byte header (`MS-TDS 2.2.3.1`). The
+  workload's MARS ON leg records its negotiated packet size and *b*
+  (`request_bytes`): `big_send` its text, `prepared_params/nvarchar_1000` the
+  size of its `sp_execute`, which a test measures on the wire.
 - **Budget.** A pair exceeds its limit when MARS ON takes more than
-  MARS OFF × 1.05 plus the predicted waits, each priced at one round trip of the
-  probe `mars_workloads/tiny_cmd` in the same pair: its MARS ON time, but at most
-  its MARS OFF time × 1.05 and at most the host's `round_trip_probe_ceiling_ns`.
+  MARS OFF × 1.05 plus the predicted waits, each priced at one round trip of its
+  suite's probe in the same pair, `mars_workloads/tiny_cmd` or, for the
+  prepared workloads, `prepared_execute`: its MARS ON time, but at most its
+  MARS OFF time × 1.05 and at most the host's `round_trip_probe_ceiling_ns`.
   The budget never uses the workload's own MARS ON time, so re-deriving it
-  cannot absorb a regression of the workload. There is no cap.
+  cannot absorb a regression of the workload. There is no cap. A probe keeps its
+  own verdict: pricing a wait gives it no allowance.
 - **Allocation ratchet.** Each host's entry records the derivation run's largest
-  ON−OFF allocations and KiB per iteration, which the `mars_workloads` benchmarks
-  count on every thread, the driver's tasks included. A pair also exceeds its
-  limit when either delta is more than 3% above the recorded one, or one
-  allocation or KiB when that is more.
-- **Ceiling.** The derivation run's largest MARS ON time of the probe. A probe
-  slowed by MARS alone is held to what its own gate admits, and one slowed in
-  both modes to the ceiling, so neither widens the budget.
+  ON−OFF allocations and KiB per iteration, which the `mars_workloads` and
+  `query_prepared` benchmarks count on every thread, the driver's tasks
+  included, in a pass after Criterion's: only `native-perf` builds them with
+  the counting allocator, which counts nothing while Criterion measures. A pair
+  also exceeds its limit when either delta is more than 3% above the recorded
+  one, or one allocation or KiB when that is more.
+- **Ceiling.** The derivation run's largest MARS ON time of the probe. A slower
+  probe raises the price of a wait only up to its own MARS OFF time × 1.05 and
+  the ceiling: one slowed by MARS alone to what its own gate admits, and one
+  slowed in both modes to the ceiling.
 
 ### What the guards catch
 
@@ -102,6 +110,15 @@ times one window cycle: `tiny_cmd` took 219 µs with MARS on against a cycle of
 waits), and 195 µs against 45 µs on Windows (198422). So the waits add about
 275% of `big_send`'s MARS OFF time to its budget on Linux and 285% on Windows,
 and the time check fails it only above 3.8 to 3.9 times its MARS OFF time.
+
+`prepared_params/nvarchar_1000`, which has no allowance yet, would be bounded
+loosely too. In 198608 and 198609 its `sp_execute` waited twice, and
+`prepared_execute`'s clamped round trip, 144.5 to 148.0 µs on Linux and 114.4 to
+125.8 µs on Windows, priced those waits at limits of 1.59 to 1.61 and 1.48 to
+1.52 times its MARS OFF time of about 536 and 527 µs, against measured ratios of
+1.198 to 1.235 and 1.116 to 1.298. About 200 µs per iteration of client cost that
+allocates nothing would pass on Linux. Its section will give its derivation
+run's own numbers.
 
 The allocation ratchet is the tight guard: an extra allocation per packet, or an
 extra copy into a new buffer, fails it in every pair. It does not see work that
@@ -161,8 +178,8 @@ explains the new cost.
 - a `server_cpu` entry without a `share_counter`;
 - a workload the gate does not pair;
 - a `protocol_wait` entry without the `send_window` model, outside a suite that
-  counts allocations, or whose probe is not `mars_workloads/tiny_cmd` of that
-  suite, or has an allowance itself;
+  counts allocations, or whose probe is not its suite's round-trip probe
+  (`mars_workloads/tiny_cmd` or `prepared_execute`), or has an allowance itself;
 - a `protocol_wait` host entry without both recorded deltas and a positive
   ceiling;
 - the fields of one class in an entry of the other.

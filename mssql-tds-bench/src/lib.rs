@@ -32,7 +32,12 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 
 pub mod alloc;
 pub mod mode;
+pub mod prepared_params;
 pub mod server_cpu;
+
+#[cfg(test)]
+#[global_allocator]
+static COUNTING_ALLOC: alloc::CountingAlloc = alloc::CountingAlloc;
 
 use criterion::Criterion;
 use mssql_tds::{

@@ -20,8 +20,9 @@ const BUDGET_PERCENT: u32 = 5;
 const MIN_SHARE_PERCENT: f64 = 2.0;
 const ALLOWED_PERCENT_CAP: u32 = 25;
 const HOSTS: [&str; 3] = ["windows", "linux", "macos"];
-/// Workloads that price one round trip of a MARS request and nothing else.
-const ROUND_TRIP_PROBES: [&str; 1] = ["mars_workloads/tiny_cmd"];
+/// Workloads that price one round trip of a MARS request and nothing else: a
+/// one-row batch, and a one-value `sp_execute` for the prepared workloads.
+const ROUND_TRIP_PROBES: [&str; 2] = ["mars_workloads/tiny_cmd", "prepared_execute"];
 const ENTRY_KEYS: [&str; 5] = [
     "policy_section",
     "class",
