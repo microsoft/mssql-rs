@@ -1312,6 +1312,17 @@ fn stage_execution_claimed(
     };
     // Only parameters the statement's markers declare reach the request.
     sent_dimensions.retain(|&(index, _)| index < marker_count);
+    // A materialized plan is re-executed through `sp_execute`, which sends no
+    // declaration. msodbcsql records the dimensions only while declaring
+    // (`sqlccmd.cpp:7755`), so the IPD keeps the ones the plan was prepared
+    // with (parity registry entry 53).
+    if stmt_state
+        .prepared
+        .as_ref()
+        .is_some_and(|plan| plan.stmt.id().is_some())
+    {
+        sent_dimensions.clear();
+    }
 
     let paramset_size = header.array_size;
     if paramset_size > 1 {
@@ -1707,6 +1718,64 @@ mod tests {
             },
             SQL_SUCCESS
         );
+    }
+
+    /// `sp_execute` sends no declaration, so a re-executed plan leaves the IPD's
+    /// vector dimension alone, as msodbcsql does (parity registry entry 53).
+    #[test]
+    fn a_materialized_plan_records_no_vector_dimension() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout};
+        use crate::conversion::vector::buffer_size;
+        for materialized in [false, true] {
+            let h = TestHandles::with_env_dbc_stmt();
+            h.mark_dbc_connected();
+            unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }
+                .publish_vector_version(2);
+            let mut values = [1.0f32; 4];
+            let mut header = SqlSsVectorLayout {
+                dimensions: 4,
+                base_type: 0,
+                data: values.as_mut_ptr(),
+            };
+            let mut indicator = buffer_size(4) as SqlLen;
+            assert_eq!(
+                unsafe {
+                    sql_bind_parameter(
+                        h.stmt,
+                        1,
+                        SQL_PARAM_INPUT,
+                        SQL_C_SS_VECTOR,
+                        SQL_SS_VECTOR,
+                        buffer_size(4) as SqlULen,
+                        0,
+                        (&raw mut header).cast(),
+                        buffer_size(4) as SqlLen,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            if materialized {
+                materialize_test_plan(h.stmt, StatementId::from_raw_for_test(42));
+            } else {
+                let sql: Vec<u16> = "SELECT ?".encode_utf16().collect();
+                assert_eq!(
+                    unsafe {
+                        crate::api::SQLPrepareW(h.stmt, sql.as_ptr(), sql.len().try_into().unwrap())
+                    },
+                    SQL_SUCCESS
+                );
+            }
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let Ok((_, _, sent)) = stage_execution_with_dimensions(stmt) else {
+                panic!(
+                    "staging failed: {:?}",
+                    stmt.inner.lock().unwrap().diag_records
+                );
+            };
+            let expected: &[(usize, u16)] = if materialized { &[] } else { &[(0, 4)] };
+            assert_eq!(sent, expected, "materialized={materialized}");
+        }
     }
 
     #[test]

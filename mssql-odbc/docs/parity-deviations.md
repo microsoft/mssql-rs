@@ -1785,7 +1785,10 @@ msodbcsql build is measured.
     prepared statement keeps the vector shape of its first execution: a
     struct rebound or rewritten with another dimension under the same
     `ColumnSize` fails at the server with `42000` (42204 "The vector
-    dimensions 4 and 3 do not match") in both. msodbcsql checks
+    dimensions 4 and 3 do not match") in both, and the IPD's
+    `SQL_CA_SS_VECTOR_DIMENSION` keeps the plan's dimension in both because
+    the dimension is recorded only while declaring (`odbc/sqlccmd.cpp:7755`).
+    msodbcsql checks
     `BufferLength` against the struct only while it builds the parameter
     declaration (`odbc/sqlccmd.cpp:7745-7753`), which a re-execute through
     `sp_execute` does not send. There, a `BufferLength` that no longer
@@ -1797,8 +1800,11 @@ msodbcsql build is measured.
     `SQLPrepare("SELECT ?")`, a first execution with a matching struct, then
     a re-execute after rebinding a four-element struct under the same
     `ColumnSize`, after changing the struct in place, and after rebinding
-    `BufferLength` 40 with indicator 28 and with indicator 40. Pinned by
+    `BufferLength` 40 with indicator 28 and with indicator 40, plus the IPD
+    dimension after a re-execute. Pinned by
     `a_vector_value_checks_buffer_length_before_its_shape`
-    (`mssql-odbc/src/conversion/param_convert.rs`). Decided by the change author for
+    (`mssql-odbc/src/conversion/param_convert.rs`) and
+    `a_materialized_plan_records_no_vector_dimension`
+    (`mssql-odbc/src/api/execute.rs`). Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
