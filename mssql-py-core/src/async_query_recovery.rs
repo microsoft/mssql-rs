@@ -1038,4 +1038,87 @@ mod tests {
         Python::attach(|py| assert!(error.is_instance_of::<InterfaceError>(py)));
         assert_eq!(session.ensure_open(), Err(ClaimError::Broken));
     }
+
+    /// Cancelling a MARS cursor's fetch sends ATTENTION on that cursor's
+    /// session alone (MS-TDS 2.2.3.1.1, packet type 6): the cursor settles
+    /// inside the open transaction, and a sibling streaming beside it reads on
+    /// to its last row.
+    #[tokio::test]
+    async fn mars_cancel_settles_only_its_cursor_while_a_sibling_streams() {
+        const SQL_BATCH: u8 = 1;
+        const ATTENTION: u8 = 6;
+        const EOM: u8 = 0x01; // MS-TDS 2.2.3.1.2
+        let (connection, store, shutdown) =
+            crate::async_handle::mars_connection_with_pending_cursor(
+                mssql_mock_tds::SmpMockConfig::default(),
+            )
+            .await;
+        let session = connection.state.clone();
+        let mut writer = mssql_tds::datatypes::row_writer::DefaultRowWriter::new(1);
+        let sibling = session.claim_execute(2).unwrap();
+        {
+            let mut cursor = connection
+                .lock_cursor_operation(sibling.operation_id)
+                .await
+                .unwrap();
+            cursor
+                .execute("SELECT BIG".into(), ExecuteOptions::default())
+                .await
+                .unwrap();
+            assert!(cursor.next_row_into(&mut writer).await.unwrap());
+        }
+        assert!(session.finish_execute(sibling.operation_id, true));
+
+        let fetch = session.claim_fetch(1).unwrap();
+        let control = QueryControl::new(Arc::clone(&session), "fetch");
+        control.register_fetch(fetch.operation_id, fetch.fetch_id);
+        control.cancel();
+        {
+            let mut cursor = connection
+                .lock_cursor_operation(fetch.operation_id)
+                .await
+                .unwrap();
+            control.settle_open_batch(&mut cursor).await.unwrap();
+            assert!(!cursor.has_open_batch());
+            assert!(cursor.has_active_transaction());
+        }
+        session.release_operation(fetch.operation_id);
+        assert!(!session.is_broken());
+
+        let fetch = session.claim_fetch(2).unwrap();
+        let mut rows = 1;
+        {
+            let mut cursor = connection
+                .lock_cursor_operation(fetch.operation_id)
+                .await
+                .unwrap();
+            while cursor.next_row_into(&mut writer).await.unwrap() {
+                rows += 1;
+            }
+        }
+        assert_eq!(rows, 100_000);
+
+        let store = store.lock().await;
+        let packets: Vec<_> = store
+            .all()
+            .keys()
+            .filter_map(|&id| store.smp_details(id))
+            .flat_map(|smp| smp.tds_packets.iter().cloned())
+            .collect();
+        let batches: Vec<u16> = packets
+            .iter()
+            .filter(|packet| packet.packet_type == SQL_BATCH && packet.status & EOM != 0)
+            .map(|packet| packet.sid)
+            .collect();
+        let attentions: Vec<u16> = packets
+            .iter()
+            .filter(|packet| packet.packet_type == ATTENTION)
+            .map(|packet| packet.sid)
+            .collect();
+        assert_eq!(batches.len(), 2, "{batches:?}");
+        assert_ne!(batches[0], batches[1]);
+        assert_eq!(attentions, vec![batches[0]]);
+        drop(store);
+        let _ = shutdown.send(());
+    }
 }
