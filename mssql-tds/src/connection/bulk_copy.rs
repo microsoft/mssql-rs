@@ -907,6 +907,8 @@ impl<'a> BulkCopy<'a> {
     ///
     /// This uses the configured metadata retriever strategy to get column information
     /// for the destination table. The metadata is cached for subsequent operations.
+    /// After [`Self::start_timeout`], the query runs within what is left of that
+    /// timeout.
     ///
     /// # Returns
     ///
@@ -930,6 +932,19 @@ impl<'a> BulkCopy<'a> {
     pub async fn retrieve_destination_metadata(
         &mut self,
     ) -> TdsResult<Vec<BulkCopyColumnMetadata>> {
+        let timeout_sec = if self.timeout_started {
+            self.remaining_timeout_sec()?
+        } else {
+            self.options.timeout_sec
+        };
+        self.retrieve_destination_metadata_within(timeout_sec).await
+    }
+
+    /// [`Self::retrieve_destination_metadata`] with the query's timeout given.
+    async fn retrieve_destination_metadata_within(
+        &mut self,
+        timeout_sec: u32,
+    ) -> TdsResult<Vec<BulkCopyColumnMetadata>> {
         // Check if we already have cached metadata
         if let Some(ref metadata) = self.destination_metadata {
             return Ok(metadata.clone());
@@ -940,7 +955,7 @@ impl<'a> BulkCopy<'a> {
         // Use the metadata retriever strategy
         let metadata = self
             .metadata_retriever
-            .retrieve_metadata(self.client, &self.table_name, self.options.timeout_sec)
+            .retrieve_metadata(self.client, &self.table_name, timeout_sec)
             .await?;
 
         // Cache the metadata
@@ -1070,9 +1085,12 @@ impl<'a> BulkCopy<'a> {
         // Peek-able iterator for batch boundary detection
         let mut rows = rows.into_iter().peekable();
 
-        // Ensure destination table exists and retrieve metadata
+        // Ensure destination table exists and retrieve metadata, within what is
+        // left of the operation's timeout, a started one included.
         if self.destination_metadata.is_none() {
-            self.retrieve_destination_metadata().await?;
+            let timeout_sec = self.remaining_timeout_sec()?;
+            self.retrieve_destination_metadata_within(timeout_sec)
+                .await?;
         }
 
         let _server_metadata = self
@@ -1479,6 +1497,23 @@ impl<'a> BulkCopy<'a> {
         self.timeout_state
             .as_ref()
             .is_some_and(|state| state.is_expired())
+    }
+
+    /// What is left of the running timeout, in whole seconds rounded up, for a
+    /// request this copy sends outside its batches (the destination metadata
+    /// query); the configured timeout when none runs. An expired one fails.
+    fn remaining_timeout_sec(&self) -> TdsResult<u32> {
+        let Some(left_ms) = self
+            .timeout_state
+            .as_ref()
+            .and_then(BulkCopyTimeoutState::remaining_ms)
+        else {
+            return Ok(self.options.timeout_sec);
+        };
+        self.check_timeout()?;
+        Ok(u32::try_from(left_ms.div_ceil(1000))
+            .unwrap_or(u32::MAX)
+            .max(1))
     }
 
     async fn rollback_internal_batch(&mut self, operation_deadline: Option<Instant>) {

@@ -369,6 +369,22 @@ pub(crate) fn command_deadline(timeout_sec: Option<u32>) -> Option<tokio::time::
         .map(|seconds| tokio::time::Instant::now() + Duration::from_secs(u64::from(seconds)))
 }
 
+/// The whole seconds left before `deadline`, rounded up, for the timeout of a
+/// request sent now, which the deadline then bounds exactly; `None` without one.
+fn seconds_until(deadline: Option<tokio::time::Instant>, what: &str) -> TdsResult<Option<u32>> {
+    let Some(deadline) = deadline else {
+        return Ok(None);
+    };
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if left.is_zero() {
+        return Err(Error::TimeoutError(TimeoutErrorType::String(format!(
+            "Timed out {what}"
+        ))));
+    }
+    let seconds = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+    Ok(Some(u32::try_from(seconds).unwrap_or(u32::MAX)))
+}
+
 /// The earlier of two optional deadlines; `None` only when neither is set.
 pub(crate) fn earliest_deadline(
     a: Option<tokio::time::Instant>,
@@ -1574,16 +1590,8 @@ impl MarsConnection {
         })
     }
 
-    /// Admits a MARS operation:
-    /// 1. If `BrokenIdle` and `allow_recovery`: runs idle `SessionRecovery` under
-    ///    `reconnect_mutex` BEFORE incrementing `active_requests`, rebinding ONLY
-    ///    the initiating caller to the new generation `g + 1`.
-    /// 2. Validates `caller_generation == generation` (unless caller is the primary
-    ///    `TdsClient` with `caller_generation == 0` meaning always-current).
-    /// 3. If `ResetPhase::Armed(mode)`: claims `ResetPhase::InFlight(mode)` under
-    ///    [`ResetCarrierGuard`].
-    /// 4. If `ResetPhase::InFlight(_)`: awaits `reset_notify` until reset settles.
-    /// 5. Atomically increments `active_requests` and returns [`AdmittedMarsOp`].
+    /// [`admit_request_until`](Self::admit_request_until) within `timeout_sec` from now.
+    #[cfg(test)]
     pub(crate) async fn admit_request(
         self: &Arc<Self>,
         caller_generation: Option<u64>,
@@ -1600,8 +1608,18 @@ impl MarsConnection {
         .await
     }
 
-    /// [`admit_request`](Self::admit_request) within an absolute `deadline`, for a
-    /// command whose budget also covers waits before and after its admission.
+    /// Admits a MARS operation within an absolute `deadline`, which also bounds
+    /// a recovery it runs, so a command charges its waits before and after its
+    /// admission to one deadline:
+    /// 1. If `BrokenIdle` and `allow_recovery`: runs idle `SessionRecovery` under
+    ///    `reconnect_mutex` BEFORE incrementing `active_requests`, rebinding ONLY
+    ///    the initiating caller to the new generation `g + 1`.
+    /// 2. Validates `caller_generation == generation` (unless caller is the primary
+    ///    `TdsClient` with `caller_generation == 0` meaning always-current).
+    /// 3. If `ResetPhase::Armed(mode)`: claims `ResetPhase::InFlight(mode)` under
+    ///    [`ResetCarrierGuard`].
+    /// 4. If `ResetPhase::InFlight(_)`: awaits `reset_notify` until reset settles.
+    /// 5. Atomically increments `active_requests` and returns [`AdmittedMarsOp`].
     pub(crate) async fn admit_request_until(
         self: &Arc<Self>,
         caller_generation: Option<u64>,
@@ -2731,27 +2749,20 @@ impl MarsConnection {
     /// runs, it may still end and copy an older environment back over the answer.
     /// Inside a transaction the state stays uncertain until a later command,
     /// rather than sending a request outside it. Callers run it once admitted,
-    /// within what is left of the command budget that started at `started`; a
-    /// timeout or cancellation leaves the state uncertain for the next command
-    /// to settle.
+    /// within the `deadline` that bounded their admission; a timeout or
+    /// cancellation leaves the state uncertain for the next command to settle.
     pub(crate) async fn resync_uncertain_env_if_needed(
         self: &Arc<Self>,
         request: RequestInterval,
-        timeout_sec: Option<u32>,
-        started: std::time::Instant,
+        deadline: Option<tokio::time::Instant>,
         cancel: Option<&CancelHandle>,
     ) -> TdsResult<()> {
         if !request.admitted_alone() || !self.env_awaits_resync() {
             return Ok(());
         }
-        let remaining = |started: std::time::Instant| {
-            TdsClient::deduct_timeout(timeout_sec, started.elapsed())
-                .into_timeout()
-                .map(|resolved| resolved.seconds())
-        };
         let _guard = bounded_wait(
             self.resync_mutex.lock(),
-            command_deadline(remaining(started)?),
+            deadline,
             cancel,
             "waiting for the MARS environment resync",
         )
@@ -2768,7 +2779,7 @@ impl MarsConnection {
                 .unwrap_or_else(PoisonError::into_inner);
             (env.active_env_mutators == 0).then_some(env.database_change_count)
         };
-        let timeout = remaining(started)?;
+        let timeout = seconds_until(deadline, "resynchronizing the MARS environment")?;
         // Settled like a request's session however the probe ends, dropped
         // future included.
         let mut client = ConnectionSessionClient {
@@ -2776,27 +2787,50 @@ impl MarsConnection {
             client: Some(self.build_session_client(None)?),
         };
         client.begin_mars_operation();
-        let res = async {
-            client
-                .execute_internal_resync(
-                    ENV_RESYNC_QUERY.to_string(),
-                    ExecuteOptions {
-                        timeout,
-                        cancel,
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            let collation = client
-                .get_metadata()
-                .get(2)
-                .and_then(ColumnMetadata::get_collation);
-            let row = client.next_row().await?;
-            client.close_query().await?;
-            Ok::<_, Error>(row.map(|row| (row, collation)))
-        }
-        .await;
+        // The deadline ends the probe as a command's timeout ends a command: it
+        // is cancelled with ATTENTION and its session settled before this
+        // returns, so a timed-out command gives back all it holds. The probe's
+        // own timeout, whole seconds rounded up, is defensive. Boxed, so every
+        // request's command future does not carry the probe's state.
+        let probe_cancel = cancel.map_or_else(CancelHandle::new, CancelHandle::child_handle);
+        let (res, cut) = {
+            let mut probe = Box::pin(async {
+                client
+                    .execute_internal_resync(
+                        ENV_RESYNC_QUERY.to_string(),
+                        ExecuteOptions {
+                            timeout,
+                            cancel: Some(&probe_cancel),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                let collation = client
+                    .get_metadata()
+                    .get(2)
+                    .and_then(ColumnMetadata::get_collation);
+                let row = client.next_row().await?;
+                client.close_query().await?;
+                Ok::<_, Error>(row.map(|row| (row, collation)))
+            });
+            match deadline {
+                Some(at) => match tokio::time::timeout_at(at, &mut probe).await {
+                    Ok(res) => (res, false),
+                    Err(_) => {
+                        probe_cancel.cancel();
+                        (probe.await, true)
+                    }
+                },
+                None => (probe.await, false),
+            }
+        };
         client.end_mars_operation();
+        let res = match res {
+            Err(Error::OperationCancelledError(_)) if cut => Err(Error::TimeoutError(
+                TimeoutErrorType::String("Timed out resynchronizing the MARS environment".into()),
+            )),
+            res => res,
+        };
         match res {
             Ok(Some((row, collation))) => {
                 let db = match row.first() {
@@ -2949,7 +2983,7 @@ impl MarsConnection {
     /// concurrent callers begin at most one transaction between them.
     ///
     /// `caller_generation` binds the admission to a [`TdsRequest`]'s checkout
-    /// generation, as [`admit_request`](Self::admit_request) does: a BEGIN that
+    /// generation, as [`admit_request_until`](Self::admit_request_until) does: a BEGIN that
     /// recovers the connection reports the new generation in
     /// [`SharedTransactionOutcome::generation`] so that request alone is rebound,
     /// and a request revoked meanwhile fails as revoked. `None` for callers
@@ -3245,18 +3279,17 @@ impl MarsHandle {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<MarsSessionLease> {
-        let started = std::time::Instant::now();
+        let deadline = command_deadline(timeout_sec);
         let admitted =
             Box::pin(
                 self.mars
-                    .admit_request(None, allow_recovery, timeout_sec, cancel_handle),
+                    .admit_request_until(None, allow_recovery, deadline, cancel_handle),
             )
             .await?;
         if self.mars.is_env_state_uncertain() {
             Box::pin(self.mars.resync_uncertain_env_if_needed(
                 admitted.token.interval(),
-                timeout_sec,
-                started,
+                deadline,
                 cancel_handle,
             ))
             .await?;
@@ -3643,25 +3676,21 @@ impl TdsRequest {
         // A new command's results replace the last one's, as on `TdsClient`.
         self.outputs = None;
         let started = std::time::Instant::now();
+        let deadline = command_deadline(timeout_sec);
 
         let admitted = self
             .mars
-            .admit_request(
+            .admit_request_until(
                 Some(self.checkout_generation),
                 allow_recovery,
-                timeout_sec,
+                deadline,
                 cancel_handle,
             )
             .await?;
         self.checkout_generation = admitted.generation;
         // Under this request's admission, so no reset can be armed beneath the probe.
         self.mars
-            .resync_uncertain_env_if_needed(
-                admitted.token.interval(),
-                timeout_sec,
-                started,
-                cancel_handle,
-            )
+            .resync_uncertain_env_if_needed(admitted.token.interval(), deadline, cancel_handle)
             .await?;
 
         let mut client = self.mars.build_admitted_client(&admitted)?;

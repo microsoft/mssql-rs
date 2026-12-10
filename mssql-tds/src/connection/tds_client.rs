@@ -3242,6 +3242,7 @@ impl TdsClient {
                 mars,
                 allow_recovery,
                 timeout_sec,
+                operation_deadline,
                 cancel_handle,
             ))
             .await;
@@ -3296,24 +3297,32 @@ impl TdsClient {
         Box::pin(self.reconnect_for_command(timeout_sec, cancel_handle, operation_deadline)).await
     }
 
+    /// Admits the primary's command, bounding the admission, a recovery it runs
+    /// and the environment resync by one deadline: the earlier of the command's
+    /// timeout and the operation's (a bulk copy started with
+    /// [`BulkCopy::start_timeout_at`](crate::connection::bulk_copy::BulkCopy::start_timeout_at)).
     async fn mars_admit_primary(
         &mut self,
         mars: Arc<MarsConnection>,
         allow_recovery: bool,
         timeout_sec: Option<u32>,
+        operation_deadline: Option<Instant>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<Duration> {
         self.release_mars_primary_session_if_clean();
         let started = Instant::now();
+        let deadline = crate::connection::mars::earliest_deadline(
+            crate::connection::mars::command_deadline(timeout_sec),
+            operation_deadline.map(tokio::time::Instant::from_std),
+        );
         let admitted = mars
-            .admit_request(None, allow_recovery, timeout_sec, cancel_handle)
+            .admit_request_until(None, allow_recovery, deadline, cancel_handle)
             .await?;
 
         if mars.is_env_state_uncertain() {
             Box::pin(mars.resync_uncertain_env_if_needed(
                 admitted.token.interval(),
-                timeout_sec,
-                started,
+                deadline,
                 cancel_handle,
             ))
             .await?;

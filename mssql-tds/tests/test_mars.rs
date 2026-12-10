@@ -3661,6 +3661,200 @@ async fn mock_mars_transaction_lock_wait_counts_against_the_response_timeout() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// What a primary bulk copy's MARS admission waits for before it can send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmissionWait {
+    /// A request carrying an armed connection reset holds the admission gate
+    /// until the server acknowledges the reset with its response.
+    ResetCarrier,
+    /// The connection's environment is uncertain, so the copy, admitted alone,
+    /// asks the server for it first.
+    EnvironmentResync,
+}
+
+/// The request of a primary bulk copy whose admission waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyRequest {
+    /// The bulk load, with the destination's metadata already known.
+    BulkLoad,
+    /// The destination metadata query the copy sends first. The mock answers
+    /// it with a bare DONE, so a copy whose query is sent fails without
+    /// timing out.
+    MetadataQuery,
+}
+
+/// Runs a primary bulk copy with `left` of its 30 s timeout, started earlier
+/// with `BulkCopy::start_timeout_at`, while the admission of its `request`
+/// waits `delay` for `wait`; returns how the copy ended, how long it took and
+/// how many requests were still active when it returned.
+async fn bulk_copy_admitted_after(
+    wait: AdmissionWait,
+    request: CopyRequest,
+    delay: Duration,
+    left: Duration,
+) -> (mssql_tds::core::TdsResult<()>, Duration, usize) {
+    use mssql_tds::connection::bulk_copy::BulkCopy;
+
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            "SELECT CARRY",
+            int_rows_response("v", &[1]).with_delay(delay),
+        );
+        reg.register(
+            "SELECT SLOW",
+            int_rows_response("v", &[1]).with_delay(Duration::from_secs(3)),
+        );
+        reg.register(
+            ENV_PROBE,
+            env_probe_response("master", "us_english").with_delay(delay),
+        );
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let carried = match wait {
+        AdmissionWait::ResetCarrier => {
+            client.try_prepare_reset_connection(false).unwrap();
+            let mut carrier = client.create_request().unwrap();
+            let carried = tokio::spawn(async move {
+                carrier.execute("SELECT CARRY".to_string(), ()).await?;
+                drain_request(&mut carrier).await
+            });
+            // The carrier's request reached the server with the reset bit
+            // (`MS-TDS 2.2.3.1.2`), so admissions now wait for its acknowledgement.
+            wait_for_smp_details(&store, |smp| !reset_bits(smp).is_empty()).await;
+            Some(carried)
+        }
+        AdmissionWait::EnvironmentResync => {
+            // A request dropped while the server runs it leaves its response
+            // unread, and with it the environment the batch may have changed.
+            let mut dropped = client.create_request().unwrap();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(300),
+                dropped.execute("SELECT SLOW".to_string(), ()),
+            )
+            .await;
+            drop(dropped);
+            let settled = tokio::time::Instant::now() + Duration::from_secs(5);
+            while client.active_mars_request_count() != 0 && tokio::time::Instant::now() < settled {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                !client.is_environment_known(),
+                "the dropped request left the environment uncertain"
+            );
+            None
+        }
+    };
+
+    let timeout = Duration::from_secs(30);
+    let mut bulk = BulkCopy::new(&mut client, "dbo.t").timeout(timeout);
+    if request == CopyRequest::BulkLoad {
+        bulk = bulk.with_destination_metadata_for_test(int_destination());
+    }
+    bulk.start_timeout_at(
+        std::time::Instant::now()
+            .checked_sub(timeout - left)
+            .expect("an instant before the copy's timeout started"),
+    );
+    let started = std::time::Instant::now();
+    let outcome = bulk
+        .write_to_server_zerocopy([GatedIntRow {
+            value: 1,
+            gate: None,
+        }])
+        .await
+        .map(|_| ());
+    let took = started.elapsed();
+    drop(bulk);
+    let active = client.active_mars_request_count();
+    if let Some(carried) = carried {
+        carried
+            .await
+            .unwrap()
+            .expect("the carrier's command completes");
+    }
+    let _ = client.close_connection().await;
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    (outcome, took, active)
+}
+
+/// A primary bulk copy's operation deadline bounds its MARS admissions, as its
+/// command timeout does: the wait behind a request carrying a connection reset
+/// and the environment resync an admission runs. A copy with 1.1 s of its 30 s
+/// left times out when that time runs out, not after the 4 s it waits for, a
+/// fresh 30 s or the whole seconds of the resync's own timeout. The metadata
+/// query it sends first is bounded by its own timeout, set to what is left in
+/// whole seconds. A copy whose wait fits what is left goes on, so the wait is
+/// charged once. A resync cut by the deadline is cancelled and settled before
+/// the copy returns, as a command's own timeout is, so nothing is left active.
+#[tokio::test]
+async fn mock_mars_bulk_copy_deadline_bounds_its_admission_waits() {
+    // 1.1 s, so a probe bounded only by its whole-second timeout (2 s) overruns too.
+    let overrun = (Duration::from_secs(4), Duration::from_millis(1100));
+    let fits = (Duration::from_millis(1200), Duration::from_secs(2));
+    let rows = [
+        (AdmissionWait::ResetCarrier, CopyRequest::BulkLoad, overrun),
+        (AdmissionWait::ResetCarrier, CopyRequest::BulkLoad, fits),
+        (
+            AdmissionWait::EnvironmentResync,
+            CopyRequest::BulkLoad,
+            overrun,
+        ),
+        (
+            AdmissionWait::EnvironmentResync,
+            CopyRequest::BulkLoad,
+            fits,
+        ),
+        (
+            AdmissionWait::ResetCarrier,
+            CopyRequest::MetadataQuery,
+            overrun,
+        ),
+        (
+            AdmissionWait::ResetCarrier,
+            CopyRequest::MetadataQuery,
+            fits,
+        ),
+    ];
+    let outcomes = futures::future::join_all(rows.iter().map(|&(wait, request, (delay, left))| {
+        Box::pin(bulk_copy_admitted_after(wait, request, delay, left))
+    }))
+    .await;
+    let mut failures = Vec::new();
+    for ((wait, request, (delay, left)), (outcome, took, active)) in rows.into_iter().zip(outcomes)
+    {
+        let timed_out = matches!(outcome, Err(Error::TimeoutError(_)));
+        // The metadata query's own timeout counts whole seconds.
+        let slack = match request {
+            CopyRequest::BulkLoad => Duration::from_millis(500),
+            CopyRequest::MetadataQuery => Duration::from_millis(1500),
+        };
+        let ok = if (delay, left) == overrun {
+            timed_out && took >= left - Duration::from_millis(100) && took < left + slack
+        } else {
+            let went_on = match request {
+                CopyRequest::BulkLoad => outcome.is_ok(),
+                CopyRequest::MetadataQuery => outcome.is_err() && !timed_out,
+            };
+            went_on && took >= delay - Duration::from_millis(100)
+        };
+        // A reset carrier may still run; nothing else may.
+        let settled = wait == AdmissionWait::ResetCarrier || active == 0;
+        if !ok || !settled {
+            failures.push(format!(
+                "{wait:?} {request:?}, {delay:?} wait with {left:?} left: {outcome:?} after {took:?}, {active} active"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+
 /// A response whose final DONE arrives in a packet without EOM, followed by a
 /// packet carrying only EOM, has ended when that DONE is read: its outputs are
 /// kept and its session is cached once the last packet is read, with no
