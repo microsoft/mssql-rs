@@ -424,6 +424,8 @@ async fn mock_mars_primary_releases_its_session_where_the_response_ends() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    let objections = mock_objections(&store).await;
+    assert!(objections.is_empty(), "{objections:?}");
 }
 
 /// Reads every remaining result of the client's command.
@@ -448,6 +450,26 @@ async fn request_count(
         .iter()
         .filter(|p| p.packet_type == packet_type && p.status & 0x01 != 0)
         .count()
+}
+
+/// What the mock recorded against the client on every connection: each
+/// protocol violation, and each `FIN` on a session whose request still ran.
+async fn mock_objections(
+    store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+) -> Vec<String> {
+    let store = store.lock().await;
+    store
+        .all()
+        .keys()
+        .filter_map(|&id| store.smp_details(id))
+        .flat_map(|smp| {
+            smp.protocol_violations.iter().cloned().chain(
+                smp.fins_on_active_requests
+                    .iter()
+                    .map(|sid| format!("FIN on session {sid} while its request ran")),
+            )
+        })
+        .collect()
 }
 
 /// SQL batch and RPC request messages the mock received, on every connection.
@@ -1112,6 +1134,12 @@ async fn mock_mars_idle_primary_admits_every_send_entry_point() {
         let _ = client.close_connection().await;
         let _ = shutdown_tx.send(());
         let _ = server_handle.await;
+        let objections = mock_objections(&store).await;
+        if !objections.is_empty() {
+            failures.push(format!(
+                "{entry_point:?}: the server recorded {objections:?}"
+            ));
+        }
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
@@ -1754,6 +1782,8 @@ async fn mock_mars_dirty_drop_settles_while_a_sibling_begins_a_transaction() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    let objections = mock_objections(&store).await;
+    assert!(objections.is_empty(), "{objections:?}");
 }
 
 /// A request that ran outside any transaction and is dropped after a sibling
@@ -1803,6 +1833,8 @@ async fn mock_mars_autocommit_request_dropped_beside_a_sibling_transaction_keeps
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    let objections = mock_objections(&store).await;
+    assert!(objections.is_empty(), "{objections:?}");
 }
 
 /// Starts a MARS mock whose `SELECT BIG` outruns the receive window, then drops a
@@ -1888,6 +1920,8 @@ async fn mock_mars_reset_waits_for_a_dropped_requests_cleanup() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    let objections = mock_objections(&store).await;
+    assert!(objections.is_empty(), "{objections:?}");
     assert_eq!(reset_bits(&first_smp_details(&store).await), vec![0x08]);
 }
 
@@ -1942,6 +1976,8 @@ async fn mock_mars_cleanup_that_does_not_settle_retires_the_connection() {
     drop(client);
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    let objections = mock_objections(&store).await;
+    assert!(objections.is_empty(), "{objections:?}");
 }
 
 /// An operation whose future was dropped while its request ran took its parser
@@ -2416,6 +2452,8 @@ async fn mock_mars_request_dropped_awaiting_its_attention_retires_the_connection
 
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    let objections = mock_objections(&store).await;
+    assert!(objections.is_empty(), "{objections:?}");
     let smp = first_smp_details(&store).await;
     assert!(smp.fin_sids.is_empty(), "{smp:?}");
 }
@@ -2457,6 +2495,8 @@ async fn mock_mars_lease_dropped_awaiting_its_cancel_retires_the_connection() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    let objections = mock_objections(&store).await;
+    assert!(objections.is_empty(), "{objections:?}");
     let smp = first_smp_details(&store).await;
     let attentions = smp
         .tds_packets
@@ -3704,12 +3744,16 @@ async fn primary_error_exit(entry_point: SendEntryPoint, exit: ErrorExit) -> Opt
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
     let exit_taken = (attentions > 0) == exit.cancels_a_sent_request();
-    (seen != (true, 0, false) || !exit_taken || next.is_err()).then(|| {
-        format!(
-            "{entry_point:?}, {exit:?}: (failed through the exit, active, dead) = {seen:?} \
-             after {outcome:?}, {attentions} ATTENTION; next command: {next:?}"
-        )
-    })
+    let objections = mock_objections(&store).await;
+    (seen != (true, 0, false) || !exit_taken || next.is_err() || !objections.is_empty()).then(
+        || {
+            format!(
+                "{entry_point:?}, {exit:?}: (failed through the exit, active, dead) = {seen:?} \
+             after {outcome:?}, {attentions} ATTENTION; next command: {next:?}; \
+             the server recorded {objections:?}"
+            )
+        },
+    )
 }
 
 /// The error-exit column of [`mock_mars_idle_primary_admits_every_send_entry_point`]:
@@ -4002,11 +4046,17 @@ async fn request_error_exit(entry_point: RequestEntryPoint, exit: ErrorExit) -> 
     let _ = client.close_connection().await;
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
-    (seen != (true, 0, false) || !exit_taken || !reported || next.is_err()).then(|| {
+    let objections = mock_objections(&store).await;
+    (seen != (true, 0, false)
+        || !exit_taken
+        || !reported
+        || next.is_err()
+        || !objections.is_empty())
+    .then(|| {
         format!(
             "{entry_point:?}, {exit:?}: (failed through the exit, active, dead) = {seen:?} \
              after {outcome:?}, {attentions} ATTENTION, interruption reported: {reported}; \
-             next command: {next:?}"
+             next command: {next:?}; the server recorded {objections:?}"
         )
     })
 }
@@ -4123,6 +4173,11 @@ async fn command_behind_a_transaction_request(
     let _ = client.close_connection().await;
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    let objections = mock_objections(&store).await;
+    assert!(
+        objections.is_empty(),
+        "{command:?}, response after {response_delay:?}: {objections:?}"
+    );
     (outcome, took)
 }
 
@@ -4285,6 +4340,11 @@ async fn bulk_copy_admitted_after(
     let _ = client.close_connection().await;
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    let objections = mock_objections(&store).await;
+    assert!(
+        objections.is_empty(),
+        "{wait:?} {request:?}, {delay:?} wait with {left:?} left: {objections:?}"
+    );
     (outcome, took, active)
 }
 
@@ -4494,6 +4554,11 @@ async fn request_bulk_copy_admitted_late(
     let _ = client.close_connection().await;
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    let objections = mock_objections(&store).await;
+    assert!(
+        objections.is_empty(),
+        "{clock:?} {lookup:?}, {timeout_secs} s timeout: {objections:?}"
+    );
     (outcome, admission, took)
 }
 
@@ -4634,6 +4699,8 @@ async fn mock_mars_request_beside_a_settling_one_keeps_the_environment_unknown()
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    let objections = mock_objections(&store).await;
+    assert!(objections.is_empty(), "{objections:?}");
 }
 
 /// A response whose final DONE arrives in a packet without EOM, followed by a
