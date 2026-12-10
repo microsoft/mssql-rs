@@ -251,17 +251,39 @@ function Restore-DriverRegistration {
     Write-Host ">>> Restored registration for '$($State.Name)'"
 }
 
+function Get-OdbcDriverPath {
+    # The x64 harness's Driver Manager reads the 64-bit registry view, which a
+    # 32-bit host's registry provider does not reach.
+    param([Parameter(Mandatory)][string]$Name)
+
+    $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+        [Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $key = $root.OpenSubKey("SOFTWARE\ODBC\ODBCINST.INI\$Name")
+        if ($null -eq $key) {
+            return $null
+        }
+        try {
+            return $key.GetValue('Driver')
+        } finally {
+            $key.Dispose()
+        }
+    } finally {
+        $root.Dispose()
+    }
+}
+
 function Assert-DriverRegistration {
-    # Validate that the Driver Manager alias resolves to this build, not a stale DLL.
+    # Reading back this process's own write could not fail, so check the DLL the
+    # harness would load instead.
     param(
         [Parameter(Mandatory)][string]$Name,
         [Parameter(Mandatory)][string]$DriverPath
     )
-    $actual = Get-ItemPropertyValue -LiteralPath "$script:OdbcInstRoot\$Name" -Name Driver `
-        -ErrorAction SilentlyContinue
-    if (-not $actual -or -not (Test-Path -LiteralPath $actual -PathType Leaf) -or
-        (Get-FileHash -LiteralPath $actual).Hash -ne (Get-FileHash -LiteralPath $DriverPath).Hash) {
-        throw "The lab alias '$Name' does not resolve to the in-tree build $DriverPath."
+    $resolved = Get-OdbcDriverPath -Name $Name
+    if (-not $resolved -or -not (Test-Path -LiteralPath $resolved -PathType Leaf) -or
+        [System.IO.Path]::GetFullPath($resolved) -ne [System.IO.Path]::GetFullPath($DriverPath)) {
+        throw "The lab alias '$Name' resolves to '$resolved' for the x64 harness, not to the in-tree build $DriverPath."
     }
 }
 
