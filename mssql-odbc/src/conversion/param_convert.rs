@@ -353,9 +353,7 @@ unsafe fn vector_struct_shape(param: &BoundParam) -> Result<Option<SqlType>, Par
     }
     let indicator = (!param.strlen_or_ind_ptr.is_null())
         .then(|| unsafe { param.strlen_or_ind_ptr.read_unaligned() });
-    if indicator
-        .is_some_and(|value| value == SQL_DATA_AT_EXEC || value <= SQL_LEN_DATA_AT_EXEC_OFFSET)
-    {
+    if indicator.is_some_and(is_data_at_exec_indicator) {
         return Ok(None);
     }
     let (dimensions, base_type) = unsafe {
@@ -8200,6 +8198,12 @@ mod tests {
             vector_metadata(header, 2).unwrap_err(),
             ParamBuildError::Vector(crate::conversion::vector::VectorError::BaseType)
         );
+        // msodbcsql truncates the size to 16 bits, so 65,564 declares
+        // vector(3) there; parity registry entry 51.
+        assert_eq!(
+            vector_metadata(65_536 + header + 3 * SQL_SS_VECTOR_ELEMENT_SIZE, 0).unwrap_err(),
+            ParamBuildError::Vector(crate::conversion::vector::VectorError::Dimension)
+        );
     }
 
     #[test]
@@ -8356,6 +8360,50 @@ mod tests {
             octet_length_ptr: &raw mut indicator,
         };
         assert!(unsafe { buffered_dae_template("@P1".to_string(), &param, None, false) }.is_ok());
+    }
+
+    /// msodbcsql takes a data-at-execution vector's shape from `ColumnSize`
+    /// and never reads the bound struct (`sqlccmd.cpp:7698-7700`), for both
+    /// `SQL_DATA_AT_EXEC` and `SQL_LEN_DATA_AT_EXEC(n)`. The value pointer is
+    /// an application token there, so checking it as a struct against a
+    /// `BufferLength` of 0 would report `22027` instead.
+    #[test]
+    fn a_data_at_exec_vector_skips_the_struct_check() {
+        use crate::conversion::vector::buffer_size;
+        let mut token = SqlSsVectorLayout {
+            dimensions: 0,
+            base_type: 0,
+            data: std::ptr::null_mut(),
+        };
+        for indicator in [SQL_DATA_AT_EXEC, SQL_LEN_DATA_AT_EXEC_OFFSET - 28] {
+            let mut indicator = indicator;
+            let param = BoundParam {
+                input_output_type: SQL_PARAM_INPUT,
+                c_type: SQL_C_SS_VECTOR,
+                sql_type: SQL_SS_VECTOR,
+                column_size: buffer_size(3),
+                decimal_digits: 0,
+                app_datetime_interval_code: None,
+                sql_datetime_interval_code: None,
+                app_precision: 0,
+                app_scale: 0,
+                parameter_value_ptr: (&raw mut token).cast(),
+                buffer_length: 0,
+                strlen_or_ind_ptr: &raw mut indicator,
+                octet_length_ptr: &raw mut indicator,
+            };
+            assert!(
+                matches!(unsafe { vector_struct_shape(&param) }, Ok(None)),
+                "indicator {indicator}"
+            );
+            assert!(
+                matches!(
+                    unsafe { bound_param_to_rpc(Some("@P1".into()), &param, None, false) },
+                    Err(ParamBuildError::DataAtExecNotStaged)
+                ),
+                "indicator {indicator}"
+            );
+        }
     }
 
     #[test]

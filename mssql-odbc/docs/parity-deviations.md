@@ -1723,3 +1723,24 @@ msodbcsql build is measured.
     direct execution. Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
+
+51. **An output or data-at-execution vector's `ColumnSize` is not truncated
+    to 16 bits.** For these parameters msodbcsql derives the dimension from
+    `ColumnSize` after casting it to `USHORT` (`odbc/sqlccmd.cpp:7684-7685`,
+    `:7706-7708`), and neither driver bounds a vector's `ColumnSize` at bind
+    (`CheckSqlPrecScale` has no vector case, `odbc/sqlcdesc.cpp:11834`). So
+    msodbcsql declares an output vector bound with `ColumnSize` 65,564 as
+    `vector(3)` and the call succeeds, and sends a declaration the server
+    rejects with `42000` for 65,536 or 1,000,000. This driver refuses all
+    three with `22028` before sending, since a size above 65,535 is not a
+    vector dimension it can declare. The same holds when the size is set
+    through `SQL_DESC_LENGTH`, which both drivers store after reporting
+    `22027` (entry 48).
+
+    **Evidence level: measured.** Same environment as entry 48, an `OUTPUT`
+    parameter of a procedure declaring `vector(3)`, sizes 28, 65,536,
+    65,564 and 1,000,000 through both `SQLBindParameter` and
+    `SQL_DESC_LENGTH`. Pinned by `vector_metadata_round_trips_dimensions`
+    (`mssql-odbc/src/conversion/param_convert.rs`). Decided by the change author for
+    [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
+    maintainer sign-off is pending review.
