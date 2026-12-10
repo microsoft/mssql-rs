@@ -21,10 +21,10 @@ use crate::protocol::{
     TM_COMMIT_XACT, TM_ROLLBACK_XACT, answer_transaction_manager_request,
     build_attention_ack_packet, build_done_token, build_done_token_with_status,
     build_error_response, build_query_results, build_reset_connection_envchange_token,
-    build_update_count_response, debug_assert_packets_fit, frame_message, frame_packets,
-    parse_sql_batch, parse_transaction_descriptor_header, parse_transaction_manager_flags,
-    parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
-    request_body_breaches,
+    build_update_count_response, check_request_body, debug_assert_packets_fit, frame_message,
+    frame_packets, parse_sql_batch, parse_transaction_descriptor_header,
+    parse_transaction_manager_flags, parse_transaction_manager_request, prepend_env_changes,
+    prepend_reset_connection_ack,
 };
 use crate::query_response::{ATTENTION_DELAY_KEY, QueryRegistry, TerminalError};
 
@@ -260,9 +260,10 @@ pub struct SmpConnectionDetails {
     /// transaction manager request whose ALL_HEADERS breaks MS-TDS 2.2.5.3 to
     /// 2.2.5.3.3, a batch whose SQLText has an odd byte count (MS-TDS 2.2.6.7),
     /// and a transaction manager request whose RequestType is missing or
-    /// undefined (MS-TDS 2.2.6.9); a SYN whose SEQNUM is not 0 (MC-SMP 2.2.2,
-    /// 3.2.4.1); and a FIN whose SEQNUM is not the last DATA's (MC-SMP 2.2.1,
-    /// 3.1.5.1.3).
+    /// undefined (MS-TDS 2.2.6.9), where a request with a Trace Activity header
+    /// below TDS 7.4 is also rejected with an error, as MS-TDS 2.2.5.3.3
+    /// requires; a SYN whose SEQNUM is not 0 (MC-SMP 2.2.2, 3.2.4.1); and a FIN
+    /// whose SEQNUM is not the last DATA's (MC-SMP 2.2.1, 3.1.5.1.3).
     pub protocol_violations: Vec<String>,
     /// `(SID, call)` of each RPC request calling a procedure by `ProcID`, in
     /// arrival order (MS-TDS 2.2.6.6), such as `sp_prepexec`, `sp_execute` or
@@ -1196,18 +1197,37 @@ async fn process_session_tds_packets(
         let sid = session.sid;
 
         // MS-TDS constrains the body of a batch, RPC or transaction manager
-        // request (2.2.5.3, 2.2.6.7, 2.2.6.9). SQL Server's reaction to a breach
-        // is unverified, so the mock records each one and answers as before.
+        // request (2.2.5.3, 2.2.6.7, 2.2.6.9). Where a rule names the server's
+        // reaction, the mock follows it: a request it must reject gets an error,
+        // and the server stays logged in (3.3.5.9). Elsewhere SQL Server's
+        // reaction is unverified, so the mock records the breach and answers as
+        // before.
         if matches!(
             packet_type,
             PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
         ) {
-            for breach in
-                request_body_breaches(packet_type, packet_body, config.login_ack_tds_version)
-            {
+            let check = check_request_body(packet_type, packet_body, config.login_ack_tds_version);
+            for breach in check.breaches {
                 details
                     .protocol_violations
                     .push(format!("{packet_type:?} message on SID {sid} {breach}"));
+            }
+            if let Some(rejection) = check.rejection {
+                let mut resp = build_error_response(rejection);
+                // The reset comes before the request is processed (MS-TDS 2.2.3.1.2).
+                if wants_reset_ack {
+                    resp = prepend_reset_connection_ack(resp);
+                }
+                dispatch_response(
+                    session,
+                    resp_tx,
+                    config,
+                    sid,
+                    None,
+                    resp,
+                    AfterResponse::Nothing,
+                );
+                continue;
             }
         }
 
@@ -3082,7 +3102,7 @@ mod tests {
     /// A SQL batch, RPC or transaction manager request may carry
     /// RESETCONNECTION or RESETCONNECTIONSKIPTRAN (MS-TDS 2.2.3.1.2), and its
     /// response leads with the acknowledgment, ENVCHANGE type 18 (MS-TDS
-    /// 2.2.7.9), whatever the response is, an error included.
+    /// 2.2.7.9), whatever the response is, an error or a rejection included.
     #[tokio::test]
     async fn every_reset_carrying_request_is_acknowledged_first() {
         // ENVCHANGE (0xE3), Length 3, Type 18, empty new and old values.
@@ -3093,25 +3113,48 @@ mod tests {
         // RPC by ProcID 10 (sp_executesql) without parameters (MS-TDS 2.2.6.6).
         let rpc = [&headers[..], &[0xFF, 0xFF, 10, 0, 0, 0]].concat();
         let batch = build_sql_batch_packet("UPDATE T SET A = 1")[PACKET_HEADER_SIZE..].to_vec();
+        // A 26-byte Trace Activity header, which TDS 7.3 rejects (MS-TDS 2.2.5.3.3).
+        let traced = [
+            &48u32.to_le_bytes()[..],
+            &headers[4..],
+            &[26, 0, 0, 0, 3, 0],
+            &[0; 20],
+            &batch[22..],
+        ]
+        .concat();
+        let (tds_7_3, tds_7_4) = (0x730B_0003, 0x7400_0004);
         let kinds = [
-            ("batch", 0x01, batch, vec!["ENVCHANGE 18", "DONE"]),
+            ("batch", tds_7_4, 0x01, batch, vec!["ENVCHANGE 18", "DONE"]),
             (
                 "unparsable batch",
+                tds_7_4,
                 0x01,
                 unparsable,
                 vec!["ENVCHANGE 18", "ERROR 50000", "DONE"],
             ),
-            ("RPC", 0x03, rpc, vec!["ENVCHANGE 18", "DONE"]),
+            (
+                "rejected batch",
+                tds_7_3,
+                0x01,
+                traced,
+                vec!["ENVCHANGE 18", "ERROR 50000", "DONE"],
+            ),
+            ("RPC", tds_7_4, 0x03, rpc, vec!["ENVCHANGE 18", "DONE"]),
             (
                 "BEGIN",
+                tds_7_4,
                 0x0E,
                 tm_body(TM_BEGIN_XACT, 0),
                 vec!["ENVCHANGE 18", "ENVCHANGE 8", "DONE"],
             ),
         ];
-        for (kind, packet_type, body, tokens) in kinds {
+        for (kind, version, packet_type, body, tokens) in kinds {
             for (reset, status) in [("RESETCONNECTION", 0x09), ("RESETCONNECTIONSKIPTRAN", 0x11)] {
-                let (mut client_io, _server_task) = spawn_mock(SmpMockConfig::default());
+                let config = SmpMockConfig {
+                    login_ack_tds_version: version,
+                    ..SmpMockConfig::default()
+                };
+                let (mut client_io, _server_task) = spawn_mock(config);
                 let mut wndw = 4;
                 write_frame(&mut client_io, SmpHeader::syn(0, wndw), &[]).await;
                 let packet = tds_packet(packet_type, status, &body);
@@ -3697,14 +3740,17 @@ mod tests {
 
     /// MS-TDS constrains the body of a batch, RPC or transaction manager
     /// request: ALL_HEADERS' TotalLength and headers, one Transaction
-    /// Descriptor header of 18 bytes, each header at most once, no Query
-    /// Notifications header on a transaction manager request and no Trace
-    /// Activity header below TDS 7.4 (2.2.5.3, 2.2.5.3.2, 2.2.5.3.3), a SQLText
-    /// of whole UTF-16 code units (2.2.6.7), and a defined RequestType (2.2.6.9).
-    /// SQL Server's reaction to a breach is unverified, so the mock records each
-    /// one and answers as before. A lone surrogate is text, not wire structure,
-    /// and Microsoft.Data.SqlClient sends an OutstandingRequestCount above 1
-    /// under MARS (docs/protocols/spec-ambiguities.md), so neither is recorded.
+    /// Descriptor header of 18 bytes, each header at most once, Query
+    /// Notifications fields of whole UTF-16 code units and no such header on a
+    /// transaction manager request, and a 26-byte Trace Activity header, none
+    /// below TDS 7.4 (2.2.5.3 to 2.2.5.3.3); a SQLText of whole UTF-16 code
+    /// units (2.2.6.7); and a defined RequestType (2.2.6.9). A request with a
+    /// Trace Activity header below TDS 7.4 is rejected with an error, as
+    /// 2.2.5.3.3 requires; for the other breaches SQL Server's reaction is
+    /// unverified, so the mock records each one and answers as before. A lone
+    /// surrogate is text, not wire structure, and Microsoft.Data.SqlClient
+    /// sends an OutstandingRequestCount above 1 under MARS
+    /// (docs/protocols/spec-ambiguities.md), so neither is recorded.
     #[tokio::test]
     async fn every_request_body_rule_is_checked() {
         const TDS_7_3: u32 = 0x730B_0003;
@@ -3745,6 +3791,8 @@ mod tests {
         );
         let rule = |kind: &str, breach: &str| format!("{kind} message on SID 0 {breach}");
         let no_td = "has no Transaction Descriptor header, which it requires (MS-TDS 2.2.5.3)";
+        let below_7_4 = "carries a Trace Activity header, which a client must not send below TDS 7.4 \
+                         (MS-TDS 2.2.5.3.3)";
         // The case, LOGINACK's TDS version, the packet type and body, the tokens
         // answered and the violations recorded.
         type Row = (
@@ -3769,6 +3817,24 @@ mod tests {
                 TDS_7_4,
                 0x01,
                 batch(all(&[&qn, &td(1), &trace]), "UPDATE T"),
+                done.clone(),
+                vec![],
+            ),
+            // NotifyId "n", SSBDeployment "sb" and a NotifyTimeout of 10,000 ms.
+            (
+                "batch, Query Notifications fields and NotifyTimeout",
+                TDS_7_4,
+                0x01,
+                batch(
+                    all(&[
+                        &header(
+                            1,
+                            &[2, 0, b'n', 0, 4, 0, b's', 0, b'b', 0, 0x10, 0x27, 0, 0],
+                        ),
+                        &td(1),
+                    ]),
+                    "UPDATE T",
+                ),
                 done.clone(),
                 vec![],
             ),
@@ -4016,11 +4082,157 @@ mod tests {
                 TDS_7_3,
                 0x01,
                 batch(all(&[&td(1), &trace]), "UPDATE T"),
+                error.clone(),
+                vec![rule("SqlBatch", below_7_4)],
+            ),
+            (
+                "RPC, a Trace Activity header under TDS 7.3",
+                TDS_7_3,
+                0x03,
+                rpc(all(&[&td(1), &trace])),
+                error.clone(),
+                vec![rule("RpcRequest", below_7_4)],
+            ),
+            // Rejected, the BEGIN begins nothing.
+            (
+                "BEGIN, a Trace Activity header under TDS 7.3",
+                TDS_7_3,
+                0x0E,
+                tm(all(&[&td(1), &trace]), &begin),
+                error.clone(),
+                vec![rule("TransactionManager", below_7_4)],
+            ),
+            (
+                "batch, a 25-byte Trace Activity header",
+                TDS_7_4,
+                0x01,
+                batch(all(&[&td(1), &header(3, &[0; 19])]), "UPDATE T"),
                 done.clone(),
                 vec![rule(
                     "SqlBatch",
-                    "carries a Trace Activity header, which a client must not send below \
-                     TDS 7.4 (MS-TDS 2.2.5.3.3)",
+                    "has a Trace Activity header of 25 bytes, not 26 (MS-TDS 2.2.5.3.3)",
+                )],
+            ),
+            (
+                "RPC, a 27-byte Trace Activity header",
+                TDS_7_4,
+                0x03,
+                rpc(all(&[&td(1), &header(3, &[0; 21])])),
+                done.clone(),
+                vec![rule(
+                    "RpcRequest",
+                    "has a Trace Activity header of 27 bytes, not 26 (MS-TDS 2.2.5.3.3)",
+                )],
+            ),
+            (
+                "batch, a Query Notifications header ending before NotifyId's length",
+                TDS_7_4,
+                0x01,
+                batch(all(&[&header(1, &[]), &td(1)]), "UPDATE T"),
+                done.clone(),
+                vec![rule(
+                    "SqlBatch",
+                    "has a Query Notifications header that ends before NotifyId's length \
+                     (MS-TDS 2.2.5.3.1)",
+                )],
+            ),
+            (
+                "RPC, a Query Notifications header with one byte of NotifyId's length",
+                TDS_7_4,
+                0x03,
+                rpc(all(&[&header(1, &[0]), &td(1)])),
+                done.clone(),
+                vec![rule(
+                    "RpcRequest",
+                    "has a Query Notifications header that ends before NotifyId's length \
+                     (MS-TDS 2.2.5.3.1)",
+                )],
+            ),
+            (
+                "batch, an odd NotifyId",
+                TDS_7_4,
+                0x01,
+                batch(all(&[&header(1, &[1, 0, b'a', 0, 0]), &td(1)]), "UPDATE T"),
+                done.clone(),
+                vec![rule(
+                    "SqlBatch",
+                    "has a Query Notifications header whose NotifyId byte count, 1, is odd \
+                     (MS-TDS 2.2.5.3.1)",
+                )],
+            ),
+            (
+                "RPC, a NotifyId past HeaderLength",
+                TDS_7_4,
+                0x03,
+                rpc(all(&[&header(1, &[10, 0, b'a', 0]), &td(1)])),
+                done.clone(),
+                vec![rule(
+                    "RpcRequest",
+                    "has a Query Notifications header whose NotifyId byte count, 10, runs past \
+                     its HeaderLength (MS-TDS 2.2.5.3.1)",
+                )],
+            ),
+            (
+                "batch, a Query Notifications header ending before SSBDeployment's length",
+                TDS_7_4,
+                0x01,
+                batch(all(&[&header(1, &[0, 0, 0]), &td(1)]), "UPDATE T"),
+                done.clone(),
+                vec![rule(
+                    "SqlBatch",
+                    "has a Query Notifications header that ends before SSBDeployment's length \
+                     (MS-TDS 2.2.5.3.1)",
+                )],
+            ),
+            (
+                "RPC, an odd SSBDeployment",
+                TDS_7_4,
+                0x03,
+                rpc(all(&[&header(1, &[0, 0, 3, 0, b'a', 0, b'b']), &td(1)])),
+                done.clone(),
+                vec![rule(
+                    "RpcRequest",
+                    "has a Query Notifications header whose SSBDeployment byte count, 3, is \
+                     odd (MS-TDS 2.2.5.3.1)",
+                )],
+            ),
+            (
+                "batch, an SSBDeployment past HeaderLength",
+                TDS_7_4,
+                0x01,
+                batch(all(&[&header(1, &[0, 0, 8, 0, 0, 0]), &td(1)]), "UPDATE T"),
+                done.clone(),
+                vec![rule(
+                    "SqlBatch",
+                    "has a Query Notifications header whose SSBDeployment byte count, 8, runs \
+                     past its HeaderLength (MS-TDS 2.2.5.3.1)",
+                )],
+            ),
+            (
+                "RPC, 2 bytes after SSBDeployment",
+                TDS_7_4,
+                0x03,
+                rpc(all(&[&header(1, &[0, 0, 0, 0, 0, 0]), &td(1)])),
+                done.clone(),
+                vec![rule(
+                    "RpcRequest",
+                    "has a Query Notifications header with 2 bytes after SSBDeployment, where \
+                     only a 4-byte NotifyTimeout may follow (MS-TDS 2.2.5.3.1)",
+                )],
+            ),
+            (
+                "batch, 5 bytes after SSBDeployment",
+                TDS_7_4,
+                0x01,
+                batch(
+                    all(&[&header(1, &[0, 0, 0, 0, 1, 0, 0, 0, 9]), &td(1)]),
+                    "UPDATE T",
+                ),
+                done.clone(),
+                vec![rule(
+                    "SqlBatch",
+                    "has a Query Notifications header with 5 bytes after SSBDeployment, where \
+                     only a 4-byte NotifyTimeout may follow (MS-TDS 2.2.5.3.1)",
                 )],
             ),
             (

@@ -982,6 +982,41 @@ async fn raw_peer_frames_follow_every_mc_smp_receive_rule() {
                  a server SHOULD disconnect (MS-TDS 2.2.6.9)",
             ),
         ),
+        // Rejected with an ERROR (2.2.7.10) whose 76-character message makes it
+        // 3 + 6 + 2 + 152 + 1 + 1 + 4 bytes, then a 13-byte DONE in an 8-byte
+        // packet header: 190 bytes.
+        (
+            "MS-TDS 2.2.5.3.3 MUST: reject a Trace Activity header below TDS 7.4",
+            SmpMockConfig {
+                login_ack_tds_version: 0x730B_0003,
+                ..SmpMockConfig::default()
+            },
+            then(
+                &open,
+                &[frame(
+                    DATA,
+                    0,
+                    1,
+                    4,
+                    &batch_packet(
+                        0x01,
+                        &[
+                            &[48, 0, 0, 0][..],
+                            &BATCH_A[12..30],
+                            &[26, 0, 0, 0, 3, 0],
+                            &[0; 20],
+                            &BATCH_A[30..],
+                        ]
+                        .concat(),
+                    ),
+                )],
+            ),
+            vec![(DATA, 0, 1, 5, 190)],
+            Recorded(
+                "SqlBatch message on SID 0 carries a Trace Activity header, which a client must \
+                 not send below TDS 7.4 (MS-TDS 2.2.5.3.3)",
+            ),
+        ),
     ];
 
     let mut failures = Vec::new();
