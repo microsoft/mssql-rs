@@ -1826,9 +1826,11 @@ pub fn parse_sql_batch(data: &[u8]) -> Result<String, ProtocolError> {
     Ok(sql.trim().to_string())
 }
 
-/// Header type for the TransactionDescriptor entry within ALL_HEADERS
-/// (MS-TDS 2.2.5.3.1).
+/// Header types within ALL_HEADERS: Query Notifications (MS-TDS 2.2.5.3.1),
+/// Transaction Descriptor (2.2.5.3.2) and Trace Activity (2.2.5.3.3).
+const HEADER_TYPE_QUERY_NOTIFICATIONS: u16 = 0x0001;
 const HEADER_TYPE_TRANSACTION_DESCRIPTOR: u16 = 0x0002;
+const HEADER_TYPE_TRACE_ACTIVITY: u16 = 0x0003;
 
 /// Parses the ALL_HEADERS block that leads a `SqlBatch`/`RpcRequest` packet
 /// body and returns the TransactionDescriptor header's
@@ -1881,6 +1883,148 @@ pub fn parse_transaction_descriptor_header(data: &[u8]) -> Option<(u64, u32)> {
     }
 
     None
+}
+
+/// A Transaction Descriptor header's HeaderLength: its own 6 bytes, then an
+/// 8-byte TransactionDescriptor and a 4-byte OutstandingRequestCount
+/// (MS-TDS 2.2.5.3.2).
+const TRANSACTION_DESCRIPTOR_HEADER_LENGTH: usize = 18;
+
+/// The RequestTypes MS-TDS 2.2.6.9 defines for a transaction manager request.
+const TM_REQUEST_TYPES: [u16; 7] = [0, 1, 5, 6, 7, 8, 9];
+
+/// How the body of a batch, RPC or transaction manager request breaks the
+/// rules MS-TDS puts on it, each naming its section: ALL_HEADERS (2.2.5.3 to
+/// 2.2.5.3.3), a batch's SQLText (2.2.6.7) and a transaction manager
+/// request's RequestType (2.2.6.9). `login_ack_tds_version` is the version the
+/// server granted, below 7.4 of which a Trace Activity header is forbidden.
+///
+/// Header values are not checked: Microsoft.Data.SqlClient sends an
+/// OutstandingRequestCount above 1 under MARS (MS-TDS 2.2.5.3.2 in
+/// `docs/protocols/spec-ambiguities.md`). SQLText is not decoded, as a lone
+/// surrogate is text rather than wire structure, and it follows ALL_HEADERS
+/// directly because the mock negotiates no enclave (2.2.6.7).
+pub(crate) fn request_body_breaches(
+    packet_type: PacketType,
+    body: &[u8],
+    login_ack_tds_version: u32,
+) -> Vec<String> {
+    let mut breaches = Vec::new();
+    let Some(&total) = body.first_chunk::<4>() else {
+        breaches.push(format!(
+            "has {} bytes, too few for ALL_HEADERS' TotalLength (MS-TDS 2.2.5.3)",
+            body.len()
+        ));
+        return breaches;
+    };
+    let total = u32::from_le_bytes(total) as usize;
+    if !(4..=body.len()).contains(&total) {
+        breaches.push(format!(
+            "gives ALL_HEADERS a TotalLength of {total} in a body of {} bytes (MS-TDS 2.2.5.3)",
+            body.len()
+        ));
+        return breaches;
+    }
+
+    // Query Notifications, Transaction Descriptor and Trace Activity headers.
+    let mut counts = [0usize; 3];
+    let mut offset = 4;
+    let mut whole = true;
+    while offset < total {
+        let Some(head) = body[offset..total].first_chunk::<6>() else {
+            breaches.push(format!(
+                "leaves {} bytes of ALL_HEADERS after its last header, too few for another \
+                 (MS-TDS 2.2.5.3)",
+                total - offset
+            ));
+            whole = false;
+            break;
+        };
+        let header_len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        if header_len < 6 || header_len > total - offset {
+            breaches.push(format!(
+                "has an ALL_HEADERS header at offset {offset} whose HeaderLength {header_len} \
+                 does not fit TotalLength {total} (MS-TDS 2.2.5.3)"
+            ));
+            whole = false;
+            break;
+        }
+        match u16::from_le_bytes([head[4], head[5]]) {
+            HEADER_TYPE_QUERY_NOTIFICATIONS => counts[0] += 1,
+            HEADER_TYPE_TRANSACTION_DESCRIPTOR => {
+                counts[1] += 1;
+                if header_len != TRANSACTION_DESCRIPTOR_HEADER_LENGTH {
+                    breaches.push(format!(
+                        "has a Transaction Descriptor header of {header_len} bytes, not \
+                         {TRANSACTION_DESCRIPTOR_HEADER_LENGTH} (MS-TDS 2.2.5.3.2)"
+                    ));
+                }
+            }
+            HEADER_TYPE_TRACE_ACTIVITY => counts[2] += 1,
+            _ => {}
+        }
+        offset += header_len;
+    }
+    if whole {
+        if counts[1] == 0 {
+            breaches.push(
+                "has no Transaction Descriptor header, which it requires (MS-TDS 2.2.5.3)"
+                    .to_string(),
+            );
+        }
+        let names = [
+            "Query Notifications",
+            "Transaction Descriptor",
+            "Trace Activity",
+        ];
+        for (name, count) in names.into_iter().zip(counts) {
+            if count > 1 {
+                breaches.push(format!(
+                    "has {count} {name} headers, where each appears at most once (MS-TDS 2.2.5.3)"
+                ));
+            }
+        }
+        if counts[0] > 0 && matches!(packet_type, PacketType::TransactionManager) {
+            breaches.push(
+                "carries a Query Notifications header, which a transaction manager request \
+                 must not (MS-TDS 2.2.5.3)"
+                    .to_string(),
+            );
+        }
+        // LOGINACK names TDS 7.0 to 7.3 with a leading byte of 0x07 or 0x71
+        // to 0x73 (MS-TDS 2.2.7.14).
+        if counts[2] > 0 && matches!(login_ack_tds_version >> 24, 0x07 | 0x71..=0x73) {
+            breaches.push(
+                "carries a Trace Activity header, which a client must not send below TDS 7.4 \
+                 (MS-TDS 2.2.5.3.3)"
+                    .to_string(),
+            );
+        }
+    }
+
+    let rest = &body[total..];
+    match packet_type {
+        PacketType::SqlBatch if rest.len() % 2 == 1 => breaches.push(format!(
+            "has a SQLText of {} bytes, not whole UTF-16 code units (MS-TDS 2.2.6.7)",
+            rest.len()
+        )),
+        PacketType::TransactionManager => match rest.first_chunk::<2>() {
+            None => {
+                breaches.push("has no RequestType after ALL_HEADERS (MS-TDS 2.2.6.9)".to_string())
+            }
+            Some(&request_type) => {
+                let request_type = u16::from_le_bytes(request_type);
+                if !TM_REQUEST_TYPES.contains(&request_type) {
+                    breaches.push(format!(
+                        "names RequestType {request_type}, which is undefined; a server SHOULD \
+                         disconnect (MS-TDS 2.2.6.9)"
+                    ));
+                }
+            }
+        },
+        _ => {}
+    }
+    breaches
 }
 
 /// Test oracles for the mock's responses, written from MS-TDS rather than

@@ -118,14 +118,19 @@ fn batch_body(query: &str) -> Vec<u8> {
     body
 }
 
-// MS-TDS 2.2.3.1: a SQL batch packet carrying `body`, with Status `status`.
-fn batch_packet(status: u8, body: &[u8]) -> Vec<u8> {
+// MS-TDS 2.2.3.1: a packet of `packet_type` carrying `body`, with Status `status`.
+fn request_packet(packet_type: u8, status: u8, body: &[u8]) -> Vec<u8> {
     let length = u16::try_from(8 + body.len()).unwrap();
-    let mut packet = vec![0x01, status];
+    let mut packet = vec![packet_type, status];
     packet.extend_from_slice(&length.to_be_bytes());
     packet.extend_from_slice(&[0, 0, 1, 0]);
     packet.extend_from_slice(body);
     packet
+}
+
+// MS-TDS 2.2.3.1: a SQL batch packet carrying `body`, with Status `status`.
+fn batch_packet(status: u8, body: &[u8]) -> Vec<u8> {
+    request_packet(0x01, status, body)
 }
 
 fn assert_parse_error(packet: &[u8]) {
@@ -916,6 +921,66 @@ async fn raw_peer_frames_follow_every_mc_smp_receive_rule() {
             ),
             vec![(DATA, 0, 1, 5, 21)],
             Recorded("SqlBatch packet on SID 0 sets IGNORE without EOM (MS-TDS 2.2.3.1.2)"),
+        ),
+        // Answers: BATCH_A's 47 bytes, a parse error's 150 (MS-TDS 2.2.7.10,
+        // 2.2.7.6), and a transaction manager request's 13-byte DONE in an
+        // 8-byte packet header.
+        (
+            "MS-TDS 2.2.5.3: a batch carries a Transaction Descriptor header",
+            plain(),
+            then(
+                &open,
+                &[frame(
+                    DATA,
+                    0,
+                    1,
+                    4,
+                    &batch_packet(0x01, &[&[4, 0, 0, 0][..], &BATCH_A[30..]].concat()),
+                )],
+            ),
+            vec![(DATA, 0, 1, 5, 47)],
+            Recorded(
+                "SqlBatch message on SID 0 has no Transaction Descriptor header, which it \
+                 requires (MS-TDS 2.2.5.3)",
+            ),
+        ),
+        (
+            "MS-TDS 2.2.6.7: a batch's SQLText is whole UTF-16 code units",
+            plain(),
+            then(
+                &open,
+                &[frame(
+                    DATA,
+                    0,
+                    1,
+                    4,
+                    &batch_packet(0x01, &[&BATCH_A[8..], &[0x20][..]].concat()),
+                )],
+            ),
+            vec![(DATA, 0, 1, 5, 150)],
+            Recorded(
+                "SqlBatch message on SID 0 has a SQLText of 17 bytes, not whole UTF-16 code \
+                 units (MS-TDS 2.2.6.7)",
+            ),
+        ),
+        (
+            "MS-TDS 2.2.6.9 SHOULD: disconnect on an undefined RequestType",
+            plain(),
+            then(
+                &open,
+                &[frame(
+                    DATA,
+                    0,
+                    1,
+                    4,
+                    &request_packet(0x0E, 0x01, &[&BATCH_A[8..30], &[2, 0, 0, 0][..]].concat()),
+                )],
+            ),
+            vec![(DATA, 0, 1, 5, 21)],
+            Recorded(
+                "TransactionManager message on SID 0 names RequestType 2, which is undefined; \
+                 a server SHOULD disconnect (MS-TDS 2.2.6.9)",
+            ),
         ),
     ];
 

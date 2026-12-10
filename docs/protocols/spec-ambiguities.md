@@ -26,7 +26,35 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
+| `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` | `mssql-mock-tds` checks the Transaction Descriptor header's presence and size, not its values: `Microsoft.Data.SqlClient` sends its open-result count, so a second concurrent autocommit reader carries `2` |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
+
+## MS-TDS 2.2.5.3.2 — MARS `ALL_HEADERS` `OutstandingRequestCount`
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.5.3.2` defines `OutstandingRequestCount` as the
+number of requests currently active on the connection, and says "The TransactionDescriptor MUST be
+0, and OutstandingRequestCount MUST be 1 if the connection is operating in AutoCommit mode." It does
+not say how the two combine under MARS, where several autocommit requests can be active at once.
+
+**What really happens.** `Microsoft.Data.SqlClient` writes its count of open results: under MARS, a
+second concurrent autocommit reader carries `2`, and a batch sent once both readers are closed
+carries `1` again.
+
+**Resolution (what we do).** `mssql-mock-tds` records each request's `(TransactionDescriptor,
+OutstandingRequestCount)` in `transaction_descriptor_headers` and checks that the header is present,
+once, and 18 bytes long (`2.2.5.3`, `2.2.5.3.2`), but not its values: a count above `1` in autocommit
+is tolerated, and a test that expects particular values asserts them itself. The descriptor is not
+checked either, since the mock does not model transactions begun in T-SQL.
+
+**Authoritative source.** `Microsoft.Data.SqlClient` (`TdsParser.cs` `WriteMarsHeaderData`, which
+writes `IncrementAndObtainOpenResultCount`), observed with `Microsoft.Data.SqlClient` 8.0.0 against
+`mssql-mock-tds`.
+
+**Pinned by.** `mssql-mock-tds/src/protocol.rs` (`request_body_breaches`);
+`mssql-mock-tds/src/smp.rs` + `every_request_body_rule_is_checked` (its "batch,
+OutstandingRequestCount 2" row); `mssql-mock-tds/tests/sqlclient_reference.rs` +
+`sqlclient_reads_plain_typed_error_and_mars_responses`, whose MARS connection carries `(0, 2)` and
+records no violation.
 
 ## MS-TDS 2.2.5.4.3 / 2.2.7.4 — `INTNTYPE` columns without `fNullable`
 
