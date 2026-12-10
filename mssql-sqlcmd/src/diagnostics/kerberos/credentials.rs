@@ -585,7 +585,10 @@ impl Credentials {
                     record
                 }
                 Failure::Identity { code } => {
-                    let mut record = ErrorRecord::new("os", check, String::new());
+                    // The read's own record, labeled by its system error: an
+                    // `os` record on the attempt would read as the
+                    // connection's I/O failing.
+                    let mut record = ErrorRecord::new("kerberos", check, String::new());
                     record.message = LocalizedText::new(
                         "diagnose.error.kerberos_caller_identity",
                         "The Kerberos credentials could not be read as the client the calling \

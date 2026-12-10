@@ -16365,13 +16365,46 @@ pub(crate) mod tests {
         let credentials = lookup.read_as(Err(1346), None);
         assert_eq!(credentials.state, kerberos::State::Unreadable);
         let records = credentials.records(CheckId::ConnectionAttempt);
-        assert_eq!((records[0].source, records[0].os_error), ("os", Some(1346)));
+        assert_eq!(
+            (records[0].source, records[0].os_error),
+            ("kerberos", Some(1346))
+        );
         assert_eq!(
             records[0].message.render("en-US"),
             "The Kerberos credentials could not be read as the client the calling thread \
              impersonates."
         );
         assert!(credentials.limitations()[0].contains("(system error 1346)"));
+    }
+
+    /// The system error of a credentials read that could not take on the
+    /// caller's identity is the read's, not the connection's: a login that
+    /// failed at its login gets no summary of a connection that failed to
+    /// read for it.
+    #[test]
+    fn a_read_not_made_as_the_caller_is_not_the_connections_failure() {
+        let report = integrated_login_with_cache(
+            &[],
+            Ended::Failed(spn_unknown_failure()),
+            Some(cache_lookup(|_| {
+                kerberos::Credentials::not_read_as_caller(false, 1346)
+            })),
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("failedPhase"), Some("login"), "{attempt:#?}");
+        assert!(
+            report.errors.iter().any(|r| r.os_error == Some(1346)),
+            "{:#?}",
+            report.errors
+        );
+        assert!(
+            !report
+                .errors
+                .iter()
+                .any(|r| r.code.as_deref() == Some("communicationLinkFailure")),
+            "{:#?}",
+            report.errors
+        );
     }
 
     /// An integrated login over TCP whose login stage recorded `details` and
