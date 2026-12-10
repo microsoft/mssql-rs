@@ -887,6 +887,53 @@ mod tests {
         }
     }
 
+    /// Without MARS a busy session's lookup runs on a secondary login, keyed to
+    /// the database the session was in when it started. A `USE` that reaches
+    /// the session while the login reads overtakes the lookup: its answer is
+    /// refused rather than reported for the new database, and the next call
+    /// asks again.
+    #[test]
+    fn a_secondary_answer_a_database_change_overtook_is_refused() {
+        use crate::api::SQLCloseCursor;
+        use crate::api::odbc_types::{SQL_ATTR_CURRENT_CATALOG, SQL_NTS, SqlInteger};
+
+        let (h, server) = fixture(response("Y").with_delay(Duration::from_secs(2)));
+        server.set_database_change("USE [tempdb]", "tempdb");
+        open_pending_result(&h, &server);
+
+        let dbc_handle = h.dbc as usize;
+        let refused = std::thread::scope(|scope| {
+            let lookup = scope.spawn(move || info(dbc_handle as SqlHandle));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while server.connection_count() < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the secondary login did not start"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(unsafe { SQLCloseCursor(h.stmt) }, SQL_SUCCESS);
+            let catalog: Vec<u16> = "tempdb\0".encode_utf16().collect();
+            assert_eq!(
+                unsafe {
+                    SQLSetConnectAttrW(
+                        h.dbc,
+                        SQL_ATTR_CURRENT_CATALOG,
+                        catalog.as_ptr() as SqlPointer,
+                        SqlInteger::from(SQL_NTS),
+                    )
+                },
+                SQL_SUCCESS
+            );
+            lookup.join().unwrap()
+        });
+        assert_eq!(refused.0, SQL_ERROR);
+        assert_diag(&h, b"HY010");
+
+        server.register_query(READ_ONLY_QUERY, response("N"));
+        assert_eq!(info(h.dbc), (SQL_SUCCESS, "N".to_string(), 2));
+    }
+
     #[test]
     fn secondary_read_timeout_leaves_the_original_session_untouched() {
         let (h, server) = fixture(response("Y").with_delay(Duration::from_secs(8)));

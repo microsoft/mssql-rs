@@ -31,7 +31,9 @@ use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::error::Error as TdsError;
 use tracing::{debug, error};
 
-use super::secondary_lookup::{Route, cache_is_current, read_on_secondary, select_route};
+use super::secondary_lookup::{
+    Route, cache_is_current, cache_key_matches, read_on_secondary, select_route,
+};
 use super::txn::try_claim_idle_dbc_client;
 use crate::handles::StmtHandle;
 use crate::handles::dbc::{AliasTypeCache, ConnectionState, DbcHandle};
@@ -86,7 +88,7 @@ pub(super) fn alias_type_name_for_column(
         return Ok(None);
     }
 
-    refresh_alias_types(dbc);
+    let read = refresh_alias_types(dbc);
 
     let Ok(state) = dbc.inner.lock() else {
         error!("SQLColAttributeW: dbc mutex poisoned during alias-type lookup");
@@ -98,7 +100,15 @@ pub(super) fn alias_type_name_for_column(
     let (Some(cache), Some(client)) = (state.alias_types.as_ref(), state.wire.client()) else {
         return Ok(None);
     };
-    if !is_current(cache, client) {
+    // Names this call read apply to it unless a database change overtook the
+    // lookup. An uncertain MARS environment is not such a change; it only
+    // keeps the names from being served again, as `database_read_only` does.
+    let applies = if read {
+        cache_key_matches(&cache.catalog, cache.database_change_count, client)
+    } else {
+        is_current(cache, client)
+    };
+    if !applies {
         return Ok(None);
     }
     Ok(cache.names.get(&user_type).map(|name| ColumnAlias {
@@ -111,34 +121,35 @@ fn is_current(cache: &AliasTypeCache, client: &TdsClient) -> bool {
     cache_is_current(&cache.catalog, cache.database_change_count, client)
 }
 
-/// Reads the alias type names unless the cache is current for the session.
-/// Best effort, as in msodbcsql: a failed read is logged, changes nothing, and
-/// is retried by the next description of an alias-typed column.
-fn refresh_alias_types(dbc: &DbcHandle) {
+/// Reads the alias type names unless the cache is current for the session,
+/// and returns whether this call installed names it read. Best effort, as in
+/// msodbcsql: a failed read is logged, changes nothing, and is retried by the
+/// next description of an alias-typed column.
+fn refresh_alias_types(dbc: &DbcHandle) -> bool {
     let (generation, timeout_secs, route) = {
         let Ok(state) = dbc.inner.lock() else {
             error!("alias-type lookup: dbc mutex poisoned");
-            return;
+            return false;
         };
         if state.connection_state != ConnectionState::Connected {
-            return;
+            return false;
         }
         // Absent only while another call has the session checked out.
         let Some(client) = state.wire.client() else {
-            return;
+            return false;
         };
         if state
             .alias_types
             .as_ref()
             .is_some_and(|cache| is_current(cache, client))
         {
-            return;
+            return false;
         }
         // msodbcsql queries the session itself unless results are pending on
         // it, and only then logs in separately.
         let Some(route) = select_route(&state, client) else {
             debug!("alias-type lookup: no silent secondary login; using base type names");
-            return;
+            return false;
         };
         // The connection timeout bounds the whole lookup on either route,
         // including the secondary login. msodbcsql bounds its read on the
@@ -154,7 +165,7 @@ fn refresh_alias_types(dbc: &DbcHandle) {
             let Some((mut client, generation, _, timeout_secs)) =
                 try_claim_idle_dbc_client(dbc, timeout_secs)
             else {
-                return;
+                return false;
             };
             let names = dbc
                 .runtime
@@ -171,7 +182,7 @@ fn refresh_alias_types(dbc: &DbcHandle) {
                 database_change_count,
                 names,
             });
-            publish(dbc, Some(client), generation, lookup);
+            publish(dbc, Some(client), generation, lookup)
         }
         Route::Secondary {
             context,
@@ -189,36 +200,43 @@ fn refresh_alias_types(dbc: &DbcHandle) {
                 database_change_count,
                 names,
             });
-            publish(dbc, None, generation, lookup);
+            publish(dbc, None, generation, lookup)
         }
     }
 }
 
 /// Hands a claimed session back and installs the names in one critical
-/// section, for the reasons `get_info::publish_lookup` gives. A session that
-/// turned over during the lookup keeps neither.
+/// section, for the reasons `get_info::publish_lookup` gives, returning whether
+/// it installed them. A session that turned over during the lookup keeps
+/// neither.
 fn publish(
     dbc: &DbcHandle,
     client: Option<WireLease>,
     generation: u64,
     lookup: TdsResult<AliasTypeCache>,
-) {
+) -> bool {
     let Ok(mut state) = dbc.inner.lock() else {
         error!("alias-type lookup: dbc mutex poisoned");
-        return;
+        return false;
     };
     if state.session_generation != generation
         || state.connection_state != ConnectionState::Connected
     {
         debug!("alias-type lookup: session replaced during the lookup; discarding it");
-        return;
+        return false;
     }
     if let Some(client) = client {
         dbc.restore_lease(&mut state, client, LeaseReturn::Release);
     }
     match lookup {
-        Ok(cache) => state.alias_types = Some(cache),
-        Err(e) => debug!(%e, "alias-type lookup failed; using base type names"),
+        Ok(cache) => {
+            state.alias_types = Some(cache);
+            true
+        }
+        Err(e) => {
+            debug!(%e, "alias-type lookup failed; using base type names");
+            false
+        }
     }
 }
 
@@ -361,6 +379,24 @@ mod tests {
             .block_on(client.execute("SELECT 1".to_string(), ()))
             .unwrap();
         state.wire.set_owner_for_test(Some(h.stmt));
+    }
+
+    /// Ends the cursor [`hold_session`] left open and moves the session to
+    /// `tempdb` with a `USE`, as an application statement would.
+    fn switch_session_to_tempdb(h: &TestHandles) {
+        let dbc = dbc(h);
+        let mut state = dbc.inner.lock().unwrap();
+        state.wire.set_owner_for_test(None);
+        let client = state.wire.client_mut_for_test().unwrap();
+        dbc.runtime.block_on(async {
+            client.close_query().await.unwrap();
+            client
+                .execute("USE [tempdb]".to_string(), ())
+                .await
+                .unwrap();
+            client.close_query().await.unwrap();
+        });
+        assert_eq!(client.current_database(), "tempdb");
     }
 
     fn type_name(h: &TestHandles, col: SqlUSmallInt, field: SqlUSmallInt) -> String {
@@ -658,16 +694,18 @@ mod tests {
         assert!(state.wire.owner().is_none());
     }
 
-    /// Alias names are database-scoped: names read while a MARS switch held
-    /// are not reported once a batch that overlapped the switch copied
-    /// `master` back, where the same `UserType` names another type.
+    /// Alias names are database-scoped: names read while a MARS switch holds
+    /// name the column then, with the environment uncertain, but are not
+    /// reported once a batch that overlapped the switch copied `master` back,
+    /// where the same `UserType` names another type.
     #[test]
     fn alias_names_are_read_again_after_a_mars_copy_back() {
         let server = MockServer::start();
         server.register_query(ALIAS_TYPE_QUERY, lookup_response(&[(257, "tempdb_type")]));
         let mut h = TestHandles::with_env_dbc_stmt();
         mars_switch_undone_by_a_sibling(&mut h, &server, |h| {
-            refresh_alias_types(dbc(h));
+            describe_columns(h, &[257]);
+            assert_eq!(type_name(h, 1, SQL_DESC_TYPE_NAME), "tempdb_type");
             let state = dbc(h).inner.lock().unwrap();
             let cache = state
                 .alias_types
@@ -683,6 +721,44 @@ mod tests {
         describe_columns(&h, &[257]);
 
         assert_eq!(type_name(&h, 1, SQL_DESC_TYPE_NAME), "master_type");
+    }
+
+    /// Without MARS a busy session's lookup runs on a secondary login, keyed to
+    /// the database the session was in when it started. A `USE` that reaches
+    /// the session while the login reads overtakes the lookup: its names, read
+    /// for the database the session left, do not name the column, and the next
+    /// description reads the new database's.
+    #[test]
+    fn names_a_database_change_overtook_do_not_name_the_column() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let server = connect_mock_server(
+            dbc(&h),
+            ALIAS_TYPE_QUERY,
+            lookup_response(&[(257, "left_type")]).with_delay(Duration::from_secs(2)),
+        );
+        server.set_database_change("USE [tempdb]", "tempdb");
+        hold_session(&h);
+        describe_columns(&h, &[257]);
+
+        let stmt = h.stmt as usize;
+        let reported = std::thread::scope(|scope| {
+            let lookup =
+                scope.spawn(move || type_name_of(stmt as SqlHandle, 1, SQL_DESC_TYPE_NAME));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while server.connection_count() < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the secondary login did not start"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            switch_session_to_tempdb(&h);
+            lookup.join().unwrap()
+        });
+        assert_eq!(reported, "int");
+
+        server.register_query(ALIAS_TYPE_QUERY, lookup_response(&[(257, "tempdb_type")]));
+        assert_eq!(type_name(&h, 1, SQL_DESC_TYPE_NAME), "tempdb_type");
     }
 
     #[test]
