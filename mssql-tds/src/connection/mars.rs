@@ -3561,6 +3561,19 @@ impl TdsRequest {
         self.checkout_generation
     }
 
+    /// Whether this request can still run a command: its connection is not
+    /// closed or broken for good, and no reset, recycle or other request's
+    /// recovery has revoked it since its checkout. A connection that broke while
+    /// idle still counts, as this request's next command recovers it.
+    ///
+    /// It reads the published generation without a lock, so a binding can ask
+    /// before each command and renew only a revoked request. A request revoked
+    /// after the answer fails its command as revoked.
+    pub fn is_generation_current(&self) -> bool {
+        let current = self.mars.current_generation();
+        current != 0 && current == self.checkout_generation
+    }
+
     fn verify_generation(&self) -> TdsResult<()> {
         let current = self.mars.current_generation();
         if current == 0 {
@@ -5574,6 +5587,29 @@ mod tests {
         let header = SmpHeader::decode(&raw).unwrap();
         assert_eq!((header.flags, header.sid), (SmpFlags::Fin, sid));
         assert!(!mars.is_dead());
+    }
+
+    /// `create_request` checks the connection, then reads its generation: one
+    /// closing in between hands out generation 0, the closed connection's, which
+    /// is never current. A request checked out before the close is not either.
+    #[tokio::test]
+    async fn a_request_checked_out_as_its_connection_closes_is_not_current() {
+        let (client_stream, _server) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let live = TdsRequest::new(Arc::clone(&mars), mars.current_generation());
+        assert!(live.is_generation_current());
+
+        mars.mark_unrecoverable();
+        let raced = TdsRequest::new(Arc::clone(&mars), mars.current_generation());
+        assert_eq!(raced.checkout_generation(), 0);
+        assert!(!raced.is_generation_current());
+        assert!(!live.is_generation_current());
     }
 
     #[tokio::test]

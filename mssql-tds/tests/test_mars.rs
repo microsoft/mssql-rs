@@ -2561,6 +2561,67 @@ async fn mock_mars_requests_beginning_together_rebind_only_the_one_that_recovers
     }
 }
 
+/// A request reports whether it can still run a command without running one.
+/// It is current while idle, also while its connection, broken while idle,
+/// waits for a command to recover it. A sibling's recovery revokes it, and a
+/// closed connection ends every request. Its next command agrees each time.
+#[tokio::test]
+async fn mock_mars_request_reports_whether_a_recovery_or_close_revoked_it() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 1", int_rows_response("v", &[1]));
+        reg.set_session_recovery(true);
+    }
+    let mut ctx = mars_context(addr);
+    ctx.connect_retry_count = 1;
+    ctx.connect_retry_interval = 0;
+    let mut client = connect_client(ctx, addr).await.expect("MARS connect");
+    let mut recovering = client.create_request().unwrap();
+    let mut sibling = client.create_request().unwrap();
+    assert!(
+        sibling.is_generation_current(),
+        "an idle request is current"
+    );
+
+    client.abort_mars_transport();
+    assert!(client.mars_awaits_recovery());
+    assert!(
+        sibling.is_generation_current(),
+        "a command recovers a connection broken while idle"
+    );
+    recovering
+        .execute("SELECT 1".to_string(), ())
+        .await
+        .unwrap();
+    recovering.close_query().await.unwrap();
+    assert_eq!(client.connection_recovery_count(), 1);
+    assert!(
+        recovering.is_generation_current(),
+        "the recovery rebound its request"
+    );
+    assert!(
+        !sibling.is_generation_current(),
+        "a sibling's recovery revoked it"
+    );
+    assert!(is_revoked(
+        &sibling.execute("SELECT 1".to_string(), ()).await
+    ));
+
+    client.close_connection().await.unwrap();
+    assert!(
+        !recovering.is_generation_current(),
+        "a closed connection ends it"
+    );
+    assert!(matches!(
+        recovering.execute("SELECT 1".to_string(), ()).await,
+        Err(Error::ConnectionClosed(_))
+    ));
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 /// For `has_run_alone()`, the primary client's request is its latest command,
 /// from that command's admission. A SET it ran alone is final once its response
 /// has ended; a sibling admitted while it ran or after it, a sibling running at

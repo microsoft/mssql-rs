@@ -116,7 +116,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The `&mut self` methods of `TdsClient` keep working and run over a cached
 session. A request dropped while it may still run is cancelled and settled, or
-the connection is retired; it never leaves a session running unseen. See the
+the connection is retired; it never leaves a session running unseen. A reset or
+another request's session recovery revokes the requests created before it, and
+`is_generation_current()` reports that without running a command. See the
 [MARS design](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-design.md)
 for the session lifecycle, flow control and transaction rules, and the
 [MARS customer guide](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-customer-guide.md)
