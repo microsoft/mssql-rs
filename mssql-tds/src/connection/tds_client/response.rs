@@ -1295,7 +1295,9 @@ impl TdsClient {
     /// still open; call `advance` again to move past it.
     #[instrument(skip(self), level = "info")]
     pub async fn advance(&mut self) -> TdsResult<StatementResult> {
-        self.primary_call().advance_impl().await
+        let mut call = self.primary_read()?;
+        let result = call.advance_impl().await;
+        call.complete(result)
     }
 
     pub(super) async fn advance_impl(&mut self) -> TdsResult<StatementResult> {
@@ -1340,7 +1342,9 @@ impl TdsClient {
     /// per-statement counts — the equivalent of ADO.NET's `NextResult`.
     #[instrument(skip(self), level = "info")]
     pub async fn advance_to_rows(&mut self) -> TdsResult<bool> {
-        self.primary_call().advance_to_rows_impl().await
+        let mut call = self.primary_read()?;
+        let result = call.advance_to_rows_impl().await;
+        call.complete(result)
     }
 
     pub(super) async fn advance_to_rows_impl(&mut self) -> TdsResult<bool> {
@@ -1379,7 +1383,9 @@ impl TdsClient {
     /// left to the caller, as msodbcsql returns the error and settles the
     /// cancellation afterwards.
     pub async fn complete_failed_statement(&mut self) -> TdsResult<bool> {
-        self.primary_call().complete_failed_statement_impl().await
+        let mut call = self.primary_read()?;
+        let result = call.complete_failed_statement_impl().await;
+        call.complete(result)
     }
 
     pub(super) async fn complete_failed_statement_impl(&mut self) -> TdsResult<bool> {
@@ -1547,7 +1553,9 @@ impl TdsClient {
     ///
     /// Returns `true` only when the batch is fully exhausted.
     pub async fn complete_current_result(&mut self) -> TdsResult<bool> {
-        self.primary_call().complete_current_result_impl().await
+        let mut call = self.primary_read()?;
+        let result = call.complete_current_result_impl().await;
+        call.complete(result)
     }
 
     pub(super) async fn complete_current_result_impl(&mut self) -> TdsResult<bool> {
@@ -1577,7 +1585,9 @@ impl TdsClient {
     // Not instrumented: the span pushes ResultSet::next_row over the 4 KiB
     // hot-path future budget. Successful rows still emit `Row Received`.
     pub(crate) async fn get_next_row(&mut self) -> TdsResult<Option<Vec<ColumnValues>>> {
-        self.primary_call().get_next_row_impl().await
+        let mut call = self.primary_read()?;
+        let result = call.get_next_row_impl().await;
+        call.complete(result)
     }
 
     pub(super) async fn get_next_row_impl(&mut self) -> TdsResult<Option<Vec<ColumnValues>>> {

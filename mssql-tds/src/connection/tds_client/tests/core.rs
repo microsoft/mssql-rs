@@ -985,6 +985,75 @@ fn command_futures_stay_small() {
     }
 }
 
+/// Only the outermost public call on a MARS client sets and clears its
+/// operation-in-flight mark: a call made inside another leaves the outer call's
+/// mark, so the outer call, dropped after the inner one returned, still counts
+/// as interrupted.
+#[test]
+fn an_inner_call_leaves_the_outer_calls_in_flight_mark() {
+    let mut client = create_test_client();
+    client.mars_state = Some(Box::new(MarsClientState::new_primary()));
+    let mut outer = client.primary_call();
+    assert!(outer.mars_operation_interrupted(), "marked while it runs");
+    let inner = outer.primary_call();
+    inner.complete(());
+    assert!(
+        outer.mars_operation_interrupted(),
+        "the outer call is still running"
+    );
+    outer.complete(());
+    assert!(!client.mars_operation_interrupted());
+}
+
+/// A read that never waits reports a MARS primary call dropped mid-operation as
+/// an awaited read does: once, before it looks at the response.
+#[test]
+fn every_synchronous_read_reports_an_interrupted_primary_call() {
+    use crate::datatypes::row_writer::DefaultRowWriter;
+    type Read = fn(&mut TdsClient) -> TdsResult<()>;
+    let reads: [(&str, Read); 9] = [
+        ("try_read_active_plp_chunk", |c| {
+            c.try_read_active_plp_chunk(&mut [0; 8]).map(drop)
+        }),
+        ("try_next_row_cursor", |c| c.try_next_row_cursor().map(drop)),
+        ("try_next_buffered_row_into", |c| {
+            c.try_next_buffered_row_into(&mut DefaultRowWriter::new(1))
+                .map(drop)
+        }),
+        ("try_next_buffered_row_prefix_into", |c| {
+            c.try_next_buffered_row_prefix_into(1, &mut DefaultRowWriter::new(1))
+                .map(drop)
+        }),
+        ("try_read_row_column", |c| c.try_read_row_column(0).map(drop)),
+        ("try_read_row_plp_complete", |c| {
+            c.try_read_row_plp_complete(0, &mut [0; 8]).map(drop)
+        }),
+        ("try_finish_row_into", |c| {
+            c.try_finish_row_into(&mut DefaultRowWriter::new(1)).map(drop)
+        }),
+        ("try_finish_row_prefix_into", |c| {
+            c.try_finish_row_prefix_into(1, &mut DefaultRowWriter::new(1))
+                .map(drop)
+        }),
+        ("write_streamed_null", TdsClient::write_streamed_null),
+    ];
+    let mut client = create_test_client();
+    client.mars_state = Some(Box::new(MarsClientState::new_primary()));
+    for (name, read) in reads {
+        client.mars_state.as_mut().unwrap().call_interrupted = true;
+        let first = read(&mut client);
+        assert!(
+            matches!(&first, Err(Error::UsageError(message)) if message.contains("interrupted")),
+            "{name}: {first:?}"
+        );
+        let second = read(&mut client);
+        assert!(
+            !matches!(&second, Err(Error::UsageError(message)) if message.contains("interrupted")),
+            "{name} reports it once: {second:?}"
+        );
+    }
+}
+
 /// A primary client of a MARS connection, as `activate_mars` leaves it; the
 /// returned duplex end keeps the connection open.
 fn mars_primary() -> (TdsClient, Arc<MarsConnection>, tokio::io::DuplexStream) {

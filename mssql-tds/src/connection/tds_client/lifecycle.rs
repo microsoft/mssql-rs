@@ -9,7 +9,9 @@ impl TdsClient {
     /// `timeout_secs` bounds cancellation settlement, not the original query.
     /// Zero uses the transport's default settlement timeout.
     pub async fn cancel_query(&mut self, timeout_secs: u32) -> TdsResult<()> {
-        self.primary_call().cancel_query_impl(timeout_secs).await
+        let mut call = self.primary_call();
+        let result = call.cancel_query_impl(timeout_secs).await;
+        call.complete(result)
     }
 
     pub(super) async fn cancel_query_impl(&mut self, timeout_secs: u32) -> TdsResult<()> {
@@ -41,7 +43,9 @@ impl TdsClient {
     /// [`cancel_query`](Self::cancel_query); `timeout_secs` bounds that
     /// settlement.
     pub async fn abandon_query(&mut self, timeout_secs: u32) -> TdsResult<()> {
-        self.primary_call().abandon_query_impl(timeout_secs).await
+        let mut call = self.primary_call();
+        let result = call.abandon_query_impl(timeout_secs).await;
+        call.complete(result)
     }
 
     pub(super) async fn abandon_query_impl(&mut self, timeout_secs: u32) -> TdsResult<()> {
@@ -99,7 +103,9 @@ impl TdsClient {
     /// [MARS lifecycle design](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-design.md).
     #[instrument(skip(self), level = "info")]
     pub async fn close_query(&mut self) -> TdsResult<()> {
-        self.primary_call().close_query_impl().await
+        let mut call = self.primary_call();
+        let result = call.close_query_impl().await;
+        call.complete(result)
     }
 
     pub(super) async fn close_query_impl(&mut self) -> TdsResult<()> {
@@ -265,9 +271,9 @@ impl TdsClient {
     /// * `Err(_)` - Error sending attention or reading response
     #[instrument(skip(self), level = "info")]
     pub async fn send_attention_with_timeout(&mut self, timeout: Duration) -> TdsResult<bool> {
-        self.primary_call()
-            .send_attention_with_timeout_impl(timeout)
-            .await
+        let mut call = self.primary_read()?;
+        let result = call.send_attention_with_timeout_impl(timeout).await;
+        call.complete(result)
     }
 
     pub(super) async fn send_attention_with_timeout_impl(

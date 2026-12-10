@@ -65,9 +65,11 @@ impl TdsClient {
         isolation_level: TransactionIsolationLevel,
         name: Option<String>,
     ) -> TdsResult<()> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .begin_transaction_with_options(isolation_level, name, ())
-            .await
+            .await;
+        call.complete(result)
     }
 
     /// Like [`begin_transaction`](Self::begin_transaction), but honors
@@ -86,9 +88,11 @@ impl TdsClient {
         name: Option<String>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .begin_transaction_with_options_impl(isolation_level, name, options)
-            .await
+            .await;
+        call.complete(result)
     }
 
     pub(super) async fn begin_transaction_with_options_impl<'a>(
@@ -123,9 +127,11 @@ impl TdsClient {
         name: Option<String>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<bool> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .begin_transaction_if_none_impl(isolation_level, name, options)
-            .await
+            .await;
+        call.complete(result)
     }
 
     pub(super) async fn begin_transaction_if_none_impl<'a>(
@@ -153,7 +159,9 @@ impl TdsClient {
     /// [`rollback_transaction`](Self::rollback_transaction) to partially undo work.
     #[instrument(skip(self), level = "info")]
     pub async fn save_transaction(&mut self, name: String) -> TdsResult<()> {
-        self.primary_call().save_transaction_impl(name).await
+        let mut call = self.primary_call();
+        let result = call.save_transaction_impl(name).await;
+        call.complete(result)
     }
 
     pub(super) async fn save_transaction_impl(&mut self, name: String) -> TdsResult<()> {
@@ -178,9 +186,11 @@ impl TdsClient {
         name: Option<String>,
         create_txn_params: Option<CreateTxnParams>,
     ) -> TdsResult<()> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .commit_transaction_with_options(name, create_txn_params, ())
-            .await
+            .await;
+        call.complete(result)
     }
 
     /// Commits with a request timeout and cancellation budget supplied through
@@ -191,9 +201,11 @@ impl TdsClient {
         create_txn_params: Option<CreateTxnParams>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .commit_transaction_with_options_impl(name, create_txn_params, options)
-            .await
+            .await;
+        call.complete(result)
     }
 
     pub(super) async fn commit_transaction_with_options_impl<'a>(
@@ -226,9 +238,11 @@ impl TdsClient {
         name: Option<String>,
         create_txn_params: Option<CreateTxnParams>,
     ) -> TdsResult<()> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .rollback_transaction_with_options(name, create_txn_params, ())
-            .await
+            .await;
+        call.complete(result)
     }
 
     /// Rolls back with a request timeout and cancellation budget supplied through
@@ -239,9 +253,11 @@ impl TdsClient {
         create_txn_params: Option<CreateTxnParams>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .rollback_transaction_with_options_impl(name, create_txn_params, options)
-            .await
+            .await;
+        call.complete(result)
     }
 
     pub(super) async fn rollback_transaction_with_options_impl<'a>(
@@ -268,9 +284,11 @@ impl TdsClient {
         options: ExecuteOptions<'_>,
         operation_deadline: Option<Instant>,
     ) -> TdsResult<()> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .execute_transaction_request_impl(transaction_params, options, operation_deadline)
-            .await
+            .await;
+        call.complete(result)
     }
 
     pub(super) async fn execute_transaction_request_impl(
@@ -515,7 +533,9 @@ impl TdsClient {
     /// Returns a result set that can be iterated with the normal row-reading API.
     #[instrument(skip(self), level = "info")]
     pub async fn get_dtc_address(&mut self) -> TdsResult<()> {
-        self.primary_call().get_dtc_address_impl().await
+        let mut call = self.primary_call();
+        let result = call.get_dtc_address_impl().await;
+        call.complete(result)
     }
 
     pub(super) async fn get_dtc_address_impl(&mut self) -> TdsResult<()> {

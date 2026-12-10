@@ -1142,7 +1142,8 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<CursorOpenResponse> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .cursor_open_impl(
                 stmt,
                 scroll_opt,
@@ -1151,7 +1152,8 @@ impl CursorClient for TdsClient {
                 timeout_sec,
                 cancel_handle,
             )
-            .await
+            .await;
+        call.complete(result)
     }
 
     #[instrument(skip(self, params), level = "info")]
@@ -1165,7 +1167,8 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<CursorOpenResponse> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .cursor_open_with_params_impl(
                 stmt,
                 params,
@@ -1175,7 +1178,8 @@ impl CursorClient for TdsClient {
                 timeout_sec,
                 cancel_handle,
             )
-            .await
+            .await;
+        call.complete(result)
     }
 
     #[instrument(skip(self), level = "info")]
@@ -1188,7 +1192,8 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .cursor_fetch_impl(
                 cursor_id,
                 direction,
@@ -1197,12 +1202,15 @@ impl CursorClient for TdsClient {
                 timeout_sec,
                 cancel_handle,
             )
-            .await
+            .await;
+        call.complete(result)
     }
 
     #[instrument(skip(self), level = "info")]
     async fn next_cursor_row(&mut self) -> TdsResult<Option<(Vec<ColumnValues>, FetchStatus)>> {
-        self.primary_call().next_cursor_row_impl().await
+        let mut call = self.primary_read()?;
+        let result = call.next_cursor_row_impl().await;
+        call.complete(result)
     }
 
     #[instrument(skip(self), level = "info")]
@@ -1212,9 +1220,11 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .cursor_close_impl(cursor_id, timeout_sec, cancel_handle)
-            .await
+            .await;
+        call.complete(result)
     }
 
     #[instrument(skip(self, values), level = "info")]
@@ -1228,7 +1238,8 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .perform_cursor_operation_impl(
                 cursor_id,
                 optype,
@@ -1238,7 +1249,8 @@ impl CursorClient for TdsClient {
                 timeout_sec,
                 cancel_handle,
             )
-            .await
+            .await;
+        call.complete(result)
     }
 
     #[instrument(skip(self), level = "info")]
@@ -1250,9 +1262,11 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .set_cursor_option_impl(cursor_id, code, value, timeout_sec, cancel_handle)
-            .await
+            .await;
+        call.complete(result)
     }
 
     #[instrument(skip(self, params), level = "info")]
@@ -1266,7 +1280,8 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<CursorPrepExecResponse> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .cursor_prepexec_impl(
                 stmt,
                 params,
@@ -1276,7 +1291,8 @@ impl CursorClient for TdsClient {
                 timeout_sec,
                 cancel_handle,
             )
-            .await
+            .await;
+        call.complete(result)
     }
 
     #[instrument(skip(self, params), level = "info")]
@@ -1290,7 +1306,8 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<CursorOpenResponse> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .cursor_execute_impl(
                 prepared_handle,
                 params,
@@ -1300,7 +1317,8 @@ impl CursorClient for TdsClient {
                 timeout_sec,
                 cancel_handle,
             )
-            .await
+            .await;
+        call.complete(result)
     }
 
     #[instrument(skip(self), level = "info")]
@@ -1313,7 +1331,8 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<CursorPrepareResponse> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .cursor_prepare_impl(
                 stmt,
                 param_def,
@@ -1322,7 +1341,8 @@ impl CursorClient for TdsClient {
                 timeout_sec,
                 cancel_handle,
             )
-            .await
+            .await;
+        call.complete(result)
     }
 
     #[instrument(skip(self), level = "info")]
@@ -1332,9 +1352,11 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .cursor_unprepare_impl(prepared_handle, timeout_sec, cancel_handle)
-            .await
+            .await;
+        call.complete(result)
     }
 }
 

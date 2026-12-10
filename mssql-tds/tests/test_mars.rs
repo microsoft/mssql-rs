@@ -1998,6 +1998,282 @@ async fn mock_mars_primary_command_dropped_before_its_response_settles_its_sessi
     }
 }
 
+/// A primary call that continues a response: the dropped-mid-response column of
+/// the exit matrix. [`ErrorExit`]'s rows drop a call only before its result set
+/// opens; these drop one while it is open, or while a streamed parameter is
+/// being sent. `complete_current_result` is the one continuing call missing: it
+/// waits only on an RPC row set's control-token tail, which the mock sends with
+/// the row set, and it takes the same guard as `advance`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ContinuingCall {
+    NextRowInto,
+    NextRowCursor,
+    ReadRowColumn,
+    ReadActivePlpChunk,
+    FinishRowInto,
+    FinishRowPrefixInto,
+    PeekPastCurrentRow,
+    NextRow,
+    Advance,
+    AdvanceToRows,
+    CloseQuery,
+    WriteStreamedChunk,
+}
+
+impl ContinuingCall {
+    const ALL: [Self; 12] = [
+        Self::NextRowInto,
+        Self::NextRowCursor,
+        Self::ReadRowColumn,
+        Self::ReadActivePlpChunk,
+        Self::FinishRowInto,
+        Self::FinishRowPrefixInto,
+        Self::PeekPastCurrentRow,
+        Self::NextRow,
+        Self::Advance,
+        Self::AdvanceToRows,
+        Self::CloseQuery,
+        Self::WriteStreamedChunk,
+    ];
+
+    /// Opens [`wide_row_response`]'s result set, or a streamed parameter, and
+    /// polls this call once, on the test's single thread, so the server cannot
+    /// send meanwhile: the call must be waiting on it mid-response when it is
+    /// dropped. Returns whether it was.
+    async fn drop_mid_response(self, client: &mut TdsClient) -> mssql_tds::core::TdsResult<bool> {
+        use futures::FutureExt;
+        use mssql_tds::connection::tds_client::{CursorColumn, StreamedParamStatus};
+        use mssql_tds::datatypes::row_writer::DefaultRowWriter;
+        use mssql_tds::message::parameters::rpc_parameters::{
+            RpcParameter, StatusFlags, StreamedSqlType,
+        };
+        if self == Self::WriteStreamedChunk {
+            let streamed = RpcParameter::data_at_exec(
+                Some("@v".to_string()),
+                StatusFlags::NONE,
+                StreamedSqlType::NVarcharMax,
+            );
+            let status = client
+                .begin_sp_executesql(SELECT_STREAMED.to_string(), vec![streamed], ())
+                .await?;
+            assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+            // Far more than the session's send window lets out before the mock acknowledges.
+            let value = vec![0x41; 1 << 20];
+            return Ok(client.write_streamed_chunk(&value).now_or_never().is_none());
+        }
+        client.execute("SELECT WIDE".to_string(), ()).await?;
+        let positioned = !matches!(
+            self,
+            Self::NextRowInto
+                | Self::NextRow
+                | Self::Advance
+                | Self::AdvanceToRows
+                | Self::CloseQuery
+        );
+        if positioned {
+            assert!(client.next_row_cursor().await?);
+        }
+        let mut writer = DefaultRowWriter::new(2);
+        Ok(match self {
+            Self::NextRowInto => client.next_row_into(&mut writer).now_or_never().is_none(),
+            Self::NextRowCursor => client.next_row_cursor().now_or_never().is_none(),
+            Self::ReadRowColumn => client.read_row_column(1).now_or_never().is_none(),
+            Self::ReadActivePlpChunk => {
+                assert!(matches!(
+                    client.read_row_column(0).await?,
+                    CursorColumn::PlpStreaming { .. }
+                ));
+                let mut chunk = vec![0; 64 * 1024];
+                let mut waited = false;
+                // Each read that returns consumes what the window let through.
+                for _ in 0..4096 {
+                    if client
+                        .read_active_plp_chunk(&mut chunk)
+                        .now_or_never()
+                        .is_none()
+                    {
+                        waited = true;
+                        break;
+                    }
+                }
+                waited
+            }
+            Self::FinishRowInto => client.finish_row_into(&mut writer).now_or_never().is_none(),
+            Self::FinishRowPrefixInto => client
+                .finish_row_prefix_into(1, &mut writer)
+                .now_or_never()
+                .is_none(),
+            Self::PeekPastCurrentRow => client.peek_past_current_row().now_or_never().is_none(),
+            Self::NextRow => client.next_row().now_or_never().is_none(),
+            Self::Advance => client.advance().now_or_never().is_none(),
+            Self::AdvanceToRows => client.advance_to_rows().now_or_never().is_none(),
+            Self::CloseQuery => client.close_query().now_or_never().is_none(),
+            Self::WriteStreamedChunk => unreachable!(),
+        })
+    }
+}
+
+const SELECT_STREAMED: &str = "SELECT 1 WHERE @v IS NOT NULL";
+
+/// One row whose first column, a 4 MiB `varbinary(max)`, is wider than the
+/// receive window a session starts with, so a read that crosses it waits on the
+/// server mid-row; its second column is the `int` 42.
+fn wide_row_response() -> QueryResponse {
+    QueryResponse::new(
+        vec![
+            ColumnDefinition::new("blob", SqlDataType::VarBinaryMax),
+            ColumnDefinition::new("v", SqlDataType::Int),
+        ],
+        vec![Row::new(vec![
+            ColumnValue::VarBinaryMax(vec![vec![0xAB; 64 * 1024]; 64]),
+            ColumnValue::Int(42),
+        ])],
+    )
+}
+
+/// Runs one row of the dropped-mid-response column on a connection of its own
+/// and returns what went wrong, if anything. `command_first` runs the next
+/// command before any read; otherwise a read comes first and must report the
+/// interruption.
+async fn continuing_call_dropped(call: ContinuingCall, command_first: bool) -> Option<String> {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT WIDE", wide_row_response());
+        reg.register("SELECT 9", int_rows_response("v", &[9]));
+        reg.register(SELECT_STREAMED, int_rows_response("v", &[1]));
+        // Answers the environment resync that a session settled unread calls for.
+        reg.register(ENV_PROBE, env_probe_response("master", "us_english"));
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let waited = call.drop_mid_response(&mut client).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while client.active_mars_request_count() != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let settled = client
+        .mars_unparsed_settlements()
+        .map(|s| (s.attentions, s.withdrawals));
+    let expected = if call == ContinuingCall::WriteStreamedChunk {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+    let reported = if command_first {
+        true
+    } else {
+        let next = tokio::time::timeout(Duration::from_secs(5), client.next_row_cursor()).await;
+        matches!(&next, Ok(Err(Error::UsageError(message))) if message.contains("interrupted"))
+    };
+    let next = tokio::time::timeout(Duration::from_secs(5), async {
+        client.execute("SELECT 9".to_string(), ()).await?;
+        let row = client.next_row().await?;
+        client.close_query().await?;
+        Ok::<_, Error>(row)
+    })
+    .await;
+    let seen = (
+        matches!(&waited, Ok(true)),
+        client.active_mars_request_count(),
+        settled == Some(expected),
+        reported,
+        matches!(&next, Ok(Ok(Some(row))) if expect_int(row) == 9),
+        client.is_connection_dead(),
+    );
+    let _ = client.close_connection().await;
+    let smp = first_smp_details(&store).await;
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    let clean = smp.protocol_violations.is_empty() && smp.fins_on_active_requests.is_empty();
+    (seen != (true, 0, true, true, true, false) || !clean).then(|| {
+        format!(
+            "{call:?} (command first: {command_first}): (waited, active, settled {expected:?}, \
+             reported, next command, dead) = {seen:?} after {waited:?}; settlements {settled:?}; \
+             next command {next:?}; violations {:?}, FINs on active requests {:?}",
+            smp.protocol_violations, smp.fins_on_active_requests
+        )
+    })
+}
+
+/// A primary call dropped while it waits on the server mid-response took its
+/// parser or send state with it, though its result set or streamed parameter
+/// was open, so nothing left could read the rest of that response. Its session
+/// is settled at once, as a dropped command's is: the request is cancelled with
+/// ATTENTION and read to its acknowledgement without parsing, or a partly sent
+/// message is withdrawn. The next read reports the interruption, unless a new
+/// command comes first; the next command runs, and the connection stays alive.
+/// A call that returns keeps its result set and its session.
+#[tokio::test]
+async fn mock_mars_primary_call_dropped_mid_response_settles_its_session() {
+    // Each row's future is large; boxed one at a time, the rows never sit on the stack together.
+    let failures: Vec<String> = futures::future::join_all(
+        ContinuingCall::ALL
+            .iter()
+            .enumerate()
+            .map(|(row, &call)| Box::pin(continuing_call_dropped(call, row % 2 == 0))),
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A call on the session client a request hands out (`acquire_session_mut`),
+/// dropped mid-row, leaves that client marked interrupted, as the request's own
+/// calls do: the request's next read settles the session with ATTENTION and
+/// reports the interruption, and its next command runs.
+#[tokio::test]
+async fn mock_mars_request_session_call_dropped_mid_response_is_settled_by_the_request() {
+    use futures::FutureExt;
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT WIDE", wide_row_response());
+        reg.register("SELECT 9", int_rows_response("v", &[9]));
+        reg.register(ENV_PROBE, env_probe_response("master", "us_english"));
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut request = client.create_request().unwrap();
+    {
+        let session = request.acquire_session_mut(true, None, None).await.unwrap();
+        session
+            .execute("SELECT WIDE".to_string(), ())
+            .await
+            .unwrap();
+        assert!(session.next_row_cursor().await.unwrap());
+        assert!(
+            session.read_row_column(1).now_or_never().is_none(),
+            "column 1 lies past 4 MiB the receive window has not let through"
+        );
+    }
+    let next = tokio::time::timeout(Duration::from_secs(5), request.next_row_cursor()).await;
+    assert!(
+        matches!(&next, Ok(Err(Error::UsageError(message))) if message.contains("interrupted")),
+        "{next:?}"
+    );
+    client.wait_for_mars_idle(Some(5), None).await.unwrap();
+    assert_eq!(client.mars_unparsed_settlements().unwrap().attentions, 1);
+    request.execute("SELECT 9".to_string(), ()).await.unwrap();
+    assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 9);
+    request.close_query().await.unwrap();
+    assert!(!client.is_connection_dead());
+
+    drop(request);
+    client.close_connection().await.unwrap();
+    let smp = first_smp_details(&store).await;
+    assert!(smp.protocol_violations.is_empty(), "{smp:?}");
+    assert!(smp.fins_on_active_requests.is_empty(), "{smp:?}");
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 /// An operation dropped while it waits for the acknowledgement of its own
 /// ATTENTION may have read part of it, so no drain can tell where that
 /// acknowledgement ends: the connection is retired, not the session closed.

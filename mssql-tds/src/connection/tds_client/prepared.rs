@@ -38,9 +38,11 @@ impl TdsClient {
         orphaned: &mut Option<StatementId>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .execute_prepared_impl(statement, named_params, orphaned, options)
-            .await
+            .await;
+        call.complete(result)
     }
 
     pub(super) async fn execute_prepared_impl<'a>(
@@ -120,9 +122,11 @@ impl TdsClient {
     where
         I: IntoIterator<Item = TdsResult<(usize, Vec<RpcParameter>)>>,
     {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .execute_prepared_batch_inner(statement, rows, orphaned, options, false)
-            .await
+            .await;
+        call.complete(result)
     }
 
     /// Executes the same batched request as `execute_prepared_batch`, but leaves
@@ -138,9 +142,11 @@ impl TdsClient {
     where
         I: IntoIterator<Item = TdsResult<(usize, Vec<RpcParameter>)>>,
     {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .execute_prepared_batch_inner(statement, rows, orphaned, options, true)
-            .await
+            .await;
+        call.complete(result)
     }
 
     pub(super) async fn execute_prepared_batch_inner<'a, I>(
@@ -282,9 +288,11 @@ impl TdsClient {
         orphaned: &mut Option<StatementId>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StreamedParamStatus> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .begin_execute_prepared_impl(statement, named_params, orphaned, options)
-            .await
+            .await;
+        call.complete(result)
     }
 
     pub(super) async fn begin_execute_prepared_impl<'a>(
@@ -542,9 +550,9 @@ impl TdsClient {
         statement_id: StatementId,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        self.primary_call()
-            .unprepare_impl(statement_id, options)
-            .await
+        let mut call = self.primary_call();
+        let result = call.unprepare_impl(statement_id, options).await;
+        call.complete(result)
     }
 
     pub(super) async fn unprepare_impl<'a>(
@@ -975,9 +983,11 @@ impl TdsClient {
         named_params: Vec<RpcParameter>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementId> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .execute_sp_prepare_for_test_impl(sql, named_params, options)
-            .await
+            .await;
+        call.complete(result)
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -1018,9 +1028,11 @@ impl TdsClient {
         statement_id: StatementId,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .execute_sp_unprepare_for_test_impl(statement_id, options)
-            .await
+            .await;
+        call.complete(result)
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -1046,9 +1058,11 @@ impl TdsClient {
         orphan: &mut Option<StatementId>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<(StatementId, StatementResult)> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .execute_sp_prepexec_for_test_impl(sql, named_params, orphan, options)
-            .await
+            .await;
+        call.complete(result)
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -1086,14 +1100,16 @@ impl TdsClient {
         named_parameters: Option<Vec<RpcParameter>>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .execute_sp_execute_for_test_impl(
                 statement_id,
                 positional_parameters,
                 named_parameters,
                 options,
             )
-            .await
+            .await;
+        call.complete(result)
     }
 
     #[cfg(any(test, feature = "test-util"))]

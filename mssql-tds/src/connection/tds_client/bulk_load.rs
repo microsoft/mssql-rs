@@ -83,7 +83,8 @@ impl TdsClient {
     where
         R: BulkLoadRow,
     {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .try_execute_bulk_load_streaming_zerocopy_impl(
                 table_name,
                 column_metadata,
@@ -94,7 +95,8 @@ impl TdsClient {
                 rows,
                 resolved_mappings,
             )
-            .await
+            .await;
+        call.complete(result)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -46,9 +46,11 @@ impl TdsClient {
         named_params: Vec<RpcParameter>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StreamedParamStatus> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .begin_sp_executesql_impl(sql, named_params, options)
-            .await
+            .await;
+        call.complete(result)
     }
 
     pub(super) async fn begin_sp_executesql_impl<'a>(
@@ -139,9 +141,11 @@ impl TdsClient {
     where
         I: IntoIterator<Item = TdsResult<(usize, Vec<RpcParameter>)>>,
     {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .execute_sp_execute_batch_for_test_impl(statement_id, rows)
-            .await
+            .await;
+        call.complete(result)
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -367,7 +371,9 @@ impl TdsClient {
     /// [`write_streamed_null`](Self::write_streamed_null), or if `chunk` is longer
     /// than [`u32::MAX`] bytes (the PLP chunk-length field is 32-bit).
     pub async fn write_streamed_chunk(&mut self, chunk: &[u8]) -> TdsResult<()> {
-        self.primary_call().write_streamed_chunk_impl(chunk).await
+        let mut call = self.primary_read()?;
+        let result = call.write_streamed_chunk_impl(chunk).await;
+        call.complete(result)
     }
 
     pub(super) async fn write_streamed_chunk_impl(&mut self, chunk: &[u8]) -> TdsResult<()> {
@@ -625,7 +631,9 @@ impl TdsClient {
     /// Only if that handshake fails does the transport close, since the request
     /// is then neither complete nor retractable.
     pub async fn cancel_streamed_write(&mut self) {
-        self.primary_call().cancel_streamed_write_impl().await
+        let mut call = self.primary_call();
+        call.cancel_streamed_write_impl().await;
+        call.complete(())
     }
 
     pub(super) async fn cancel_streamed_write_impl(&mut self) {
@@ -940,6 +948,7 @@ impl TdsClient {
     /// value chunks have already been written for this parameter (a value that
     /// has begun streaming cannot become NULL).
     pub fn write_streamed_null(&mut self) -> TdsResult<()> {
+        self.report_interrupted_call()?;
         if self.streamed_table_without_open_cell() {
             return Err(UsageError(
                 "write_streamed_null requires an open table-valued parameter cell; call \
@@ -1057,9 +1066,9 @@ impl TdsClient {
     /// Returns a usage error if no streamed parameter is currently open or a
     /// streamed table is mid-row, or an I/O error if sending fails.
     pub async fn end_streamed_param(&mut self) -> TdsResult<StreamedParamStatus> {
-        self.primary_call()
-            .end_streamed_param_inner(None, None)
-            .await
+        let mut call = self.primary_read()?;
+        let result = call.end_streamed_param_inner(None, None).await;
+        call.complete(result)
     }
 
     /// Supplies a collected value at a deferred point in an open streamed RPC.
@@ -1070,9 +1079,9 @@ impl TdsClient {
         &mut self,
         value: RpcParameter,
     ) -> TdsResult<StreamedParamStatus> {
-        self.primary_call()
-            .end_streamed_param_inner(None, Some(value))
-            .await
+        let mut call = self.primary_read()?;
+        let result = call.end_streamed_param_inner(None, Some(value)).await;
+        call.complete(result)
     }
 
     /// Closes a parameter opened by [`begin_execute_prepared`](Self::begin_execute_prepared).
@@ -1086,9 +1095,11 @@ impl TdsClient {
         statement: &mut PreparedStatement,
         orphaned: &mut Option<StatementId>,
     ) -> TdsResult<StreamedParamStatus> {
-        self.primary_call()
+        let mut call = self.primary_read()?;
+        let result = call
             .end_streamed_param_inner(Some((statement, orphaned)), None)
-            .await
+            .await;
+        call.complete(result)
     }
 
     /// Closes a deferred value in a prepared streamed RPC and resumes the send.
@@ -1099,9 +1110,11 @@ impl TdsClient {
         orphaned: &mut Option<StatementId>,
         value: RpcParameter,
     ) -> TdsResult<StreamedParamStatus> {
-        self.primary_call()
+        let mut call = self.primary_read()?;
+        let result = call
             .end_streamed_param_inner(Some((statement, orphaned)), Some(value))
-            .await
+            .await;
+        call.complete(result)
     }
 
     pub(super) async fn end_streamed_param_inner(

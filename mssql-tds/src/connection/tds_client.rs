@@ -694,10 +694,14 @@ struct MarsClientState {
     reset_withdrawn: bool,
     /// A batch on this session began, ended, or enlisted a transaction itself.
     txn_envchange_applied: bool,
-    /// A `TdsRequest` operation started on this session and has not returned.
-    /// Still set once its future is dropped, when the parser and send state the
-    /// future held are gone.
+    /// An operation on this client started and has not returned: a `TdsRequest`
+    /// operation on its session client, or the outermost public call on a client
+    /// a caller drives itself (see [`PrimaryCall`]). Still set once its future is
+    /// dropped, when the parser and send state the future held are gone.
     operation_in_flight: bool,
+    /// A call on the primary was dropped mid-operation and its session settled
+    /// unread; the next call that continues a response reports it, once.
+    call_interrupted: bool,
     /// The connection-default environment fields the current batch changed.
     batch_env: EnvFields,
     /// When the request this session client serves was admitted, relative to the
@@ -734,6 +738,7 @@ impl MarsClientState {
             reset_withdrawn: false,
             txn_envchange_applied: false,
             operation_in_flight: false,
+            call_interrupted: false,
             batch_env: EnvFields::default(),
             request_interval: None,
             in_tm_request: false,
@@ -756,6 +761,7 @@ impl MarsClientState {
             reset_withdrawn: false,
             txn_envchange_applied: false,
             operation_in_flight: false,
+            call_interrupted: false,
             batch_env: EnvFields::default(),
             request_interval: None,
             in_tm_request: false,
@@ -776,6 +782,20 @@ impl MarsClientState {
             ..Self::new_child()
         };
     }
+}
+
+/// How [`TdsClient::release_mars_primary_session`] treats a session its command
+/// still uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrimaryRelease {
+    /// Keeps it while its result set or streamed write is open, or while the
+    /// command holds it.
+    IfClean,
+    /// A call dropped mid-operation: what it was reading or sending is settled
+    /// unread.
+    Interrupted,
+    /// The client is being dropped.
+    ClientDropped,
 }
 
 /// Keeps a MARS primary's session and admission across the end of a response
@@ -801,26 +821,49 @@ impl Drop for PrimarySessionHold {
 /// any exit, or by its future being dropped.
 ///
 /// Every public method that can admit the primary or read its response runs its
-/// body through one, as `self.primary_call().<method>_impl(..)`, so a response
-/// that ends on an error exit is given back where the call returns, as on its
-/// success path, rather than at the primary's next command (see
-/// [`TdsClient::release_mars_primary_session_if_clean`]). Without MARS, on a
-/// session client and between commands this is one branch; on a primary
+/// body through one, as `let mut call = self.primary_call();`, then
+/// `call.<method>_impl(..)` and `call.complete(result)` (`primary_read` for a
+/// call that continues a response), so a response that ends on an error exit is
+/// given back where the call returns, as on its success path, rather than at the
+/// primary's next command (see [`TdsClient::release_mars_primary_session_if_clean`]).
+///
+/// The outermost call on a MARS client marks the client's operation in flight
+/// until it completes. A call dropped first took its parser and send state with
+/// it, even with a result set open: the primary's session is then settled at
+/// once, as a dropped command's is, and the next read reports the interruption.
+/// On a session client the mark stays, for the request holding the client to
+/// settle at its next call. Without MARS it costs a few branches; on a primary
 /// mid-response, a few field checks and two relaxed loads. It takes no lock and
 /// adds no await.
-pub(in crate::connection) struct PrimaryCall<'a>(&'a mut TdsClient);
+pub(in crate::connection) struct PrimaryCall<'a> {
+    client: &'a mut TdsClient,
+    /// This call set the client's in-flight mark, so its drop or completion
+    /// clears it: the outermost call on a MARS client outside a request's own
+    /// operation.
+    tracked: bool,
+}
+
+impl PrimaryCall<'_> {
+    /// The call returned `result`, so it is no longer in flight.
+    pub(in crate::connection) fn complete<T>(self, result: T) -> T {
+        if self.tracked {
+            self.client.end_mars_operation();
+        }
+        result
+    }
+}
 
 impl std::ops::Deref for PrimaryCall<'_> {
     type Target = TdsClient;
 
     fn deref(&self) -> &TdsClient {
-        self.0
+        self.client
     }
 }
 
 impl std::ops::DerefMut for PrimaryCall<'_> {
     fn deref_mut(&mut self) -> &mut TdsClient {
-        self.0
+        self.client
     }
 }
 
@@ -828,8 +871,12 @@ impl Drop for PrimaryCall<'_> {
     fn drop(&mut self) {
         // While unwinding the client's state may be mid-change; the client's own
         // drop settles the session then.
-        if self.0.mars_primary_admitted() && !std::thread::panicking() {
-            self.0.release_mars_primary_session_if_clean();
+        if self.tracked && self.client.mars_operation_interrupted() {
+            if !std::thread::panicking() {
+                self.client.settle_interrupted_call();
+            }
+        } else if self.client.mars_primary_admitted() && !std::thread::panicking() {
+            self.client.release_mars_primary_session_if_clean();
         }
     }
 }
@@ -1194,7 +1241,7 @@ impl Drop for TdsClient {
         }
         // A command still running when its client goes away is settled like a
         // dropped request's.
-        self.release_mars_primary_session(true);
+        self.release_mars_primary_session(PrimaryRelease::ClientDropped);
         if let Some(state) = self.mars_state.as_mut()
             && let Some(mut guard) = state.primary_reset_guard.take()
             && state.reset_acked
@@ -2261,9 +2308,64 @@ impl TdsClient {
     }
 
     /// Starts a public call that gives the primary's session back when it
-    /// returns (see [`PrimaryCall`]).
+    /// returns (see [`PrimaryCall`]). A command, or a call that ends the response,
+    /// discards an earlier call's interruption.
     pub(in crate::connection) fn primary_call(&mut self) -> PrimaryCall<'_> {
-        PrimaryCall(self)
+        let tracked = self.mars_state.as_mut().is_some_and(|state| {
+            let outermost = !state.operation_in_flight;
+            if outermost {
+                state.operation_in_flight = true;
+                state.call_interrupted = false;
+            }
+            outermost
+        });
+        PrimaryCall {
+            client: self,
+            tracked,
+        }
+    }
+
+    /// [`Self::primary_call`] for a call that continues the current response,
+    /// which first reports an earlier call's interruption (see
+    /// [`Self::report_interrupted_call`]).
+    pub(in crate::connection) fn primary_read(&mut self) -> TdsResult<PrimaryCall<'_>> {
+        self.report_interrupted_call()?;
+        Ok(self.primary_call())
+    }
+
+    /// Fails, once, the first call that would continue a response after an
+    /// earlier call on this MARS primary was dropped mid-operation: whatever that
+    /// call was reading or sending was settled unread.
+    pub(in crate::connection) fn report_interrupted_call(&mut self) -> TdsResult<()> {
+        if self
+            .mars_state
+            .as_mut()
+            .is_some_and(|state| std::mem::take(&mut state.call_interrupted))
+        {
+            return Err(crate::error::Error::UsageError(
+                "An earlier call on this MARS connection was interrupted before it returned; \
+                 its results were discarded"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Settles what a call dropped mid-operation left behind: its parser and send
+    /// state went with its future. A primary's session is settled at once from
+    /// transport facts, as a dropped command's is, open result set or not, and
+    /// the next read reports the interruption. A session client keeps its mark
+    /// for the request holding it, which settles the session at its next call.
+    fn settle_interrupted_call(&mut self) {
+        let Some(state) = self.mars_state.as_mut() else {
+            return;
+        };
+        if state.is_child_session {
+            return;
+        }
+        state.operation_in_flight = false;
+        state.call_interrupted = true;
+        self.release_mars_primary_session(PrimaryRelease::Interrupted);
     }
 
     /// Whether this is a MARS primary between commands: its transport is a
@@ -2309,24 +2411,27 @@ impl TdsClient {
     /// An ATTENTION's acknowledgement and the DONE answering a withdrawn
     /// request's `IGNORE` each end their request (`MS-TDS 2.2.1.7`).
     pub(in crate::connection) fn release_mars_primary_session_if_clean(&mut self) {
-        self.release_mars_primary_session(false);
+        self.release_mars_primary_session(PrimaryRelease::IfClean);
     }
 
-    /// [`Self::release_mars_primary_session_if_clean`]; `dropping` is the client
-    /// being dropped, which releases a session whose batch is still open too.
+    /// [`Self::release_mars_primary_session_if_clean`], or, for a call dropped
+    /// mid-operation or the client being dropped, a release of a session whose
+    /// batch is still open or whose command holds it.
     ///
     /// A command whose future was dropped before its response ended, or while its
-    /// request was being sent, took its parser and send state with it. Its
-    /// session is settled from transport facts alone (see
-    /// `MarsConnection::settle_session`), its result state is cleared, and
-    /// inside a transaction the connection is retired: the unread response may
-    /// have changed the transaction.
-    fn release_mars_primary_session(&mut self, dropping: bool) {
-        if !self.mars_primary_admitted() || (!dropping && self.mars_primary_session_held()) {
+    /// request was being sent, took its parser and send state with it, as did a
+    /// read dropped while a result set was open. Its session is settled from
+    /// transport facts alone (see `MarsConnection::settle_session`), its result
+    /// state is cleared, and inside a transaction the connection is retired: the
+    /// unread response may have changed the transaction.
+    fn release_mars_primary_session(&mut self, how: PrimaryRelease) {
+        if !self.mars_primary_admitted()
+            || (how == PrimaryRelease::IfClean && self.mars_primary_session_held())
+        {
             return;
         }
         let open = self.has_open_batch() || self.has_active_streamed_write();
-        if open && !dropping {
+        if open && how == PrimaryRelease::IfClean {
             return;
         }
         let Some(mars) = self.mars.clone() else {
@@ -2340,7 +2445,7 @@ impl TdsClient {
             );
         if !finished {
             self.abort_mars_batch_env_if_dirty();
-            if !dropping {
+            if how != PrimaryRelease::ClientDropped {
                 self.normalize_after_attention();
             }
             if self.mars_request_in_transaction() {
@@ -3393,9 +3498,9 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<Duration> {
-        self.primary_call()
-            .check_and_reconnect(timeout_sec, cancel_handle)
-            .await
+        let mut call = self.primary_call();
+        let result = call.check_and_reconnect(timeout_sec, cancel_handle).await;
+        call.complete(result)
     }
 
     /// Charges whole elapsed seconds against a command-timeout budget.

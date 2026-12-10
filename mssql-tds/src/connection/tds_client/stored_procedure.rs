@@ -32,7 +32,8 @@ impl TdsClient {
         named_parameters: Option<Vec<RpcParameter>>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .execute_stored_procedure_inner(
                 stored_procedure_name,
                 positional_parameters,
@@ -40,7 +41,8 @@ impl TdsClient {
                 options.into(),
                 None,
             )
-            .await
+            .await;
+        call.complete(result)
     }
 
     /// Execute a stored procedure only on the specified physical connection.
@@ -55,7 +57,8 @@ impl TdsClient {
         options: impl Into<ExecuteOptions<'a>>,
         connection_id: uuid::Uuid,
     ) -> TdsResult<StatementResult> {
-        self.primary_call()
+        let mut call = self.primary_call();
+        let result = call
             .execute_stored_procedure_inner(
                 stored_procedure_name,
                 positional_parameters,
@@ -63,7 +66,8 @@ impl TdsClient {
                 options.into(),
                 Some(connection_id),
             )
-            .await
+            .await;
+        call.complete(result)
     }
 
     pub(super) async fn execute_stored_procedure_inner<'a>(
