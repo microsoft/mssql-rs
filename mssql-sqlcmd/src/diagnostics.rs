@@ -17290,7 +17290,9 @@ pub(crate) mod tests {
     }
 
     /// Off Windows, the directory searched is the client's realm's, which
-    /// only credentials with a valid ticket-granting ticket can bind to.
+    /// only credentials with a valid ticket-granting ticket can bind to. A
+    /// Windows logon session gives its principal's realm whatever its
+    /// ticket's state: Windows gets the tickets the bind needs.
     #[test]
     fn only_valid_credentials_give_the_realm_to_search() {
         let mut credentials = realm_credentials(None);
@@ -17300,6 +17302,15 @@ pub(crate) mod tests {
         credentials.state = kerberos::State::Valid;
         credentials.principal = Some("testuser".to_string());
         assert_eq!(credentials.bindable_realm(), None);
+
+        let mut logon = kerberos::Credentials::new(
+            kerberos::Store::LogonSession(None),
+            kerberos::State::Expired,
+        );
+        logon.principal = Some("alice@FABRIKAM.COM".to_string());
+        assert_eq!(logon.bindable_realm(), Some("FABRIKAM.COM"));
+        logon.principal = None;
+        assert_eq!(logon.bindable_realm(), None);
     }
 
     /// What the security context negotiated is reported: the package asked

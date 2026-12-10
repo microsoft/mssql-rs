@@ -268,9 +268,11 @@ impl Credentials {
     }
 
     /// The realm of credentials a Kerberos bind can use: a valid
-    /// ticket-granting ticket's principal's.
+    /// ticket-granting ticket's principal's; from a Windows logon session,
+    /// its principal's whatever the ticket's state, as Windows gets the
+    /// tickets a bind needs.
     pub(crate) fn bindable_realm(&self) -> Option<&str> {
-        if self.state != State::Valid {
+        if self.state != State::Valid && !matches!(self.store, Store::LogonSession(_)) {
             return None;
         }
         principal_realm(self.principal.as_deref()?)
