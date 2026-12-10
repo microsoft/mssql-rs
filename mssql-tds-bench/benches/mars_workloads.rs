@@ -4,12 +4,14 @@
 //! One request at a time, measured with MARS off on the client itself and with
 //! MARS on through a request, the path MARS adds: `tiny_cmd` is a `SELECT 1`
 //! round trip, `big_result` a 4 MiB read and `big_send` a 1 MiB batch. Each
-//! measurement is followed by a count of its allocations per iteration.
+//! measurement is followed by a count of its allocations per iteration and,
+//! when `native-perf` asks, a pass recording SQL Server's CPU.
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use mssql_tds::connection::tds_client::{TdsClient, TdsRequest};
 use mssql_tds::datatypes::row_writer::DiscardRowWriter;
 use mssql_tds_bench::alloc::{CountingAlloc, record_allocations};
+use mssql_tds_bench::server_cpu::record_server_cpu;
 use mssql_tds_bench::{criterion_config, mode, runtime, tagged_rows_query, try_connect};
 
 #[global_allocator]
@@ -91,11 +93,18 @@ fn workloads(c: &mut Criterion) {
             b.iter(|| assert_eq!(rt.block_on(target.run(&sql)), rows));
         });
         if measured {
+            let id = format!("mars_workloads/{name}");
             record_allocations(
-                &format!("mars_workloads/{name}"),
+                &id,
                 counted_iterations,
                 || (),
                 |_| assert_eq!(rt.block_on(target.run(&sql)), rows),
+            );
+            record_server_cpu(
+                &rt,
+                &id,
+                || (),
+                |()| assert_eq!(rt.block_on(target.run(&sql)), rows),
             );
         }
     }

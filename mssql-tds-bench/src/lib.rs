@@ -28,9 +28,11 @@
 
 use std::env;
 use std::time::Duration;
+use std::{collections::BTreeMap, fs, path::PathBuf};
 
 pub mod alloc;
 pub mod mode;
+pub mod server_cpu;
 
 use criterion::Criterion;
 use mssql_tds::{
@@ -243,6 +245,25 @@ pub fn tagged_rows_query(tag: char, rows: impl std::fmt::Display, bytes: usize) 
         "SELECT value, CAST(REPLICATE('{tag}', {bytes}) AS VARBINARY({bytes})) \
          FROM GENERATE_SERIES(1, {rows}) ORDER BY value"
     )
+}
+
+/// Records `value` for workload `id` in `<kind>-mars_<off|on>.json` under
+/// `CRITERION_HOME`, which `native-perf` sets to the pair's own directory and
+/// reads next to the workload's samples. Without it, nothing is recorded.
+pub fn record(kind: &str, id: &str, value: serde_json::Value) {
+    let Some(home) = env::var_os("CRITERION_HOME") else {
+        return;
+    };
+    let mode = if mode::mars_enabled() { "on" } else { "off" };
+    let path = PathBuf::from(home).join(format!("{kind}-mars_{mode}.json"));
+    let mut recorded: BTreeMap<String, serde_json::Value> = match fs::read(&path) {
+        Ok(existing) => serde_json::from_slice(&existing)
+            .unwrap_or_else(|e| panic!("{}: invalid record: {e}", path.display())),
+        Err(_) => BTreeMap::new(),
+    };
+    recorded.insert(id.to_owned(), value);
+    fs::write(&path, serde_json::to_vec_pretty(&recorded).expect("record"))
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
 /// Build a Criterion instance tuned for network-bound, end-to-end benchmarks.

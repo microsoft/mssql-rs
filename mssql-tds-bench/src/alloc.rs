@@ -7,13 +7,10 @@
 //! thread of the process, the driver's own tasks included.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::collections::BTreeMap;
+use std::env;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::{env, fs, path::PathBuf};
 
-use serde_json::{Value, json};
-
-use crate::mode;
+use serde_json::json;
 
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
@@ -98,26 +95,13 @@ pub fn record_allocations<T>(
         "{id}: {allocations:.1} allocations, {:.1} KiB allocated per iteration",
         bytes / 1024.0
     );
-    let Some(home) = env::var_os("CRITERION_HOME") else {
-        return;
-    };
-    let mode = if mode::mars_enabled() { "on" } else { "off" };
-    let path = PathBuf::from(home).join(format!("allocations-mars_{mode}.json"));
-    let mut recorded: BTreeMap<String, Value> = match fs::read(&path) {
-        Ok(existing) => serde_json::from_slice(&existing).expect("invalid allocation record"),
-        Err(_) => BTreeMap::new(),
-    };
-    recorded.insert(
-        id.to_owned(),
+    crate::record(
+        "allocations",
+        id,
         json!({
             "iterations": iterations,
             "allocations_per_iteration": allocations,
             "bytes_per_iteration": bytes,
         }),
     );
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(&recorded).expect("allocation record"),
-    )
-    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }

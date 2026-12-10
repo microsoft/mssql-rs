@@ -19,6 +19,7 @@ use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::datatypes::sql_string::SqlString;
 use mssql_tds::datatypes::sqltypes::SqlType;
 use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
+use mssql_tds_bench::server_cpu::record_server_cpu;
 use mssql_tds_bench::{bench_env, connect, criterion_config, drain, runtime, try_connect};
 
 fn prepared_execute(c: &mut Criterion) {
@@ -224,7 +225,9 @@ fn prepared_params(c: &mut Criterion) {
         });
 
         // Building the parameter list is the caller's cost, not the driver's.
+        let mut measured = false;
         group.bench_function(workload.name, |b| {
+            measured = true;
             b.iter_batched(
                 || params.clone(),
                 |params| {
@@ -236,6 +239,19 @@ fn prepared_params(c: &mut Criterion) {
                 BatchSize::SmallInput,
             );
         });
+        if measured {
+            record_server_cpu(
+                &rt,
+                &format!("prepared_params/{}", workload.name),
+                || params.clone(),
+                |params| {
+                    rt.block_on(async {
+                        execute_params(&mut client, &mut statement, params).await;
+                        drain(&mut client).await;
+                    });
+                },
+            );
+        }
     }
     group.finish();
 }

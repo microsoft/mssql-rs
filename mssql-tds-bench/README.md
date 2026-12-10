@@ -103,6 +103,16 @@ mismatched IDs or throughput units, a refused negotiation, and missing TCP SQL
 settings fail the run.
 Only implicit test discovery can skip an unconfigured database.
 
+In `full`, the `mars_workloads`, `prepared_params`, `packet_size_sensitivity`
+and `*/decode` workloads also record SQL Server's CPU: after Criterion measures
+one, a separate pass runs it for at least 2 seconds while a MARS-off monitor
+connection reads the counters the ODBC harness reads (`sys.dm_os_schedulers`
+and `sys.dm_os_sys_info`, which need `VIEW SERVER STATE`). Each pair then
+reports SQL Server's extra CPU per iteration with MARS on, as a percent of the
+MARS off time (`sql_server_share_percent`), and each workload the median of
+its pairs. A counter SQL Server does not report leaves its share unmeasured:
+Express and LocalDB report only the process's CPU.
+
 ## Environment contract
 
 Connection settings shared with `mssql-tds/benches/perf.rs`:

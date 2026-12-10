@@ -11,6 +11,7 @@
 use std::env;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use mssql_tds_bench::server_cpu::record_server_cpu;
 use mssql_tds_bench::{
     bench_env, connect, connect_with_packet_size, create_mixed_rows_table, criterion_config, drain,
     runtime, try_connect,
@@ -58,21 +59,28 @@ fn packet_size_sensitivity(c: &mut Criterion) {
         });
 
         let query = "SELECT payload FROM #packet_payload".to_string();
-        group.bench_with_input(
-            BenchmarkId::from_parameter(packet_size),
-            &query,
-            |b, query| {
-                b.iter(|| {
-                    rt.block_on(async {
-                        client
-                            .execute(query.clone(), ())
-                            .await
-                            .expect("execute failed");
-                        assert_eq!(drain(&mut client).await, 1);
-                    });
-                });
-            },
-        );
+        let read = |client: &mut mssql_tds::connection::tds_client::TdsClient| {
+            rt.block_on(async {
+                client
+                    .execute(query.clone(), ())
+                    .await
+                    .expect("execute failed");
+                assert_eq!(drain(client).await, 1);
+            });
+        };
+        let mut measured = false;
+        group.bench_function(BenchmarkId::from_parameter(packet_size), |b| {
+            measured = true;
+            b.iter(|| read(&mut client));
+        });
+        if measured {
+            record_server_cpu(
+                &rt,
+                &format!("packet_size_sensitivity/{packet_size}"),
+                || (),
+                |()| read(&mut client),
+            );
+        }
     }
     group.finish();
 }

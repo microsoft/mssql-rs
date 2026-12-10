@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::{Gate, MockEvidence, allocations, check_historical, mock_evidence};
+use super::{
+    Gate, MockEvidence, Run, allocations, check_historical, command, median, mock_evidence,
+    records, shares, valid_server_cpu,
+};
 use serde_json::json;
 use std::{fs, path::Path};
 
@@ -135,6 +138,110 @@ fn every_counted_workload_needs_valid_allocation_counts() {
 }
 
 const OFF: (bool, &[u16]) = (false, &[]);
+
+#[test]
+fn sql_server_share_is_per_iteration_over_the_off_wall_time() {
+    // Binary-exact values: 4 OFF iterations of 0.5 s with 0.25 s of scheduler
+    // CPU each, 5 ON iterations of 0.6 s with 0.3125 s each.
+    let off = json!({"iterations": 4, "wall_seconds": 2.0, "server_cpu_seconds": 1.0, "server_process_cpu_seconds": 3.0});
+    let on = json!({"iterations": 5, "wall_seconds": 3.0, "server_cpu_seconds": 1.5625, "server_process_cpu_seconds": 4.375});
+    assert_eq!(
+        shares(&off, &on).into_iter().collect::<Vec<_>>(),
+        [
+            ("server_cpu_seconds", 12.5),
+            ("server_process_cpu_seconds", 25.0)
+        ]
+    );
+    let mut scheduler_only = on.clone();
+    scheduler_only
+        .as_object_mut()
+        .unwrap()
+        .remove("server_process_cpu_seconds");
+    assert_eq!(
+        shares(&off, &scheduler_only)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [("server_cpu_seconds", 12.5)],
+        "a counter one leg did not measure has no share"
+    );
+    assert_eq!(median(vec![3.0, 1.0, 2.0]), Some(2.0));
+    assert_eq!(median(vec![4.0, 1.0, 3.0, 2.0]), Some(2.5));
+    assert_eq!(median(Vec::new()), None);
+}
+
+#[test]
+fn sql_server_cpu_records_are_optional_but_never_invalid() {
+    let cwd = std::env::current_dir().unwrap();
+    let dir = tempfile::tempdir_in(cwd).unwrap();
+    let path = dir.path();
+    let ids = ["prepared_params/int_1000", "prepared_params/nvarchar_1000"];
+    let read = || records(path, "server-cpu", "mars_on", &ids, valid_server_cpu);
+    assert!(read().unwrap().is_empty(), "no record file");
+
+    let cpu = json!({"iterations": 3, "wall_seconds": 2.5, "server_cpu_seconds": 0.0});
+    let write = |record: serde_json::Value| {
+        fs::write(
+            path.join("server-cpu-mars_on.json"),
+            json!({ids[1]: record, "mars_workloads/tiny_cmd": {}}).to_string(),
+        )
+        .unwrap()
+    };
+    write(cpu.clone());
+    let found = read().unwrap();
+    assert_eq!(found.keys().collect::<Vec<_>>(), [ids[1]]);
+    assert_eq!(found[ids[1]], cpu);
+
+    for (key, value) in [
+        ("iterations", json!(0)),
+        ("wall_seconds", json!(0.0)),
+        ("server_cpu_seconds", json!(-0.001)),
+        ("server_cpu_seconds", json!(null)),
+        ("server_process_cpu_seconds", json!(-1.0)),
+        ("server_process_cpu_seconds", json!("1.0")),
+    ] {
+        let mut invalid = cpu.clone();
+        invalid[key] = value.clone();
+        write(invalid);
+        let error = read().unwrap_err().to_string();
+        assert_eq!(
+            error, "mars_on/prepared_params/nvarchar_1000: invalid server-cpu record",
+            "{key} = {value}"
+        );
+    }
+    let mut no_counter = cpu.clone();
+    no_counter
+        .as_object_mut()
+        .unwrap()
+        .remove("server_cpu_seconds");
+    write(no_counter.clone());
+    assert!(read().is_err(), "a record needs at least one counter");
+    // Express and LocalDB report only their process's CPU.
+    no_counter["server_process_cpu_seconds"] = json!(1.5);
+    write(no_counter.clone());
+    assert_eq!(read().unwrap()[ids[1]], no_counter);
+}
+
+#[test]
+fn only_a_full_run_asks_for_sql_server_cpu() {
+    let requested = |run: Run| {
+        let cmd = command(Path::new("bench"), Path::new("home"), "on", &[], false, run);
+        cmd.get_envs()
+            .find(|(key, _)| *key == "BENCH_SERVER_CPU")
+            .and_then(|(_, value)| value?.to_str().map(str::to_owned))
+    };
+    let mock = Some("127.0.0.1:1433".parse().unwrap());
+    let full = Run {
+        smoke: false,
+        mock: None,
+    };
+    let smoke = Run {
+        smoke: true,
+        mock: None,
+    };
+    assert_eq!(requested(full).as_deref(), Some("1"));
+    assert_eq!(requested(smoke).as_deref(), Some("0"));
+    assert_eq!(requested(Run { smoke: true, mock }).as_deref(), Some("0"));
+}
 
 #[test]
 fn mock_overlap_evidence_comes_only_from_the_overlap_benchmarks() {

@@ -115,12 +115,21 @@ const MARS_WORKLOADS: Suite = (
 );
 /// Suites whose benchmarks also count their allocations per iteration.
 const COUNTED: [&str; 2] = [MARS_WORKLOADS.0, OVERLAP.0];
+/// SQL Server CPU counters `mssql_tds_bench::server_cpu` records: its
+/// schedulers' workers' and its whole process's.
+const SHARE_COUNTERS: [&str; 2] = ["server_cpu_seconds", "server_process_cpu_seconds"];
+
+/// Every suite the ON/OFF gate pairs, in the order `full` measures them.
+fn paired() -> Vec<Suite> {
+    [FIXED, &[PERF, MARS_WORKLOADS]].concat()
+}
 
 #[derive(Debug)]
 struct Sample {
     ns: f64,
     throughput: Value,
     allocations: Option<Value>,
+    server_cpu: Option<Value>,
 }
 
 fn read_json(path: &Path) -> Result<Value> {
@@ -168,6 +177,7 @@ fn read_samples(dir: &Path, label: &str, samples: &mut BTreeMap<String, Sample>)
                     ns,
                     throughput: metadata["throughput"].clone(),
                     allocations: None,
+                    server_cpu: None,
                 },
             )
             .is_some()
@@ -214,6 +224,79 @@ fn allocations(home: &Path, label: &str, ids: &[&str]) -> Result<BTreeMap<String
             Ok((id.to_owned(), counts.clone()))
         })
         .collect()
+}
+
+/// The records a benchmark left for any of `ids` in `<kind>-<label>.json`
+/// (see `mssql_tds_bench::record`). A workload without one is absent; an
+/// invalid one fails the run.
+fn records(
+    home: &Path,
+    kind: &str,
+    label: &str,
+    ids: &[&str],
+    valid: fn(&Value) -> bool,
+) -> Result<BTreeMap<String, Value>> {
+    let path = home.join(format!("{kind}-{label}.json"));
+    let recorded = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+    };
+    let mut found = BTreeMap::new();
+    for &id in ids {
+        match recorded.get(id) {
+            None => {}
+            Some(record) if valid(record) => {
+                found.insert(id.to_owned(), record.clone());
+            }
+            Some(_) => return Err(format!("{label}/{id}: invalid {kind} record").into()),
+        }
+    }
+    Ok(found)
+}
+
+/// A counted pass of `mssql_tds_bench::server_cpu`: `iterations` runs that took
+/// `wall_seconds` of their own time, and the CPU each counter SQL Server
+/// reports advanced meanwhile.
+fn valid_server_cpu(record: &Value) -> bool {
+    let seconds = |key: &str| record[key].as_f64().filter(|v| v.is_finite() && *v >= 0.0);
+    let counters: Vec<_> = SHARE_COUNTERS
+        .into_iter()
+        .filter(|&counter| record.get(counter).is_some())
+        .collect();
+    record["iterations"].as_u64().is_some_and(|n| n > 0)
+        && seconds("wall_seconds").is_some_and(|v| v > 0.0)
+        && !counters.is_empty()
+        && counters
+            .into_iter()
+            .all(|counter| seconds(counter).is_some())
+}
+
+/// SQL Server's extra CPU per iteration with MARS on, as a percent of the MARS
+/// off wall time per iteration, for each counter both legs measured: the ODBC
+/// comparator's `server_share`, per iteration of the counted passes.
+fn shares(off: &Value, on: &Value) -> BTreeMap<&'static str, f64> {
+    let per_iteration = |record: &Value, key: &str| {
+        Some(record.get(key)?.as_f64()? / record["iterations"].as_u64()? as f64)
+    };
+    SHARE_COUNTERS
+        .into_iter()
+        .filter_map(|counter| {
+            let extra = per_iteration(on, counter)? - per_iteration(off, counter)?;
+            Some((counter, extra / per_iteration(off, "wall_seconds")? * 100.0))
+        })
+        .collect()
+}
+
+/// The median, as the report shows a workload's SQL Server share.
+fn median(mut values: Vec<f64>) -> Option<f64> {
+    values.sort_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    match values.len() {
+        0 => None,
+        n if n % 2 == 1 => Some(values[middle]),
+        _ => Some((values[middle - 1] + values[middle]) / 2.0),
+    }
 }
 
 // The historical gate parses critcmp's displayed ratios. Check that *it* saw
@@ -313,22 +396,22 @@ struct Run {
     mock: Option<SocketAddr>,
 }
 
-fn measure(
-    exe: &Path,
-    home: &Path,
-    mode: &str,
-    ids: &[&str],
-    filtered: bool,
-    counted: bool,
-    run: Run,
-) -> Result<BTreeMap<String, Sample>> {
-    let label = format!("mars_{mode}");
+/// One benchmark process measuring `ids` in `mode`.
+fn command(exe: &Path, home: &Path, mode: &str, ids: &[&str], filtered: bool, run: Run) -> Command {
     let mut cmd = Command::new(exe);
     cmd.env("CRITERION_HOME", home)
         .env("BENCH_MARS", mode)
         .env("BENCH_REQUIRE_SERVER", "1")
+        // Only a full run records SQL Server's CPU. Set both ways, so neither an
+        // inherited value nor `.env` turns the pass on in smoke.
+        .env("BENCH_SERVER_CPU", if run.smoke { "0" } else { "1" })
         .env_remove("BENCH_NATIVE_FIXTURE")
-        .args(["--bench", "--save-baseline", &label, "--noplot"]);
+        .args([
+            "--bench",
+            "--save-baseline",
+            &format!("mars_{mode}"),
+            "--noplot",
+        ]);
     if let Some(address) = run.mock {
         cmd.env("BENCH_NATIVE_FIXTURE", "mock-smoke")
             .env("DB_HOST", address.ip().to_string())
@@ -351,6 +434,20 @@ fn measure(
             "10",
         ]);
     }
+    cmd
+}
+
+fn measure(
+    exe: &Path,
+    home: &Path,
+    mode: &str,
+    ids: &[&str],
+    filtered: bool,
+    counted: bool,
+    run: Run,
+) -> Result<BTreeMap<String, Sample>> {
+    let label = format!("mars_{mode}");
+    let mut cmd = command(exe, home, mode, ids, filtered, run);
     println!(">>> {}: {label} {ids:?}", home.display());
     if !cmd.status()?.success() {
         return Err(format!("{label}: benchmark process failed").into());
@@ -360,6 +457,9 @@ fn measure(
         for (id, counts) in allocations(home, &label, ids)? {
             found.get_mut(&id).expect("sampled").allocations = Some(counts);
         }
+    }
+    for (id, cpu) in records(home, "server-cpu", &label, ids, valid_server_cpu)? {
+        found.get_mut(&id).expect("sampled").server_cpu = Some(cpu);
     }
     Ok(found)
 }
@@ -397,6 +497,11 @@ fn pair(
         if let (Some(off_counts), Some(on_counts)) = (&off[id].allocations, &on[id].allocations) {
             result["mars_off_allocations"] = off_counts.clone();
             result["mars_on_allocations"] = on_counts.clone();
+        }
+        if let (Some(off_cpu), Some(on_cpu)) = (&off[id].server_cpu, &on[id].server_cpu) {
+            result["mars_off_server_cpu"] = off_cpu.clone();
+            result["mars_on_server_cpu"] = on_cpu.clone();
+            result["sql_server_share_percent"] = json!(shares(off_cpu, on_cpu));
         }
         results.insert(id.into(), result);
     }
@@ -467,7 +572,7 @@ fn run_modes(
             ("connection", &["connect_close"]),
         ],
         ("smoke", false) => SMOKE.to_vec(),
-        ("full", false) => [FIXED, &[PERF, MARS_WORKLOADS]].concat(),
+        ("full", false) => paired(),
         _ => {
             return Err(
                 "expected smoke or full (mock-smoke requires the mock-smoke feature)".into(),
@@ -601,7 +706,24 @@ fn run_modes(
                 screening["on_over_off"].as_f64().unwrap(),
                 repeated.len()
             );
-            report["workloads"][id] = json!({"screening": screening, "confirmations": repeated, "hits": hits, "verdict": verdict});
+            let share_medians: BTreeMap<_, _> = SHARE_COUNTERS
+                .into_iter()
+                .filter_map(|counter| {
+                    let pair_shares = std::iter::once(&screening)
+                        .chain(repeated.iter().copied())
+                        .filter_map(|p| p["sql_server_share_percent"][counter].as_f64())
+                        .collect();
+                    Some((counter, median(pair_shares)?))
+                })
+                .collect();
+            if !share_medians.is_empty() {
+                println!("{id}: SQL Server share {share_medians:?}");
+            }
+            let mut workload = json!({"screening": screening, "confirmations": repeated, "hits": hits, "verdict": verdict});
+            if !share_medians.is_empty() {
+                workload["sql_server_share_percent"] = json!(share_medians);
+            }
+            report["workloads"][id] = workload;
         }
         write(&report)?;
     }
