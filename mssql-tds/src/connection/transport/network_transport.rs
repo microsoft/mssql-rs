@@ -1443,6 +1443,10 @@ async fn send_attention_packet(sender: AttentionSender, deadline: Instant) -> Td
             Ok(())
         }
         AttentionSender::Smp(session) => {
+            // Defensive: the one caller, `send_attention_and_complete_read`, ends
+            // this send with `timeout_at` on the same deadline, and an ATTENTION
+            // that times out retires the connection, which aborts a frame wedged
+            // mid-write as the stall watchdog would.
             session
                 .send_data_with_hook(&packet, Some(deadline), None, true, true, || {
                     session.set_attention_outstanding(true);
