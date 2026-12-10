@@ -69,6 +69,8 @@ impl Category {
 #[derive(Debug, Default)]
 pub struct Redactor {
     reveal: bool,
+    /// Whether a database or user name was given, labelled or not.
+    names_shown: bool,
     /// (category, case-folded value) to label.
     labels: HashMap<(Category, String), String>,
     counts: HashMap<Category, usize>,
@@ -89,6 +91,12 @@ impl Redactor {
         self.reveal
     }
 
+    /// Whether the run has a database or user name that is shown as a label,
+    /// or as it is with local detail.
+    pub fn has_names(&self) -> bool {
+        self.names_shown
+    }
+
     /// The value as it may be shown: an endpoint identifier as it is; a
     /// database or user name as its label, or as it is with local detail. An
     /// empty value is returned as is.
@@ -96,7 +104,13 @@ impl Redactor {
         let Some(prefix) = category.label() else {
             return value.to_string();
         };
-        if self.reveal || value.is_empty() {
+        if value.is_empty() {
+            return String::new();
+        }
+        if matches!(category, Category::Database | Category::User) {
+            self.names_shown = true;
+        }
+        if self.reveal {
             return value.to_string();
         }
         let key = (category, fold(value));
