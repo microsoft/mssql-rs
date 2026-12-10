@@ -5458,6 +5458,18 @@
       "message": "the path of the LocalDB instance's folder in the user profile is too long; use a shorter instance name",
       "translation": "the path of the LocalDB instance's folder in the user profile is too long; use a shorter instance name",
       "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_reason.validity_too_long",
+      "message": "the server's certificate is valid for longer than this computer accepts",
+      "translation": "the server's certificate is valid for longer than this computer accepts",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.tls_failure.validity_too_long",
+      "message": "certificate valid for longer than allowed",
+      "translation": "certificate valid for longer than allowed",
+      "placeholders": []
     }
   ]
 }

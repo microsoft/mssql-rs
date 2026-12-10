@@ -7753,9 +7753,11 @@ fn error_records(error: &Error, plain: &LocalizedText, check: CheckId) -> Vec<Er
             // `plain` holds the words: the operating system's own, or a
             // sentence for the client library's own I/O text. The code is the
             // LocalDB status's name when the text carries a status `plain`
-            // maps, else the connect result of the error (`failed` for the
-            // library's own texts, which carry no operating-system code); the
-            // operating system's code, when there is one, is in `os_error`.
+            // maps, else the connect result of the error's kind and
+            // operating-system code (`failed` for the LocalDB texts, whose
+            // kinds name no connect result and which carry no
+            // operating-system code); the operating system's code, when there
+            // is one, is in `os_error`.
             let library_text = io.to_string();
             let code = plain::localdb_status_name(&library_text)
                 .unwrap_or_else(|| TcpResult::from_io(io).name());
@@ -8285,7 +8287,8 @@ fn is_tls_error(error: &Error) -> bool {
 
 /// The kind of TLS failure: `expired`, `trustChain`, `hostnameMismatch`,
 /// `protocol`, `cipher`, or `reset` for a handshake the peer ended. Typed
-/// errors first, then the error text (Schannel and OpenSSL wording).
+/// errors first, then the error text (Schannel, OpenSSL and Security.framework
+/// wording).
 fn tls_category(error: &Error) -> Option<&'static str> {
     match error {
         Error::CertificateExpired => return Some("expired"),
@@ -8301,9 +8304,12 @@ fn tls_category(error: &Error) -> Option<&'static str> {
 /// The kind of TLS failure the text of an error names (see [`tls_category`]).
 fn tls_category_of_text(text: &str) -> Option<&'static str> {
     // macOS: Security.framework's own message for the status, or its code.
-    if let Some(category) = plain::apple_status_category(text) {
-        return Some(category);
-    }
+    plain::apple_status_category(text).or_else(|| tls_category_by_needles(text))
+}
+
+/// The kind of TLS failure the text names by Schannel's and OpenSSL's wording
+/// (and Security.framework's validity names).
+fn tls_category_by_needles(text: &str) -> Option<&'static str> {
     let text = text.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| text.contains(n));
     if has(&[
@@ -8721,6 +8727,16 @@ pub(crate) mod tests {
             ),
             ("error code -9807", "trustChain", "errSSLXCertChainInvalid"),
             ("error code -9815", "expired", "errSSLCertNotYetValid"),
+            (
+                "TLS handshake failed for '127.0.0.1': The validity period in the certificate exceeds the maximum allowed.",
+                "trustChain",
+                "errSecCertificateValidityPeriodTooLong",
+            ),
+            (
+                "error code -67901",
+                "trustChain",
+                "errSecCertificateValidityPeriodTooLong",
+            ),
         ] {
             let error = Error::TlsHandshakeError {
                 source: message.into(),
@@ -19690,10 +19706,33 @@ pub(crate) mod tests {
                 Error::NoServerCertificate,
                 "TLS failure: no server certificate presented",
             ),
+            // macOS (CI text): the mock certificate's validity period is
+            // longer than Apple's trust policy allows.
+            (
+                Error::TlsHandshakeError {
+                    source: "The validity period in the certificate exceeds the maximum allowed."
+                        .into(),
+                    expected_host: "127.0.0.1".to_string(),
+                },
+                "TLS failure: certificate valid for longer than allowed",
+            ),
         ] {
             let (row, text) = row_of(error);
             assert!(row.contains(phrase), "{row}");
             assert!(!text.contains("untrusted certificate chain"), "{text}");
+            if phrase.contains("longer than allowed") {
+                assert!(
+                    text.contains(
+                        "The TLS handshake failed: the server's certificate is valid for longer \
+                         than this computer accepts (errSecCertificateValidityPeriodTooLong)."
+                    ),
+                    "{text}"
+                );
+                assert!(
+                    plain::leaks(&text).is_empty() && !text.contains("-67901"),
+                    "{text}"
+                );
+            }
         }
         let (row, _) = row_of(Error::TlsHandshakeError {
             source: "InitializeSecurityContextW failed: SEC_E_UNTRUSTED_ROOT (status=0x80090325)"
@@ -21159,8 +21198,16 @@ pub(crate) mod tests {
         // The library's text for the failed handshake is in the TLS phase's
         // details, which the debug output of the check shows: a platform
         // whose wording is not classified shows it here.
+        // The mock server's test certificate is turned down for the untrusted
+        // chain, except on macOS, whose trust policy first rejects its validity
+        // period (longer than the 398 days Apple allows).
+        let phrase = if cfg!(target_os = "macos") {
+            "; TLS failure: certificate valid for longer than allowed"
+        } else {
+            "; TLS failure: "
+        };
         assert!(
-            row.contains("TLS ") && row.contains("FAILED") && row.contains("; TLS failure: "),
+            row.contains("TLS ") && row.contains("FAILED") && row.contains(phrase),
             "{row}\n{attempt:#?}"
         );
         assert!(!row.contains("diagnose's own check"), "{row}");

@@ -218,7 +218,10 @@ symbolic status, when the library gives one, in parentheses); the Connection
 attempt row says "TLS failure: untrusted certificate chain" (for a pinned
 certificate that differs from the server's, "TLS failure: certificate differs
 from the certificate file", and for no certificate, "TLS failure: no server
-certificate presented", though their JSON `tlsFailure` is also `trustChain`); a
+certificate presented", though their JSON `tlsFailure` is also `trustChain`; and, on macOS,
+for a certificate valid for longer than its trust policy allows, "TLS failure:
+certificate valid for longer than allowed" with `trustChain` too and the
+status's name `errSecCertificateValidityPeriodTooLong` as the record's `code`); a
 server certificate file that could not be read reads "the server certificate
 file that was given could not be read: <the operating system's reason>"; the operating
 system's own message is shown without Rust's `IO error:` and `(os error N)`

@@ -254,94 +254,119 @@ struct AppleStatus {
     name: &'static str,
     /// The `tlsFailure` category the status belongs to.
     category: &'static str,
+    /// The reason the reports give for it.
+    reason: TlsReason,
     /// The message, lower case.
     message: &'static str,
 }
 
-const APPLE_TLS_STATUSES: [AppleStatus; 11] = [
+const APPLE_TLS_STATUSES: [AppleStatus; 12] = [
     AppleStatus {
         code: -9807,
         name: "errSSLXCertChainInvalid",
         category: "trustChain",
+        reason: TlsReason::UntrustedChain,
         message: "invalid certificate chain",
     },
     AppleStatus {
         code: -9812,
         name: "errSSLUnknownRootCert",
         category: "trustChain",
+        reason: TlsReason::UntrustedChain,
         message: "valid cert chain, untrusted root",
     },
     AppleStatus {
         code: -9813,
         name: "errSSLNoRootCert",
         category: "trustChain",
+        reason: TlsReason::UntrustedChain,
         message: "cert chain not verified by root",
     },
     AppleStatus {
         code: -67843,
         name: "errSecNotTrusted",
         category: "trustChain",
+        reason: TlsReason::UntrustedChain,
         message: "the certificate was not trusted",
     },
     AppleStatus {
         code: -67826,
         name: "errSecInvalidCertAuthority",
         category: "trustChain",
+        reason: TlsReason::UntrustedChain,
         message: "the certificate authority was not valid",
+    },
+    // The client's trust policy turns down a certificate valid for longer
+    // than it allows (398 days on macOS); the chain itself is not judged.
+    // The JSON category stays `trustChain`: the certificate is not
+    // acceptable to the client's trust evaluation.
+    AppleStatus {
+        code: -67901,
+        name: "errSecCertificateValidityPeriodTooLong",
+        category: "trustChain",
+        reason: TlsReason::ValidityTooLong,
+        message: "the validity period in the certificate exceeds the maximum allowed",
     },
     AppleStatus {
         code: -9814,
         name: "errSSLCertExpired",
         category: "expired",
+        reason: TlsReason::OutsideValidity,
         message: "chain had an expired cert",
     },
     AppleStatus {
         code: -67818,
         name: "errSecCertificateExpired",
         category: "expired",
+        reason: TlsReason::OutsideValidity,
         message: "an expired certificate was detected",
     },
     AppleStatus {
         code: -9815,
         name: "errSSLCertNotYetValid",
         category: "expired",
+        reason: TlsReason::OutsideValidity,
         message: "chain had a cert not yet valid",
     },
     AppleStatus {
         code: -67819,
         name: "errSecCertificateNotValidYet",
         category: "expired",
+        reason: TlsReason::OutsideValidity,
         message: "the certificate is not yet valid",
     },
     AppleStatus {
         code: -9843,
         name: "errSSLHostNameMismatch",
         category: "hostnameMismatch",
+        reason: TlsReason::NameMismatch,
         message: "peer host name mismatch",
     },
     AppleStatus {
         code: -67602,
         name: "errSecHostNameMismatch",
         category: "hostnameMismatch",
+        reason: TlsReason::NameMismatch,
         message: "a host name mismatch has occurred",
     },
 ];
 
 /// The status in [`APPLE_TLS_STATUSES`] a text carries, by its message or by
-/// `error code <N>`.
+/// the `error code <N>` the library writes when Apple has no message. The
+/// number is read once, from the last marker, and compared as an integer.
 fn apple_status(text: &str) -> Option<&'static AppleStatus> {
     let text = text.to_ascii_lowercase();
-    APPLE_TLS_STATUSES.iter().find(|status| {
-        text.contains(status.message) || {
-            let code = format!("error code {}", status.code);
-            text.match_indices(&code).any(|(at, _)| {
-                !text[at + code.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_digit())
-            })
-        }
-    })
+    let code = text.rfind("error code ").and_then(|at| {
+        let rest = &text[at + "error code ".len()..];
+        let end = rest
+            .char_indices()
+            .find(|&(i, c)| !(c.is_ascii_digit() || (i == 0 && c == '-')))
+            .map_or(rest.len(), |(i, _)| i);
+        rest[..end].parse::<i32>().ok()
+    });
+    APPLE_TLS_STATUSES
+        .iter()
+        .find(|status| text.contains(status.message) || code == Some(status.code))
 }
 
 /// The `tlsFailure` category a macOS TLS status in the text belongs to.
@@ -366,12 +391,15 @@ pub(super) enum TlsReason {
     NoCertificate,
     CertificateFileNotFound,
     CertificateFileInvalid,
+    /// Read from the library's text (macOS): the certificate is valid for
+    /// longer than the client's trust policy allows.
+    ValidityTooLong,
 }
 
 impl TlsReason {
     /// Every reason, for tests.
     #[cfg(test)]
-    pub(super) const ALL: [Self; 11] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::CertificateExpired,
         Self::OutsideValidity,
         Self::UntrustedChain,
@@ -383,6 +411,7 @@ impl TlsReason {
         Self::NoCertificate,
         Self::CertificateFileNotFound,
         Self::CertificateFileInvalid,
+        Self::ValidityTooLong,
     ];
 
     /// The reason a TLS failure shows: the typed error first, then the
@@ -406,7 +435,12 @@ impl TlsReason {
     /// The reason read from the library's text, for a failure only its text
     /// is known of (a handshake phase the client recorded).
     fn of_text(text: &str) -> Option<Self> {
-        match super::tls_category_of_text(text)? {
+        // macOS: Security.framework's status first, which can be a reason
+        // of its own within a category.
+        if let Some(status) = apple_status(text) {
+            return Some(status.reason);
+        }
+        match super::tls_category_by_needles(text)? {
             "expired" => Some(Self::OutsideValidity),
             "trustChain" => Some(Self::UntrustedChain),
             "hostnameMismatch" => Some(Self::NameMismatch),
@@ -464,6 +498,10 @@ impl TlsReason {
                 "diagnose.tls_reason.certificate_file_invalid",
                 "the server certificate file that was given is not a valid certificate",
             ),
+            Self::ValidityTooLong => (
+                "diagnose.tls_reason.validity_too_long",
+                "the server's certificate is valid for longer than this computer accepts",
+            ),
         };
         LocalizedText::new(id, english, vec![])
     }
@@ -482,6 +520,10 @@ pub(super) fn tls_row_phrase(category: &str, row_reason: Option<&str>) -> Option
         (Some(NO_CERTIFICATE), _) => (
             "diagnose.tls_failure.no_certificate",
             "no server certificate presented",
+        ),
+        (Some(VALIDITY_TOO_LONG), _) => (
+            "diagnose.tls_failure.validity_too_long",
+            "certificate valid for longer than allowed",
         ),
         (_, "expired") => (
             "diagnose.tls_failure.outside_validity",
@@ -513,14 +555,18 @@ pub(super) fn tls_row_phrase(category: &str, row_reason: Option<&str>) -> Option
 /// category (`trustChain`) does not tell apart from an untrusted chain.
 const PINNED_CERTIFICATE_DIFFERS: &str = "pinnedCertificateDiffers";
 const NO_CERTIFICATE: &str = "noCertificate";
+const VALIDITY_TOO_LONG: &str = "certificateValidityTooLong";
 
-/// The typed reason for the row's phrase, kept in a check field the JSON
-/// leaves out, when `error` is one the category `trustChain` also covers.
+/// The reason for the row's phrase, kept in a check field the JSON leaves
+/// out, when `error` is one the category `trustChain` also covers: a typed
+/// error, or the macOS status for a certificate valid for too long.
 pub(super) fn tls_row_reason(error: &Error) -> Option<&'static str> {
     match error {
         Error::CertificateMismatch => Some(PINNED_CERTIFICATE_DIFFERS),
         Error::NoServerCertificate => Some(NO_CERTIFICATE),
-        _ => None,
+        _ => {
+            (TlsReason::of(error) == Some(TlsReason::ValidityTooLong)).then_some(VALIDITY_TOO_LONG)
+        }
     }
 }
 
@@ -1052,6 +1098,25 @@ mod tests {
             Some("SEC_E_UNTRUSTED_ROOT")
         );
         assert_eq!(symbolic_status("error code -98120"), None);
+        // The certificate macOS turns down for its validity period (CI text).
+        assert_eq!(
+            symbolic_status(
+                "TLS handshake failed for '127.0.0.1': The validity period in the certificate \
+                 exceeds the maximum allowed."
+            )
+            .as_deref(),
+            Some("errSecCertificateValidityPeriodTooLong")
+        );
+        assert_eq!(
+            symbolic_status("error code -67901").as_deref(),
+            Some("errSecCertificateValidityPeriodTooLong")
+        );
+        // The number is read from the last marker, whole.
+        assert_eq!(
+            symbolic_status("host 'error code -9807': error code -9806"),
+            None
+        );
+        assert_eq!(symbolic_status("error code -98071"), None);
         assert_eq!(
             apple_status_category("chain had an expired cert"),
             Some("expired")
@@ -1097,6 +1162,15 @@ mod tests {
             ),
             (tls_error("SEC_E_CERT_EXPIRED"), TlsReason::OutsideValidity),
             (tls_error("SEC_E_UNTRUSTED_ROOT"), TlsReason::UntrustedChain),
+            // macOS rejects a certificate valid for longer than it allows.
+            (
+                tls_error(
+                    "TLS handshake failed for '127.0.0.1': The validity period in the \
+                     certificate exceeds the maximum allowed.",
+                ),
+                TlsReason::ValidityTooLong,
+            ),
+            (tls_error("error code -67901"), TlsReason::ValidityTooLong),
             (tls_error("SEC_E_WRONG_PRINCIPAL"), TlsReason::NameMismatch),
             (tls_error("unsupported protocol"), TlsReason::Protocol),
             (tls_error("SEC_E_ALGORITHM_MISMATCH"), TlsReason::Cipher),
