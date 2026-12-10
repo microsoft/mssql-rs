@@ -28,6 +28,7 @@ path = "junit.xml"
 # PKCS12 identities in parallel, so they must run one at a time.
 [test-groups]
 tls-tests = { max-threads = 1 }
+sqlclient-reference = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = "test(mock_server_tls_tests::)"
@@ -38,10 +39,12 @@ filter = "test(mock_server_tls_tests::)"
 test-group = "tls-tests"
 
 # Restores and builds a .NET client before running it. Default overrides apply
-# to every profile; binary() predicates fail in workspaces without the mock.
+# to every profile; binary() predicates fail in workspaces without the mock. The
+# runs share one build of the client, so they take turns.
 [[profile.default.overrides]]
-filter = "test(=sqlclient_reads_plain_typed_error_and_mars_responses)"
+filter = "test(/^sqlclient_reads_/)"
 slow-timeout = { period = "60s", terminate-after = 10 }
+test-group = "sqlclient-reference"
 
 # Compile fixtures rebuild dependencies on cold runners.
 [[profile.ci.overrides]]

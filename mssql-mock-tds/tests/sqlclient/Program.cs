@@ -8,11 +8,13 @@ using System.Globalization;
 using System.Text;
 using Microsoft.Data.SqlClient;
 
-if (args.Length != 1 || !int.TryParse(args[0], out var port))
+if (args.Length is < 1 or > 2 || !int.TryParse(args[0], out var port)
+    || (args.Length == 2 && args[1] != "tls"))
 {
-    Console.Error.WriteLine("usage: SqlClientReference <mock-port>");
+    Console.Error.WriteLine("usage: SqlClientReference <mock-port> [tls]");
     return 2;
 }
+var tls = args.Length == 2;
 
 // Managed networking is SqlClient's own TDS/SMP implementation and its only one
 // on Linux and macOS; selecting it on Windows keeps the check the same everywhere.
@@ -24,7 +26,7 @@ using var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encodi
     AutoFlush = true,
 };
 
-using (var connection = Open(port, mars: false))
+using (var connection = Open(port, tls, mars: false))
 {
     output.WriteLine($"plain: {Read(connection, "SELECT A")}");
     output.WriteLine($"types: {Read(connection, "SELECT TYPES")}");
@@ -39,7 +41,7 @@ using (var connection = Open(port, mars: false))
     output.WriteLine($"after error: {Read(connection, "SELECT B")}");
 }
 
-using (var connection = Open(port, mars: true))
+using (var connection = Open(port, tls, mars: true))
 {
     var reads = new List<string>();
     // Two open readers on one connection require MARS.
@@ -66,7 +68,7 @@ using (var connection = Open(port, mars: true))
 
 return 0;
 
-static SqlConnection Open(int port, bool mars)
+static SqlConnection Open(int port, bool tls, bool mars)
 {
     var connection = new SqlConnection(new SqlConnectionStringBuilder
     {
@@ -74,7 +76,10 @@ static SqlConnection Open(int port, bool mars)
         UserID = "reference",
         Password = "reference",
         // The plaintext mock answers ENCRYPT_NOT_SUP, which Optional accepts.
-        Encrypt = SqlConnectionEncryptOption.Optional,
+        // Mandatory fails rather than fall back, so the tls run is encrypted
+        // end to end; the mock's certificate is self-signed.
+        Encrypt = tls ? SqlConnectionEncryptOption.Mandatory : SqlConnectionEncryptOption.Optional,
+        TrustServerCertificate = tls,
         Pooling = false,
         MultipleActiveResultSets = mars,
         ConnectTimeout = 15,

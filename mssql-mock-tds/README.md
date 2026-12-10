@@ -322,10 +322,12 @@ No live SQL Server is needed for the mock-server tests.
 
 `tests/sqlclient_reference.rs` also runs an independent client,
 [Microsoft.Data.SqlClient](https://www.nuget.org/packages/Microsoft.Data.SqlClient),
-through plain, typed, error, and MARS scenarios. It forces SqlClient's managed
-networking, so every OS runs the same client code. The test needs the
+through plain, typed, error, and MARS scenarios, once unencrypted and once over
+TLS. It forces SqlClient's managed networking, so every OS runs the same client
+code. The tests need the
 [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) and NuGet
-access, so it is ignored by default; CI runs it on Linux x64 pull requests:
+access, and the TLS run also needs the test certificates, so they are ignored
+by default; CI runs them on Linux x64 pull requests:
 
 ```sh
 cargo nextest run --frozen -p mssql-mock-tds --test sqlclient_reference --run-ignored only

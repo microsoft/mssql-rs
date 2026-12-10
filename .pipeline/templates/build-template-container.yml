@@ -534,8 +534,9 @@ steps:
     publishRunAttachments: true
 
 # Microsoft.Data.SqlClient, an independent TDS and MC-SMP client, reads plain,
-# typed, error and MARS responses from mssql-mock-tds over loopback, so this
-# needs neither SQL Server nor the test network. The script installs .NET.
+# typed, error and MARS responses from mssql-mock-tds over loopback, unencrypted
+# and over TLS, so this needs neither SQL Server nor the test network. The script
+# installs .NET and generates the mock's test certificate.
 - script: |
     BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
 

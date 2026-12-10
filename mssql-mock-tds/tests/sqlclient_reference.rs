@@ -2,9 +2,11 @@
 // Licensed under the MIT License.
 
 //! Microsoft.Data.SqlClient, an independent TDS and MC-SMP implementation, reads
-//! the mock's plain, typed, error and MARS responses through `tests/sqlclient`.
-//! The client forces SqlClient's managed networking, so every OS runs the same
-//! client code. Needs the .NET 10 SDK and NuGet access:
+//! the mock's plain, typed, error and MARS responses through `tests/sqlclient`,
+//! unencrypted and over TLS. The client forces SqlClient's managed networking, so
+//! every OS runs the same client code. Needs the .NET 10 SDK and NuGet access,
+//! and the TLS run the mock's test certificates
+//! (`scripts/generate_mock_tds_server_certs.sh`, or `.ps1` on Windows):
 //! `cargo nextest run -p mssql-mock-tds --test sqlclient_reference --run-ignored only`.
 
 use std::process::Output;
@@ -79,8 +81,9 @@ fn types() -> QueryResponse {
     )
 }
 
-async fn dotnet(args: &[&str], limit: Duration) -> Output {
-    let output = tokio::time::timeout(
+/// Runs `dotnet` with `args`, failing the test only if it cannot start or times out.
+async fn dotnet_output(args: &[&str], limit: Duration) -> Output {
+    tokio::time::timeout(
         limit,
         Command::new("dotnet")
             .args(args)
@@ -91,7 +94,11 @@ async fn dotnet(args: &[&str], limit: Duration) -> Output {
     )
     .await
     .unwrap_or_else(|_| panic!("dotnet {args:?} timed out"))
-    .expect("failed to start dotnet; install the .NET 10 SDK");
+    .expect("failed to start dotnet; install the .NET 10 SDK")
+}
+
+async fn dotnet(args: &[&str], limit: Duration) -> Output {
+    let output = dotnet_output(args, limit).await;
     assert!(
         output.status.success(),
         "dotnet {args:?} failed ({}):\n{}{}",
@@ -102,9 +109,7 @@ async fn dotnet(args: &[&str], limit: Duration) -> Output {
     output
 }
 
-#[tokio::test]
-#[ignore = "needs the .NET 10 SDK and NuGet access; run with --run-ignored only"]
-async fn sqlclient_reads_plain_typed_error_and_mars_responses() {
+async fn build_client() {
     // On failure, nextest prints the mock's side of the exchange.
     let _ = tracing_subscriber::fmt()
         .with_env_filter("mssql_mock_tds=debug")
@@ -115,8 +120,52 @@ async fn sqlclient_reads_plain_typed_error_and_mars_responses() {
         Duration::from_secs(480),
     )
     .await;
+}
 
-    let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+/// Runs the built client against the mock on `port`, over TLS if `tls`.
+async fn run_client(port: &str, tls: bool) -> Output {
+    let mut args = vec![
+        "run",
+        "--project",
+        PROJECT,
+        "--configuration",
+        "Release",
+        "--no-build",
+        "--",
+        port,
+    ];
+    if tls {
+        args.push("tls");
+    }
+    dotnet_output(&args, Duration::from_secs(60)).await
+}
+
+/// The mock's test certificate, made by `scripts/generate_mock_tds_server_certs.sh`
+/// (or `.ps1` on Windows).
+fn test_identity() -> native_tls::Identity {
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../mssql-tds/tests/test_certificates"
+    );
+    load_test_identity(dir)
+        .expect("generate the test certificates with scripts/generate_mock_tds_server_certs")
+}
+
+#[cfg(windows)]
+fn load_test_identity(dir: &str) -> Result<native_tls::Identity, Box<dyn std::error::Error>> {
+    mssql_mock_tds::load_identity_from_file(&format!("{dir}/identity.pfx"), "")
+}
+
+#[cfg(not(windows))]
+fn load_test_identity(dir: &str) -> Result<native_tls::Identity, Box<dyn std::error::Error>> {
+    let cert = std::fs::read(format!("{dir}/valid_cert.pem"))?;
+    let key = std::fs::read(format!("{dir}/key.pem"))?;
+    mssql_mock_tds::create_test_identity(&cert, &key)
+}
+
+/// Registers the fixtures on `server`, runs the client against it, and checks
+/// what each side saw.
+async fn check_reference_run(server: MockTdsServer, tls: bool) {
     let port = server.local_addr().port().to_string();
     {
         let registry = server.query_registry();
@@ -138,20 +187,14 @@ async fn sqlclient_reads_plain_typed_error_and_mars_responses() {
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
 
-    let output = dotnet(
-        &[
-            "run",
-            "--project",
-            PROJECT,
-            "--configuration",
-            "Release",
-            "--no-build",
-            "--",
-            &port,
-        ],
-        Duration::from_secs(60),
-    )
-    .await;
+    let output = run_client(&port, tls).await;
+    assert!(
+        output.status.success(),
+        "the client failed ({}):\n{}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
@@ -213,4 +256,46 @@ async fn sqlclient_reads_plain_typed_error_and_mars_responses() {
         "{:?}",
         mars.protocol_violations
     );
+}
+
+#[tokio::test]
+#[ignore = "needs the .NET 10 SDK and NuGet access; run with --run-ignored only"]
+async fn sqlclient_reads_plain_typed_error_and_mars_responses() {
+    build_client().await;
+    let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+    check_reference_run(server, false).await;
+}
+
+/// The same run with every connection encrypted after PRELOGIN (MS-TDS 2.2.6.5):
+/// SqlClient's TLS stack against the mock's.
+#[tokio::test]
+#[ignore = "needs the .NET 10 SDK, NuGet access and the mock's test certificates; run with \
+            --run-ignored only"]
+async fn sqlclient_reads_the_same_responses_over_tls() {
+    build_client().await;
+    // A client that requires encryption refuses the plaintext mock, so the run
+    // below cannot pass unencrypted.
+    let plain = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+    let port = plain.local_addr().port().to_string();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(plain.run_with_shutdown(shutdown_rx));
+    let refused = run_client(&port, true).await;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && stderr.contains("does not support encryption"),
+        "the client did not refuse the plaintext mock ({}):\n{}{stderr}",
+        refused.status,
+        String::from_utf8_lossy(&refused.stdout),
+    );
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let server = MockTdsServer::new_with_tls("127.0.0.1:0", Some(test_identity()))
+        .await
+        .unwrap();
+    check_reference_run(server, true).await;
 }

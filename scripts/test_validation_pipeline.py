@@ -380,17 +380,29 @@ def test_container_sqlclient_reference_check_runs_and_reports():
         _ROOT / ".pipeline" / "scripts" / "containerized-sqlclient-reference.sh"
     ).read_text(encoding="utf-8")
     assert "set -euo pipefail\n" in script
-    command = script[script.index("cargo nextest run"):]
-    # The test is ignored by default, so only --run-ignored with --no-tests=fail
-    # proves it ran rather than passing vacuously.
-    for argument in (
-        "--package mssql-mock-tds",
-        "--test sqlclient_reference",
-        "--run-ignored only",
-        "--no-tests=fail",
-        "--profile sqlclient-reference",
-    ):
-        assert argument in command
+    start = script.index("cargo nextest run")
+    # The TLS leg serves the mock's test certificate, made in this step.
+    assert script.index("\n/workspace/scripts/generate_mock_tds_server_certs.sh\n") < start
+    command = " ".join(script[start:].replace("\\\n", " ").partition("\n")[0].split())
+    # Both legs are ignored by default, so only --run-ignored with --no-tests=fail
+    # proves they ran rather than passing vacuously, and no filter may drop one.
+    assert command == (
+        "cargo nextest run --frozen --package mssql-mock-tds --test sqlclient_reference "
+        "--run-ignored only --no-tests=fail --profile sqlclient-reference --no-fail-fast"
+    )
+    source = (_ROOT / "mssql-mock-tds" / "tests" / "sqlclient_reference.rs").read_text(
+        encoding="utf-8"
+    )
+    tests = {
+        name: bool(ignore)
+        for ignore, name in re.findall(
+            r"#\[tokio::test\]\s*(#\[ignore\b[^\]]*\]\s*)?async fn (\w+)", source
+        )
+    }
+    assert tests == {
+        "sqlclient_reads_plain_typed_error_and_mars_responses": True,
+        "sqlclient_reads_the_same_responses_over_tls": True,
+    }
     publish = next(
         step for step in steps
         if step.get("displayName") == "Publish SqlClient reference check results (mssql-mock-tds)"
@@ -402,8 +414,21 @@ def test_container_sqlclient_reference_check_runs_and_reports():
     assert publish["inputs"]["testResultsFiles"].endswith(
         "/target/nextest/sqlclient-reference/junit.xml"
     )
-    config = (_ROOT / ".config" / "nextest.toml").read_text(encoding="utf-8")
-    assert "[profile.sqlclient-reference.junit]" in config
+    config = tomllib.loads((_ROOT / ".config" / "nextest.toml").read_text(encoding="utf-8"))
+    assert config["profile"]["sqlclient-reference"]["junit"]["path"] == "junit.xml"
+    # Each leg builds the same .NET project, so they take turns, and each gets
+    # longer than the default slow-timeout for that build.
+    assert config["test-groups"]["sqlclient-reference"] == {"max-threads": 1}
+    override = next(
+        override for override in config["profile"]["default"]["overrides"]
+        if override.get("test-group") == "sqlclient-reference"
+    )
+    pattern = re.fullmatch(r"test\(/(.+)/\)", override["filter"])
+    assert pattern, override["filter"]
+    for name in tests:
+        assert re.search(pattern.group(1), name), (override["filter"], name)
+    default_limit = config["profile"]["default"]["slow-timeout"]["terminate-after"]
+    assert override["slow-timeout"]["terminate-after"] > default_limit
 
 
 def test_kerberos_archive_flag_matches_bash_comparison():
