@@ -328,8 +328,8 @@ impl PyCoreCursor {
     ///   - When 0: All rows are sent in a single batch
     ///   - When N > 0: Rows are sent in batches of N rows each
     ///   - Each batch sends a DONE token to the server, enabling partial commit behavior
-    /// * `timeout` - Timeout in seconds (default: 30). On a MARS connection it also bounds
-    ///   the wait for a session, which can last as long as another cursor's reset or recovery.
+    /// * `timeout` - Timeout in seconds (default: 30). On a MARS connection the wait for a
+    ///   session, which can last as long as another cursor's reset or recovery, counts toward it.
     /// * `column_mappings` - Optional list for column mapping. Can be:
     ///   - List of column names: `['id', 'name', 'email']` - maps by ordinal position
     ///   - List of (ordinal, name) tuples: `[(0, 'id'), (1, 'name')]` - explicit mapping
@@ -454,6 +454,9 @@ impl PyCoreCursor {
         // iterator below holds the GIL.
         let runtime_handle = self.runtime_handle.clone();
         let session_timeout = u32::try_from(timeout).unwrap_or(u32::MAX);
+        // A MARS bulk copy's timeout runs from before its admission, so the wait
+        // for a session counts toward it.
+        let mars_started = mars_request.is_some().then(Instant::now);
         let mut mars_guard = match mars_request {
             Some(req_arc) => Some(py.detach(|| {
                 runtime_handle.block_on(async {
@@ -494,6 +497,9 @@ impl PyCoreCursor {
                 .keep_nulls(options.keep_nulls)
                 .table_lock(options.table_lock)
                 .use_internal_transaction(options.use_internal_transaction);
+            if let Some(started) = mars_started {
+                bulk_copy.start_timeout_at(started);
+            }
             info!("bulkcopy: BulkCopy instance created");
 
             // Always retrieve destination metadata for type coercion
@@ -515,7 +521,8 @@ impl PyCoreCursor {
             // Peek at first row from Python iterator to determine source column count for auto-mapping
             // This enables true streaming without collecting all rows upfront
             let mut py_iter = data_source.into_iter();
-            let first_read_started = Instant::now();
+            // A MARS copy's clock already runs from before its admission.
+            let first_read_started = mars_started.unwrap_or_else(Instant::now);
             let first_row_result = py_iter.next().transpose()?;
 
             // Capture first row's column count for row consistency validation
@@ -796,6 +803,8 @@ impl PyCoreCursor {
             runtime_handle.block_on(async {
                 let mut mars_guard;
                 let mut single_guard;
+                // As in `bulkcopy`, a MARS copy's timeout covers its admission.
+                let mars_started = mars_request.is_some().then(Instant::now);
                 let base_bulk_copy = if let Some(ref req_arc) = mars_request {
                     mars_guard = lock_renewed(&tds_client, req_arc).await;
                     let client = mars_guard
@@ -817,6 +826,9 @@ impl PyCoreCursor {
                     .keep_nulls(options.keep_nulls)
                     .table_lock(options.table_lock)
                     .use_internal_transaction(options.use_internal_transaction);
+                if let Some(started) = mars_started {
+                    bulk_copy.start_timeout_at(started);
+                }
 
                 let destination_metadata = bulk_copy
                     .retrieve_destination_metadata()
@@ -2401,53 +2413,191 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
         table: &str,
         arrow: bool,
     ) -> Result<(), String> {
-        let copied = if arrow {
-            let globals = pyo3::types::PyDict::new(py);
-            globals
-                .set_item("pa", py.import("pyarrow").unwrap())
-                .unwrap();
-            let source = py
-                .eval(
-                    c"pa.table({'id': pa.array([1], pa.int32())})",
-                    Some(&globals),
+        OneRowSource::new(arrow).copy(py, cursor, table, 1)
+    }
+
+    /// One `id` row for `bulkcopy_arrow`, as a pyarrow table, or for
+    /// `bulkcopy`, as an iterator of tuples. Tests that time a copy build it
+    /// before their clock and their delays start: the first pyarrow import in
+    /// a test process takes a few hundred milliseconds, which would shift
+    /// their windows.
+    enum OneRowSource {
+        Arrow(Py<PyAny>),
+        Rows(Py<pyo3::types::PyIterator>),
+    }
+
+    impl OneRowSource {
+        fn new(arrow: bool) -> Self {
+            Python::attach(|py| {
+                if arrow {
+                    let globals = pyo3::types::PyDict::new(py);
+                    globals
+                        .set_item("pa", py.import("pyarrow").unwrap())
+                        .unwrap();
+                    let source = py
+                        .eval(
+                            c"pa.table({'id': pa.array([1], pa.int32())})",
+                            Some(&globals),
+                            None,
+                        )
+                        .unwrap();
+                    Self::Arrow(source.unbind())
+                } else {
+                    let rows = pyo3::types::PyList::new(py, [(1,)]).unwrap();
+                    Self::Rows(rows.as_any().try_iter().unwrap().unbind())
+                }
+            })
+        }
+
+        /// Bulk copies the row into `table` with a `timeout` in seconds.
+        fn copy(
+            self,
+            py: Python<'_>,
+            cursor: &mut PyCoreCursor,
+            table: &str,
+            timeout: u64,
+        ) -> Result<(), String> {
+            let copied = match self {
+                Self::Arrow(source) => cursor.bulkcopy_arrow(
+                    py,
+                    table.to_string(),
+                    source.bind(py),
+                    0,
+                    timeout,
                     None,
-                )
-                .unwrap();
-            cursor.bulkcopy_arrow(
-                py,
-                table.to_string(),
-                &source,
-                0,
-                1,
-                None,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                None,
-            )
-        } else {
-            let rows = pyo3::types::PyList::new(py, [(1,)]).unwrap();
-            let rows = rows.as_any().try_iter().unwrap();
-            cursor.bulkcopy(
-                py,
-                table.to_string(),
-                &rows,
-                0,
-                1,
-                None,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                None,
-            )
-        };
-        copied.map(drop).map_err(|error| error.to_string())
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                ),
+                Self::Rows(rows) => cursor.bulkcopy(
+                    py,
+                    table.to_string(),
+                    rows.bind(py),
+                    0,
+                    timeout,
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                ),
+            };
+            copied.map(drop).map_err(|error| error.to_string())
+        }
+    }
+
+    /// `[dbo].[t]`'s `INSERT BULK` preamble for its one `INT` column, as
+    /// `mssql-tds` builds it (`message/bulk_load.rs`, `build_insert_bulk_command`).
+    const DBO_T_INSERT_BULK: &str = "INSERT BULK [dbo].[t] ([id] int)";
+
+    /// Copies one row into `dbo.t`, with a 3-second timeout, on a MARS cursor
+    /// admitted about 1.5 seconds late, behind another request's connection
+    /// reset; the server answers the copy's `INSERT BULK` after
+    /// `preamble_delay`. Returns the outcome and how long the call took.
+    fn copy_admitted_late(
+        arrow: bool,
+        preamble_delay: Option<std::time::Duration>,
+    ) -> (Result<(), String>, std::time::Duration) {
+        use mssql_mock_tds::QueryResponse;
+        use std::time::{Duration, Instant};
+
+        let source = OneRowSource::new(arrow);
+        let mock = super::SyncMarsMock::start(|registry| {
+            register_dbo_t(registry);
+            registry.register(
+                "SELECT SLOW",
+                QueryResponse::select_one().with_delay(Duration::from_millis(1500)),
+            );
+            if let Some(delay) = preamble_delay {
+                registry.register(
+                    DBO_T_INSERT_BULK,
+                    QueryResponse::new(Vec::new(), Vec::new()).with_delay(delay),
+                );
+                registry.set_update_count(DBO_T_INSERT_BULK, 0);
+            }
+        });
+        let mut request = mock.runtime.block_on(async {
+            let mut client = mock.client.lock().await;
+            client.try_prepare_reset_connection(false).unwrap();
+            client.create_request().unwrap()
+        });
+        let carrier = mock.runtime.spawn(async move {
+            request.execute("SELECT SLOW".to_string(), ()).await?;
+            request.close_query().await
+        });
+        mock.runtime.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let store = mock.store.lock().await;
+                let resets: u64 = store
+                    .all()
+                    .keys()
+                    .filter_map(|&id| store.smp_details(id))
+                    .map(|smp| smp.reset_connection_count)
+                    .sum();
+                if resets > 0 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the reset was not sent");
+                drop(store);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let mut cursor = mock.cursor();
+        let (result, elapsed) = Python::attach(|py| {
+            let started = Instant::now();
+            let result = source.copy(py, &mut cursor, "dbo.t", 3);
+            (result, started.elapsed())
+        });
+        mock.runtime
+            .block_on(async { carrier.await.unwrap().unwrap() });
+        drop(cursor);
+        let _ = mock.shutdown.send(());
+        (result, elapsed)
+    }
+
+    /// A MARS bulk copy's timeout covers its wait for a session: admitted after
+    /// half of its 3 seconds, a copy whose `INSERT BULK` the server answers
+    /// 2.5 seconds later fails with the timeout at 3 seconds instead of running
+    /// a timeout of its own, through both entry points.
+    #[test]
+    fn mars_bulkcopy_charges_its_admission_to_its_timeout() {
+        use std::time::Duration;
+        for arrow in [false, true] {
+            let (result, elapsed) = copy_admitted_late(arrow, Some(Duration::from_millis(2500)));
+            // The INSERT BULK wait ends at the deadline (`TimeoutError`, which
+            // `convert_tds_error` raises as `RuntimeError`).
+            assert!(
+                matches!(&result, Err(message) if message.contains("deadline has elapsed")),
+                "arrow {arrow}: {result:?}"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(2900) && elapsed < Duration::from_millis(3750),
+                "arrow {arrow}: {elapsed:?}"
+            );
+        }
+    }
+
+    /// Admitted late, a MARS bulk copy that fits the rest of its timeout copies
+    /// its row, through both entry points.
+    #[test]
+    fn mars_bulkcopy_admitted_late_copies_a_row_that_fits_its_timeout() {
+        use std::time::Duration;
+        for arrow in [false, true] {
+            let (result, elapsed) = copy_admitted_late(arrow, None);
+            assert_eq!(result, Ok(()), "arrow {arrow}");
+            assert!(
+                elapsed >= Duration::from_millis(1400),
+                "arrow {arrow}: admitted before the reset ended, {elapsed:?}"
+            );
+        }
     }
 
     /// A MARS bulk copy gives back the session it was admitted on, whether it
