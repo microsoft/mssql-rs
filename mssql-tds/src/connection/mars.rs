@@ -4008,8 +4008,10 @@ impl TdsRequest {
     /// Admission has no deadline here, because the bulk copy's timeout is set
     /// afterwards. To bound it, admit with
     /// [`acquire_session_mut`](Self::acquire_session_mut) and pass the client to
-    /// [`BulkCopy::new`]. As there, the session stays with this request after the
-    /// bulk copy, until its next call or its drop.
+    /// [`BulkCopy::new`]; to count it in the copy's timeout, start that timeout
+    /// with [`BulkCopy::start_timeout_at`] at an instant before the admission. As
+    /// there, the session stays with this request after the bulk copy, until its
+    /// next call or its drop.
     pub async fn bulk_copy<'a>(
         &'a mut self,
         table_name: impl Into<String>,

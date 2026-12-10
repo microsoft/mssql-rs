@@ -1864,6 +1864,16 @@ impl TdsClient {
         }
     }
 
+    /// Drops the admission time a session client would charge its next command,
+    /// for a caller whose own deadline is that command's only budget: a bulk
+    /// copy whose timeout started, which counts the admission when it started
+    /// before the session was acquired.
+    pub(crate) fn clear_mars_admission_charge(&mut self) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.admission_elapsed = Duration::ZERO;
+        }
+    }
+
     /// Claims the MARS connection for one batch of a bulk copy's internal
     /// transaction; requests from other sessions are refused until the returned
     /// claim drops, which retires the connection if the batch's transaction may

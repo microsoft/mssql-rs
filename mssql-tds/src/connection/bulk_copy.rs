@@ -933,6 +933,8 @@ impl<'a> BulkCopy<'a> {
         &mut self,
     ) -> TdsResult<Vec<BulkCopyColumnMetadata>> {
         let timeout_sec = if self.timeout_started {
+            // The started timeout is the query's only budget.
+            self.client.clear_mars_admission_charge();
             self.remaining_timeout_sec()?
         } else {
             self.options.timeout_sec
@@ -1069,6 +1071,8 @@ impl<'a> BulkCopy<'a> {
         // already started it. A timeout of 0 means infinite (no timeout).
         let started_early = std::mem::take(&mut self.timeout_started);
         if started_early {
+            // The started timeout is the only budget of the copy's requests.
+            self.client.clear_mars_admission_charge();
             // No request is active yet, so report an expired deadline locally
             // instead of sending ATTENTION.
             self.check_timeout()?;
@@ -1565,6 +1569,14 @@ impl<'a> BulkCopy<'a> {
 
     /// Like [`Self::start_timeout`], but includes time already spent reading a
     /// source whose first row was needed to determine whether look-ahead applies.
+    ///
+    /// Once started, the timeout is the only budget of the copy's requests. On
+    /// the session of a MARS request
+    /// ([`TdsRequest::acquire_session_mut`](crate::connection::mars::TdsRequest::acquire_session_mut)),
+    /// the session's admission is not charged to them again: it counts toward
+    /// the timeout only when `started_at` precedes it. A copy whose timeout
+    /// starts when writing begins pays for that admission in its first
+    /// request, as any command that follows one does.
     pub fn start_timeout_at(&mut self, started_at: Instant) {
         let seconds = self.options.timeout_sec;
         self.timeout_state = Some(BulkCopyTimeoutState::with_deadline(

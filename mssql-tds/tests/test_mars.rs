@@ -4247,6 +4247,217 @@ async fn mock_mars_bulk_copy_deadline_bounds_its_admission_waits() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// `[dbo].[t]`'s destination metadata batch, as `mssql-tds` builds it
+/// (`metadata_retriever.rs`, `build_table_metadata_query`).
+const DBO_T_METADATA_QUERY: &str = r#"SELECT @@TRANCOUNT;
+
+DECLARE @Column_Names NVARCHAR(MAX) = NULL;
+DECLARE @object_id INT = OBJECT_ID(N'[dbo].[t]');
+DECLARE @sql NVARCHAR(MAX);
+SET @sql = N'SELECT @CN = COALESCE(@CN + N'', '', N'''') + QUOTENAME([name]) FROM sys.all_columns WHERE [object_id] = @ObjId';
+IF EXISTS (SELECT TOP 1 * FROM sys.all_columns WHERE [object_id] = OBJECT_ID('sys.all_columns') AND [name] = 'graph_type')
+    SET @sql = @sql + N' AND COALESCE([graph_type], 0) NOT IN (1, 3, 4, 6, 7)';
+SET @sql = @sql + N' ORDER BY [column_id] ASC';
+EXEC sp_executesql @sql, N'@CN NVARCHAR(MAX) OUTPUT, @ObjId INT', @CN = @Column_Names OUTPUT, @ObjId = @object_id;
+
+SELECT @Column_Names = COALESCE(@Column_Names, '*');
+
+SET FMTONLY ON;
+EXEC(N'SELECT ' + @Column_Names + N' FROM [dbo].[t]');
+SET FMTONLY OFF;
+
+EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
+
+/// When a bulk copy on a MARS request's session starts its timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyClock {
+    /// `start_timeout_at` an instant taken before the session is acquired, so
+    /// the timeout counts the admission, as `mssql-py-core` starts it.
+    BeforeAdmission,
+    /// `start_timeout` once the session is acquired.
+    AfterAdmission,
+    /// Not started early: the timeout starts when writing begins.
+    AtWrite,
+}
+
+/// How a bulk copy sends its destination metadata query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataLookup {
+    /// Inside `write_to_server_zerocopy`.
+    InWrite,
+    /// `retrieve_destination_metadata` first, as `mssql-py-core` calls it.
+    First,
+}
+
+/// Bulk copies one row into `dbo.t` with a `timeout_secs` timeout started per
+/// `clock`, on the session of a MARS request admitted about 1.5 s late, behind
+/// a request carrying a connection reset. The server answers the metadata query
+/// after `metadata_delay`. Returns how the copy ended, how long the admission
+/// took, and how long the copy took from the instant its timeout counts from
+/// (for `AtWrite`, its first call).
+async fn request_bulk_copy_admitted_late(
+    clock: CopyClock,
+    lookup: MetadataLookup,
+    timeout_secs: u64,
+    metadata_delay: Duration,
+) -> (mssql_tds::core::TdsResult<()>, Duration, Duration) {
+    use mssql_mock_tds::ResultSetResponse;
+    use mssql_tds::connection::bulk_copy::BulkCopy;
+
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            "SELECT CARRY",
+            int_rows_response("v", &[1]).with_delay(Duration::from_millis(1500)),
+        );
+        // `@@TRANCOUNT` 0, then the one `INT` column `id`, which has no collation.
+        reg.register_result_sets(
+            DBO_T_METADATA_QUERY,
+            vec![
+                ResultSetResponse::new(
+                    int_rows_response("", &[0]).with_delay(metadata_delay),
+                    Vec::new(),
+                ),
+                ResultSetResponse::new(int_rows_response("id", &[]), Vec::new()),
+                ResultSetResponse::new(int_rows_response("colid", &[]), Vec::new()),
+            ],
+        );
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client.try_prepare_reset_connection(false).unwrap();
+    let mut carrier = client.create_request().unwrap();
+    let carried = tokio::spawn(async move {
+        carrier.execute("SELECT CARRY".to_string(), ()).await?;
+        drain_request(&mut carrier).await
+    });
+    // The carrier's request reached the server with the reset bit
+    // (`MS-TDS 2.2.3.1.2`), so admissions now wait for its acknowledgement.
+    wait_for_smp_details(&store, |smp| !reset_bits(smp).is_empty()).await;
+
+    let timeout = Duration::from_secs(timeout_secs);
+    let mut request = client.create_request().unwrap();
+    let before = std::time::Instant::now();
+    let session = request
+        .acquire_session_mut(true, Some(30), None)
+        .await
+        .expect("admitted once the reset is acknowledged");
+    let admission = before.elapsed();
+    let mut bulk = BulkCopy::new(session, "dbo.t").timeout(timeout);
+    let counted_from = match clock {
+        CopyClock::BeforeAdmission => {
+            bulk.start_timeout_at(before);
+            before
+        }
+        CopyClock::AfterAdmission => {
+            bulk.start_timeout();
+            std::time::Instant::now()
+        }
+        CopyClock::AtWrite => std::time::Instant::now(),
+    };
+    let first = match lookup {
+        MetadataLookup::First => bulk.retrieve_destination_metadata().await.map(drop),
+        MetadataLookup::InWrite => Ok(()),
+    };
+    let outcome = match first {
+        Ok(()) => bulk
+            .write_to_server_zerocopy([GatedIntRow {
+                value: 1,
+                gate: None,
+            }])
+            .await
+            .map(drop),
+        Err(error) => Err(error),
+    };
+    let took = counted_from.elapsed();
+    drop(bulk);
+    drop(request);
+    carried
+        .await
+        .unwrap()
+        .expect("the carrier's command completes");
+    let _ = client.close_connection().await;
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    (outcome, admission, took)
+}
+
+/// A bulk copy on a MARS request's session whose timeout started takes the
+/// budget of its requests from that timeout alone, as a primary bulk copy does.
+/// The session's admission, which the timeout counts when it started before the
+/// session was acquired, is not charged to the metadata query again:
+/// - with 3 s from before an admission of about 1.5 s, a query the server
+///   answers late lasts until the copy's deadline, in whole seconds rounded up,
+///   not 1 s less, whether `write_to_server_zerocopy` sends it or
+///   `retrieve_destination_metadata` does;
+/// - with 2 s, the copy goes on, where a second charge of the admission would
+///   leave the query no time at all;
+/// - with 3 s started once the session is acquired, the query lasts the 3 s.
+///
+/// A copy whose timeout starts when writing begins does not count the
+/// admission, which is charged once to its first request, as to any command
+/// that follows an admission: its query lasts 3 s less the admission's whole
+/// seconds.
+#[tokio::test]
+async fn mock_mars_request_session_bulk_copy_charges_its_admission_once() {
+    use CopyClock::{AfterAdmission, AtWrite, BeforeAdmission};
+    use MetadataLookup::{First, InWrite};
+    let late = Duration::from_secs(10);
+    let rows = [
+        (BeforeAdmission, InWrite, 3, late),
+        (BeforeAdmission, First, 3, late),
+        (BeforeAdmission, InWrite, 2, Duration::ZERO),
+        (AfterAdmission, First, 3, late),
+        (AtWrite, InWrite, 3, late),
+        (AtWrite, First, 3, late),
+    ];
+    let outcomes = futures::future::join_all(rows.iter().map(|&(clock, lookup, secs, delay)| {
+        Box::pin(request_bulk_copy_admitted_late(clock, lookup, secs, delay))
+    }))
+    .await;
+    let mut failures = Vec::new();
+    for ((clock, lookup, secs, delay), (outcome, admission, took)) in rows.into_iter().zip(outcomes)
+    {
+        // The test needs an admission of whole seconds 1 for each charge to show.
+        let charged = Duration::from_secs(admission.as_secs());
+        if charged != Duration::from_secs(1) {
+            failures.push(format!(
+                "{clock:?} {lookup:?}: the admission took {admission:?}, not 1 s and a fraction"
+            ));
+            continue;
+        }
+        let timeout = Duration::from_secs(secs);
+        let ok = if delay.is_zero() {
+            outcome.is_ok()
+        } else {
+            // The lookup ends by its own timeout, a whole number of seconds.
+            let lasts = if clock == AtWrite {
+                timeout - charged
+            } else {
+                timeout
+            };
+            let slack = if clock == AtWrite {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_millis(1500)
+            };
+            matches!(outcome, Err(Error::TimeoutError(_)))
+                && took >= lasts - Duration::from_millis(50)
+                && took < lasts + slack
+        };
+        if !ok {
+            failures.push(format!(
+                "{clock:?} {lookup:?}, {secs} s timeout, metadata after {delay:?}: \
+                 {outcome:?} after {took:?}, admitted after {admission:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// A request admitted beside another, here a dropped request whose session still
 /// settles, does not ask the server for an uncertain environment: the request
 /// still running may copy an older environment back over the answer
