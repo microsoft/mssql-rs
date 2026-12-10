@@ -39,10 +39,30 @@ least 3 times and for at least 2 seconds, between two reads of SQL Server's
 counters on a monitor connection with MARS off. For each pair:
 (ON SQL Server CPU − OFF SQL Server CPU) ÷ OFF wall time, per iteration of those
 passes. Only the `mars_workloads`, `prepared_params`, `packet_size_sensitivity`
-and `*/decode` workloads run the pass. Express and LocalDB report no scheduler
-CPU, so only `server_process_cpu_seconds` is measured there. The report warns
-when a workload's median share is more than 2 points above its allowance's
-basis.
+and `*/decode` workloads run the pass. The report shows the median share of
+both counters, which see different costs:
+
+- `server_cpu_seconds`, SQL Server's schedulers' workers: statement execution,
+  to the millisecond. It misses the socket I/O on SQL Server's other threads,
+  and the workers' own CPU per iteration can fall with MARS on, so this share
+  can be negative.
+- `server_process_cpu_seconds`, its whole process: the workers and that socket
+  I/O, where `[MC-SMP]` framing and flow control cost SQL Server most. On
+  Windows it advances in clock ticks, so even a 2-second pass is noisy.
+
+In lab runs 198608 (Linux) and 198609 (Windows) on `81d0a612`,
+`mars_workloads/big_send`'s median shares were −5.2 and −0.2 on the workers and
++75.5 and +30.7 on the process: on Linux its workers' part of SQL Server's CPU
+fell from 0.94 to 0.50 with MARS on. On Windows, `scalars/decode`'s pair shares
+ranged from +7.6 to +10.9 on the workers and from +5.3 to +18.6 on the
+process, and in 10 of the run's 56 passes the process counted less CPU than its
+workers, which none of the Linux run's 72 did. So, unlike the ODBC gate, which
+defaults to the workers' counter for its 13–22 ms samples, this gate has no
+default: every `server_cpu` entry names its `share_counter`, and its section
+explains why its cost shows there. Express and LocalDB report no scheduler CPU,
+so only `server_process_cpu_seconds` is measured there. The report warns when a
+workload's median share in its entry's counter is more than 2 points above its
+allowance's basis.
 
 ## Protocol wait
 
@@ -138,6 +158,7 @@ explains the new cost.
 `class` is optional; without it an entry is `server_cpu`. `native-perf` rejects:
 
 - every entry the ODBC comparator rejects, for a `server_cpu` entry;
+- a `server_cpu` entry without a `share_counter`;
 - a workload the gate does not pair;
 - a `protocol_wait` entry without the `send_window` model, outside a suite that
   counts allocations, or whose probe is not `mars_workloads/tiny_cmd` of that

@@ -64,6 +64,7 @@ fn a_server_cpu_allowance_raises_only_its_hosts_limit() {
     let path = dir.path().join("allowances.json");
     let entry = json!({
         "policy_section": "sql-server-statement-cpu",
+        "share_counter": "server_cpu_seconds",
         "windows": {"sql_server_share_percent": 9.0, "allowed_percent": 14, "provisional": true}
     });
     let document =

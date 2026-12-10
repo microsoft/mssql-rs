@@ -35,6 +35,7 @@ fn load(allowances: Value) -> Result<Allowances> {
 fn server_cpu() -> Value {
     json!({
         "policy_section": "sql-server-statement-cpu",
+        "share_counter": "server_cpu_seconds",
         "windows": {"sql_server_share_percent": 10.9, "allowed_percent": 16, "evidence": "lab P9"}
     })
 }
@@ -178,11 +179,18 @@ fn every_rule_rejects_its_own_violation() {
             "'model' and 'round_trip_probe' belong to protocol_wait",
         ),
         (
+            "no counter",
+            nvarchar(edit(server_cpu, |e| {
+                e.as_object_mut().unwrap().remove("share_counter");
+            })),
+            "a server_cpu allowance names its 'share_counter', one of",
+        ),
+        (
             "unknown counter",
             nvarchar(edit(server_cpu, |e| {
                 e["share_counter"] = json!("wait_seconds")
             })),
-            "'share_counter' must be one of",
+            "a server_cpu allowance names its 'share_counter', one of",
         ),
         (
             "protocol_wait with a counter",
@@ -255,7 +263,9 @@ fn every_rule_rejects_its_own_violation() {
         ),
         (
             "no host",
-            nvarchar(json!({"policy_section": "sql-server-statement-cpu"})),
+            nvarchar(
+                json!({"policy_section": "sql-server-statement-cpu", "share_counter": "server_cpu_seconds"}),
+            ),
             "needs entries keyed by host",
         ),
         (

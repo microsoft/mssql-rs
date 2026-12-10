@@ -313,6 +313,7 @@ fn allowances_apply_only_in_full_and_only_with_the_five_percent_budget() {
     let path = dir.path().join("allowances.json");
     let entry = json!({
         "policy_section": "sql-server-statement-cpu",
+        "share_counter": "server_cpu_seconds",
         "windows": {"sql_server_share_percent": 9.0, "allowed_percent": 14, "provisional": true}
     });
     fs::write(
@@ -440,6 +441,21 @@ fn sql_server_share_is_per_iteration_over_the_off_wall_time() {
             .collect::<Vec<_>>(),
         [("server_cpu_seconds", 12.5)],
         "a counter one leg did not measure has no share"
+    );
+    // Lab run 198608's first big_send confirmation pair (Linux, 81d0a612), with
+    // shares computed in exact decimal from its server-cpu-mars_*.json: MARS
+    // moved SQL Server's socket I/O off the workers the first counter counts,
+    // so the counters disagree in sign.
+    let off = json!({"iterations": 394, "wall_seconds": 2.00390448, "server_cpu_seconds": 1.841, "server_process_cpu_seconds": 1.959});
+    let on = json!({"iterations": 257, "wall_seconds": 2.003526209, "server_cpu_seconds": 1.148, "server_process_cpu_seconds": 2.288});
+    let lab = shares(&off, &on);
+    assert!(
+        (lab["server_cpu_seconds"] + 4.043_662_221_098_945).abs() < 1e-9,
+        "{lab:?}"
+    );
+    assert!(
+        (lab["server_process_cpu_seconds"] - 77.282_783_047_172_63).abs() < 1e-9,
+        "{lab:?}"
     );
     assert_eq!(median(vec![3.0, 1.0, 2.0]), Some(2.0));
     assert_eq!(median(vec![4.0, 1.0, 3.0, 2.0]), Some(2.5));

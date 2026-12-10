@@ -302,9 +302,11 @@ They do not relax the historical OFF gate, and they require performance-owner
 agreement. Live CPU measurements do not automatically increase a budget.
 
 The native gate's [allowance file](../mssql-tds-bench/perf-lab/mars-gate-allowances.json)
-lists none. Its full runs record SQL Server's CPU share for each pair, from which
-a [SQL Server CPU](../mssql-tds-bench/perf-lab/mars-gate-policy.md#sql-server-cpu)
-allowance is derived by the ODBC rules. A [protocol-wait](../mssql-tds-bench/perf-lab/mars-gate-policy.md#protocol-wait)
+lists none. Its full runs record SQL Server's CPU share for each pair in two
+counters, from which a
+[SQL Server CPU](../mssql-tds-bench/perf-lab/mars-gate-policy.md#sql-server-cpu)
+allowance is derived by the ODBC rules, in the counter its cost shows in. A
+[protocol-wait](../mssql-tds-bench/perf-lab/mars-gate-policy.md#protocol-wait)
 allowance prices predicted waits for send credit at a round trip measured in the
 same pair; that budget is loose, so the recorded allocations are its tight guard.
 

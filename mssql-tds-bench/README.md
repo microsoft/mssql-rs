@@ -110,7 +110,10 @@ connection reads the counters the ODBC harness reads (`sys.dm_os_schedulers`
 and `sys.dm_os_sys_info`, which need `VIEW SERVER STATE`). Each pair then
 reports SQL Server's extra CPU per iteration with MARS on, as a percent of the
 MARS off time (`sql_server_share_percent`), and each workload the median of
-its pairs. A counter SQL Server does not report leaves its share unmeasured:
+its pairs, for each counter: its schedulers' workers, and its whole process,
+which also counts the socket I/O where MARS costs SQL Server most. A SQL Server
+CPU allowance names the counter its cost shows in. A counter SQL Server does
+not report leaves its share unmeasured:
 Express and LocalDB report only the process's CPU. The same passes record the
 client's own CPU (`client_cpu_percent`: its extra CPU per iteration with MARS
 on, as a percent of the MARS off time, and on Windows its extra cycles, which

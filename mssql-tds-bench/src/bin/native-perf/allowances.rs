@@ -32,7 +32,8 @@ const ENTRY_KEYS: [&str; 5] = [
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Class {
-    /// SQL Server's measured CPU share raises the limit.
+    /// SQL Server's measured CPU share, in the counter the entry names, raises
+    /// the limit.
     ServerCpu { counter: &'static str },
     /// Waits for `[MC-SMP]` send credit, predicted by the `send_window` model
     /// and priced by `probe`'s MARS ON round trip; the ON−OFF allocations are
@@ -168,15 +169,19 @@ fn class(
                 )
                 .into());
             }
-            let counter = match fields.get("share_counter") {
-                None => SHARE_COUNTERS[0],
-                Some(value) => SHARE_COUNTERS
-                    .into_iter()
-                    .find(|&counter| value.as_str() == Some(counter))
-                    .ok_or_else(|| {
-                        format!("{at}: 'share_counter' must be one of {SHARE_COUNTERS:?}")
-                    })?,
-            };
+            // No default: MARS moves SQL Server's socket I/O off the workers the
+            // first counter counts, so each entry names the counter its cost
+            // shows in (mars-gate-policy.md, SQL Server CPU).
+            let counter = fields
+                .get("share_counter")
+                .and_then(Value::as_str)
+                .and_then(|name| SHARE_COUNTERS.into_iter().find(|&counter| counter == name))
+                .ok_or_else(|| {
+                    format!(
+                        "{at}: a server_cpu allowance names its 'share_counter', one of \
+                         {SHARE_COUNTERS:?}"
+                    )
+                })?;
             Ok(Class::ServerCpu { counter })
         }
         Some(Some("protocol_wait")) => {

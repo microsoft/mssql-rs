@@ -124,7 +124,8 @@ const MARS_WORKLOADS: Suite = (
 /// Suites whose benchmarks also count their allocations per iteration.
 const COUNTED: [&str; 2] = [MARS_WORKLOADS.0, OVERLAP.0];
 /// SQL Server CPU counters `mssql_tds_bench::server_cpu` records: its
-/// schedulers' workers' and its whole process's.
+/// schedulers' workers' and its whole process's. Each SQL Server CPU allowance
+/// names the one its cost shows in.
 const SHARE_COUNTERS: [&str; 2] = ["server_cpu_seconds", "server_process_cpu_seconds"];
 /// The client's own CPU in the same passes, reported but not gated: seconds,
 /// and on Windows also cycles.
@@ -908,7 +909,16 @@ fn run_modes(
                 workload["confirmations"].as_array().map_or(0, Vec::len)
             );
             if let Some(shares) = workload.get("sql_server_share_percent") {
-                println!("{id}: SQL Server share {shares}");
+                let [workers, process] = SHARE_COUNTERS.map(|counter| {
+                    shares[counter]
+                        .as_f64()
+                        .map_or("not measured".to_owned(), |share| format!("{share:.1}"))
+                });
+                println!(
+                    "{id}: SQL Server share, median of pairs: its schedulers' workers {workers} \
+                     ({}), its whole process {process} ({})",
+                    SHARE_COUNTERS[0], SHARE_COUNTERS[1]
+                );
             }
             if let Some(client) = workload.get("client_cpu_percent") {
                 println!("{id}: client CPU with MARS on, not gated {client}");
