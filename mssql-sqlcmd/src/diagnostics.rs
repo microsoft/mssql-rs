@@ -19800,6 +19800,64 @@ pub(crate) mod tests {
         );
     }
 
+    /// A cache named by a period (`KRB5CCNAME=FILE:.`) is labelled in its
+    /// field, but the report's own periods stay periods.
+    #[test]
+    fn a_cache_named_by_a_period_leaves_the_reports_periods_alone() {
+        fn dot_cache(_: Option<String>) -> kerberos::Credentials {
+            let mut credentials = kerberos::Credentials::new(
+                kerberos::Store::Cache {
+                    kind: Some("FILE".to_string()),
+                    path: Some(".".to_string()),
+                    named: true,
+                },
+                kerberos::State::Unreadable,
+            );
+            credentials.failure = Some(kerberos::Failure::Krb5 {
+                code: -1_765_328_191,
+                message: Some(
+                    "Credentials cache I/O operation failed XXX (filename: .)".to_string(),
+                ),
+            });
+            credentials
+        }
+        let reports = |ended: Ended| {
+            let report = integrated_login_with_cache(
+                &[(cs::SPN, "MSSQLSvc/db01.contoso.com:1433")],
+                ended,
+                Some(cache_lookup(dot_cache)),
+            );
+            [report::json(&report).unwrap(), report::text(&report)]
+        };
+
+        let [json, text] = reports(Ended::Failed(server_error(
+            18456,
+            "Login failed for user ''.",
+        )));
+        assert!(json.contains("\"kerberosCache\": \"path-1\""), "{json}");
+        for shown in [&json, &text] {
+            assert!(shown.contains("Login failed for user ''."), "{shown}");
+            assert!(shown.contains("(filename: .)"), "{shown}");
+        }
+
+        // The finding the reviewer saw lose its period.
+        #[cfg(unix)]
+        for shown in reports(Ended::Failed(Error::Security(
+            mssql_tds::security::SecurityError::GssapiError {
+                major: 13 << 16,
+                minor: (-1_765_328_191_i32) as u32,
+                message: "Major: Unspecified GSS failure; Minor: Credentials cache I/O \
+                          operation failed XXX"
+                    .to_string(),
+            },
+        ))) {
+            assert!(
+                shown.contains("credential cache could not be read (KRB5_CC_IO)."),
+                "{shown}"
+            );
+        }
+    }
+
     /// sqlcmd's own driver runs in this process and uses the same
     /// credentials: when the server answered none of its login and the
     /// evidence login failed at its own, without a code that explains it, a

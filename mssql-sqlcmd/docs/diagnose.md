@@ -658,7 +658,9 @@ Kerberos SPNs identify the endpoint and are shown as they are. Database and
 user names, Kerberos principals and logon accounts, and file paths (a Kerberos
 credentials cache's) are replaced with labels (`database-1`, `user-1`,
 `path-1`) that are stable within one run only, in the text and JSON report
-alike, and in error text where they appear as whole words. `--local-detail`
+alike, and in error text where they appear as whole words (not one made only
+of punctuation that could be the text's own, such as the database `.` or the
+cache `FILE:.`; a file such as `/---` is replaced). `--local-detail`
 shows them as they are (JSON `localDetail: true`); the text report's line
 about how they are shown is printed only when the run has a database or user
 name (a Kerberos principal or logon account is one). Text sqlcmd cannot

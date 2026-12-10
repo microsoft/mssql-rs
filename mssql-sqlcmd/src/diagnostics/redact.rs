@@ -122,11 +122,7 @@ impl Redactor {
         *count += 1;
         let label = format!("{prefix}-{count}");
         self.labels.insert(key, label.clone());
-        // A name with no letter or digit (`-S .`) names nothing in free text
-        // and would match every `.`; its structured fields still get their
-        // label. A path is one whatever its characters (`/---`), and the
-        // Kerberos library's words quote it as it is.
-        if category == Category::Path || value.chars().any(char::is_alphanumeric) {
+        if named_in_text(category, value) {
             self.known.push((value.to_string(), label.clone()));
         }
         label
@@ -164,6 +160,22 @@ impl Redactor {
         }
         out
     }
+}
+
+/// Whether free text can name `value`, so that [`Redactor::text`] replaces it;
+/// its structured fields get their label either way. A name needs a letter or
+/// digit: `-S .` would match every period. So does a path, or else a separator
+/// and a character other than a dot or separator: the Kerberos library's words
+/// quote a file such as `/---` as it is, but `.`, `..`, `-` or `/` alone
+/// (`KRB5CCNAME=FILE:.`) could be any message's own punctuation, and none of
+/// them identifies anything.
+fn named_in_text(category: Category, value: &str) -> bool {
+    value.chars().any(char::is_alphanumeric)
+        || (category == Category::Path
+            && value.chars().any(std::path::is_separator)
+            && value
+                .chars()
+                .any(|c| c != '.' && !std::path::is_separator(c)))
 }
 
 /// A word boundary is any character that is not alphanumeric or `_`, so `sa`
@@ -360,5 +372,25 @@ mod tests {
             r.text("Credentials cache permissions incorrect (filename: /---)"),
             "Credentials cache permissions incorrect (filename: path-1)"
         );
+    }
+
+    /// A path of punctuation that could be a message's own (`FILE:.`) gets its
+    /// label in fields, but the message's punctuation stays as it is; a name
+    /// without a letter or digit names nothing in text, separator or not.
+    #[test]
+    fn a_path_that_could_be_punctuation_is_not_matched_in_text() {
+        for path in [".", "..", "-", "/"] {
+            let mut r = Redactor::new(false);
+            assert_eq!(r.name(Category::Path, path), "path-1");
+            for text in [
+                "The client's Kerberos credential cache could not be read (KRB5_CC_IO).",
+                "Login failed for user ''. Retry - or see https://aka.ms/sqlcmd ...",
+            ] {
+                assert_eq!(r.text(text), text, "{path:?}");
+            }
+        }
+        let mut r = Redactor::new(false);
+        assert_eq!(r.name(Category::User, "/---"), "user-1");
+        assert_eq!(r.text("user /---"), "user /---");
     }
 }
