@@ -670,3 +670,69 @@ async fn mars_bulk_insert_returning_with_its_transaction_open_retires_the_connec
         .expect("join mock server")
         .expect("mock server exited cleanly");
 }
+
+/// A connection that broke while idle is recovered by the next request that
+/// needs it, and every other request created before the recovery is revoked:
+/// it fails with `UsageError` while the connection is healthy, and a new
+/// `Request` runs.
+#[tokio::test]
+async fn mars_request_revoked_by_a_siblings_recovery_gives_way_to_a_new_one() {
+    let server = MockTdsServer::new("127.0.0.1:0")
+        .await
+        .expect("bind mock server")
+        .with_smp_config(SmpMockConfig::default());
+    let addr = server.local_addr();
+    {
+        let registry = server.query_registry();
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 1", int_rows("v", &[1]));
+        reg.set_session_recovery(true);
+    }
+    let (tx, rx) = oneshot::channel();
+    let handle = tokio::spawn(async move { server.run_with_shutdown(rx).await });
+
+    let mut cfg = mars_config(addr);
+    cfg.connect_retry_count(1).connect_retry_interval(1);
+    let mut client = Client::connect(&cfg).await.expect("MARS connect");
+    client.simple_query("SELECT 1").await.expect("warm");
+    client.inner_mut().abort_mars_transport();
+    assert!(client.inner_mut().mars_awaits_recovery());
+
+    let mut recovering = client.request().expect("request");
+    let mut revoked = client.request().expect("request");
+    let rows = recovering
+        .simple_query("SELECT 1")
+        .await
+        .expect("the first request recovers the connection")
+        .into_first_result();
+    assert_eq!(rows.len(), 1);
+
+    let refused = revoked.simple_query("SELECT 1").await.map(drop);
+    assert!(
+        matches!(
+            &refused,
+            Err(mssql_rs::Error::Tds(mssql_tds::error::Error::UsageError(_)))
+        ),
+        "{refused:?}"
+    );
+    assert!(!revoked.is_connection_dead());
+    assert!(!client.is_connection_dead());
+
+    let rows = client
+        .request()
+        .expect("a new request")
+        .simple_query("SELECT 1")
+        .await
+        .expect("a new request runs")
+        .into_first_result();
+    assert_eq!(rows.len(), 1);
+
+    drop(recovering);
+    drop(revoked);
+    drop(client);
+    tx.send(()).expect("shutdown mock server");
+    handle
+        .await
+        .expect("join mock server")
+        .expect("mock server exited cleanly");
+}

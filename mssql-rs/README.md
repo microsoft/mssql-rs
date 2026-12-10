@@ -143,6 +143,13 @@ dropped request's session. When it cannot (for example an `ATTENTION` the server
 does not acknowledge in time), it retires the physical connection: check
 `is_connection_dead()` on the client or any request, and discard the client.
 
+A MARS connection that broke while idle is recovered by the next statement that
+needs it (`Config::connect_retry_count`). The driver revokes every `Request`
+created before the recovery except the one that recovered it: a statement on a
+revoked request fails with `UsageError` before anything is sent, while
+`is_connection_dead()` stays `false`. This crate does not replace a revoked
+request; create a new one with `Client::request`.
+
 Cancellation does not guarantee that SQL stopped executing or rolled back, so
 do not automatically retry writes. Native cooperative cancellation requires
 polling through cleanup; an external timeout that drops the operation is different.

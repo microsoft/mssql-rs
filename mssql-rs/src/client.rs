@@ -861,6 +861,17 @@ impl Client {
 /// and every sibling request then report it dead through
 /// [`is_connection_dead`](Self::is_connection_dead) and must be discarded. As
 /// on [`Client`], streams may be dropped between yielded rows.
+///
+/// # Recovery
+///
+/// A connection that broke while idle is recovered by the next statement that
+/// needs it, when [`Config::connect_retry_count`](crate::Config::connect_retry_count)
+/// allows. The driver then revokes every request created before the recovery
+/// except the one whose statement recovered it: a statement on a revoked
+/// request fails with [`UsageError`](mssql_tds::error::Error::UsageError)
+/// before anything is sent, while the connection itself is healthy. This
+/// binding does not replace such a request; drop it and create a new one with
+/// [`Client::request`].
 pub struct Request<'a> {
     state: RequestState,
     send_string_parameters_as_unicode: bool,
@@ -1087,6 +1098,9 @@ impl Request<'_> {
     }
 
     /// Returns `true` if the underlying physical MARS connection is known dead.
+    ///
+    /// A request revoked by a sibling's recovery is not dead: this returns
+    /// `false` while its statements fail (see [`Request`]'s recovery notes).
     pub fn is_connection_dead(&self) -> bool {
         self.state.inner.is_connection_dead()
     }
