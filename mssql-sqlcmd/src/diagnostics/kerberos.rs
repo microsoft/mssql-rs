@@ -15,6 +15,7 @@
 use mssql_tds::connection::connect_stage;
 use mssql_tds::security::SecurityError;
 
+use super::identity::CallerIdentity;
 use super::stages::Step;
 use super::{CheckId, Coverage, Domain, ErrorRecord, LocalizedText};
 
@@ -77,6 +78,19 @@ impl CredentialsLookup {
         });
         #[cfg(not(any(windows, unix)))]
         None
+    }
+
+    /// Reads them as `caller`, the identity of the thread the login ran on,
+    /// which the thread this runs on takes on: when it cannot, the read
+    /// failed, rather than reading the process's.
+    pub(super) fn read_as(
+        self,
+        caller: Result<CallerIdentity, i32>,
+        spn: Option<String>,
+    ) -> Credentials {
+        caller
+            .and_then(|caller| caller.run(|| (self.read)(spn)))
+            .unwrap_or_else(|code| Credentials::not_read_as_caller(self.logon_session, code))
     }
 }
 
