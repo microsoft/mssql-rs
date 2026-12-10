@@ -8059,24 +8059,39 @@ pub(crate) mod tests {
     }
 
     /// A request starts from none of the facts its session's previous request left,
-    /// however that one ended: its final DONE read and its framing, its message
-    /// withdrawn and answered, or its ATTENTION acknowledged. While its own response
-    /// is owed it may still run, so a session dropped then is cancelled with an
-    /// ATTENTION, neither closed with a FIN nor cached (spec-ambiguities.md,
-    /// MC-SMP 3.1.4.4).
+    /// however that one ended: answered (its final DONE read and its framing),
+    /// failed (that DONE marked DONE_ERROR), rejected (its packet dropped before it
+    /// committed), withdrawn and answered, or cancelled with its ATTENTION
+    /// acknowledged, by the session's settlement or by its interrupted read; an
+    /// ATTENTION carries no data (MS-TDS 2.2.3.1.1). The previous request asks for
+    /// RESETCONNECTION, recorded as dispatched only once its packet commits (MS-TDS
+    /// 2.2.3.1.2); re-arming a reset whose message was withdrawn is the client's.
+    /// While its own response is owed the next request may still run, so a session
+    /// dropped then is cancelled with an ATTENTION, neither closed with a FIN nor
+    /// cached (spec-ambiguities.md, MC-SMP 3.1.4.4).
     #[tokio::test]
     async fn a_smp_request_starts_from_none_of_the_previous_requests_facts() {
         use crate::connection::transport::smp::SmpHeader;
-        for previous in ["final DONE read", "withdrawn", "cancelled"] {
+        let with_reset = |payload: &[u8], eom: bool| {
+            let mut packet = tabular_packet(payload, eom);
+            packet[1] |= PacketStatusFlags::ResetConnection as u8;
+            packet
+        };
+        for previous in [
+            "answered",
+            "failed",
+            "rejected",
+            "withdrawn",
+            "cancelled",
+            "interrupted",
+        ] {
             let (mut transport, mut server) = create_smp_network_transport(512).await;
             match previous {
-                "final DONE read" => {
-                    transport
-                        .send(&tabular_packet(b"first", true))
-                        .await
-                        .unwrap();
+                "answered" | "failed" => {
+                    transport.send(&with_reset(b"first", true)).await.unwrap();
+                    let status = if previous == "failed" { 0x0002 } else { 0x0000 };
                     for (seqnum, packet) in (1..).zip([
-                        tabular_packet(&done_token(0x0000), false),
+                        tabular_packet(&done_token(status), false),
                         tabular_packet(&[], true),
                     ]) {
                         write_smp_frame(
@@ -8094,16 +8109,83 @@ pub(crate) mod tests {
                             .unwrap(),
                         Tokens::Done(_)
                     ));
-                    assert_eq!(transport.smp_settlement(), SmpSettlement::Tail);
+                    assert_eq!(
+                        transport.smp_settlement(),
+                        SmpSettlement::Tail,
+                        "{previous}"
+                    );
                     transport
                         .settle_smp_session(Instant::now() + Duration::from_secs(5))
                         .await
                         .unwrap();
                 }
+                "rejected" => {
+                    // An answered request of four packets spends the session's initial
+                    // send credit (MC-SMP 3.1.3.1), so the next one's packet waits for
+                    // credit until its deadline drops the send.
+                    for packet in 1..=4 {
+                        transport
+                            .send(&tabular_packet(b"earlier", packet == 4))
+                            .await
+                            .unwrap();
+                    }
+                    let answer = tabular_packet(&done_token(0x0000), true);
+                    write_smp_frame(
+                        &mut server,
+                        SmpHeader::data(0, answer.len(), 1, 4).unwrap(),
+                        &answer,
+                    )
+                    .await;
+                    transport.read_tds_packet().await.unwrap();
+                    assert!(matches!(
+                        transport
+                            .receive_token(&ParserContext::None(()), None, None)
+                            .await
+                            .unwrap(),
+                        Tokens::Done(_)
+                    ));
+                    assert!(transport.is_smp_clean());
+                    timeout(
+                        Duration::from_millis(50),
+                        transport.send(&with_reset(b"first", true)),
+                    )
+                    .await
+                    .expect_err("the packet waits for send credit");
+                    write_smp_frame(&mut server, SmpHeader::ack(0, 1, 8), &[]).await;
+                }
+                "interrupted" => {
+                    transport.send(&with_reset(b"first", true)).await.unwrap();
+                    let context = ParserContext::None(());
+                    let cancel = cancelled_handle();
+                    let (read, attention) = tokio::join!(
+                        transport.receive_token(&context, None, Some(&cancel)),
+                        async {
+                            let _request = read_peer_frame(&mut server).await.unwrap();
+                            let (_, attention) = read_peer_frame(&mut server).await.unwrap();
+                            let answer = tabular_packet(&done_token(0x0020), true);
+                            write_smp_frame(
+                                &mut server,
+                                SmpHeader::data(0, answer.len(), 1, 4).unwrap(),
+                                &answer,
+                            )
+                            .await;
+                            attention
+                        }
+                    );
+                    assert!(matches!(read, Err(OperationCancelledError(_))), "{read:?}");
+                    assert_eq!(attention, crate::test_packet_support::ATTENTION_PACKET);
+                    assert_eq!(
+                        transport
+                            .take_attention_settlement()
+                            .map(|settlement| settlement.tokens.len()),
+                        Some(1),
+                        "only DONE_ATTN is kept"
+                    );
+                }
                 _ => {
                     let withdrawn = previous == "withdrawn";
                     transport
-                        .send(&tabular_packet(b"first", !withdrawn))
+                        .send(&with_reset(b"first", !withdrawn))
                         .await
                         .unwrap();
                     let settle = settle_in_background(transport).await;
@@ -8127,6 +8209,11 @@ pub(crate) mod tests {
                     transport = settled;
                 }
             }
+            assert_eq!(
+                transport.take_reset_dispatched(),
+                previous != "rejected",
+                "{previous}: whether the reset reached the server"
+            );
             assert!(transport.is_smp_clean(), "{previous}");
 
             transport
@@ -8138,7 +8225,37 @@ pub(crate) mod tests {
                 SmpSettlement::Attention,
                 "{previous}: the next request may run until its own final DONE"
             );
+            assert!(
+                !transport.take_reset_dispatched(),
+                "{previous}: the next request asked for no reset"
+            );
         }
+    }
+
+    /// A read dropped once its ATTENTION reached the wire, before the
+    /// acknowledgement, leaves its session unsettleable: the acknowledgement still
+    /// to come (MS-TDS 2.2.1.7) would be taken for a second ATTENTION's or for the
+    /// next request's response.
+    #[tokio::test]
+    async fn an_unacknowledged_smp_attention_leaves_its_session_unsettleable() {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        transport
+            .send(&tabular_packet(b"request", true))
+            .await
+            .unwrap();
+        let context = ParserContext::None(());
+        let cancel = cancelled_handle();
+        {
+            let mut read = std::pin::pin!(transport.receive_token(&context, None, Some(&cancel)));
+            tokio::select! {
+                read = &mut read => panic!("nothing acknowledges the ATTENTION: {read:?}"),
+                attention = async {
+                    let _request = read_peer_frame(&mut server).await.unwrap();
+                    read_peer_frame(&mut server).await.unwrap().1
+                } => assert_eq!(attention, crate::test_packet_support::ATTENTION_PACKET),
+            }
+        }
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Unsettleable);
     }
 
     /// Each response streams from its own sixteenth packet without EOM, whatever
