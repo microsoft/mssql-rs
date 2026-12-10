@@ -8567,10 +8567,40 @@ pub(crate) mod tests {
         assert_eq!(c.auth, AuthOutcome::Succeeded);
     }
 
+    /// A certificate file that could not be read reaches the classifier
+    /// through the TLS phase (it is not a TLS error by type): its path gives
+    /// it no category, reason or status, and the finding quotes only the
+    /// operating system's reason.
+    #[test]
+    fn an_unreadable_certificate_file_in_the_tls_phase_has_no_reason_from_its_text() {
+        let error = Error::CertificateFileIoError {
+            path: "/certs/self-signed certificate SEC_E_UNTRUSTED_ROOT.pem".into(),
+            error: "Access is denied. (os error 5)".into(),
+        };
+        assert!(!is_tls_error(&error));
+        let classified = classify(&error, Some(Stage::Tls), &sql_login());
+        assert_eq!(classified.tls_category, None);
+        assert_eq!(classified.coverage, Coverage::Inconclusive);
+        assert!(!classified.from_message_text);
+        let finding = classified.finding.render("en-US");
+        assert!(
+            finding.contains("The TLS handshake failed: the server certificate file"),
+            "{finding}"
+        );
+        assert!(
+            !finding.contains("self-signed")
+                && !finding.contains("untrusted")
+                && !finding.contains("0x"),
+            "{finding}"
+        );
+        assert!(classified.errors.iter().all(|e| e.code.is_none()));
+    }
+
     /// The path of a certificate file and the host a handshake names are the
     /// user's input, not evidence: a path or host that holds a status or a
     /// phrase the classifier looks for changes neither the JSON `tlsFailure`,
-    /// the `code`, nor the words of the reports.
+    /// the `code`, nor the words of the reports. The guards in
+    /// `reason_and_status` are exercised directly in `plain.rs`.
     #[test]
     fn a_certificate_path_or_host_name_never_picks_the_tls_category() {
         for needle in [

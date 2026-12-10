@@ -605,6 +605,9 @@ pub(super) fn tls_error_text(error: &Error) -> LocalizedText {
 /// The reason and the symbolic status of a TLS failure. A typed error's text,
 /// and the text of an error that names the user's certificate file, can hold
 /// the user's path: neither is read. The text of the others is read once.
+/// The file guard is defense in depth here: every caller already excludes a
+/// certificate file I/O error (`is_tls_error`, `error_text`), and the unit
+/// test calls it directly.
 fn reason_and_status(error: &Error) -> (Option<TlsReason>, Option<String>) {
     if let Some(reason) = TlsReason::typed(error) {
         return (Some(reason), None);
@@ -1358,6 +1361,58 @@ mod tests {
         assert_eq!(
             tls_row_phrase("trustChain", None).unwrap().render("en-US"),
             "untrusted certificate chain"
+        );
+    }
+
+    /// The text of an error that names the user's certificate file is input,
+    /// not evidence: `reason_and_status`, `tls_status` and `TlsReason::of`
+    /// read none of it, so a path or an OS text that holds a status or a
+    /// phrase gives no status and no reason. A typed file error has its own
+    /// reason; a file I/O error, which the classifier reaches only through the
+    /// TLS phase, has none.
+    #[test]
+    fn the_text_of_a_certificate_file_error_is_never_read() {
+        for needle in [
+            "SEC_E_UNTRUSTED_ROOT",
+            "error code -9807",
+            "invalid certificate chain",
+            "self-signed certificate",
+            "status=0x80090325",
+            "certificate verify failed",
+        ] {
+            let path = std::path::PathBuf::from(format!("/certs/{needle}.pem"));
+            for (error, reason) in [
+                (
+                    Error::CertificateNotFound { path: path.clone() },
+                    Some(TlsReason::CertificateFileNotFound),
+                ),
+                (
+                    Error::InvalidCertificateFormat { path: path.clone() },
+                    Some(TlsReason::CertificateFileInvalid),
+                ),
+                (
+                    Error::CertificateFileIoError {
+                        path: path.clone(),
+                        error: format!("{needle} (os error 5)"),
+                    },
+                    None,
+                ),
+            ] {
+                assert_eq!(reason_and_status(&error), (reason, None), "{error}");
+                assert_eq!(tls_status(&error), None, "{error}");
+                assert_eq!(TlsReason::of(&error), reason, "{error}");
+                assert!(names_a_path(&error), "{error}");
+            }
+        }
+        // A text that is not a path is still read.
+        let error = tls_error("SEC_E_UNTRUSTED_ROOT");
+        assert!(!names_a_path(&error));
+        assert_eq!(
+            reason_and_status(&error),
+            (
+                Some(TlsReason::UntrustedChain),
+                Some("SEC_E_UNTRUSTED_ROOT".to_string())
+            )
         );
     }
 
