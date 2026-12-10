@@ -897,6 +897,9 @@ pub(crate) fn buffered_dae_to_rpc(
         SqlLen::try_from(buffer.len()).map_err(|_| ParamBuildError::StringTruncation)?
     };
     let mut vector_header = buffered_vector_header(binding, buffer, is_null)?;
+    if let Some(header) = vector_header.as_ref() {
+        check_put_vector_shape(binding, header)?;
+    }
     let mut synthetic = buffered_dae_binding(binding, buffer, &mut indicator);
     if let Some(header) = vector_header.as_mut() {
         synthetic.parameter_value_ptr = (&raw mut *header).cast();
@@ -966,6 +969,52 @@ fn buffered_dae_binding(binding: &BoundParam, buffer: &[u8], indicator: &mut Sql
     synthetic.strlen_or_ind_ptr = &raw mut *indicator;
     synthetic.octet_length_ptr = &raw mut *indicator;
     synthetic
+}
+
+/// The shape msodbcsql declares a data-at-execution vector with: its
+/// `ColumnSize` and `DecimalDigits` (`sqlccmd.cpp:7704-7708`, `:7725`). A
+/// `SQL_LEN_DATA_AT_EXEC(n)` length must imply the same dimension, or the
+/// execute fails with `22027` before asking for data (`:7712-7723`). The
+/// comparison is strict there, so `SQL_LEN_DATA_AT_EXEC(0)` is not checked;
+/// unlike msodbcsql, it does not read the value pointer as a struct either
+/// (parity registry entry 52).
+pub(crate) fn dae_vector_shape(
+    binding: &BoundParam,
+    indicator: SqlLen,
+) -> Result<(u16, VectorBaseType), ParamBuildError> {
+    let (dimensions, base_type) = vector_metadata(binding.column_size, binding.decimal_digits)?;
+    if indicator < SQL_LEN_DATA_AT_EXEC_OFFSET {
+        let length = usize::try_from(SQL_LEN_DATA_AT_EXEC_OFFSET - indicator).ok();
+        let from_length = length
+            .and_then(|length| length.checked_sub(size_of::<SqlSsVectorLayout>()))
+            .map(|payload| payload / SQL_SS_VECTOR_ELEMENT_SIZE);
+        if from_length != Some(usize::from(dimensions)) {
+            return Err(ParamBuildError::Vector(
+                crate::conversion::vector::VectorError::BufferSize,
+            ));
+        }
+    }
+    Ok((dimensions, base_type))
+}
+
+/// A data-at-execution vector is declared from its binding, so the struct
+/// `SQLPutData` delivered must have that shape. msodbcsql sends it anyway and
+/// the server refuses the mismatch; mssql-tds checks every vector against its
+/// declaration before sending, so this driver refuses it first (parity
+/// registry entry 52).
+fn check_put_vector_shape(
+    binding: &BoundParam,
+    header: &SqlSsVectorLayout,
+) -> Result<(), ParamBuildError> {
+    use crate::conversion::vector::VectorError;
+    let (dimensions, base_type) = vector_metadata(binding.column_size, binding.decimal_digits)?;
+    if i32::from(header.dimensions) != i32::from(dimensions) {
+        return Err(ParamBuildError::Vector(VectorError::BufferSize));
+    }
+    if crate::conversion::vector::base_type(header.base_type) != Ok(base_type) {
+        return Err(ParamBuildError::Vector(VectorError::BaseType));
+    }
+    Ok(())
 }
 
 fn buffered_vector_header(
@@ -8362,6 +8411,83 @@ mod tests {
         assert!(unsafe { buffered_dae_template("@P1".to_string(), &param, None, false) }.is_ok());
     }
 
+    /// msodbcsql declares a data-at-execution vector from `ColumnSize` and
+    /// refuses a `SQL_LEN_DATA_AT_EXEC(n)` that implies another dimension
+    /// (`sqlccmd.cpp:7704-7725`), comparing strictly below the offset.
+    #[test]
+    fn a_data_at_exec_vector_is_shaped_by_its_binding() {
+        use crate::conversion::vector::{VectorError, buffer_size};
+        let mut binding = BoundParam {
+            input_output_type: SQL_PARAM_INPUT,
+            c_type: SQL_C_SS_VECTOR,
+            sql_type: SQL_SS_VECTOR,
+            column_size: buffer_size(3),
+            decimal_digits: 0,
+            app_datetime_interval_code: None,
+            sql_datetime_interval_code: None,
+            app_precision: 0,
+            app_scale: 0,
+            parameter_value_ptr: std::ptr::null_mut(),
+            buffer_length: 0,
+            strlen_or_ind_ptr: std::ptr::null_mut(),
+            octet_length_ptr: std::ptr::null_mut(),
+        };
+        let len = |n: usize| SQL_LEN_DATA_AT_EXEC_OFFSET - n as SqlLen;
+        for (indicator, expected) in [
+            (SQL_DATA_AT_EXEC, Ok((3, VectorBaseType::Float32))),
+            (
+                SQL_LEN_DATA_AT_EXEC_OFFSET,
+                Ok((3, VectorBaseType::Float32)),
+            ),
+            (len(buffer_size(3)), Ok((3, VectorBaseType::Float32))),
+            (len(buffer_size(3) + 3), Ok((3, VectorBaseType::Float32))),
+            (len(buffer_size(4)), Err(VectorError::BufferSize)),
+            (len(10), Err(VectorError::BufferSize)),
+        ] {
+            let result = dae_vector_shape(&binding, indicator).map_err(|error| match error {
+                ParamBuildError::Vector(error) => error,
+                other => panic!("unexpected {other:?}"),
+            });
+            assert_eq!(result, expected, "indicator {indicator}");
+        }
+
+        let put = |dimensions: i16, base_type: i32| {
+            let mut bytes = vec![0u8; buffer_size(4)];
+            unsafe {
+                bytes
+                    .as_mut_ptr()
+                    .cast::<SqlSsVectorLayout>()
+                    .write_unaligned(SqlSsVectorLayout {
+                        dimensions,
+                        base_type,
+                        data: std::ptr::null_mut(),
+                    })
+            };
+            bytes.truncate(buffer_size(dimensions as usize));
+            bytes
+        };
+        for (buffer, expected) in [
+            (put(3, 0), Ok("vector(3)")),
+            (put(4, 0), Err(VectorError::BufferSize)),
+            (put(3, 1), Err(VectorError::BaseType)),
+        ] {
+            let result = buffered_dae_to_rpc("@P1".into(), &binding, None, &buffer, false, false)
+                .map(|(rpc, _)| {
+                    mssql_tds::test_client_support::rpc_parameter_declaration(&rpc).unwrap()
+                })
+                .map_err(|error| match error {
+                    ParamBuildError::Vector(error) => error,
+                    other => panic!("unexpected {other:?}"),
+                });
+            assert_eq!(result, expected.map(String::from));
+        }
+        binding.decimal_digits = 1;
+        assert!(
+            buffered_dae_to_rpc("@P1".into(), &binding, None, &put(3, 1), false, false).is_ok(),
+            "a FLOAT16 binding takes a FLOAT16 struct"
+        );
+    }
+
     /// msodbcsql takes a data-at-execution vector's shape from `ColumnSize`
     /// and never reads the bound struct (`sqlccmd.cpp:7698-7700`), for both
     /// `SQL_DATA_AT_EXEC` and `SQL_LEN_DATA_AT_EXEC(n)`. The value pointer is
@@ -8375,7 +8501,11 @@ mod tests {
             base_type: 0,
             data: std::ptr::null_mut(),
         };
-        for indicator in [SQL_DATA_AT_EXEC, SQL_LEN_DATA_AT_EXEC_OFFSET - 28] {
+        for indicator in [
+            SQL_DATA_AT_EXEC,
+            SQL_LEN_DATA_AT_EXEC_OFFSET,
+            SQL_LEN_DATA_AT_EXEC_OFFSET - 28,
+        ] {
             let mut indicator = indicator;
             let param = BoundParam {
                 input_output_type: SQL_PARAM_INPUT,

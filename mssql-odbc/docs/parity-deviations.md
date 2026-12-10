@@ -1744,3 +1744,36 @@ msodbcsql build is measured.
     (`mssql-odbc/src/conversion/param_convert.rs`). Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
+
+52. **A data-at-execution vector whose `SQLPutData` struct does not match its
+    binding is refused by the driver, and `SQL_LEN_DATA_AT_EXEC(0)` is
+    treated as data-at-execution.** Both drivers declare a data-at-execution
+    vector from `ColumnSize` and `DecimalDigits` (`odbc/sqlccmd.cpp:7704-7708`,
+    `:7725`), and both refuse a `SQL_LEN_DATA_AT_EXEC(n)` that implies another
+    dimension with `22027` when the statement executes (`:7712-7723`).
+    Two cases differ:
+    - A struct put with a different dimension or base type: msodbcsql sends
+      it under the binding's declaration, and the server fails the final
+      `SQLParamData` with `42000` (42204 "The vector dimensions 4 and 3 do
+      not match", or 42206 "Bad Header" for a FLOAT16 struct on a FLOAT32
+      binding). mssql-tds checks every vector against its declaration before
+      sending, so this driver fails the same call with `22027` for the
+      dimension or `22029` for the base type.
+    - `SQL_LEN_DATA_AT_EXEC(0)`, which is -100: msodbcsql's vector code
+      compares strictly below that value (`:7699`, `:7712`). So there it
+      reads the value pointer as a vector struct, and a token that is not a
+      struct sized to `BufferLength` fails the execute with `22027`. This
+      driver treats -100 as data-at-execution like every other length and
+      takes the shape from `ColumnSize`, because a data-at-execution value
+      pointer is an application token it must not dereference.
+
+    **Evidence level: measured.** Same environment as entry 48, `SELECT ?`
+    through `SQLExecDirect`, `SQLParamData` and `SQLPutData`, covering matching,
+    wrong-dimension and wrong-base-type puts, `SQL_LEN_DATA_AT_EXEC(n)` with a
+    matching and a mismatching `n`, and -100 with a zeroed and a valid token
+    struct. The IPD reports the binding's dimension in both drivers. Pinned by
+    `a_data_at_exec_vector_is_shaped_by_its_binding` and
+    `a_data_at_exec_vector_skips_the_struct_check`
+    (`mssql-odbc/src/conversion/param_convert.rs`). Decided by the change author for
+    [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
+    maintainer sign-off is pending review.

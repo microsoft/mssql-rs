@@ -1530,6 +1530,18 @@ pub(super) unsafe fn build_named_params_for_row(
             unsafe { crate::conversion::param_convert::data_at_exec_indicator(&bound_param) };
 
         if let Some(indicator) = dae_indicator {
+            if bound_param.sql_type == crate::api::odbc_types::SQL_SS_VECTOR
+                && matches!(
+                    bound_param.c_type,
+                    crate::api::odbc_types::SQL_C_SS_VECTOR | crate::api::odbc_types::SQL_C_BINARY
+                )
+            {
+                crate::conversion::param_convert::dae_vector_shape(&bound_param, indicator)
+                    .map_err(|source| ParamRowBuildError::Conversion {
+                        parameter: i + 1,
+                        source,
+                    })?;
+            }
             let plan = dae_plan(bound_param.c_type, bound_param.sql_type, udt_names).map_err(
                 |source| ParamRowBuildError::Conversion {
                     parameter: i + 1,
