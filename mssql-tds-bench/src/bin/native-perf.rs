@@ -755,6 +755,34 @@ fn decide(
     Ok(decided)
 }
 
+/// The native sources' changes from the revision in `repo`, one
+/// `git status --porcelain` line each. A Linux clone copied to a Windows perf
+/// VM keeps `core.filemode = true` while Windows reports no executable bit, so
+/// a mode alone is not an edit.
+fn native_source_changes(repo: &Path) -> Result<Vec<String>> {
+    let status = Command::new("git")
+        .current_dir(repo)
+        .args([
+            "-c",
+            "core.filemode=false",
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--",
+            "mssql-tds",
+            "mssql-tds-bench",
+            "mssql-mock-tds",
+        ])
+        .output()?;
+    if !status.status.success() {
+        return Err("could not identify native source state".into());
+    }
+    Ok(std::str::from_utf8(&status.stdout)?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
 fn run_modes(
     scope: &str,
     results: &Path,
@@ -820,19 +848,9 @@ fn run_modes(
     if !rev.status.success() {
         return Err("could not identify candidate revision".into());
     }
-    let status = Command::new("git")
-        .args([
-            "status",
-            "--porcelain",
-            "--untracked-files=normal",
-            "--",
-            "mssql-tds",
-            "mssql-tds-bench",
-            "mssql-mock-tds",
-        ])
-        .output()?;
-    if !status.status.success() {
-        return Err("could not identify native source state".into());
+    let dirty = native_source_changes(Path::new("."))?;
+    if !dirty.is_empty() {
+        println!(">>> Native sources differ from the revision: {dirty:?}");
     }
     let suite_ids = suites.iter().flat_map(|(_, ids)| ids.iter());
     let initial: BTreeMap<_, _> = suite_ids
@@ -842,7 +860,7 @@ fn run_modes(
         "scope": scope, "os": env::consts::OS, "arch": env::consts::ARCH,
         "fixture": if mock.is_some() { "in-tree TCP loopback mock; not SQL Server performance" } else { "SQL Server over TCP" },
         "revision": std::str::from_utf8(&rev.stdout)?.trim(),
-        "dirty_native_sources": !status.stdout.is_empty(),
+        "dirty_native_sources": !dirty.is_empty(), "dirty_native_files": dirty,
         "driver_version": driver.to_string(),
         "server_version": server,
         "threshold": threshold.to_f64(), "confirmation_runs": runs, "quorum": quorum,

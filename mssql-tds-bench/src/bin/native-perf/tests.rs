@@ -3,8 +3,8 @@
 
 use super::{
     Gate, MockEvidence, Run, Sample, allocations, applied_rules, check_historical, command,
-    confirmation_ids, decide, median, mock_evidence, pair_result, records, shares, valid_model,
-    valid_server_cpu,
+    confirmation_ids, decide, median, mock_evidence, native_source_changes, pair_result, records,
+    shares, valid_model, valid_server_cpu,
 };
 use crate::allowances::Allowances;
 use crate::limits::{Dec, Kind, Pair, Rule, judge};
@@ -30,6 +30,43 @@ fn sample(home: &Path, label: &str, id: &str, ns: f64) {
         r#"{"iters":[1,2,3,4,5,6,7,8,9,10],"times":[11,21,32,41,53,64,73,81,92,102]}"#,
     )
     .unwrap();
+}
+
+#[test]
+fn a_file_mode_alone_is_not_a_native_source_change() {
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "git {args:?}: {stderr}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    for (key, value) in [
+        ("core.filemode", "true"),
+        ("core.autocrlf", "false"),
+        ("user.name", "perf"),
+        ("user.email", "perf@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&["config", key, value]);
+    }
+    fs::create_dir(dir.join("mssql-tds")).unwrap();
+    fs::write(dir.join("mssql-tds/run.sh"), "echo\n").unwrap();
+    git(&["add", "mssql-tds/run.sh"]);
+    git(&["update-index", "--chmod=+x", "mssql-tds/run.sh"]);
+    git(&["commit", "-q", "--no-verify", "-m", "script"]);
+    // As on the Windows perf VM: the clone records the executable bit, and the
+    // file on disk has none.
+    assert_eq!(git(&["status", "--porcelain"]), " M mssql-tds/run.sh\n");
+    assert_eq!(native_source_changes(dir).unwrap(), Vec::<String>::new());
+    fs::write(dir.join("mssql-tds/run.sh"), "echo edited\n").unwrap();
+    assert_eq!(native_source_changes(dir).unwrap(), [" M mssql-tds/run.sh"]);
 }
 
 #[test]
