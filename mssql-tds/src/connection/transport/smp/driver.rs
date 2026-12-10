@@ -737,7 +737,7 @@ pub(crate) enum SmpDriverCmd {
     },
     Data {
         entry: Arc<SmpSessionEntry>,
-        /// The whole frame: a zeroed `SMP_HEADER_SIZE` slot the driver stamps at
+        /// The whole frame: an `SMP_HEADER_SIZE` slot the driver stamps at
         /// wire-commit time, followed by the payload.
         frame: Vec<u8>,
         deadline: Option<Instant>,
@@ -768,7 +768,8 @@ enum WriteState {
         buf: Vec<u8>,
         cursor: usize,
         deadline: Option<Instant>,
-        /// `buf` is the driver's coalescing buffer, kept for reuse once written.
+        /// `buf` is the driver's coalescing buffer, kept for reuse once written;
+        /// otherwise a sender's `DATA` frame, handed back for a later one.
         reusable: bool,
     },
     /// All bytes accepted by `poll_write`; now flushing transport buffers.
@@ -1073,6 +1074,8 @@ impl SmpDriver {
                     let (written, reusable, deadline) = (std::mem::take(buf), *reusable, *deadline);
                     if reusable {
                         io.coalesce_buf = written;
+                    } else {
+                        self.shared.recycle_frame(written);
                     }
                     io.write = WriteState::Flushing { deadline };
                 }
@@ -1137,10 +1140,14 @@ impl SmpDriver {
                     if !reusable {
                         let mut joined = take_coalesce_buf(&mut io.coalesce_buf);
                         joined.extend_from_slice(&buf);
-                        buf = joined;
+                        self.shared
+                            .recycle_frame(std::mem::replace(&mut buf, joined));
                         reusable = true;
                     }
                     buf.extend_from_slice(next.bytes.as_slice());
+                    if let FrameBytes::Data(frame) = next.bytes {
+                        self.shared.recycle_frame(frame);
+                    }
                     io.batch_done.extend(next.done_tx);
                     deadline = earliest(deadline, next.deadline);
                 }
@@ -4153,6 +4160,125 @@ mod tests {
                 (0..4).map(|sid| (SmpFlags::Fin, sid)).collect::<Vec<_>>()
             );
         }
+    }
+
+    /// A queued frame's payload: its length and bytes differ from the frames
+    /// around it, so a buffer kept with a previous frame's bytes corrupts it.
+    fn queued_payload(sid: u16, seq: u32) -> Vec<u8> {
+        let len = 40 + (usize::from(sid) * 97 + seq as usize * 61) % 300;
+        vec![(sid as u8).wrapping_mul(16).wrapping_add(seq as u8); len]
+    }
+
+    fn counting_stream(client_io: DuplexStream, delimits: bool) -> CountingWrites {
+        CountingWrites {
+            inner: client_io,
+            delimits,
+            writes: Arc::new(AtomicUsize::new(0)),
+            flushes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Waits until the `ACK` granting `session` the peer's window up to `window`
+    /// was dispatched, rather than for a time that may end before it.
+    async fn wait_for_peer_window(session: &SmpSession, window: u32) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.peer_window() != window {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the ACK is dispatched");
+    }
+
+    /// A frame queued after the one before it was written fills that frame's
+    /// buffer, so a long message allocates one: over a stream that delimits its
+    /// writes (TLS, named pipes), where each frame is written alone from its
+    /// sender's buffer. The buffer grows only to the largest frame it carries,
+    /// whatever the previous frame left in it, so it is kept at that size.
+    #[tokio::test]
+    async fn queued_frames_fill_the_buffer_of_a_written_frame() {
+        const FRAMES: u32 = 32;
+        let (client_io, mut server_io) = tokio::io::duplex(1024 * 1024);
+        let mux = SmpMultiplexer::start(
+            Box::new(counting_stream(client_io, true)),
+            INITIAL_SMP_WINDOW,
+        );
+        let s = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        write_smp_frame(&mut server_io, SmpHeader::ack(0, 0, FRAMES), &[]).await;
+        wait_for_peer_window(&s, FRAMES).await;
+
+        let reader = tokio::spawn(async move {
+            for seq in 1..=FRAMES {
+                let (hdr, body) = read_smp_frame(&mut server_io).await;
+                assert_eq!((hdr.sid, hdr.seqnum), (0, seq));
+                assert_eq!(body, queued_payload(0, seq));
+            }
+        });
+        for seq in 1..=FRAMES {
+            s.send_data_with_hook(&queued_payload(0, seq), None, None, true, false, || {})
+                .await
+                .unwrap();
+        }
+        reader.await.unwrap();
+        assert_eq!(
+            mux.data_frame_paths(),
+            (0, FRAMES as usize),
+            "(inline, queued)"
+        );
+        assert_eq!(mux.frame_buffers(), (1, 1), "(allocated, kept)");
+        let largest = (1..=FRAMES)
+            .map(|seq| SMP_HEADER_SIZE + queued_payload(0, seq).len())
+            .max();
+        assert_eq!(mux.kept_frame_capacities(), Vec::from_iter(largest));
+    }
+
+    /// Frames coalesced into one write hand their buffers back too, and the
+    /// connection keeps at most 4 of them: here 16 frames queued
+    /// before the driver task runs, then 4 more that need no allocation.
+    #[tokio::test]
+    async fn coalesced_frames_hand_back_their_buffers_up_to_the_spare_limit() {
+        let (client_io, mut server_io) = tokio::io::duplex(1024 * 1024);
+        let mux = SmpMultiplexer::start(
+            Box::new(counting_stream(client_io, false)),
+            INITIAL_SMP_WINDOW,
+        );
+        let sessions: Vec<_> = (0..4).map(|_| mux.open_session().unwrap()).collect();
+        for seq in 1..=4 {
+            for (sid, session) in (0u16..).zip(&sessions) {
+                queue_data(session, &queued_payload(sid, seq))
+                    .now_or_never()
+                    .expect("within the window and the quota")
+                    .unwrap();
+            }
+        }
+        for sid in 0..4u16 {
+            let (syn, _) = read_smp_frame(&mut server_io).await;
+            assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sid));
+        }
+        for seq in 1..=4 {
+            for sid in 0..4u16 {
+                let (hdr, body) = read_smp_frame(&mut server_io).await;
+                assert_eq!((hdr.sid, hdr.seqnum), (sid, seq));
+                assert_eq!(body, queued_payload(sid, seq));
+            }
+        }
+        assert_eq!(mux.frame_buffers(), (16, 4), "(allocated, kept)");
+
+        write_smp_frame(&mut server_io, SmpHeader::ack(0, 0, 8), &[]).await;
+        wait_for_peer_window(&sessions[0], 8).await;
+        for seq in 5..=8 {
+            queue_data(&sessions[0], &queued_payload(0, seq))
+                .now_or_never()
+                .expect("within the window and the quota")
+                .unwrap();
+        }
+        for seq in 5..=8 {
+            let (hdr, body) = read_smp_frame(&mut server_io).await;
+            assert_eq!((hdr.sid, hdr.seqnum), (0, seq));
+            assert_eq!(body, queued_payload(0, seq));
+        }
+        assert_eq!(mux.frame_buffers(), (16, 4), "(allocated, kept)");
     }
 
     /// A coalesced batch is retried byte for byte across partial and pending

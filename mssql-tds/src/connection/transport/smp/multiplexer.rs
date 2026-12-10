@@ -20,10 +20,17 @@ use crate::connection::transport::smp::driver::{
 };
 use crate::connection::transport::smp::header::SMP_HEADER_SIZE;
 use crate::connection::transport::smp::session::{
-    SmpRecvGrowthPool, SmpRecvWindow, SmpSessionCore, SmpSessionState,
+    MAX_LOCAL_INFLIGHT_SENDS_PER_SID, SmpRecvGrowthPool, SmpRecvWindow, SmpSessionCore,
+    SmpSessionState,
 };
 use crate::core::{CancelHandle, TdsResult};
 use crate::error::{Error, TimeoutErrorType};
+
+/// Written `DATA` frame buffers a connection keeps for its senders' next queued
+/// frames. A session queues at most [`MAX_LOCAL_INFLIGHT_SENDS_PER_SID`] frames for
+/// the driver task, so one long message cycles through about that many, and an
+/// idle connection keeps at most this many frames' worth of memory.
+const SPARE_FRAMES: usize = MAX_LOCAL_INFLIGHT_SENDS_PER_SID as usize;
 
 #[derive(Debug, Clone)]
 pub(crate) enum FatalSmpError {
@@ -221,12 +228,18 @@ pub(crate) struct SmpShared {
     /// Commands queued for the driver task that it has not taken yet: frames are
     /// written inline only while there are none, so none waits behind them.
     queued_cmds: AtomicUsize,
+    /// Buffers of written `DATA` frames, which the driver task hands back for the
+    /// next queued frame, at most [`SPARE_FRAMES`].
+    spare_frames: Mutex<Vec<Vec<u8>>>,
     /// `DATA` frames sent inline and through the driver task's queue, so a test
     /// can assert which path its sends took.
     #[cfg(test)]
     inline_data_frames: AtomicUsize,
     #[cfg(test)]
     queued_data_frames: AtomicUsize,
+    /// Queued `DATA` frames that found no spare buffer.
+    #[cfg(test)]
+    frame_buffers_allocated: AtomicUsize,
     /// Runs once a `DATA` frame's send credit is reserved and before the frame is
     /// queued, with its session locked: when a driver task ending on another
     /// thread leaves the sender a closed queue.
@@ -268,10 +281,13 @@ impl SmpShared {
             caught_up: AtomicU64::new(0),
             caught_up_notify: Notify::new(),
             queued_cmds: AtomicUsize::new(0),
+            spare_frames: Mutex::new(Vec::new()),
             #[cfg(test)]
             inline_data_frames: AtomicUsize::new(0),
             #[cfg(test)]
             queued_data_frames: AtomicUsize::new(0),
+            #[cfg(test)]
+            frame_buffers_allocated: AtomicUsize::new(0),
             #[cfg(test)]
             before_data_queued: Mutex::new(None),
         }
@@ -355,6 +371,38 @@ impl SmpShared {
     /// session's own order is kept by its fences ([`write_inline`]).
     pub(crate) fn has_queued_cmds(&self) -> bool {
         self.queued_cmds.load(Ordering::Relaxed) > 0
+    }
+
+    /// An empty buffer for a queued `DATA` frame of `len` bytes: a written
+    /// frame's ([`Self::recycle_frame`]) when one is spare, grown only to fit,
+    /// so a kept buffer holds no more than the largest frame it carried.
+    fn frame_buffer(&self, len: usize) -> Vec<u8> {
+        let spare = self
+            .spare_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        let Some(mut frame) = spare else {
+            #[cfg(test)]
+            self.frame_buffers_allocated.fetch_add(1, Ordering::Relaxed);
+            return Vec::with_capacity(len);
+        };
+        // Cleared first: a reservation counts past the written frame still in it.
+        frame.clear();
+        frame.reserve_exact(len);
+        frame
+    }
+
+    /// Keeps a written `DATA` frame's buffer for the next queued frame, unless
+    /// [`SPARE_FRAMES`] are already kept.
+    pub(crate) fn recycle_frame(&self, frame: Vec<u8>) {
+        let mut spare = self
+            .spare_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if spare.len() < SPARE_FRAMES {
+            spare.push(frame);
+        }
     }
 
     /// Counts a `DATA` frame sent inline or queued for the driver task.
@@ -796,6 +844,33 @@ impl SmpMultiplexer {
         )
     }
 
+    /// Queued `DATA` frames that allocated a buffer, and the written frames'
+    /// buffers kept for later ones.
+    #[cfg(test)]
+    pub(crate) fn frame_buffers(&self) -> (usize, usize) {
+        (
+            self.shared.frame_buffers_allocated.load(Ordering::Relaxed),
+            self.shared
+                .spare_frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+        )
+    }
+
+    /// The capacity of each buffer kept for a later frame: the memory an idle
+    /// connection holds for them.
+    #[cfg(test)]
+    pub(crate) fn kept_frame_capacities(&self) -> Vec<usize> {
+        self.shared
+            .spare_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(Vec::capacity)
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn growth_pool_available(&self) -> u32 {
         self.growth_pool.available()
@@ -1105,8 +1180,11 @@ impl SmpSession {
             return Ok(Enqueued::NoCredit);
         }
         // The payload's only copy: the driver stamps the header slot in place and
-        // writes this buffer as is.
-        let mut frame = Vec::with_capacity(SMP_HEADER_SIZE + payload.len());
+        // writes this buffer as is, then hands it back for a later frame.
+        let mut frame = self
+            .mux
+            .shared
+            .frame_buffer(SMP_HEADER_SIZE + payload.len());
         frame.resize(SMP_HEADER_SIZE, 0);
         frame.extend_from_slice(payload);
         let (done_tx, done_rx) = if await_write {
@@ -1423,6 +1501,17 @@ impl SmpSession {
             .unwrap_or_else(PoisonError::into_inner)
             .recv_queue
             .len()
+    }
+
+    /// The peer's send window, the highest sequence number its `ACK`s granted
+    /// (`HighWaterForSend`), for tests that wait for an `ACK` to be dispatched.
+    #[cfg(test)]
+    pub(crate) fn peer_window(&self) -> u32 {
+        self.entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .high_water_for_send
     }
 }
 

@@ -480,6 +480,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   removed the per-call cost MARS added to single-row fetches and
   `SQLGetData` probes.
 
+- `mssql-tds`: on a MARS connection, request packets that the multiplexer's
+  writer task sends fill the buffers of frames it already wrote instead of
+  allocating one per packet; a connection keeps at most four such buffers,
+  each no larger than the largest packet it carried.
+
 ### Removed
 
 - `mssql-tds`: the public `connection::odbc_authentication_transformer`,
