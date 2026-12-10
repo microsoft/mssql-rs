@@ -486,6 +486,13 @@ containers): the server streams up to the advertised credit with no error, up to
 these versions. SQL Server itself still advertises four packets and ACKs every two, so
 client-to-server throughput is unchanged: a 1 MiB batch through a MARS request takes 2.5× as long
 as over plain TDS on SQL Server 2025, and 2.8× with TLS.
+A message of P packets waits ⌈(P − 4) / 2⌉ round trips for credit: 64 for a 1 MiB batch at the
+default packet size of 8,000, and 31 at 16,368 (SQL Server 2025 `17.0.5065.9`). The cost follows
+the round trips, not the bytes. Over loopback with TLS in one VM, each round trip took about
+255–260 µs at either packet size. There the batch took 4.2× as long as over plain TDS at 8,000 and
+3.0× at 16,368, and an 8-packet parameter list 1.5×. Microsoft ODBC Driver 18 (`18.7.2.1`) waits
+the same: with MARS on, it took as long as this driver for every such message (the 1 MiB batch
+19.9 ms against 20.6; a 1 MiB `varbinary(max)` parameter at 16,368 bytes 14.8 ms against 15.9).
 
 Beyond about 64 packets, credit stops being the limit; **ACK frequency** is. With 64 packets of
 credit and an ACK every 16, the server still holds 31–60 credits after each burst of DATA, but its
@@ -507,7 +514,10 @@ and an ACK every 2, and never grows. With it, a 4 MiB read through a MARS reques
 535 / 354 MiB/s (TLS off / on) on SQL Server 2025, against 539 / 403 MiB/s over plain TDS.
 
 **Authoritative source.** Empirical measurement against `mcr.microsoft.com/mssql/server`
-`2017-latest`, `2019-latest`, `2022-latest`, and `2025-latest`.
+`2017-latest`, `2019-latest`, `2022-latest`, and `2025-latest`. The send window was measured on
+SQL Server 2025 `17.0.5065.9` (Linux container, 16 CPUs), with a Linux client on the same VM over
+loopback with TLS. It compared `mssql-tds` against Microsoft ODBC Driver 18 `18.7.2.1` at packet
+sizes 8,000 and 16,368.
 
 **Pinned by.** `mssql-tds/src/connection/transport/smp/session.rs` +
 `wide_window_admits_full_credit_and_acks_every_quarter`,
@@ -525,7 +535,11 @@ and an ACK every 2, and never grows. With it, a 4 MiB read through a MARS reques
 first connection and the one session recovery opens);
 live `mssql-tds/tests/test_mars_live.rs` on each version, including
 `live_mars_large_reads_grow_per_request_and_keep_growth_per_lease` and
-`live_mars_interleaved_large_reads_share_window_growth`.
+`live_mars_interleaved_large_reads_share_window_growth`. The send window:
+`mssql-tds/src/connection/transport/smp/driver.rs` +
+`send_blocks_at_window_and_wakes_on_ack_and_cancel_writes_zero_bytes`, and
+`mssql-tds/tests/test_mars.rs` + `mock_mars_multi_packet_request_waits_for_send_window`, against
+the mock's four packets and an ACK every two.
 
 ## MC-SMP 3.1.4.4 — `FIN` on a session whose request is still running
 
