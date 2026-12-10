@@ -4936,8 +4936,234 @@ async fn mock_mars_request_session_bulk_copy_charges_its_admission_once() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// A request admitted beside another, here a dropped request whose session still
-/// settles, does not ask the server for an uncertain environment: the request
+/// A wait a MARS request can meet between its call and its send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChargedWait {
+    /// Admission, behind a request carrying a connection reset.
+    Admission,
+    /// The transaction lock, which a sibling request's BEGIN holds.
+    TransactionLock,
+}
+
+/// A request crossed with a [`ChargedWait`], and when its clock starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChargedRequest {
+    /// A primary command with a 3 s timeout.
+    PrimaryCommand,
+    /// A `TdsRequest` command with a 3 s timeout.
+    RequestCommand,
+    /// A primary bulk copy's bulk load, its 3 s timeout started before the wait.
+    PrimaryBulkLoadStarted,
+    /// A primary bulk copy's bulk load, its 3 s timeout started when writing begins.
+    PrimaryBulkLoadAtWrite,
+    /// A primary bulk copy's metadata query, its 3 s timeout started before the wait.
+    PrimaryMetadataQueryStarted,
+    /// A bulk load on a session a request hands out, its 3 s timeout started once
+    /// the session is acquired.
+    SessionBulkLoadStarted,
+    /// A bulk load on a session a request hands out, its 3 s timeout started when
+    /// writing begins.
+    SessionBulkLoadAtWrite,
+}
+
+/// Runs `request` on a MARS connection while it waits about 1.8 s for `wait`
+/// before its send, so that a wait charged twice in whole seconds uses up the
+/// request's 3 s; the server answers it 10 s late. Returns how it ended and how
+/// long it took from the instant its clock counts from.
+async fn charged_wait_row(
+    wait: ChargedWait,
+    request: ChargedRequest,
+) -> (mssql_tds::core::TdsResult<()>, Duration) {
+    use mssql_mock_tds::ResultSetResponse;
+    use mssql_tds::connection::bulk_copy::BulkCopy;
+
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let held = Duration::from_millis(1800);
+    let late = Duration::from_secs(10);
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            "SELECT CARRY",
+            int_rows_response("v", &[1]).with_delay(held),
+        );
+        reg.register(
+            mssql_mock_tds::TM_BEGIN_DELAY_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(held),
+        );
+        reg.register("SELECT LATE", int_rows_response("v", &[1]).with_delay(late));
+        reg.register(
+            "INSERT BULK [dbo].[t] ([id] int)",
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(late),
+        );
+        reg.register_result_sets(
+            DBO_T_METADATA_QUERY,
+            vec![
+                ResultSetResponse::new(int_rows_response("", &[0]).with_delay(late), Vec::new()),
+                ResultSetResponse::new(int_rows_response("id", &[]), Vec::new()),
+                ResultSetResponse::new(int_rows_response("colid", &[]), Vec::new()),
+            ],
+        );
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let holder = match wait {
+        ChargedWait::Admission => {
+            client.try_prepare_reset_connection(false).unwrap();
+            let mut carrier = client.create_request().unwrap();
+            let carried = tokio::spawn(async move {
+                carrier.execute("SELECT CARRY".to_string(), ()).await?;
+                drain_request(&mut carrier).await
+            });
+            // The carrier's request reached the server with the reset bit
+            // (`MS-TDS 2.2.3.1.2`), so admissions now wait for its acknowledgement.
+            wait_for_smp_details(&store, |smp| !reset_bits(smp).is_empty()).await;
+            carried
+        }
+        ChargedWait::TransactionLock => {
+            let mut sibling = client.create_request().unwrap();
+            let begun = tokio::spawn(async move {
+                sibling
+                    .begin_transaction_with_options(
+                        TransactionIsolationLevel::ReadCommitted,
+                        None,
+                        (),
+                    )
+                    .await
+            });
+            wait_for_smp_details(&store, |smp| {
+                smp.tds_packets.iter().any(|p| p.packet_type == 0x0E)
+            })
+            .await;
+            begun
+        }
+    };
+    let timeout = Duration::from_secs(3);
+    let row = [GatedIntRow {
+        value: 1,
+        gate: None,
+    }];
+    let mut session_request = client.create_request().unwrap();
+    let (outcome, took) = match request {
+        ChargedRequest::PrimaryCommand => {
+            let started = std::time::Instant::now();
+            let options = ExecuteOptions {
+                timeout: Some(3),
+                ..Default::default()
+            };
+            let outcome = client
+                .execute("SELECT LATE".to_string(), options)
+                .await
+                .map(drop);
+            (outcome, started.elapsed())
+        }
+        ChargedRequest::RequestCommand => {
+            let started = std::time::Instant::now();
+            let options = ExecuteOptions {
+                timeout: Some(3),
+                ..Default::default()
+            };
+            let outcome = session_request
+                .execute("SELECT LATE".to_string(), options)
+                .await
+                .map(drop);
+            (outcome, started.elapsed())
+        }
+        ChargedRequest::PrimaryBulkLoadStarted
+        | ChargedRequest::PrimaryBulkLoadAtWrite
+        | ChargedRequest::PrimaryMetadataQueryStarted => {
+            let mut bulk = BulkCopy::new(&mut client, "dbo.t").timeout(timeout);
+            if request != ChargedRequest::PrimaryMetadataQueryStarted {
+                bulk = bulk.with_destination_metadata_for_test(int_destination());
+            }
+            let started = std::time::Instant::now();
+            if request != ChargedRequest::PrimaryBulkLoadAtWrite {
+                bulk.start_timeout_at(started);
+            }
+            let outcome = bulk.write_to_server_zerocopy(row).await.map(drop);
+            (outcome, started.elapsed())
+        }
+        ChargedRequest::SessionBulkLoadStarted | ChargedRequest::SessionBulkLoadAtWrite => {
+            let session = session_request
+                .acquire_session_mut(true, Some(30), None)
+                .await
+                .expect("admitted beside the BEGIN");
+            let mut bulk = BulkCopy::new(session, "dbo.t")
+                .timeout(timeout)
+                .with_destination_metadata_for_test(int_destination());
+            let started = std::time::Instant::now();
+            if request == ChargedRequest::SessionBulkLoadStarted {
+                bulk.start_timeout();
+            }
+            let outcome = bulk.write_to_server_zerocopy(row).await.map(drop);
+            (outcome, started.elapsed())
+        }
+    };
+    drop(session_request);
+    let _ = holder.await;
+    let _ = client.close_connection().await;
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    let objections = mock_objections(&store).await;
+    assert!(
+        objections.is_empty(),
+        "{wait:?} {request:?}: {objections:?}"
+    );
+    (outcome, took)
+}
+
+/// A wait before a request's send is charged once, to the one deadline the
+/// request has, on every path that meets it, however its clock started. An
+/// admission is charged in whole seconds, to a primary command, a `TdsRequest`
+/// command and a primary bulk copy's bulk load, whose started timeout counts it
+/// instead. The transaction lock's wait is charged exactly, on a `TdsRequest`
+/// command, a primary bulk copy's bulk load and metadata query, and a bulk load
+/// on a session a request hands out. The server answers each request late, so
+/// each times out when its budget runs out: 3 s after its clock started, or,
+/// for an admission's whole-second charge, 3 s after the admission less its
+/// whole seconds. A wait charged twice ends the request a second or more early.
+#[tokio::test]
+async fn mock_mars_wait_before_a_send_is_charged_once_on_every_path() {
+    use ChargedRequest::*;
+    let rows = [
+        (ChargedWait::Admission, PrimaryCommand),
+        (ChargedWait::Admission, RequestCommand),
+        (ChargedWait::Admission, PrimaryBulkLoadStarted),
+        (ChargedWait::Admission, PrimaryBulkLoadAtWrite),
+        (ChargedWait::TransactionLock, RequestCommand),
+        (ChargedWait::TransactionLock, PrimaryBulkLoadStarted),
+        (ChargedWait::TransactionLock, PrimaryBulkLoadAtWrite),
+        (ChargedWait::TransactionLock, PrimaryMetadataQueryStarted),
+        (ChargedWait::TransactionLock, SessionBulkLoadStarted),
+        (ChargedWait::TransactionLock, SessionBulkLoadAtWrite),
+    ];
+    let outcomes = futures::future::join_all(
+        rows.iter()
+            .map(|&(wait, request)| Box::pin(charged_wait_row(wait, request))),
+    )
+    .await;
+    let mut failures = Vec::new();
+    for ((wait, request), (outcome, took)) in rows.into_iter().zip(outcomes) {
+        // The admission of about 1.8 s is charged in whole seconds, so its
+        // request's 3 s run on for the 0.8 s the charge leaves out, unless a
+        // started copy's deadline ends them first.
+        let lasts = match (wait, request) {
+            (ChargedWait::Admission, PrimaryBulkLoadStarted)
+            | (ChargedWait::TransactionLock, _) => Duration::from_secs(3),
+            (ChargedWait::Admission, _) => Duration::from_millis(3800),
+        };
+        let ok = matches!(outcome, Err(Error::TimeoutError(_)))
+            && took >= lasts - Duration::from_millis(150)
+            && took < lasts + Duration::from_millis(500);
+        if !ok {
+            failures.push(format!(
+                "{wait:?} {request:?}: {outcome:?} after {took:?}, expected about {lasts:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
 /// still running may copy an older environment back over the answer
 /// (spec-ambiguities.md, MS-TDS 2.2.7.9). The environment stays unknown, so
 /// bindings keep their caches of it gated, until a request admitted alone asks.
