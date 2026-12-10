@@ -294,7 +294,7 @@ impl Credentials {
         let own_realm = |t: &Listed| {
             tgs_realm(&t.server)
                 .zip(realm.as_deref())
-                .is_some_and(|(granted, own)| granted.eq_ignore_ascii_case(own))
+                .is_some_and(|(granted, own)| same_name(granted, own))
         };
         let tgs = |t: &Listed| tgs_realm(&t.server).is_some();
         let tgt = last(tickets, |t| own_realm(t) && t.ticket.usable())
@@ -793,11 +793,23 @@ fn tgs_realm(server: &str) -> Option<&str> {
     (service.eq_ignore_ascii_case("krbtgt") && !realm.is_empty()).then_some(realm)
 }
 
+/// Whether two parts of Kerberos names are the same to the platform's
+/// Kerberos library, which finds the tickets a login presents: to Windows',
+/// ignoring case; to MIT krb5's, byte for byte, as it compares principals.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn same_name(one: &str, other: &str) -> bool {
+    if cfg!(windows) {
+        one.eq_ignore_ascii_case(other)
+    } else {
+        one == other
+    }
+}
+
 /// Whether `server`, a ticket's service principal, is the one `spn` names:
 /// `service/host[:port]` as it is, or a host-based `service@host` as the
-/// Kerberos library turns it into a principal, `service/host`. A realm the
-/// SPN names must be the ticket's; without one, any realm matches. Case is
-/// ignored.
+/// Kerberos library turns it into a principal, `service/host`, the host in
+/// lower case. A realm the SPN names must be the ticket's; without one, any
+/// realm matches. Names compare as the platform's library compares them.
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) fn names_spn(server: &str, spn: &str) -> bool {
     let (server, server_realm) = server.rsplit_once('@').unwrap_or((server, ""));
@@ -806,12 +818,11 @@ pub(crate) fn names_spn(server: &str, spn: &str) -> bool {
         (name.to_string(), realm)
     } else {
         match spn.split_once('@') {
-            Some((service, host)) => (format!("{service}/{host}"), ""),
+            Some((service, host)) => (format!("{service}/{}", host.to_ascii_lowercase()), ""),
             None => (spn.to_string(), ""),
         }
     };
-    server.eq_ignore_ascii_case(&spn)
-        && (realm.is_empty() || server_realm.eq_ignore_ascii_case(realm))
+    same_name(server, &spn) && (realm.is_empty() || same_name(server_realm, realm))
 }
 
 /// Whether `server`, a ticket's service principal, is for the service a
@@ -826,7 +837,7 @@ fn for_another_host(server: &str, spn: &str) -> bool {
     };
     let name = server.rsplit_once('@').map_or(server, |(name, _)| name);
     name.split_once('/').is_some_and(|(other, other_host)| {
-        other.eq_ignore_ascii_case(service) && !other_host.eq_ignore_ascii_case(host)
+        same_name(other, service) && !same_name(other_host, &host.to_ascii_lowercase())
     })
 }
 
@@ -1117,7 +1128,7 @@ mod tests {
         assert!(names_spn(server, "MSSQLSvc/sql.example.local:1433"));
         assert!(names_spn(
             server,
-            "mssqlsvc/SQL.example.local:1433@EXAMPLE.LOCAL"
+            "MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL"
         ));
         assert!(!names_spn(server, "MSSQLSvc/sql.example.local:1434"));
         assert!(!names_spn(server, "MSSQLSvc@sql.example.local"));
@@ -1126,10 +1137,94 @@ mod tests {
             server,
             "MSSQLSvc/sql.example.local:1433@OTHER.LOCAL"
         ));
-        // A host-based name becomes `service/host`, without a port.
+        // Case is as the platform's library takes it: Windows' ignores it,
+        // MIT krb5's compares names as they are.
+        assert_eq!(
+            names_spn(server, "mssqlsvc/SQL.example.local:1433"),
+            cfg!(windows)
+        );
+        assert_eq!(
+            names_spn(server, "MSSQLSvc/sql.example.local:1433@example.local"),
+            cfg!(windows)
+        );
+        // A host-based name becomes `service/host`, without a port, the host
+        // in lower case, as the library puts it in the principal.
         let host_based = "MSSQLSvc/sql.example.local@EXAMPLE.LOCAL";
         assert!(names_spn(host_based, "MSSQLSvc@sql.example.local"));
+        assert!(names_spn(host_based, "MSSQLSvc@SQL.Example.Local"));
         assert!(!names_spn(host_based, "MSSQLSvc@sql"));
+        assert_eq!(
+            names_spn(host_based, "mssqlsvc@sql.example.local"),
+            cfg!(windows)
+        );
+        assert_eq!(
+            names_spn(
+                "MSSQLSvc/SQL.example.local@EXAMPLE.LOCAL",
+                "MSSQLSvc@sql.example.local"
+            ),
+            cfg!(windows)
+        );
+    }
+
+    /// Names in another case are the same only to Windows' library. To MIT
+    /// krb5's, a ticket for the SPN in another case is not its ticket, even
+    /// ending later, and does not serve for a missing ticket-granting
+    /// ticket; nor is a ticket-granting ticket for the client's realm in
+    /// another case its own realm's. A host-based SPN's host is the same in
+    /// any case: the library puts it in lower case.
+    #[test]
+    fn names_in_another_case_are_the_same_only_on_windows() {
+        let spn = "MSSQLSvc/sql:1433";
+        let exact = listed("MSSQLSvc/sql:1433@EXAMPLE.LOCAL", 150, false, 18);
+        let other_case = listed("mssqlsvc/sql:1433@EXAMPLE.LOCAL", 300, false, 23);
+        let mut both = cache(false);
+        both.read_tickets(&[exact, other_case.clone()], Some(spn));
+        assert_eq!(
+            both.service_ticket.flatten().and_then(|t| t.ends),
+            Some(if cfg!(windows) { 300 } else { 150 })
+        );
+
+        let mut only_other_case = cache(false);
+        only_other_case.read_tickets(std::slice::from_ref(&other_case), Some(spn));
+        assert_eq!(
+            only_other_case.service_ticket.flatten().is_some(),
+            cfg!(windows)
+        );
+        assert_eq!(
+            only_other_case.missing_ticket_finding().is_some(),
+            !cfg!(windows)
+        );
+
+        let mut realms = cache(false);
+        realms.principal = Some("testuser@EXAMPLE.LOCAL".to_string());
+        realms.read_tickets(
+            &[
+                listed("krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL", 100, true, 18),
+                listed("krbtgt/example.local@example.local", 200, false, 18),
+            ],
+            None,
+        );
+        assert_eq!(
+            realms.state,
+            if cfg!(windows) {
+                State::Valid
+            } else {
+                State::Expired
+            }
+        );
+
+        let mut host = cache(false);
+        host.read_tickets(
+            &[listed(
+                "MSSQLSvc/sql.example.local@EXAMPLE.LOCAL",
+                200,
+                false,
+                18,
+            )],
+            Some("MSSQLSvc@SQL.Example.Local"),
+        );
+        assert!(host.service_ticket.flatten().is_some(), "{host:#?}");
+        assert!(!host.valid_ticket_for_another_host, "{host:#?}");
     }
 
     fn listed(server: &str, ends: i64, expired: bool, etype: i32) -> Listed {
