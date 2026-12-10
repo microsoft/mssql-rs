@@ -465,6 +465,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   write went out as one packet of any length, and one over 64 KB wrapped its
   Length.
 
+- `mssql-tds`: an ATTENTION that cancels a request now carries no data, as
+  MS-TDS 2.2.3.1.1 requires. Before, some cancellation paths sent it with an
+  empty 4-byte ALL_HEADERS.
+
 - `mssql-tds`: a parallel TCP connect now aborts its remaining attempts when it is cancelled
   or the login deadline expires. Before, those attempts kept their sockets
   open until the OS connect timeout (AB#49293).
