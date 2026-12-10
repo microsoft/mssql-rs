@@ -1773,6 +1773,13 @@ async fn mock_mars_cleanup_that_does_not_settle_retires_the_connection() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // The unacknowledged ATTENTION retired the connection at once
+    // (`NetworkTransport::set_known_dead`), so the cleanup found its session
+    // closed and invalidated the response it skipped.
+    assert_eq!(
+        client.mars_env_uncertain_and_recovery_disabled(),
+        Some((true, true))
+    );
     assert!(matches!(
         client.execute_request("SELECT OK".to_string(), ()).await,
         Err(Error::ConnectionClosed(_))

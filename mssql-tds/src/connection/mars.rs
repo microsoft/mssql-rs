@@ -2105,12 +2105,13 @@ impl MarsConnection {
             self.invalidate_skipped_response();
         }
         match settlement {
-            SmpSettlement::Clean => self.checkin_session(net),
+            // The cache keeps only clean sessions, so it closes one the server ended.
+            SmpSettlement::Clean | SmpSettlement::Ended => self.checkin_session(net),
             SmpSettlement::Discard => {
                 net.discard_unread();
                 self.checkin_session(net);
             }
-            SmpSettlement::Close | SmpSettlement::Ended => drop(net),
+            SmpSettlement::Close => drop(net),
             SmpSettlement::Unsettleable => {
                 warn!(
                     "A MARS session whose request may still run cannot be settled; retiring physical connection"
@@ -2211,40 +2212,51 @@ impl MarsConnection {
                 return;
             };
             drop(carrier);
-            match net.smp_settlement() {
-                SmpSettlement::Clean if finished => mars.checkin_session(net),
-                SmpSettlement::Ended if finished => drop(net),
-                // Only the packets framing the response's final DONE are left.
-                SmpSettlement::Tail if finished => {
-                    let deadline = tokio::time::Instant::now() + DIRTY_DROP_SETTLEMENT_TIMEOUT;
-                    match net.settle_smp_session(deadline).await {
-                        Ok(()) => mars.checkin_session(net),
-                        Err(error) => {
-                            warn!(%error, "Could not read a MARS response's last packet");
-                            mars.mark_unrecoverable();
-                        }
+            // Only the packets framing the response's final DONE are left.
+            if finished && net.smp_settlement() == SmpSettlement::Tail {
+                let deadline = tokio::time::Instant::now() + DIRTY_DROP_SETTLEMENT_TIMEOUT;
+                match net.settle_smp_session(deadline).await {
+                    Ok(()) => mars.checkin_session(net),
+                    Err(error) => {
+                        warn!(%error, "Could not read a MARS response's last packet");
+                        mars.mark_unrecoverable();
                     }
                 }
-                SmpSettlement::Attention
-                | SmpSettlement::Withdrawal
-                | SmpSettlement::Unsettleable => {
-                    warn!(
-                        "MARS dirty-drop cleanup did not settle a request that may still run; retiring physical connection"
-                    );
-                    mars.mark_unrecoverable();
-                }
-                SmpSettlement::Clean
-                | SmpSettlement::Tail
-                | SmpSettlement::Discard
-                | SmpSettlement::Close
-                | SmpSettlement::Ended => {
-                    // Closed with its response not read to the end, which may have
-                    // changed the environment; the server is done with it.
-                    debug!("Closing a MARS session whose dropped request did not settle");
-                    mars.invalidate_skipped_response();
-                }
+                return;
             }
+            mars.end_dirty_drop_cleanup(net, finished);
         });
+    }
+
+    /// Ends a dirty drop's cleanup, for any session but a finished response's
+    /// tail: caches one that settled, retires the connection while its request
+    /// may still run, and otherwise closes it with the environment invalidated.
+    ///
+    /// The retirement is the connection's own, before the cleanup releases its
+    /// admission. The transport's retirement when it is dropped reaches the
+    /// connection only once its driver runs, so an idle wait or a reset could
+    /// still find the connection live meanwhile.
+    fn end_dirty_drop_cleanup(self: &Arc<Self>, net: NetworkTransport, finished: bool) {
+        match net.smp_settlement() {
+            // The cache keeps only clean sessions, so it closes one the server ended.
+            SmpSettlement::Clean | SmpSettlement::Ended if finished => self.checkin_session(net),
+            SmpSettlement::Attention | SmpSettlement::Withdrawal | SmpSettlement::Unsettleable => {
+                warn!(
+                    "MARS dirty-drop cleanup did not settle a request that may still run; retiring physical connection"
+                );
+                self.mark_unrecoverable();
+            }
+            SmpSettlement::Clean
+            | SmpSettlement::Tail
+            | SmpSettlement::Discard
+            | SmpSettlement::Close
+            | SmpSettlement::Ended => {
+                // Closed with its response not read to the end, which may have
+                // changed the environment; the server is done with it.
+                debug!("Closing a MARS session whose dropped request did not settle");
+                self.invalidate_skipped_response();
+            }
+        }
     }
 
     /// Runs `settle` on the connection's runtime as a cleanup task counted by
@@ -5487,6 +5499,81 @@ mod tests {
             flags.push(header.flags);
         }
         assert!(!flags.contains(&SmpFlags::Fin), "{flags:?}");
+    }
+
+    /// A dirty drop's cleanup that leaves its request possibly running retires
+    /// the connection rather than closing the session, whose `FIN` would leave
+    /// the server session in the kill state (spec-ambiguities.md, MC-SMP
+    /// 3.1.4.4). It does so before it ends, so its admission is never released
+    /// while the connection is still live: the transport's own retirement when
+    /// it is dropped reaches the connection only once its driver runs.
+    #[tokio::test]
+    async fn a_cleanup_leaving_a_request_running_retires_the_connection_before_it_ends() {
+        use crate::io::reader_writer::NetworkWriter;
+
+        let (client_stream, _server) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let mut transport =
+            NetworkTransport::from_smp_session(mux.open_session().unwrap(), &test_template());
+        // An SQL batch packet without EOM (MS-TDS 2.2.3.1.2): the server holds
+        // the start of a message, which only a withdrawal settles.
+        transport
+            .send(&[0x01, 0x00, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00])
+            .await
+            .unwrap();
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Withdrawal);
+
+        mars.end_dirty_drop_cleanup(transport, false);
+        assert!(mars.is_dead());
+    }
+
+    /// A session the server ended (MC-SMP 3.1.5.1.3) is closed when it is
+    /// settled, never cached for a later request.
+    #[tokio::test]
+    async fn a_session_the_server_ended_is_closed_not_cached() {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_stream, mut server) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let session = mux.open_session().unwrap();
+        let sid = session.sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        let mut fin = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::fin(sid, 0, 4).encode(&mut fin);
+        server.write_all(&fin).await.unwrap();
+        let transport = NetworkTransport::from_smp_session(session, &test_template());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while transport.smp_settlement() != SmpSettlement::Ended {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the client reads the server's FIN");
+
+        mars.settle_session(transport, None, None);
+        assert_eq!(mars.cached_session_count(), 0);
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
+            .await
+            .expect("the client closes its side")
+            .unwrap();
+        let header = SmpHeader::decode(&raw).unwrap();
+        assert_eq!((header.flags, header.sid), (SmpFlags::Fin, sid));
+        assert!(!mars.is_dead());
     }
 
     #[tokio::test]
