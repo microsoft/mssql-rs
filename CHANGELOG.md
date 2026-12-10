@@ -23,7 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 - `mssql-sqlcmd`: the JSON `tlsFailure` of sqlcmd diagnose follows the TLS
   failure's reason, never the user's input: a certificate file that is missing
-  or unreadable has no `tlsFailure` whatever its path says (a path with
+  or unreadable has no `tlsFailure` and no status `code` whatever its path says (a path with
   "self-signed certificate" no longer reads `trustChain`), and a host name
   that holds a status or phrase no longer changes the reason, the `code` or
   the wording.

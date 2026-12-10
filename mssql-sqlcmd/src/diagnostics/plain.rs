@@ -411,14 +411,19 @@ impl TlsReason {
     ];
 
     /// The reason a TLS failure shows: the typed error first, then the
-    /// reason read from the library's text. The certificate file errors are
-    /// typed, so their text, which holds the user's path, is never read.
+    /// reason read from the library's text. A typed error's text is never
+    /// read, nor is that of an error that names the user's certificate file
+    /// ([`names_a_path`]).
     pub(super) fn of(error: &Error) -> Option<Self> {
-        Self::typed(error).or_else(|| Self::of_text(&error.to_string()))
+        Self::typed(error).or_else(|| {
+            (!names_a_path(error))
+                .then(|| Self::of_text(&error.to_string()))
+                .flatten()
+        })
     }
 
     /// The reason a typed error names by itself.
-    fn typed(error: &Error) -> Option<Self> {
+    pub(super) fn typed(error: &Error) -> Option<Self> {
         match error {
             Error::CertificateExpired => Some(Self::CertificateExpired),
             Error::CertificateMismatch => Some(Self::PinnedCertificateDiffers),
@@ -597,12 +602,34 @@ pub(super) fn tls_error_text(error: &Error) -> LocalizedText {
     tls_words(reason, status)
 }
 
-/// The reason and the symbolic status of a TLS failure, reading the error's
-/// text once.
+/// The reason and the symbolic status of a TLS failure. A typed error's text,
+/// and the text of an error that names the user's certificate file, can hold
+/// the user's path: neither is read. The text of the others is read once.
 fn reason_and_status(error: &Error) -> (Option<TlsReason>, Option<String>) {
+    if let Some(reason) = TlsReason::typed(error) {
+        return (Some(reason), None);
+    }
+    if names_a_path(error) {
+        return (None, None);
+    }
     let text = error.to_string();
-    let reason = TlsReason::typed(error).or_else(|| TlsReason::of_text(&text));
-    (reason, symbolic_status(&text))
+    (TlsReason::of_text(&text), symbolic_status(&text))
+}
+
+/// Whether the error's text holds the path of the certificate file the user
+/// gave, which is input and says nothing about the TLS failure.
+fn names_a_path(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::CertificateNotFound { .. }
+            | Error::InvalidCertificateFormat { .. }
+            | Error::CertificateFileIoError { .. }
+    )
+}
+
+/// The symbolic status a TLS failure's reports show, if its text carries one.
+pub(super) fn tls_status(error: &Error) -> Option<String> {
+    reason_and_status(error).1
 }
 
 /// What a failed TLS handshake says: the `reason`, with the symbolic `status`

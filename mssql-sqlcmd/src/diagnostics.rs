@@ -7769,11 +7769,14 @@ fn error_records(error: &Error, plain: &LocalizedText, check: CheckId) -> Vec<Er
         // library gives for people; the package's records are in plain words.
         Error::Security(security) => kerberos::security_records(security, plain, check),
         _ if is_tls_error(error) => {
-            let library_text = error.to_string();
             // The platform's symbolic status is the record's code; the text
             // report names it in the reason.
-            let mut records = worded("tls", plain::symbolic_status(&library_text).as_deref());
-            records[0].library_text = Some(library_text);
+            let mut records = worded("tls", plain::tls_status(error).as_deref());
+            // A typed error's text can hold the user's certificate path: it
+            // is not read for the driver's wording either.
+            if plain::TlsReason::typed(error).is_none() {
+                records[0].library_text = Some(error.to_string());
+            }
             records
         }
         // The server closed the connection: a read that found its end.
@@ -8576,11 +8579,17 @@ pub(crate) mod tests {
             "certificate verify failed",
             "certificate has expired",
             "SEC_E_UNTRUSTED_ROOT",
+            "error code -9807",
+            "invalid certificate chain",
         ] {
             let path = std::path::PathBuf::from(format!("/certs/{needle}.pem"));
             for error in [
                 Error::CertificateNotFound { path: path.clone() },
                 Error::InvalidCertificateFormat { path: path.clone() },
+                Error::CertificateFileIoError {
+                    path: path.clone(),
+                    error: "Access is denied.".into(),
+                },
             ] {
                 let classified = classify(&error, Some(Stage::Tls), &sql_login());
                 assert_eq!(classified.tls_category, None, "{error}");
@@ -8589,9 +8598,26 @@ pub(crate) mod tests {
                     classified.errors.iter().all(|e| !e.from_message_text),
                     "{error}"
                 );
+                // No record has a status as its code, and nothing the
+                // reports word holds the path's words or a status.
+                let mut words = vec![classified.finding.render("en-US")];
+                for record in &classified.errors {
+                    assert_eq!(record.code, None, "{error}");
+                    assert!(record.library_text.is_none(), "{error}");
+                    words.push(record.message.render("en-US"));
+                }
+                words.push(plain::error_text(&error).render("en-US"));
+                for word in &words {
+                    assert!(
+                        !word.contains(needle) && !word.contains("(SEC_") && !word.contains("(err"),
+                        "{error}: {word}"
+                    );
+                }
                 let json = report::json(&report_of_failure(error)).unwrap();
                 assert!(!json.contains("tlsFailure"), "{json}");
                 assert!(!json.contains("trustChain"), "{json}");
+                assert!(!json.contains("\"code\": \"SEC_"), "{json}");
+                assert!(!json.contains("\"code\": \"errSS"), "{json}");
             }
         }
 
@@ -19951,7 +19977,7 @@ pub(crate) mod tests {
         for error in client_failures() {
             let label = format!("{error:?}");
             let status = is_tls_error(&error)
-                .then(|| plain::symbolic_status(&error.to_string()))
+                .then(|| plain::tls_status(&error))
                 .flatten();
             let words = plain::error_text(&error).render("en-US");
             let report = report_of_failure(error);
