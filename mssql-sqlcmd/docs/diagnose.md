@@ -440,7 +440,10 @@ target unknown, a key mismatch, a service key that was not available, SSPI's
 wrong principal or no common encryption type, or no specific
 code), SQL Server answered 18452, or Negotiate chose NTLM, diagnose looks the
 SPN up in the directory: one read-only search for exactly that SPN, with the
-user's own credentials, within what is left of the attempt's time limit, and
+user's own credentials (on Windows, those of the client the thread running
+the diagnosis impersonates, as the login's own were; a thread that cannot take
+that identity on fails the lookup), within what is left of the attempt's time
+limit, and
 never for this computer's own name. A host-based SPN (`MSSQLSvc@host`) is
 searched as the directory holds it (`MSSQLSvc/host`, shown as `spnSearched`).
 On Windows, Windows LDAP (`wldap32.dll`, loaded at run time) binds to the

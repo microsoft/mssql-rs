@@ -54,6 +54,25 @@ pub(super) fn spn_directory() -> Option<fn(SpnQuery) -> SpnLookup> {
     None
 }
 
+/// Looks `query` up with `directory` as `caller`, the identity of the thread
+/// the login ran on, which the thread this runs on takes on: the bind uses
+/// the thread's credentials. When it cannot, the lookup failed with that
+/// system error, rather than binding as the process.
+pub(super) fn look_up_spn_as(
+    directory: fn(SpnQuery) -> SpnLookup,
+    caller: Result<CallerIdentity, i32>,
+    query: SpnQuery,
+) -> SpnLookup {
+    caller
+        .and_then(|caller| caller.run(|| directory(query)))
+        .unwrap_or_else(|code| {
+            SpnLookup::Failed(spn_lookup::Failure::Os {
+                code: Some(code),
+                message: std::io::Error::from_raw_os_error(code).to_string(),
+            })
+        })
+}
+
 /// How the caller's own Kerberos credentials are read; tests read their own.
 #[derive(Clone, Copy)]
 pub(super) struct CredentialsLookup {

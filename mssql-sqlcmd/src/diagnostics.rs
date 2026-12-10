@@ -6481,7 +6481,14 @@ impl Diagnosis {
         let lookup = if left.is_zero() {
             None
         } else {
-            within(left, move || directory(query)).await
+            // As the identity this thread has: the bind uses the thread's
+            // credentials, the client it impersonates, whose login the SPN
+            // is for.
+            let caller = identity::CallerIdentity::capture();
+            within(left, move || {
+                kerberos::look_up_spn_as(directory, caller, query)
+            })
+            .await
         };
         Some(kerberos::spn_report(
             lookup.as_ref(),
@@ -15451,6 +15458,74 @@ pub(crate) mod tests {
                 .any(|l| l.contains("does not establish a missing or duplicate SPN")),
             "{:#?}",
             report.limitations
+        );
+    }
+
+    /// The directory is searched, on a thread of its own, as the identity of
+    /// the thread the diagnosis runs on: the bind uses the thread's
+    /// credentials, those of the client it impersonates (Windows).
+    #[cfg(windows)]
+    #[test]
+    fn the_spn_is_looked_up_as_the_client_the_caller_impersonates() {
+        fn seen(_: kerberos::SpnQuery) -> kerberos::SpnLookup {
+            kerberos::SpnLookup::Searched {
+                scope: kerberos::Scope::Forest,
+                accounts: vec![kerberos::Account {
+                    name: if identity::tests::current_thread_impersonates() {
+                        "client"
+                    } else {
+                        "process"
+                    }
+                    .to_string(),
+                    kind: kerberos::AccountKind::User,
+                    encryption_types: None,
+                }],
+            }
+        }
+        let looked_up = || {
+            let report = integrated_login_looked_up(
+                &[CONTOSO_SPN],
+                Ended::Failed(spn_unknown_failure()),
+                seen,
+            );
+            checked(&report, CheckId::ConnectionAttempt)
+                .field("spnAccounts")
+                .map(str::to_string)
+        };
+        assert_eq!(looked_up().as_deref(), Some("process"));
+        let _caller = identity::tests::Impersonating::start();
+        assert_eq!(looked_up().as_deref(), Some("client"));
+    }
+
+    /// A lookup the thread doing it could not take on the caller's identity
+    /// for failed, with the system error, and binds as no one else.
+    #[test]
+    fn an_spn_not_looked_up_as_the_caller_is_a_failed_lookup() {
+        let query = kerberos::SpnQuery {
+            spn: "MSSQLSvc/db01.contoso.com".to_string(),
+            realm: None,
+            credentials_unread: false,
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        let lookup = kerberos::look_up_spn_as(
+            |_| unreachable!("looked up as the process"),
+            Err(1346),
+            query,
+        );
+        let reported = kerberos::spn_report(
+            Some(&lookup),
+            "MSSQLSvc/db01.contoso.com:1433",
+            "MSSQLSvc/db01.contoso.com",
+            CheckId::ConnectionAttempt,
+        );
+        assert!(
+            reported.limitations[0].contains("(system error 1346)"),
+            "{:?}",
+            reported.limitations
+        );
+        assert_eq!(
+            (reported.records[0].source, reported.records[0].os_error),
+            ("os", Some(1346))
         );
     }
 

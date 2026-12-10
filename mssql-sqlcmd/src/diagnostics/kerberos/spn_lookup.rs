@@ -91,8 +91,8 @@ pub(crate) enum Failure {
     /// The Kerberos bind's own failure.
     #[cfg_attr(not(unix), allow(dead_code))]
     Security(SecurityError),
-    /// The operating system's error, connecting or reading.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    /// The operating system's error, connecting or reading, or taking on the
+    /// identity of the thread the login ran on.
     Os { code: Option<i32>, message: String },
 }
 
