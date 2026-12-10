@@ -168,6 +168,14 @@ For SDK authors integrating the native runtime:
   its outcome atomically with cancellation. Cancellation before commit authorization prevents
   the request; cancellation afterward reports failure with a potentially unknown
   transaction outcome, without retrying commit.
+- A MARS connection that broke while idle is recovered by its next command
+  (`connect_retry_count`); the TDS core then revokes every request created
+  before the recovery except that command's. Sync and async cursors with no
+  results pending take a new request on their next command instead of
+  failing. A break with results pending or a transaction open is not
+  recovered, and the cursors report it. A command that starts while a sibling
+  is still recovering the connection can fail once on its revoked request; the
+  cursor's next command runs.
 - A broken connection still needs `await connection.close()`. The `closed`
   property indicates teardown, not whether the connection is healthy.
   Cursor close reports a broken-session interruption as `InterfaceError`,

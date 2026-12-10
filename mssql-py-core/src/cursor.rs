@@ -17,13 +17,14 @@ use pyo3::types::{PyDict, PyIterator, PyList, PyTuple};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{error, info};
 
 use crate::arrow_bulkcopy::{
     ArrowBatchRowAdapter, ColumnPlan, ColumnPlanKind, build_column_plans, validate_batch_schema,
     validate_batch_vector_metadata,
 };
+use crate::async_handle::renew_if_revoked;
 use crate::bulkcopy::{PythonBulkRow, PythonRowAdapter, vector_bulk_input_for};
 use crate::python_logger_adapter::scoped_tracing_bridge;
 use crate::row_writer::PyRowWriter;
@@ -50,6 +51,26 @@ fn release_mars_session(py: Python<'_>, runtime_handle: &Handle, request: &Arc<M
     if let Err(error) = released {
         error!("bulkcopy: could not give the MARS session back: {}", error);
     }
+}
+
+/// Locks a sync cursor's MARS request for its next command, renewed if a
+/// sibling's recovery revoked it (see [`renew_if_revoked`]). Only an idle,
+/// revoked request takes the client lock, which a primary command or bulk
+/// copy can hold throughout, and it releases the request lock first, since
+/// `commit` and `rollback` take them in the other order.
+async fn lock_renewed(
+    tds_client: &Mutex<TdsClient>,
+    request: &Arc<Mutex<TdsRequest>>,
+) -> OwnedMutexGuard<TdsRequest> {
+    let current = Arc::clone(request).lock_owned().await;
+    if current.has_open_batch() || current.is_generation_current() {
+        return current;
+    }
+    drop(current);
+    let fresh = tds_client.lock().await.create_request().ok();
+    let mut current = Arc::clone(request).lock_owned().await;
+    renew_if_revoked(&mut current, fresh);
+    current
 }
 
 /// The calls the cursor makes on the connection's own client or on its MARS
@@ -205,7 +226,9 @@ impl PyCoreCursor {
         py.detach(|| {
             runtime_handle.block_on(async {
                 match mars_request {
-                    Some(request) => execute_on(&mut *request.lock().await, query).await,
+                    Some(request) => {
+                        execute_on(&mut *lock_renewed(&tds_client, &request).await, query).await
+                    }
                     None => execute_on(&mut *tds_client.lock().await, query).await,
                 }
             })
@@ -434,7 +457,7 @@ impl PyCoreCursor {
         let mut mars_guard = match mars_request {
             Some(req_arc) => Some(py.detach(|| {
                 runtime_handle.block_on(async {
-                    let mut guard = req_arc.lock_owned().await;
+                    let mut guard = lock_renewed(&tds_client, &req_arc).await;
                     guard
                         .acquire_session_mut(true, Some(session_timeout), None)
                         .await
@@ -774,7 +797,7 @@ impl PyCoreCursor {
                 let mut mars_guard;
                 let mut single_guard;
                 let base_bulk_copy = if let Some(ref req_arc) = mars_request {
-                    mars_guard = req_arc.lock().await;
+                    mars_guard = lock_renewed(&tds_client, req_arc).await;
                     let client = mars_guard
                         .acquire_session_mut(true, Some(session_timeout), None)
                         .await
@@ -1758,6 +1781,18 @@ pub(crate) struct SyncMarsMock {
 #[cfg(test)]
 impl SyncMarsMock {
     pub(crate) fn start(setup: impl FnOnce(&mut mssql_mock_tds::QueryRegistry)) -> Self {
+        Self::connect(setup, false)
+    }
+
+    /// As [`Self::start`], with session recovery negotiated, so a connection
+    /// that breaks while idle reconnects on its next command.
+    pub(crate) fn start_recoverable(
+        setup: impl FnOnce(&mut mssql_mock_tds::QueryRegistry),
+    ) -> Self {
+        Self::connect(setup, true)
+    }
+
+    fn connect(setup: impl FnOnce(&mut mssql_mock_tds::QueryRegistry), recoverable: bool) -> Self {
         use mssql_mock_tds::{MockTdsServer, SmpMockConfig};
         use mssql_tds::connection::client_context::ClientContext;
         use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
@@ -1770,7 +1805,14 @@ impl SyncMarsMock {
                 .expect("bind mock server")
                 .with_smp_config(SmpMockConfig::default());
             let addr = server.local_addr();
-            setup(&mut *server.query_registry().lock().await);
+            {
+                let registry = server.query_registry();
+                let mut registry = registry.lock().await;
+                setup(&mut registry);
+                if recoverable {
+                    registry.set_session_recovery(true);
+                }
+            }
             let store = server.connection_store();
             let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
             tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
@@ -1785,6 +1827,10 @@ impl SyncMarsMock {
                 server_certificate: None,
             };
             ctx.mars_enabled = true;
+            if recoverable {
+                ctx.connect_retry_count = 1;
+                ctx.connect_retry_interval = 0;
+            }
             let datasource = format!("tcp:{},{}", addr.ip(), addr.port());
             let client = TdsConnectionProvider {}
                 .create_client(ctx, &datasource, None)
@@ -2347,6 +2393,63 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
         );
     }
 
+    /// Bulk copies one `id` row into `table` through `bulkcopy_arrow` or
+    /// `bulkcopy`.
+    fn copy_one_row(
+        py: Python<'_>,
+        cursor: &mut PyCoreCursor,
+        table: &str,
+        arrow: bool,
+    ) -> Result<(), String> {
+        let copied = if arrow {
+            let globals = pyo3::types::PyDict::new(py);
+            globals
+                .set_item("pa", py.import("pyarrow").unwrap())
+                .unwrap();
+            let source = py
+                .eval(
+                    c"pa.table({'id': pa.array([1], pa.int32())})",
+                    Some(&globals),
+                    None,
+                )
+                .unwrap();
+            cursor.bulkcopy_arrow(
+                py,
+                table.to_string(),
+                &source,
+                0,
+                1,
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+            )
+        } else {
+            let rows = pyo3::types::PyList::new(py, [(1,)]).unwrap();
+            let rows = rows.as_any().try_iter().unwrap();
+            cursor.bulkcopy(
+                py,
+                table.to_string(),
+                &rows,
+                0,
+                1,
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+            )
+        };
+        copied.map(drop).map_err(|error| error.to_string())
+    }
+
     /// A MARS bulk copy gives back the session it was admitted on, whether it
     /// copies its rows or fails after admission, through both entry points. A
     /// held session keeps a sibling's internal-transaction bulk copy out and
@@ -2357,55 +2460,7 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
         for arrow in [false, true] {
             for (table, copies) in [("dbo.t", true), ("T", false)] {
                 let mut cursor = mock.cursor();
-                let result = Python::attach(|py| {
-                    let copied = if arrow {
-                        let globals = pyo3::types::PyDict::new(py);
-                        globals
-                            .set_item("pa", py.import("pyarrow").unwrap())
-                            .unwrap();
-                        let source = py
-                            .eval(
-                                c"pa.table({'id': pa.array([1], pa.int32())})",
-                                Some(&globals),
-                                None,
-                            )
-                            .unwrap();
-                        cursor.bulkcopy_arrow(
-                            py,
-                            table.to_string(),
-                            &source,
-                            0,
-                            1,
-                            None,
-                            false,
-                            false,
-                            false,
-                            false,
-                            false,
-                            false,
-                            None,
-                        )
-                    } else {
-                        let rows = pyo3::types::PyList::new(py, [(1,)]).unwrap();
-                        let rows = rows.as_any().try_iter().unwrap();
-                        cursor.bulkcopy(
-                            py,
-                            table.to_string(),
-                            &rows,
-                            0,
-                            1,
-                            None,
-                            false,
-                            false,
-                            false,
-                            false,
-                            false,
-                            false,
-                            None,
-                        )
-                    };
-                    copied.map(drop).map_err(|error| error.to_string())
-                });
+                let result = Python::attach(|py| copy_one_row(py, &mut cursor, table, arrow));
                 assert_eq!(result.is_ok(), copies, "arrow {arrow}, {table}: {result:?}");
                 assert_eq!(
                     mock.active_requests(),
@@ -2451,5 +2506,155 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
                 .runtime
                 .block_on(async { mock.client.lock().await.is_connection_dead() })
         );
+    }
+
+    fn generation(mock: &super::SyncMarsMock, cursor: &PyCoreCursor) -> u64 {
+        let request = cursor.mars_request().expect("MARS cursor");
+        mock.runtime
+            .block_on(async { request.lock().await.checkout_generation() })
+    }
+
+    fn recoveries(mock: &super::SyncMarsMock) -> u32 {
+        mock.runtime
+            .block_on(async { mock.client.lock().await.connection_recovery_count() })
+    }
+
+    /// A connection that broke while idle is recovered by the first cursor to
+    /// run a command, and the driver revokes every other cursor's request. Idle
+    /// cursors then run on new requests through each entry point instead of
+    /// failing, on the one recovered connection.
+    #[test]
+    fn mars_idle_cursors_take_new_requests_after_a_siblings_recovery() {
+        let mock = super::SyncMarsMock::start_recoverable(|registry| {
+            register_dbo_t(registry);
+            registry.register("SELECT 1", super::mock_int_rows("n", &[1]));
+        });
+        let mut cursors: Vec<PyCoreCursor> = (0..4).map(|_| mock.cursor()).collect();
+        Python::attach(|py| {
+            for cursor in &mut cursors {
+                cursor.execute(py, "SELECT 1".to_string(), None).unwrap();
+                while cursor.fetchone(py).unwrap().is_some() {}
+            }
+        });
+        let before: Vec<u64> = cursors.iter().map(|c| generation(&mock, c)).collect();
+        mock.runtime.block_on(async {
+            let client = mock.client.lock().await;
+            client.abort_mars_transport();
+            assert!(client.mars_awaits_recovery());
+        });
+
+        let [recovering, executes, copies, copies_arrow] = &mut cursors[..] else {
+            unreachable!()
+        };
+        let ran = Python::attach(|py| {
+            recovering
+                .execute(py, "SELECT 1".to_string(), None)
+                .map_err(|error| format!("recovering: {error}"))?;
+            executes
+                .execute(py, "SELECT 1".to_string(), None)
+                .map_err(|error| format!("execute: {error}"))?;
+            assert!(executes.fetchone(py).unwrap().is_some());
+            copy_one_row(py, copies, "dbo.t", false)
+                .map_err(|error| format!("bulkcopy: {error}"))?;
+            copy_one_row(py, copies_arrow, "dbo.t", true)
+                .map_err(|error| format!("bulkcopy_arrow: {error}"))
+        });
+        assert!(ran.is_ok(), "{ran:?}");
+        assert_eq!(recoveries(&mock), 1);
+        let recovered = generation(&mock, &cursors[0]);
+        assert_ne!(recovered, before[0]);
+        for (index, cursor) in cursors.iter().enumerate().skip(1) {
+            let now = generation(&mock, cursor);
+            assert_eq!((index, now), (index, recovered));
+            assert_ne!((index, now), (index, before[index]));
+        }
+        Python::attach(|py| {
+            for cursor in &mut cursors[..2] {
+                while cursor.fetchone(py).unwrap().is_some() {}
+            }
+        });
+        assert_eq!(mock.active_requests(), 0);
+    }
+
+    /// A break with results pending, or inside a transaction, is not recovered:
+    /// the cursors' next commands fail rather than run on new requests.
+    #[test]
+    fn mars_cursors_fail_after_a_break_with_results_pending_or_a_transaction_open() {
+        use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+        let big: Vec<i32> = (0..100_000).collect();
+        for pending in [true, false] {
+            let mock = super::SyncMarsMock::start_recoverable(|registry| {
+                registry.register("SELECT BIG", super::mock_int_rows("n", &big));
+                registry.register("SELECT 1", super::mock_int_rows("n", &[1]));
+            });
+            if !pending {
+                mock.runtime.block_on(async {
+                    mock.client
+                        .lock()
+                        .await
+                        .begin_transaction_shared(
+                            TransactionIsolationLevel::ReadCommitted,
+                            None,
+                            (),
+                        )
+                        .await
+                        .expect("BEGIN")
+                });
+            }
+            let mut busy = mock.cursor();
+            let mut idle = mock.cursor();
+            Python::attach(|py| {
+                idle.execute(py, "SELECT 1".to_string(), None).unwrap();
+                while idle.fetchone(py).unwrap().is_some() {}
+                if pending {
+                    busy.execute(py, "SELECT BIG".to_string(), None).unwrap();
+                    assert!(busy.fetchone(py).unwrap().is_some());
+                }
+            });
+            mock.runtime.block_on(async {
+                let client = mock.client.lock().await;
+                client.abort_mars_transport();
+                assert!(!client.mars_awaits_recovery(), "pending {pending}");
+            });
+            let failed = Python::attach(|py| {
+                [&mut busy, &mut idle]
+                    .map(|cursor| cursor.execute(py, "SELECT 1".to_string(), None))
+                    .map(|result| result.map_err(|error| error.to_string()))
+            });
+            assert!(
+                failed.iter().all(|result| result
+                    .as_ref()
+                    .is_err_and(|e| e.contains("Connection closed"))),
+                "pending {pending}: {failed:?}"
+            );
+            assert_eq!(recoveries(&mock), 0, "pending {pending}");
+        }
+    }
+
+    /// A MARS cursor's command does not wait for the connection's client while
+    /// its request is current, so a primary command or bulk copy holding the
+    /// client does not hold up sibling cursors.
+    #[test]
+    fn mars_cursor_runs_while_the_client_is_held() {
+        let mock = super::SyncMarsMock::start(|registry| {
+            registry.register("SELECT 1", super::mock_int_rows("n", &[1]));
+        });
+        let mut cursor = mock.cursor();
+        let held = mock
+            .runtime
+            .block_on(std::sync::Arc::clone(&mock.client).lock_owned());
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let cursor = &mut cursor;
+            scope.spawn(move || {
+                let ran = Python::attach(|py| cursor.execute(py, "SELECT 1".to_string(), None))
+                    .map(drop)
+                    .map_err(|error| error.to_string());
+                ran_tx.send(ran).unwrap();
+            });
+            let ran = ran_rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(held);
+            assert!(matches!(ran, Ok(Ok(()))), "{ran:?}");
+        });
     }
 }

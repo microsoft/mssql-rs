@@ -389,6 +389,22 @@ impl CursorClientGuard<'_> {
     }
 }
 
+/// `mssql-tds` revokes every MARS request created before an idle recovery of
+/// the connection, except the one whose command recovered it. An idle cursor
+/// takes `fresh` (just created on its connection) in place of a revoked
+/// request; one with results pending keeps its request and reports the error.
+/// Recovery follows only a break with no results pending and no transaction
+/// open, and a pooled connection's cursors are closed before the pool revokes
+/// their requests, so a replaced request never had anything left to lose.
+pub(crate) fn renew_if_revoked(current: &mut TdsRequest, fresh: Option<TdsRequest>) {
+    if let Some(fresh) = fresh
+        && !current.has_open_batch()
+        && current.checkout_generation() != fresh.checkout_generation()
+    {
+        *current = fresh;
+    }
+}
+
 /// Last-owner destruction discards the client without asynchronous cleanup.
 pub(crate) struct LogicalConnection {
     handle: Mutex<Option<ConnHandle>>,
@@ -664,8 +680,8 @@ impl LogicalConnection {
             let map = self.mars_requests.lock().unwrap_or_else(|e| e.into_inner());
             map.get(&cursor_id).cloned()
         };
-        let req_arc = match req_arc {
-            Some(arc) => arc,
+        let guard = match req_arc {
+            Some(arc) => self.lock_renewed(arc).await,
             None => {
                 let created = {
                     let guard = self.handle.lock().await;
@@ -679,16 +695,39 @@ impl LogicalConnection {
                         None => return Err(ClaimError::Closed),
                     }
                 };
-                let mut map = self.mars_requests.lock().unwrap_or_else(|e| e.into_inner());
-                Arc::clone(
-                    map.entry(cursor_id)
-                        .or_insert_with(|| Arc::new(Mutex::new(created))),
-                )
+                let req_arc = {
+                    let mut map = self.mars_requests.lock().unwrap_or_else(|e| e.into_inner());
+                    Arc::clone(
+                        map.entry(cursor_id)
+                            .or_insert_with(|| Arc::new(Mutex::new(created))),
+                    )
+                };
+                req_arc.lock_owned().await
             }
         };
-        let guard = req_arc.lock_owned().await;
         self.state.validate_operation(operation_id)?;
         Ok(CursorClientGuard::Mars(guard))
+    }
+
+    /// Locks a cursor's MARS request, renewed if a sibling's recovery revoked
+    /// it (see [`renew_if_revoked`]). Only an idle, revoked request takes the
+    /// handle lock, which a transaction request holds throughout, and it
+    /// releases the request lock first, since those take them in the other
+    /// order.
+    async fn lock_renewed(&self, request: Arc<Mutex<TdsRequest>>) -> OwnedMutexGuard<TdsRequest> {
+        let guard = Arc::clone(&request).lock_owned().await;
+        if guard.has_open_batch() || guard.is_generation_current() {
+            return guard;
+        }
+        drop(guard);
+        let fresh = match self.handle.lock().await.as_ref() {
+            Some(ConnHandle::Direct(client)) => client.create_request().ok(),
+            Some(ConnHandle::Pooled(lease)) => lease.create_mars_request().ok(),
+            None => None,
+        };
+        let mut guard = request.lock_owned().await;
+        renew_if_revoked(&mut guard, fresh);
+        guard
     }
 
     async fn finalize_handle(
@@ -2235,5 +2274,226 @@ mod tests {
             });
             let _ = shutdown.send(());
         }
+    }
+
+    /// A MARS connection to `mssql-mock-tds` with session recovery negotiated,
+    /// so a connection that breaks while idle reconnects on its next command.
+    async fn recoverable_mars_connection()
+    -> (Arc<LogicalConnection>, tokio::sync::oneshot::Sender<()>) {
+        use mssql_mock_tds::{
+            ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SmpMockConfig,
+            SqlDataType,
+        };
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+
+        let ints = |values: std::ops::Range<i32>| {
+            QueryResponse::new(
+                vec![ColumnDefinition::new("n", SqlDataType::Int)],
+                values
+                    .map(|n| Row::new(vec![ColumnValue::Int(n)]))
+                    .collect(),
+            )
+        };
+        let server = MockTdsServer::new("127.0.0.1:0")
+            .await
+            .expect("bind mock server")
+            .with_smp_config(SmpMockConfig::default());
+        let addr = server.local_addr();
+        {
+            let registry = server.query_registry();
+            let mut registry = registry.lock().await;
+            registry.register("SELECT 1", ints(1..2));
+            registry.register("SELECT BIG", ints(0..100_000));
+            registry.set_session_recovery(true);
+        }
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+
+        let mut ctx = ClientContext::default();
+        ctx.user_name = "sa".to_string();
+        ctx.password = "MockPass123!".to_string();
+        ctx.database = "master".to_string();
+        ctx.encryption_options = EncryptionOptions {
+            mode: EncryptionSetting::PreferOff,
+            trust_server_certificate: true,
+            host_name_in_cert: None,
+            server_certificate: None,
+        };
+        ctx.mars_enabled = true;
+        ctx.connect_retry_count = 1;
+        ctx.connect_retry_interval = 0;
+        let datasource = format!("tcp:{},{}", addr.ip(), addr.port());
+        let client = TdsConnectionProvider {}
+            .create_client(ctx, &datasource, None)
+            .await
+            .expect("MARS connect");
+        (Arc::new(LogicalConnection::new(client)), shutdown)
+    }
+
+    /// Runs `sql` on cursor `cursor_id` as an execute operation does, reading
+    /// every row or only the first; `Ok(true)` when rows are left unread.
+    async fn run_on_cursor(
+        connection: &LogicalConnection,
+        cursor_id: CursorId,
+        sql: &str,
+        read_all: bool,
+    ) -> TdsResult<bool> {
+        let claim = connection.state.claim_execute(cursor_id).expect("claim");
+        let ran = async {
+            let mut cursor = connection
+                .lock_cursor_operation(claim.operation_id)
+                .await
+                .expect("lock the cursor's request");
+            if claim.drain_previous {
+                cursor.close_query().await?;
+            }
+            cursor
+                .execute(sql.to_string(), ExecuteOptions::default())
+                .await?;
+            let mut writer = mssql_tds::datatypes::row_writer::DefaultRowWriter::new(1);
+            if read_all {
+                while cursor.next_row_into(&mut writer).await? {}
+            } else {
+                assert!(cursor.next_row_into(&mut writer).await?);
+            }
+            Ok(cursor.has_open_batch())
+        }
+        .await;
+        match ran {
+            Ok(open) => assert!(connection.state.finish_execute(claim.operation_id, open)),
+            Err(_) => connection.state.release_operation(claim.operation_id),
+        }
+        ran
+    }
+
+    async fn cursor_generation(connection: &LogicalConnection, cursor_id: CursorId) -> u64 {
+        let request = connection
+            .mars_requests
+            .lock()
+            .unwrap()
+            .get(&cursor_id)
+            .cloned()
+            .expect("the cursor's request");
+        request.lock().await.checkout_generation()
+    }
+
+    /// Breaks the physical connection; `true` when it waits for recovery.
+    async fn break_transport(connection: &LogicalConnection) -> bool {
+        let (operation, _) = connection.state.claim_connection_operation().unwrap();
+        let client = connection.lock_operation(operation).await.unwrap();
+        client.abort_mars_transport();
+        let recoverable = client.mars_awaits_recovery();
+        drop(client);
+        connection.state.release_operation(operation);
+        recoverable
+    }
+
+    async fn recoveries(connection: &LogicalConnection) -> u32 {
+        let (operation, _) = connection.state.claim_connection_operation().unwrap();
+        let count = connection
+            .lock_operation(operation)
+            .await
+            .unwrap()
+            .connection_recovery_count();
+        connection.state.release_operation(operation);
+        count
+    }
+
+    /// As on the sync cursor: once a sibling's command recovers a connection
+    /// that broke while idle, an idle cursor runs on a new request rather than
+    /// failing on the revoked one, over the one recovered connection.
+    #[tokio::test]
+    async fn mars_idle_cursor_takes_a_new_request_after_a_siblings_recovery() {
+        let (connection, shutdown) = recoverable_mars_connection().await;
+        for cursor_id in [1, 2] {
+            assert!(
+                !run_on_cursor(&connection, cursor_id, "SELECT 1", true)
+                    .await
+                    .unwrap()
+            );
+        }
+        let before = cursor_generation(&connection, 2).await;
+        assert!(break_transport(&connection).await);
+
+        let recovering = run_on_cursor(&connection, 1, "SELECT 1", true).await;
+        assert!(recovering.is_ok(), "{recovering:?}");
+        let renewed = run_on_cursor(&connection, 2, "SELECT 1", true).await;
+        assert!(renewed.is_ok(), "{renewed:?}");
+
+        let recovered = cursor_generation(&connection, 1).await;
+        assert_ne!(recovered, before);
+        assert_eq!(cursor_generation(&connection, 2).await, recovered);
+        assert_eq!(recoveries(&connection).await, 1);
+        let _ = shutdown.send(());
+    }
+
+    /// A break with a cursor's results pending, or inside a transaction, is not
+    /// recovered: the cursors' next commands fail rather than run on new
+    /// requests.
+    #[tokio::test]
+    async fn mars_cursors_fail_after_a_break_with_results_pending_or_a_transaction_open() {
+        for pending in [true, false] {
+            let (connection, shutdown) = recoverable_mars_connection().await;
+            if !pending {
+                let (begin, _) = connection.state.claim_connection_operation().unwrap();
+                connection
+                    .lock_operation(begin)
+                    .await
+                    .unwrap()
+                    .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+                    .await
+                    .expect("BEGIN");
+                connection.state.release_operation(begin);
+            }
+            let (sql, read_all) = if pending {
+                ("SELECT BIG", false)
+            } else {
+                ("SELECT 1", true)
+            };
+            assert_eq!(
+                run_on_cursor(&connection, 1, sql, read_all).await.unwrap(),
+                pending
+            );
+            assert!(
+                !run_on_cursor(&connection, 2, "SELECT 1", true)
+                    .await
+                    .unwrap()
+            );
+            assert!(!break_transport(&connection).await, "pending {pending}");
+
+            for cursor_id in [1, 2] {
+                let failed = run_on_cursor(&connection, cursor_id, "SELECT 1", true).await;
+                assert!(
+                    matches!(failed, Err(Error::ConnectionClosed(_))),
+                    "pending {pending}, cursor {cursor_id}: {failed:?}"
+                );
+            }
+            assert_eq!(recoveries(&connection).await, 0, "pending {pending}");
+            let _ = shutdown.send(());
+        }
+    }
+
+    /// A MARS cursor's operation does not wait for the connection's handle
+    /// while its request is current, so a transaction request holding the
+    /// handle does not hold up sibling cursors.
+    #[tokio::test]
+    async fn mars_cursor_runs_while_the_handle_is_held() {
+        let (connection, shutdown) = recoverable_mars_connection().await;
+        assert!(
+            !run_on_cursor(&connection, 1, "SELECT 1", true)
+                .await
+                .unwrap()
+        );
+        let held = connection.handle.lock().await;
+        let ran = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_on_cursor(&connection, 1, "SELECT 1", true),
+        )
+        .await;
+        drop(held);
+        assert!(matches!(ran, Ok(Ok(false))), "{ran:?}");
+        let _ = shutdown.send(());
     }
 }
