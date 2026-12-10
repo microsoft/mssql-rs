@@ -3686,6 +3686,44 @@ mod tests {
         ));
     }
 
+    /// msodbcsql refuses a `SQL_LEN_DATA_AT_EXEC(n)` whose implied dimension
+    /// differs from `ColumnSize` before asking for data (`sqlccmd.cpp:7712-7723`).
+    #[test]
+    fn a_vector_dae_length_must_match_column_size_before_need_data() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_SS_VECTOR};
+        use crate::conversion::vector::{VectorError, buffer_size};
+        let build = |length: usize| {
+            let mut token = [0u8; 1];
+            let mut indicator = sql_len_data_at_exec(SqlLen::try_from(length).unwrap());
+            let mut param = char_param(&mut token, &mut indicator);
+            param.c_type = SQL_C_SS_VECTOR;
+            param.sql_type = SQL_SS_VECTOR;
+            param.column_size = buffer_size(3);
+            unsafe {
+                build_named_params_for_row(
+                    &[snap(param)],
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    1,
+                    1,
+                    0,
+                    crate::api::odbc_types::SQL_BIND_BY_COLUMN,
+                    0,
+                    true,
+                )
+            }
+            .map(|built| built.dae_params.len())
+        };
+        assert!(matches!(
+            build(buffer_size(4)),
+            Err(ParamRowBuildError::Conversion {
+                parameter: 1,
+                source: ParamBuildError::Vector(VectorError::BufferSize),
+            })
+        ));
+        assert!(matches!(build(buffer_size(3)), Ok(1)));
+    }
+
     #[test]
     fn snapshot_bound_params_uses_implicit_apd_after_explicit_free() {
         let mut h = TestHandles::with_env_dbc_stmt();

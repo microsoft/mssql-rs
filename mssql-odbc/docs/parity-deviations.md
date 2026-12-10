@@ -1777,3 +1777,28 @@ msodbcsql build is measured.
     (`mssql-odbc/src/conversion/param_convert.rs`). Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
+
+53. **A vector's `BufferLength` is checked on every execution, including a
+    prepared re-execute.** Both drivers re-prepare only when the parameter
+    type, SQL type, `ColumnSize` or `DecimalDigits` changes (msodbcsql's
+    `ParamInfoSnapshot::FHasChanged`, `odbc/sqlcdesc.cpp:3337-3346`). So a
+    prepared statement keeps the vector shape of its first execution: a
+    struct rebound or rewritten with another dimension under the same
+    `ColumnSize` fails at the server with `42000` (42204 "The vector
+    dimensions 4 and 3 do not match") in both. msodbcsql checks
+    `BufferLength` against the struct only while it builds the parameter
+    declaration (`odbc/sqlccmd.cpp:7745-7753`), which a re-execute through
+    `sp_execute` does not send. There, a `BufferLength` that no longer
+    matches an unchanged struct is accepted, although the first execution of
+    the same binding fails with `22027`. This driver applies that check on
+    every execution, so the re-execute fails with `22027` too.
+
+    **Evidence level: measured.** Same environment as entry 48,
+    `SQLPrepare("SELECT ?")`, a first execution with a matching struct, then
+    a re-execute after rebinding a four-element struct under the same
+    `ColumnSize`, after changing the struct in place, and after rebinding
+    `BufferLength` 40 with indicator 28 and with indicator 40. Pinned by
+    `a_vector_value_checks_buffer_length_before_its_shape`
+    (`mssql-odbc/src/conversion/param_convert.rs`). Decided by the change author for
+    [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
+    maintainer sign-off is pending review.
