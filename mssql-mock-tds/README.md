@@ -34,9 +34,12 @@ not as a database or authentication service.
   bits, ALL_HEADERS transaction descriptor), and RPC calls by `ProcID` and
   handle. A client that breaks an MC-SMP receive rule the spec makes
   mandatory (such as an unknown SID, a regressed WNDW, or a SEQNUM out of
-  sequence or beyond the advertised window, on any packet type), interrupts a
-  request with ATTENTION, or sends an unknown or malformed packet is
-  disconnected, and the violation is recorded. Deviations a server may tolerate,
+  sequence or beyond the advertised window, on any packet type), sends an
+  ATTENTION in the middle of a request message instead of ending it with
+  EOM | IGNORE (MS-TDS 2.2.1.7), or sends an unknown or malformed packet is
+  disconnected, and the violation is recorded. An ATTENTION after a complete
+  request cancels it and is acknowledged, and the connection stays open.
+  Deviations a server may tolerate,
   such as a SYN SEQNUM other than 0, a FIN SEQNUM other than the last DATA's,
   a TDS Status that breaks MS-TDS 2.2.3.1.2 (IGNORE without EOM, both reset
   bits, a reset bit outside the first packet of a batch, RPC or transaction
