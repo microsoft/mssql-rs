@@ -38,7 +38,33 @@ const VECTOR_BULK_INPUT_LOOKAHEAD_ROWS: usize = 1000;
 
 fn mars_bulk_copy_start_error(error: mssql_tds::error::Error) -> PyErr {
     error!("bulkcopy: Failed to open MARS bulk copy session: {}", error);
-    pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to start MARS bulk copy: {error}"))
+    bulk_copy_failure(true, error, Some("Failed to start MARS bulk copy"))
+}
+
+/// A MARS bulk copy's timeout, whether it cuts a request (`Error::TimeoutError`)
+/// or is found spent before one (`BulkCopyError::Timeout`), raises `TimeoutError`
+/// at every step: admission, the metadata lookup, resolving the column mappings
+/// and the writes. Without MARS
+/// the existing mapping stands: `context` prefixes the step's `RuntimeError`, and
+/// with none `convert_tds_error` applies, whose catch-all raises other timeouts
+/// as `RuntimeError` (User Story 47181).
+fn bulk_copy_failure(mars: bool, error: mssql_tds::error::Error, context: Option<&str>) -> PyErr {
+    use mssql_tds::error::{BulkCopyError, Error};
+    let message = || match context {
+        Some(context) => format!("{context}: {error}"),
+        None => error.to_string(),
+    };
+    let timed_out = matches!(
+        error,
+        Error::TimeoutError(_) | Error::BulkCopyError(BulkCopyError::Timeout(_))
+    );
+    if mars && timed_out {
+        pyo3::exceptions::PyTimeoutError::new_err(message())
+    } else if context.is_some() {
+        pyo3::exceptions::PyRuntimeError::new_err(message())
+    } else {
+        convert_tds_error(error)
+    }
 }
 
 /// Gives back the session a MARS bulk copy was admitted on. The copy runs on
@@ -329,7 +355,8 @@ impl PyCoreCursor {
     ///   - When N > 0: Rows are sent in batches of N rows each
     ///   - Each batch sends a DONE token to the server, enabling partial commit behavior
     /// * `timeout` - Timeout in seconds (default: 30). On a MARS connection the wait for a
-    ///   session, which can last as long as another cursor's reset or recovery, counts toward it.
+    ///   session, which can last as long as another cursor's reset or recovery, counts toward it,
+    ///   and running out of it raises `TimeoutError` at any step.
     /// * `column_mappings` - Optional list for column mapping. Can be:
     ///   - List of column names: `['id', 'name', 'email']` - maps by ordinal position
     ///   - List of (ordinal, name) tuples: `[(0, 'id'), (1, 'name')]` - explicit mapping
@@ -512,10 +539,11 @@ impl PyCoreCursor {
                     .await
                     .map_err(|e| {
                         error!("bulkcopy: Failed to retrieve destination metadata: {}", e);
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Failed to retrieve destination metadata: {}",
-                            e
-                        ))
+                        bulk_copy_failure(
+                            mars_started.is_some(),
+                            e,
+                            Some("Failed to retrieve destination metadata"),
+                        )
                     })?;
 
             // Peek at first row from Python iterator to determine source column count for auto-mapping
@@ -588,10 +616,11 @@ impl PyCoreCursor {
             info!("bulkcopy: Resolving column mappings");
             let resolved_mappings = bulk_copy.get_resolved_mappings().await.map_err(|e| {
                 error!("bulkcopy: Failed to resolve column mappings: {}", e);
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Failed to resolve column mappings: {}",
-                    e
-                ))
+                bulk_copy_failure(
+                    mars_started.is_some(),
+                    e,
+                    Some("Failed to resolve column mappings"),
+                )
             })?;
             info!(
                 "bulkcopy: Resolved {} column mappings",
@@ -702,7 +731,9 @@ impl PyCoreCursor {
                 .await
                 .map_err(|e| {
                     error!("bulkcopy: write_to_server_zerocopy failed: {}", e);
-                    source_error.take().unwrap_or_else(|| convert_tds_error(e))
+                    source_error
+                        .take()
+                        .unwrap_or_else(|| bulk_copy_failure(mars_started.is_some(), e, None))
                 })?;
             info!(
                 "bulkcopy: write_to_server_zerocopy completed successfully, rows_affected={}",
@@ -838,10 +869,11 @@ impl PyCoreCursor {
                             "bulkcopy_arrow: Failed to retrieve destination metadata: {}",
                             e
                         );
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Failed to retrieve destination metadata: {}",
-                            e
-                        ))
+                        bulk_copy_failure(
+                            mars_started.is_some(),
+                            e,
+                            Some("Failed to retrieve destination metadata"),
+                        )
                     })?;
 
                 let mappings = if auto_generate_mappings {
@@ -900,10 +932,11 @@ impl PyCoreCursor {
                 }
 
                 let resolved_mappings = bulk_copy.get_resolved_mappings().await.map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Failed to resolve column mappings: {}",
-                        e
-                    ))
+                    bulk_copy_failure(
+                        mars_started.is_some(),
+                        e,
+                        Some("Failed to resolve column mappings"),
+                    )
                 })?;
 
                 let plans = build_column_plans(&schema, &destination_metadata, &resolved_mappings)
@@ -942,7 +975,9 @@ impl PyCoreCursor {
                     .await
                     .map_err(|e| {
                         error!("bulkcopy_arrow: write_to_server_zerocopy failed: {}", e);
-                        source_error.take().unwrap_or_else(|| convert_tds_error(e))
+                        source_error
+                            .take()
+                            .unwrap_or_else(|| bulk_copy_failure(mars_started.is_some(), e, None))
                     })?;
 
                 Ok::<_, PyErr>(bulk_result)
@@ -1793,7 +1828,7 @@ pub(crate) struct SyncMarsMock {
 #[cfg(test)]
 impl SyncMarsMock {
     pub(crate) fn start(setup: impl FnOnce(&mut mssql_mock_tds::QueryRegistry)) -> Self {
-        Self::connect(setup, false)
+        Self::connect(setup, false, true)
     }
 
     /// As [`Self::start`], with session recovery negotiated, so a connection
@@ -1801,10 +1836,22 @@ impl SyncMarsMock {
     pub(crate) fn start_recoverable(
         setup: impl FnOnce(&mut mssql_mock_tds::QueryRegistry),
     ) -> Self {
-        Self::connect(setup, true)
+        Self::connect(setup, true, true)
     }
 
-    fn connect(setup: impl FnOnce(&mut mssql_mock_tds::QueryRegistry), recoverable: bool) -> Self {
+    /// As [`Self::start`], with MARS off, for the paths MARS must leave as
+    /// they were.
+    pub(crate) fn start_without_mars(
+        setup: impl FnOnce(&mut mssql_mock_tds::QueryRegistry),
+    ) -> Self {
+        Self::connect(setup, false, false)
+    }
+
+    fn connect(
+        setup: impl FnOnce(&mut mssql_mock_tds::QueryRegistry),
+        recoverable: bool,
+        mars: bool,
+    ) -> Self {
         use mssql_mock_tds::{MockTdsServer, SmpMockConfig};
         use mssql_tds::connection::client_context::ClientContext;
         use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
@@ -1838,7 +1885,7 @@ impl SyncMarsMock {
                 host_name_in_cert: None,
                 server_certificate: None,
             };
-            ctx.mars_enabled = true;
+            ctx.mars_enabled = mars;
             if recoverable {
                 ctx.connect_retry_count = 1;
                 ctx.connect_retry_interval = 0;
@@ -2355,7 +2402,7 @@ mod tests {
 
         let elapsed = returned_at - started;
         assert!(
-            matches!(&result, Err(message) if message.contains("Failed to start MARS bulk copy")),
+            matches!(&result, Err(message) if message.starts_with("TimeoutError: Failed to start MARS bulk copy")),
             "{result:?}"
         );
         assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
@@ -2394,11 +2441,24 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
     /// Answers `dbo.t`'s metadata lookup: `@@TRANCOUNT` 0, then one `INT`
     /// column `id`, which has no collation.
     fn register_dbo_t(registry: &mut mssql_mock_tds::QueryRegistry) {
+        register_dbo_t_after(registry, None);
+    }
+
+    /// [`register_dbo_t`], answered after `delay`.
+    fn register_dbo_t_after(
+        registry: &mut mssql_mock_tds::QueryRegistry,
+        delay: Option<std::time::Duration>,
+    ) {
         use mssql_mock_tds::ResultSetResponse;
+        let trancount = super::mock_int_rows("", &[0]);
+        let trancount = match delay {
+            Some(delay) => trancount.with_delay(delay),
+            None => trancount,
+        };
         registry.register_result_sets(
             DBO_T_METADATA_QUERY,
             vec![
-                ResultSetResponse::new(super::mock_int_rows("", &[0]), Vec::new()),
+                ResultSetResponse::new(trancount, Vec::new()),
                 ResultSetResponse::new(super::mock_int_rows("id", &[]), Vec::new()),
                 ResultSetResponse::new(super::mock_int_rows("colid", &[]), Vec::new()),
             ],
@@ -2499,10 +2559,12 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
 
     /// Copies one row into `dbo.t`, with a 3-second timeout, on a MARS cursor
     /// admitted about 1.5 seconds late, behind another request's connection
-    /// reset; the server answers the copy's `INSERT BULK` after
-    /// `preamble_delay`. Returns the outcome and how long the call took.
+    /// reset; the server answers the copy's metadata lookup after
+    /// `metadata_delay` and its `INSERT BULK` after `preamble_delay`. Returns
+    /// the outcome and how long the call took.
     fn copy_admitted_late(
         arrow: bool,
+        metadata_delay: Option<std::time::Duration>,
         preamble_delay: Option<std::time::Duration>,
     ) -> (Result<(), String>, std::time::Duration) {
         use mssql_mock_tds::QueryResponse;
@@ -2510,7 +2572,7 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
 
         let source = OneRowSource::new(arrow);
         let mock = super::SyncMarsMock::start(|registry| {
-            register_dbo_t(registry);
+            register_dbo_t_after(registry, metadata_delay);
             registry.register(
                 "SELECT SLOW",
                 QueryResponse::select_one().with_delay(Duration::from_millis(1500)),
@@ -2571,11 +2633,12 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
     fn mars_bulkcopy_charges_its_admission_to_its_timeout() {
         use std::time::Duration;
         for arrow in [false, true] {
-            let (result, elapsed) = copy_admitted_late(arrow, Some(Duration::from_millis(2500)));
-            // The INSERT BULK wait ends at the deadline (`TimeoutError`, which
-            // `convert_tds_error` raises as `RuntimeError`).
+            let (result, elapsed) =
+                copy_admitted_late(arrow, None, Some(Duration::from_millis(2500)));
+            // The deadline ends the wait for the INSERT BULK's answer.
             assert!(
-                matches!(&result, Err(message) if message.contains("deadline has elapsed")),
+                matches!(&result, Err(message) if message.starts_with("TimeoutError: ")
+                    && message.contains("deadline has elapsed")),
                 "arrow {arrow}: {result:?}"
             );
             assert!(
@@ -2591,12 +2654,142 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
     fn mars_bulkcopy_admitted_late_copies_a_row_that_fits_its_timeout() {
         use std::time::Duration;
         for arrow in [false, true] {
-            let (result, elapsed) = copy_admitted_late(arrow, None);
+            let (result, elapsed) = copy_admitted_late(arrow, None, None);
             assert_eq!(result, Ok(()), "arrow {arrow}");
             assert!(
                 elapsed >= Duration::from_millis(1400),
                 "arrow {arrow}: admitted before the reset ended, {elapsed:?}"
             );
+        }
+    }
+
+    /// The metadata lookup of a MARS bulk copy admitted late gets only the rest
+    /// of the copy's timeout, rounded up to whole seconds, and its timeout is
+    /// the copy's: admitted after half of 3 seconds, a lookup the server answers
+    /// 4 seconds later fails with `TimeoutError` at about 3.5 seconds, through
+    /// both entry points.
+    #[test]
+    fn mars_bulkcopy_metadata_lookup_ends_with_the_copys_timeout() {
+        use std::time::Duration;
+        for arrow in [false, true] {
+            let (result, elapsed) =
+                copy_admitted_late(arrow, Some(Duration::from_millis(4000)), None);
+            assert!(
+                matches!(&result, Err(message)
+                    if message.starts_with("TimeoutError: Failed to retrieve destination metadata")),
+                "arrow {arrow}: {result:?}"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(3400) && elapsed < Duration::from_millis(4250),
+                "arrow {arrow}: {elapsed:?}"
+            );
+        }
+    }
+
+    /// A MARS bulk copy whose timeout ran out before its metadata lookup, here
+    /// while another thread held the cursor's request, fails that lookup with
+    /// `TimeoutError` before sending it, through both entry points.
+    #[test]
+    fn mars_bulkcopy_spent_before_its_metadata_lookup_raises_timeout_error() {
+        use std::time::{Duration, Instant};
+        let mock = super::SyncMarsMock::start(register_dbo_t);
+        for arrow in [false, true] {
+            let source = OneRowSource::new(arrow);
+            let mut cursor = mock.cursor();
+            let request = std::sync::Arc::clone(cursor.mars_request.as_ref().unwrap());
+            let held = mock.runtime.block_on(request.lock_owned());
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                drop(held);
+            });
+            let (result, elapsed) = Python::attach(|py| {
+                let started = Instant::now();
+                let result = source.copy(py, &mut cursor, "dbo.t", 1);
+                (result, started.elapsed())
+            });
+            releaser.join().unwrap();
+            assert!(
+                matches!(&result, Err(message)
+                    if message.starts_with("TimeoutError: Failed to retrieve destination metadata")),
+                "arrow {arrow}: {result:?}"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(1400) && elapsed < Duration::from_millis(2500),
+                "arrow {arrow}: {elapsed:?}"
+            );
+        }
+        let _ = mock.shutdown.send(());
+    }
+
+    /// A MARS bulk copy's metadata lookup runs within what is left of its
+    /// timeout rounded up to whole seconds, so its answer can arrive after the
+    /// deadline. The next step, resolving the column mappings, then finds the
+    /// deadline spent and raises `TimeoutError`, through both entry points.
+    #[test]
+    fn mars_bulkcopy_spent_during_its_metadata_lookup_raises_timeout_error() {
+        use std::time::{Duration, Instant};
+        for arrow in [false, true] {
+            let source = OneRowSource::new(arrow);
+            let mock = super::SyncMarsMock::start(|registry| {
+                register_dbo_t_after(registry, Some(Duration::from_millis(1750)));
+            });
+            let mut cursor = mock.cursor();
+            let request = std::sync::Arc::clone(cursor.mars_request.as_ref().unwrap());
+            let held = mock.runtime.block_on(request.lock_owned());
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                drop(held);
+            });
+            let (result, elapsed) = Python::attach(|py| {
+                let started = Instant::now();
+                let result = source.copy(py, &mut cursor, "dbo.t", 2);
+                (result, started.elapsed())
+            });
+            releaser.join().unwrap();
+            assert!(
+                matches!(&result, Err(message)
+                    if message.starts_with("TimeoutError: Failed to resolve column mappings")),
+                "arrow {arrow}: {result:?}"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(2150) && elapsed < Duration::from_millis(2500),
+                "arrow {arrow}: {elapsed:?}"
+            );
+            drop(cursor);
+            let _ = mock.shutdown.send(());
+        }
+    }
+
+    /// Without MARS a bulk copy keeps `convert_tds_error`'s mapping, which raises
+    /// a timeout inside a request as `RuntimeError` (User Story 47181); only a
+    /// MARS copy's deadline raises `TimeoutError`. Through both entry points.
+    #[test]
+    fn bulkcopy_without_mars_keeps_its_timeout_mapping() {
+        use mssql_mock_tds::QueryResponse;
+        use std::time::Duration;
+        for arrow in [false, true] {
+            let mock = super::SyncMarsMock::start_without_mars(|registry| {
+                register_dbo_t(registry);
+                registry.register(
+                    DBO_T_INSERT_BULK,
+                    QueryResponse::new(Vec::new(), Vec::new())
+                        .with_delay(Duration::from_millis(2500)),
+                );
+                registry.set_update_count(DBO_T_INSERT_BULK, 0);
+            });
+            let mut cursor = PyCoreCursor::new(
+                std::sync::Arc::clone(&mock.client),
+                mock.runtime.handle().clone(),
+            );
+            let result =
+                Python::attach(|py| OneRowSource::new(arrow).copy(py, &mut cursor, "dbo.t", 1));
+            assert!(
+                matches!(&result, Err(message) if message.starts_with("RuntimeError: ")
+                    && message.contains("deadline has elapsed")),
+                "arrow {arrow}: {result:?}"
+            );
+            drop(cursor);
+            let _ = mock.shutdown.send(());
         }
     }
 
