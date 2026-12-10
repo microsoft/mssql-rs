@@ -10,7 +10,7 @@ Protocol references: [`docs/protocols/README.md`](./protocols/README.md) (`[MC-S
 
 ### Goals
 - Support concurrent active requests and result sets on a single physical SQL Server connection via `[MC-SMP]` 1.0 (`MC-SMP 1.7`, `MS-TDS 1.4`).
-- Preserve zero breaking changes for non-MARS connections (`mars_enabled = false`, the default across all crates) and keep their hot path free of measurable overhead.
+- Preserve zero breaking changes for non-MARS connections (`mars_enabled = false`, the default across all crates) and keep their hot path free of measurable overhead. A non-MARS `TdsClient` carries 16 bytes of MARS state (`Option<Arc<MarsConnection>>` and `Option<Box<MarsClientState>>`, both `None`) and the branches that test them.
 - Provide an **Option C public API** (callers hold a single `TdsClient` and open concurrent request handles from `&TdsClient`) backed by an **Option A internal architecture** (shared `Arc<MarsConnection>` multiplexer + one internal session `TdsClient` per command, whose `NetworkTransport` runs over an `[MC-SMP]` session).
 - Cache up to **10** idle logical SMP sessions per physical connection (`DEFAULT_MARS_SESSION_CACHE_CAPACITY = 10`, matching `Microsoft.Data.SqlClient`'s `TdsParserSessionPool`), reusing sessions across commands and closing them on disposal.
 - Support standard TDS `ENVCHANGE` tokens (`MS-TDS 2.2.7.9`): Database (1), Language (2), CharacterSet (3), SqlCollation (7), standard SQL Server transactions (8, 9, 10, 11, 12, 17), and ResetConnection (18).
