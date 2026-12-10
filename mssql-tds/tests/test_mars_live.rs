@@ -44,7 +44,7 @@ mod mars_live_tests {
         configure: impl FnOnce(&mut ClientContext),
     ) -> mssql_tds::core::TdsResult<TdsClient> {
         let provider = TdsConnectionProvider {};
-        if let Ok(ds) = std::env::var("MARS_LIVE_DATASOURCE") {
+        let (ctx, datasource) = if let Ok(ds) = std::env::var("MARS_LIVE_DATASOURCE") {
             let mut ctx = ClientContext::default();
             ctx.database = "master".to_string();
             ctx.tds_authentication_method = TdsAuthenticationMethod::SSPI;
@@ -56,15 +56,48 @@ mod mars_live_tests {
             };
             ctx.mars_enabled = true;
             configure(&mut ctx);
-            return provider.create_client(ctx, &ds, None).await;
-        }
-        let mut ctx = create_context();
-        ctx.mars_enabled = true;
-        ctx.encryption_options.mode = encryption_mode;
-        configure(&mut ctx);
-        provider
-            .create_client(ctx, &build_tcp_datasource(), None)
-            .await
+            (ctx, ds)
+        } else {
+            let mut ctx = create_context();
+            ctx.mars_enabled = true;
+            ctx.encryption_options.mode = encryption_mode;
+            configure(&mut ctx);
+            (ctx, build_tcp_datasource())
+        };
+        let requested = ctx.encryption_options.mode;
+        let client = provider.create_client(ctx, &datasource, None).await?;
+        assert!(
+            requested == EncryptionSetting::PreferOff
+                || connects_localdb()
+                || client.is_encrypted(),
+            "{requested:?} connected without TLS"
+        );
+        Ok(client)
+    }
+
+    /// `TdsConnectionProvider` connects LocalDB with `PreferOff`, whatever the
+    /// context asks.
+    fn connects_localdb() -> bool {
+        std::env::var("MARS_LIVE_DATASOURCE").is_ok_and(|ds| {
+            let ds = ds.trim().to_lowercase();
+            ds.starts_with("(localdb)\\") || ds.starts_with("(localdb)/")
+        })
+    }
+
+    /// Records the transport a pass ran. The server decides it for `PreferOff`:
+    /// the Linux and ARM CI legs force TLS.
+    fn record_transport(requested: EncryptionSetting, client: &TdsClient) {
+        let transport = if client.is_encrypted() {
+            "TLS"
+        } else {
+            "plaintext"
+        };
+        let localdb = if connects_localdb() {
+            " (LocalDB, connected with PreferOff)"
+        } else {
+            ""
+        };
+        eprintln!("EMPIRICAL transport: requested {requested:?}, ran {transport}{localdb}");
     }
 
     fn expect_int(row: &[ColumnValues]) -> i32 {
@@ -1069,6 +1102,7 @@ mod mars_live_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         for encryption in [EncryptionSetting::PreferOff, EncryptionSetting::On] {
             let mut client = connect_mars(encryption).await?;
+            record_transport(encryption, &client);
             let growths = |client: &TdsClient| client.mars_window_growths().expect("MARS");
             let expected = if earns_window_growth(&client) { 2 } else { 0 };
 
@@ -1176,6 +1210,7 @@ mod mars_live_tests {
         let wait = std::time::Duration::from_millis(500);
         for encryption in [EncryptionSetting::PreferOff, EncryptionSetting::On] {
             let mut client = connect_mars(encryption).await?;
+            record_transport(encryption, &client);
             let mut sibling = client.create_request()?;
             sibling
                 .execute(
@@ -1244,6 +1279,7 @@ mod mars_live_tests {
         let batch = format!("SELECT 1 /*{}*/", "x".repeat(16 << 20));
         for encryption in [EncryptionSetting::PreferOff, EncryptionSetting::On] {
             let mut client = connect_mars(encryption).await?;
+            record_transport(encryption, &client);
             let mut withdrawals = 0;
             for attempt in 0..5 {
                 let mut request = client.create_request()?;
@@ -1306,6 +1342,7 @@ mod mars_live_tests {
 
         for encryption in [EncryptionSetting::PreferOff, EncryptionSetting::On] {
             let mut client = connect_mars(encryption).await?;
+            record_transport(encryption, &client);
             client
                 .execute("CREATE TABLE #stalled (id INT NOT NULL)".to_string(), ())
                 .await?;

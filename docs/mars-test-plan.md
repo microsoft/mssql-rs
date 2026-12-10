@@ -84,6 +84,8 @@ The table above records protocol contracts. The inventory below tracks a differe
 
 The required matrix uses the in-tree driver with the portable mock or a configured TCP SQL Server. No Windows-specific driver installation, LocalDB instance, registry entry for a Microsoft reference driver, or named-pipe transport is required. ODBC tests use the in-tree driver through the host Driver Manager; reference-driver parity is a separate, optional run on a provisioned host. Historical platform-specific observations do not verify other platforms.
 
+The live transport depends on the CI leg. The Linux and ARM SQL Servers force encryption (`conf/mssql.conf`), so every live pass there runs TLS whatever it requests; only the Windows and macOS legs run plaintext MARS over TCP. `test_mars_live` fails a connection that requested encryption but runs in plaintext, and records the transport of each `PreferOff`/`On` pass (`EMPIRICAL transport`). The provider connects LocalDB with `PreferOff` whatever is requested, so a LocalDB run is unencrypted named pipes, a combination no CI leg runs.
+
 | Owning suite | Required observation |
 |---|---|
 | `mssql-tds` inline SMP tests, `mssql-mock-tds` and `mssql-tds/tests/test_mars.rs` | Fixed protocol bytes, two independent sets of rows, session reuse/close observed by the mock. |
