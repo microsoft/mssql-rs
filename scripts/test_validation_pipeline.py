@@ -1363,10 +1363,11 @@ def test_windows_validation_runs_mars_live_tests_over_named_pipes_on_every_build
     assert step["env"]["MARS_LIVE_DATASOURCE"] == datasource
     run = " ".join(step["pwsh"].replace("`\n", " ").split())
     # A pass that needed a retry is not a pass; an explicit 0 also overrides any
-    # nextest profile or NEXTEST_RETRIES.
+    # nextest profile or NEXTEST_RETRIES. The suite records each pass's transport in
+    # its output, which nextest prints for a passing test only when asked to.
     assert (
         "cargo nextest run --frozen -p mssql-tds --test test_mars_live --no-tests=fail --retries 0"
-        in run
+        " --success-output final" in run
     )
     # Only LocalDB's recovery, which reconnects to the unresolved LocalDB name (#751), sits out.
     assert re.findall(r"-E '([^']*)'", run) == _named_pipe_filters(skips_recovery)
@@ -1448,7 +1449,7 @@ def test_windows_named_pipe_mars_steps_run_without_retries_and_fail_closed(
     calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     run = [
         "nextest", "run", "--frozen", "-p", "mssql-tds", "--test", "test_mars_live",
-        "--no-tests=fail", "--retries", "0",
+        "--no-tests=fail", "--retries", "0", "--success-output", "final",
     ]
     for filterset in _named_pipe_filters(_NAMED_PIPE_LEGS[display_name][1]):
         run += ["-E", filterset]
