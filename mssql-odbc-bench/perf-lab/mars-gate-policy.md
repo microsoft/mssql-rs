@@ -211,13 +211,13 @@ would at most triple that.
   and kernel time, which includes the socket I/O the schedulers do not count,
   where `[MC-SMP]` framing and flow control cost SQL Server most; it advances in
   clock ticks (15.6 ms on Windows), so it describes only samples of half a second
-  or more. An allowance uses `server_cpu_seconds` unless its entry names
-  `server_process_cpu_seconds` as its `share_counter`, which its section
-  explains. Both count all of SQL Server, which on the perf hosts runs only the
-  benchmark. Means, not medians, because SQL Server reports that CPU in whole
-  milliseconds and averaging the samples averages out the rounding. Where SQL
-  Server waits rather than computes (a protocol limit), the workload's section
-  explains how the share was measured instead.
+  or more. Every allowance names its `share_counter`, and its section explains
+  why its cost shows in that counter: there is no default. Both count all of
+  SQL Server, which on the perf hosts runs only the benchmark. Means, not
+  medians, because SQL Server reports that CPU in whole milliseconds and
+  averaging the samples averages out the rounding. Where SQL Server waits rather
+  than computes (a protocol limit), the workload's section explains how the share
+  was measured instead.
 - **Need.** A workload has an allowance on a host only while SQL Server's cost
   alone exceeds the budget there: its SQL Server share, the median of a run's
   pair shares as the report shows it, is above 5 points in a derivation run or
@@ -275,7 +275,7 @@ points or it no longer meets the need.
 }
 ```
 
-`share_counter` is optional; without it the share is from `server_cpu_seconds`.
+`share_counter` is required: `server_cpu_seconds` or `server_process_cpu_seconds`.
 
 The comparator rejects:
 
@@ -283,7 +283,7 @@ The comparator rejects:
 - an `allowed_percent` that is not 5 plus the share, rounded up, or 25 when
   that is more;
 - a share below 2 points;
-- a `share_counter` other than the two counters above;
+- a missing `share_counter`, or one other than the two counters above;
 - a `policy_section` with no heading in this file;
 - a measured entry with no `evidence`;
 - a host other than `windows`, `linux` or `macos`.

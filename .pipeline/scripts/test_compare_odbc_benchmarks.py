@@ -617,7 +617,8 @@ class SameCandidateMarsTests(ComparatorTestCase):
     def allowance(share, allowed, section="executemany", **extra):
         host = {"sql_server_share_percent": share, "allowed_percent": allowed,
                 "evidence": "lab run 42 on 0123abcd"}
-        return {"policy_section": section, "windows": dict(host, **extra)}
+        return {"policy_section": section, "share_counter": "server_cpu_seconds",
+                "windows": dict(host, **extra)}
 
     def test_an_allowance_raises_only_its_own_workloads_threshold(self):
         allowed, plain = NATIVE_CATALOG["write"][0], NATIVE_CATALOG["pywrite"][0]
@@ -699,8 +700,12 @@ class SameCandidateMarsTests(ComparatorTestCase):
             ({allowed: self.allowance(4.5, 10, evidence="")}, "must cite its 'evidence'"),
             ({allowed: dict(self.allowance(4.5, 10), share_counter="real_seconds")},
              "'share_counter' must be one of"),
+            ({allowed: {key: value for key, value in self.allowance(4.5, 10).items()
+                        if key != "share_counter"}},
+             "needs a 'share_counter'"),
             ({allowed: dict(self.allowance(4.5, 10), solaris={})}, "keyed by host"),
-            ({allowed: {"windows": self.allowance(4.5, 10)["windows"]}}, "needs a 'policy_section'"),
+            ({allowed: {"share_counter": "server_cpu_seconds",
+                        "windows": self.allowance(4.5, 10)["windows"]}}, "needs a 'policy_section'"),
         ]:
             with self.subTest(error=error):
                 arguments = self.write_matrix({"write": NATIVE_CATALOG["write"]}, allowances=entries)

@@ -431,7 +431,11 @@ def load_mars_allowances(path):
             raise ValueError(f"{where} needs a 'policy_section'")
         if entry["policy_section"] not in anchors:
             raise ValueError(f"{where} names no section of {policy.name}: #{entry['policy_section']}")
-        counter = entry.get("share_counter", SERVER_CPU_FIELD)
+        counter = entry.get("share_counter")
+        if counter is None:
+            # No default: each mechanism shows in one counter, which the policy
+            # section names (mars-gate-policy.md, Allowance rules).
+            raise ValueError(f"{where} needs a 'share_counter', one of {list(SHARE_COUNTERS)}")
         if counter not in SHARE_COUNTERS:
             raise ValueError(f"{where}: 'share_counter' must be one of {list(SHARE_COUNTERS)}")
         hosts = {key: value for key, value in entry.items()
