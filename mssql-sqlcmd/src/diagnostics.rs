@@ -16606,7 +16606,58 @@ pub(crate) mod tests {
         );
         assert_eq!(
             (reported.records[0].source, reported.records[0].os_error),
-            ("os", Some(1346))
+            ("ldap", Some(1346))
+        );
+    }
+
+    /// A directory that could not be reached is the lookup's failure, not the
+    /// login's: SQL Server's 18452 stays the attempt's error, and the
+    /// directory's system error, the lookup's own record, is not worded as
+    /// the login's connection failing to read.
+    #[test]
+    fn a_directory_not_reached_is_not_the_logins_connection_failing() {
+        fn refused(_: kerberos::SpnQuery) -> kerberos::SpnLookup {
+            kerberos::SpnLookup::NoDirectory(Some(kerberos::SpnFailure::Os {
+                code: Some(111),
+                message: "Connection refused (os error 111)".to_string(),
+            }))
+        }
+        let report = integrated_login_looked_up(
+            &[CONTOSO_SPN],
+            Ended::Failed(server_error(
+                18452,
+                "Login failed. The login is from an untrusted domain and cannot be used with \
+                 Integrated authentication.",
+            )),
+            refused,
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(
+            (attempt.field("failedPhase"), attempt.field("spnLookup")),
+            (Some("login"), Some("noDirectory")),
+            "{attempt:#?}"
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|r| r.source == "sqlServer" && r.number == Some(18452)),
+            "{:#?}",
+            report.errors
+        );
+        let directory = report
+            .errors
+            .iter()
+            .find(|r| r.os_error == Some(111))
+            .expect("the directory's error");
+        assert_eq!(directory.source, "ldap");
+        assert!(
+            !report
+                .errors
+                .iter()
+                .any(|r| r.code.as_deref() == Some("communicationLinkFailure")),
+            "{:#?}",
+            report.errors
         );
     }
 

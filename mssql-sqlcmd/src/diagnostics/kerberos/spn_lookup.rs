@@ -92,7 +92,9 @@ pub(crate) enum Failure {
     #[cfg_attr(not(unix), allow(dead_code))]
     Security(SecurityError),
     /// The operating system's error, connecting or reading, or taking on the
-    /// identity of the thread the login ran on.
+    /// identity of the thread the login ran on. Its record is the lookup's
+    /// (`ldap`), with the system error: an `os` record on the attempt would
+    /// read as the login's own connection failing.
     Os { code: Option<i32>, message: String },
 }
 
@@ -243,7 +245,7 @@ impl Failure {
                 check,
             ),
             Self::Os { code, message } => {
-                let mut record = ErrorRecord::new("os", check, String::new());
+                let mut record = ErrorRecord::new("ldap", check, String::new());
                 record.os_error = *code;
                 record.message = LocalizedText::literal(message.clone());
                 vec![record]
