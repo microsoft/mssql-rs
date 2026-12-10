@@ -253,8 +253,11 @@ pub struct SmpConnectionDetails {
     /// a session before the response to its previous request ended, which it
     /// queues (MS-TDS 3.3.5.9); from TDS 7.3 on, a request packet that does not
     /// end its message but is shorter than the packet size (MS-TDS 2.2.3.1.3),
-    /// once per message; a SYN whose SEQNUM is not 0 (MC-SMP 2.2.2, 3.2.4.1);
-    /// and a FIN whose SEQNUM is not the last DATA's (MC-SMP 2.2.1, 3.1.5.1.3).
+    /// once per message; a packet whose Status sets IGNORE without EOM, sets
+    /// both reset bits, or sets a reset bit outside the first packet of a batch,
+    /// RPC or transaction manager request (MS-TDS 2.2.3.1.2); a SYN whose SEQNUM
+    /// is not 0 (MC-SMP 2.2.2, 3.2.4.1); and a FIN whose SEQNUM is not the last
+    /// DATA's (MC-SMP 2.2.1, 3.1.5.1.3).
     pub protocol_violations: Vec<String>,
     /// `(SID, call)` of each RPC request calling a procedure by `ProcID`, in
     /// arrival order (MS-TDS 2.2.6.6), such as `sp_prepexec`, `sp_execute` or
@@ -1089,10 +1092,38 @@ async fn process_session_tds_packets(
             return Err(ProtocolError::Protocol(message));
         }
 
-        if first_of_message
-            && (header.status.is_reset_connection()
-                || header.status.is_reset_connection_skip_tran())
+        // MS-TDS 2.2.3.1.2 constrains the Status a client sends. SQL Server's
+        // reaction to a breach is unverified, so the mock records it and answers
+        // as before; the unused bits it ignores, as the section requires.
+        let status = header.status;
+        let resets = status.is_reset_connection() || status.is_reset_connection_skip_tran();
+        let mut breaches = Vec::new();
+        if status.is_ignore() && !status.is_end_of_message() {
+            breaches.push("sets IGNORE without EOM");
+        }
+        if status.is_reset_connection() && status.is_reset_connection_skip_tran() {
+            breaches.push("sets both RESETCONNECTION and RESETCONNECTIONSKIPTRAN");
+        }
+        if resets && !first_of_message {
+            breaches.push("sets a reset bit but does not start its message");
+        } else if resets
+            && !matches!(
+                packet_type,
+                PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
+            )
         {
+            breaches.push(
+                "sets a reset bit, which only a batch, RPC or transaction manager request carries",
+            );
+        }
+        for breach in breaches {
+            details.protocol_violations.push(format!(
+                "{packet_type:?} packet on SID {} {breach} (MS-TDS 2.2.3.1.2)",
+                session.sid
+            ));
+        }
+
+        if first_of_message && resets {
             session.current_message_reset = true;
             details.reset_connection_count += 1;
         }
@@ -3460,6 +3491,187 @@ mod tests {
             assert!(result.is_ok(), "{case}: {result:?}");
             assert_eq!(details.protocol_violations, expected, "{case}");
         }
+    }
+
+    /// MS-TDS 2.2.3.1.2 constrains the Status a client sends: IGNORE needs EOM,
+    /// RESETCONNECTION and RESETCONNECTIONSKIPTRAN exclude each other, a reset
+    /// bit belongs in the first packet of a batch, RPC or transaction manager
+    /// request, and the unused bits are ignored. SQL Server's reaction to a
+    /// breach is unverified, so the mock records each one and answers as
+    /// before: one acknowledgment for a reset, nothing for a reset bit it
+    /// ignores, and DONE for a withdrawn request (MS-TDS 2.2.1.7).
+    #[tokio::test]
+    async fn every_status_rule_on_a_client_packet_is_checked() {
+        let headers = &tm_body(0, 0)[..22];
+        let update = build_sql_batch_packet("UPDATE T SET A = 1")[PACKET_HEADER_SIZE..].to_vec();
+        // 4,100 bytes: a full first packet and a 12-byte last one.
+        let long = build_sql_batch_packet(&format!("UPDATE T SET A = 1{}", " ".repeat(2021)))
+            [PACKET_HEADER_SIZE..]
+            .to_vec();
+        assert_eq!(long.len(), 4100);
+        let (first, last) = long.split_at(MAX_PACKET_SIZE - PACKET_HEADER_SIZE);
+        // RPC by ProcID 10 (sp_executesql) without parameters (MS-TDS 2.2.6.6).
+        let rpc = [headers, &[0xFF, 0xFF, 10, 0, 0, 0]].concat();
+        let begin = tm_body(TM_BEGIN_XACT, 0);
+        let rule = |kind: &str, breach: &str| {
+            format!("{kind} packet on SID 0 {breach} (MS-TDS 2.2.3.1.2)")
+        };
+        let ignore = |kind| rule(kind, "sets IGNORE without EOM");
+        let both = |kind| {
+            rule(
+                kind,
+                "sets both RESETCONNECTION and RESETCONNECTIONSKIPTRAN",
+            )
+        };
+        let later = |kind| rule(kind, "sets a reset bit but does not start its message");
+        let carrier = |kind| {
+            rule(
+                kind,
+                "sets a reset bit, which only a batch, RPC or transaction manager request carries",
+            )
+        };
+        let one = |packet_type, status, body: &[u8]| vec![tds_packet(packet_type, status, body)];
+        let two = |first_status, last_status| {
+            vec![
+                tds_packet(0x01, first_status, first),
+                tds_packet(0x01, last_status, last),
+            ]
+        };
+        let (done, reset) = (vec!["DONE"], vec!["ENVCHANGE 18", "DONE"]);
+        let cases = [
+            ("batch, EOM", one(0x01, 0x01, &update), done.clone(), vec![]),
+            (
+                "batch, EOM | 0x04",
+                one(0x01, 0x05, &update),
+                done.clone(),
+                vec![],
+            ),
+            (
+                "batch, EOM | 0x20",
+                one(0x01, 0x21, &update),
+                done.clone(),
+                vec![],
+            ),
+            (
+                "batch, EOM | 0x40",
+                one(0x01, 0x41, &update),
+                done.clone(),
+                vec![],
+            ),
+            (
+                "batch, EOM | 0x80",
+                one(0x01, 0x81, &update),
+                done.clone(),
+                vec![],
+            ),
+            (
+                "batch, EOM | IGNORE",
+                one(0x01, 0x03, &update),
+                done.clone(),
+                vec![],
+            ),
+            (
+                "batch, IGNORE without EOM",
+                one(0x01, 0x02, &update),
+                done.clone(),
+                vec![ignore("SqlBatch")],
+            ),
+            (
+                "transaction manager request, IGNORE without EOM",
+                one(0x0E, 0x02, &begin),
+                done.clone(),
+                vec![ignore("TransactionManager")],
+            ),
+            (
+                "batch withdrawn by EOM | IGNORE",
+                two(0x00, 0x03),
+                done.clone(),
+                vec![],
+            ),
+            (
+                "batch, RESETCONNECTION",
+                one(0x01, 0x09, &update),
+                reset.clone(),
+                vec![],
+            ),
+            (
+                "batch, RESETCONNECTIONSKIPTRAN",
+                one(0x01, 0x11, &update),
+                reset.clone(),
+                vec![],
+            ),
+            (
+                "batch, both reset bits",
+                one(0x01, 0x19, &update),
+                reset.clone(),
+                vec![both("SqlBatch")],
+            ),
+            (
+                "RPC, both reset bits",
+                one(0x03, 0x19, &rpc),
+                reset.clone(),
+                vec![both("RpcRequest")],
+            ),
+            (
+                "BEGIN, both reset bits",
+                one(0x0E, 0x19, &begin),
+                vec!["ENVCHANGE 18", "ENVCHANGE 8", "DONE"],
+                vec![both("TransactionManager")],
+            ),
+            (
+                "batch, reset bit on its first packet",
+                two(0x08, 0x01),
+                reset.clone(),
+                vec![],
+            ),
+            (
+                "batch, reset bit on its last packet",
+                two(0x00, 0x09),
+                done.clone(),
+                vec![later("SqlBatch")],
+            ),
+            (
+                "bulk load, reset bit",
+                one(0x07, 0x09, b"rows"),
+                reset.clone(),
+                vec![carrier("BulkLoad")],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (case, packets, tokens, violations) in cases {
+            let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+            let mut wndw = 4;
+            write_frame(&mut client_io, SmpHeader::syn(0, wndw), &[]).await;
+            let mut seq = 0;
+            for packet in &packets {
+                seq += 1;
+                let hdr = SmpHeader::data(0, packet.len(), seq, wndw);
+                write_frame(&mut client_io, hdr, packet).await;
+            }
+            let mut wire = Vec::new();
+            read_messages(&mut client_io, seq, &mut wndw, &mut wire, 1).await;
+            drop(client_io);
+            let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("the mock ends with its connection")
+                .unwrap();
+            let observed = (
+                token_names(&message_payload(&wire)),
+                details.protocol_violations,
+                result.is_ok(),
+            );
+            let expected = (
+                tokens.iter().map(ToString::to_string).collect(),
+                violations,
+                true,
+            );
+            if observed != expected {
+                failures.push(format!(
+                    "{case}\n  expected {expected:?}\n  observed {observed:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// SEQNUM and WNDW are serial numbers that wrap at 2^32 (MC-SMP 2.2.1), so

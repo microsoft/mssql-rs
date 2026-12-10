@@ -37,8 +37,10 @@ not as a database or authentication service.
   sequence or beyond the advertised window, on any packet type), interrupts a
   request with ATTENTION, or sends an unknown or malformed packet is
   disconnected, and the violation is recorded. Deviations a server may tolerate,
-  such as a SYN SEQNUM other than 0 or a FIN SEQNUM other than the last DATA's,
-  are recorded without disconnecting.
+  such as a SYN SEQNUM other than 0, a FIN SEQNUM other than the last DATA's,
+  or a TDS Status that breaks MS-TDS 2.2.3.1.2 (IGNORE without EOM, both reset
+  bits, a reset bit outside the first packet of a batch, RPC or transaction
+  manager request), are recorded without disconnecting.
 - **Redirection:** plain and enhanced login routing through the library API.
 - **Test lifecycle:** concurrent connections, connection inspection, and
   shutdown signalling.

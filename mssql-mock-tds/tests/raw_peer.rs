@@ -891,6 +891,32 @@ async fn raw_peer_frames_follow_every_mc_smp_receive_rule() {
                  longer than the 4096 bytes the mock negotiates",
             ),
         ),
+        // Answers: BATCH_A's 47 bytes after the 6-byte RESETCONNECTION
+        // acknowledgment (MS-TDS 2.2.7.9), and a withdrawn request's 13-byte DONE
+        // (MS-TDS 2.2.1.7, 2.2.7.6) in an 8-byte packet header.
+        (
+            "MS-TDS 2.2.3.1.2 MUST NOT: RESETCONNECTION with RESETCONNECTIONSKIPTRAN",
+            plain(),
+            then(
+                &open,
+                &[frame(DATA, 0, 1, 4, &batch_packet(0x19, &BATCH_A[8..]))],
+            ),
+            vec![(DATA, 0, 1, 5, 53)],
+            Recorded(
+                "SqlBatch packet on SID 0 sets both RESETCONNECTION and \
+                 RESETCONNECTIONSKIPTRAN (MS-TDS 2.2.3.1.2)",
+            ),
+        ),
+        (
+            "MS-TDS 2.2.3.1.2 MUST: IGNORE without EOM",
+            plain(),
+            then(
+                &open,
+                &[frame(DATA, 0, 1, 4, &batch_packet(0x02, &BATCH_A[8..]))],
+            ),
+            vec![(DATA, 0, 1, 5, 21)],
+            Recorded("SqlBatch packet on SID 0 sets IGNORE without EOM (MS-TDS 2.2.3.1.2)"),
+        ),
     ];
 
     let mut failures = Vec::new();
