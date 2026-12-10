@@ -3114,12 +3114,17 @@ mod tests {
     /// RESETCONNECTION or RESETCONNECTIONSKIPTRAN (MS-TDS 2.2.3.1.2), and its
     /// response leads with the acknowledgment, ENVCHANGE type 18 (MS-TDS
     /// 2.2.7.9), whatever the response is, an error or a rejection included.
+    /// A request withdrawn with EOM | IGNORE is ignored, its reset included,
+    /// so its answer is a single DONE with DONE_ERROR (MS-TDS 2.2.1.7).
     /// However the request ends, the next one on the session, without a reset
     /// bit, gets its own answer and no acknowledgment.
     #[tokio::test]
     async fn every_reset_carrying_request_is_acknowledged_first() {
         // ENVCHANGE (0xE3), Length 3, Type 18, empty new and old values.
         const RESET_ACK: [u8; 6] = [0xE3, 0x03, 0x00, 0x12, 0x00, 0x00];
+        // DONE (0xFD) with Status DONE_ERROR, 0x0002 (MS-TDS 2.2.7.6).
+        const DONE_ERROR: [u8; 3] = [0xFD, 0x02, 0x00];
+        let (eom, withdraw) = (0x01, 0x03);
         let next = build_sql_batch_packet("UPDATE T SET A = 2");
         let headers = tm_body(0, 0)[..22].to_vec();
         // An odd byte count is no UTF-16 text (MS-TDS 2.2.6.7).
@@ -3136,34 +3141,82 @@ mod tests {
             &batch[22..],
         ]
         .concat();
+        // A batch in two packets, the first of the packet size (MS-TDS 2.2.3.1.3).
+        let long = build_sql_batch_packet(&format!("UPDATE T SET A = 1{}", " ".repeat(2021)))
+            [PACKET_HEADER_SIZE..]
+            .to_vec();
+        let (head, tail) = long.split_at(MAX_PACKET_SIZE - PACKET_HEADER_SIZE);
         let (tds_7_3, tds_7_4) = (0x730B_0003, 0x7400_0004);
+        // Each kind's packets as type, Status without the reset bit and body,
+        // then how its answer starts and the tokens it holds. The reset bit
+        // goes on the first packet.
         let kinds = [
-            ("batch", tds_7_4, 0x01, batch, vec!["ENVCHANGE 18", "DONE"]),
+            (
+                "batch",
+                tds_7_4,
+                vec![(0x01, eom, batch.clone())],
+                &RESET_ACK[..],
+                vec!["ENVCHANGE 18", "DONE"],
+            ),
             (
                 "unparsable batch",
                 tds_7_4,
-                0x01,
-                unparsable,
+                vec![(0x01, eom, unparsable)],
+                &RESET_ACK[..],
                 vec!["ENVCHANGE 18", "ERROR 50000", "DONE"],
             ),
             (
                 "rejected batch",
                 tds_7_3,
-                0x01,
-                traced,
+                vec![(0x01, eom, traced)],
+                &RESET_ACK[..],
                 vec!["ENVCHANGE 18", "ERROR 50000", "DONE"],
             ),
-            ("RPC", tds_7_4, 0x03, rpc, vec!["ENVCHANGE 18", "DONE"]),
+            (
+                "RPC",
+                tds_7_4,
+                vec![(0x03, eom, rpc.clone())],
+                &RESET_ACK[..],
+                vec!["ENVCHANGE 18", "DONE"],
+            ),
             (
                 "BEGIN",
                 tds_7_4,
-                0x0E,
-                tm_body(TM_BEGIN_XACT, 0),
+                vec![(0x0E, eom, tm_body(TM_BEGIN_XACT, 0))],
+                &RESET_ACK[..],
                 vec!["ENVCHANGE 18", "ENVCHANGE 8", "DONE"],
             ),
+            (
+                "batch withdrawn in its only packet",
+                tds_7_4,
+                vec![(0x01, withdraw, batch)],
+                &DONE_ERROR[..],
+                vec!["DONE"],
+            ),
+            (
+                "batch withdrawn after its first packet",
+                tds_7_4,
+                vec![(0x01, 0x00, head.to_vec()), (0x01, withdraw, tail.to_vec())],
+                &DONE_ERROR[..],
+                vec!["DONE"],
+            ),
+            (
+                "RPC withdrawn",
+                tds_7_4,
+                vec![(0x03, withdraw, rpc)],
+                &DONE_ERROR[..],
+                vec!["DONE"],
+            ),
+            (
+                "BEGIN withdrawn",
+                tds_7_4,
+                vec![(0x0E, withdraw, tm_body(TM_BEGIN_XACT, 0))],
+                &DONE_ERROR[..],
+                vec!["DONE"],
+            ),
         ];
-        for (kind, version, packet_type, body, tokens) in kinds {
-            for (reset, status) in [("RESETCONNECTION", 0x09), ("RESETCONNECTIONSKIPTRAN", 0x11)] {
+        for (kind, version, packets, lead, tokens) in kinds {
+            for (reset, bit) in [("RESETCONNECTION", 0x08), ("RESETCONNECTIONSKIPTRAN", 0x10)] {
                 let config = SmpMockConfig {
                     login_ack_tds_version: version,
                     ..SmpMockConfig::default()
@@ -3171,19 +3224,24 @@ mod tests {
                 let (mut client_io, _server_task) = spawn_mock(config);
                 let mut wndw = 4;
                 write_frame(&mut client_io, SmpHeader::syn(0, wndw), &[]).await;
-                let packet = tds_packet(packet_type, status, &body);
-                let hdr = SmpHeader::data(0, packet.len(), 1, wndw);
-                write_frame(&mut client_io, hdr, &packet).await;
+                let mut seq = 0;
+                for (packet_type, status, body) in &packets {
+                    let status = if seq == 0 { status | bit } else { *status };
+                    let packet = tds_packet(*packet_type, status, body);
+                    seq += 1;
+                    let hdr = SmpHeader::data(0, packet.len(), seq, wndw);
+                    write_frame(&mut client_io, hdr, &packet).await;
+                }
                 let mut wire = Vec::new();
-                read_messages(&mut client_io, 1, &mut wndw, &mut wire, 1).await;
+                read_messages(&mut client_io, seq, &mut wndw, &mut wire, 1).await;
 
                 let payload = message_payload(&wire);
-                assert_eq!(&payload[..6], RESET_ACK, "{kind} with {reset}");
+                assert_eq!(payload.get(..lead.len()), Some(lead), "{kind} with {reset}");
                 assert_eq!(token_names(&payload), tokens, "{kind} with {reset}");
 
-                let hdr = SmpHeader::data(0, next.len(), 2, wndw);
+                let hdr = SmpHeader::data(0, next.len(), seq + 1, wndw);
                 write_frame(&mut client_io, hdr, &next).await;
-                read_messages(&mut client_io, 2, &mut wndw, &mut wire, 2).await;
+                read_messages(&mut client_io, seq + 1, &mut wndw, &mut wire, 2).await;
                 assert_eq!(
                     token_names(&message_payloads(&wire)[1]),
                     ["DONE"],
