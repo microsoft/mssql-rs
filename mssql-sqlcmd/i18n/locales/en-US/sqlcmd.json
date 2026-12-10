@@ -5268,6 +5268,12 @@
       "message": "cached unlock",
       "translation": "cached unlock",
       "placeholders": []
+    },
+    {
+      "id": "diagnose.error.kerberos_caller_identity",
+      "message": "The Kerberos credentials could not be read as the client the calling thread impersonates.",
+      "translation": "The Kerberos credentials could not be read as the client the calling thread impersonates.",
+      "placeholders": []
     }
   ]
 }

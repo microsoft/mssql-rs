@@ -1,15 +1,16 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! The process's own logon session, through the LSA (Windows): what logged
-//! it on, and the Kerberos tickets Windows keeps for it, listed as `klist`
-//! lists them. Neither needs a privilege, and neither asks a KDC for a
-//! ticket or reads a key.
+//! The logon session of the thread's identity, through the LSA (Windows):
+//! the client the thread impersonates, else the process's. What logged it
+//! on, and the Kerberos tickets Windows keeps for it, listed as `klist` lists
+//! them. Neither needs a privilege, and neither asks a KDC for a ticket or
+//! reads a key.
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_TOKEN, HANDLE, LUID};
 use windows_sys::Win32::Security::Authentication::Identity::{
     KERB_QUERY_TKT_CACHE_EX2_RESPONSE, KERB_QUERY_TKT_CACHE_REQUEST, KERB_TICKET_CACHE_INFO_EX2,
     KerbQueryTicketCacheEx2Message, LSA_STRING, LSA_UNICODE_STRING, LsaCallAuthenticationPackage,
@@ -19,7 +20,9 @@ use windows_sys::Win32::Security::Authentication::Identity::{
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TokenStatistics,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+};
 
 use super::credentials::{
     Credentials, Failure, Listed, Logon, State, Store, TICKET_FLAG_INVALID, Ticket, unix_now,
@@ -35,11 +38,11 @@ pub(super) fn read(spn: Option<String>) -> Credentials {
     credentials
 }
 
-/// What logged the process's logon session on, when Windows says.
+/// What logged the thread's logon session on, when Windows says.
 fn logon_session() -> Option<Logon> {
     let id = logon_id()?;
     let mut data: *mut SECURITY_LOGON_SESSION_DATA = null_mut();
-    // SAFETY: `id` is the process's own logon session; the LSA allocates
+    // SAFETY: `id` is the thread's own logon session; the LSA allocates
     // `data`.
     let status = unsafe { LsaGetLogonSessionData(&id, &mut data) };
     if status != 0 || data.is_null() {
@@ -62,13 +65,24 @@ fn logon_session() -> Option<Logon> {
     Some(logon)
 }
 
-/// The process token's logon session.
+/// The logon session of the thread's effective token: the client it
+/// impersonates, else the process. A thread token that cannot be read gives
+/// none, rather than the process's.
 fn logon_id() -> Option<LUID> {
     let mut token: HANDLE = null_mut();
-    // SAFETY: the current process's pseudo-handle; `token` receives a
-    // handle, closed below.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return None;
+    // SAFETY: the current thread's pseudo-handle; `token` receives a handle,
+    // closed below. Opened as the process: the client impersonated may not
+    // open its own token.
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) } == 0 {
+        let not_impersonating =
+            std::io::Error::last_os_error().raw_os_error() == Some(ERROR_NO_TOKEN as i32);
+        // SAFETY: the current process's pseudo-handle; `token` receives a
+        // handle, closed below.
+        if !not_impersonating
+            || unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        {
+            return None;
+        }
     }
     // SAFETY: TOKEN_STATISTICS is plain data.
     let mut statistics: TOKEN_STATISTICS = unsafe { std::mem::zeroed() };
@@ -83,7 +97,7 @@ fn logon_id() -> Option<LUID> {
             &mut length,
         )
     };
-    // SAFETY: `token` came from OpenProcessToken.
+    // SAFETY: `token` came from OpenThreadToken or OpenProcessToken.
     unsafe { CloseHandle(token) };
     (read != 0).then_some(statistics.AuthenticationId)
 }
@@ -318,7 +332,41 @@ mod tests {
             .as_ref()
             .expect("Windows describes the process's logon session");
         assert!(!logon.package.is_empty(), "no authentication package");
-        // A failure holds an NTSTATUS and the call's name, nothing else.
+        // A failure holds an NTSTATUS, nothing else.
         assert_eq!(credentials.failure, None);
+    }
+
+    /// The logon session read is that of the thread's effective token: the
+    /// client the thread impersonates, here the anonymous logon, whose
+    /// session is not the process's. A worker thread given the caller's
+    /// identity reads the caller's; one without it would read the process's.
+    #[test]
+    fn the_logon_session_is_the_impersonated_clients() {
+        use windows_sys::Win32::Security::{ImpersonateAnonymousToken, RevertToSelf};
+
+        use super::super::super::identity::CallerIdentity;
+
+        // ANONYMOUS_LOGON_LUID, `winnt.h`.
+        let anonymous =
+            |id: Option<LUID>| id.is_some_and(|id| (id.LowPart, id.HighPart) == (0x3E6, 0));
+        assert!(!anonymous(logon_id()));
+        // SAFETY: the current thread's pseudo-handle; reverted below.
+        assert_ne!(unsafe { ImpersonateAnonymousToken(GetCurrentThread()) }, 0);
+        let impersonated = logon_id();
+        let caller = CallerIdentity::capture();
+        // SAFETY: no arguments; ends this thread's impersonation.
+        assert_ne!(unsafe { RevertToSelf() }, 0);
+        assert!(anonymous(impersonated));
+
+        let caller = caller.expect("the caller's identity is captured");
+        let on_worker = std::thread::spawn(move || caller.run(logon_id).unwrap())
+            .join()
+            .unwrap();
+        assert!(
+            anonymous(on_worker),
+            "the worker read another logon session"
+        );
+        let as_process = std::thread::spawn(logon_id).join().unwrap();
+        assert!(!anonymous(as_process));
     }
 }

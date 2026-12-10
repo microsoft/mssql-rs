@@ -46,6 +46,7 @@
 pub mod driver;
 pub mod driver_text;
 pub mod entra;
+mod identity;
 mod kerberos;
 pub mod redact;
 pub mod report;
@@ -6449,7 +6450,10 @@ impl Diagnosis {
                 .push(Field::plain("kerberosTicketCache", "notApplicable")),
             Some(lookup) => {
                 let spn = self.spn.clone();
-                match within(budget, move || (lookup.read)(spn)).await {
+                // Read on a thread of its own as the identity this one has:
+                // the client it impersonates, whose login they are for.
+                let caller = identity::CallerIdentity::capture();
+                match within(budget, move || lookup.read_as(caller, spn)).await {
                     Some(credentials) => {
                         check.fields.extend(credentials.fields());
                         for limitation in credentials.limitations() {
@@ -15050,6 +15054,57 @@ pub(crate) mod tests {
                 None => assert!(notes.is_empty(), "{offset}: {notes:#?}"),
             }
         }
+    }
+
+    /// The credentials are read on a thread of their own as the identity of
+    /// the thread the diagnosis runs on: the client it impersonates, whose
+    /// login they are for, not the process (Windows).
+    #[cfg(windows)]
+    #[test]
+    fn the_credentials_are_read_as_the_client_the_caller_impersonates() {
+        fn seen(_: Option<String>) -> kerberos::Credentials {
+            let mut credentials = cache_credentials(kerberos::State::Valid, false);
+            credentials.principal = Some(
+                if identity::tests::current_thread_impersonates() {
+                    "client@CONTOSO.COM"
+                } else {
+                    "process@CONTOSO.COM"
+                }
+                .to_string(),
+            );
+            credentials
+        }
+        let read = || {
+            let report = integrated_login_with_cache(
+                &[(cs::SPN, "MSSQLSvc/db01.contoso.com:1433")],
+                Ended::Connected,
+                Some(cache_lookup(seen)),
+            );
+            checked(&report, CheckId::ConnectionAttempt)
+                .field("kerberosPrincipal")
+                .map(str::to_string)
+        };
+        assert_eq!(read().as_deref(), Some("process@CONTOSO.COM"));
+        let _caller = identity::tests::Impersonating::start();
+        assert_eq!(read().as_deref(), Some("client@CONTOSO.COM"));
+    }
+
+    /// Credentials the thread reading them could not take on the caller's
+    /// identity for are a failed read, with the system error, never a read
+    /// as the process.
+    #[test]
+    fn credentials_not_read_as_the_caller_are_a_failed_read() {
+        let lookup = cache_lookup(|_| unreachable!("read as the process"));
+        let credentials = lookup.read_as(Err(1346), None);
+        assert_eq!(credentials.state, kerberos::State::Unreadable);
+        let records = credentials.records(CheckId::ConnectionAttempt);
+        assert_eq!((records[0].source, records[0].os_error), ("os", Some(1346)));
+        assert_eq!(
+            records[0].message.render("en-US"),
+            "The Kerberos credentials could not be read as the client the calling thread \
+             impersonates."
+        );
+        assert!(credentials.limitations()[0].contains("(system error 1346)"));
     }
 
     /// An integrated login over TCP whose login stage recorded `details` and

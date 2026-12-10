@@ -145,19 +145,25 @@ pub(crate) enum Failure {
     /// ended with.
     #[cfg_attr(not(windows), allow(dead_code))]
     Lsa { status: i32 },
+    /// The system error that kept the thread reading them from taking on the
+    /// identity of the thread the login ran on (Windows).
+    Identity { code: i32 },
 }
 
 impl Failure {
     /// The code that says the most, as its symbolic name or in hex; a
-    /// system error the Kerberos library passed on, labeled as the report
-    /// labels the operating system's.
+    /// system error, labeled as the report labels the operating system's.
     fn code(&self) -> LocalizedText {
-        match self {
-            Self::Krb5 { code, .. } if system_error(*code) => LocalizedText::new(
+        let system_error_label = |code: i32| {
+            LocalizedText::new(
                 "diagnose.error_id.system_error",
                 format!("system error {code}"),
                 vec![("number", code.to_string())],
-            ),
+            )
+        };
+        match self {
+            Self::Krb5 { code, .. } if system_error(*code) => system_error_label(*code),
+            Self::Identity { code } => system_error_label(*code),
             Self::Krb5 { code, .. } => LocalizedText::literal(
                 krb5_error_name(*code).map_or_else(|| hex(*code), str::to_string),
             ),
@@ -240,6 +246,24 @@ impl Credentials {
             collection_failure: None,
             failure: None,
         }
+    }
+
+    /// Credentials not read because the thread reading them could not take
+    /// on the identity of the thread the login ran on: `code`, the system
+    /// error that kept it.
+    pub(crate) fn not_read_as_caller(logon_session: bool, code: i32) -> Self {
+        let store = if logon_session {
+            Store::LogonSession(None)
+        } else {
+            Store::Cache {
+                kind: None,
+                path: None,
+                named: false,
+            }
+        };
+        let mut credentials = Self::new(store, State::Unreadable);
+        credentials.failure = Some(Failure::Identity { code });
+        credentials
     }
 
     /// From the tickets listed: the ticket-granting ticket for the client's
@@ -543,6 +567,17 @@ impl Credentials {
                     );
                     record.code = ntstatus_name(*status).map(str::to_string);
                     record.native_error = Some(*status);
+                    record
+                }
+                Failure::Identity { code } => {
+                    let mut record = ErrorRecord::new("os", check, String::new());
+                    record.message = LocalizedText::new(
+                        "diagnose.error.kerberos_caller_identity",
+                        "The Kerberos credentials could not be read as the client the calling \
+                         thread impersonates.",
+                        vec![],
+                    );
+                    record.os_error = Some(*code);
                     record
                 }
             })
