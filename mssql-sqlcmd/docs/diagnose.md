@@ -490,7 +490,8 @@ the LSA gives the logon session's `logonType`, `logonPackage` and
 privilege. They are read, on a thread of their own, as the identity of the
 thread the diagnosis runs on, as the login's own were: the client it
 impersonates, else the process; a thread that cannot take that identity on
-leaves them `unreadable`, never read as the process. `ticketGrantingTicket` is
+leaves them `unreadable` (`"source": "kerberos"`, with the system error),
+never read as the process. `ticketGrantingTicket` is
 `valid`, `expired`, `notYetValid` (a
 postdated ticket not validated yet, flagged invalid), `absent`, `unreadable`
 (its read's own code follows the attempt's errors in the error chain: the
