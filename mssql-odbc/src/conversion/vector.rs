@@ -143,12 +143,39 @@ pub(crate) unsafe fn read_header(
     Ok(header)
 }
 
+/// An input's bound vector struct, once `BufferLength` agrees with the size it
+/// needs (`sqlccmd.cpp:7745-7753`): the struct alone without an element
+/// array, otherwise the struct plus its elements. msodbcsql records the
+/// struct's dimension only past this check (`:7755`). `None` for any
+/// mismatch, including a `BufferLength` too short to hold the struct, which is
+/// refused before the struct is read.
+///
+/// # Safety
+/// `ptr` must address a readable vector struct when `buffer_length` covers one.
+pub(crate) unsafe fn read_sized_struct(
+    ptr: SqlPointer,
+    buffer_length: SqlLen,
+) -> Option<SqlSsVectorLayout> {
+    let length = usize::try_from(buffer_length).ok()?;
+    if length < size_of::<SqlSsVectorLayout>() {
+        return None;
+    }
+    // SAFETY: the caller supplies a readable struct; the length check precedes the read.
+    let header = unsafe { ptr.cast::<SqlSsVectorLayout>().read_unaligned() };
+    // A negative dimension with an element array never matches a size, so it
+    // is a size mismatch (22027); without one it reaches the dimension check.
+    let expected = if header.data.is_null() {
+        Some(size_of::<SqlSsVectorLayout>())
+    } else {
+        usize::try_from(header.dimensions).ok().map(buffer_size)
+    };
+    (expected == Some(length)).then_some(header)
+}
+
 /// The shape msodbcsql takes from an input's bound vector struct before
 /// converting it (`sqlccmd.cpp:7740-7773`), for a NULL and a value alike: the
-/// struct's own dimension and base type, after `BufferLength` agrees with the
-/// size they need. A struct without an element array needs only the struct's
-/// size. Unlike msodbcsql, a `BufferLength` shorter than the struct is refused
-/// before the struct is read.
+/// struct's own dimension and base type, after [`read_sized_struct`]'s size
+/// agreement (`22027`), then the dimension (`22028`) and base type (`22029`).
 ///
 /// # Safety
 /// `ptr` must address a readable vector struct when `buffer_length` covers one.
@@ -156,23 +183,7 @@ pub(crate) unsafe fn read_struct_shape(
     ptr: SqlPointer,
     buffer_length: SqlLen,
 ) -> Result<(u16, VectorBaseType), VectorError> {
-    if !usize::try_from(buffer_length).is_ok_and(|length| length >= size_of::<SqlSsVectorLayout>())
-    {
-        return Err(VectorError::BufferSize);
-    }
-    // SAFETY: the caller supplies a readable struct; the length check precedes the read.
-    let header = unsafe { ptr.cast::<SqlSsVectorLayout>().read_unaligned() };
-    // msodbcsql compares the size before the dimension, so a negative dimension
-    // with an element array is a size mismatch (22027) and without one is a
-    // bad dimension (22028).
-    let expected = if header.data.is_null() {
-        Some(size_of::<SqlSsVectorLayout>())
-    } else {
-        usize::try_from(header.dimensions).ok().map(buffer_size)
-    };
-    if expected.is_none() || usize::try_from(buffer_length).ok() != expected {
-        return Err(VectorError::BufferSize);
-    }
+    let header = unsafe { read_sized_struct(ptr, buffer_length) }.ok_or(VectorError::BufferSize)?;
     let dimensions = usize::try_from(header.dimensions).map_err(|_| VectorError::Dimension)?;
     if dimensions == 0 {
         return Err(VectorError::Dimension);

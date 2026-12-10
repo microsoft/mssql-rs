@@ -1160,7 +1160,8 @@ pub(super) fn write_vector_dimensions(
 /// The dimensions msodbcsql declares for each vector parameter
 /// (`sqlccmd.cpp:7673`): the declared `ColumnSize` shape for output-only and
 /// data-at-execution parameters, otherwise the first parameter set's bound
-/// struct. Like msodbcsql, that struct is read even when the set is ignored
+/// struct once `BufferLength` agrees with its size, the check msodbcsql makes
+/// before recording it (`:7747-7755`). Like msodbcsql, that struct is read even when the set is ignored
 /// or its indicator is `SQL_NULL_DATA`; only a NULL value pointer, which
 /// msodbcsql sends as an untyped NULL, declares nothing. Unlike msodbcsql,
 /// the read honours `SQL_ATTR_PARAM_BIND_OFFSET_PTR`, which msodbcsql skips
@@ -1204,8 +1205,15 @@ pub(super) unsafe fn sent_vector_dimensions(
             } else if row.parameter_value_ptr.is_null() {
                 None
             } else {
-                let header = row.parameter_value_ptr.cast::<SqlSsVectorLayout>();
-                u16::try_from(unsafe { (&raw const (*header).dimensions).read_unaligned() }).ok()
+                // Only a struct `BufferLength` covers and agrees with: a
+                // mismatch fails with 22027 before msodbcsql records anything.
+                unsafe {
+                    crate::conversion::vector::read_sized_struct(
+                        row.parameter_value_ptr,
+                        row.buffer_length,
+                    )
+                }
+                .and_then(|header| u16::try_from(header.dimensions).ok())
             }
         };
         if let Some(dimension) = dimension {
@@ -3759,6 +3767,69 @@ mod tests {
             assert_eq!(
                 unsafe { sent_vector_dimensions(&set.params, &set.header) },
                 [(0, expected_after_execute as u16)]
+            );
+        }
+    }
+
+    /// msodbcsql records a vector's dimension only once `BufferLength` agrees
+    /// with the struct's size (`sqlccmd.cpp:7747-7755`). A buffer too short to
+    /// hold the struct is never read: Miri reports the over-read otherwise.
+    #[test]
+    fn a_vector_dimension_is_read_only_when_buffer_length_agrees() {
+        use crate::api::odbc_types::{
+            SQL_C_BINARY, SQL_C_SS_VECTOR, SQL_PARAM_INPUT, SQL_SS_VECTOR, SqlPointer, SqlSmallInt,
+            SqlSsVectorLayout, SqlULen,
+        };
+        use crate::conversion::vector::buffer_size;
+        let mut values = [1.0f32; 4];
+        let mut header = SqlSsVectorLayout {
+            dimensions: 4,
+            base_type: 0,
+            data: values.as_mut_ptr(),
+        };
+        let mut byte = [0u8; 1];
+        type Case<'a> = (SqlSmallInt, SqlPointer, usize, &'a [(usize, u16)]);
+        let cases: [Case; 4] = [
+            (SQL_C_BINARY, byte.as_mut_ptr().cast(), 1, &[]),
+            (
+                SQL_C_SS_VECTOR,
+                (&raw mut header).cast(),
+                buffer_size(3),
+                &[],
+            ),
+            (SQL_C_SS_VECTOR, (&raw mut header).cast(), 8, &[]),
+            (
+                SQL_C_SS_VECTOR,
+                (&raw mut header).cast(),
+                buffer_size(4),
+                &[(0, 4)],
+            ),
+        ];
+        for (c_type, value, buffer_length, expected) in cases {
+            let h = TestHandles::with_env_dbc_stmt();
+            unsafe { handle_from_raw::<DbcHandle>(h.dbc) }.publish_vector_version(2);
+            let mut indicator = buffer_length as SqlLen;
+            let rc = unsafe {
+                crate::api::SQLBindParameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_INPUT,
+                    c_type,
+                    SQL_SS_VECTOR,
+                    buffer_size(4) as SqlULen,
+                    0,
+                    value,
+                    buffer_length as SqlLen,
+                    &mut indicator,
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS, "BufferLength {buffer_length}");
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let set = snapshot_bound_params(stmt).unwrap();
+            assert_eq!(
+                unsafe { sent_vector_dimensions(&set.params, &set.header) },
+                expected,
+                "BufferLength {buffer_length}"
             );
         }
     }

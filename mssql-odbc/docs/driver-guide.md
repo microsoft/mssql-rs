@@ -159,7 +159,8 @@ an application record unbinds that record, as in msodbcsql. Rebinding resets
 the application value to 0 but keeps the IPD value. After execution the IPD
 reports the dimensions declared for each parameter the statement's markers
 use, which for a parameter array come from the first set's struct, as in
-msodbcsql. A vector bound past the markers keeps its value. An execution
+msodbcsql. A struct whose `BufferLength` does not match its size fails with
+`22027` and is not recorded. A vector bound past the markers keeps its value. An execution
 refused before its request is built, such as one on a busy connection, leaves
 the IPD unchanged; as in msodbcsql, a FLOAT16 vector refused with `22031` on a
 v1 session still records its dimension. Pass `SQL_IS_SMALLINT` as the `BufferLength` when
