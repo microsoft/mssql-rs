@@ -516,6 +516,10 @@ session is stamped with the latest window. Every
 other peer, including Azure SQL Database's fixed `12.0` version, keeps the spec default of 4 packets
 and an ACK every 2, and never grows. With it, a 4 MiB read through a MARS request runs at
 535 / 354 MiB/s (TLS off / on) on SQL Server 2025, against 539 / 403 MiB/s over plain TDS.
+Requests wait for SQL Server's send credit, as Microsoft ODBC Driver 18 does. A packet that
+suspended for it is written on its sender's thread, and so is the next, which the same ACK admits,
+so each ACK costs the client one thread wake rather than a hand-off to the multiplexer's task as
+well.
 
 **Authoritative source.** Empirical measurement against `mcr.microsoft.com/mssql/server`
 `2017-latest`, `2019-latest`, `2022-latest`, and `2025-latest`. The send window was measured on
@@ -545,7 +549,11 @@ live `mssql-tds/tests/test_mars_live.rs` on each version, including
 `live_mars_large_reads_keep_their_grown_window_across_requests` and
 `live_mars_interleaved_large_reads_share_window_growth`. The send window:
 `mssql-tds/src/connection/transport/smp/driver.rs` +
-`send_blocks_at_window_and_wakes_on_ack_and_cancel_writes_zero_bytes`, and
+`send_blocks_at_window_and_wakes_on_ack_and_cancel_writes_zero_bytes`,
+`a_send_suspended_for_the_peers_credit_is_written_inline`,
+`a_wait_ended_by_an_ack_already_arrived_does_not_count`;
+`mssql-tds/src/connection/transport/network_transport.rs` +
+`a_message_waiting_for_credit_writes_what_each_ack_admits_inline`; and
 `mssql-tds/tests/test_mars.rs` + `mock_mars_multi_packet_request_waits_for_send_window`, against
 the mock's four packets and an ACK every two.
 

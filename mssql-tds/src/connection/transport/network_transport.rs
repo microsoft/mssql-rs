@@ -1460,6 +1460,7 @@ async fn send_attention_packet(sender: AttentionSender, deadline: Instant) -> Td
                     session.set_attention_outstanding(true);
                 })
                 .await
+                .map(|_| ())
         }
     }
 }
@@ -1599,6 +1600,9 @@ struct SmpRequestFacts {
     partial_next_id: u8,
     /// Packets of that message sent so far.
     sent_packets: u32,
+    /// The message's last packet waited for the peer's send credit, so its next
+    /// one is written inline too ([`SMP_INLINE_PACKETS`]).
+    window_bound: bool,
 }
 
 /// The packets at the start of a message that are written on the sender's thread
@@ -1610,7 +1614,11 @@ struct SmpRequestFacts {
 /// long message go to the task, so its sender prepares the next one meanwhile:
 /// all written inline, a streamed 1 MiB `nvarchar` insert lost its 4-7% gain over
 /// MARS off. Even the first four cost a sender whose own thread is busy encoding
-/// about 1% (P13: that insert +1.4%, a 2,000-row parameter array +0.8%).
+/// about 1% (P13: that insert +1.4%, a 2,000-row parameter array +0.8%). A packet
+/// that suspended for the peer's credit is written inline anyway, and so is the
+/// one after it: SQL Server grants credit two packets per `ACK`
+/// (spec-ambiguities.md, MC-SMP 3.1.3.1), and a sender that waits for it has
+/// nothing to overlap with the task's write.
 const SMP_INLINE_PACKETS: u32 = crate::connection::transport::smp::INITIAL_SMP_WINDOW;
 
 /// How an `[MC-SMP]` session that a request used is settled before it is cached
@@ -1826,7 +1834,9 @@ impl NetworkWriter for NetworkTransport {
                 // for the wire; a failed earlier write kills the transport, which this
                 // EOM send or the next read reports.
                 let is_eom = data.len() >= 2 && data[1] & PacketStatusFlags::Eom as u8 != 0;
-                let inline = is_eom || self.smp_request.sent_packets < SMP_INLINE_PACKETS;
+                let inline = is_eom
+                    || self.smp_request.sent_packets < SMP_INLINE_PACKETS
+                    || self.smp_request.window_bound;
                 let is_ignored = data.len() >= 2 && data[1] & PacketStatusFlags::Ignore as u8 != 0;
                 let packet_type = data.first().copied().unwrap_or_default();
                 let packet_id = data.get(6).copied().unwrap_or_default();
@@ -1878,13 +1888,18 @@ impl NetworkWriter for NetworkTransport {
                         }
                     })
                     .await;
-                if let Err(err) = res {
-                    if session.is_dead() {
-                        self.set_known_dead();
+                match res {
+                    Ok(waited_for_peer) => {
+                        self.smp_request.window_bound = waited_for_peer && !is_eom;
+                        Ok(())
                     }
-                    return Err(err);
+                    Err(err) => {
+                        if session.is_dead() {
+                            self.set_known_dead();
+                        }
+                        Err(err)
+                    }
                 }
-                Ok(())
             }
         }
     }
@@ -7930,6 +7945,103 @@ pub(crate) mod tests {
             assert!(!transport.smp_response_owed());
         }
         assert_eq!(inline, [true, true, true, true, false, true, true, true]);
+    }
+
+    /// Sends one message of `eoms.len()` packets. A packet that waits for send
+    /// credit gets `grant` more packets of it in an `ACK`. Returns, per packet,
+    /// whether it reached the wire before the driver task ran (written inline),
+    /// whether it waited, and the transport's `window_bound` after it.
+    async fn send_granting_credit(
+        transport: &mut NetworkTransport,
+        server: &mut DuplexStream,
+        eoms: &[bool],
+        grant: u32,
+    ) -> Vec<(bool, bool, bool)> {
+        use crate::connection::transport::smp::{INITIAL_SMP_WINDOW, SMP_HEADER_SIZE, SmpHeader};
+        use futures::FutureExt;
+        let mut window = INITIAL_SMP_WINDOW;
+        let mut sent = Vec::new();
+        for (seqnum, &eom) in (1u32..).zip(eoms) {
+            let packet = tabular_packet(&[seqnum as u8], eom);
+            let waited = {
+                let send = transport.send(&packet);
+                tokio::pin!(send);
+                match futures::poll!(&mut send) {
+                    Poll::Ready(result) => {
+                        result.unwrap();
+                        false
+                    }
+                    Poll::Pending => {
+                        window += grant;
+                        write_smp_frame(server, SmpHeader::ack(0, 0, window), &[]).await;
+                        send.await.unwrap();
+                        true
+                    }
+                }
+            };
+            let mut frame = vec![0u8; SMP_HEADER_SIZE + packet.len()];
+            let on_wire = server.read_exact(&mut frame).now_or_never().is_some();
+            if !on_wire {
+                server.read_exact(&mut frame).await.unwrap();
+            }
+            let header = SmpHeader::decode(frame[..SMP_HEADER_SIZE].try_into().unwrap()).unwrap();
+            assert_eq!(header.seqnum, seqnum);
+            sent.push((on_wire, waited, transport.smp_request.window_bound));
+        }
+        sent
+    }
+
+    /// Past its first packets, a message that keeps running out of credit writes
+    /// each packet that waited for it inline, and the packet after it, which the
+    /// same `ACK` admits: SQL Server grants two packets per `ACK`
+    /// (spec-ambiguities.md, MC-SMP 3.1.3.1).
+    #[tokio::test]
+    async fn a_message_waiting_for_credit_writes_what_each_ack_admits_inline() {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let eoms = [false, false, false, false, false, false, false, true];
+        let sent = send_granting_credit(&mut transport, &mut server, &eoms, 2).await;
+        let quiet = (true, false, false);
+        assert_eq!(
+            sent,
+            [
+                quiet,
+                quiet,
+                quiet,
+                quiet,
+                (true, true, true),
+                quiet,
+                (true, true, true),
+                quiet,
+            ],
+            "(inline, waited, window_bound) per packet"
+        );
+    }
+
+    /// Only the packet right after a credit wait follows it inline: one that
+    /// finds credit without waiting goes back to the driver task, so a sender
+    /// that keeps ahead of the peer's credit keeps overlapping its encoding with
+    /// the task's writes.
+    #[tokio::test]
+    async fn only_the_packet_after_a_credit_wait_follows_it_inline() {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let eoms = [false, false, false, false, false, false, false, true];
+        let sent = send_granting_credit(&mut transport, &mut server, &eoms, 4).await;
+        let on_wire: Vec<bool> = sent.iter().map(|&(inline, ..)| inline).collect();
+        assert_eq!(on_wire, [true, true, true, true, true, true, false, true]);
+    }
+
+    /// An EOM packet that waited for credit leaves no wait behind for the next
+    /// message.
+    #[tokio::test]
+    async fn an_eom_packet_that_waited_for_credit_ends_the_wait() {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let eoms = [false, false, false, false, true];
+        let sent = send_granting_credit(&mut transport, &mut server, &eoms, 2).await;
+        assert_eq!(
+            sent[4],
+            (true, true, false),
+            "(inline, waited, window_bound)"
+        );
     }
 
     /// A DONE-family token of the given type and status (MS-TDS 2.2.7.6).

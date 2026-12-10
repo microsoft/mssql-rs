@@ -371,6 +371,16 @@ impl SmpSessionCore {
         true
     }
 
+    /// No send can be reserved until the peer grants credit (`MC-SMP 3.1.5.2.1`):
+    /// its window is spent while the local quota still has room.
+    pub(crate) fn awaits_peer_credit(&self) -> bool {
+        self.reserved_sends < MAX_LOCAL_INFLIGHT_SENDS_PER_SID
+            && !seq_lt(
+                self.seq_num_for_send.wrapping_add(self.reserved_sends),
+                self.high_water_for_send,
+            )
+    }
+
     /// Releases a previously reserved outbound `DATA` slot on abort/failure.
     pub(crate) fn release_reserved_send(&mut self) {
         debug_assert!(self.reserved_sends > 0);

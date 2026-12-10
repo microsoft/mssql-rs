@@ -494,6 +494,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   the cache keeps one such session, so a connection still holds at most one
   grown window.
 
+- `mssql-tds`: on a MARS connection, a request packet that waits for SQL
+  Server's send credit is written on the sending thread, with the packet after
+  it, instead of being handed to the multiplexer's writer task, saving a thread
+  wake per credit round trip. With TLS on SQL Server 2025, a 1 MiB batch took
+  9% less time and 38% less client CPU.
+
 ### Removed
 
 - `mssql-tds`: the public `connection::odbc_authentication_transformer`,

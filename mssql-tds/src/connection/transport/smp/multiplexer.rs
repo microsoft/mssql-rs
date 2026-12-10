@@ -994,6 +994,7 @@ impl SmpSession {
     ) -> TdsResult<()> {
         self.send_data_with_hook(payload, deadline, cancel, true, true, || {})
             .await
+            .map(|_| ())
     }
 
     /// Enqueues one SMP `DATA` packet after reserving send-window credit, and
@@ -1004,6 +1005,12 @@ impl SmpSession {
     /// the physical wire flush (`MC-SMP 3.1.4.3`, `3.1.5.2.1`); without, it
     /// returns once the frame is committed; a failed write then fails the whole
     /// transport, which every later send and read reports.
+    ///
+    /// Returns whether the send suspended until the peer granted credit. Such a
+    /// frame is written inline too: its sender waited anyway, and a hand-off to
+    /// the driver task would only add a thread wake per `ACK`. A wait that ends
+    /// without suspending, on an `ACK` already read, or one for the local quota,
+    /// does not count, so every frame written this way follows a yield.
     pub(crate) async fn send_data_with_hook(
         &self,
         payload: &[u8],
@@ -1012,7 +1019,10 @@ impl SmpSession {
         await_write: bool,
         inline: bool,
         mut on_enqueued: impl FnMut(),
-    ) -> TdsResult<()> {
+    ) -> TdsResult<bool> {
+        // Whether the last wait suspended for the peer's credit, and whether any did.
+        let mut promote = false;
+        let mut waited_for_peer = false;
         // Phase 1: wait for send credit and atomically enqueue under entry.core lock.
         let done_rx = loop {
             if cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
@@ -1029,7 +1039,7 @@ impl SmpSession {
             }
 
             // Written on this thread when nothing else writes ([`write_inline`]).
-            if inline {
+            if inline || promote {
                 match self.mux.write_inline(&self.entry, payload, deadline) {
                     InlineWrite::Written => {
                         #[cfg(test)]
@@ -1041,14 +1051,14 @@ impl SmpSession {
                                 "SMP send cancelled while flushing frame".to_string(),
                             ));
                         }
-                        return Ok(());
+                        return Ok(waited_for_peer);
                     }
                     InlineWrite::HandedOver(done_rx) => {
                         #[cfg(test)]
                         self.mux.shared.note_data_frame(true);
                         on_enqueued();
                         if !await_write {
-                            return Ok(());
+                            return Ok(waited_for_peer);
                         }
                         break Some(done_rx);
                     }
@@ -1066,11 +1076,11 @@ impl SmpSession {
             tokio::pin!(notified);
             // Registered before re-checking, so credit freed in between still wakes it.
             notified.as_mut().enable();
-            if let Enqueued::Committed(done_rx) =
-                self.try_enqueue_data(payload, deadline, await_write, &mut on_enqueued)?
-            {
-                break done_rx;
-            }
+            let peer =
+                match self.try_enqueue_data(payload, deadline, await_write, &mut on_enqueued)? {
+                    Enqueued::Committed(done_rx) => break done_rx,
+                    Enqueued::NoCredit { peer } => peer,
+                };
             // Credit comes in an ACK or DATA frame someone must read: counted as a
             // reader while waiting, so the driver task reads for it even while a
             // response streams. That frame may already be buffered, so read it here.
@@ -1080,17 +1090,21 @@ impl SmpSession {
             }
 
             // Wait for window advancement, deadline, or cancellation.
+            let mut parked = false;
             let wait_fut = async {
+                let notified = std::future::poll_fn(|cx| {
+                    let polled = notified.as_mut().poll(cx);
+                    parked |= polled.is_pending();
+                    polled
+                });
                 match deadline {
-                    Some(dl) => tokio::time::timeout_at(dl, notified.as_mut())
-                        .await
-                        .map_err(|_| {
-                            Error::TimeoutError(TimeoutErrorType::String(
-                                "Timed out waiting for SMP send window".to_string(),
-                            ))
-                        }),
+                    Some(dl) => tokio::time::timeout_at(dl, notified).await.map_err(|_| {
+                        Error::TimeoutError(TimeoutErrorType::String(
+                            "Timed out waiting for SMP send window".to_string(),
+                        ))
+                    }),
                     None => {
-                        notified.as_mut().await;
+                        notified.await;
                         Ok(())
                     }
                 }
@@ -1110,9 +1124,11 @@ impl SmpSession {
                 }
                 None => wait_fut.await?,
             }
+            promote = peer && parked;
+            waited_for_peer |= promote;
         };
         let Some(done_rx) = done_rx else {
-            return Ok(());
+            return Ok(waited_for_peer);
         };
 
         // Phase 2: await driver write completion (respecting deadline/cancel).
@@ -1151,6 +1167,7 @@ impl SmpSession {
             }
             None => await_done.await,
         }
+        .map(|()| waited_for_peer)
     }
 
     /// Reserves send credit and enqueues `payload` as one `DATA` frame, atomically
@@ -1177,7 +1194,9 @@ impl SmpSession {
             )));
         }
         if !core.try_reserve_send() {
-            return Ok(Enqueued::NoCredit);
+            return Ok(Enqueued::NoCredit {
+                peer: core.awaits_peer_credit(),
+            });
         }
         // The payload's only copy: the driver stamps the header slot in place and
         // writes this buffer as is, then hands it back for a later frame.
@@ -1527,8 +1546,9 @@ enum Taken {
 
 /// Outcome of one attempt to enqueue a `DATA` frame.
 enum Enqueued {
-    /// No send credit yet.
-    NoCredit,
+    /// No send credit yet: `peer` when the peer's window is spent, otherwise the
+    /// local quota is full.
+    NoCredit { peer: bool },
     /// Committed to the driver, with its write completion when one was requested.
     Committed(Option<oneshot::Receiver<TdsResult<()>>>),
 }
