@@ -2784,11 +2784,11 @@ SQLINTEGER MarsScalarInt(SQLHSTMT stmt, const std::string& query) {
 // pending rows, and that statement's batch copies its own isolation level back
 // when it ends: SQL Server merges every set option back ("Introducing Multiple
 // Active Result Sets (MARS) (2)"; docs/protocols/spec-ambiguities.md,
-// MS-TDS 2.2.7.9 under MARS), measured for the database, not yet for isolation.
-// Setting the level both drivers still report then reaches the server:
-// msodbcsql sends every isolation SET (sqlcmisc.cpp, SQL_ATTR_TXN_ISOLATION),
-// and this driver takes no same-value shortcut under MARS (#980). The level the
-// copy-back left is recorded until it is measured.
+// MS-TDS 2.2.7.9 under MARS). Measured on both drivers against SQL Server 2025:
+// SERIALIZABLE until that batch ends, READ COMMITTED after. Setting the level
+// both drivers still report then reaches the server: msodbcsql sends every
+// isolation SET (sqlcmisc.cpp, SQL_ATTR_TXN_ISOLATION), and this driver takes
+// no same-value shortcut under MARS (#980).
 // -------------------------------------------------------------------
 ODBC_TEST_F(AttributesTest, SetTxnIsolationAgainAfterMarsCopyBack) {
     AccessModeConnection mars;
@@ -2810,8 +2810,9 @@ ODBC_TEST_F(AttributesTest, SetTxnIsolationAgainAfterMarsCopyBack) {
     };
 
     EXPECT_SQL_OK(serializable(), SQL_HANDLE_DBC, mars.dbc);
+    EXPECT_EQ(4, isolation());
     EXPECT_SQL_OK(SQLCloseCursor(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
-    RecordProperty("isolation_after_copy_back", static_cast<int>(isolation()));
+    EXPECT_EQ(2, isolation());
     EXPECT_SQL_OK(serializable(), SQL_HANDLE_DBC, mars.dbc);
     EXPECT_EQ(4, isolation());
     SQLFreeHandle(SQL_HANDLE_STMT, probe);
@@ -2819,13 +2820,13 @@ ODBC_TEST_F(AttributesTest, SetTxnIsolationAgainAfterMarsCopyBack) {
 
 // -------------------------------------------------------------------
 // Variation 67 - under MARS a statement's TEXTSIZE, sent beside another
-// statement's pending rows, can be undone the same way when that statement's
-// batch ends and copies its own TEXTSIZE back (as in 66, not yet measured).
-// The next execute sends it again here, so the statement reads the unlimited
-// size it asked for (#981). msodbcsql trusts the TEXTSIZE it last sent
-// (sqlccmd.cpp, CheckOptions) and skips the SET, so its second read shows
-// what the copy-back left; it is recorded until measured (parity-deviations
-// entry 50).
+// statement's pending rows, is undone the same way when that statement's batch
+// ends and copies its own TEXTSIZE back. The next execute sends it again here,
+// so the statement reads the unlimited size it asked for (#981). msodbcsql
+// trusts the TEXTSIZE it last sent (sqlccmd.cpp, CheckOptions) and skips the
+// SET, so its second read shows what the copy-back left: the pending
+// statement's 8000, measured with msodbcsql 18.07.0001 against SQL Server 2025
+// (parity-deviations entry 50).
 // -------------------------------------------------------------------
 ODBC_TEST_F(AttributesTest, MaxLengthIsSetAgainAfterMarsCopyBack) {
     AccessModeConnection mars;
@@ -2838,10 +2839,7 @@ ODBC_TEST_F(AttributesTest, MaxLengthIsSetAgainAfterMarsCopyBack) {
     EXPECT_SQL_OK(SQLCloseCursor(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
     const SQLINTEGER after = MarsScalarInt(unlimited, "SELECT @@TEXTSIZE");
     const char* leg = std::getenv("ODBC_TEST_TARGET");
-    if (leg && std::string(leg) == "msodbcsql") {
-        RecordProperty("textsize_after_copy_back", static_cast<int>(after));
-    } else {
-        EXPECT_EQ(-1, after);
-    }
+    const bool msodbcsql = leg && std::string(leg) == "msodbcsql";
+    EXPECT_EQ(msodbcsql ? 8000 : -1, after);
     SQLFreeHandle(SQL_HANDLE_STMT, unlimited);
 }

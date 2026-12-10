@@ -1711,9 +1711,11 @@ msodbcsql build is measured.
     (`mssql-odbc/src/api/current_catalog.rs`) pins this driver's side. The
     skipped `USE` is a source reading of `ChangeDatabase` on that measured field;
     `SetCurrentCatalogAgainAfterMarsCopyBack` (variation 20d) asserts each leg's
-    `DB_NAME()` after the re-set and has not yet been run against msodbcsql by the
-    change author. The three lookups are a source reading (`sqlctokn.cpp`,
-    `case ENV_DATABASE`; `sqlcinfo.cpp`, `SQL_DATA_SOURCE_READ_ONLY`). The
+    `DB_NAME()` after the re-set: against SQL Server 2025 LocalDB (`17.0.4025.3`),
+    msodbcsql 18.07.0001 leaves the server on the old database, as the skipped
+    `USE` predicts, and this driver moves it to the new one. The three lookups
+    are a source reading (`sqlctokn.cpp`, `case ENV_DATABASE`; `sqlcinfo.cpp`,
+    `SQL_DATA_SOURCE_READ_ONLY`). The
     `*_after_a_mars_copy_back` unit tests pin this driver's side of both.
     Recorded by the change author; maintainer sign-off is pending review.
 
@@ -1744,15 +1746,19 @@ msodbcsql build is measured.
     without MARS the same-value shortcut remains the gap tracked in
     [#798](https://github.com/microsoft/mssql-rs/issues/798).
 
-    **Evidence level: source reading, not measured.** The msodbcsql paths are
-    read at master `0a67531419bbf3cc59d8833ba3159299ad4b6d51`. That the
-    copy-back restores SET options follows the SQL Server team's description,
-    which the ledger entry cites, and the measured database and language cases;
-    TEXTSIZE and isolation have not been measured. `MaxLengthIsSetAgainAfterMarsCopyBack`
-    (`attributes_test.cpp`, variation 67) asserts this driver's TEXTSIZE after
-    the copy-back and records msodbcsql's, and `SetTxnIsolationAgainAfterMarsCopyBack`
-    (variation 66) asserts the re-set level on both drivers; neither has been
-    run live yet. `a_mars_textsize_is_sent_again_after_a_sibling_ends`,
+    **Evidence level: measured, plus a source reading of the msodbcsql
+    paths** (read at master `0a67531419bbf3cc59d8833ba3159299ad4b6d51`).
+    msodbcsql 18.07.0001 and this driver against SQL Server 2025 LocalDB
+    (`17.0.4025.3`), `MARS_Connection=Yes`, in `attributes_test.cpp`. In
+    `MaxLengthIsSetAgainAfterMarsCopyBack` (variation 67) a statement asking for
+    no limit reads `@@TEXTSIZE` -1 beside another statement's pending rows; once
+    that statement's batch ends, it reads that statement's 8000 on msodbcsql and
+    -1 here. In `SetTxnIsolationAgainAfterMarsCopyBack` (variation 66) the
+    session reads SERIALIZABLE after the SET and READ COMMITTED once the other
+    batch ends, on both drivers, then SERIALIZABLE after the same-value SET.
+    With a result that ends at once in place of the pending rows, neither value
+    changes. Both variations assert each leg's values, and each fails on this
+    driver with its fix removed. `a_mars_textsize_is_sent_again_after_a_sibling_ends`,
     `a_mars_textsize_overlapped_while_it_runs_is_sent_again`,
     `a_mars_textsize_set_alone_is_not_sent_again`,
     `mars_statements_at_the_login_textsize_send_no_set` and
