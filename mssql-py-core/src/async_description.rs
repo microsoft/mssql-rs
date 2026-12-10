@@ -16,7 +16,7 @@ use pyo3::types::{
 /// Cursor-local Python snapshot of the current result-set metadata.
 pub(crate) struct DescriptionSnapshot {
     description: Py<PyTuple>,
-    native_type_ids: Vec<u8>,
+    native_type_ids: Py<PyTuple>,
 }
 
 pub(crate) struct DescriptionState(StdMutex<Option<DescriptionSnapshot>>);
@@ -47,13 +47,12 @@ impl DescriptionState {
             .map(|snapshot| snapshot.description.clone_ref(py).into_bound(py))
     }
 
-    pub(crate) fn native_type_ids(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
+    pub(crate) fn native_type_ids(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(|snapshot| PyTuple::new(py, &snapshot.native_type_ids).map(Bound::unbind))
-            .transpose()
+            .map(|snapshot| snapshot.native_type_ids.clone_ref(py))
     }
 }
 
@@ -67,10 +66,11 @@ pub(crate) async fn materialize(
         Python::attach(|py| {
             Ok(Some(DescriptionSnapshot {
                 description: description_to_python(py, &metadata)?.unbind(),
-                native_type_ids: metadata
-                    .iter()
-                    .map(|column| column.data_type as u8)
-                    .collect(),
+                native_type_ids: PyTuple::new(
+                    py,
+                    metadata.iter().map(|column| column.data_type as u8),
+                )?
+                .unbind(),
             }))
         })
     })
@@ -256,7 +256,7 @@ mod tests {
         Python::attach(|py| {
             let state = DescriptionState::new();
             state.replace(snapshot);
-            let ids = state.native_type_ids(py).unwrap().unwrap();
+            let ids = state.native_type_ids(py).unwrap();
             assert_eq!(ids.extract::<Vec<u8>>(py).unwrap(), [244, 231]);
             let description = state.get(py).unwrap();
             for column in description.iter() {
@@ -264,17 +264,9 @@ mod tests {
             }
             let previous = state.replace(None);
             assert!(state.get(py).is_none());
-            assert!(state.native_type_ids(py).unwrap().is_none());
+            assert!(state.native_type_ids(py).is_none());
             state.replace(previous);
-            assert_eq!(
-                state
-                    .native_type_ids(py)
-                    .unwrap()
-                    .unwrap()
-                    .extract::<Vec<u8>>(py)
-                    .unwrap(),
-                [244, 231]
-            );
+            assert!(ids.bind(py).is(state.native_type_ids(py).unwrap().bind(py)));
         });
     }
 
