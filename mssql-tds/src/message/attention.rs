@@ -41,15 +41,17 @@ mod tests {
     /// request (MS-TDS 2.2.3.1.2).
     #[tokio::test]
     async fn an_attention_is_its_packet_header_alone() {
-        // Type 6, Status EOM, Length 8 (big-endian), SPID 0, PacketID 1, Window 0.
-        const ATTENTION: [u8; 8] = [0x06, 0x01, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00];
         for pending in [ResetConnectionMode::None, ResetConnectionMode::Reset] {
             let mut mock = MockNetworkWriter::new(4096);
             mock.set_reset_mode(pending);
             let attention = AttentionRequest::new();
             let mut packet_writer = attention.create_packet_writer(&mut mock, None, None);
             attention.serialize(&mut packet_writer).await.unwrap();
-            assert_eq!(mock.data, ATTENTION, "{pending:?} pending");
+            assert_eq!(
+                mock.data,
+                crate::test_packet_support::ATTENTION_PACKET,
+                "{pending:?} pending"
+            );
             assert_eq!(mock.take_reset_mode(), pending);
         }
     }

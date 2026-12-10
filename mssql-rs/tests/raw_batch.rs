@@ -158,7 +158,12 @@ async fn exercise_batch(tail: Tail) {
             if matches!(tail, Tail::Complete) {
                 wire::send(&mut socket, &build_done_token(0), 2, true).await;
             } else {
-                wire::read(&mut socket, PacketType::Attention).await;
+                // An attention signal carries no data (MS-TDS 2.2.3.1.1).
+                let attention = wire::read(&mut socket, PacketType::Attention).await;
+                assert!(
+                    attention.is_empty(),
+                    "the ATTENTION carries {attention:02X?}"
+                );
                 if matches!(tail, Tail::MissingAck) {
                     assert_eq!(socket.read(&mut [0]).await.expect("client disconnect"), 0);
                     return;

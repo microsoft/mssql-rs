@@ -7330,7 +7330,7 @@ pub(crate) mod tests {
         let peer_task = tokio::spawn(async move {
             let mut attention = [0_u8; PacketWriter::PACKET_HEADER_SIZE];
             peer.read_exact(&mut attention).await.unwrap();
-            assert_eq!(attention[0], PacketType::Attention as u8);
+            assert_eq!(attention, crate::test_packet_support::ATTENTION_PACKET);
             peer.write_all(&completion_packet).await.unwrap();
             peer.write_all(&acknowledgement).await.unwrap();
         });
@@ -7482,8 +7482,8 @@ pub(crate) mod tests {
             .expect("cancellation returned without ever putting ATTENTION on the wire")
             .expect("the peer must observe a write");
         assert_eq!(
-            sent[0],
-            PacketType::Attention as u8,
+            sent,
+            crate::test_packet_support::ATTENTION_PACKET,
             "cancellation must put an ATTENTION packet on the wire"
         );
     }
@@ -8019,7 +8019,7 @@ pub(crate) mod tests {
         let peer_task = tokio::spawn(async move {
             let mut attention = [0_u8; PacketWriter::PACKET_HEADER_SIZE];
             peer.read_exact(&mut attention).await.unwrap();
-            assert_eq!(attention[0], PacketType::Attention as u8);
+            assert_eq!(attention, crate::test_packet_support::ATTENTION_PACKET);
             peer.write_all(&completion_packet).await.unwrap();
             peer_row_completed.store(true, Ordering::Release);
             std::future::pending::<()>().await;
