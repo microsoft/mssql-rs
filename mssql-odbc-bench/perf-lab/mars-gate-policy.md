@@ -235,6 +235,13 @@ would at most triple that.
 - **Hosts.** Allowances are per host OS (`windows`, `linux`), each from that
   host's own runs. A value carried over from another host until measured is
   marked `provisional` and reported as such.
+- **Protocol wait.** A wait for SQL Server's `[MC-SMP]` send credit costs SQL
+  Server little CPU, so no share describes it. The native gate prices such waits
+  with a model instead, and holds the client to its recorded allocations
+  ([protocol wait](../../mssql-tds-bench/perf-lab/mars-gate-policy.md#protocol-wait)).
+  This comparator accepts only SQL Server CPU allowances, and no workload here
+  needs that class: `write/stream_varbinary_1mb/insert_putdata` is decided within
+  the 25% cap.
 
 ## When to re-derive
 

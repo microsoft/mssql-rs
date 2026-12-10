@@ -4,6 +4,7 @@
 //! Collect matched Criterion samples; never infer a zero delta from a missing row.
 
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     env, fs,
     net::SocketAddr,
@@ -14,6 +15,13 @@ use std::{
 use mssql_tds::connection::client_context::DriverVersion;
 use serde_json::{Value, json};
 
+use allowances::Allowances;
+use limits::{Dec, Kind, Pair, Rule, judge};
+
+#[path = "native-perf/allowances.rs"]
+mod allowances;
+#[path = "native-perf/limits.rs"]
+mod limits;
 #[cfg(feature = "mock-smoke")]
 #[path = "native-perf/mock.rs"]
 mod mock;
@@ -118,6 +126,12 @@ const COUNTED: [&str; 2] = [MARS_WORKLOADS.0, OVERLAP.0];
 /// SQL Server CPU counters `mssql_tds_bench::server_cpu` records: its
 /// schedulers' workers' and its whole process's.
 const SHARE_COUNTERS: [&str; 2] = ["server_cpu_seconds", "server_process_cpu_seconds"];
+/// The ON/OFF margin of a workload without an allowance; every allowance is
+/// derived from it.
+const DEFAULT_THRESHOLD: &str = "1.05";
+/// How far a measured SQL Server share may exceed an allowance's basis before
+/// the report asks for a re-derivation, as in the ODBC comparator.
+const SHARE_DRIFT_POINTS: f64 = 2.0;
 
 /// Every suite the ON/OFF gate pairs, in the order `full` measures them.
 fn paired() -> Vec<Suite> {
@@ -130,6 +144,7 @@ struct Sample {
     throughput: Value,
     allocations: Option<Value>,
     server_cpu: Option<Value>,
+    model: Option<Value>,
 }
 
 fn read_json(path: &Path) -> Result<Value> {
@@ -178,6 +193,7 @@ fn read_samples(dir: &Path, label: &str, samples: &mut BTreeMap<String, Sample>)
                     throughput: metadata["throughput"].clone(),
                     allocations: None,
                     server_cpu: None,
+                    model: None,
                 },
             )
             .is_some()
@@ -270,6 +286,16 @@ fn valid_server_cpu(record: &Value) -> bool {
         && counters
             .into_iter()
             .all(|counter| seconds(counter).is_some())
+}
+
+/// The facts the send-window model needs from a MARS ON leg: the negotiated
+/// packet size (512 to 32767, `MS-TDS 2.2.7.9`) and the batch's UTF-16 text
+/// bytes.
+fn valid_model(record: &Value) -> bool {
+    record["packet_size"]
+        .as_u64()
+        .is_some_and(|size| (512..=32767).contains(&size))
+        && record["batch_text_bytes"].as_u64().is_some_and(|n| n > 0)
 }
 
 /// SQL Server's extra CPU per iteration with MARS on, as a percent of the MARS
@@ -461,6 +487,9 @@ fn measure(
     for (id, cpu) in records(home, "server-cpu", &label, ids, valid_server_cpu)? {
         found.get_mut(&id).expect("sampled").server_cpu = Some(cpu);
     }
+    for (id, model) in records(home, "model", &label, ids, valid_model)? {
+        found.get_mut(&id).expect("sampled").model = Some(model);
+    }
     Ok(found)
 }
 
@@ -485,27 +514,34 @@ fn pair(
     } else {
         (first, second)
     };
-    let mut results = BTreeMap::new();
-    for &id in ids {
-        if off[id].throughput != on[id].throughput {
-            return Err(format!("{id}: unmatched throughput").into());
-        }
-        let mut result = json!({
-            "first_mode": a, "mars_off_ns": off[id].ns, "mars_on_ns": on[id].ns,
-            "throughput_per_iteration": off[id].throughput, "on_over_off": on[id].ns / off[id].ns
-        });
-        if let (Some(off_counts), Some(on_counts)) = (&off[id].allocations, &on[id].allocations) {
-            result["mars_off_allocations"] = off_counts.clone();
-            result["mars_on_allocations"] = on_counts.clone();
-        }
-        if let (Some(off_cpu), Some(on_cpu)) = (&off[id].server_cpu, &on[id].server_cpu) {
-            result["mars_off_server_cpu"] = off_cpu.clone();
-            result["mars_on_server_cpu"] = on_cpu.clone();
-            result["sql_server_share_percent"] = json!(shares(off_cpu, on_cpu));
-        }
-        results.insert(id.into(), result);
+    ids.iter()
+        .map(|&id| Ok((id.to_owned(), pair_result(id, a, &off[id], &on[id])?)))
+        .collect()
+}
+
+/// One workload's pair: both legs' times, and what each leg recorded.
+fn pair_result(id: &str, first_mode: &str, off: &Sample, on: &Sample) -> Result<Value> {
+    if off.throughput != on.throughput {
+        return Err(format!("{id}: unmatched throughput").into());
     }
-    Ok(results)
+    let mut result = json!({
+        "first_mode": first_mode, "mars_off_ns": off.ns, "mars_on_ns": on.ns,
+        "throughput_per_iteration": off.throughput, "on_over_off": on.ns / off.ns
+    });
+    if let (Some(off_counts), Some(on_counts)) = (&off.allocations, &on.allocations) {
+        result["mars_off_allocations"] = off_counts.clone();
+        result["mars_on_allocations"] = on_counts.clone();
+    }
+    if let (Some(off_cpu), Some(on_cpu)) = (&off.server_cpu, &on.server_cpu) {
+        result["mars_off_server_cpu"] = off_cpu.clone();
+        result["mars_on_server_cpu"] = on_cpu.clone();
+        result["sql_server_share_percent"] = json!(shares(off_cpu, on_cpu));
+    }
+    // The send-window model describes the MARS ON leg's own request.
+    if let Some(model) = &on.model {
+        result["send_window"] = model.clone();
+    }
+    Ok(result)
 }
 
 fn knob<T: std::str::FromStr>(name: &str, default: T) -> Result<T> {
@@ -519,23 +555,20 @@ fn knob<T: std::str::FromStr>(name: &str, default: T) -> Result<T> {
 }
 
 struct Gate {
-    threshold: f64,
     runs: usize,
     quorum: usize,
 }
 
 impl Gate {
+    /// `screening` and `confirmations` say whether each pair exceeded the
+    /// workload's limit; only a suspect has confirmation pairs.
     fn verdict(
         &self,
         smoke: bool,
-        screening: f64,
-        confirmations: &[f64],
+        screening: bool,
+        confirmations: &[bool],
     ) -> Result<(&'static str, usize)> {
-        let expected = if !smoke && screening > self.threshold {
-            self.runs
-        } else {
-            0
-        };
+        let expected = if !smoke && screening { self.runs } else { 0 };
         if confirmations.len() != expected {
             return Err(format!(
                 "expected {expected} confirmation pairs, got {}",
@@ -543,10 +576,7 @@ impl Gate {
             )
             .into());
         }
-        let hits = confirmations
-            .iter()
-            .filter(|&&v| v > self.threshold)
-            .count();
+        let hits = confirmations.iter().filter(|&&exceeded| exceeded).count();
         let verdict = if smoke {
             "inconclusive"
         } else if hits >= self.quorum {
@@ -556,6 +586,131 @@ impl Gate {
         };
         Ok((verdict, hits))
     }
+}
+
+/// The rules that apply to this run: none outside `full`, where the gate does
+/// not decide, and only with the 5% budget every allowance is derived from.
+fn applied_rules(
+    allowances: &Allowances,
+    host: &str,
+    smoke: bool,
+    threshold: Dec,
+) -> Result<BTreeMap<String, Rule>> {
+    if smoke {
+        return Ok(BTreeMap::new());
+    }
+    let rules = limits::rules(allowances, host)?;
+    if !rules.is_empty() && threshold.cmp(Dec::parse(DEFAULT_THRESHOLD)?)? != Ordering::Equal {
+        return Err(format!(
+            "BENCH_REGRESSION_RATIO must stay {DEFAULT_THRESHOLD} while MARS gate allowances \
+             apply on {host}: each is derived from that 5% budget"
+        )
+        .into());
+    }
+    Ok(rules)
+}
+
+/// The workloads whose screening pair exceeded their limit.
+fn suspects<'a>(
+    ids: &[&'a str],
+    screening: &Pair,
+    rules: &BTreeMap<String, Rule>,
+    threshold: Dec,
+) -> Result<Vec<&'a str>> {
+    let mut suspects = Vec::new();
+    for &id in ids {
+        if judge(id, rules.get(id), threshold, screening)?.exceeded {
+            suspects.push(id);
+        }
+    }
+    Ok(suspects)
+}
+
+/// What each confirmation pair measures: the suspects, and the round-trip probe
+/// a suspect's send-window budget is priced by.
+fn confirmation_ids<'a>(suspects: &[&'a str], rules: &'a BTreeMap<String, Rule>) -> Vec<&'a str> {
+    let mut ids = suspects.to_vec();
+    for id in suspects {
+        if let Some(Rule {
+            kind: Kind::SendWindow { probe, .. },
+            ..
+        }) = rules.get(*id)
+            && !ids.contains(&probe.as_str())
+        {
+            ids.push(probe);
+        }
+    }
+    ids
+}
+
+/// Each workload's verdict and report, from the suite's screening pair and the
+/// confirmation pairs of its suspects. A probe measured only to price a
+/// suspect's budget has no votes of its own.
+fn decide(
+    ids: &[&str],
+    screening: &Pair,
+    confirmations: &[Pair],
+    rules: &BTreeMap<String, Rule>,
+    threshold: Dec,
+    gate: &Gate,
+    smoke: bool,
+) -> Result<Vec<(String, &'static str, Value)>> {
+    let suspects = suspects(ids, screening, rules, threshold)?;
+    let mut decided = Vec::new();
+    for &id in ids {
+        let rule = rules.get(id);
+        let screened = judge(id, rule, threshold, screening)?;
+        let mut pairs = vec![(screening, screened.exceeded, screened.check)];
+        if suspects.contains(&id) {
+            for pair in confirmations {
+                let judged = judge(id, rule, threshold, pair)?;
+                pairs.push((pair, judged.exceeded, judged.check));
+            }
+        }
+        let votes: Vec<_> = pairs[1..]
+            .iter()
+            .map(|(_, exceeded, _)| *exceeded)
+            .collect();
+        let (verdict, hits) = gate.verdict(smoke, pairs[0].1, &votes)?;
+        let reports: Vec<_> = pairs
+            .into_iter()
+            .map(|(pair, _, check)| {
+                let mut result = pair[id].clone();
+                result["check"] = check;
+                result
+            })
+            .collect();
+        let share_medians: BTreeMap<_, _> = SHARE_COUNTERS
+            .into_iter()
+            .filter_map(|counter| {
+                let pair_shares = reports
+                    .iter()
+                    .filter_map(|p| p["sql_server_share_percent"][counter].as_f64())
+                    .collect();
+                Some((counter, median(pair_shares)?))
+            })
+            .collect();
+        let mut workload = json!({
+            "screening": reports[0], "confirmations": reports[1..], "hits": hits, "verdict": verdict
+        });
+        if !share_medians.is_empty() {
+            workload["sql_server_share_percent"] = json!(share_medians);
+        }
+        if let Some(Rule {
+            kind: Kind::ServerCpu { counter, basis, .. },
+            ..
+        }) = rule
+            && let Some(&share) = share_medians.get(counter)
+            && share > basis + SHARE_DRIFT_POINTS
+        {
+            workload["warnings"] = json!([format!(
+                "SQL Server's {counter} share {share:.1} is more than {SHARE_DRIFT_POINTS} points \
+                 above the allowance's basis {basis}: re-derive it (mars-gate-policy.md)"
+            )]);
+        }
+        decided.push((id.to_owned(), verdict, workload));
+    }
+    Ok(decided)
 }
 
 fn run_modes(
@@ -579,17 +734,23 @@ fn run_modes(
             );
         }
     };
-    let threshold = knob("BENCH_REGRESSION_RATIO", 1.05f64)?;
+    let threshold_text = match env::var("BENCH_REGRESSION_RATIO") {
+        Ok(raw) => raw,
+        Err(env::VarError::NotPresent) => DEFAULT_THRESHOLD.to_owned(),
+        Err(e) => return Err(e.into()),
+    };
+    let threshold = Dec::parse(&threshold_text)
+        .map_err(|_| format!("invalid BENCH_REGRESSION_RATIO: {threshold_text}"))?;
     let runs = knob("BENCH_CONFIRM_RUNS", 4usize)?;
     let quorum = knob("BENCH_CONFIRM_QUORUM", runs / 2 + 1)?;
-    if !threshold.is_finite() || threshold <= 1.0 || !(1..=runs).contains(&quorum) {
+    if !threshold.exceeds(Dec::int(1))? || !(1..=runs).contains(&quorum) {
         return Err("invalid BENCH_REGRESSION_RATIO or confirmation quorum".into());
     }
-    let gate = Gate {
-        threshold,
-        runs,
-        quorum,
-    };
+    let gate = Gate { runs, quorum };
+    // Validated in every scope, so a PR's smoke run rejects a broken file.
+    let allowances = Allowances::load(&Allowances::committed(), &paired(), &COUNTED)?;
+    let host = env::consts::OS;
+    let rules = applied_rules(&allowances, host, smoke, threshold)?;
     fs::create_dir_all(results)?;
     let home = fs::canonicalize(results)?.join("mars-criterion");
     fs::create_dir(&home)
@@ -642,7 +803,11 @@ fn run_modes(
         "dirty_native_sources": !status.stdout.is_empty(),
         "driver_version": driver.to_string(),
         "server_version": server,
-        "threshold": threshold, "confirmation_runs": runs, "quorum": quorum,
+        "threshold": threshold.to_f64(), "confirmation_runs": runs, "quorum": quorum,
+        "allowances": {
+            "path": allowances.path, "host": host, "applied": !smoke,
+            "document": allowances.document,
+        },
         "status": "incomplete", "workloads": initial, "overlap": {}
     });
     let write = |v: &Value| -> Result<()> {
@@ -664,22 +829,19 @@ fn run_modes(
             counted,
             run_args,
         )?;
-        let suspects: Vec<_> = ids
-            .iter()
-            .copied()
-            .filter(|&id| first[id]["on_over_off"].as_f64().unwrap() > threshold)
-            .collect();
+        let suspects = suspects(ids, &first, &rules, threshold)?;
         for (id, screening) in &first {
             report["workloads"][id] = json!({"screening": screening, "verdict": "inconclusive"});
         }
         write(&report)?;
         let mut confirmations = Vec::new();
         if !smoke && !suspects.is_empty() {
+            let measured = confirmation_ids(&suspects, &rules);
             for run in 1..=runs {
                 confirmations.push(pair(
                     &bins[name],
                     &home.join(format!("confirm-{run}")).join(name),
-                    &suspects,
+                    &measured,
                     (index + run) % 2 == 1,
                     true,
                     counted,
@@ -687,41 +849,28 @@ fn run_modes(
                 )?);
             }
         }
-        for (id, screening) in first {
-            let repeated: Vec<_> = confirmations
-                .iter()
-                .filter_map(|pair| pair.get(&id))
-                .collect();
-            let ratios: Vec<_> = repeated
-                .iter()
-                .map(|p| p["on_over_off"].as_f64().unwrap())
-                .collect();
-            let ratio = screening["on_over_off"].as_f64().unwrap();
-            let (verdict, hits) = gate.verdict(smoke, ratio, &ratios)?;
+        for (id, verdict, workload) in
+            decide(ids, &first, &confirmations, &rules, threshold, &gate, smoke)?
+        {
             if verdict == "confirmed regression" {
                 regressions.push(id.clone());
             }
             println!(
-                "{id}: {:.3}x ON/OFF; {verdict} ({hits}/{} confirmations)",
-                screening["on_over_off"].as_f64().unwrap(),
-                repeated.len()
+                "{id}: {:.3}x ON/OFF, limit {:.3}x; {verdict} ({}/{} confirmations)",
+                workload["screening"]["on_over_off"]
+                    .as_f64()
+                    .unwrap_or(f64::NAN),
+                workload["screening"]["check"]["limit"]
+                    .as_f64()
+                    .unwrap_or(f64::NAN),
+                workload["hits"],
+                workload["confirmations"].as_array().map_or(0, Vec::len)
             );
-            let share_medians: BTreeMap<_, _> = SHARE_COUNTERS
-                .into_iter()
-                .filter_map(|counter| {
-                    let pair_shares = std::iter::once(&screening)
-                        .chain(repeated.iter().copied())
-                        .filter_map(|p| p["sql_server_share_percent"][counter].as_f64())
-                        .collect();
-                    Some((counter, median(pair_shares)?))
-                })
-                .collect();
-            if !share_medians.is_empty() {
-                println!("{id}: SQL Server share {share_medians:?}");
+            if let Some(shares) = workload.get("sql_server_share_percent") {
+                println!("{id}: SQL Server share {shares}");
             }
-            let mut workload = json!({"screening": screening, "confirmations": repeated, "hits": hits, "verdict": verdict});
-            if !share_medians.is_empty() {
-                workload["sql_server_share_percent"] = json!(share_medians);
+            if let Some(warnings) = workload.get("warnings") {
+                println!("WARNING {id}: {warnings}");
             }
             report["workloads"][id] = workload;
         }

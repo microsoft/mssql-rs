@@ -12,7 +12,8 @@ use mssql_tds::connection::tds_client::{TdsClient, TdsRequest};
 use mssql_tds::datatypes::row_writer::DiscardRowWriter;
 use mssql_tds_bench::alloc::{CountingAlloc, record_allocations};
 use mssql_tds_bench::server_cpu::record_server_cpu;
-use mssql_tds_bench::{criterion_config, mode, runtime, tagged_rows_query, try_connect};
+use mssql_tds_bench::{criterion_config, mode, record, runtime, tagged_rows_query, try_connect};
+use serde_json::json;
 
 #[global_allocator]
 static ALLOCATOR: CountingAlloc = CountingAlloc;
@@ -106,6 +107,15 @@ fn workloads(c: &mut Criterion) {
                 || (),
                 |()| assert_eq!(rt.block_on(target.run(&sql)), rows),
             );
+            // What `native-perf`'s send-window model predicts this batch's waits
+            // for SQL Server's send credit from.
+            if name == "big_send" && mode::mars_enabled() {
+                record(
+                    "model",
+                    &id,
+                    json!({"packet_size": target.client.packet_size(), "batch_text_bytes": sent_bytes}),
+                );
+            }
         }
     }
     group.finish();

@@ -113,6 +113,11 @@ MARS off time (`sql_server_share_percent`), and each workload the median of
 its pairs. A counter SQL Server does not report leaves its share unmeasured:
 Express and LocalDB report only the process's CPU.
 
+An allowance raises one workload's limit on one host by a cost measured, or
+predicted, on SQL Server's side: [perf-lab/mars-gate-policy.md](perf-lab/mars-gate-policy.md)
+explains them and `perf-lab/mars-gate-allowances.json` lists them. `native-perf`
+checks that file in every scope and applies it only in `full`.
+
 ## Environment contract
 
 Connection settings shared with `mssql-tds/benches/perf.rs`:

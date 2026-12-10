@@ -2,11 +2,15 @@
 // Licensed under the MIT License.
 
 use super::{
-    Gate, MockEvidence, Run, allocations, check_historical, command, median, mock_evidence,
-    records, shares, valid_server_cpu,
+    Gate, MockEvidence, Run, Sample, allocations, applied_rules, check_historical, command,
+    confirmation_ids, decide, median, mock_evidence, pair_result, records, shares, valid_model,
+    valid_server_cpu,
 };
-use serde_json::json;
-use std::{fs, path::Path};
+use crate::allowances::Allowances;
+use crate::limits::{Dec, Kind, Pair, Rule, judge};
+use crate::{COUNTED, paired};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, fs, path::Path};
 
 fn sample(home: &Path, label: &str, id: &str, ns: f64) {
     let dest = home.join(id).join(label);
@@ -73,33 +77,194 @@ fn comparison_requires_both_raw_samples_and_comparator_rows() {
 
 #[test]
 fn screening_is_not_a_vote_and_five_percent_is_not_over_five_percent() {
-    let gate = Gate {
-        threshold: 1.05,
-        runs: 4,
-        quorum: 3,
+    let gate = Gate { runs: 4, quorum: 3 };
+    let threshold = Dec::parse("1.05").unwrap();
+    let over = |on: f64| {
+        let pair = Pair::from([(
+            "w".to_owned(),
+            json!({"mars_off_ns": 1_000_000.0, "mars_on_ns": on}),
+        )]);
+        judge("w", None, threshold, &pair).unwrap().exceeded
     };
     let clear = ("no confirmed regression above threshold", 2);
+    let votes = [1_050_000.0, 1_051_000.0, 1_070_000.0, 990_000.0].map(over);
+    assert_eq!(votes, [false, true, true, false]);
     assert_eq!(
-        gate.verdict(false, 1.18, &[1.05, 1.051, 1.07, 0.99])
-            .unwrap(),
+        gate.verdict(false, over(1_180_000.0), &votes).unwrap(),
         clear
     );
     assert_eq!(
-        gate.verdict(false, 1.18, &[1.051, 1.052, 1.07, 0.99])
+        gate.verdict(false, true, &[true, true, true, false])
             .unwrap(),
         ("confirmed regression", 3)
     );
     assert_eq!(
-        gate.verdict(false, 1.05, &[]).unwrap(),
+        gate.verdict(false, over(1_050_000.0), &[]).unwrap(),
         ("no confirmed regression above threshold", 0)
     );
     assert!(
-        gate.verdict(false, 1.18, &[1.08; 3])
+        gate.verdict(false, true, &[true; 3])
             .unwrap_err()
             .to_string()
             .contains("expected 4 confirmation pairs, got 3")
     );
-    assert_eq!(gate.verdict(true, 1.4, &[]).unwrap(), ("inconclusive", 0));
+    assert_eq!(gate.verdict(true, true, &[]).unwrap(), ("inconclusive", 0));
+}
+
+const BIG_SEND: &str = "mars_workloads/big_send";
+const TINY_CMD: &str = "mars_workloads/tiny_cmd";
+
+/// A `mars_workloads` pair: `big_send` with its OFF 5.09 ms of lab run 198421
+/// and `on_allocations` per iteration against 128 with MARS off, and
+/// `tiny_cmd`'s round trip.
+fn mars_pair(big_send_on_ns: f64, on_allocations: f64, tiny_on_ns: f64) -> Pair {
+    let counts = |allocations: f64, bytes: f64| json!({"iterations": 20, "allocations_per_iteration": allocations, "bytes_per_iteration": bytes});
+    Pair::from([
+        (
+            BIG_SEND.to_owned(),
+            json!({
+                "mars_off_ns": 5_090_000.0, "mars_on_ns": big_send_on_ns,
+                "on_over_off": big_send_on_ns / 5_090_000.0,
+                "mars_off_allocations": counts(128.0, 1_048_576.0),
+                "mars_on_allocations": counts(on_allocations, 2_712_985.6),
+                "send_window": {"packet_size": 8000, "batch_text_bytes": 1_048_602},
+            }),
+        ),
+        (
+            TINY_CMD.to_owned(),
+            json!({"mars_off_ns": 212_000.0, "mars_on_ns": tiny_on_ns, "on_over_off": tiny_on_ns / 212_000.0}),
+        ),
+    ])
+}
+
+fn big_send_rule() -> BTreeMap<String, Rule> {
+    BTreeMap::from([(
+        BIG_SEND.to_owned(),
+        Rule {
+            allowance: json!({"class": "protocol_wait"}),
+            kind: Kind::SendWindow {
+                probe: TINY_CMD.to_owned(),
+                ceiling_ns: Dec::of(219_000.0).unwrap(),
+                allocations: Dec::of(145.0).unwrap(),
+                kib: Dec::of(1625.4).unwrap(),
+            },
+        },
+    )])
+}
+
+#[test]
+fn a_probe_prices_its_suspects_budget_without_votes_of_its_own() {
+    let gate = Gate { runs: 4, quorum: 3 };
+    let rules = big_send_rule();
+    let threshold = Dec::parse("1.05").unwrap();
+    let ids = [TINY_CMD, BIG_SEND];
+    // An extra allocation per packet makes big_send a suspect; tiny_cmd is not.
+    let screening = mars_pair(8_380_000.0, 405.0, 219_000.0);
+    assert_eq!(
+        super::suspects(&ids, &screening, &rules, threshold).unwrap(),
+        [BIG_SEND]
+    );
+    assert_eq!(confirmation_ids(&[BIG_SEND], &rules), [BIG_SEND, TINY_CMD]);
+    assert_eq!(
+        confirmation_ids(&[BIG_SEND, TINY_CMD], &rules),
+        [BIG_SEND, TINY_CMD]
+    );
+    // tiny_cmd runs 30% slower with MARS in every confirmation pair, and one
+    // pair's big_send allocates as recorded.
+    let confirmations = [405.0, 405.0, 273.0, 405.0]
+        .map(|allocations| mars_pair(8_380_000.0, allocations, 275_600.0));
+    let decided = decide(
+        &ids,
+        &screening,
+        &confirmations,
+        &rules,
+        threshold,
+        &gate,
+        false,
+    )
+    .unwrap();
+    let verdicts: Vec<_> = decided
+        .iter()
+        .map(|(id, verdict, workload)| (id.as_str(), *verdict, workload["hits"].clone()))
+        .collect();
+    assert_eq!(
+        verdicts,
+        [
+            (
+                TINY_CMD,
+                "no confirmed regression above threshold",
+                json!(0)
+            ),
+            (BIG_SEND, "confirmed regression", json!(3)),
+        ]
+    );
+    let tiny = &decided[0].2;
+    assert_eq!(
+        tiny["confirmations"],
+        json!([]),
+        "a probe sample is not a vote"
+    );
+    let big_send = &decided[1].2;
+    assert_eq!(big_send["confirmations"].as_array().unwrap().len(), 4);
+    for (pair, expected) in big_send["confirmations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([true, true, false, true])
+    {
+        assert_eq!(pair["check"]["exceeded"], json!(expected));
+        // tiny_cmd's 30% MARS slowdown cannot raise big_send's budget: its
+        // waits stay priced at the 219 µs ceiling.
+        assert_eq!(
+            pair["check"]["send_window"]["round_trip_bound"], "ceiling",
+            "{pair}"
+        );
+        assert_eq!(pair["check"]["send_window"]["round_trip_ns"], 219_000.0);
+    }
+}
+
+#[test]
+fn a_server_cpu_share_above_the_basis_asks_for_a_re_derivation() {
+    let gate = Gate { runs: 4, quorum: 3 };
+    let rules = BTreeMap::from([(
+        "prepared_params/nvarchar_1000".to_owned(),
+        Rule {
+            allowance: json!({"class": "server_cpu"}),
+            kind: Kind::ServerCpu {
+                ratio: Dec::parse("1.14").unwrap(),
+                counter: "server_cpu_seconds",
+                basis: 9.0,
+            },
+        },
+    )]);
+    let warnings = |share: f64| {
+        let pair = Pair::from([(
+            "prepared_params/nvarchar_1000".to_owned(),
+            json!({"mars_off_ns": 1e6, "mars_on_ns": 1.1e6, "on_over_off": 1.1,
+                   "sql_server_share_percent": {"server_cpu_seconds": share}}),
+        )]);
+        let ids = ["prepared_params/nvarchar_1000"];
+        let decided = decide(
+            &ids,
+            &pair,
+            &[],
+            &rules,
+            Dec::parse("1.05").unwrap(),
+            &gate,
+            false,
+        )
+        .unwrap();
+        assert_eq!(decided[0].1, "no confirmed regression above threshold");
+        decided[0].2.get("warnings").cloned().unwrap_or(Value::Null)
+    };
+    assert_eq!(warnings(11.0), Value::Null);
+    assert!(
+        warnings(11.1).to_string().contains(
+            "server_cpu_seconds share 11.1 is more than 2 points above the allowance's basis 9"
+        ),
+        "{}",
+        warnings(11.1)
+    );
 }
 
 #[test]
@@ -135,6 +300,118 @@ fn every_counted_workload_needs_valid_allocation_counts() {
         allocations(path, "mars_off", &ids).is_err(),
         "the other mode has no record"
     );
+}
+
+#[test]
+fn allowances_apply_only_in_full_and_only_with_the_five_percent_budget() {
+    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    fs::write(
+        dir.path().join("policy.md"),
+        "## SQL Server statement CPU\n",
+    )
+    .unwrap();
+    let path = dir.path().join("allowances.json");
+    let entry = json!({
+        "policy_section": "sql-server-statement-cpu",
+        "windows": {"sql_server_share_percent": 9.0, "allowed_percent": 14, "provisional": true}
+    });
+    fs::write(
+        &path,
+        json!({"policy": "policy.md", "allowances": {"prepared_params/int_1000": entry}})
+            .to_string(),
+    )
+    .unwrap();
+    let allowances = Allowances::load(&path, &paired(), &COUNTED).unwrap();
+    let applied = |host, smoke, threshold| {
+        applied_rules(&allowances, host, smoke, Dec::parse(threshold).unwrap())
+            .map(|rules| rules.keys().cloned().collect::<Vec<_>>())
+    };
+    assert_eq!(
+        applied("windows", true, "1.05").unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        applied("windows", false, "1.050").unwrap(),
+        ["prepared_params/int_1000"]
+    );
+    assert!(
+        applied("linux", false, "1.10").unwrap().is_empty(),
+        "no allowance applies there"
+    );
+    let error = applied("windows", false, "1.06").unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "BENCH_REGRESSION_RATIO must stay 1.05 while MARS gate allowances apply on windows"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_pair_takes_its_model_facts_from_the_mars_on_leg() {
+    let sample = |ns: f64, model: Value| Sample {
+        ns,
+        throughput: json!({"Bytes": 1_048_602}),
+        allocations: Some(
+            json!({"iterations": 20, "allocations_per_iteration": 1.0, "bytes_per_iteration": 8.0}),
+        ),
+        server_cpu: Some(json!({"iterations": 4, "wall_seconds": 2.0, "server_cpu_seconds": 1.0})),
+        model: Some(model),
+    };
+    let off = sample(4e6, json!({"packet_size": 4096, "batch_text_bytes": 1}));
+    let on = sample(
+        6e6,
+        json!({"packet_size": 8000, "batch_text_bytes": 1_048_602}),
+    );
+    let result = pair_result("mars_workloads/big_send", "off", &off, &on).unwrap();
+    assert_eq!(
+        result["send_window"],
+        json!({"packet_size": 8000, "batch_text_bytes": 1_048_602})
+    );
+    assert_eq!(result["on_over_off"], json!(1.5));
+    assert_eq!(
+        result["sql_server_share_percent"],
+        json!({"server_cpu_seconds": 0.0})
+    );
+    assert_eq!(
+        result["mars_on_allocations"],
+        on.allocations.clone().unwrap()
+    );
+    let mut other = sample(6e6, json!({}));
+    other.throughput = json!({"Elements": 1});
+    assert_eq!(
+        pair_result("mars_workloads/big_send", "on", &off, &other)
+            .unwrap_err()
+            .to_string(),
+        "mars_workloads/big_send: unmatched throughput"
+    );
+}
+
+#[test]
+fn send_window_facts_must_be_a_negotiated_packet_size_and_some_text() {
+    let cwd = std::env::current_dir().unwrap();
+    let dir = tempfile::tempdir_in(cwd).unwrap();
+    let ids = ["mars_workloads/big_send"];
+    let read = |facts: Value| {
+        fs::write(
+            dir.path().join("model-mars_on.json"),
+            json!({ids[0]: facts}).to_string(),
+        )
+        .unwrap();
+        records(dir.path(), "model", "mars_on", &ids, valid_model)
+    };
+    for size in [512, 8000, 32767] {
+        let facts = json!({"packet_size": size, "batch_text_bytes": 1});
+        assert_eq!(read(facts.clone()).unwrap()[ids[0]], facts);
+    }
+    for facts in [
+        json!({"packet_size": 511, "batch_text_bytes": 1}),
+        json!({"packet_size": 32768, "batch_text_bytes": 1}),
+        json!({"packet_size": 8000, "batch_text_bytes": 0}),
+        json!({"packet_size": 8000}),
+    ] {
+        assert!(read(facts.clone()).is_err(), "{facts}");
+    }
 }
 
 const OFF: (bool, &[u16]) = (false, &[]);
