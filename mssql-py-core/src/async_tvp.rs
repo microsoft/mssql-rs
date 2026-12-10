@@ -596,12 +596,24 @@ asyncio.run(run())
             let (sender, receiver) = oneshot::channel();
             drop(receiver);
             RowRequest {
-                producer,
+                producer: producer.clone_ref(py),
                 sender: Some(sender),
                 control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
             }
             .__call__(py);
             assert!(!source.get().started.load(Ordering::Acquire));
+
+            let (sender, receiver) = oneshot::channel();
+            let control = QueryControl::new(Arc::new(AsyncConnectionState::new()), "test");
+            let mut request = RowRequest {
+                producer,
+                sender: Some(sender),
+                control: control.clone(),
+            };
+            control.cancel();
+            request.__call__(py);
+            assert!(!source.get().started.load(Ordering::Acquire));
+            drop(receiver);
         });
     }
 
