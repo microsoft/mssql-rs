@@ -348,18 +348,25 @@ struct InFlight {
     /// after an ATTENTION or a `FIN` ended the request.
     request: u64,
     task: AbortHandle,
+    /// The request's reset acknowledgment has not gone out yet, so an
+    /// ATTENTION that ends the request sends it.
+    reset_ack_owed: bool,
 }
 
 impl InFlight {
     /// Spawns the task `produce` returns for a new request id.
-    fn spawn<F>(produce: impl FnOnce(u64) -> F) -> Self
+    fn spawn<F>(reset_ack_owed: bool, produce: impl FnOnce(u64) -> F) -> Self
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
         let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         let task = tokio::spawn(produce(request)).abort_handle();
-        Self { request, task }
+        Self {
+            request,
+            task,
+            reset_ack_owed,
+        }
     }
 }
 
@@ -404,9 +411,12 @@ impl ServerSmpSession {
         !self.pending_sends.is_empty() || self.held_eom.is_some()
     }
 
-    /// Ends the request in flight, so its task's completions are dropped.
-    fn abort_in_flight(&mut self) {
-        self.in_flight = None;
+    /// Ends the request in flight, so its task's completions are dropped, and
+    /// returns whether it still owes its reset acknowledgment.
+    fn abort_in_flight(&mut self) -> bool {
+        self.in_flight
+            .take()
+            .is_some_and(|in_flight| in_flight.reset_ack_owed)
     }
 
     /// Queues a request's final response and what follows it.
@@ -917,6 +927,10 @@ where
                 });
                 if let Some(session) = current {
                     if completed.partial {
+                        // A response's first part leads with its reset acknowledgment.
+                        if let Some(in_flight) = session.in_flight.as_mut() {
+                            in_flight.reset_ack_owed = false;
+                        }
                         session.enqueue_tds_response(completed.response, &config);
                     } else {
                         session.in_flight = None;
@@ -1214,18 +1228,14 @@ async fn process_session_tds_packets(
                     .push(format!("{packet_type:?} message on SID {sid} {breach}"));
             }
             if let Some(rejection) = check.rejection {
-                let mut resp = build_error_response(rejection);
                 // The reset comes before the request is processed (MS-TDS 2.2.3.1.2).
-                if wants_reset_ack {
-                    resp = prepend_reset_connection_ack(resp);
-                }
                 dispatch_response(
                     session,
                     resp_tx,
                     config,
-                    sid,
                     None,
-                    resp,
+                    build_error_response(rejection),
+                    wants_reset_ack,
                     AfterResponse::Nothing,
                 );
                 continue;
@@ -1244,20 +1254,23 @@ async fn process_session_tds_packets(
                         packet_body.len()
                     ));
                 }
-                session.abort_in_flight();
+                // SQL Server sends the reset acknowledgment of a request it
+                // cancels ahead of the DONE_ATTN, however soon the ATTENTION
+                // follows (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.1.7 /
+                // 3.2.5.9).
+                let owes_reset_ack = session.abort_in_flight();
                 let delay = query_registry
                     .lock()
                     .await
                     .get(ATTENTION_DELAY_KEY)
                     .and_then(|r| r.delay);
-                let ack = build_attention_ack_packet();
                 dispatch_response(
                     session,
                     resp_tx,
                     config,
-                    sid,
                     delay,
-                    ack,
+                    build_attention_ack_packet(),
+                    owes_reset_ack,
                     AfterResponse::Nothing,
                 );
             }
@@ -1323,9 +1336,6 @@ async fn process_session_tds_packets(
                             database_change.as_deref(),
                             language_change.as_deref(),
                         );
-                        if wants_reset_ack {
-                            resp = prepend_reset_connection_ack(resp);
-                        }
                         let after = if close_after {
                             AfterResponse::CloseConnection
                         } else if fin_after {
@@ -1333,23 +1343,27 @@ async fn process_session_tds_packets(
                         } else {
                             AfterResponse::Nothing
                         };
-                        dispatch_response(session, resp_tx, config, sid, delay, resp, after);
-                    }
-                    Err(err) => {
-                        warn!("Mock SMP failed to parse SQL batch on SID {sid}: {err}");
-                        let mut resp = build_error_response(&format!("Parse error: {err}"));
-                        // The reset comes before the batch is processed (MS-TDS
-                        // 2.2.3.1.2), so a batch that fails to parse acknowledges it too.
-                        if wants_reset_ack {
-                            resp = prepend_reset_connection_ack(resp);
-                        }
                         dispatch_response(
                             session,
                             resp_tx,
                             config,
-                            sid,
-                            None,
+                            delay,
                             resp,
+                            wants_reset_ack,
+                            after,
+                        );
+                    }
+                    Err(err) => {
+                        warn!("Mock SMP failed to parse SQL batch on SID {sid}: {err}");
+                        // The reset comes before the batch is processed (MS-TDS
+                        // 2.2.3.1.2), so a batch that fails to parse acknowledges it too.
+                        dispatch_response(
+                            session,
+                            resp_tx,
+                            config,
+                            None,
+                            build_error_response(&format!("Parse error: {err}")),
+                            wants_reset_ack,
                             AfterResponse::Nothing,
                         );
                     }
@@ -1363,17 +1377,13 @@ async fn process_session_tds_packets(
                 if let Some(call) = answer.call {
                     details.rpc_calls.push((sid, call));
                 }
-                let mut resp = answer.response;
-                if wants_reset_ack {
-                    resp = prepend_reset_connection_ack(resp);
-                }
                 dispatch_response(
                     session,
                     resp_tx,
                     config,
-                    sid,
                     answer.delay,
-                    resp,
+                    answer.response,
+                    wants_reset_ack,
                     AfterResponse::Nothing,
                 );
             }
@@ -1415,29 +1425,22 @@ async fn process_session_tds_packets(
                     flags,
                     refusal.as_ref(),
                 );
-                let tokens = if wants_reset_ack {
-                    let mut tokens = build_reset_connection_envchange_token();
-                    tokens.extend_from_slice(&answer.tokens);
-                    tokens
-                } else {
-                    answer.tokens
-                };
                 match answer.completion_delay {
                     Some(completion_delay) => dispatch_begun_then_done(
                         session,
                         resp_tx,
-                        sid,
                         answer.delay,
-                        tokens,
+                        answer.tokens,
+                        wants_reset_ack,
                         completion_delay,
                     ),
                     None => dispatch_response(
                         session,
                         resp_tx,
                         config,
-                        sid,
                         answer.delay,
-                        frame_message(PacketType::TabularResult, tokens),
+                        frame_message(PacketType::TabularResult, answer.tokens),
+                        wants_reset_ack,
                         AfterResponse::Nothing,
                     ),
                 }
@@ -1449,18 +1452,13 @@ async fn process_session_tds_packets(
                 let mut pkt = BytesMut::with_capacity(total as usize);
                 PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
                 pkt.extend_from_slice(&done);
-                let resp = if wants_reset_ack {
-                    prepend_reset_connection_ack(pkt)
-                } else {
-                    pkt
-                };
                 dispatch_response(
                     session,
                     resp_tx,
                     config,
-                    sid,
                     None,
-                    resp,
+                    pkt,
+                    wants_reset_ack,
                     AfterResponse::Nothing,
                 );
             }
@@ -1474,21 +1472,30 @@ async fn process_session_tds_packets(
     Ok(())
 }
 
+/// Sends `response` now, or once `delay` passes unless an ATTENTION or `FIN`
+/// ends its request first. With `reset_ack`, the response leads with the
+/// reset acknowledgment, which a delayed request owes until it is sent.
 fn dispatch_response(
     session: &mut ServerSmpSession,
     resp_tx: &mpsc::UnboundedSender<CompletedResponse>,
     config: &SmpMockConfig,
-    sid: u16,
     delay: Option<Duration>,
     response: BytesMut,
+    reset_ack: bool,
     after: AfterResponse,
 ) {
+    let response = if reset_ack {
+        prepend_reset_connection_ack(response)
+    } else {
+        response
+    };
     let Some(delay) = delay else {
         session.finish_response(response, after, config);
         return;
     };
     let tx = resp_tx.clone();
-    session.in_flight = Some(InFlight::spawn(|request| async move {
+    let sid = session.sid;
+    session.in_flight = Some(InFlight::spawn(reset_ack, |request| async move {
         tokio::time::sleep(delay).await;
         let _ = tx.send(CompletedResponse {
             sid,
@@ -1504,20 +1511,30 @@ fn dispatch_response(
 /// [`TM_BEGIN_COMPLETION_DELAY_KEY`](crate::query_response::TM_BEGIN_COMPLETION_DELAY_KEY)
 /// asks: everything before its final DONE in packets without EOM, then the DONE
 /// once `completion_delay` passes. The request stays in flight in between, so an
-/// ATTENTION then cancels only the DONE: the transaction has begun.
+/// ATTENTION then cancels only the DONE: the transaction has begun. With
+/// `reset_ack`, the first part leads with the reset acknowledgment, which the
+/// request owes until that part is sent.
 fn dispatch_begun_then_done(
     session: &mut ServerSmpSession,
     resp_tx: &mpsc::UnboundedSender<CompletedResponse>,
-    sid: u16,
     delay: Option<Duration>,
     tokens: BytesMut,
+    reset_ack: bool,
     completion_delay: Duration,
 ) {
+    let tokens = if reset_ack {
+        let mut acked = build_reset_connection_envchange_token();
+        acked.extend_from_slice(&tokens);
+        acked
+    } else {
+        tokens
+    };
     let split = tokens.len() - build_done_token(0).len();
     let (begun, next_id) = frame_packets(PacketType::TabularResult, &tokens[..split], 1, false);
     let (done, _) = frame_packets(PacketType::TabularResult, &tokens[split..], next_id, true);
     let tx = resp_tx.clone();
-    session.in_flight = Some(InFlight::spawn(|request| async move {
+    let sid = session.sid;
+    session.in_flight = Some(InFlight::spawn(reset_ack, |request| async move {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
@@ -2485,6 +2502,243 @@ mod tests {
                 "{case}: only the DONE_ATTN follows the ATTENTION"
             );
         }
+    }
+
+    /// An ATTENTION that cancels a reset-carrying request before its response
+    /// goes out still gets the reset acknowledgment, ahead of the DONE_ATTN:
+    /// SQL Server resets the connection before it runs the request (MS-TDS
+    /// 2.2.3.1.2) and sends the acknowledgment however soon the cancel comes
+    /// (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.1.7 / 3.2.5.9). An
+    /// acknowledgment already sent is not repeated, and the next request gets
+    /// none.
+    #[tokio::test]
+    async fn a_cancelled_request_still_acknowledges_its_reset() {
+        use crate::query_response::RPC_DELAY_KEY;
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Cancel {
+            InTheRequestsFrame,
+            Later,
+            AfterTheFirstPart,
+        }
+        // DONE's Status DONE_ATTN (MS-TDS 2.2.7.6).
+        const ATTN: u16 = 0x0020;
+        let held =
+            || QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(30));
+        let batch = build_sql_batch_packet("UPDATE T SET A = 1")[PACKET_HEADER_SIZE..].to_vec();
+        // RPC by ProcID 10 (sp_executesql) without parameters (MS-TDS 2.2.6.6).
+        let rpc = [&tm_body(0, 0)[..22], &[0xFF, 0xFF, 10, 0, 0, 0]].concat();
+        let begin = tm_body(TM_BEGIN_XACT, 0);
+        let delayed_batch = || {
+            (
+                "UPDATE T SET A = 1",
+                QueryResponse::select_one().with_delay(Duration::from_secs(30)),
+            )
+        };
+        let acked_attention = vec![(vec!["ENVCHANGE 18", "DONE"], Some(ATTN))];
+        let attention = vec![(vec!["DONE"], Some(ATTN))];
+        // The case, the registry entries, whether the acknowledgment is omitted,
+        // the request and whether it carries a reset bit, when the ATTENTION
+        // comes, and each part of the answer: its tokens and its DONE's Status.
+        type Row = (
+            &'static str,
+            Vec<(&'static str, QueryResponse)>,
+            bool,
+            u8,
+            Vec<u8>,
+            bool,
+            Cancel,
+            Vec<(Vec<&'static str>, Option<u16>)>,
+        );
+        let cases: Vec<Row> = vec![
+            (
+                "batch, cancelled in its frame",
+                vec![delayed_batch()],
+                false,
+                0x01,
+                batch.clone(),
+                true,
+                Cancel::InTheRequestsFrame,
+                acked_attention.clone(),
+            ),
+            (
+                "batch, cancelled 50 ms later",
+                vec![delayed_batch()],
+                false,
+                0x01,
+                batch.clone(),
+                true,
+                Cancel::Later,
+                acked_attention.clone(),
+            ),
+            (
+                "RPC, cancelled",
+                vec![(RPC_DELAY_KEY, held())],
+                false,
+                0x03,
+                rpc,
+                true,
+                Cancel::InTheRequestsFrame,
+                acked_attention.clone(),
+            ),
+            (
+                "BEGIN, cancelled",
+                vec![(TM_BEGIN_DELAY_KEY, held())],
+                false,
+                0x0E,
+                begin.clone(),
+                true,
+                Cancel::InTheRequestsFrame,
+                acked_attention.clone(),
+            ),
+            (
+                "BEGIN, cancelled before its first part",
+                vec![
+                    (TM_BEGIN_DELAY_KEY, held()),
+                    (TM_BEGIN_COMPLETION_DELAY_KEY, held()),
+                ],
+                false,
+                0x0E,
+                begin.clone(),
+                true,
+                Cancel::InTheRequestsFrame,
+                acked_attention.clone(),
+            ),
+            (
+                "BEGIN, cancelled after its first part",
+                vec![(TM_BEGIN_COMPLETION_DELAY_KEY, held())],
+                false,
+                0x0E,
+                begin,
+                true,
+                Cancel::AfterTheFirstPart,
+                vec![
+                    (vec!["ENVCHANGE 18", "ENVCHANGE 8"], None),
+                    (vec!["DONE"], Some(ATTN)),
+                ],
+            ),
+            (
+                "batch, cancelled, its ATTENTION acknowledged later",
+                vec![
+                    delayed_batch(),
+                    (
+                        ATTENTION_DELAY_KEY,
+                        QueryResponse::new(Vec::new(), Vec::new())
+                            .with_delay(Duration::from_millis(50)),
+                    ),
+                ],
+                false,
+                0x01,
+                batch.clone(),
+                true,
+                Cancel::InTheRequestsFrame,
+                acked_attention.clone(),
+            ),
+            (
+                "batch without a reset bit, cancelled",
+                vec![delayed_batch()],
+                false,
+                0x01,
+                batch.clone(),
+                false,
+                Cancel::InTheRequestsFrame,
+                attention.clone(),
+            ),
+            (
+                "batch, cancelled, acknowledgment omitted",
+                vec![delayed_batch()],
+                true,
+                0x01,
+                batch.clone(),
+                true,
+                Cancel::InTheRequestsFrame,
+                attention,
+            ),
+            (
+                "batch, answered before its ATTENTION",
+                vec![],
+                false,
+                0x01,
+                batch,
+                true,
+                Cancel::InTheRequestsFrame,
+                vec![
+                    (vec!["ENVCHANGE 18", "DONE"], Some(0)),
+                    (vec!["DONE"], Some(ATTN)),
+                ],
+            ),
+        ];
+        let done_status = |payload: &[u8]| {
+            let done = &payload[payload.len().saturating_sub(13)..];
+            (done.len() == 13 && done[0] == 0xFD).then(|| u16::from_le_bytes([done[1], done[2]]))
+        };
+        let next = build_sql_batch_packet("UPDATE T SET A = 2");
+        let mut failures = Vec::new();
+        for (case, keys, omit_ack, packet_type, body, reset, cancel, expected) in cases {
+            for (kind, bit) in [("RESETCONNECTION", 0x08), ("RESETCONNECTIONSKIPTRAN", 0x10)] {
+                let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+                for (key, response) in keys.clone() {
+                    registry.lock().await.register(key, response);
+                }
+                let config = SmpMockConfig {
+                    omit_reset_connection_ack: omit_ack,
+                    ..SmpMockConfig::default()
+                };
+                let (mut client_io, _server_task) = spawn_mock_with(config, registry);
+                let mut wndw = 4;
+                write_frame(&mut client_io, SmpHeader::syn(0, wndw), &[]).await;
+                let status = 0x01 | if reset { bit } else { 0 };
+                let request = tds_packet(packet_type, status, &body);
+                let attention = tds_packet(PacketType::Attention as u8, 0x01, &[]);
+                let mut parts = Vec::new();
+                let mut seq = 1;
+                if cancel == Cancel::InTheRequestsFrame {
+                    let both = [&request[..], &attention[..]].concat();
+                    let hdr = SmpHeader::data(0, both.len(), seq, wndw);
+                    write_frame(&mut client_io, hdr, &both).await;
+                } else {
+                    let hdr = SmpHeader::data(0, request.len(), seq, wndw);
+                    write_frame(&mut client_io, hdr, &request).await;
+                    if cancel == Cancel::Later {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    } else {
+                        // The first part is one packet without EOM.
+                        let (_, first) = read_frame_within(&mut client_io).await;
+                        parts.push(first[PACKET_HEADER_SIZE..].to_vec());
+                    }
+                    seq += 1;
+                    let hdr = SmpHeader::data(0, attention.len(), seq, wndw);
+                    write_frame(&mut client_io, hdr, &attention).await;
+                }
+                let mut wire = Vec::new();
+                let messages = expected.iter().filter(|(_, done)| done.is_some()).count();
+                read_messages(&mut client_io, seq, &mut wndw, &mut wire, messages).await;
+                parts.extend(message_payloads(&wire));
+
+                seq += 1;
+                let hdr = SmpHeader::data(0, next.len(), seq, wndw);
+                write_frame(&mut client_io, hdr, &next).await;
+                let mut after = Vec::new();
+                read_messages(&mut client_io, seq, &mut wndw, &mut after, 1).await;
+                parts.push(message_payload(&after));
+
+                let observed: Vec<_> = parts
+                    .iter()
+                    .map(|part| (token_names(part), done_status(part)))
+                    .collect();
+                let mut want: Vec<_> = expected
+                    .iter()
+                    .map(|(tokens, done)| (tokens.iter().map(ToString::to_string).collect(), *done))
+                    .collect();
+                want.push((vec!["DONE".to_string()], Some(0)));
+                if observed != want {
+                    failures.push(format!(
+                        "{case} with {kind}\n  expected {want:?}\n  observed {observed:?}"
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// A response that comes due just before the mock reads its session's FIN

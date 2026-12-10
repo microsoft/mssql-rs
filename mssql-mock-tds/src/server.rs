@@ -41,8 +41,9 @@ enum DelayOutcome {
     /// `delay` elapsed (or there was none); the caller should build and send
     /// its own response as usual.
     Elapsed,
-    /// A client `Attention` interrupted the wait; send this acknowledgement
-    /// instead of the caller's own response.
+    /// A client `Attention` interrupted the wait; send this acknowledgment,
+    /// led by the reset acknowledgment the request still owed, instead of the
+    /// caller's own response.
     Attention(BytesMut),
     /// The connection closed while the response was delayed. The caller must
     /// send nothing for this packet and return control to the outer read
@@ -381,13 +382,17 @@ impl ConnectionProcessor {
     /// arriving mid-delay, is answered immediately instead of sitting unread
     /// until the delay elapses (MS-TDS 3.3.5.9). A request that arrives
     /// meanwhile stays buffered, so it is answered after this response, as
-    /// that section also asks.
+    /// that section also asks. With `owes_reset_ack`, the acknowledgment of
+    /// an `Attention` leads with the request's reset acknowledgment, as SQL
+    /// Server sends it however soon the `Attention` follows
+    /// (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.1.7 / 3.2.5.9).
     ///
     /// See [`DelayOutcome`] for what each caller must do with the result.
     async fn wait_out_delay_or_attention<S>(
         &mut self,
         socket: &mut S,
         delay: Option<Duration>,
+        owes_reset_ack: bool,
     ) -> Result<DelayOutcome, ProtocolError>
     where
         S: AsyncRead + Unpin + Send,
@@ -402,6 +407,11 @@ impl ConnectionProcessor {
             if let Some(ack) = self.try_take_attention()? {
                 debug!("Attention arrived during delay; abandoning the delayed response");
                 self.delay_attention_ack().await;
+                let ack = if owes_reset_ack {
+                    prepend_reset_connection_ack(ack)
+                } else {
+                    ack
+                };
                 return Ok(DelayOutcome::Attention(ack));
             }
             tokio::select! {
@@ -530,7 +540,10 @@ impl ConnectionProcessor {
                     .await
                     .get(LOGIN_DELAY_KEY)
                     .and_then(|r| r.delay);
-                match self.wait_out_delay_or_attention(socket, delay).await? {
+                match self
+                    .wait_out_delay_or_attention(socket, delay, false)
+                    .await?
+                {
                     DelayOutcome::Attention(ack) => return Ok(Some(ack)),
                     DelayOutcome::Closed => return Ok(None),
                     DelayOutcome::Elapsed => {}
@@ -731,7 +744,10 @@ impl ConnectionProcessor {
                             };
                             if let Some((delay, packet)) = answer {
                                 info!("Found registered response for query");
-                                match self.wait_out_delay_or_attention(socket, delay).await? {
+                                match self
+                                    .wait_out_delay_or_attention(socket, delay, wants_reset_ack)
+                                    .await?
+                                {
                                     DelayOutcome::Attention(ack) => return Ok(Some(ack)),
                                     DelayOutcome::Closed => return Ok(None),
                                     DelayOutcome::Elapsed => {}
@@ -793,7 +809,7 @@ impl ConnectionProcessor {
                     // `RPC_DELAY_KEY`, so a test can prove SQL_ATTR_QUERY_TIMEOUT
                     // bounds the RPC itself.
                     match self
-                        .wait_out_delay_or_attention(socket, answer.delay)
+                        .wait_out_delay_or_attention(socket, answer.delay, wants_reset_ack)
                         .await?
                     {
                         DelayOutcome::Attention(ack) => return Ok(Some(ack)),
@@ -833,7 +849,7 @@ impl ConnectionProcessor {
                     None,
                 );
                 match self
-                    .wait_out_delay_or_attention(socket, answer.delay)
+                    .wait_out_delay_or_attention(socket, answer.delay, wants_reset_ack)
                     .await?
                 {
                     DelayOutcome::Attention(ack) => return Ok(Some(ack)),
@@ -856,8 +872,9 @@ impl ConnectionProcessor {
                     socket.write_all(&packets).await?;
                     socket.flush().await?;
                     first_id = next_id;
+                    // The first part carried the reset acknowledgment.
                     match self
-                        .wait_out_delay_or_attention(socket, Some(delay))
+                        .wait_out_delay_or_attention(socket, Some(delay), false)
                         .await?
                     {
                         DelayOutcome::Attention(ack) => return Ok(Some(ack)),
@@ -2434,5 +2451,192 @@ mod tests {
                 assert_eq!(token_names(&payload), tokens, "{kind} with {reset}");
             }
         }
+    }
+
+    /// An ATTENTION that cancels a reset-carrying request before its response
+    /// goes out still gets the reset acknowledgment, ahead of the DONE_ATTN, as
+    /// SQL Server sends it (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.1.7 /
+    /// 3.2.5.9). An acknowledgment already sent is not repeated, and the next
+    /// request gets none.
+    #[tokio::test]
+    async fn a_cancelled_request_still_acknowledges_its_reset() {
+        use crate::protocol::TM_BEGIN_XACT;
+        use crate::protocol::test_oracle::{message_payload, token_names};
+        use crate::query_response::{
+            QueryResponse, RPC_DELAY_KEY, TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY,
+        };
+        use tokio::io::AsyncReadExt;
+
+        // DONE's Status DONE_ATTN (MS-TDS 2.2.7.6).
+        const ATTN: u16 = 0x0020;
+        let held =
+            || QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(30));
+        let delayed_batch = || {
+            (
+                "UPDATE T SET A = 1",
+                QueryResponse::select_one().with_delay(Duration::from_secs(30)),
+            )
+        };
+        // RPC by ProcID 10 (sp_executesql) without parameters (MS-TDS 2.2.6.6).
+        let rpc = [&autocommit_all_headers()[..], &[0xFF, 0xFF, 10, 0, 0, 0]].concat();
+        let begin = [
+            &autocommit_all_headers()[..],
+            &TM_BEGIN_XACT.to_le_bytes(),
+            &[0, 0],
+        ]
+        .concat();
+        let acked_attention = vec![(vec!["ENVCHANGE 18", "DONE"], Some(ATTN))];
+        let attention = vec![(vec!["DONE"], Some(ATTN))];
+        // The case, the registry entries, whether the acknowledgment is omitted,
+        // the request and whether it carries a reset bit, and each part of what
+        // the client reads up to the DONE_ATTN: its tokens and its DONE's Status.
+        type Row = (
+            &'static str,
+            Vec<(&'static str, QueryResponse)>,
+            bool,
+            PacketType,
+            Vec<u8>,
+            bool,
+            Vec<(Vec<&'static str>, Option<u16>)>,
+        );
+        let cases: Vec<Row> = vec![
+            (
+                "batch, cancelled",
+                vec![delayed_batch()],
+                false,
+                PacketType::SqlBatch,
+                batch_body("UPDATE T SET A = 1"),
+                true,
+                acked_attention.clone(),
+            ),
+            (
+                "RPC, cancelled",
+                vec![(RPC_DELAY_KEY, held())],
+                false,
+                PacketType::RpcRequest,
+                rpc,
+                true,
+                acked_attention.clone(),
+            ),
+            (
+                "BEGIN, cancelled",
+                vec![(TM_BEGIN_DELAY_KEY, held())],
+                false,
+                PacketType::TransactionManager,
+                begin.clone(),
+                true,
+                acked_attention,
+            ),
+            (
+                "BEGIN, cancelled after its first part",
+                vec![(TM_BEGIN_COMPLETION_DELAY_KEY, held())],
+                false,
+                PacketType::TransactionManager,
+                begin,
+                true,
+                vec![
+                    (vec!["ENVCHANGE 18", "ENVCHANGE 8"], None),
+                    (vec!["DONE"], Some(ATTN)),
+                ],
+            ),
+            (
+                "batch without a reset bit, cancelled",
+                vec![delayed_batch()],
+                false,
+                PacketType::SqlBatch,
+                batch_body("UPDATE T SET A = 1"),
+                false,
+                attention.clone(),
+            ),
+            (
+                "batch, cancelled, acknowledgment omitted",
+                vec![delayed_batch()],
+                true,
+                PacketType::SqlBatch,
+                batch_body("UPDATE T SET A = 1"),
+                true,
+                attention,
+            ),
+        ];
+        let done_status = |payload: &[u8]| {
+            let done = &payload[payload.len().saturating_sub(13)..];
+            (done.len() == 13 && done[0] == 0xFD).then(|| u16::from_le_bytes([done[1], done[2]]))
+        };
+        let mut failures = Vec::new();
+        for (case, keys, omit_ack, packet_type, body, reset, expected) in cases {
+            for (kind, bit) in [("RESETCONNECTION", 0x08), ("RESETCONNECTIONSKIPTRAN", 0x10)] {
+                let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+                for (key, response) in keys.clone() {
+                    registry.lock().await.register(key, response);
+                }
+                let config = SmpMockConfig {
+                    omit_reset_connection_ack: omit_ack,
+                    ..SmpMockConfig::default()
+                };
+                let mut processor = ConnectionProcessor::new_with_config(
+                    0,
+                    "127.0.0.1:1".parse().unwrap(),
+                    registry,
+                    None,
+                    None,
+                    config,
+                    false,
+                );
+                processor.is_authenticated = true;
+                let status = 0x01 | if reset { bit } else { 0 };
+                processor
+                    .buffer_mut()
+                    .extend_from_slice(&packet(packet_type, status, &body));
+                processor
+                    .buffer_mut()
+                    .extend_from_slice(&packet(PacketType::Attention, 0x01, &[]));
+                let (mut client, mut socket) = tokio::io::duplex(64 * 1024);
+                let answer = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    processor.process_packet(&mut socket),
+                )
+                .await
+                .expect("the ATTENTION ends the delay")
+                .unwrap()
+                .unwrap();
+                drop(socket);
+                // A first part goes out as one packet without EOM.
+                let mut written = Vec::new();
+                client.read_to_end(&mut written).await.unwrap();
+                let mut parts = Vec::new();
+                if !written.is_empty() {
+                    parts.push(written[PACKET_HEADER_SIZE..].to_vec());
+                }
+                parts.push(message_payload(&answer));
+
+                processor.buffer_mut().extend_from_slice(&packet(
+                    PacketType::SqlBatch,
+                    0x01,
+                    &batch_body("UPDATE T SET A = 2"),
+                ));
+                let next = processor
+                    .process_packet(&mut tokio::io::empty())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                parts.push(message_payload(&next));
+
+                let observed: Vec<_> = parts
+                    .iter()
+                    .map(|part| (token_names(part), done_status(part)))
+                    .collect();
+                let mut want: Vec<_> = expected
+                    .iter()
+                    .map(|(tokens, done)| (tokens.iter().map(ToString::to_string).collect(), *done))
+                    .collect();
+                want.push((vec!["DONE".to_string()], Some(0)));
+                if observed != want {
+                    failures.push(format!(
+                        "{case} with {kind}\n  expected {want:?}\n  observed {observed:?}"
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

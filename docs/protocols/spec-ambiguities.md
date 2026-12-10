@@ -26,9 +26,52 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
+| `MS-TDS` | `2.2.1.7` / `3.2.5.9` | The reset acknowledgment of a cancelled carrier | SQL Server sends ENVCHANGE 18 ahead of DONE_ATTN, and may finish a request an ATTENTION follows at once before acknowledging it; `mssql-mock-tds` cancels at once and sends the acknowledgment a cancelled request still owes ahead of its DONE_ATTN |
 | `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` | `mssql-mock-tds` checks the Transaction Descriptor header's presence and size, not its values: `Microsoft.Data.SqlClient` sends its open-result count, so a second concurrent autocommit reader carries `2` |
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection and records the violation; SQL Server's error is unverified |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
+
+## MS-TDS 2.2.1.7 / 3.2.5.9 — The reset acknowledgment of a cancelled carrier
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.3.1.2` has the server reset the connection
+before it processes a request whose first packet carries RESETCONNECTION or
+RESETCONNECTIONSKIPTRAN, and `2.2.7.9` acknowledges the reset with ENVCHANGE type 18. An ATTENTION
+cancels a request already sent (`2.2.1.7`): the server answers with an attention acknowledgment, a
+DONE with DONE_ATTN (`3.3.5.9`), and the client discards the response's data up to it (`3.2.5.9`).
+No section says whether a request cancelled before its response starts still sends the reset
+acknowledgment, or where.
+
+**What really happens.** SQL Server resets the session and sends ENVCHANGE type 18 ahead of the
+DONE_ATTN however soon the ATTENTION follows the request, from 0 ms after the send to 500 ms into a
+WAITFOR. A temporary table created before the reset is gone afterwards, and the connection stays
+usable. A response that has started already led with the acknowledgment, and the DONE_ATTN does
+not repeat it. An ATTENTION sent 0 ms after the request does not always cancel it: in 3 of 100
+such cancels of a 3-second WAITFOR, with or without a reset bit, the server ran the WAITFOR to its
+end and only then acknowledged the ATTENTION, still after the reset acknowledgment where one was
+owed. Against a 5-second WAITFOR or a long result set, 9 of 172 such cancels outlasted the
+client's 5-second attention timeout, which retired the connection.
+
+**Resolution (what we do).** `mssql-mock-tds` sends the acknowledgment a cancelled request still
+owes ahead of the DONE_ATTN, in both engines: for a batch, RPC or BEGIN cancelled before its
+response starts, including a delayed attention acknowledgment. A BEGIN whose first part went out,
+or a request answered before its ATTENTION, owes none. A request withdrawn by EOM | IGNORE is
+ignored, its reset included (`2.2.1.7`), and owes none either. The mock cancels a delayed response
+at once; it does not model the server finishing a request before acknowledging an early ATTENTION.
+A live test that cancels a running request waits until the server runs it.
+
+**Authoritative source.** LocalDB 17.0.4025.3 (SQL Server 2025) with `mssql-tds`. Under MARS, with
+RESETCONNECTION, cancelled 0–50 ms after the send or 500 ms into a WAITFOR: the client parsed the
+ENVCHANGE before the attention acknowledgment. Without MARS, with both reset bits: all 96 cancels
+from 1 to 500 ms after the send, during a WAITFOR or a result set, settled the reset through the
+cancel's drain, which ends at DONE_ATTN, and kept the connection. Of 272 cancels sent 0 ms after
+the request, 212 of them carrying a reset, 260 were acknowledged at once, and the other 12 are the
+deferrals above.
+
+**Pinned by.** `mssql-mock-tds/src/smp.rs` (`abort_in_flight`, `dispatch_response`) +
+`a_cancelled_request_still_acknowledges_its_reset`; `mssql-mock-tds/src/server.rs`
+(`wait_out_delay_or_attention`) + `a_cancelled_request_still_acknowledges_its_reset`;
+`mssql-tds/tests/test_reset_connection.rs` + `cancelled_request_still_acknowledges_its_reset`,
+against live SQL Server.
 
 ## MS-TDS 2.2.5.3.2 — MARS `ALL_HEADERS` `OutstandingRequestCount`
 

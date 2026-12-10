@@ -455,6 +455,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   request now cancels the request's delayed response at once. Before, it was
   answered only after the whole delay.
 
+- `mssql-mock-tds`: an ATTENTION that cancels a request carrying
+  RESETCONNECTION or RESETCONNECTIONSKIPTRAN before its response starts is now
+  answered with the reset acknowledgment, ENVCHANGE type 18, ahead of its
+  DONE_ATTN, as SQL Server answers it. Before, the mock dropped the
+  acknowledgment with the response.
+
 - `mssql-mock-tds`: a TDS packet whose header gives a Length longer than the
   4,096 bytes the mock negotiates now closes the connection, as one shorter
   than the header does. Before, the mock answered such a packet, or waited for

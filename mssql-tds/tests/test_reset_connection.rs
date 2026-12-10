@@ -264,4 +264,68 @@ mod reset_connection {
             "the reset must invalidate the prepared handle so the re-execute re-prepares"
         );
     }
+
+    /// An ATTENTION that cancels the request carrying the reset while it runs,
+    /// before its response starts, still gets the reset acknowledgment ahead of
+    /// its DONE_ATTN, so the cancel's drain, which ends at DONE_ATTN, settles the
+    /// reset (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.1.7 / 3.2.5.9). The
+    /// cancel waits until the server runs the request: an ATTENTION that arrives
+    /// before then is acknowledged only once the request ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_request_still_acknowledges_its_reset() {
+        use mssql_tds::connection::tds_client::ExecuteOptions;
+        use mssql_tds::core::CancelHandle;
+        use mssql_tds::error::Error;
+        use std::time::Duration;
+
+        let mut monitor = begin_connection(&build_tcp_datasource()).await;
+        for preserve_transaction in [false, true] {
+            let mut conn = begin_connection(&build_tcp_datasource()).await;
+            let spid = select_int(&mut conn, "SELECT CAST(@@SPID AS int)").await;
+            exec_drain(&mut conn, "CREATE TABLE #reset_probe(col int)").await;
+            let running = format!(
+                "SELECT COUNT(*) FROM sys.dm_exec_requests \
+                 WHERE session_id = {spid} AND wait_type = 'WAITFOR'"
+            );
+
+            conn.prepare_reset_connection(preserve_transaction);
+            let cancel = CancelHandle::new();
+            let options = ExecuteOptions {
+                cancel: Some(&cancel),
+                ..Default::default()
+            };
+            let (cancelled, ()) = tokio::join!(
+                conn.execute("WAITFOR DELAY '00:00:30'".to_string(), options),
+                async {
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while select_int(&mut monitor, &running).await == 0 {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("the server must start the WAITFOR");
+                    cancel.cancel();
+                }
+            );
+
+            assert!(
+                matches!(cancelled, Err(Error::OperationCancelledError(_))),
+                "{cancelled:?}"
+            );
+            assert!(
+                !conn.reset_pending() && !conn.is_connection_dead(),
+                "the acknowledgment must come before DONE_ATTN and keep the connection \
+                 (preserve_transaction: {preserve_transaction})"
+            );
+            assert_eq!(
+                select_int(
+                    &mut conn,
+                    "SELECT ISNULL(OBJECT_ID('tempdb..#reset_probe'), 0)"
+                )
+                .await,
+                0,
+                "the reset must drop the temp table (preserve_transaction: {preserve_transaction})"
+            );
+        }
+    }
 }
