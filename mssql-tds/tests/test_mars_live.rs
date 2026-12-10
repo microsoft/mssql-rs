@@ -4,7 +4,10 @@
 //! Live SQL Server MARS (`[MC-SMP]`) integration tests (Slices 3–5).
 //!
 //! Uses the shared SQL-auth TCP fixture on every platform. An explicit
-//! `MARS_LIVE_DATASOURCE` selects an integrated-auth endpoint instead.
+//! `MARS_LIVE_DATASOURCE` selects an integrated-auth endpoint instead. Tests
+//! record what the environment decided (`EMPIRICAL ...` on stderr), which
+//! nextest keeps for a passing test only with `--success-output immediate` or
+//! `--no-capture`.
 
 #[cfg(test)]
 mod common;
@@ -190,6 +193,9 @@ mod mars_live_tests {
         r2.close_query().await?;
         // A session whose window grew is closed rather than cached.
         let cached = client.mars_cached_session_count();
+        eprintln!(
+            "EMPIRICAL window growth: interleaved selects grew {grew} steps, {cached} sessions cached"
+        );
         if grew == 0 {
             assert_eq!(cached, 2);
         } else {
@@ -1314,10 +1320,18 @@ mod mars_live_tests {
     const FAST_READ_BYTES_PER_SEC: f64 = 48.0 * 1024.0 * 1024.0;
 
     /// Whether one session read `rows` rows fast enough for its window growth to
-    /// be deterministic. Readers that share the connection's time each count only
-    /// their own rows, as growth is judged per session.
-    fn read_was_fast(rows: usize, elapsed: std::time::Duration) -> bool {
-        (rows * 8000) as f64 / elapsed.as_secs_f64() >= FAST_READ_BYTES_PER_SEC
+    /// be deterministic. The host decides, so the read rate and the decision are
+    /// recorded (`EMPIRICAL window growth`). Readers that share the connection's
+    /// time each count only their own rows, as growth is judged per session.
+    fn read_was_fast(rows: usize, elapsed: std::time::Duration, context: &str) -> bool {
+        let rate = (rows * 8000) as f64 / elapsed.as_secs_f64();
+        let fast = rate >= FAST_READ_BYTES_PER_SEC;
+        let oracle = if fast { "exact" } else { "an upper bound" };
+        eprintln!(
+            "EMPIRICAL window growth: {context} read {:.1} MiB/s, growth asserted as {oracle}",
+            rate / (1024.0 * 1024.0)
+        );
+        fast
     }
 
     /// Whether the server earns a growing receive window: SQL Server 2017 or
@@ -1328,8 +1342,9 @@ mod mars_live_tests {
     }
 
     /// Asserts `growths` is `expected` after a fast read and at most `expected`
-    /// after a slow one.
+    /// after a slow one, recording the steps taken.
     fn assert_growths(growths: u64, expected: u64, fast: bool, context: &str) {
+        eprintln!("EMPIRICAL window growth: {context} grew {growths} of {expected} steps");
         if fast {
             assert_eq!(growths, expected, "{context}");
         } else {
@@ -1352,18 +1367,14 @@ mod mars_live_tests {
 
             let mut req = client.create_request()?;
             for round in 0..2 {
+                let context = format!("{encryption:?} request {round}");
                 let before = growths(&client);
                 req.execute(LARGE_READ.to_string(), ()).await?;
                 let started = std::time::Instant::now();
                 assert_eq!(read_large(&mut req).await?, LARGE_ROWS);
-                let fast = read_was_fast(LARGE_ROWS, started.elapsed());
+                let fast = read_was_fast(LARGE_ROWS, started.elapsed(), &context);
                 req.close_query().await?;
-                assert_growths(
-                    growths(&client) - before,
-                    expected,
-                    fast,
-                    &format!("{encryption:?} request {round}"),
-                );
+                assert_growths(growths(&client) - before, expected, fast, &context);
             }
 
             let handle = client.mars_handle().expect("MARS");
@@ -1377,11 +1388,12 @@ mod mars_live_tests {
                 reading += started.elapsed();
                 lease.close_query().await?;
             }
+            let context = format!("{encryption:?} lease");
             assert_growths(
                 growths(&client) - before,
                 expected,
-                read_was_fast(2 * LARGE_ROWS, reading),
-                &format!("{encryption:?} lease"),
+                read_was_fast(2 * LARGE_ROWS, reading, &context),
+                &context,
             );
             lease.release();
 
@@ -1416,13 +1428,16 @@ mod mars_live_tests {
         // least two growth steps, and until a session closes and returns its
         // growth, the pool caps them at three together where pools of their own
         // would allow four.
-        let fast = read_was_fast(LARGE_ROWS, started.elapsed());
+        let fast = read_was_fast(LARGE_ROWS, started.elapsed(), "interleaved r1");
         let grew = client.mars_window_growths().expect("MARS") - before;
         let expected = match (earns_window_growth(&client), fast) {
             (false, _) => 0..=0,
             (true, true) => 2..=3,
             (true, false) => 0..=3,
         };
+        eprintln!(
+            "EMPIRICAL window growth: interleaved r1 and r2 grew {grew} steps, expected {expected:?}"
+        );
         assert!(expected.contains(&grew), "fast {fast}: {grew} growth steps");
         r1.close_query().await?;
         r2.close_query().await?;
