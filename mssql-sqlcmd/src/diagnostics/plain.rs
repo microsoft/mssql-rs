@@ -252,9 +252,8 @@ pub(super) fn symbolic_status(text: &str) -> Option<String> {
 struct AppleStatus {
     code: i32,
     name: &'static str,
-    /// The `tlsFailure` category the status belongs to.
-    category: &'static str,
-    /// The reason the reports give for it.
+    /// The reason the reports give for it; its category is
+    /// [`TlsReason::category`].
     reason: TlsReason,
     /// The message, lower case.
     message: &'static str,
@@ -264,88 +263,80 @@ const APPLE_TLS_STATUSES: [AppleStatus; 12] = [
     AppleStatus {
         code: -9807,
         name: "errSSLXCertChainInvalid",
-        category: "trustChain",
         reason: TlsReason::UntrustedChain,
         message: "invalid certificate chain",
     },
     AppleStatus {
         code: -9812,
         name: "errSSLUnknownRootCert",
-        category: "trustChain",
         reason: TlsReason::UntrustedChain,
         message: "valid cert chain, untrusted root",
     },
     AppleStatus {
         code: -9813,
         name: "errSSLNoRootCert",
-        category: "trustChain",
         reason: TlsReason::UntrustedChain,
         message: "cert chain not verified by root",
     },
     AppleStatus {
         code: -67843,
         name: "errSecNotTrusted",
-        category: "trustChain",
         reason: TlsReason::UntrustedChain,
         message: "the certificate was not trusted",
     },
     AppleStatus {
         code: -67826,
         name: "errSecInvalidCertAuthority",
-        category: "trustChain",
         reason: TlsReason::UntrustedChain,
         message: "the certificate authority was not valid",
     },
-    // The client's trust policy turns down a certificate valid for longer
-    // than it allows (398 days on macOS); the chain itself is not judged.
-    // The JSON category stays `trustChain`: the certificate is not
-    // acceptable to the client's trust evaluation.
+    // macOS turns down a TLS server certificate issued after 2019-07-01 that
+    // is valid for more than 825 days (398 days for one from a root that ships
+    // with macOS). Security.framework reports one status, so this one says
+    // nothing about whether the chain is trusted.
+    // Sources: https://support.apple.com/en-us/103769 (825 days) and
+    // https://support.apple.com/en-us/102028 (398 days). The JSON category
+    // stays `trustChain`: the certificate is not acceptable to the client's
+    // trust evaluation.
     AppleStatus {
         code: -67901,
         name: "errSecCertificateValidityPeriodTooLong",
-        category: "trustChain",
         reason: TlsReason::ValidityTooLong,
         message: "the validity period in the certificate exceeds the maximum allowed",
     },
     AppleStatus {
         code: -9814,
         name: "errSSLCertExpired",
-        category: "expired",
         reason: TlsReason::OutsideValidity,
         message: "chain had an expired cert",
     },
     AppleStatus {
         code: -67818,
         name: "errSecCertificateExpired",
-        category: "expired",
         reason: TlsReason::OutsideValidity,
         message: "an expired certificate was detected",
     },
     AppleStatus {
         code: -9815,
         name: "errSSLCertNotYetValid",
-        category: "expired",
         reason: TlsReason::OutsideValidity,
         message: "chain had a cert not yet valid",
     },
     AppleStatus {
         code: -67819,
         name: "errSecCertificateNotValidYet",
-        category: "expired",
         reason: TlsReason::OutsideValidity,
         message: "the certificate is not yet valid",
     },
     AppleStatus {
         code: -9843,
         name: "errSSLHostNameMismatch",
-        category: "hostnameMismatch",
         reason: TlsReason::NameMismatch,
         message: "peer host name mismatch",
     },
     AppleStatus {
         code: -67602,
         name: "errSecHostNameMismatch",
-        category: "hostnameMismatch",
         reason: TlsReason::NameMismatch,
         message: "a host name mismatch has occurred",
     },
@@ -371,7 +362,7 @@ fn apple_status(text: &str) -> Option<&'static AppleStatus> {
 
 /// The `tlsFailure` category a macOS TLS status in the text belongs to.
 pub(super) fn apple_status_category(text: &str) -> Option<&'static str> {
-    apple_status(text).map(|status| status.category)
+    apple_status(text).and_then(|status| status.reason.category())
 }
 
 /// Why a TLS handshake failed, in the words the report uses.
@@ -429,6 +420,27 @@ impl TlsReason {
             Error::CertificateNotFound { .. } => Some(Self::CertificateFileNotFound),
             Error::InvalidCertificateFormat { .. } => Some(Self::CertificateFileInvalid),
             _ => None,
+        }
+    }
+
+    /// The `tlsFailure` category token a reason is reported under, the inverse
+    /// of the match in [`TlsReason::of_text`] (and, for the typed reasons, of
+    /// `tls_category`'s): a certificate valid for too long is, like a pinned
+    /// certificate that differs or none presented, not acceptable to the
+    /// client's trust evaluation, so `trustChain`. The certificate file
+    /// errors have none.
+    pub(super) fn category(self) -> Option<&'static str> {
+        match self {
+            Self::CertificateExpired | Self::OutsideValidity => Some("expired"),
+            Self::UntrustedChain
+            | Self::ValidityTooLong
+            | Self::PinnedCertificateDiffers
+            | Self::NoCertificate => Some("trustChain"),
+            Self::NameMismatch => Some("hostnameMismatch"),
+            Self::Protocol => Some("protocol"),
+            Self::Cipher => Some("cipher"),
+            Self::ConnectionEnded => Some("reset"),
+            Self::CertificateFileNotFound | Self::CertificateFileInvalid => None,
         }
     }
 
@@ -508,9 +520,9 @@ impl TlsReason {
 }
 
 /// The short phrase for the Connection attempt row's TLS failure, from the
-/// category token the JSON keeps (`tlsFailure`), unless the typed error says
-/// more: `row_reason` (see [`tls_row_reason`]) names a failure the category
-/// folds into `trustChain`.
+/// category token the JSON keeps (`tlsFailure`), unless the reason says more:
+/// `row_reason` (see [`tls_row_reason`]) names a failure the category folds
+/// into `trustChain`.
 pub(super) fn tls_row_phrase(category: &str, row_reason: Option<&str>) -> Option<LocalizedText> {
     let (id, english) = match (row_reason, category) {
         (Some(PINNED_CERTIFICATE_DIFFERS), _) => (
@@ -551,15 +563,16 @@ pub(super) fn tls_row_phrase(category: &str, row_reason: Option<&str>) -> Option
     Some(LocalizedText::new(id, english, vec![]))
 }
 
-/// The row-only value for a typed TLS failure that the JSON's `tlsFailure`
-/// category (`trustChain`) does not tell apart from an untrusted chain.
+/// The row-only value for a TLS failure that the JSON's `tlsFailure` category
+/// (`trustChain`) does not tell apart from an untrusted chain.
 const PINNED_CERTIFICATE_DIFFERS: &str = "pinnedCertificateDiffers";
 const NO_CERTIFICATE: &str = "noCertificate";
 const VALIDITY_TOO_LONG: &str = "certificateValidityTooLong";
 
 /// The reason for the row's phrase, kept in a check field the JSON leaves
-/// out, when `error` is one the category `trustChain` also covers: a typed
-/// error, or the macOS status for a certificate valid for too long.
+/// out, when `error` is one the category `trustChain` also covers: a pinned
+/// certificate that differs or none presented (typed errors), or the macOS
+/// status for a certificate valid for too long (read from the library's text).
 pub(super) fn tls_row_reason(error: &Error) -> Option<&'static str> {
     match error {
         Error::CertificateMismatch => Some(PINNED_CERTIFICATE_DIFFERS),
@@ -776,13 +789,14 @@ pub(super) fn phase_words(stage: Stage, text: &str) -> LocalizedText {
 
 /// Text from the client library or the platform that must not reach a
 /// report.
-const INTERNALS: [&str; 17] = [
+const INTERNALS: [&str; 18] = [
     "InitializeSecurityContext",
     "AcquireCredentials",
     "QueryContextAttributes",
     "gss_",
     "status=0x",
     "error code: 0x",
+    "error code -",
     "LocalDBStartInstance",
     "LocalDBGetInstanceInfo",
     "LocalDBCreateInstance",
@@ -1028,6 +1042,55 @@ mod tests {
         }
     }
 
+    /// A reason's category is the inverse of reading a reason from a text:
+    /// the category a text names gives a reason of that category, and every
+    /// macOS status's reason has the category its text is read under.
+    #[test]
+    fn a_reasons_category_is_the_inverse_of_reading_it_from_text() {
+        for (text, category) in [
+            ("certificate has expired", "expired"),
+            ("SEC_E_UNTRUSTED_ROOT", "trustChain"),
+            ("SEC_E_WRONG_PRINCIPAL", "hostnameMismatch"),
+            ("unsupported protocol", "protocol"),
+            ("SEC_E_ALGORITHM_MISMATCH", "cipher"),
+            ("peer closed connection", "reset"),
+        ] {
+            let reason = TlsReason::of_text(text).unwrap();
+            assert_eq!(reason.category(), Some(category), "{text}");
+            assert_eq!(super::super::tls_category_of_text(text), Some(category));
+        }
+        for status in &APPLE_TLS_STATUSES {
+            assert_eq!(
+                apple_status_category(status.message),
+                status.reason.category(),
+                "{}",
+                status.name
+            );
+            assert_eq!(TlsReason::of_text(status.message), Some(status.reason));
+            assert!(status.reason.category().is_some(), "{}", status.name);
+        }
+        // The typed reasons are reported under the categories `tls_category`
+        // gives their errors; the certificate file errors have none.
+        for (error, reason) in [
+            (Error::CertificateExpired, TlsReason::CertificateExpired),
+            (
+                Error::CertificateMismatch,
+                TlsReason::PinnedCertificateDiffers,
+            ),
+            (Error::NoServerCertificate, TlsReason::NoCertificate),
+        ] {
+            assert_eq!(
+                super::super::tls_category(&error),
+                reason.category(),
+                "{error}"
+            );
+        }
+        assert_eq!(TlsReason::CertificateFileNotFound.category(), None);
+        assert_eq!(TlsReason::CertificateFileInvalid.category(), None);
+        // A certificate valid for too long is reported under `trustChain`.
+        assert_eq!(TlsReason::ValidityTooLong.category(), Some("trustChain"));
+    }
+
     #[test]
     fn wrappers_are_stripped_from_the_operating_systems_words() {
         for (raw, expected) in [
@@ -1127,7 +1190,10 @@ mod tests {
             assert!(seen.insert(status.code), "{}", status.name);
             assert_eq!(status.message, status.message.to_ascii_lowercase());
             assert!(status.name.starts_with("errSS") || status.name.starts_with("errSec"));
-            assert!(["trustChain", "expired", "hostnameMismatch"].contains(&status.category));
+            assert!(
+                ["trustChain", "expired", "hostnameMismatch"]
+                    .contains(&status.reason.category().unwrap())
+            );
         }
     }
 

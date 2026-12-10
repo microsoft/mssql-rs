@@ -14,7 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   mismatch, or their `error code <N>` form), so the Connection attempt row,
   the finding and the JSON `tlsFailure` name the reason on macOS as on other
   platforms. A certificate valid for longer than macOS's trust policy allows
-  (the mock server's test certificate) reads "the server's certificate is
+  (more than 825 days, or 398 for a certificate from a root that ships with
+  macOS) reads "the server's certificate is
   valid for longer than this computer accepts" and "TLS failure: certificate
   valid for longer than allowed", with the JSON `tlsFailure` `trustChain`.
   The status's symbolic name (for example `errSSLXCertChainInvalid`)

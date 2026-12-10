@@ -651,14 +651,14 @@ pub(crate) fn date_of(timestamp: &str) -> &str {
     timestamp.get(..10).unwrap_or(timestamp)
 }
 
+/// The check field that carries the reason of a TLS failure for the
+/// text report's row (see [`plain::tls_row_reason`]); the JSON leaves it out.
+const TLS_ROW_REASON: &str = "tlsRowReason";
+
 /// The fields of the diagnostic client's own attempt that are shown on the
 /// check of sqlcmd's driver after the driver failed, in the order shown. A
 /// field `connection_attempt`, `redirect_evidence` or `certificate_evidence`
 /// produces is dropped on that path unless it is named here.
-/// The check field that carries the typed reason of a TLS failure for the
-/// text report's row (see [`plain::tls_row_reason`]); the JSON leaves it out.
-const TLS_ROW_REASON: &str = "tlsRowReason";
-
 const DRIVER_EVIDENCE_FIELDS: [&str; 19] = [
     "failedPhase",
     "tlsFailure",
@@ -19512,6 +19512,8 @@ pub(crate) mod tests {
             tls("InitializeSecurityContextW failed: peer closed connection"),
             tls("InitializeSecurityContextW failed: SEC_E_INTERNAL_ERROR (status=0x80090304)"),
             tls("something odd inside Some(x)"),
+            // macOS: a status the library shows by its number.
+            tls("error code -67901"),
             Error::CertificateExpired,
             Error::CertificateMismatch,
             Error::NoServerCertificate,
@@ -19657,7 +19659,7 @@ pub(crate) mod tests {
         assert!(!json.contains("trustChain"), "{json}");
     }
 
-    /// The Connection attempt row follows the typed reason of a TLS failure:
+    /// The Connection attempt row follows the reason of a TLS failure:
     /// a pinned certificate that differs, or none presented, is not called an
     /// untrusted chain, though the JSON's `tlsFailure` category is the same
     /// `trustChain`; a real untrusted chain keeps its phrase.
@@ -19695,43 +19697,52 @@ pub(crate) mod tests {
             let json = report::json(&report).unwrap();
             assert!(json.contains("\"tlsFailure\": \"trustChain\""), "{json}");
             assert!(!json.contains("tlsRowReason"), "{json}");
+            // The status's number, in either form, reaches no report.
+            for rendered in [&text, &json] {
+                assert!(
+                    !rendered.contains("-67901") && !rendered.contains("error code -"),
+                    "{rendered}"
+                );
+                assert!(plain::leaks(rendered).is_empty(), "{rendered}");
+            }
             (row, text)
         };
-        for (error, phrase) in [
+        let validity_too_long = "The TLS handshake failed: the server's certificate is valid for \
+                                 longer than this computer accepts \
+                                 (errSecCertificateValidityPeriodTooLong).";
+        let tls = |source: &str| Error::TlsHandshakeError {
+            source: source.into(),
+            expected_host: "127.0.0.1".to_string(),
+        };
+        for (error, phrase, finding) in [
             (
                 Error::CertificateMismatch,
                 "TLS failure: certificate differs from the certificate file",
+                None,
             ),
             (
                 Error::NoServerCertificate,
                 "TLS failure: no server certificate presented",
+                None,
             ),
-            // macOS (CI text): the mock certificate's validity period is
-            // longer than Apple's trust policy allows.
+            // macOS (CI text): the certificate's validity period is longer
+            // than Apple's trust policy allows, by message and by number.
             (
-                Error::TlsHandshakeError {
-                    source: "The validity period in the certificate exceeds the maximum allowed."
-                        .into(),
-                    expected_host: "127.0.0.1".to_string(),
-                },
+                tls("The validity period in the certificate exceeds the maximum allowed."),
                 "TLS failure: certificate valid for longer than allowed",
+                Some(validity_too_long),
+            ),
+            (
+                tls("error code -67901"),
+                "TLS failure: certificate valid for longer than allowed",
+                Some(validity_too_long),
             ),
         ] {
             let (row, text) = row_of(error);
             assert!(row.contains(phrase), "{row}");
             assert!(!text.contains("untrusted certificate chain"), "{text}");
-            if phrase.contains("longer than allowed") {
-                assert!(
-                    text.contains(
-                        "The TLS handshake failed: the server's certificate is valid for longer \
-                         than this computer accepts (errSecCertificateValidityPeriodTooLong)."
-                    ),
-                    "{text}"
-                );
-                assert!(
-                    plain::leaks(&text).is_empty() && !text.contains("-67901"),
-                    "{text}"
-                );
+            if let Some(finding) = finding {
+                assert!(text.contains(finding), "{text}");
             }
         }
         let (row, _) = row_of(Error::TlsHandshakeError {
@@ -21198,9 +21209,13 @@ pub(crate) mod tests {
         // The library's text for the failed handshake is in the TLS phase's
         // details, which the debug output of the check shows: a platform
         // whose wording is not classified shows it here.
-        // The mock server's test certificate is turned down for the untrusted
-        // chain, except on macOS, whose trust policy first rejects its validity
-        // period (longer than the 398 days Apple allows).
+        // The mock server's test certificate is self-signed and issued for
+        // 3650 days (`scripts/generate_mock_tds_server_certs.sh`). The other
+        // platforms turn it down as an untrusted chain; macOS reports one
+        // status only, and for this certificate it is the validity period,
+        // which macOS limits to 825 days (398 for a certificate from a root
+        // that ships with macOS). The macOS expectation holds only while the
+        // script issues the certificate for more than 825 days.
         let phrase = if cfg!(target_os = "macos") {
             "; TLS failure: certificate valid for longer than allowed"
         } else {

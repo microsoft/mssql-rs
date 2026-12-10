@@ -219,7 +219,8 @@ attempt row says "TLS failure: untrusted certificate chain" (for a pinned
 certificate that differs from the server's, "TLS failure: certificate differs
 from the certificate file", and for no certificate, "TLS failure: no server
 certificate presented", though their JSON `tlsFailure` is also `trustChain`; and, on macOS,
-for a certificate valid for longer than its trust policy allows, "TLS failure:
+for a certificate valid for longer than its trust policy allows (more than 825
+days, or 398 for one from a root that ships with macOS), "TLS failure:
 certificate valid for longer than allowed" with `trustChain` too and the
 status's name `errSecCertificateValidityPeriodTooLong` as the record's `code`); a
 server certificate file that could not be read reads "the server certificate
