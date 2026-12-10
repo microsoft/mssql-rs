@@ -5052,7 +5052,19 @@ mod tests {
                 let mars = Arc::clone(&mars);
                 move || mars.try_prepare_reset(false)
             });
-            std::thread::sleep(Duration::from_millis(100));
+            // The reset holds the lifecycle lock until it can invalidate the
+            // environment the test holds. Waiting for it to take the lock, rather
+            // than a fixed time, keeps the thread's start out of the window.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while mars.lifecycle.state.try_lock().is_ok() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the reset never began"
+                );
+                std::thread::yield_now();
+            }
+            // Nothing between the lock and the environment waits.
+            std::thread::sleep(Duration::from_millis(50));
             assert_eq!(mars.current_generation(), before, "broken: {broken}");
             drop(env);
             assert_eq!(resetting.join().unwrap().unwrap(), before + 1);

@@ -445,6 +445,104 @@ async fn request_count(
         .count()
 }
 
+/// SQL batch and RPC request messages the mock received, on every connection.
+async fn requests_received(
+    store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+) -> usize {
+    let store = store.lock().await;
+    store
+        .all()
+        .keys()
+        .filter_map(|&id| store.smp_details(id))
+        .flat_map(|smp| &smp.tds_packets)
+        .filter(|p| matches!(p.packet_type, 0x01 | 0x03) && p.status & 0x01 != 0)
+        .count()
+}
+
+/// Waits until the mock has received more SQL batches and RPCs than `before`;
+/// fails after 5 s.
+async fn received_more_than(
+    store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+    before: usize,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while requests_received(store).await <= before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no request reached the server"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A cancel handle that fires once the server has received the next SQL batch or
+/// RPC, so a cancellation of a request the server delays answering lands while
+/// the call waits for the response, however long its admission and send took.
+async fn cancel_once_received(
+    store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+) -> CancelHandle {
+    let before = requests_received(store).await;
+    let trigger = CancelHandle::new();
+    let cancel = trigger.child_handle();
+    let store = std::sync::Arc::clone(store);
+    tokio::spawn(async move {
+        received_more_than(&store, before).await;
+        trigger.cancel();
+    });
+    cancel
+}
+
+/// Runs `call` until the server has received the next SQL batch or RPC, then
+/// drops it, so a call whose response the server delays is dropped while the
+/// server runs its request, however long its admission and send took. `None`
+/// when it was dropped.
+async fn drop_once_received<T>(
+    store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+    call: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let before = requests_received(store).await;
+    tokio::select! {
+        output = call => Some(output),
+        () = received_more_than(store, before) => None,
+    }
+}
+
+/// Runs `call` until the mock's telemetry satisfies `ready`, then drops it;
+/// `None` when it was dropped.
+async fn drop_once<T>(
+    store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+    ready: impl Fn(&mssql_mock_tds::SmpConnectionDetails) -> bool,
+    call: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        output = call => Some(output),
+        _ = wait_for_smp_details(store, ready) => None,
+    }
+}
+
+/// Runs `call` until `active` requests are admitted on `client`'s connection,
+/// then drops it; `None` when it was dropped. Fails after 5 s.
+async fn drop_once_active<T>(
+    client: &TdsClient,
+    active: usize,
+    call: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let admitted = async {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while client.active_mars_request_count() < active {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the call was not admitted"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        output = call => Some(output),
+        () = admitted => None,
+    }
+}
+
 /// Every public way to write to a MARS primary's session, each driven as a
 /// caller would: the `TdsClient`, `CursorClient` and primary `BulkCopy`
 /// methods whose code reaches a transport write (a request, `ATTENTION` or
@@ -1870,12 +1968,9 @@ async fn mock_mars_interrupted_execute_settles_its_session_with_attention() {
         .expect("MARS connect");
 
     let mut request = client.create_request().unwrap();
-    let interrupted = tokio::time::timeout(
-        Duration::from_millis(100),
-        request.execute("SELECT SLOW".to_string(), ()),
-    )
-    .await;
-    assert!(interrupted.is_err(), "the response is delayed");
+    let interrupted =
+        drop_once_received(&store, request.execute("SELECT SLOW".to_string(), ())).await;
+    assert!(interrupted.is_none(), "the response is delayed");
     assert!(matches!(
         request.next_row().await,
         Err(Error::UsageError(_))
@@ -1948,12 +2043,9 @@ async fn mock_mars_primary_command_dropped_before_its_response_settles_its_sessi
                 .await
                 .unwrap();
         }
-        let interrupted = tokio::time::timeout(
-            Duration::from_millis(100),
-            client.execute("SELECT SLOW".to_string(), ()),
-        )
-        .await;
-        assert!(interrupted.is_err(), "the response is delayed");
+        let interrupted =
+            drop_once_received(&store, client.execute("SELECT SLOW".to_string(), ())).await;
+        assert!(interrupted.is_none(), "the response is delayed");
         client.close_query().await.unwrap();
         assert_eq!(client.is_connection_dead(), in_transaction);
         if !in_transaction {
@@ -1970,12 +2062,9 @@ async fn mock_mars_primary_command_dropped_before_its_response_settles_its_sessi
 
             let handle = client.mars_handle().unwrap();
             let mut lease = handle.acquire_session(false, None, None).await.unwrap();
-            let interrupted = tokio::time::timeout(
-                Duration::from_millis(100),
-                lease.execute("SELECT SLOW".to_string(), ()),
-            )
-            .await;
-            assert!(interrupted.is_err(), "the response is delayed");
+            let interrupted =
+                drop_once_received(&store, lease.execute("SELECT SLOW".to_string(), ())).await;
+            assert!(interrupted.is_none(), "the response is delayed");
             lease.release();
             client.wait_for_mars_idle(Some(5), None).await.unwrap();
             assert_eq!(client.mars_unparsed_settlements().unwrap().attentions, 2);
@@ -2296,27 +2385,22 @@ async fn mock_mars_request_dropped_awaiting_its_attention_retires_the_connection
         .await
         .expect("MARS connect");
     let mut request = client.create_request().unwrap();
-    let cancel = CancelHandle::new();
-    let interrupted = tokio::time::timeout(Duration::from_millis(400), async {
-        let cancel_soon = async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            cancel.cancel();
-        };
-        let execute = request.execute(
+    let cancel = cancel_once_received(&store).await;
+    // Dropped once its ATTENTION reached the server, which acknowledges it 2 s later.
+    let interrupted = drop_once(
+        &store,
+        |smp| smp.tds_packets.iter().any(|p| p.packet_type == 0x06),
+        request.execute(
             "SELECT SLOW".to_string(),
             ExecuteOptions {
                 cancel: Some(&cancel),
                 ..Default::default()
             },
-        );
-        tokio::join!(execute, cancel_soon).0
-    })
+        ),
+    )
     .await;
-    assert!(interrupted.is_err(), "the acknowledgement is delayed");
-    let smp = wait_for_smp_details(&store, |smp| {
-        smp.tds_packets.iter().any(|p| p.packet_type == 0x06)
-    })
-    .await;
+    assert!(interrupted.is_none(), "the acknowledgement is delayed");
+    let smp = first_smp_details(&store).await;
     assert!(smp.fin_sids.is_empty(), "{smp:?}");
     drop(request);
     assert!(client.is_connection_dead());
@@ -3024,6 +3108,18 @@ impl ErrorExit {
             Self::FailureBeforeTheSend | Self::DroppedBeforeTheSend
         )
     }
+
+    /// Whether the exit cancels a request the server received, which takes an
+    /// `ATTENTION` (`MS-TDS 2.2.1.7`). A cancellation, timeout or drop that comes
+    /// before the send fails the call the same way without one, and so does an
+    /// exit before the send that comes after it with one: either is another exit
+    /// than the row names.
+    fn cancels_a_sent_request(self) -> bool {
+        matches!(
+            self,
+            Self::ResponseTimeout | Self::Cancelled | Self::DroppedAwaitingTheResponse
+        )
+    }
 }
 
 /// Each way an entry point of the sweep fails once admitted that the mock can
@@ -3150,6 +3246,7 @@ impl SendEntryPoint {
         self,
         exit: ErrorExit,
         client: &mut TdsClient,
+        store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
     ) -> mssql_tds::core::TdsResult<()> {
         use mssql_tds::connection::bulk_copy::BulkCopy;
         use mssql_tds::connection::cursor_ops::CursorClient;
@@ -3184,15 +3281,12 @@ impl SendEntryPoint {
             cancel: Some(&cancel),
             ..Default::default()
         };
-        // Fires 300 ms into the call, while it waits for a "SLOW" response.
-        let trigger = CancelHandle::new();
-        let cancel_soon = trigger.child_handle();
-        if exit == ErrorExit::Cancelled {
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                trigger.cancel();
-            });
-        }
+        // Fires while the call waits for its "SLOW" response.
+        let cancel_soon = if exit == ErrorExit::Cancelled {
+            cancel_once_received(store).await
+        } else {
+            CancelHandle::new()
+        };
         let cancelled_soon = || ExecuteOptions {
             cancel: Some(&cancel_soon),
             ..Default::default()
@@ -3541,17 +3635,29 @@ async fn primary_error_exit(entry_point: SendEntryPoint, exit: ErrorExit) -> Opt
     } else {
         None
     };
-    // A dropped call is dropped half a second in, while it still waits.
-    let bound = if exit.drops_the_call() {
-        Duration::from_millis(500)
-    } else {
-        Duration::from_secs(10)
+    let admitted_before = client.requests_admitted();
+    let call = entry_point.fail_through(exit, &mut client, &store);
+    let outcome = match exit {
+        // Dropped once the server has its request, which it answers 3 s later.
+        ErrorExit::DroppedAwaitingTheResponse => drop_once_received(&store, call).await,
+        // Dropped where it first waits, before its send: for the transaction
+        // lock that a request's BEGIN holds for 3 s.
+        ErrorExit::DroppedBeforeTheSend => {
+            use futures::FutureExt;
+            call.now_or_never()
+        }
+        _ => tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .ok(),
     };
-    let outcome = tokio::time::timeout(bound, entry_point.fail_through(exit, &mut client))
-        .await
-        .ok();
     if outcome.is_none() && !exit.drops_the_call() {
         return Some(format!("{entry_point:?}, {exit:?}: did not return"));
+    }
+    // Only a call admitted before it was dropped had a session to give back.
+    if exit == ErrorExit::DroppedBeforeTheSend && client.requests_admitted() == admitted_before {
+        return Some(format!(
+            "{entry_point:?}, {exit:?}: dropped before its admission"
+        ));
     }
     // The lock holder's BEGIN ends and gives its session back, so a session
     // still active belongs to the primary. Nothing in between releases it.
@@ -3588,8 +3694,8 @@ async fn primary_error_exit(entry_point: SendEntryPoint, exit: ErrorExit) -> Opt
     let _ = client.close_connection().await;
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
-    let cancelled = exit != ErrorExit::DroppedAwaitingTheResponse || attentions > 0;
-    (seen != (true, 0, false) || !cancelled || next.is_err()).then(|| {
+    let exit_taken = (attentions > 0) == exit.cancels_a_sent_request();
+    (seen != (true, 0, false) || !exit_taken || next.is_err()).then(|| {
         format!(
             "{entry_point:?}, {exit:?}: (failed through the exit, active, dead) = {seen:?} \
              after {outcome:?}, {attentions} ATTENTION; next command: {next:?}"
@@ -3691,6 +3797,7 @@ impl RequestEntryPoint {
         self,
         exit: ErrorExit,
         request: &mut mssql_tds::connection::mars::TdsRequest,
+        store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
     ) -> mssql_tds::core::TdsResult<()> {
         use mssql_tds::connection::tds_client::StreamedParamStatus;
         use mssql_tds::message::parameters::rpc_parameters::{
@@ -3699,15 +3806,12 @@ impl RequestEntryPoint {
         let mut cancel = CancelHandle::new();
         // A configured budget is what lets a cancelled write withdraw the request.
         cancel.set_cancel_timeout_secs(5);
-        // Fires 300 ms into the call, while it waits for a "SLOW" response.
-        let trigger = CancelHandle::new();
-        let cancel_soon = trigger.child_handle();
-        if exit == ErrorExit::Cancelled {
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                trigger.cancel();
-            });
-        }
+        // Fires while the call waits for its "SLOW" response.
+        let cancel_soon = if exit == ErrorExit::Cancelled {
+            cancel_once_received(store).await
+        } else {
+            CancelHandle::new()
+        };
         let options = match exit {
             // Shorter than the BEGIN holding the transaction lock, and than a "SLOW" response.
             ErrorExit::FailureBeforeTheSend | ErrorExit::ResponseTimeout => ExecuteOptions {
@@ -3840,15 +3944,17 @@ async fn request_error_exit(entry_point: RequestEntryPoint, exit: ErrorExit) -> 
         None
     };
     let mut request = client.create_request().unwrap();
-    // A dropped call is dropped half a second in, while it still waits.
-    let bound = if exit.drops_the_call() {
-        Duration::from_millis(500)
-    } else {
-        Duration::from_secs(10)
+    let call = entry_point.fail_through(exit, &mut request, &store);
+    let outcome = match exit {
+        // Dropped once the server has its request, which it answers 3 s later.
+        ErrorExit::DroppedAwaitingTheResponse => drop_once_received(&store, call).await,
+        // Dropped once admitted beside the lock holder, while it waits for the
+        // transaction lock that the holder's BEGIN holds for 3 s.
+        ErrorExit::DroppedBeforeTheSend => drop_once_active(&client, 2, call).await,
+        _ => tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .ok(),
     };
-    let outcome = tokio::time::timeout(bound, entry_point.fail_through(exit, &mut request))
-        .await
-        .ok();
     if outcome.is_none() && !exit.drops_the_call() {
         return Some(format!("{entry_point:?}, {exit:?}: did not return"));
     }
@@ -3874,7 +3980,7 @@ async fn request_error_exit(entry_point: RequestEntryPoint, exit: ErrorExit) -> 
         client.active_mars_request_count(),
         client.is_connection_dead(),
     );
-    let cancelled = exit != ErrorExit::DroppedAwaitingTheResponse || attentions > 0;
+    let exit_taken = (attentions > 0) == exit.cancels_a_sent_request();
     let reported = !exit.drops_the_call()
         || matches!(request.advance_to_rows().await, Err(Error::UsageError(_)));
     let next = async {
@@ -3887,7 +3993,7 @@ async fn request_error_exit(entry_point: RequestEntryPoint, exit: ErrorExit) -> 
     let _ = client.close_connection().await;
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
-    (seen != (true, 0, false) || !cancelled || !reported || next.is_err()).then(|| {
+    (seen != (true, 0, false) || !exit_taken || !reported || next.is_err()).then(|| {
         format!(
             "{entry_point:?}, {exit:?}: (failed through the exit, active, dead) = {seen:?} \
              after {outcome:?}, {attentions} ATTENTION, interruption reported: {reported}; \
@@ -4125,11 +4231,8 @@ async fn bulk_copy_admitted_after(
             // A request dropped while the server runs it leaves its response
             // unread, and with it the environment the batch may have changed.
             let mut dropped = client.create_request().unwrap();
-            let _ = tokio::time::timeout(
-                Duration::from_millis(300),
-                dropped.execute("SELECT SLOW".to_string(), ()),
-            )
-            .await;
+            let _ =
+                drop_once_received(&store, dropped.execute("SELECT SLOW".to_string(), ())).await;
             drop(dropped);
             let settled = tokio::time::Instant::now() + Duration::from_secs(5);
             while client.active_mars_request_count() != 0 && tokio::time::Instant::now() < settled {
@@ -4465,7 +4568,7 @@ async fn mock_mars_request_session_bulk_copy_charges_its_admission_once() {
 /// bindings keep their caches of it gated, until a request admitted alone asks.
 #[tokio::test]
 async fn mock_mars_request_beside_a_settling_one_keeps_the_environment_unknown() {
-    let (addr, registry, _store, shutdown_tx, server_handle) =
+    let (addr, registry, store, shutdown_tx, server_handle) =
         start_mars_server(SmpMockConfig::default()).await;
     {
         let mut reg = registry.lock().await;
@@ -4484,12 +4587,9 @@ async fn mock_mars_request_beside_a_settling_one_keeps_the_environment_unknown()
         .await
         .expect("MARS connect");
     let mut dropped = client.create_request().unwrap();
-    let interrupted = tokio::time::timeout(
-        Duration::from_millis(200),
-        dropped.execute("SELECT SLOW".to_string(), ()),
-    )
-    .await;
-    assert!(interrupted.is_err(), "the response is delayed");
+    let interrupted =
+        drop_once_received(&store, dropped.execute("SELECT SLOW".to_string(), ())).await;
+    assert!(interrupted.is_none(), "the response is delayed");
     // Its ATTENTION's acknowledgement is delayed, so its session still settles.
     assert_eq!(client.active_mars_request_count(), 1);
     assert!(!client.is_environment_known());
