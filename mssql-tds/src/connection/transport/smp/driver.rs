@@ -2055,6 +2055,9 @@ mod tests {
     impl Stream for CancelOnData {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     /// A cancel that lands while its frame is written inline wins, as for a
@@ -2841,6 +2844,9 @@ mod tests {
     impl Stream for StrictSchannelMockStream {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     #[tokio::test]
@@ -3113,6 +3119,9 @@ mod tests {
         impl Stream for FailAfterSyn {
             fn tls_handshake_starting(&mut self) {}
             fn tls_handshake_completed(&mut self) {}
+            fn delimits_writes(&self) -> bool {
+                false
+            }
         }
 
         let mux = SmpMultiplexer::start(Box::new(FailAfterSyn { written: 0 }), INITIAL_SMP_WINDOW);
@@ -3207,6 +3216,9 @@ mod tests {
             fn abort(&mut self) {
                 self.aborted.store(true, Ordering::SeqCst);
             }
+            fn delimits_writes(&self) -> bool {
+                false
+            }
         }
 
         let aborted = Arc::new(AtomicBool::new(false));
@@ -3292,6 +3304,9 @@ mod tests {
     impl Stream for FailingWrites {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     /// A stream failure reaches every session as an I/O error of its kind, with
@@ -3362,6 +3377,9 @@ mod tests {
         fn tls_handshake_completed(&mut self) {}
         fn abort(&mut self) {
             self.aborted.store(true, Ordering::SeqCst);
+        }
+        fn delimits_writes(&self) -> bool {
+            false
         }
     }
 
@@ -3563,6 +3581,9 @@ mod tests {
     impl Stream for ChunkedReads {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     /// Delegates to a duplex stream, recording for each read how many bytes of
@@ -3620,6 +3641,9 @@ mod tests {
     impl Stream for InitReads {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     fn init_reads_mux(zeroes: bool) -> (Arc<SmpMultiplexer>, DuplexStream, ReadLog) {
@@ -4042,75 +4066,87 @@ mod tests {
     /// own, closing the pipe on one holding more than a packet of whole SMP frames
     /// (spec-ambiguities.md, MC-SMP 2.1): over a pipe, as over TLS, every queued
     /// frame and every shutdown FIN is a message of its own. The server end here
-    /// reads one message per read, as SQL Server's does.
+    /// reads one message per read, as SQL Server's does. The pipe also runs as
+    /// login-only TLS leaves it: TDS 7.4 frames the handshake through a
+    /// `TlsOverTdsStream`, which stays around the pipe once TLS ends.
     #[cfg(windows)]
     #[tokio::test]
     async fn named_pipes_never_share_a_message_between_frames() {
         use crate::connection::transport::named_pipes::open_named_pipe_with_retry;
+        use crate::connection::transport::ssl_handler::TlsOverTdsStream;
         use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
 
-        let name = format!(
-            r"\\.\pipe\mssql-tds-smp-messages-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let mut server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .pipe_mode(PipeMode::Message)
-            .create(&name)
-            .unwrap();
-        let client = open_named_pipe_with_retry(&name).await.unwrap();
-        server.connect().await.unwrap();
-        let mux = SmpMultiplexer::start(Box::new(client), INITIAL_SMP_WINDOW);
-        let sessions: Vec<_> = (0..4).map(|_| mux.open_session().unwrap()).collect();
-        // Polled together before the driver first runs, all four sends queue behind
-        // their sessions' SYNs, as in `write_four_queued_frames`.
-        let payloads: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 100 + usize::from(i)]).collect();
-        let sends = sessions
-            .iter()
-            .zip(&payloads)
-            .map(|(session, payload)| session.send_data(payload, None, None));
-        for sent in futures::future::join_all(sends).await {
-            sent.unwrap();
-        }
-        assert_eq!(mux.data_frame_paths(), (0, 4), "queued, not written inline");
-        mux.shutdown(true).await.unwrap();
-
-        let mut frames = Vec::new();
-        let mut message = vec![0u8; 64 * 1024];
-        loop {
-            let len = match server.read(&mut message).await {
-                Ok(0) => break,
-                Ok(len) => len,
-                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
-                Err(error) => panic!("{error}"),
-            };
-            assert!(len >= SMP_HEADER_SIZE, "a message of {len} bytes");
-            let header = SmpHeader::decode(message[..SMP_HEADER_SIZE].try_into().unwrap()).unwrap();
-            assert_eq!(
-                header.length as usize, len,
-                "one whole frame per message, not {header:?} and more"
+        for after_login_only_tls in [false, true] {
+            let name = format!(
+                r"\\.\pipe\mssql-tds-smp-messages-{}-{after_login_only_tls}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
             );
-            frames.push((header.flags, header.sid));
-        }
-        let (mut fins, opened): (Vec<_>, Vec<_>) = frames
-            .into_iter()
-            .partition(|(flags, _)| *flags == SmpFlags::Fin);
-        assert_eq!(
-            opened,
-            [SmpFlags::Syn, SmpFlags::Data]
+            let mut server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .pipe_mode(PipeMode::Message)
+                .create(&name)
+                .unwrap();
+            let pipe: Box<dyn Stream> = Box::new(open_named_pipe_with_retry(&name).await.unwrap());
+            let client: Box<dyn Stream> = if after_login_only_tls {
+                Box::new(TlsOverTdsStream::new(pipe))
+            } else {
+                pipe
+            };
+            server.connect().await.unwrap();
+            let mux = SmpMultiplexer::start(client, INITIAL_SMP_WINDOW);
+            let sessions: Vec<_> = (0..4).map(|_| mux.open_session().unwrap()).collect();
+            // Polled together before the driver first runs, all four sends queue
+            // behind their sessions' SYNs, as in `write_four_queued_frames`.
+            let payloads: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 100 + usize::from(i)]).collect();
+            let sends = sessions
+                .iter()
+                .zip(&payloads)
+                .map(|(session, payload)| session.send_data(payload, None, None));
+            for sent in futures::future::join_all(sends).await {
+                sent.unwrap();
+            }
+            assert_eq!(mux.data_frame_paths(), (0, 4), "queued, not written inline");
+            mux.shutdown(true).await.unwrap();
+
+            let mut frames = Vec::new();
+            let mut message = vec![0u8; 64 * 1024];
+            loop {
+                let len = match server.read(&mut message).await {
+                    Ok(0) => break,
+                    Ok(len) => len,
+                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+                    Err(error) => panic!("{error}"),
+                };
+                assert!(len >= SMP_HEADER_SIZE, "a message of {len} bytes");
+                let header =
+                    SmpHeader::decode(message[..SMP_HEADER_SIZE].try_into().unwrap()).unwrap();
+                assert_eq!(
+                    header.length as usize, len,
+                    "one whole frame per message (after login-only TLS: {after_login_only_tls}), \
+                     not {header:?} and more"
+                );
+                frames.push((header.flags, header.sid));
+            }
+            let (mut fins, opened): (Vec<_>, Vec<_>) = frames
                 .into_iter()
-                .flat_map(|flags| (0..4).map(move |sid| (flags, sid)))
-                .collect::<Vec<_>>()
-        );
-        fins.sort_unstable_by_key(|&(_, sid)| sid);
-        assert_eq!(
-            fins,
-            (0..4).map(|sid| (SmpFlags::Fin, sid)).collect::<Vec<_>>()
-        );
+                .partition(|(flags, _)| *flags == SmpFlags::Fin);
+            assert_eq!(
+                opened,
+                [SmpFlags::Syn, SmpFlags::Data]
+                    .into_iter()
+                    .flat_map(|flags| (0..4).map(move |sid| (flags, sid)))
+                    .collect::<Vec<_>>()
+            );
+            fins.sort_unstable_by_key(|&(_, sid)| sid);
+            assert_eq!(
+                fins,
+                (0..4).map(|sid| (SmpFlags::Fin, sid)).collect::<Vec<_>>()
+            );
+        }
     }
 
     /// A coalesced batch is retried byte for byte across partial and pending

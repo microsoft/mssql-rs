@@ -209,8 +209,10 @@ with `ERROR_PIPE_NOT_CONNECTED` (233). Small messages holding several frames wor
 
 **Resolution (what we do).** `SmpDriver` coalesces queued frames into one write only when
 `Stream::delimits_writes()` is false, as for a TCP stream. Over TLS and over named pipes every frame,
-including graceful-shutdown `FIN`s, is written alone. MARS over TLS also requests a packet size whose
-frames fit one record (`MS-TDS 2.2.6.4`), so each record carries exactly one whole frame.
+including graceful-shutdown `FIN`s, is written alone. That holds for a pipe that login-only TLS leaves
+in the TDS 7.4 handshake wrapper too: the method has no default, and every wrapper reports the stream
+it holds. MARS over TLS also requests a packet size whose frames fit one record (`MS-TDS 2.2.6.4`), so
+each record carries exactly one whole frame.
 
 **Authoritative source.** Empirical, `mcr.microsoft.com/mssql/server:2025-latest` with the Windows
 Schannel engine: 15 concurrent MARS requests, each sending 40 KB batches, with frames coalesced up to
@@ -222,7 +224,9 @@ the client's record sizes. Named pipes: SQL Server 2025 LocalDB (17.0.4025.3) ov
 **Pinned by.** `mssql-tds/src/connection/transport/smp/driver.rs` +
 `tls_streams_never_share_a_write_between_frames`, `tls_shutdown_writes_each_fin_alone`,
 `queued_frames_share_one_write_and_one_flush`, `named_pipes_never_share_a_message_between_frames`
-(a message-type pipe server reading one message per read);
+(a message-type pipe server reading one message per read, the pipe bare and as login-only TLS leaves
+it); `mssql-tds/src/connection/transport/network_transport.rs` +
+`every_stream_wrapper_reports_whether_its_inner_stream_delimits_writes`;
 `mssql-tds/src/connection/transport/named_pipes.rs` (`delimits_writes`);
 `mssql-tds/src/message/login.rs` + `mars_over_tls_caps_the_requested_packet_size`.
 
