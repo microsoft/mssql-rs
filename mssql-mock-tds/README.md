@@ -41,10 +41,11 @@ not as a database or authentication service.
   a TDS Status that breaks MS-TDS 2.2.3.1.2 (IGNORE without EOM, both reset
   bits, a reset bit outside the first packet of a batch, RPC or transaction
   manager request), or a request body that breaks MS-TDS 2.2.5.3, 2.2.6.7 or
-  2.2.6.9 (a malformed ALL_HEADERS or header, a missing or repeated header, a
-  SQLText of an odd byte count, or a missing or undefined RequestType), are
-  recorded without disconnecting. A request with a Trace Activity header below
-  TDS 7.4 is also rejected with an error, as MS-TDS 2.2.5.3.3 requires.
+  2.2.6.9 (a malformed ALL_HEADERS or header, a missing, repeated or undefined
+  header, a SQLText of an odd byte count, or a missing or undefined
+  RequestType), are recorded without disconnecting. A request with a Trace
+  Activity header below TDS 7.4 is also rejected with an error, as MS-TDS
+  2.2.5.3.3 requires.
 - **Redirection:** plain and enhanced login routing through the library API.
 - **Test lifecycle:** concurrent connections, connection inspection, and
   shutdown signalling.

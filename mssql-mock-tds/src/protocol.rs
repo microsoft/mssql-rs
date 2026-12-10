@@ -1924,7 +1924,9 @@ pub(crate) struct RequestBodyCheck {
 /// OutstandingRequestCount above 1 under MARS (MS-TDS 2.2.5.3.2 in
 /// `docs/protocols/spec-ambiguities.md`). SQLText is not decoded, as a lone
 /// surrogate is text rather than wire structure, and it follows ALL_HEADERS
-/// directly because the mock negotiates no enclave (2.2.6.7).
+/// directly because the mock negotiates no enclave (2.2.6.7). The body starts
+/// with ALL_HEADERS, as every request parser in the mock assumes; TDS 7.0 and
+/// 7.1, which have none (2.2.5.3), are not modeled.
 pub(crate) fn check_request_body(
     packet_type: PacketType,
     body: &[u8],
@@ -1969,24 +1971,32 @@ pub(crate) fn check_request_body(
             break;
         };
         let header_len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
-        if header_len < 6 || header_len > total - offset {
+        let fits = header_len <= total - offset;
+        if header_len < 6 || !fits {
             breaches.push(format!(
                 "has an ALL_HEADERS header at offset {offset} whose HeaderLength {header_len} \
                  does not fit TotalLength {total} (MS-TDS 2.2.5.3)"
             ));
             whole = false;
-            break;
+            // Below 6 bytes, HeaderType lies outside the header's own length.
+            if header_len < 6 {
+                break;
+            }
         }
+        // A header that overruns TotalLength still names its type, so the rules
+        // on that type's presence hold; only its data cannot be checked.
         match u16::from_le_bytes([head[4], head[5]]) {
             HEADER_TYPE_QUERY_NOTIFICATIONS => {
                 counts[0] += 1;
-                breaches.extend(query_notifications_breach(
-                    &body[offset + 6..offset + header_len],
-                ));
+                if fits {
+                    breaches.extend(query_notifications_breaches(
+                        &body[offset + 6..offset + header_len],
+                    ));
+                }
             }
             HEADER_TYPE_TRANSACTION_DESCRIPTOR => {
                 counts[1] += 1;
-                if header_len != TRANSACTION_DESCRIPTOR_HEADER_LENGTH {
+                if fits && header_len != TRANSACTION_DESCRIPTOR_HEADER_LENGTH {
                     breaches.push(format!(
                         "has a Transaction Descriptor header of {header_len} bytes, not \
                          {TRANSACTION_DESCRIPTOR_HEADER_LENGTH} (MS-TDS 2.2.5.3.2)"
@@ -1995,54 +2005,58 @@ pub(crate) fn check_request_body(
             }
             HEADER_TYPE_TRACE_ACTIVITY => {
                 counts[2] += 1;
-                if header_len != TRACE_ACTIVITY_HEADER_LENGTH {
+                if fits && header_len != TRACE_ACTIVITY_HEADER_LENGTH {
                     breaches.push(format!(
                         "has a Trace Activity header of {header_len} bytes, not \
                          {TRACE_ACTIVITY_HEADER_LENGTH} (MS-TDS 2.2.5.3.3)"
                     ));
                 }
             }
-            _ => {}
+            undefined => breaches.push(format!(
+                "has an ALL_HEADERS header of undefined type 0x{undefined:04X} (MS-TDS 2.2.5.3)"
+            )),
+        }
+        if !fits {
+            break;
         }
         offset += header_len;
     }
-    if whole {
-        if counts[1] == 0 {
-            breaches.push(
-                "has no Transaction Descriptor header, which it requires (MS-TDS 2.2.5.3)"
-                    .to_string(),
-            );
+    // Only an absent header needs the whole walk; a rule on a header that was
+    // seen holds whatever follows it.
+    if whole && counts[1] == 0 {
+        breaches.push(
+            "has no Transaction Descriptor header, which it requires (MS-TDS 2.2.5.3)".to_string(),
+        );
+    }
+    let names = [
+        "Query Notifications",
+        "Transaction Descriptor",
+        "Trace Activity",
+    ];
+    for (name, count) in names.into_iter().zip(counts) {
+        if count > 1 {
+            breaches.push(format!(
+                "has {count} {name} headers, where each appears at most once (MS-TDS 2.2.5.3)"
+            ));
         }
-        let names = [
-            "Query Notifications",
-            "Transaction Descriptor",
-            "Trace Activity",
-        ];
-        for (name, count) in names.into_iter().zip(counts) {
-            if count > 1 {
-                breaches.push(format!(
-                    "has {count} {name} headers, where each appears at most once (MS-TDS 2.2.5.3)"
-                ));
-            }
-        }
-        if counts[0] > 0 && matches!(packet_type, PacketType::TransactionManager) {
-            breaches.push(
-                "carries a Query Notifications header, which a transaction manager request \
-                 must not (MS-TDS 2.2.5.3)"
-                    .to_string(),
-            );
-        }
-        // LOGINACK names TDS 7.0 to 7.3 with a leading byte of 0x07 or 0x71
-        // to 0x73 (MS-TDS 2.2.7.14). There the server MUST reject the request
-        // with a TDS protocol error (2.2.5.3.3).
-        if counts[2] > 0 && matches!(login_ack_tds_version >> 24, 0x07 | 0x71..=0x73) {
-            breaches.push(
-                "carries a Trace Activity header, which a client must not send below TDS 7.4 \
-                 (MS-TDS 2.2.5.3.3)"
-                    .to_string(),
-            );
-            rejection = Some(TRACE_ACTIVITY_REJECTION);
-        }
+    }
+    if counts[0] > 0 && matches!(packet_type, PacketType::TransactionManager) {
+        breaches.push(
+            "carries a Query Notifications header, which a transaction manager request must \
+             not (MS-TDS 2.2.5.3)"
+                .to_string(),
+        );
+    }
+    // LOGINACK names TDS 7.0 to 7.3 with a leading byte of 0x07 or 0x71 to 0x73
+    // (MS-TDS 2.2.7.14). There the server MUST reject the request with a TDS
+    // protocol error (2.2.5.3.3).
+    if counts[2] > 0 && matches!(login_ack_tds_version >> 24, 0x07 | 0x71..=0x73) {
+        breaches.push(
+            "carries a Trace Activity header, which a client must not send below TDS 7.4 \
+             (MS-TDS 2.2.5.3.3)"
+                .to_string(),
+        );
+        rejection = Some(TRACE_ACTIVITY_REJECTION);
     }
 
     let rest = &body[total..];
@@ -2073,40 +2087,45 @@ pub(crate) fn check_request_body(
     }
 }
 
-/// How a Query Notifications header's HeaderData breaks MS-TDS 2.2.5.3.1, if
-/// it does: NotifyId and SSBDeployment are each a USHORT byte count and that
-/// many bytes of UTF-16, and only a 4-byte NotifyTimeout may follow.
-fn query_notifications_breach(data: &[u8]) -> Option<String> {
+/// How a Query Notifications header's HeaderData breaks MS-TDS 2.2.5.3.1:
+/// NotifyId and SSBDeployment are each a USHORT byte count and that many bytes
+/// of UTF-16, and only a 4-byte NotifyTimeout may follow. A field of an odd
+/// count still ends where its count says, so the fields after it are checked.
+fn query_notifications_breaches(data: &[u8]) -> Vec<String> {
+    let mut breaches = Vec::new();
     let mut rest = data;
     for field in ["NotifyId", "SSBDeployment"] {
         let Some((&count, tail)) = rest.split_first_chunk::<2>() else {
-            return Some(format!(
+            breaches.push(format!(
                 "has a Query Notifications header that ends before {field}'s length \
                  (MS-TDS 2.2.5.3.1)"
             ));
+            return breaches;
         };
         let count = usize::from(u16::from_le_bytes(count));
         if count > tail.len() {
-            return Some(format!(
+            breaches.push(format!(
                 "has a Query Notifications header whose {field} byte count, {count}, runs past \
                  its HeaderLength (MS-TDS 2.2.5.3.1)"
             ));
+            return breaches;
         }
         if count % 2 == 1 {
-            return Some(format!(
+            breaches.push(format!(
                 "has a Query Notifications header whose {field} byte count, {count}, is odd \
                  (MS-TDS 2.2.5.3.1)"
             ));
         }
         rest = &tail[count..];
     }
-    (!matches!(rest.len(), 0 | 4)).then(|| {
-        format!(
+    if !matches!(rest.len(), 0 | 4) {
+        breaches.push(format!(
             "has a Query Notifications header with {} bytes after SSBDeployment, where only a \
              4-byte NotifyTimeout may follow (MS-TDS 2.2.5.3.1)",
             rest.len()
-        )
-    })
+        ));
+    }
+    breaches
 }
 
 /// Test oracles for the mock's responses, written from MS-TDS rather than

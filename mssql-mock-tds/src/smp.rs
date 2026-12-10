@@ -3740,16 +3740,17 @@ mod tests {
 
     /// MS-TDS constrains the body of a batch, RPC or transaction manager
     /// request: ALL_HEADERS' TotalLength and headers, one Transaction
-    /// Descriptor header of 18 bytes, each header at most once, Query
-    /// Notifications fields of whole UTF-16 code units and no such header on a
-    /// transaction manager request, and a 26-byte Trace Activity header, none
-    /// below TDS 7.4 (2.2.5.3 to 2.2.5.3.3); a SQLText of whole UTF-16 code
-    /// units (2.2.6.7); and a defined RequestType (2.2.6.9). A request with a
-    /// Trace Activity header below TDS 7.4 is rejected with an error, as
-    /// 2.2.5.3.3 requires; for the other breaches SQL Server's reaction is
-    /// unverified, so the mock records each one and answers as before. A lone
-    /// surrogate is text, not wire structure, and Microsoft.Data.SqlClient
-    /// sends an OutstandingRequestCount above 1 under MARS
+    /// Descriptor header of 18 bytes, each header at most once and of a defined
+    /// type, Query Notifications fields of whole UTF-16 code units and no such
+    /// header on a transaction manager request, and a 26-byte Trace Activity
+    /// header, none below TDS 7.4 (2.2.5.3 to 2.2.5.3.3); a SQLText of whole
+    /// UTF-16 code units (2.2.6.7); and a defined RequestType (2.2.6.9). A
+    /// request with a Trace Activity header below TDS 7.4 is rejected with an
+    /// error, as 2.2.5.3.3 requires; for the other breaches SQL Server's
+    /// reaction is unverified, so the mock records each one and answers as
+    /// before. Rows pair breaches, so one cannot mask another. A lone surrogate
+    /// is text, not wire structure, and Microsoft.Data.SqlClient sends an
+    /// OutstandingRequestCount above 1 under MARS
     /// (docs/protocols/spec-ambiguities.md), so neither is recorded.
     #[tokio::test]
     async fn every_request_body_rule_is_checked() {
@@ -3793,6 +3794,8 @@ mod tests {
         let no_td = "has no Transaction Descriptor header, which it requires (MS-TDS 2.2.5.3)";
         let below_7_4 = "carries a Trace Activity header, which a client must not send below TDS 7.4 \
                          (MS-TDS 2.2.5.3.3)";
+        let one_left = "leaves 1 bytes of ALL_HEADERS after its last header, too few for another \
+                        (MS-TDS 2.2.5.3)";
         // The case, LOGINACK's TDS version, the packet type and body, the tokens
         // answered and the violations recorded.
         type Row = (
@@ -4234,6 +4237,255 @@ mod tests {
                     "has a Query Notifications header with 5 bytes after SSBDeployment, where \
                      only a 4-byte NotifyTimeout may follow (MS-TDS 2.2.5.3.1)",
                 )],
+            ),
+            // A rule that holds once its header is seen still holds when a
+            // malformed suffix ends the walk; only an absent header needs it all.
+            (
+                "batch, a Trace Activity header and a junk byte under TDS 7.3",
+                TDS_7_3,
+                0x01,
+                batch(all(&[&td(1), &trace, &[0]]), "UPDATE T"),
+                error.clone(),
+                vec![rule("SqlBatch", one_left), rule("SqlBatch", below_7_4)],
+            ),
+            (
+                "BEGIN, a Query Notifications header and a junk byte",
+                TDS_7_4,
+                0x0E,
+                tm(all(&[&qn, &td(1), &[0]]), &begin),
+                begun.clone(),
+                vec![
+                    rule("TransactionManager", one_left),
+                    rule(
+                        "TransactionManager",
+                        "carries a Query Notifications header, which a transaction manager \
+                         request must not (MS-TDS 2.2.5.3)",
+                    ),
+                ],
+            ),
+            (
+                "batch, two Transaction Descriptor headers and a junk byte",
+                TDS_7_4,
+                0x01,
+                batch(all(&[&td(1), &td(1), &[0]]), "UPDATE T"),
+                done.clone(),
+                vec![
+                    rule("SqlBatch", one_left),
+                    rule(
+                        "SqlBatch",
+                        "has 2 Transaction Descriptor headers, where each appears at most once \
+                         (MS-TDS 2.2.5.3)",
+                    ),
+                ],
+            ),
+            (
+                "batch, a junk byte and no Transaction Descriptor header",
+                TDS_7_4,
+                0x01,
+                batch(all(&[&[0]]), "UPDATE T"),
+                done.clone(),
+                vec![rule("SqlBatch", one_left)],
+            ),
+            (
+                "batch, a header of undefined type 4",
+                TDS_7_4,
+                0x01,
+                batch(all(&[&td(1), &header(4, &[])]), "UPDATE T"),
+                done.clone(),
+                vec![rule(
+                    "SqlBatch",
+                    "has an ALL_HEADERS header of undefined type 0x0004 (MS-TDS 2.2.5.3)",
+                )],
+            ),
+            (
+                "RPC, a header of undefined type 0",
+                TDS_7_4,
+                0x03,
+                rpc(all(&[&header(0, &[1, 2]), &td(1)])),
+                done.clone(),
+                vec![rule(
+                    "RpcRequest",
+                    "has an ALL_HEADERS header of undefined type 0x0000 (MS-TDS 2.2.5.3)",
+                )],
+            ),
+            (
+                "batch, an undefined header and no Transaction Descriptor header",
+                TDS_7_4,
+                0x01,
+                batch(all(&[&header(4, &[])]), "UPDATE T"),
+                done.clone(),
+                vec![
+                    rule(
+                        "SqlBatch",
+                        "has an ALL_HEADERS header of undefined type 0x0004 (MS-TDS 2.2.5.3)",
+                    ),
+                    rule("SqlBatch", no_td),
+                ],
+            ),
+            // A header that overruns TotalLength still names its type within its
+            // own HeaderLength, so the rules on that type's presence hold.
+            (
+                "batch, a Trace Activity header past TotalLength under TDS 7.3",
+                TDS_7_3,
+                0x01,
+                batch(
+                    [le32(48), td(1), le32(40), vec![3, 0], vec![0; 20]].concat(),
+                    "UPDATE T",
+                ),
+                error.clone(),
+                vec![
+                    rule(
+                        "SqlBatch",
+                        "has an ALL_HEADERS header at offset 22 whose HeaderLength 40 does not \
+                         fit TotalLength 48 (MS-TDS 2.2.5.3)",
+                    ),
+                    rule("SqlBatch", below_7_4),
+                ],
+            ),
+            (
+                "BEGIN, a Query Notifications header past TotalLength",
+                TDS_7_4,
+                0x0E,
+                tm(
+                    [le32(32), td(1), le32(30), vec![1, 0], vec![0; 4]].concat(),
+                    &begin,
+                ),
+                begun.clone(),
+                vec![
+                    rule(
+                        "TransactionManager",
+                        "has an ALL_HEADERS header at offset 22 whose HeaderLength 30 does not \
+                         fit TotalLength 32 (MS-TDS 2.2.5.3)",
+                    ),
+                    rule(
+                        "TransactionManager",
+                        "carries a Query Notifications header, which a transaction manager \
+                         request must not (MS-TDS 2.2.5.3)",
+                    ),
+                ],
+            ),
+            // A field of an odd byte count still ends where its count says, so
+            // the fields after it are checked too.
+            (
+                "batch, an odd NotifyId and an odd SSBDeployment",
+                TDS_7_4,
+                0x01,
+                batch(
+                    all(&[&header(1, &[1, 0, b'a', 1, 0, b'b']), &td(1)]),
+                    "UPDATE T",
+                ),
+                done.clone(),
+                vec![
+                    rule(
+                        "SqlBatch",
+                        "has a Query Notifications header whose NotifyId byte count, 1, is odd \
+                         (MS-TDS 2.2.5.3.1)",
+                    ),
+                    rule(
+                        "SqlBatch",
+                        "has a Query Notifications header whose SSBDeployment byte count, 1, is \
+                         odd (MS-TDS 2.2.5.3.1)",
+                    ),
+                ],
+            ),
+            (
+                "RPC, an odd SSBDeployment and 2 trailing bytes",
+                TDS_7_4,
+                0x03,
+                rpc(all(&[&header(1, &[0, 0, 1, 0, b'x', 0, 0]), &td(1)])),
+                done.clone(),
+                vec![
+                    rule(
+                        "RpcRequest",
+                        "has a Query Notifications header whose SSBDeployment byte count, 1, is \
+                         odd (MS-TDS 2.2.5.3.1)",
+                    ),
+                    rule(
+                        "RpcRequest",
+                        "has a Query Notifications header with 2 bytes after SSBDeployment, \
+                         where only a 4-byte NotifyTimeout may follow (MS-TDS 2.2.5.3.1)",
+                    ),
+                ],
+            ),
+            // Each breach next to an unrelated later one: neither masks the other.
+            (
+                "batch, a header past TotalLength and an odd SQLText",
+                TDS_7_4,
+                0x01,
+                [
+                    le32(22),
+                    le32(40),
+                    td(1)[4..].to_vec(),
+                    text("UPDATE T"),
+                    vec![0x20],
+                ]
+                .concat(),
+                error.clone(),
+                vec![
+                    rule(
+                        "SqlBatch",
+                        "has an ALL_HEADERS header at offset 4 whose HeaderLength 40 does not \
+                         fit TotalLength 22 (MS-TDS 2.2.5.3)",
+                    ),
+                    rule(
+                        "SqlBatch",
+                        "has a SQLText of 17 bytes, not whole UTF-16 code units (MS-TDS 2.2.6.7)",
+                    ),
+                ],
+            ),
+            (
+                "TM, a header past TotalLength and RequestType 2",
+                TDS_7_4,
+                0x0E,
+                tm(
+                    [le32(22), le32(40), td(1)[4..].to_vec()].concat(),
+                    &[2, 0, 0, 0],
+                ),
+                done.clone(),
+                vec![
+                    rule(
+                        "TransactionManager",
+                        "has an ALL_HEADERS header at offset 4 whose HeaderLength 40 does not \
+                         fit TotalLength 22 (MS-TDS 2.2.5.3)",
+                    ),
+                    rule(
+                        "TransactionManager",
+                        "names RequestType 2, which is undefined; a server SHOULD disconnect \
+                         (MS-TDS 2.2.6.9)",
+                    ),
+                ],
+            ),
+            (
+                "batch, a 25-byte Trace Activity header under TDS 7.3",
+                TDS_7_3,
+                0x01,
+                batch(all(&[&td(1), &header(3, &[0; 19])]), "UPDATE T"),
+                error.clone(),
+                vec![
+                    rule(
+                        "SqlBatch",
+                        "has a Trace Activity header of 25 bytes, not 26 (MS-TDS 2.2.5.3.3)",
+                    ),
+                    rule("SqlBatch", below_7_4),
+                ],
+            ),
+            (
+                "batch, a 17-byte Transaction Descriptor header and a second one",
+                TDS_7_4,
+                0x01,
+                batch(all(&[&header(2, &[0; 11]), &td(1)]), "UPDATE T"),
+                done.clone(),
+                vec![
+                    rule(
+                        "SqlBatch",
+                        "has a Transaction Descriptor header of 17 bytes, not 18 (MS-TDS 2.2.5.3.2)",
+                    ),
+                    rule(
+                        "SqlBatch",
+                        "has 2 Transaction Descriptor headers, where each appears at most once \
+                         (MS-TDS 2.2.5.3)",
+                    ),
+                ],
             ),
             (
                 "batch, a 17-byte Transaction Descriptor header",
