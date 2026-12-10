@@ -1668,7 +1668,9 @@ msodbcsql build is measured.
     changes. A size whose wire form reaches `SQL_PREC_VECTOR` is stored and
     then reported as `22027`, which also refuses the largest valid vector on
     this path. The three fields alias, and `SQL_DESC_PRECISION` reads the
-    size truncated to an `SQLSMALLINT`. The same rules apply to a focused
+    size truncated to an `SQLSMALLINT`. `SQLSetDescRec` sets the size from
+    its `Precision` argument and does not keep `Length`, as msodbcsql's
+    `SetIPDRec` does (`odbc/sqlcdesc.cpp:475`, `:3318`). The same rules apply to a focused
     table-valued parameter column's IPD.
 
     **Evidence level: measured.** Windows msodbcsql 18.07.0001 against Azure

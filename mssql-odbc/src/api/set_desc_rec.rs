@@ -606,6 +606,20 @@ fn set_desc_rec(
     if precision_write != SQL_SUCCESS {
         return precision_write;
     }
+    // msodbcsql's SetIPDRec takes an IPD vector's size from `Precision`
+    // (`sqlcdesc.cpp:475`, `:3318`), and answers LENGTH, OCTET_LENGTH and
+    // PRECISION from that one field (`:2314-2355`), so `Length` is not kept.
+    if kind == DescKind::ImpParam
+        && state
+            .record(record_number)
+            .is_some_and(|record| record.concise_type == crate::api::odbc_types::SQL_SS_VECTOR)
+    {
+        let size = SqlULen::try_from(precision).unwrap_or(0);
+        let size_write = write_record_field(state, record_number, |r| r.set_ipd_vector_size(size));
+        if size_write != SQL_SUCCESS {
+            return size_write;
+        }
+    }
     let scale_write = set_scale(state, kind, record_number, scale as SqlPointer);
     if scale_write != SQL_SUCCESS {
         return scale_write;
@@ -863,6 +877,81 @@ mod tests {
             )
         };
         assert_eq!(indicator_ptr, &mut ind as *mut SqlLen as SqlPointer);
+    }
+
+    /// msodbcsql's `SQLSetDescRec` stores an IPD vector's size from `Precision`
+    /// and answers LENGTH, OCTET_LENGTH and PRECISION from it, so `Length`
+    /// does not survive (`sqlcdesc.cpp:475`, `:3318`, `:2314-2355`). An output
+    /// parameter is then declared from that size.
+    #[test]
+    fn ipd_vector_record_takes_its_size_from_precision() {
+        use crate::api::odbc_types::{
+            SQL_C_SS_VECTOR, SQL_DESC_LENGTH, SQL_PARAM_OUTPUT, SQL_SS_VECTOR,
+        };
+        use crate::conversion::param_convert::bound_param_to_rpc;
+        use mssql_tds::test_client_support::rpc_parameter_declaration;
+        for (length, precision, size) in [(0, 28, 28), (28, 0, 0), (40, 28, 28)] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let rc = unsafe {
+                sql_set_desc_rec(
+                    h.ipd(),
+                    1,
+                    SQL_SS_VECTOR,
+                    0,
+                    length,
+                    precision,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS);
+            let case = format!("Length {length}, Precision {precision}");
+            for field in [SQL_DESC_LENGTH, SQL_DESC_OCTET_LENGTH] {
+                let mut value: SqlLen = -1;
+                let rc = unsafe {
+                    sql_get_desc_field_w(
+                        h.ipd(),
+                        1,
+                        field as SqlSmallInt,
+                        (&raw mut value).cast(),
+                        0,
+                        ptr::null_mut(),
+                    )
+                };
+                assert_eq!(rc, SQL_SUCCESS, "{case}");
+                assert_eq!(value, size, "{case}: field {field}");
+            }
+            assert_eq!(
+                get_small_int(h.ipd(), 1, SQL_DESC_PRECISION as SqlSmallInt),
+                size as SqlSmallInt,
+                "{case}"
+            );
+
+            if size == 0 {
+                continue;
+            }
+            let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+            let mut ipd_record = ipd.inner.lock().unwrap().records[0].clone();
+            ipd_record.parameter_type = SQL_PARAM_OUTPUT;
+            let mut apd_record = DescRecord::default_for(DescKind::AppParam);
+            apd_record.concise_type = SQL_C_SS_VECTOR;
+            apd_record.data_bound = true;
+            let param = crate::params::BoundParam::from_records(
+                &apd_record,
+                Some(&ipd_record),
+                OdbcVersion::Odbc3_80,
+            )
+            .unwrap();
+            let (rpc, _) =
+                unsafe { bound_param_to_rpc(Some("@P1".into()), &param, None, false) }.unwrap();
+            assert_eq!(
+                rpc_parameter_declaration(&rpc).unwrap(),
+                "vector(3)",
+                "{case}"
+            );
+        }
     }
 
     /// `SQL_DESC_TYPE = SQL_DATETIME` resolves its concise form from the
