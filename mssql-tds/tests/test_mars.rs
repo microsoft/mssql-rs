@@ -1653,6 +1653,55 @@ async fn mock_mars_dirty_drop_settles_while_a_sibling_begins_a_transaction() {
     let _ = server_handle.await;
 }
 
+/// A request that ran outside any transaction and is dropped after a sibling
+/// began one could not have changed that transaction, so the connection stays
+/// usable: whether a dropped request retires the connection depends on the
+/// transaction it ran in, not on the one the connection has now. Its response,
+/// fully received, is drained locally, without ATTENTION.
+#[tokio::test]
+async fn mock_mars_autocommit_request_dropped_beside_a_sibling_transaction_keeps_the_connection() {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT FIVE", int_rows_response("v", &[1, 2, 3, 4, 5]));
+        reg.register("SELECT OK", int_rows_response("v", &[99]));
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut leaky = client.create_request().unwrap();
+    leaky.execute("SELECT FIVE".to_string(), ()).await.unwrap();
+    assert_eq!(expect_int(&leaky.next_row().await.unwrap().unwrap()), 1);
+    // Its response is fully sent, so the server takes a BEGIN beside it.
+    client
+        .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        .await
+        .unwrap();
+    drop(leaky);
+    assert!(
+        !client.is_connection_dead(),
+        "the dropped request ran outside the transaction"
+    );
+    client.wait_for_mars_idle(Some(5), None).await.unwrap();
+    let (mut fresh, _) = client
+        .execute_request("SELECT OK".to_string(), ())
+        .await
+        .unwrap();
+    assert_eq!(expect_int(&fresh.next_row().await.unwrap().unwrap()), 99);
+    fresh.close_query().await.unwrap();
+    drop(fresh);
+    client.commit_transaction_shared(None, ()).await.unwrap();
+    let smp = first_smp_details(&store).await;
+    assert!(
+        !smp.tds_packets.iter().any(|p| p.packet_type == 0x06),
+        "drained locally: {smp:?}"
+    );
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
 /// Starts a MARS mock whose `SELECT BIG` outruns the receive window, then drops a
 /// request after its first row, so its session settles in the background
 /// (ATTENTION, then a DONE_ATTN delayed by `attention_delay`).
