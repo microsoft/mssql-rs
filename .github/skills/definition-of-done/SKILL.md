@@ -94,7 +94,7 @@ There is no "silently partial" bucket:
   TLS, where both apply), or a named gap tracked as an issue. A change to packet framing, write
   batching or a transport also runs its live tests over named pipes. On a developer machine,
   LocalDB gives a local named-pipe leg, plaintext only, so it is no TLS evidence: point the live
-  suite's data source at `(localdb)\MSSQLLocalDB`.
+  suite's data source at `(localdb)\MSSQLLocalDB` (`MARS_LIVE_DATASOURCE` for `test_mars_live`).
 
 ## Steps
 
