@@ -957,13 +957,24 @@ mod mars_live_tests {
 
         // The first USE batch ends on the server before the second starts, but
         // its change is read after the other's.
+        let mut monitor = connect_mars(EncryptionSetting::PreferOff).await?;
         let mut client = connect_mars(EncryptionSetting::On).await?;
+        let spid = expect_int(&first_row(&mut client, "SELECT CAST(@@SPID AS int)").await?);
         let mut use_tempdb = client.create_request()?;
         let mut use_msdb = client.create_request()?;
         use_tempdb
             .execute("SELECT 1; USE tempdb; SELECT 2".to_string(), ())
             .await?;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Its response is small enough to be sent whole, so the batch ends on the
+        // server with its change still unread.
+        until_server_requests(
+            &mut monitor,
+            spid,
+            "",
+            |running| running == 0,
+            "the tempdb batch ended",
+        )
+        .await;
         use_msdb
             .execute("USE msdb; SELECT 1".to_string(), ())
             .await?;
@@ -973,6 +984,7 @@ mod mars_live_tests {
         assert_eq!(server.0, "msdb", "the tempdb batch ended first");
         drop((use_tempdb, use_msdb));
         client.close_connection().await?;
+        monitor.close_connection().await?;
         Ok(())
     }
 
@@ -1461,17 +1473,22 @@ mod mars_live_tests {
     /// An operation dropped while SQL Server still runs its request is cancelled
     /// with ATTENTION, not closed with FIN, which would put the server session in
     /// the kill state and fail the connection's next request with Msg 596
-    /// (spec-ambiguities.md, MC-SMP 3.1.4.4). The transaction the batch began is
-    /// rolled back with it while its USE lands (MS-TDS 2.2.1.7 there), and a
-    /// sibling reading meanwhile is unaffected. A primary-client command dropped
-    /// before its response settles the same way.
+    /// (spec-ambiguities.md, MC-SMP 3.1.4.4). Each is dropped once the server
+    /// runs its WAITFOR, and the ATTENTION stops the batch there: the transaction
+    /// the batch began is rolled back with it while the USE it ran first lands,
+    /// and the USE after the WAITFOR never runs (MS-TDS 2.2.1.7 there). A batch
+    /// run to its end would leave no transaction either, as SQL Server rolls back
+    /// one a MARS batch leaves open (Msg 3997), but would end in `msdb`. A sibling
+    /// reading meanwhile is unaffected. A primary-client command dropped while it
+    /// runs settles the same way.
     #[tokio::test]
     async fn live_mars_dropped_running_requests_are_cancelled_without_a_fin()
     -> Result<(), Box<dyn std::error::Error>> {
-        let wait = std::time::Duration::from_millis(500);
+        let mut monitor = connect_mars(EncryptionSetting::PreferOff).await?;
         for encryption in [EncryptionSetting::PreferOff, EncryptionSetting::On] {
             let mut client = connect_mars(encryption).await?;
             record_transport(encryption, &client);
+            let spid = expect_int(&first_row(&mut client, "SELECT CAST(@@SPID AS int)").await?);
             let mut sibling = client.create_request()?;
             sibling
                 .execute(
@@ -1482,15 +1499,18 @@ mod mars_live_tests {
             assert_eq!(expect_int(&sibling.next_row().await?.unwrap()), 1);
 
             let mut request = client.create_request()?;
-            let interrupted = tokio::time::timeout(
-                wait,
-                request.execute(
-                    "USE tempdb; BEGIN TRAN; WAITFOR DELAY '00:00:03'; SELECT 1".to_string(),
+            let completed = tokio::select! {
+                executed = request.execute(
+                    "USE tempdb; BEGIN TRAN; WAITFOR DELAY '00:00:03'; USE msdb; SELECT 1"
+                        .to_string(),
                     (),
-                ),
-            )
-            .await;
-            assert!(interrupted.is_err(), "{encryption:?}: the batch still runs");
+                ) => Some(executed),
+                () = until_waitfor_runs(&mut monitor, spid) => None,
+            };
+            assert!(
+                completed.is_none(),
+                "{encryption:?}: the batch still runs, {completed:?}"
+            );
             drop(request);
             assert_eq!(expect_int(&sibling.next_row().await?.unwrap()), 2);
             assert!(sibling.next_row().await?.is_none());
@@ -1506,14 +1526,23 @@ mod mars_live_tests {
             );
             let row = first_row(&mut client, "SELECT @@TRANCOUNT, DB_NAME()").await?;
             assert_eq!(expect_int(&row), 0, "{encryption:?}");
-            assert_eq!(expect_str(&row, 1), "tempdb", "{encryption:?}");
+            assert_eq!(
+                expect_str(&row, 1),
+                "tempdb",
+                "{encryption:?}: the batch stopped at its WAITFOR"
+            );
 
-            let interrupted = tokio::time::timeout(
-                wait,
-                client.execute("WAITFOR DELAY '00:00:03'; SELECT 1".to_string(), ()),
-            )
-            .await;
-            assert!(interrupted.is_err(), "{encryption:?}: the batch still runs");
+            let completed = tokio::select! {
+                executed = client.execute(
+                    "WAITFOR DELAY '00:00:03'; USE msdb; SELECT 1".to_string(),
+                    (),
+                ) => Some(executed),
+                () = until_waitfor_runs(&mut monitor, spid) => None,
+            };
+            assert!(
+                completed.is_none(),
+                "{encryption:?}: the command still runs, {completed:?}"
+            );
             client.close_query().await?;
             client.wait_for_mars_idle(Some(10), None).await?;
             assert_eq!(
@@ -1521,10 +1550,17 @@ mod mars_live_tests {
                 2,
                 "{encryption:?}"
             );
-            assert_eq!(expect_int(&first_row(&mut client, "SELECT 7").await?), 7);
+            let row = first_row(&mut client, "SELECT 7, DB_NAME()").await?;
+            assert_eq!(expect_int(&row), 7);
+            assert_eq!(
+                expect_str(&row, 1),
+                "tempdb",
+                "{encryption:?}: the command stopped at its WAITFOR"
+            );
             assert!(!client.is_connection_dead());
             client.close_connection().await?;
         }
+        monitor.close_connection().await?;
         Ok(())
     }
 
