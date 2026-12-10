@@ -425,7 +425,7 @@ resets the connection (`WSAECONNRESET`):
 
 Small records holding several frames work, for example seven `SYN`s and a `DATA` frame (238 bytes),
 or a `SYN` and seven `DATA` frames (898 bytes). Over plaintext TCP any number of frames per write
-works. A frame longer than 16,384 bytes cannot fit in one record. Resets once
+works. A frame longer than 16,384 bytes cannot fit in one record; see `MS-TDS 2.2.6.4`. Resets once
 blamed on any record holding more than one frame were out-of-order `SYN`s (`MC-SMP 3.3.2.2`).
 
 SQL Server's named pipes are message-type: each client write is one message, which it reads on its
@@ -438,7 +438,8 @@ with `ERROR_PIPE_NOT_CONNECTED` (233). Small messages holding several frames wor
 `Stream::delimits_writes()` is false, as for a TCP stream. Over TLS and over named pipes every frame,
 including graceful-shutdown `FIN`s, is written alone. That holds for a pipe that login-only TLS leaves
 in the TDS 7.4 handshake wrapper too: the method has no default, and every wrapper reports the stream
-it holds.
+it holds. MARS over TLS also requests a packet size whose frames fit one record (`MS-TDS 2.2.6.4`), so
+each record carries exactly one whole frame.
 
 **Authoritative source.** Empirical, `mcr.microsoft.com/mssql/server:2025-latest` with the Windows
 Schannel engine: 15 concurrent MARS requests, each sending 40 KB batches, with frames coalesced up to
@@ -453,7 +454,8 @@ live MARS requests with coalesced writes capped at 8,016, 8,032 and 8,040 bytes 
 (a message-type pipe server reading one message per read, the pipe bare and as login-only TLS leaves
 it); `mssql-tds/src/connection/transport/network_transport.rs` +
 `every_stream_wrapper_reports_whether_its_inner_stream_delimits_writes`;
-`mssql-tds/src/connection/transport/named_pipes.rs` (`delimits_writes`).
+`mssql-tds/src/connection/transport/named_pipes.rs` (`delimits_writes`);
+`mssql-tds/src/message/login.rs` + `mars_over_tls_caps_the_requested_packet_size`.
 
 ## MC-SMP 3.1.3.1 / 3.1.5.2.3 — Receive window wider than the initial four packets
 
@@ -505,7 +507,11 @@ and an ACK every 2, and never grows. With it, a 4 MiB read through a MARS reques
 `growth_pool_is_conserved_across_sessions`;
 `mssql-tds/src/connection/transport/smp/driver.rs` +
 `wide_receive_window_streams_without_acks_and_acks_every_quarter`,
-`fast_reader_advertises_a_grown_window`, `slow_reader_keeps_its_base_window`.
+`fast_reader_advertises_a_grown_window`, `slow_reader_keeps_its_base_window`;
+`mssql-tds/src/connection/mars.rs` + `recv_window_targets_bytes_only_on_verified_servers`,
+`grown_sessions_are_closed_instead_of_cached`; `mssql-tds/tests/test_mars.rs` +
+`mock_mars_sessions_advertise_the_window_their_server_version_earns` (major versions 10–19, on the
+first connection and the one session recovery opens).
 
 ## MC-SMP 3.1.4.4 — `FIN` on a session whose request is still running
 
