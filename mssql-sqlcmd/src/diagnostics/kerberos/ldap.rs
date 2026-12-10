@@ -59,17 +59,38 @@ pub(super) fn lookup(query: Query) -> Lookup {
     let Some(realm) = realm.as_deref() else {
         return Lookup::NoCredentials;
     };
-    lookup_on(&directory_servers(realm, srv), &query, srv)
+    lookup_on(
+        &directory_servers(realm, DIRECTORY.resolve),
+        &query,
+        DIRECTORY,
+    )
 }
 
 /// How SRV records are found: DNS, or a test's.
 type Resolve = fn(&str) -> Vec<Srv>;
 
+/// How a connection is bound: a SASL GSSAPI bind, or a test's.
+type Bind = fn(&mut Connection, &str) -> Result<(), Lookup>;
+
+/// How the directory is reached: where its servers are, and how a
+/// connection to one is bound.
+#[derive(Clone, Copy)]
+struct Directory {
+    resolve: Resolve,
+    bind: Bind,
+}
+
+/// The directory as DNS lists its servers, bound with GSSAPI.
+const DIRECTORY: Directory = Directory {
+    resolve: srv,
+    bind: Connection::bind,
+};
+
 /// Looks the SPN up on the first of `servers` that takes the connection.
 /// Each connection has an equal share of the time left among the servers
 /// still to try, so that one whose port is filtered leaves time for the
 /// next; the bind and search have all that is left.
-fn lookup_on(servers: &[Server], query: &Query, resolve: Resolve) -> Lookup {
+fn lookup_on(servers: &[Server], query: &Query, directory: Directory) -> Lookup {
     let mut unreachable = None;
     for (tried, server) in servers.iter().enumerate() {
         let Some(left) = left(query.deadline) else {
@@ -77,7 +98,7 @@ fn lookup_on(servers: &[Server], query: &Query, resolve: Resolve) -> Lookup {
         };
         let share = connect_share(left, servers.len() - tried);
         match Connection::open(server, Instant::now() + share, query.deadline) {
-            Ok(mut connection) => return connection.lookup(server, query, resolve),
+            Ok(mut connection) => return connection.lookup(server, query, directory),
             Err(failure) => unreachable = Some(failure),
         }
     }
@@ -545,10 +566,10 @@ impl Connection {
     /// domain controller of a domain that is not its forest's root, a
     /// global catalog of the forest is searched first, as only it covers
     /// the forest; the domain, when none completes the search.
-    fn lookup(&mut self, server: &Server, query: &Query, resolve: Resolve) -> Lookup {
-        let looked_up = self.bind(&server.host).and_then(|()| {
-            if let Some(catalogs) = self.forest_catalogs(server, resolve)
-                && let found @ Lookup::Searched { .. } = lookup_on(&catalogs, query, resolve)
+    fn lookup(&mut self, server: &Server, query: &Query, directory: Directory) -> Lookup {
+        let looked_up = (directory.bind)(self, &server.host).and_then(|()| {
+            if let Some(catalogs) = self.forest_catalogs(server, directory.resolve)
+                && let found @ Lookup::Searched { .. } = lookup_on(&catalogs, query, directory)
             {
                 return Ok(found);
             }
@@ -1128,6 +1149,13 @@ mod tests {
     /// A server on this computer that reads one message and answers it with
     /// `answer`, then holds the connection until the client is done.
     fn answering_server(answer: Vec<u8>) -> Server {
+        conversing_server(vec![answer])
+    }
+
+    /// A server on this computer that answers each message it reads with
+    /// the next of `answers`, then holds the connection until the client is
+    /// done.
+    fn conversing_server(answers: Vec<Vec<u8>>) -> Server {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -1136,17 +1164,22 @@ mod tests {
             };
             let mut request = Vec::new();
             let mut buffer = [0u8; 4096];
-            while !matches!(
-                ber::framed_length(&request),
-                Ok(Some(length)) if request.len() >= length
-            ) {
-                match stream.read(&mut buffer) {
-                    Ok(0) | Err(_) => return,
-                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+            for answer in answers {
+                loop {
+                    if let Ok(Some(length)) = ber::framed_length(&request)
+                        && request.len() >= length
+                    {
+                        request.drain(..length);
+                        break;
+                    }
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                    }
                 }
+                let _ = stream.write_all(&answer);
             }
-            let _ = stream.write_all(&answer);
-            let _ = stream.read(&mut buffer);
+            while matches!(stream.read(&mut buffer), Ok(read) if read > 0) {}
         });
         Server {
             host: address.ip().to_string(),
@@ -1154,6 +1187,23 @@ mod tests {
             scope: Scope::Domain,
             base: String::new(),
         }
+    }
+
+    /// A search's answer of message `id`: an account named `name`, then the
+    /// search's end.
+    fn account_answer(id: i64, name: &str) -> Vec<u8> {
+        let mut answer = account_entry(id, name);
+        answer.extend(message(id, &result(0x65, 0, "", &[])));
+        answer
+    }
+
+    /// A search's entry, of message `id`: an account named `name`.
+    fn account_entry(id: i64, name: &str) -> Vec<u8> {
+        let mut attribute = ber::tlv(0x04, b"sAMAccountName");
+        attribute.extend(ber::tlv(0x31, &ber::tlv(0x04, name.as_bytes())));
+        let mut entry = ber::tlv(0x04, b"");
+        entry.extend(ber::tlv(0x30, &ber::tlv(0x30, &attribute)));
+        message(id, &ber::tlv(0x64, &entry))
     }
 
     #[test]
@@ -1259,6 +1309,84 @@ mod tests {
         };
         assert_eq!(catalogs("DC=contoso,DC=com", &catalog), None);
     }
+
+    /// A domain controller of a child domain hands the search to its
+    /// forest's global catalog, whose answer covers the forest. When no
+    /// global catalog completes the search, refusing it or not reached, the
+    /// domain controller searches its own domain, on the same connection.
+    #[test]
+    fn a_child_domains_search_goes_to_its_forests_global_catalog() {
+        thread_local! {
+            static CATALOG_PORT: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+        }
+        fn resolve(name: &str) -> Vec<Srv> {
+            match name {
+                "_gc._tcp.contoso.com" => vec![Srv {
+                    priority: 0,
+                    weight: 100,
+                    port: CATALOG_PORT.get(),
+                    target: "127.0.0.1".to_string(),
+                }],
+                _ => Vec::new(),
+            }
+        }
+        // The servers here take messages without a security layer.
+        fn bound(_: &mut Connection, _: &str) -> Result<(), Lookup> {
+            Ok(())
+        }
+        let directory = Directory {
+            resolve,
+            bind: bound,
+        };
+        let look_up = |catalog_port: u16| {
+            CATALOG_PORT.set(catalog_port);
+            // The RootDSE names the forest's root, then the domain's search.
+            let dc = Server {
+                base: "DC=child,DC=contoso,DC=com".to_string(),
+                ..conversing_server(vec![
+                    rootdse_answer("DC=contoso,DC=com"),
+                    account_answer(2, "DOMAIN$"),
+                ])
+            };
+            let query = Query {
+                spn: "MSSQLSvc/sql.child.contoso.com:1433".to_string(),
+                realm: Some("CHILD.CONTOSO.COM".to_string()),
+                credentials_unread: false,
+                deadline: Instant::now() + Duration::from_secs(10),
+            };
+            let mut connection = Connection::open(&dc, query.deadline, query.deadline).unwrap();
+            match connection.lookup(&dc, &query, directory) {
+                Lookup::Searched { scope, accounts } => {
+                    let names: Vec<String> = accounts.into_iter().map(|a| a.name).collect();
+                    (scope, names)
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+
+        let catalog = conversing_server(vec![account_answer(1, "FOREST$")]);
+        assert_eq!(
+            look_up(catalog.port),
+            (Scope::Forest, vec!["FOREST$".to_string()])
+        );
+
+        let refusing = conversing_server(vec![message(1, &result(0x65, 50, "", &[]))]);
+        assert_eq!(
+            look_up(refusing.port),
+            (Scope::Domain, vec!["DOMAIN$".to_string()])
+        );
+
+        let unreached = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert_eq!(
+            look_up(unreached),
+            (Scope::Domain, vec!["DOMAIN$".to_string()])
+        );
+    }
+
     /// A connection has an equal share of the time left among the servers
     /// still to try, a second at least and never more than is left.
     #[test]
@@ -1323,7 +1451,14 @@ mod tests {
             credentials_unread: false,
             deadline: started + Duration::from_secs(6),
         };
-        let looked_up = lookup_on(&[unconnectable, next], &query, |_| Vec::new());
+        let looked_up = lookup_on(
+            &[unconnectable, next],
+            &query,
+            Directory {
+                resolve: |_| Vec::new(),
+                ..DIRECTORY
+            },
+        );
         assert!(
             reached.load(std::sync::atomic::Ordering::SeqCst),
             "{looked_up:?}"
@@ -1334,18 +1469,15 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(6));
     }
+
     /// More than one account is all a search needs: a server that sends
     /// more, ignoring the size limit, is not read any further.
     #[test]
     fn a_search_reads_two_accounts_at_most() {
-        let entry = |name: &str| {
-            let mut attribute = ber::tlv(0x04, b"sAMAccountName");
-            attribute.extend(ber::tlv(0x31, &ber::tlv(0x04, name.as_bytes())));
-            let mut entry = ber::tlv(0x04, b"");
-            entry.extend(ber::tlv(0x30, &ber::tlv(0x30, &attribute)));
-            message(1, &ber::tlv(0x64, &entry))
-        };
-        let mut answer: Vec<u8> = ["a", "b", "c"].into_iter().flat_map(entry).collect();
+        let mut answer: Vec<u8> = ["a", "b", "c"]
+            .into_iter()
+            .flat_map(|name| account_entry(1, name))
+            .collect();
         answer.extend(message(1, &result(0x65, 0, "", &[])));
         let server = answering_server(answer);
         let mut connection = {
@@ -1458,7 +1590,7 @@ mod tests {
             credentials_unread: false,
             deadline: deadline(),
         };
-        match connection.lookup(&dc, &query, srv) {
+        match connection.lookup(&dc, &query, DIRECTORY) {
             Lookup::Searched { scope, accounts } => {
                 assert_eq!(scope, Scope::Domain);
                 assert_eq!(accounts.len(), 1, "{accounts:?}");
