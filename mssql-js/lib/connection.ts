@@ -99,6 +99,14 @@ export class SqlJsConnection implements QueryExecutor {
     return this.internal_connection.isMarsEnabled();
   }
 
+  /**
+   * Creates a MARS request on a session of its own. When a connection that
+   * broke while idle is recovered, the driver revokes every request created
+   * before the recovery except the one whose command recovered it. A revoked
+   * request refuses its commands before sending them, with an error whose
+   * message starts with `MARS request revoked: `; create a new request.
+   * `Request` runs such a command once more on a new request itself.
+   */
   async createRequest(): Promise<SqlJsRequest> {
     const internal_request = await this.internal_connection.createRequest();
     return new SqlJsRequest(internal_request);

@@ -4,7 +4,7 @@
 import { QueryExecutor, SqlJsConnection, SqlJsRequest } from './connection';
 import { DataType } from './datatypes';
 import { JsSqlDataTypes } from './datatypes/enums';
-import { SqlDataTypes, Parameter } from './generated';
+import { MARS_REQUEST_REVOKED, SqlDataTypes, Parameter } from './generated';
 import { decodeRawResult, RawResult } from './decode';
 
 type ColumnValue = number | string | boolean | Buffer | null | Date | bigint;
@@ -138,17 +138,21 @@ export class Request {
   async query(command: string): Promise<IResult> {
     if (this.connection.isMarsEnabled()) {
       if (this.params.length === 0) {
-        return resultOfRaw(await this.connection.queryRawOnNewRequest(command));
+        return resultOfRaw(
+          await onceMoreIfRevoked(() =>
+            this.connection.queryRawOnNewRequest(command),
+          ),
+        );
       }
-      const req: SqlJsRequest = await this.connection.createRequest();
-      try {
-        await req.execute(command, this.params);
-        const result: IResult = await this.createResultFast(req);
-        await req.closeQuery();
-        return result;
-      } finally {
-        await req.close();
-      }
+      return onNewMarsRequest(
+        this.connection,
+        (req) => req.execute(command, this.params),
+        async (req) => {
+          const result: IResult = await this.createResultFast(req);
+          await req.closeQuery();
+          return result;
+        },
+      );
     }
     if (this.params.length === 0) {
       return resultOfRaw(await this.connection.queryRaw(command));
@@ -161,23 +165,18 @@ export class Request {
 
   async execute(storedProcName: string): Promise<IResult> {
     if (this.connection.isMarsEnabled()) {
-      const req: SqlJsRequest = await this.connection.createRequest();
-      try {
-        return await this.executeOnTarget(storedProcName, req);
-      } finally {
-        await req.close();
-      }
+      return onNewMarsRequest(
+        this.connection,
+        (req) => req.executeProc(storedProcName, this.params),
+        (req) => this.procResult(req),
+      );
     }
-    return this.executeOnTarget(storedProcName, this.connection);
+    //will correctly run regardless if there are parameters or not
+    await this.connection.executeProc(storedProcName, this.params);
+    return this.procResult(this.connection);
   }
 
-  private async executeOnTarget(
-    storedProcName: string,
-    target: QueryExecutor,
-  ): Promise<IResult> {
-    //will correctly run regardless if there are parameters or not
-    await target.executeProc(storedProcName, this.params);
-
+  private async procResult(target: QueryExecutor): Promise<IResult> {
     let result: IResult = await this.createResultFast(target);
 
     let returnValues = await target.getReturnValues();
@@ -231,6 +230,58 @@ export class Request {
     }
 
     return reshapeRawToIResult(rawResults);
+  }
+}
+
+/**
+ * Whether `error` is the refusal of a MARS request that a sibling's recovery of
+ * the connection revoked. The request sent nothing, so the command can run
+ * once more on a new request.
+ */
+function isRevokedMarsRequest(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    error.message.startsWith(`${MARS_REQUEST_REVOKED}: `)
+  );
+}
+
+/** Runs `run`, and once more if its MARS request was revoked. */
+async function onceMoreIfRevoked<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (!isRevokedMarsRequest(error)) {
+      throw error;
+    }
+    return run();
+  }
+}
+
+/**
+ * Runs `start` on a new MARS request, then `finish`, and closes the request.
+ * When `start` is refused because a sibling's recovery revoked the request, it
+ * runs once more on another new request.
+ */
+async function onNewMarsRequest<T>(
+  connection: SqlJsConnection,
+  start: (req: SqlJsRequest) => Promise<void>,
+  finish: (req: SqlJsRequest) => Promise<T>,
+): Promise<T> {
+  for (let retried = false; ; retried = true) {
+    const req: SqlJsRequest = await connection.createRequest();
+    try {
+      try {
+        await start(req);
+      } catch (error) {
+        if (!retried && isRevokedMarsRequest(error)) {
+          continue;
+        }
+        throw error;
+      }
+      return await finish(req);
+    } finally {
+      await req.close();
+    }
   }
 }
 

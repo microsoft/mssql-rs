@@ -9,6 +9,7 @@ use std::{
 use mssql_tds::{
     connection::tds_client::{ResultSet, StatementResult, TdsClient, TdsRequest},
     core::TdsResult,
+    error::Error as TdsError,
     message::{
         parameters::rpc_parameters::{RpcParameter, StatusFlags},
         transaction_management::TransactionIsolationLevel,
@@ -96,6 +97,14 @@ pub struct Connection {
     pub(crate) mars_enabled: bool,
     pub(crate) mars_requests: MarsRequestRegistry,
 }
+
+/// Starts the message of a command refused because a sibling's recovery of the
+/// connection revoked its MARS request. `mssql-tds` revokes every request
+/// created before the recovery except the one that ran it, and refuses its
+/// next command before sending anything, so `lib/request.ts` runs the command
+/// once more on a new request.
+#[napi]
+pub const MARS_REQUEST_REVOKED: &str = "MARS request revoked";
 
 /// Concurrent MARS request handle backed by an independent `[MC-SMP]` session.
 #[napi]
@@ -257,11 +266,15 @@ async fn position_on_rows(
     Ok(())
 }
 
+const EXECUTE_FAILED: &str = "Failed to execute query";
+const EXECUTE_WITH_PARAMS_FAILED: &str = "Failed to execute query with parameters";
+const EXECUTE_PROC_FAILED: &str = "Failed to execute stored proc";
+
 async fn execute_on(target: &mut impl RequestTarget, query: String) -> napi::Result<()> {
     let first = target
         .execute(query)
         .await
-        .map_err(reason("Failed to execute query"))?;
+        .map_err(reason(EXECUTE_FAILED))?;
     position_on_rows(target, first).await
 }
 
@@ -273,7 +286,7 @@ async fn execute_with_params_on(
     let first = target
         .execute_sp_executesql(query, params)
         .await
-        .map_err(reason("Failed to execute query with parameters"))?;
+        .map_err(reason(EXECUTE_WITH_PARAMS_FAILED))?;
     position_on_rows(target, first).await
 }
 
@@ -285,7 +298,7 @@ async fn execute_proc_on(
     let first = target
         .execute_stored_procedure(stored_proc_name, named_params)
         .await
-        .map_err(reason("Failed to execute stored proc"))?;
+        .map_err(reason(EXECUTE_PROC_FAILED))?;
     position_on_rows(target, first).await
 }
 
@@ -321,7 +334,15 @@ async fn query_raw_on(target: &mut impl RequestTarget, query: String) -> napi::R
     let first = target
         .execute(query)
         .await
-        .map_err(reason("Failed to execute query"))?;
+        .map_err(reason(EXECUTE_FAILED))?;
+    raw_results_of(target, first).await
+}
+
+/// Every result set of the response `first` started, as `query_raw` returns them.
+async fn raw_results_of(
+    target: &mut impl RequestTarget,
+    first: StatementResult,
+) -> napi::Result<Vec<Buffer>> {
     let mut has_rows = matches!(first, StatementResult::Rows);
     if !has_rows {
         has_rows = target
@@ -406,11 +427,34 @@ impl MarsRequest {
     }
 }
 
+/// Maps the outcome of the command that starts a response on `request`,
+/// marking a revoked request's refusal with [`MARS_REQUEST_REVOKED`]: a usage
+/// error on an idle request whose generation is no longer its connection's.
+fn started_on<T>(
+    request: &TdsRequest,
+    started: TdsResult<T>,
+    context: &'static str,
+) -> napi::Result<T> {
+    started.map_err(|error| {
+        if matches!(error, TdsError::UsageError(_))
+            && !request.has_open_batch()
+            && !request.is_generation_current()
+        {
+            napi::Error::from_reason(format!("{MARS_REQUEST_REVOKED}: {context}: {error}"))
+        } else {
+            reason(context)(error)
+        }
+    })
+}
+
 #[napi]
 impl MarsRequest {
     #[napi]
     pub async fn execute(&self, query: String) -> napi::Result<()> {
-        execute_on(&mut *self.request().await?, query).await
+        let mut request = self.request().await?;
+        let started = RequestTarget::execute(&mut *request, query).await;
+        let first = started_on(&request, started, EXECUTE_FAILED)?;
+        position_on_rows(&mut *request, first).await
     }
 
     #[napi]
@@ -420,7 +464,10 @@ impl MarsRequest {
         params: Vec<Parameter>,
     ) -> napi::Result<()> {
         let params = convert_input_params(params)?;
-        execute_with_params_on(&mut *self.request().await?, query, params).await
+        let mut request = self.request().await?;
+        let started = RequestTarget::execute_sp_executesql(&mut *request, query, params).await;
+        let first = started_on(&request, started, EXECUTE_WITH_PARAMS_FAILED)?;
+        position_on_rows(&mut *request, first).await
     }
 
     #[napi]
@@ -430,12 +477,20 @@ impl MarsRequest {
         named_params: Vec<Parameter>,
     ) -> napi::Result<()> {
         let named_params = convert_proc_params(named_params)?;
-        execute_proc_on(&mut *self.request().await?, stored_proc_name, named_params).await
+        let mut request = self.request().await?;
+        let started =
+            RequestTarget::execute_stored_procedure(&mut *request, stored_proc_name, named_params)
+                .await;
+        let first = started_on(&request, started, EXECUTE_PROC_FAILED)?;
+        position_on_rows(&mut *request, first).await
     }
 
     #[napi]
     pub async fn query_raw(&self, query: String) -> napi::Result<Vec<Buffer>> {
-        query_raw_on(&mut *self.request().await?, query).await
+        let mut request = self.request().await?;
+        let started = RequestTarget::execute(&mut *request, query).await;
+        let first = started_on(&request, started, EXECUTE_FAILED)?;
+        raw_results_of(&mut *request, first).await
     }
 
     #[napi]
