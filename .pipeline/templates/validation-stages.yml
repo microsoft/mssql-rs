@@ -128,7 +128,11 @@ stages:
       poolName: ${{ parameters.poolName }}
       poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
       instanceId: build_arm
-      expectedSentinels: build_arm,build_win_arm
+      expectedConsumers:
+        - job: Build_Linux_ARM.__default
+          sentinel: build_arm
+        - job: Build_Windows_Arm.__default
+          sentinel: build_win_arm
       sqlImageTag: ${{ parameters.sqlImageTag }}
       jobCondition: and(not(canceled()), eq(variables['Build.Reason'], 'PullRequest'))
   - job: Build_Windows
@@ -164,6 +168,8 @@ stages:
           buildType: ${{ parameters.buildType }}
           testFilter: -E "not (test(connectivity))"
           enableOdbcE2E: true
+          runSqlPoolKeyTests: true
+          runRecoveryAuthTests: true
       - pwsh: |
           $ErrorActionPreference = 'Stop'
           $venv = Join-Path $env:AGENT_TEMPDIRECTORY 'pycore-platform-venv'
@@ -413,6 +419,7 @@ stages:
           architecture: x64
           buildType: ${{ parameters.buildType }}
           testFilter: -E 'not (test(connectivity))'
+          runRecoveryAuthTests: true
           enableJsBuild: true
           enableJsTest: true
           additionalPythonTestArgs: '--coverage'
@@ -531,7 +538,7 @@ stages:
           buildImage: 'ghcr.io/microsoft/mssql-rs/python-build/manylinux_2_28_aarch64_rust:latest'
           artifactName: 'Odbc_glibc228_arm64'
   - job: Build_MacOS
-    displayName: Build MacOS
+    displayName: Build and test macOS (no SQL Server)
     pool:
       name: Azure Pipelines
       vmImage: macOS-latest
@@ -554,6 +561,7 @@ stages:
           # Git-prepared JS security dependencies need actual macOS qualification.
           enableJsBuild: true
           enableTests: false
+          runSqlPoolKeyTests: true
       - ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
         - template: build-python-wheels-template.yml
           parameters:
@@ -592,17 +600,12 @@ stages:
           testFilter: -E 'not (test(connectivity))'
           enableClippy: false
           prebuildTests: true
+          runRecoveryAuthTests: true
+          includePythonLifecycleTests: true
           # The report takes ~12 minutes here and needs only the Rust test
           # data, so it runs alongside the ODBC e2e suite below.
           backgroundCoverageReport: true
           beforeTestSteps:
-            - script: |
-                set -euo pipefail
-                cargo nextest run --frozen --package mssql-tds --all-features --lib \
-                  -E 'test(cancellation_preserves_a_parser_paused_mid_row) | test(attention_timeout_while_draining_after_a_partial_row_retires_the_connection)'
-              displayName: Run deterministic transport cancellation tests (macOS, pre-SQL)
-              condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
-              timeoutInMinutes: 15
             # Covers Colima's 32m retry budget, SQL's 20m budget, and cleanup.
             - script: bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300
               displayName: 'Wait for Colima and SQL Server'
@@ -621,32 +624,6 @@ stages:
               displayName: 'Verify macOS SQL Server before tests'
               env:
                 SQL_PASSWORD: $(SQL_PASSWORD)
-      - script: |
-          set -euo pipefail
-          python -m venv "$AGENT_TEMPDIRECTORY/pycore-platform-venv"
-          source "$AGENT_TEMPDIRECTORY/pycore-platform-venv/bin/activate"
-          python -m pip install --quiet 'maturin>=1.0,<2.0' 'pytest>=7.0' 'pytest-asyncio>=0.21.0' 'python-dotenv>=1.0.0'
-          cd mssql-py-core
-          maturin develop
-          python tests/run_platform_lifecycle_tests.py
-        displayName: Run Python lifecycle tests (macOS)
-        condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
-        timeoutInMinutes: 20
-        env:
-          SQL_SERVER: localhost,1433
-          SQL_DATABASE: master
-          DB_USERNAME: sa
-          SQL_PASSWORD: $(SQL_PASSWORD)
-          TRUST_SERVER_CERTIFICATE: 'true'
-      - task: PublishTestResults@2
-        displayName: Publish Python lifecycle test results (macOS)
-        condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
-        inputs:
-          testResultsFormat: JUnit
-          testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/pytest-platform-lifecycle-results.xml
-          testRunTitle: $(System.PhaseName)-PythonLifecycle
-          failTaskOnFailedTests: true
-          failTaskOnMissingResultsFile: false
       - script: |
           set -euo pipefail
           if ! command -v cmake >/dev/null 2>&1; then
@@ -937,104 +914,6 @@ stages:
   condition: and(not(canceled()), eq(dependencies.InitializeValidation.result, 'Succeeded'), eq('${{ parameters.RunFuzz }}', 'false'), eq('${{ parameters.RunLongHaul }}', 'false'), or(ne(variables['Build.Reason'], 'PullRequest'), ne(dependencies.InitializeValidation.outputs['Initialize.SetDuplicateState.skipDuplicate'], 'true')))
   displayName: Build mssql-python
   jobs:
-  - job: Test_SQL_Pool_Keys
-    displayName: SQL-auth pool-key contracts
-    timeoutInMinutes: 90
-    strategy:
-      matrix:
-        Windows:
-          poolKeyImage: windows-latest
-        Linux:
-          poolKeyImage: ubuntu-latest
-        MacOS:
-          poolKeyImage: macOS-latest
-    pool:
-      name: Azure Pipelines
-      vmImage: $(poolKeyImage)
-    steps:
-      - task: UsePythonVersion@0
-        inputs:
-          versionSpec: '3.13'
-          addToPath: true
-        displayName: Use Python 3.13
-      - script: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
-        condition: and(succeeded(), eq(variables['Agent.OS'], 'Linux'))
-        displayName: Install Linux native crypto dependencies
-      - pwsh: |
-          $cargoHome = $env:CARGO_HOME
-          if ([string]::IsNullOrWhiteSpace($cargoHome)) {
-            $cargoHome = Join-Path $HOME '.cargo'
-          }
-          $cargoBin = Join-Path $cargoHome 'bin'
-          Write-Host "##vso[task.prependpath]$cargoBin"
-        displayName: Add Rust tools to PATH
-      - script: cargo install cargo-nextest --version 0.9.99 --locked
-        displayName: Install nextest
-      - script: python -m pip install --upgrade -r mssql-py-core/tests/requirements-pool-key.txt
-        displayName: Install latest supported Python consumer
-      - script: python .pipeline/scripts/run-sql-pool-keys.py
-        displayName: Verify native and real-parser key contracts
-      - pwsh: ./scripts/generate_mock_tds_server_certs.ps1
-        condition: and(succeeded(), eq(variables['Agent.OS'], 'Windows_NT'))
-        displayName: Generate Windows mock TLS identity
-      - script: bash scripts/generate_mock_tds_server_certs.sh
-        condition: and(succeeded(), ne(variables['Agent.OS'], 'Windows_NT'))
-        displayName: Generate Unix mock TLS identity
-      - pwsh: |
-          $ErrorActionPreference = 'Stop'
-          $venv = Join-Path '$(Agent.TempDirectory)' 'recovery-auth-venv'
-          python -m venv $venv
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $python = if ($IsWindows) {
-            Join-Path $venv 'Scripts/python.exe'
-          } else {
-            Join-Path $venv 'bin/python'
-          }
-          $env:PYO3_PYTHON = $python
-          if ($IsMacOS) {
-            $env:MACOSX_DEPLOYMENT_TARGET = '10.15'
-            $env:OPENSSL_DIR = & brew --prefix openssl@3
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          & $python -m pip install 'maturin>=1.0,<2.0' 'pytest>=7.0' 'pytest-asyncio>=0.21.0' 'python-dotenv>=1.0.0' 'azure-identity>=1.25.3' 'aiohttp>=3.12'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $wheels = Join-Path '$(Agent.TempDirectory)' 'recovery-auth-wheels'
-          foreach ($manifest in @('mssql-py-core/Cargo.toml', 'mssql-mock-tds-py/Cargo.toml')) {
-            & $python -m maturin build --manifest-path $manifest --interpreter $python --auditwheel skip --out $wheels
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          foreach ($wheel in Get-ChildItem $wheels -Filter '*.whl') {
-            & $python -m pip install --no-deps $wheel.FullName
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          $junit = '$(Agent.TempDirectory)/recovery-auth-junit.xml'
-          & $python -m pytest mssql-py-core/tests/test_async_entra_id_token_factory.py mssql-py-core/tests/test_async_entra_id_connect.py mssql-py-core/tests/test_async_entra_builtin_credentials.py mssql-py-core/tests/test_async_entra_recovery.py -q --tb=short -ra --junitxml=$junit
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $suites = @(([xml](Get-Content $junit -Raw)).SelectNodes('//testsuite'))
-          $testCount = ($suites | Measure-Object -Property tests -Sum).Sum
-          if ($testCount -lt 1 -or ($suites | Where-Object { [int]$_.skipped -gt 0 })) {
-            throw 'Recovery authentication contracts must execute without skipped tests.'
-          }
-        displayName: Build fresh extensions and verify Python recovery authentication
-      - task: PublishTestResults@2
-        condition: succeededOrFailed()
-        inputs:
-          testResultsFormat: JUnit
-          testResultsFiles: '**/nextest/ci/junit.xml'
-          testRunTitle: SQL pool-key contracts $(Agent.OS)
-          failTaskOnFailedTests: true
-          failTaskOnMissingResultsFile: true
-        displayName: Publish key-contract test results
-      - task: PublishTestResults@2
-        condition: succeededOrFailed()
-        inputs:
-          testResultsFormat: JUnit
-          testResultsFiles: '$(Agent.TempDirectory)/recovery-auth-junit.xml'
-          testRunTitle: Python recovery authentication $(Agent.OS)
-          failTaskOnFailedTests: true
-          failTaskOnMissingResultsFile: true
-        displayName: Publish Python recovery-authentication results
-
   - job: Build_mssql_python_MacOS
     displayName: Build mssql-python macOS (cross-repo)
     timeoutInMinutes: 120
@@ -1122,7 +1001,8 @@ stages:
     # host. In shared mode this stage owns ONE host (shared_musl) that both
     # matrices consume, so we don't allocate a second SQL host agent. Each
     # matrix publishes its own teardown sentinels (ODBC prefixed 'odbc_'); the
-    # host releases once every expected sentinel arrives.
+    # host tracks job results and fails with any failed consumer so failed-job
+    # reruns restart it.
     - ${{ if eq(parameters.sqlInstanceMode, 'shared') }}:
       - template: sql-host-template.yml
         parameters:
@@ -1130,7 +1010,15 @@ stages:
           poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
           instanceId: shared_musl
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          expectedSentinels: 'Alpine3_18,Alpine3_21,odbc_Alpine3_18,odbc_Alpine3_21'
+          expectedConsumers:
+            - job: Test_Matrix_alpine_arm64.Alpine3_18
+              sentinel: Alpine3_18
+            - job: Test_Matrix_alpine_arm64.Alpine3_21
+              sentinel: Alpine3_21
+            - job: Test_Odbc_Matrix_arm64.Alpine3_18
+              sentinel: odbc_Alpine3_18
+            - job: Test_Odbc_Matrix_arm64.Alpine3_21
+              sentinel: odbc_Alpine3_21
       - template: test-matrix-template-alpine_arm64.yml
         parameters:
           sqlHostPoolName: ${{ parameters.poolName }}
@@ -1294,7 +1182,31 @@ stages:
           poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
           instanceId: shared
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          expectedSentinels: 'DebianBookworm,AzLinux3,RHEL9,OracleLinux9,SLES15,Ubuntu22,Ubuntu24,odbc_DebianBookworm,odbc_Ubuntu22,odbc_Ubuntu24,odbc_AzLinux3,odbc_RHEL8'
+          expectedConsumers:
+            - job: Test_Matrix_arm64.DebianBookworm
+              sentinel: DebianBookworm
+            - job: Test_Matrix_arm64.AzLinux3
+              sentinel: AzLinux3
+            - job: Test_Matrix_arm64.RHEL9
+              sentinel: RHEL9
+            - job: Test_Matrix_arm64.OracleLinux9
+              sentinel: OracleLinux9
+            - job: Test_Matrix_arm64.SLES15
+              sentinel: SLES15
+            - job: Test_Matrix_arm64.Ubuntu22
+              sentinel: Ubuntu22
+            - job: Test_Matrix_arm64.Ubuntu24
+              sentinel: Ubuntu24
+            - job: Test_Odbc_Matrix_arm64.DebianBookworm
+              sentinel: odbc_DebianBookworm
+            - job: Test_Odbc_Matrix_arm64.Ubuntu22
+              sentinel: odbc_Ubuntu22
+            - job: Test_Odbc_Matrix_arm64.Ubuntu24
+              sentinel: odbc_Ubuntu24
+            - job: Test_Odbc_Matrix_arm64.AzLinux3
+              sentinel: odbc_AzLinux3
+            - job: Test_Odbc_Matrix_glibc228_arm64.RHEL8
+              sentinel: odbc_RHEL8
       - template: test-matrix-template-arm64.yml
         parameters:
           sqlHostPoolName: ${{ parameters.poolName }}
@@ -1354,7 +1266,7 @@ stages:
       # glibc-2.28 arm64 track: driver + ctest prebuilt on manylinux_2_28 aarch64
       # (glibc 2.28, OpenSSL 1.1) so they load on RHEL 8 / UBI 8 arm64. Shares the
       # same cross-pool x64 SQL host; teardown sentinel odbc_RHEL8 is enumerated
-      # in the shared host's expectedSentinels above.
+      # in the shared host's expectedConsumers above.
       - template: test-matrix-odbc-template-arm64.yml
         parameters:
           sqlHostPoolName: ${{ parameters.poolName }}

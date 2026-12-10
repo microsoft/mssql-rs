@@ -29,10 +29,9 @@ def run_wrapper(tmp_path):
         if os.name == "nt":
             pytest.skip("Bash execution is enforced by the Linux pipeline job")
         pytest.fail("Bash is required for the Cargo credential regression tests")
-    shutil.copyfile(
-        _ROOT / ".pipeline" / "scripts" / "docker-cargo-run.sh",
-        tmp_path / "docker-cargo-run.sh",
-    )
+    wrapper = Path(".pipeline") / "scripts" / "docker-cargo-run.sh"
+    (tmp_path / wrapper.parent).mkdir(parents=True)
+    shutil.copyfile(_ROOT / wrapper, tmp_path / wrapper)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "docker").write_text(
@@ -65,7 +64,7 @@ esac
         newline="\n",
     )
 
-    def run(values):
+    def run(values, script="bash .pipeline/scripts/docker-cargo-run.sh " + shlex.join(_ARGS)):
         env = {
             key: value for key, value in os.environ.items()
             if not key.startswith("CARGO_") and key not in ("BUILD_REASON", "DOCKER_RUN_EXIT")
@@ -78,7 +77,7 @@ esac
         # Keep quoting out of the Windows WSL launcher's command-line parser.
         (tmp_path / "invoke.sh").write_text(
             setup + 'chmod +x bin/docker bin/df; export PATH="$PWD/bin:$PATH"; '
-            "exec bash ./docker-cargo-run.sh " + shlex.join(_ARGS) + "\n",
+            + script + "\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -184,24 +183,47 @@ def wrapper_steps(value):
             yield from wrapper_steps(child)
 
 
+def test_recovery_container_does_not_mount_host_python(run_wrapper):
+    steps = wrapper_steps(load_template("build-template-container.yml"))
+    recovery = next(step for step in steps if "run_recovery_auth_tests.sh" in step["script"])
+    result, args, _ = run_wrapper({"BUILD_REASON": "PullRequest"}, recovery["script"])
+    assert result.returncode == 0, result.stderr
+    mounts = [args[index + 1] for index, arg in enumerate(args) if arg == "-v"]
+    assert [mount.rsplit(":", 1)[-1] for mount in mounts] == [
+        "/workspace", "/root/.cargo/registry", "/root/.cargo/git"
+    ]
+    assert args[-2:] == ["bash", "/workspace/.pipeline/scripts/run_recovery_auth_tests.sh"]
+
+
 @pytest.mark.parametrize(
-    ("template", "count", "shared"),
+    ("template", "count", "shared", "non_pr"),
     [
-        ("build-template-container.yml", 11, {"Build in Container", "Build JavaScript bindings"}),
-        ("build-template-alpine.yml", 1, {"Rust Alpine container build"}),
-        ("test-mssql-python-odbc-template.yml", 1, {"Build mssql-odbc driver"}),
-        ("validation-stages.yml", 1, set()),
+        (
+            "build-template-container.yml", 13,
+            {
+                "Build in Container",
+                "Build JavaScript bindings",
+                "Build extensions and verify Python recovery authentication",
+            },
+            {"Run SQL-auth pool-key contracts (mssql-py-core)"},
+        ),
+        ("build-template-alpine.yml", 1, {"Rust Alpine container build"}, set()),
+        ("test-mssql-python-odbc-template.yml", 1, {"Build mssql-odbc driver"}, set()),
+        ("validation-stages.yml", 1, set(), set()),
     ],
 )
-def test_pr_capable_callers_do_not_receive_feed_credentials(template, count, shared):
+def test_pr_capable_callers_do_not_receive_feed_credentials(template, count, shared, non_pr):
     steps = list(wrapper_steps(load_template(template)))
     assert len(steps) == count
     assert {step["displayName"] for step in steps} >= shared
+    assert {step["displayName"] for step in steps} >= non_pr
     for step in steps:
         env = step.get("env", {})
         assert not any(name in env for name in (*_TOKENS, *_PROVIDERS))
-        if step["displayName"] in shared:
+        if step["displayName"] in shared | non_pr:
             assert env[_NON_PR_ENV] == {name: f"$({name})" for name in _TOKENS}
+            if step["displayName"] in non_pr and "condition" in step:
+                assert "ne(variables['Build.Reason'], 'PullRequest')" in step["condition"]
         else:
             assert "eq(variables['Build.Reason'], 'PullRequest')" in step["condition"]
             assert _NON_PR_ENV not in env

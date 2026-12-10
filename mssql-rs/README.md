@@ -129,7 +129,8 @@ on checkout.
 
 Wire streams remain reusable when dropped between fully yielded rows; dropping
 a stream while its I/O is pending marks the connection dead. Cancelling only
-`stream.next()` retains the internal future if you keep the stream and resume it.
+`stream.next()` on the `Stream`-based APIs retains the internal future if you keep
+the stream and resume it.
 Unpolled futures, unused bulk builders, and buffered result streams do not poison
 the connection. Completed SQL errors retain the native driver's liveness outcome.
 A failed or cancelled session reset always retires the connection.
@@ -140,6 +141,40 @@ polling through cleanup; an external timeout that drops the operation is differe
 Direct calls through `inner_mut()` bypass the driver's guards: after abandoning
 native I/O, mark the native client dead and discard it instead of returning it
 to a pool as healthy. See the `Client` rustdoc for the full contract.
+
+### Raw batch streaming
+
+`Client::simple_query_batch` streams rowsets and affected-row counts from a single
+raw SQL execution. Empty rowsets still emit start and end events.
+`NoRows { rows_affected: None }` means the server did not report a count, not
+that it affected zero rows. `ResultSetEnd { row_count }` carries the optional
+DONE count for a rowset, which can be a SELECT row total.
+
+```rust
+use mssql_rs::{BatchItem, ExecuteOptions};
+
+let mut batch = client.simple_query_batch(sql, ExecuteOptions::new().timeout_secs(30));
+let mut rows_seen = 0;
+while let Some(item) = batch.next_item().await? {
+    match item {
+        BatchItem::Row(_row) => {
+            rows_seen += 1;
+            if rows_seen == 100 {
+                batch.cancel(5).await?;
+                break;
+            }
+        }
+        BatchItem::NoRows { rows_affected } => println!("Affected rows: {rows_affected:?}"),
+        _ => {}
+    }
+}
+```
+
+The request timeout and the ATTENTION cleanup timeout are separate. Await
+`cancel` to stop reading and settle the connection; dropping the batch between
+reads does not send ATTENTION. Cancellation does not roll back SQL effects.
+Rows are decoded one at a time, so a caller can cap how much it retains, but a
+single large row is materialized before it is delivered.
 
 ## Spatial values
 
@@ -185,6 +220,35 @@ Requires the platform TLS dependencies and a working TCP stack.
 
 Requires the platform TLS dependencies. Supply the JWT yourself, typically via
 `azure_identity` or MSAL.
+
+### Challenge-time token authentication (`AuthMethod::token_provider`)
+
+Implement `mssql_rs::TokenProvider` with `#[async_trait::async_trait]`
+and pass your provider to `cfg.authentication(AuthMethod::token_provider(provider))`.
+`Client::connect` calls `acquire_token` only after receiving a FedAuthInfo
+challenge, passing the server's SPN and STS URL plus the configured credential
+flow. Check the SPN against your expected audience, and validate the STS URL if
+your credential implementation uses it, before acquiring a token. Return a
+`TokenProviderError::Rejected` error to abort login without retrying or sending a
+token. `Transient` errors are retried according to `connect_retry_count`, and
+`Cancelled` stops without retrying. Retries apply before a server redirect;
+after routing, a failure on the target endpoint is terminal. Return the JWT as
+a Rust string. Keep TLS certificate validation enabled in production.
+
+### Connection timeouts and retries
+
+To set separate network and login budgets, use
+`cfg.connect_timeout(5).login_timeout(Some(20))`. The first value limits each
+TCP connect attempt; the second bounds connection attempts, retries, TLS and
+authentication, including token acquisition. It does not interrupt SQL Browser
+instance discovery or LocalDB startup. Both timeouts default to 15 seconds.
+`connect_timeout(0)` restores the
+per-attempt default without changing the login deadline. `login_timeout(None)`
+restores the default login deadline; `login_timeout(Some(0))` disables only
+that deadline. `connect_retry_interval` sets a delay of 1–60 seconds between
+retries. `connect_retry_count` accepts 0–255 and controls both initial login
+retries and recovery after an idle connection failure; setting it to `0`
+disables both. Invalid retry values fail before network access begins.
 
 ### Integrated authentication (`AuthMethod::Integrated`) — Linux / macOS
 

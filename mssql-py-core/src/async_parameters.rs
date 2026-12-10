@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use mssql_tds::core::TdsResult;
+use mssql_tds::datatypes::sql_json::SqlJson;
 use mssql_tds::datatypes::sql_string::SqlString;
 use mssql_tds::datatypes::sql_tvp::{TvpColumnDef, TvpTableData, TvpTypeName};
 use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
@@ -12,6 +13,7 @@ use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
+use crate::json::JsonSnapshot;
 use crate::types::{ParameterHint, py_to_sql_type, py_to_sql_type_with_hint, tvp_column_sql_type};
 
 /// Comparable SQL declaration metadata used to decide whether a prepared
@@ -717,7 +719,18 @@ fn rpc_parameter(
     // sp_describe_undeclared_parameters. The existing private path is specific
     // to Always Encrypted, so an unhinted Python None falls back to NVARCHAR(1).
     // TODO(performance): Benchmark representative scalar binding conversions.
-    let (value, status) = if let Ok(tvp) = value.extract::<PyRef<'_, PyTableValuedParameter>>() {
+    let (value, status) = if let Ok(snapshot) = value.cast::<JsonSnapshot>() {
+        if hint.is_some_and(|hint| !hint.supports_json_snapshot()) {
+            return Err(PyTypeError::new_err(
+                "_JsonSnapshot requires no input hint or SQL_JSON (244) with zero size and scale",
+            ));
+        }
+        // Each request owns its bytes independently of the reusable Python carrier.
+        (
+            SqlType::Json(Some(SqlJson::new(snapshot.get().text.as_bytes().to_vec()))),
+            StatusFlags::NONE,
+        )
+    } else if let Ok(tvp) = value.extract::<PyRef<'_, PyTableValuedParameter>>() {
         if hint.is_some() {
             return Err(PyTypeError::new_err(
                 "setinputsizes hints cannot be applied to a TableValuedParameter",
@@ -907,13 +920,111 @@ fn rewrite_placeholders(sql: &str, named: bool) -> PyResult<(String, Vec<Placeho
 #[cfg(test)]
 mod tests {
     use super::{
-        ParameterMetadata, build_tvp_table, rewrite_placeholders, sql_type_metadata,
-        tvp_column_definition,
+        ParameterBindingPlan, ParameterMetadata, bind_parameters, build_tvp_table,
+        rewrite_placeholders, rpc_parameter, sql_type_metadata, tvp_column_definition,
     };
+    use crate::json::JsonSnapshot;
     use crate::types::ParameterHint;
     use mssql_tds::datatypes::sqltypes::SqlType;
-    use pyo3::types::PyAnyMethods;
+    use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyList, PyTuple};
     use pyo3::{IntoPyObject, Python};
+
+    #[test]
+    fn json_snapshot_binding_preserves_text_and_owns_bytes_after_python_release() {
+        let texts = [
+            String::new(),
+            " {\"a\":1,\"a\":2,\"n\":null,\"s\":\"\u{1f600}\\u0000\"} \n".to_string(),
+            "null".to_string(),
+            "not valid JSON".to_string(),
+            format!("[\"{}\"]", "\u{1f600}".repeat(20_000)),
+        ];
+        for text in texts {
+            let parameters = Python::attach(|py| {
+                let snapshot = py.get_type::<JsonSnapshot>().call1((&text,)).unwrap();
+                let parameters = PyTuple::new(py, [&snapshot]).unwrap();
+                let (_, bound, metadata) =
+                    bind_parameters("SELECT ?".into(), &parameters, None).unwrap();
+                assert_eq!(metadata, [ParameterMetadata::Scalar("json")]);
+                bound
+            });
+            let SqlType::Json(Some(json)) = parameters[0].get_value().unwrap() else {
+                panic!("snapshot must bind native JSON");
+            };
+            assert_eq!(json.bytes, text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn json_snapshot_binding_handles_named_positional_and_batch_rows() {
+        Python::attach(|py| {
+            let text = " [null, {\"a\": 1}] ";
+            let snapshot = py.get_type::<JsonSnapshot>().call1((text,)).unwrap();
+            let named = PyDict::new(py);
+            named.set_item("doc", &snapshot).unwrap();
+            let positional = PyList::new(py, [&snapshot, &snapshot]).unwrap();
+            for (sql, row, is_named) in [
+                ("SELECT %(doc)s, %(doc)s", named.as_any(), true),
+                ("SELECT ?, ?", positional.as_any(), false),
+            ] {
+                let arguments = PyTuple::new(py, [row]).unwrap();
+                let (_, parameters, metadata) =
+                    bind_parameters(sql.into(), &arguments, None).unwrap();
+                let plan = ParameterBindingPlan::new(sql, is_named).unwrap();
+                let (batch_parameters, batch_metadata) = plan.bind_row(row, None).unwrap();
+                assert_eq!(metadata, batch_metadata);
+                for parameter in parameters.iter().chain(&batch_parameters) {
+                    let SqlType::Json(Some(json)) = parameter.get_value().unwrap() else {
+                        panic!("snapshot must bind native JSON");
+                    };
+                    assert_eq!(json.bytes, text.as_bytes());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn json_snapshot_rejects_conflicting_hints_for_execute_and_batch() {
+        Python::attach(|py| {
+            let snapshot = py.get_type::<JsonSnapshot>().call1(("{}",)).unwrap();
+            let row = PyTuple::new(py, [&snapshot]).unwrap();
+            let plan = ParameterBindingPlan::new("SELECT ?", false).unwrap();
+            for (sql_type, size, scale) in [(12, 0, 0), (4, 0, 0), (244, 1, 0), (244, 0, 1)] {
+                let hints = [ParameterHint::new(sql_type, size, scale).unwrap()];
+                let error = bind_parameters("SELECT ?".into(), &row, Some(&hints)).unwrap_err();
+                assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+                assert!(error.to_string().contains("zero size and scale"));
+                assert!(plan.bind_row(row.as_any(), Some(&hints)).is_err());
+            }
+            let hints = [ParameterHint::new(244, 0, 0).unwrap()];
+            bind_parameters("SELECT ?".into(), &row, Some(&hints)).unwrap();
+            plan.bind_row(row.as_any(), Some(&hints)).unwrap();
+        });
+    }
+
+    #[test]
+    fn json_snapshot_preserves_existing_null_and_hinted_container_semantics() {
+        Python::attach(|py| {
+            let hint = ParameterHint::new(244, 0, 0).unwrap();
+            let none = py.None();
+            let (unhinted, _) = rpc_parameter("@p".into(), none.bind(py), None).unwrap();
+            assert_eq!(unhinted.get_value().unwrap(), &SqlType::NVarchar(None, 1));
+            let (hinted, _) = rpc_parameter("@p".into(), none.bind(py), Some(&hint)).unwrap();
+            assert_eq!(hinted.get_value().unwrap(), &SqlType::Json(None));
+            let document = PyDict::new(py);
+            document.set_item("n", py.None()).unwrap();
+            let list = PyList::new(py, [py.None()]).unwrap();
+            for (value, expected) in [
+                (document.as_any(), "{\"n\": null}"),
+                (list.as_any(), "[null]"),
+            ] {
+                let (parameter, _) = rpc_parameter("@p".into(), value, Some(&hint)).unwrap();
+                let SqlType::Json(Some(json)) = parameter.get_value().unwrap() else {
+                    panic!("hinted container must bind JSON");
+                };
+                assert_eq!(json.bytes, expected.as_bytes());
+            }
+        });
+    }
 
     #[test]
     fn image_metadata_retains_its_legacy_declaration() {

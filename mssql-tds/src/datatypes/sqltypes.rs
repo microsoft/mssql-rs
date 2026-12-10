@@ -1721,10 +1721,11 @@ impl SqlType {
 
                 let data_len = data.len();
 
-                // Write the data chunk length, which is the same as PLP length.
-                packet_writer.write_u32_async(data_len as u32).await?;
-
-                packet_writer.write_async(data).await?;
+                // A zero-length chunk is already the PLP terminator.
+                if data_len != 0 {
+                    packet_writer.write_u32_async(data_len as u32).await?;
+                    packet_writer.write_async(data).await?;
+                }
 
                 // Write a zero-length PLP chunk terminator to signal the end of the PLP stream.
                 packet_writer.write_u32_async(0).await?;
