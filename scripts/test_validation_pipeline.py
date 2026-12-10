@@ -35,110 +35,26 @@ def load_template(name):
     return yaml.safe_load((_TEMPLATES / name).read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize(
-    "catalog_output,expected_exit",
-    [
-        ("[  PASSED  ] 3 tests.", 0),
-        ("[  PASSED  ] 2 tests.\n[  SKIPPED ] 1 test.", 1),
-        ("[==========] 0 tests from 0 test suites ran.", 1),
-    ],
-)
-def test_native_json_catalog_comparison_requires_executed_unskipped_cases(
-    tmp_path, catalog_output, expected_exit
-):
-    script = (_ROOT / ".pipeline" / "scripts" / "run-native-json-parity-unix.sh").read_text(
-        encoding="utf-8"
-    )
-    validator = script.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-    for leg in ("mssql-odbc", "msodbcsql"):
-        root = ET.Element("testsuite")
-        for name in (
-            "json_result_test",
-            "json_result_test_mt",
-            "json_catalog_test",
-            "json_catalog_test_mt",
-        ):
-            case = ET.SubElement(root, "testcase", name=name)
-            # Retain the Unix result suite's existing SharedStmt exclusion.
-            ET.SubElement(case, "system-out").text = (
-                catalog_output
-                if "catalog" in name
-                else "[  PASSED  ] 7 tests.\n[  SKIPPED ] SharedStmt"
-            )
-        ET.ElementTree(root).write(tmp_path / f"junit-{leg}.xml", encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, "-c", validator, str(tmp_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == expected_exit, result.stdout + result.stderr
+def native_test_steps(template):
+    return [
+        item
+        for step in template["steps"]
+        for item in step.get("${{ if eq(parameters.enableTests, true) }}", [])
+    ]
 
 
-@pytest.mark.skipif(shutil.which("pwsh") is None, reason="PowerShell is required")
-@pytest.mark.parametrize(
-    "fault",
-    [None, "missing-entry", "duplicate-entry", "failed-entry", "skipped-entry",
-     "inner-skip", "zero-tests", "missing-summary", "missing-output"],
-)
-def test_windows_json_gate_rejects_incomplete_execution(tmp_path, fault):
-    root = ET.Element("testsuite")
-    for name in (
-        "json_result_test", "json_result_test_mt",
-        "json_catalog_test", "json_catalog_test_mt",
-    ):
-        case = ET.SubElement(root, "testcase", name=name)
-        ET.SubElement(case, "system-out").text = "[  PASSED  ] 3 tests."
-    case = root[-1]
-    if fault == "missing-entry":
-        root.remove(case)
-    elif fault == "duplicate-entry":
-        case.set("name", root[0].get("name"))
-    elif fault in ("failed-entry", "skipped-entry"):
-        ET.SubElement(case, "failure" if fault == "failed-entry" else "skipped")
-    elif fault == "inner-skip":
-        case.find("system-out").text += "\n[  SKIPPED ] 1 test."
-    elif fault == "zero-tests":
-        case.find("system-out").text = "[  PASSED  ] 0 tests."
-    elif fault == "missing-summary":
-        case.find("system-out").text = "[==========] Running 3 tests."
-    elif fault == "missing-output":
-        case.remove(case.find("system-out"))
-    path = tmp_path / "junit.xml"
-    ET.ElementTree(root).write(path, encoding="utf-8")
-    result = subprocess.run(
-        ["pwsh", "-NoProfile", "-File",
-         str(_ROOT / ".pipeline" / "scripts" / "assert-json-test-results.ps1"),
-         "-Path", str(path)],
-        capture_output=True, text=True, timeout=30,
-    )
-    assert (result.returncode == 0) == (fault is None), result.stdout + result.stderr
-
-
-def test_temporary_json_stage_keeps_private_references_out_of_pr_validation():
+def test_shared_validation_has_no_branch_specific_jobs():
     pipeline = yaml.safe_load(
         (_ROOT / ".pipeline" / "validation-pipeline.yml").read_text(encoding="utf-8")
     )
-    stage = next(s for s in pipeline["stages"] if s.get("stage") == "Json_Catalog_PR_Validation")
-    for scope in (
-        "eq(variables['System.TeamProject'], 'public')",
-        "eq(variables['Build.Reason'], 'PullRequest')",
-        "eq(variables['Build.Repository.Name'], 'microsoft/mssql-rs')",
-        "eq(variables['System.PullRequest.PullRequestNumber'], '920')",
-        "eq(variables['System.PullRequest.SourceBranch'], 'dev/parulmahajan/json-catalog-discovery')",
-    ):
-        assert scope in stage["condition"]
-    job = stage["jobs"][0]
-    assert job["pool"]["name"] == "RUST-PUBLIC-X64-WUS3"
-    assert not any(step.get("task") == "DownloadPipelineArtifact@2" for step in job["steps"])
-    run = next(s for s in job["steps"] if "pwsh" in s)
-    assert "-CompareWithMsodbcsql" not in run["pwsh"]
-    assert "-MsodbcsqlDll" not in run["pwsh"]
-    assert "-FilterTests '^json_(result|catalog)_test(_mt)?$'" in run["pwsh"]
-    assert "assert-json-test-results.ps1" in run["pwsh"]
-    assert run["env"]["ODBC_E2E_FULL_TEST_OUTPUT"] == "1"
-    assert run["env"]["MSSQL_ODBC_MT_SKIP_MODES"] == "none"
-    assert all("native-json-parity" not in s.get("template", "") for s in job["steps"])
+    assert len(pipeline["stages"]) == 1
+    assert pipeline["stages"][0]["template"] == "templates/validation-stages.yml"
+    fuzz = yaml.safe_load(
+        (_ROOT / ".pipeline" / "fuzz-pipeline.yml").read_text(encoding="utf-8")
+    )
+    assert fuzz["extends"]["template"] == "validation-pipeline.yml"
+    assert fuzz["extends"]["parameters"]["RunFuzz"] is True
+    assert pipeline["stages"][0]["parameters"]["RunFuzz"] == "${{ parameters.RunFuzz }}"
 
 
 @pytest.fixture
@@ -348,11 +264,7 @@ def test_container_tests_fetch_locked_dependencies_before_frozen_run(tmp_path, f
 
 
 def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
-    steps = next(
-        step["${{ if eq(parameters.enableTests, true) }}"]
-        for step in load_template("build-template.yml")["steps"]
-        if "${{ if eq(parameters.enableTests, true) }}" in step
-    )
+    steps = native_test_steps(load_template("build-template.yml"))
     run = next(
         step for step in steps
         if isinstance(step, dict)
@@ -375,6 +287,9 @@ def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
         "DB_PORT": "1433",
         "DB_USERNAME": "sa",
         "TRUST_SERVER_CERTIFICATE": "true",
+        "${{ if eq(parameters.runSqlPoolKeyTests, true) }}": {
+            "PYO3_PYTHON": "$(POOL_KEY_PYTHON)"
+        },
     }
     publish = next(
         step for step in steps
@@ -1436,19 +1351,6 @@ def test_macos_startup_budgets_allow_a_full_retry_and_fit_outer_limits():
     rust = next(step for step in tests["steps"] if step.get("template") == "build-template.yml")
     python = load_template("test-mssql-python-macos-template.yml")["steps"]
     before_test_steps = rust["parameters"]["beforeTestSteps"]
-    cancellation_tests = next(
-        step for step in before_test_steps
-        if step.get("displayName") == "Run deterministic transport cancellation tests (macOS, pre-SQL)"
-    )
-    assert cancellation_tests["displayName"] == (
-        "Run deterministic transport cancellation tests (macOS, pre-SQL)"
-    )
-    assert cancellation_tests["timeoutInMinutes"] == 15
-    assert "cancellation_preserves_a_parser_paused_mid_row" in cancellation_tests["script"]
-    assert (
-        "attention_timeout_while_draining_after_a_partial_row_retires_the_connection"
-        in cancellation_tests["script"]
-    )
     joins = [
         next(step for step in before_test_steps if step.get("displayName") == "Wait for Colima and SQL Server"),
         next(step for step in python if step.get("displayName") == "Wait for Colima and SQL Server"),
@@ -1674,10 +1576,7 @@ def test_build_template_test_overlap_parameters():
     assert params["backgroundCoverageReport"] == {
         "name": "backgroundCoverageReport", "type": "boolean", "default": False,
     }
-    steps = next(
-        step["${{ if eq(parameters.enableTests, true) }}"] for step in template["steps"]
-        if isinstance(step, dict) and "${{ if eq(parameters.enableTests, true) }}" in step
-    )
+    steps = native_test_steps(template)
     keys = [
         step if isinstance(step, str) else next(iter(step)) if len(step) == 1 else None
         for step in steps
@@ -2296,10 +2195,6 @@ def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
     assert rust["parameters"]["prebuildTests"] is True
     assert rust["parameters"]["backgroundCoverageReport"] is True
     before_test_steps = rust["parameters"]["beforeTestSteps"]
-    cancellation_tests = next(
-        step for step in before_test_steps
-        if step.get("displayName") == "Run deterministic transport cancellation tests (macOS, pre-SQL)"
-    )
     join_sql = next(
         step for step in before_test_steps
         if step.get("displayName") == "Wait for Colima and SQL Server"
@@ -2308,15 +2203,7 @@ def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
         step for step in before_test_steps
         if step.get("displayName") == "Verify macOS SQL Server before tests"
     )
-    assert cancellation_tests["displayName"] == (
-        "Run deterministic transport cancellation tests (macOS, pre-SQL)"
-    )
-    assert cancellation_tests["condition"] == _PR
-    assert "cancellation_preserves_a_parser_paused_mid_row" in cancellation_tests["script"]
-    assert (
-        "attention_timeout_while_draining_after_a_partial_row_retires_the_connection"
-        in cancellation_tests["script"]
-    )
+    assert before_test_steps == [join_sql, verify]
     assert join_sql["script"] == (
         'bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300'
     )
@@ -2400,40 +2287,54 @@ def test_windows_and_macos_run_python_lifecycle_tests():
     build = next(stage for stage in stages if stage["stage"] == "Build")
     jobs = {job.get("job"): job for job in build["jobs"]}
 
-    for job_name, display_name, publish_name, command_key in (
-        (
-            "Build_Windows",
-            "Run Python lifecycle tests (Windows)",
-            "Publish Python lifecycle test results (Windows)",
-            "pwsh",
-        ),
-        (
-            "Test_MacOS",
-            "Run Python lifecycle tests (macOS)",
-            "Publish Python lifecycle test results (macOS)",
-            "script",
-        ),
-    ):
-        step = next(
-            item for item in jobs[job_name]["steps"]
-            if item.get("displayName") == display_name
-        )
-        publish = next(
-            item for item in jobs[job_name]["steps"]
-            if item.get("displayName") == publish_name
-        )
-        assert command_key in step
-        assert "tests/run_platform_lifecycle_tests.py" in step[command_key]
-        assert step["condition"] == _PR
-        assert step["timeoutInMinutes"] == 20
-        assert step["env"] == {
-            "SQL_SERVER": "localhost,1433",
-            "SQL_DATABASE": "master",
-            "DB_USERNAME": "sa",
-            "SQL_PASSWORD": "$(SQL_PASSWORD)",
-            "TRUST_SERVER_CERTIFICATE": "true",
-        }
-        assert jobs[job_name]["steps"].index(step) < jobs[job_name]["steps"].index(publish)
+    windows = jobs["Build_Windows"]["steps"]
+    step = next(
+        item for item in windows
+        if item.get("displayName") == "Run Python lifecycle tests (Windows)"
+    )
+    assert "tests/run_platform_lifecycle_tests.py" in step["pwsh"]
+    assert step["condition"] == _PR
+    assert step["timeoutInMinutes"] == 20
+    assert step["env"] == {
+        "SQL_SERVER": "localhost,1433",
+        "SQL_DATABASE": "master",
+        "DB_USERNAME": "sa",
+        "SQL_PASSWORD": "$(SQL_PASSWORD)",
+        "TRUST_SERVER_CERTIFICATE": "true",
+    }
+    windows_publish = next(
+        item for item in windows
+        if item.get("displayName") == "Publish Python lifecycle test results (Windows)"
+    )
+    assert windows.index(step) < windows.index(windows_publish)
+
+    macos = jobs["Test_MacOS"]["steps"]
+    template = next(item for item in macos if item.get("template") == "build-template.yml")
+    assert template["parameters"]["runRecoveryAuthTests"] is True
+    assert template["parameters"]["includePythonLifecycleTests"] is True
+    assert all("maturin develop" not in item.get("script", "") for item in macos)
+    recovery = next(
+        group["${{ if eq(parameters.runRecoveryAuthTests, true) }}"]
+        for group in load_template("build-template.yml")["steps"]
+        if "${{ if eq(parameters.runRecoveryAuthTests, true) }}" in group
+    )
+    combined = next(item for item in recovery if "run_recovery_auth_tests.py" in item.get("pwsh", ""))
+    pr_lifecycle = (
+        "${{ if and(eq(parameters.includePythonLifecycleTests, true), "
+        "eq(variables['Build.Reason'], 'PullRequest')) }}"
+    )
+    assert combined[pr_lifecycle]["env"] == {
+        "RUN_PLATFORM_LIFECYCLE_TESTS": "true",
+        "LIFECYCLE_SQL_PASSWORD": "$(SQL_PASSWORD)",
+    }
+    assert "env" not in combined
+    assert "env" not in combined["${{ else }}"]
+    lifecycle_publish = "${{ if eq(parameters.includePythonLifecycleTests, true) }}"
+    publish_step = next(item for item in recovery if lifecycle_publish in item)
+    assert recovery.index(combined) < recovery.index(publish_step)
+    macos_publish, = publish_step[lifecycle_publish]
+
+    for publish in (windows_publish, macos_publish):
         assert publish["task"] == "PublishTestResults@2"
         assert publish["condition"] == (
             "and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))"
@@ -2503,13 +2404,12 @@ def test_macos_pr_validation_builds_and_exercises_native_js_tooling():
 
 
 def test_macos_builds_set_a_supported_deployment_target():
-    for template in ("build-template.yml", "native-json-parity-unix-template.yml"):
-        steps = load_template(template)["steps"]
-        group = next(step for step in steps if "${{ if eq(parameters.osType, 'MacOS') }}" in step)
-        setup = group["${{ if eq(parameters.osType, 'MacOS') }}"][0]
-        assert setup["displayName"] == "Set macOS deployment target"
-        assert "${MACOSX_DEPLOYMENT_TARGET:-10.15}" in setup["bash"]
-        assert "task.setvariable variable=MACOSX_DEPLOYMENT_TARGET" in setup["bash"]
+    steps = load_template("build-template.yml")["steps"]
+    group = next(step for step in steps if "${{ if eq(parameters.osType, 'MacOS') }}" in step)
+    setup = group["${{ if eq(parameters.osType, 'MacOS') }}"][0]
+    assert setup["displayName"] == "Set macOS deployment target"
+    assert "${MACOSX_DEPLOYMENT_TARGET:-10.15}" in setup["bash"]
+    assert "task.setvariable variable=MACOSX_DEPLOYMENT_TARGET" in setup["bash"]
     odbc = load_template("build-odbc-macos-template.yml")["steps"]
     build = next(step for step in odbc if "cargo build" in step.get("script", ""))
     assert build["script"].index("export MACOSX_DEPLOYMENT_TARGET") < build["script"].index("cargo build")

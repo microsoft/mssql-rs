@@ -353,7 +353,8 @@ instead, or its other caches could not all be listed (their code follows the
 attempt's errors in the error chain), a limitation says so. Only the tickets of
 the cache's own principal count, and whether one has ended is by the library's
 clock: this computer's, moved by the KDC's offset from it that a `FILE` cache
-can hold. On macOS, whose library is another
+can hold in its own header (another cache's in the collection does not move
+it). On macOS, whose library is another
 implementation, the cache is not read, and a limitation says so: GSSAPI, the
 interface the two share, finds the default credentials only by acquiring them,
 which can get tickets with a keytab. On Windows,
@@ -377,7 +378,10 @@ it names one, with its encryption types and key version
 and the logon type in plain words (`not yet valid`, `new credentials`); the
 JSON report keeps the values. The ticket-granting ticket shown is
 the client's own realm's when one is cached, else another realm's; a usable
-ticket is shown before one that has ended or is flagged invalid.
+ticket is shown before one that has ended or is flagged invalid. Names compare
+as the platform's Kerberos library compares them when it finds the tickets a
+login presents: on Windows ignoring case; on Linux exactly, a host-based SPN's
+host in lower case, as the library puts it in the principal.
 They are read for the SPN shown: sqlcmd's own driver check shows one read, the
 diagnostic client's evidence login's when that login requested the SPN the
 check shows (after a routing redirect, say, another than the check's own read

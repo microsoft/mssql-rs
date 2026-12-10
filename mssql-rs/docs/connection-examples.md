@@ -147,6 +147,79 @@ async fn example() -> mssql_rs::Result<()> {
 }
 ```
 
+### `authentication(AuthMethod::token_provider(...))`
+
+Use a challenge-time factory when the token audience must be validated before
+acquisition. The callback returns a Rust string in JWT format.
+
+```rust,no_run
+use async_trait::async_trait;
+use mssql_rs::{
+    AuthMethod, Client, Config, TokenChallenge, TokenProvider, TokenProviderError,
+};
+
+struct TokenFactory;
+
+#[async_trait]
+impl TokenProvider for TokenFactory {
+    async fn acquire_token(
+        &self,
+        challenge: TokenChallenge,
+    ) -> Result<String, TokenProviderError> {
+        if challenge.spn != "https://database.windows.net/" {
+            return Err(TokenProviderError::Rejected(format!(
+                "unexpected audience: {}",
+                challenge.spn
+            )));
+        }
+
+        acquire_token(&challenge)
+            .await
+            .map_err(|error| TokenProviderError::Transient(error.to_string()))
+    }
+}
+
+async fn acquire_token(_: &TokenChallenge) -> Result<String, std::io::Error> {
+    todo!()
+}
+
+async fn example() -> mssql_rs::Result<()> {
+    let mut cfg = Config::new();
+    cfg.host("myserver.database.windows.net")
+        .authentication(AuthMethod::token_provider(TokenFactory));
+    Client::connect(&cfg).await?;
+    Ok(())
+}
+```
+
+`Rejected` and `Cancelled` stop login without retrying. `Transient` may invoke
+the factory again, subject to `Config::connect_retry_count`, while connecting
+to the initial endpoint. After a server redirect, failure on the routed endpoint
+is terminal and does not restart the gateway connection.
+
+## Connection timeouts and retries
+
+```rust
+use mssql_rs::Config;
+let mut cfg = Config::new();
+cfg.connect_timeout(5)
+    .login_timeout(Some(60))
+    .connect_retry_count(2)
+    .connect_retry_interval(3);
+```
+
+Each TCP attempt gets up to 5 seconds. The 60-second login budget includes
+connection attempts, retry delays, TLS, and token acquisition; it does not
+interrupt SQL Browser discovery or LocalDB startup. The two timeouts default
+independently to 15 seconds. `login_timeout(Some(0))` disables only the login
+deadline.
+
+The retry count applies both to transient login failures and to idle connection
+recovery. A count must be in 0–255, and `0` disables both kinds of retries. The
+interval must be in 1–60 seconds. With the login deadline disabled, retry
+delays alone can reach the count times the interval. Invalid values fail
+before the driver accesses the network.
+
 ## Encryption / TLS
 
 ### `encryption(EncryptionLevel::On)`

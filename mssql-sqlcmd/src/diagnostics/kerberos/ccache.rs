@@ -167,6 +167,8 @@ mod mit {
         get_error_message: c"krb5_get_error_message" => fn(Context, Code) -> *const c_char;
         free_error_message: c"krb5_free_error_message" => fn(Context, *const c_char);
         cc_default: c"krb5_cc_default" => fn(Context, *mut Ccache) -> Code;
+        cc_default_name: c"krb5_cc_default_name" => fn(Context) -> *const c_char;
+        cc_set_default_name: c"krb5_cc_set_default_name" => fn(Context, *const c_char) -> Code;
         #[cfg(test)]
         cc_resolve: c"krb5_cc_resolve" => fn(Context, *const c_char, *mut Ccache) -> Code;
         cc_close: c"krb5_cc_close" => fn(Context, Ccache) -> Code;
@@ -294,6 +296,26 @@ mod mit {
         })
     }
 
+    /// The credentials of the default cache where the default cache name is
+    /// `collection`, as `KRB5CCNAME=DIR:directory` makes it.
+    #[cfg(test)]
+    pub(super) fn read_in_collection(spn: Option<&str>, collection: &CStr) -> Option<Credentials> {
+        Some(read_cache(
+            library()?,
+            spn,
+            None,
+            |library, context, raw| {
+                // SAFETY: a live context and a C string, which the library copies.
+                let code = unsafe { (library.cc_set_default_name)(context, collection.as_ptr()) };
+                if code != 0 {
+                    return code;
+                }
+                // SAFETY: a live context; `raw` receives the default cache.
+                unsafe { (library.cc_default)(context, raw) }
+            },
+        ))
+    }
+
     /// The credentials of the cache `open` gives, read with `library`.
     fn read_cache(
         library: &'static Library,
@@ -303,17 +325,17 @@ mod mit {
     ) -> Credentials {
         // Until the library resolves the cache, its name says what it is.
         let mut credentials = Credentials::new(named_store(named), State::Unreadable);
-        let mut context: Context = null_mut();
-        // SAFETY: `context` receives a new context or stays null.
-        let code = unsafe { (library.init_context)(&mut context) };
-        if code != 0 {
-            credentials.failure = Some(Failure::Krb5 {
-                code,
-                message: None,
-            });
-            return credentials;
-        }
-        let krb5 = Krb5 { library, context };
+        let krb5 = match Krb5::new(library) {
+            Ok(krb5) => krb5,
+            Err(code) => {
+                credentials.failure = Some(Failure::Krb5 {
+                    code,
+                    message: None,
+                });
+                return credentials;
+            }
+        };
+        let context = krb5.context;
         let mut raw: Ccache = null_mut();
         let code = open(library, context, &mut raw);
         if code != 0 {
@@ -336,9 +358,10 @@ mod mit {
             path,
             named: named.is_some(),
         };
-        // The cache's own header is read first: the library keeps the KDC
-        // time offset of the first `FILE` cache it reads, which is then this
-        // cache's, not another of the collection's.
+        // This context reads this cache alone (`other_caches` lists the
+        // collection in one of its own): the KDC time offset the library
+        // takes from a `FILE` cache's header, by which its tickets are judged
+        // ended or not, and the words of a failure, are this cache's.
         let mut principal: Principal = null_mut();
         // SAFETY: a live context and cache; `principal` receives a new one.
         let code = unsafe { (library.cc_get_principal)(context, raw, &mut principal) };
@@ -389,6 +412,17 @@ mod mit {
     }
 
     impl Krb5 {
+        /// A new context, or the code the library could not make one with.
+        fn new(library: &'static Library) -> Result<Self, Code> {
+            let mut context: Context = null_mut();
+            // SAFETY: `context` receives a new context or stays null.
+            let code = unsafe { (library.init_context)(&mut context) };
+            if code != 0 {
+                return Err(code);
+            }
+            Ok(Self { library, context })
+        }
+
         fn failure(&self, code: Code) -> Failure {
             // SAFETY: a live context; the message is freed below.
             let text = unsafe { (self.library.get_error_message)(self.context, code) };
@@ -432,17 +466,37 @@ mod mit {
         /// `KEYRING` collection), or that cache alone. The code that kept
         /// the collection from being listed whole: any cache left out may be
         /// the one the library chose.
+        ///
+        /// The collection is listed in a context of its own, given this
+        /// one's default cache name, so it is the same collection: read in
+        /// this context, another cache's header could give it that cache's
+        /// KDC time offset, and another cache's failure would replace the
+        /// words of the default cache's own.
         fn other_caches(&self, primary: &Cache) -> Result<usize, Code> {
+            let library = self.library;
             let name = |cache: &Cache| {
                 (
-                    cache.text(self.library.cc_get_type),
-                    cache.text(self.library.cc_get_name),
+                    cache.text(library.cc_get_type),
+                    cache.text(library.cc_get_name),
                 )
             };
             let primary = name(primary);
+            let scan = Self::new(library)?;
+            // SAFETY: a live context; the name is the context's own. The
+            // library gives none only when it cannot make it, and the new
+            // context then makes its own from the same configuration.
+            let default = unsafe { (library.cc_default_name)(self.context) };
+            if !default.is_null() {
+                // SAFETY: a live context and a C string, which the library
+                // copies.
+                let code = unsafe { (library.cc_set_default_name)(scan.context, default) };
+                if code != 0 {
+                    return Err(code);
+                }
+            }
             let mut cursor: CollectionCursor = null_mut();
             // SAFETY: a live context; `cursor` receives a new cursor.
-            let code = unsafe { (self.library.cccol_cursor_new)(self.context, &mut cursor) };
+            let code = unsafe { (library.cccol_cursor_new)(scan.context, &mut cursor) };
             if code != 0 {
                 return Err(code);
             }
@@ -451,15 +505,14 @@ mod mit {
                 let mut raw: Ccache = null_mut();
                 // SAFETY: a live cursor; `raw` receives the next cache, or
                 // stays null after the last.
-                let code =
-                    unsafe { (self.library.cccol_cursor_next)(self.context, cursor, &mut raw) };
+                let code = unsafe { (library.cccol_cursor_next)(scan.context, cursor, &mut raw) };
                 if code != 0 {
                     break Err(code);
                 }
                 if raw.is_null() {
                     break Ok(count);
                 }
-                let cache = Cache { krb5: self, raw };
+                let cache = Cache { krb5: &scan, raw };
                 if name(&cache) != primary {
                     match cache.has_principal() {
                         Ok(true) => count += 1,
@@ -469,7 +522,7 @@ mod mit {
                 }
             };
             // SAFETY: the cursor came from krb5_cccol_cursor_new.
-            unsafe { (self.library.cccol_cursor_free)(self.context, &mut cursor) };
+            unsafe { (library.cccol_cursor_free)(scan.context, &mut cursor) };
             others
         }
     }
@@ -661,11 +714,11 @@ mod tests {
     }
 
     /// A version 4 `FILE` cache, as MIT krb5 writes it, of `principal`, its
-    /// header holding the KDC's `offset` from this computer's clock, with
-    /// entries `(client, server, ends)`: a configuration entry, whose realm
-    /// is `X-CACHECONF:`, has no times.
+    /// header holding the KDC's `offset` from this computer's clock, if it
+    /// has one, with entries `(client, server, ends)`: a configuration entry,
+    /// whose realm is `X-CACHECONF:`, has no times.
     #[cfg(target_os = "linux")]
-    fn file_cache(offset: i32, principal: &str, entries: &[(&str, &str, u32)]) -> Vec<u8> {
+    fn file_cache(offset: Option<i32>, principal: &str, entries: &[(&str, &str, u32)]) -> Vec<u8> {
         fn data(out: &mut Vec<u8>, bytes: &[u8]) {
             out.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
             out.extend_from_slice(bytes);
@@ -681,13 +734,18 @@ mod tests {
             }
         }
         let mut out = vec![0x05, 0x04];
-        // The header: its length, then the KDC time offset's tag, length,
+        // The header: its length, then any KDC time offset's tag, length,
         // seconds and microseconds.
-        for field in [12_u16, 1, 8] {
-            out.extend_from_slice(&field.to_be_bytes());
+        match offset {
+            Some(offset) => {
+                for field in [12_u16, 1, 8] {
+                    out.extend_from_slice(&field.to_be_bytes());
+                }
+                out.extend_from_slice(&offset.to_be_bytes());
+                out.extend_from_slice(&0_i32.to_be_bytes());
+            }
+            None => out.extend_from_slice(&0_u16.to_be_bytes()),
         }
-        out.extend_from_slice(&offset.to_be_bytes());
-        out.extend_from_slice(&0_i32.to_be_bytes());
         name(&mut out, principal);
         for (client, server, ends) in entries {
             name(&mut out, client);
@@ -727,7 +785,11 @@ mod tests {
                 std::process::id(),
                 entries.len()
             ));
-            std::fs::write(&path, file_cache(offset, "testuser@EXAMPLE.LOCAL", entries)).unwrap();
+            std::fs::write(
+                &path,
+                file_cache(Some(offset), "testuser@EXAMPLE.LOCAL", entries),
+            )
+            .unwrap();
             let name = std::ffi::CString::new(format!("FILE:{}", path.display())).unwrap();
             let credentials = mit::read_named(None, &name);
             std::fs::remove_file(&path).unwrap();
@@ -782,7 +844,11 @@ mod tests {
             "sqlcmd-diagnose-ccache-{}-unnamed",
             std::process::id()
         ));
-        std::fs::write(&path, file_cache(0, "testuser@EXAMPLE.LOCAL", &[bobs])).unwrap();
+        std::fs::write(
+            &path,
+            file_cache(Some(0), "testuser@EXAMPLE.LOCAL", &[bobs]),
+        )
+        .unwrap();
         let name = std::ffi::CString::new(format!("FILE:{}", path.display())).unwrap();
         let read = mit::read_named_unable_to_name(None, &name);
         std::fs::remove_file(&path).unwrap();
@@ -825,7 +891,7 @@ mod tests {
             "sqlcmd-diagnose-ccache-{}-unlisted",
             std::process::id()
         ));
-        std::fs::write(&path, file_cache(0, "testuser@EXAMPLE.LOCAL", &[own])).unwrap();
+        std::fs::write(&path, file_cache(Some(0), "testuser@EXAMPLE.LOCAL", &[own])).unwrap();
         let name = std::ffi::CString::new(format!("FILE:{}", path.display())).unwrap();
         let read = mit::read_named_unable_to_list(None, &name);
         std::fs::remove_file(&path).unwrap();
@@ -842,6 +908,107 @@ mod tests {
                 })
             ),
             "{read:#?}"
+        );
+    }
+
+    /// A `DIR` collection in a new directory named for `test`, of the
+    /// caches `(file, contents)`, the first its primary: the default cache
+    /// name that makes it the default collection, and the directory.
+    #[cfg(target_os = "linux")]
+    fn collection(
+        test: &str,
+        caches: &[(&str, Vec<u8>)],
+    ) -> (std::ffi::CString, std::path::PathBuf) {
+        let directory = std::env::temp_dir().join(format!(
+            "sqlcmd-diagnose-ccache-{}-{test}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        for (file, contents) in caches {
+            std::fs::write(directory.join(file), contents).unwrap();
+        }
+        std::fs::write(directory.join("primary"), format!("{}\n", caches[0].0)).unwrap();
+        let name = std::ffi::CString::new(format!("DIR:{}", directory.display())).unwrap();
+        (name, directory)
+    }
+
+    /// The default cache's tickets are judged ended or not by its own clock:
+    /// without a KDC time offset in its header, another cache's in the
+    /// collection does not move it. Where the library is not installed,
+    /// nothing is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_caches_kdc_time_offset_does_not_move_the_default_caches_clock() {
+        let now = u32::try_from(super::super::credentials::unix_now()).unwrap();
+        let tgt = "krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL";
+        let (name, directory) = collection(
+            "offset",
+            &[
+                (
+                    "tktdefault",
+                    file_cache(
+                        None,
+                        "testuser@EXAMPLE.LOCAL",
+                        &[("testuser@EXAMPLE.LOCAL", tgt, now - 3600)],
+                    ),
+                ),
+                (
+                    "tktahead",
+                    file_cache(
+                        Some(-7200),
+                        "alice@EXAMPLE.LOCAL",
+                        &[("alice@EXAMPLE.LOCAL", tgt, now + 3600)],
+                    ),
+                ),
+                ("tktbob", file_cache(None, "bob@EXAMPLE.LOCAL", &[])),
+            ],
+        );
+        let read = mit::read_in_collection(None, &name);
+        std::fs::remove_dir_all(&directory).unwrap();
+        let Some(read) = read else {
+            return;
+        };
+        assert_eq!(
+            read.principal.as_deref(),
+            Some("testuser@EXAMPLE.LOCAL"),
+            "{read:#?}"
+        );
+        assert_eq!(read.other_caches, 2, "{read:#?}");
+        assert_eq!(read.state, State::Expired, "{read:#?}");
+    }
+
+    /// The library's words for a failure to read the default cache are its
+    /// own, naming its file, which a field labels: not another cache's of
+    /// the collection, which fails the same way after it. Where the library
+    /// is not installed, nothing is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_caches_failure_does_not_reword_the_default_caches() {
+        use super::super::credentials::Failure;
+
+        // A format version no library reads.
+        let unreadable = vec![0x05, 0x09];
+        let (name, directory) = collection(
+            "unreadable",
+            &[("tktdefault", unreadable.clone()), ("tktother", unreadable)],
+        );
+        let read = mit::read_in_collection(None, &name);
+        std::fs::remove_dir_all(&directory).unwrap();
+        let Some(read) = read else {
+            return;
+        };
+        assert_eq!(read.state, State::Unreadable, "{read:#?}");
+        let Some(Failure::Krb5 {
+            message: Some(message),
+            ..
+        }) = &read.failure
+        else {
+            panic!("{read:#?}");
+        };
+        assert!(
+            message.contains("tktdefault") && !message.contains("tktother"),
+            "{message}"
         );
     }
 }
