@@ -2211,6 +2211,120 @@ mod tests {
         assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
     }
 
+    /// A MARS statement's wait for a session gets what its query timeout has
+    /// left after the claim waited for the DBC lock, so it ends at the
+    /// execution's deadline: with the lock held for 1.5 of 2 seconds and
+    /// admission blocked behind another statement's reset, the claim fails with
+    /// HYT00 at about 2.5 seconds rather than 3.5, while a reset that ends
+    /// within the timeout admits it. `SQLExecDirectW` reads the statement under
+    /// the DBC lock before its clock starts, so the test calls the claim
+    /// directly. The statement runs once the reset ends.
+    #[test]
+    fn mars_session_wait_gets_what_the_dbc_lock_left_of_the_query_timeout() {
+        use crate::api::disconnect::sql_disconnect;
+        use crate::api::odbc_types::{
+            SQL_ATTR_RESET_CONNECTION, SQL_RESET_CONNECTION_YES, SQL_SUCCESS, SqlPointer,
+        };
+        use crate::api::set_connect_attr::sql_set_connect_attr_w;
+        use crate::handles::dbc::DbcHandle;
+        use crate::handles::wire::LeaseReturn;
+        use crate::test_support::MockServer;
+        use mssql_mock_tds::QueryResponse;
+        use std::time::{Duration, Instant};
+
+        for (reset_ends, held, fits) in [
+            (Duration::from_secs(5), Duration::from_millis(1500), false),
+            (Duration::from_millis(800), Duration::from_millis(300), true),
+        ] {
+            let mock = MockServer::start();
+            mock.register_query(
+                "SELECT SLOW",
+                QueryResponse::select_one().with_delay(reset_ends),
+            );
+            mock.register_query("SELECT 1", QueryResponse::select_one());
+            let mut h = TestHandles::with_env_dbc();
+            connect_mars(&h, &mock);
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let carrier = h.alloc_extra_stmt();
+            let timed = h.alloc_extra_stmt();
+            let timed_ref = unsafe { handle_from_raw::<StmtHandle>(timed) };
+            assert_eq!(
+                unsafe {
+                    sql_set_connect_attr_w(
+                        h.dbc,
+                        SQL_ATTR_RESET_CONNECTION,
+                        SQL_RESET_CONNECTION_YES as usize as SqlPointer,
+                        0,
+                    )
+                },
+                SQL_SUCCESS
+            );
+
+            std::thread::scope(|scope| {
+                let carrier_raw = carrier as usize;
+                let carrying = scope.spawn(move || {
+                    let stmt = unsafe { handle_from_raw::<StmtHandle>(carrier_raw as SqlHandle) };
+                    sql_exec_direct_w_safe(
+                        carrier_raw as SqlHandle,
+                        stmt,
+                        "SELECT SLOW".to_string(),
+                    )
+                });
+                mock.wait_for_mars_resets(1);
+
+                let lock = dbc.inner.lock().unwrap();
+                let timed_raw = timed as usize;
+                let claiming = scope.spawn(move || {
+                    let stmt = unsafe { handle_from_raw::<StmtHandle>(timed_raw as SqlHandle) };
+                    let started = Instant::now();
+                    let claimed = claim_connection(
+                        dbc,
+                        stmt,
+                        timed_raw as SqlHandle,
+                        "SQLExecDirectW",
+                        2,
+                        started,
+                        &mssql_tds::core::CancelHandle::new(),
+                    );
+                    let elapsed = started.elapsed();
+                    let admitted = match claimed {
+                        Ok((lease, _)) => dbc.return_lease(lease, LeaseReturn::Release),
+                        Err(_) => false,
+                    };
+                    (admitted, elapsed)
+                });
+                std::thread::sleep(held);
+                drop(lock);
+                let (admitted, elapsed) = claiming.join().unwrap();
+                if fits {
+                    assert!(admitted, "{elapsed:?}");
+                    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+                } else {
+                    assert!(!admitted, "{elapsed:?}");
+                    assert_eq!(
+                        timed_ref.inner.lock().unwrap().diag_records[0].sql_state,
+                        *b"HYT00"
+                    );
+                    assert!(
+                        (Duration::from_secs(2)..Duration::from_secs(3)).contains(&elapsed),
+                        "{elapsed:?}"
+                    );
+                }
+                assert_eq!(carrying.join().unwrap(), SQL_SUCCESS);
+            });
+
+            assert_eq!(
+                unsafe { crate::api::close_cursor::sql_close_cursor(carrier) },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                sql_exec_direct_w_safe(timed, timed_ref, "SELECT 1".to_string()),
+                SQL_SUCCESS
+            );
+            assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
+        }
+    }
+
     /// Every way a MARS statement's execution ends gives its session back: once
     /// its cursor is closed it owns no session, a sibling statement runs, and
     /// the connection resets, which needs every session idle.

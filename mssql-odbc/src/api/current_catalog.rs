@@ -200,12 +200,12 @@ fn decide(dbc: &DbcHandle, name: &str) -> Result<CatalogAction, SqlReturn> {
 /// a statement whose rows were all fetched keeps its cursor, so its next fetch
 /// reports `SQL_NO_DATA` rather than `24000`.
 fn switch_catalog(dbc: &DbcHandle, name: String, sql: String) -> SqlReturn {
-    let mut client = match claim_dbc_client(dbc, SET_OP) {
-        Ok(client) => client,
+    let (mut client, mut claim) = match claim_dbc_client(dbc, SET_OP) {
+        Ok(claimed) => claimed,
         Err(ret) => return ret,
     };
     debug!(%sql, "{SET_OP}: changing database");
-    let result = exec_batch(dbc, &mut client, &sql);
+    let result = exec_batch(dbc, &mut client, &sql, &mut claim);
     // SQL Server announces the switch with message 5701 ("Changed database
     // context to ..."), which msodbcsql surfaces; draining before the client
     // goes back keeps that record.

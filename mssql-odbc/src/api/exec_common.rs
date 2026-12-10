@@ -371,7 +371,7 @@ pub(super) fn claim_connection(
     started: Instant,
     cancel: &CancelHandle,
 ) -> Result<(WireLease, u32), SqlReturn> {
-    let lease = claim_connection_lease(dbc, stmt, statement_handle, op, budget, cancel)?;
+    let lease = claim_connection_lease(dbc, stmt, statement_handle, op, budget, started, cancel)?;
     match deduct_query_timeout(budget, started.elapsed()) {
         Ok(remaining) => Ok((lease, remaining)),
         Err(()) => Err(fail_with_tds(
@@ -410,6 +410,7 @@ fn claim_connection_lease(
     statement_handle: SqlHandle,
     op: &str,
     budget: u32,
+    started: Instant,
     cancel: &CancelHandle,
 ) -> Result<WireLease, SqlReturn> {
     let Ok(mut dbc_state) = dbc.inner.lock() else {
@@ -454,11 +455,17 @@ fn claim_connection_lease(
             };
             // Drop DBC lock before awaiting MARS reset-wait / recovery / env-resync.
             drop(dbc_state);
-            let session = match dbc.runtime.block_on(mars_handle.acquire_session(
-                true,
-                Some(budget),
-                Some(cancel),
-            )) {
+            // The wait gets what is left of `budget` after the DBC lock, so it ends
+            // at the execution's deadline rather than a fresh one.
+            let admitted = match deduct_query_timeout(budget, started.elapsed()) {
+                Ok(remaining) => dbc.runtime.block_on(mars_handle.acquire_session(
+                    true,
+                    Some(remaining),
+                    Some(cancel),
+                )),
+                Err(()) => Err(query_timeout_expired_error()),
+            };
+            let session = match admitted {
                 Ok(session) => session,
                 Err(error) => {
                     error!(%error, "{op}: async MARS session acquisition failed");
