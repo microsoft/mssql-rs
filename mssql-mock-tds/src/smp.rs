@@ -3103,10 +3103,13 @@ mod tests {
     /// RESETCONNECTION or RESETCONNECTIONSKIPTRAN (MS-TDS 2.2.3.1.2), and its
     /// response leads with the acknowledgment, ENVCHANGE type 18 (MS-TDS
     /// 2.2.7.9), whatever the response is, an error or a rejection included.
+    /// However the request ends, the next one on the session, without a reset
+    /// bit, gets its own answer and no acknowledgment.
     #[tokio::test]
     async fn every_reset_carrying_request_is_acknowledged_first() {
         // ENVCHANGE (0xE3), Length 3, Type 18, empty new and old values.
         const RESET_ACK: [u8; 6] = [0xE3, 0x03, 0x00, 0x12, 0x00, 0x00];
+        let next = build_sql_batch_packet("UPDATE T SET A = 2");
         let headers = tm_body(0, 0)[..22].to_vec();
         // An odd byte count is no UTF-16 text (MS-TDS 2.2.6.7).
         let unparsable = [&headers[..], b"S\0E"].concat();
@@ -3166,6 +3169,15 @@ mod tests {
                 let payload = message_payload(&wire);
                 assert_eq!(&payload[..6], RESET_ACK, "{kind} with {reset}");
                 assert_eq!(token_names(&payload), tokens, "{kind} with {reset}");
+
+                let hdr = SmpHeader::data(0, next.len(), 2, wndw);
+                write_frame(&mut client_io, hdr, &next).await;
+                read_messages(&mut client_io, 2, &mut wndw, &mut wire, 2).await;
+                assert_eq!(
+                    token_names(&message_payloads(&wire)[1]),
+                    ["DONE"],
+                    "the request after {kind} with {reset}"
+                );
             }
         }
     }
