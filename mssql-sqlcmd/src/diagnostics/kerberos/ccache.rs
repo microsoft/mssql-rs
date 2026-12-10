@@ -671,8 +671,11 @@ mod mit {
             }
             let server = self.krb5.name(creds.server)?;
             let client = self.krb5.name(creds.client)?;
-            // MIT reads timestamps as unsigned, past 2038.
-            let ends = (creds.times.endtime != 0).then(|| i64::from(creds.times.endtime as u32));
+            // MIT reads timestamps as unsigned, past 2038, so an end of zero
+            // is the earliest time: the ticket has ended, and the library
+            // will not present it. It shows no end time.
+            let end = i64::from(creds.times.endtime as u32);
+            let ends = (end != 0).then_some(end);
             let encoded = (!creds.ticket.data.is_null() && creds.ticket.length > 0).then(|| {
                 // SAFETY: krb5 holds `length` bytes of the encoded ticket.
                 unsafe {
@@ -690,7 +693,7 @@ mod mit {
                 server,
                 ticket: Ticket {
                     ends,
-                    expired: ends.is_some_and(|ends| ends <= now),
+                    expired: end <= now,
                     // MIT's flags are the RFC's, as a signed integer.
                     invalid: creds.ticket_flags as u32 & TICKET_FLAG_INVALID != 0,
                     encryption,
@@ -852,6 +855,37 @@ mod tests {
         assert!(
             !configured.usable_service_ticket_spn_unknown,
             "{configured:#?}"
+        );
+    }
+
+    /// MIT krb5 compares times unsigned, so a ticket whose end is zero ended
+    /// at the earliest time: the library will not present it, and it is not
+    /// a valid ticket-granting ticket. It shows no end time. Where the
+    /// library is not installed, nothing is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_ticket_that_ends_at_zero_has_ended() {
+        let path = std::env::temp_dir().join(format!(
+            "sqlcmd-diagnose-ccache-zero-{}",
+            std::process::id()
+        ));
+        let tgt = (
+            "testuser@EXAMPLE.LOCAL",
+            "krbtgt/EXAMPLE.LOCAL@EXAMPLE.LOCAL",
+            0,
+        );
+        std::fs::write(&path, file_cache(None, "testuser@EXAMPLE.LOCAL", &[tgt])).unwrap();
+        let name = std::ffi::CString::new(format!("FILE:{}", path.display())).unwrap();
+        let credentials = mit::read_named(None, &name);
+        std::fs::remove_file(&path).unwrap();
+        let Some(credentials) = credentials else {
+            return;
+        };
+        assert_eq!(credentials.state, State::Expired, "{credentials:#?}");
+        assert_eq!(
+            credentials.tgt.and_then(|t| t.ends),
+            None,
+            "{credentials:#?}"
         );
     }
 
