@@ -521,29 +521,51 @@ mod mars_live_tests {
         warm2.close_query().await?;
         let cached = client.mars_cached_session_count();
         assert!(cached >= 2);
+        // Each MARS session is a connection of its own to SQL Server, with its own
+        // `connection_id`, so reuse is judged on the sessions the server knows.
+        const SESSIONS: &str = "SELECT CAST(connection_id AS NVARCHAR(36)) \
+             FROM sys.dm_exec_connections WHERE session_id = @@SPID AND net_transport = 'Session'";
+        const OWN_SESSION: &str = "SELECT CAST(connection_id AS NVARCHAR(36)) \
+             FROM sys.dm_exec_requests WHERE session_id = @@SPID AND request_id = CURRENT_REQUEST_ID()";
+        let (mut sessions, _) = client.execute_request(SESSIONS.to_string(), ()).await?;
+        let mut before = std::collections::HashSet::new();
+        while let Some(row) = sessions.next_row().await? {
+            before.insert(expect_str(&row, 0));
+        }
+        sessions.close_query().await?;
+        drop(sessions);
         client.try_prepare_reset_connection(false)?;
         let (mut r3, _) = client
-            .execute_request("SELECT DB_NAME()".to_string(), ())
+            .execute_request(format!("SELECT DB_NAME(), ({OWN_SESSION})"), ())
             .await?;
         let row3 = r3.next_row().await?.unwrap();
         assert_eq!(expect_str(&row3, 0), "master");
+        let mut ran_on = vec![expect_str(&row3, 1)];
         r3.close_query().await?;
         assert!(!client.reset_pending());
-        assert!(
-            client.mars_cached_session_count() >= cached,
-            "the reset kept the cached sessions"
-        );
 
         // Exercise TWO concurrent sessions right after RESETCONNECTION to prove pre-cached SMP
         // sessions remain usable on real SQL Server!
         let mut post1 = client.create_request()?;
         let mut post2 = client.create_request()?;
-        post1.execute("SELECT 111".to_string(), ()).await?;
-        post2.execute("SELECT 222".to_string(), ()).await?;
-        assert_eq!(expect_int(&post1.next_row().await?.unwrap()), 111);
-        assert_eq!(expect_int(&post2.next_row().await?.unwrap()), 222);
+        post1
+            .execute(format!("SELECT 111, ({OWN_SESSION})"), ())
+            .await?;
+        post2
+            .execute(format!("SELECT 222, ({OWN_SESSION})"), ())
+            .await?;
+        let row1 = post1.next_row().await?.unwrap();
+        let row2 = post2.next_row().await?.unwrap();
+        assert_eq!(expect_int(&row1), 111);
+        assert_eq!(expect_int(&row2), 222);
         post1.close_query().await?;
         post2.close_query().await?;
+        ran_on.extend([expect_str(&row1, 1), expect_str(&row2, 1)]);
+        assert_ne!(ran_on[1], ran_on[2], "two sessions at once");
+        assert!(
+            ran_on.iter().all(|id| before.contains(id)),
+            "the reset kept the cached sessions: {ran_on:?} ran on sessions opened before it, {before:?}"
+        );
 
         client.close_connection().await?;
         Ok(())
