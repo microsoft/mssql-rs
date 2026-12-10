@@ -3782,6 +3782,12 @@ mod tests {
         io.rx_initialized = Some(whole.clone());
 
         reserve_rx(&mut io, 1);
+        let kept = io.rx.spare_capacity_mut().as_ptr_range();
+        assert_eq!(
+            kept.start as usize..kept.end as usize,
+            whole,
+            "room within the allocation"
+        );
         assert_eq!(io.rx_initialized, Some(whole), "room within the allocation");
 
         // A partial frame stays at the front, so only a larger allocation holds

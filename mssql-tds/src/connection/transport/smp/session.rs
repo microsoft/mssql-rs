@@ -1498,9 +1498,18 @@ mod tests {
         // Too long for two to share an arena.
         let frame = vec![b'x'; RECV_ARENA_BYTES / 2 + 1];
         data(&mut s, &frame);
+        let mut starts = Vec::new();
         for _ in 0..20 {
             data(&mut s, &frame);
-            assert_eq!(consume(&mut s).as_ref(), &frame[..]);
+            let payload = consume(&mut s);
+            assert_eq!(payload.as_ref(), &frame[..]);
+            starts.push(payload.as_ptr());
+        }
+        // Each payload is copied to the start of the arena its reader dropped the
+        // one before last from: the arenas themselves are reused, not re-created.
+        assert_ne!(starts[0], starts[1]);
+        for (i, start) in starts.iter().enumerate().skip(2) {
+            assert_eq!(*start, starts[i - 2], "payload {i}");
         }
         assert_eq!(s.recv_arenas_allocated, 2);
     }
@@ -1509,10 +1518,17 @@ mod tests {
     fn a_reader_caught_up_reuses_one_arena() {
         let mut s = SmpSessionCore::fixed(0, 64);
         let frame = vec![b'x'; RECV_ARENA_BYTES / 2 + 1];
+        let mut starts = Vec::new();
         for _ in 0..20 {
             data(&mut s, &frame);
-            assert_eq!(consume(&mut s).as_ref(), &frame[..]);
+            let payload = consume(&mut s);
+            assert_eq!(payload.as_ref(), &frame[..]);
+            starts.push(payload.as_ptr());
         }
+        assert!(
+            starts.iter().all(|&start| start == starts[0]),
+            "every payload starts the same arena: {starts:?}"
+        );
         assert_eq!(s.recv_arenas_allocated, 1);
     }
 
