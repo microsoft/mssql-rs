@@ -11,6 +11,10 @@ mod common;
 
 #[cfg(test)]
 mod mars_live_tests {
+    use std::panic::AssertUnwindSafe;
+
+    use futures::FutureExt;
+
     use crate::common::{build_tcp_datasource, create_context, init_tracing};
     use mssql_tds::connection::bulk_copy::{BulkCopy, BulkLoadRow};
     use mssql_tds::connection::client_context::{ClientContext, TdsAuthenticationMethod};
@@ -598,7 +602,10 @@ mod mars_live_tests {
     #[tokio::test]
     async fn live_mars_resync_reports_the_collation_of_the_database_it_finds()
     -> Result<(), Box<dyn std::error::Error>> {
-        const DATABASE: &str = "mars_resync_collation";
+        // Per run: CI legs share one SQL Server, and under a fixed name one leg
+        // dropped the database another was using.
+        let database = format!("mars_resync_collation_{}", uuid::Uuid::new_v4().simple());
+        let database = database.as_str();
         // Stalls mid-result on SMP flow control until it is read.
         const STALLED: &str = concat!(
             "SELECT TOP (5000) REPLICATE(N'P', 400) AS pad FROM ",
@@ -618,21 +625,20 @@ mod mars_live_tests {
             connect_mars_with(EncryptionSetting::On, |ctx| ctx.mars_enabled = false).await?;
         admin
             .execute(
-                format!(
-                    "IF DB_ID(N'{DATABASE}') IS NOT NULL DROP DATABASE [{DATABASE}]; \
-                     CREATE DATABASE [{DATABASE}] COLLATE Japanese_CI_AS"
-                ),
+                format!("CREATE DATABASE [{database}] COLLATE Japanese_CI_AS"),
                 (),
             )
             .await?;
         admin.close_query().await?;
-        let japanese = collation_of(&mut admin, DATABASE).await?;
-        let master = collation_of(&mut admin, "master").await?;
-        assert_ne!(japanese, master);
 
-        let outcome = async {
+        // Caught, so a failed assertion still drops the database.
+        let outcome = AssertUnwindSafe(async {
+            let japanese = collation_of(&mut admin, database).await?;
+            let master = collation_of(&mut admin, "master").await?;
+            assert_ne!(japanese, master);
+
             for (start, switched_to, collation) in
-                [("master", DATABASE, master), (DATABASE, "master", japanese)]
+                [("master", database, master), (database, "master", japanese)]
             {
                 let mut client =
                     connect_mars_with(EncryptionSetting::On, |ctx| ctx.database = start.into())
@@ -656,14 +662,22 @@ mod mars_live_tests {
                 client.close_connection().await?;
             }
             Ok::<_, Box<dyn std::error::Error>>(())
-        }
+        })
+        .catch_unwind()
         .await;
         admin
-            .execute(format!("DROP DATABASE [{DATABASE}]"), ())
+            .execute(
+                format!(
+                    "USE master; \
+                     ALTER DATABASE [{database}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+                     DROP DATABASE [{database}]"
+                ),
+                (),
+            )
             .await?;
         admin.close_query().await?;
         admin.close_connection().await?;
-        outcome
+        outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
     /// SQL Server copies a MARS request's whole environment back to the
