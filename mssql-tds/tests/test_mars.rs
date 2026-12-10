@@ -3971,6 +3971,74 @@ async fn mock_mars_bulk_copy_deadline_bounds_its_admission_waits() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// A request admitted beside another, here a dropped request whose session still
+/// settles, does not ask the server for an uncertain environment: the request
+/// still running may copy an older environment back over the answer
+/// (spec-ambiguities.md, MS-TDS 2.2.7.9). The environment stays unknown, so
+/// bindings keep their caches of it gated, until a request admitted alone asks.
+#[tokio::test]
+async fn mock_mars_request_beside_a_settling_one_keeps_the_environment_unknown() {
+    let (addr, registry, _store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register(
+            "SELECT SLOW",
+            int_rows_response("v", &[1]).with_delay(Duration::from_secs(3)),
+        );
+        reg.register("SELECT 9", int_rows_response("v", &[9]));
+        reg.register(
+            ATTENTION_DELAY_KEY,
+            QueryResponse::select_one().with_delay(Duration::from_millis(1500)),
+        );
+        reg.register(ENV_PROBE, env_probe_response("tempdb", "us_english"));
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let mut dropped = client.create_request().unwrap();
+    let interrupted = tokio::time::timeout(
+        Duration::from_millis(200),
+        dropped.execute("SELECT SLOW".to_string(), ()),
+    )
+    .await;
+    assert!(interrupted.is_err(), "the response is delayed");
+    // Its ATTENTION's acknowledgement is delayed, so its session still settles.
+    assert_eq!(client.active_mars_request_count(), 1);
+    assert!(!client.is_environment_known());
+
+    let (mut beside, _) = client
+        .execute_request("SELECT 9".to_string(), ())
+        .await
+        .unwrap();
+    assert_eq!(expect_int(&beside.next_row().await.unwrap().unwrap()), 9);
+    beside.close_query().await.unwrap();
+    drop(beside);
+    assert!(
+        !client.is_environment_known(),
+        "a request admitted beside another leaves the environment unknown"
+    );
+    assert_eq!(client.current_database(), "master", "no resync ran");
+
+    client.wait_for_mars_idle(Some(5), None).await.unwrap();
+    let (mut alone, _) = client
+        .execute_request("SELECT 9".to_string(), ())
+        .await
+        .unwrap();
+    assert_eq!(expect_int(&alone.next_row().await.unwrap().unwrap()), 9);
+    alone.close_query().await.unwrap();
+    drop(alone);
+    assert!(
+        client.is_environment_known(),
+        "a request admitted alone resyncs"
+    );
+    assert_eq!(client.current_database(), "tempdb");
+
+    drop(dropped);
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
 
 /// A response whose final DONE arrives in a packet without EOM, followed by a
 /// packet carrying only EOM, has ended when that DONE is read: its outputs are
