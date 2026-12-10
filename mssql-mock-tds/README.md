@@ -344,8 +344,10 @@ cargo nextest run --frozen -p mssql-mock-tds --test sqlclient_reference --run-ig
 | Module | Responsibility |
 |---|---|
 | `server` | Connections, login flows, routing, and lifecycle |
+| `smp` | The server-side MC-SMP (MARS) engine, `SmpMockConfig` fault injection, and per-connection SMP telemetry |
 | `protocol` | TDS packets and token encoding/decoding |
 | `query_response` | Typed fixtures, query registry, and injection controls |
+| `prepared` | Prepared statements by handle: `sp_prepexec`, `sp_execute`, and `sp_unprepare` |
 | `tls_helper`, `tds_tls_wrapper` | Certificate loading and TDS-wrapped TLS |
 
 ## Future enhancements
@@ -355,7 +357,7 @@ Potential extensions, not a committed release roadmap:
 - Additional SQL types and NULL encodings, including decimal and date/time.
 - SQL-aware query matching and general RPC parameter decoding.
 - Transaction and cursor simulation beyond protocol acknowledgements.
-- Multi-packet response encoding and TLS-enabled redirection.
+- TLS-enabled redirection.
 
 See the [API reference](https://docs.rs/mssql-mock-tds) for response types,
 TLS constructors, and test controls.
