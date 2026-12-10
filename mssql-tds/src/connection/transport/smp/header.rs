@@ -302,15 +302,26 @@ mod tests {
 
     #[test]
     fn rejects_invalid_and_combined_flags() {
-        for bad_flags in [0x00u8, 0x03, 0x05, 0x06, 0x09, 0x0a, 0x0c, 0x0f, 0x10, 0xff] {
+        // MC-SMP 3.1.5.1 accepts only the four single values, so an unused bit is invalid alone
+        // and beside each defined flag rather than ignored.
+        let unused = [0x10u8, 0x20, 0x40, 0x80]
+            .into_iter()
+            .flat_map(|bit| [bit, bit | 0x01, bit | 0x02, bit | 0x04, bit | 0x08]);
+        for bad_flags in [0x00u8, 0x03, 0x05, 0x06, 0x09, 0x0a, 0x0c, 0x0f, 0xff]
+            .into_iter()
+            .chain(unused)
+        {
             let mut raw = [0u8; 16];
             raw[0] = SMP_ID;
             raw[1] = bad_flags;
             LittleEndian::write_u32(&mut raw[4..8], 16);
-            assert!(
-                matches!(SmpHeader::decode(&raw), Err(Error::ProtocolError(_))),
-                "flags 0x{bad_flags:02x} should be rejected"
-            );
+            match SmpHeader::decode(&raw) {
+                Err(Error::ProtocolError(message)) => assert!(
+                    message.starts_with(&format!("Invalid SMP control flags: 0x{bad_flags:02x} ")),
+                    "flags 0x{bad_flags:02x} rejected by another check: {message}"
+                ),
+                other => panic!("flags 0x{bad_flags:02x} should be rejected, got {other:?}"),
+            }
         }
     }
 
