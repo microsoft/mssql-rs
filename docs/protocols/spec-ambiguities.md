@@ -55,15 +55,13 @@ tokens, at most 8 KiB in all. Any other answer retires the connection, an `ERROR
 `SESSIONSTATE` token among it included: nothing then shows the withdrawal left the session as it
 was.
 
-**Authoritative source.** Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`):
-`test_mars_live::live_mars_request_dropped_mid_send_is_withdrawn` (a 16 MiB batch dropped while it
-was sent) and `live_mars_bulk_copy_dropped_before_or_during_its_data_is_settled` (a bulk copy
-dropped while its source stalled after 20,000 rows), whose answer was captured in a driver trace.
+**Authoritative source.** Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`): a
+16 MiB batch dropped while it was sent, and a bulk copy dropped while its source stalled after 20,000
+rows, whose answer was captured in a driver trace.
 
 **Pinned by.** `mssql-tds/src/connection/transport/network_transport.rs` (`answers_withdrawal`,
 `drain_unparsed`) + `a_smp_session_holding_part_of_a_message_is_withdrawn` (the captured answer,
-split across packets), `an_oversized_withdrawal_answer_is_refused`; `mssql-tds/tests/test_mars_live.rs`
-+ the two tests above.
+split across packets), `an_oversized_withdrawal_answer_is_refused`.
 
 ## MS-TDS 2.2.1.7 / 3.2.5.9 — The reset acknowledgment of a cancelled carrier
 
@@ -198,7 +196,7 @@ resets the connection (`WSAECONNRESET`):
 
 Small records holding several frames work, for example seven `SYN`s and a `DATA` frame (238 bytes),
 or a `SYN` and seven `DATA` frames (898 bytes). Over plaintext TCP any number of frames per write
-works. A frame longer than 16,384 bytes cannot fit in one record; see `MS-TDS 2.2.6.4`. Resets once
+works. A frame longer than 16,384 bytes cannot fit in one record. Resets once
 blamed on any record holding more than one frame were out-of-order `SYN`s (`MC-SMP 3.3.2.2`).
 
 SQL Server's named pipes are message-type: each client write is one message, which it reads on its
@@ -211,15 +209,14 @@ with `ERROR_PIPE_NOT_CONNECTED` (233). Small messages holding several frames wor
 `Stream::delimits_writes()` is false, as for a TCP stream. Over TLS and over named pipes every frame,
 including graceful-shutdown `FIN`s, is written alone. That holds for a pipe that login-only TLS leaves
 in the TDS 7.4 handshake wrapper too: the method has no default, and every wrapper reports the stream
-it holds. MARS over TLS also requests a packet size whose frames fit one record (`MS-TDS 2.2.6.4`), so
-each record carries exactly one whole frame.
+it holds.
 
 **Authoritative source.** Empirical, `mcr.microsoft.com/mssql/server:2025-latest` with the Windows
 Schannel engine: 15 concurrent MARS requests, each sending 40 KB batches, with frames coalesced up to
 a byte limit or records capped below a frame, at packet sizes 4,096 and 8,000; tcpdump captures of
 the client's record sizes. Named pipes: SQL Server 2025 LocalDB (17.0.4025.3) over its
 `\\.\pipe\LOCALDB#…\tsql\query` pipe, unencrypted throughout since LocalDB does not support encryption:
-`test_mars_live` with coalesced writes capped at 8,016, 8,032 and 8,040 bytes and uncapped.
+live MARS requests with coalesced writes capped at 8,016, 8,032 and 8,040 bytes and uncapped.
 
 **Pinned by.** `mssql-tds/src/connection/transport/smp/driver.rs` +
 `tls_streams_never_share_a_write_between_frames`, `tls_shutdown_writes_each_fin_alone`,
@@ -227,8 +224,7 @@ the client's record sizes. Named pipes: SQL Server 2025 LocalDB (17.0.4025.3) ov
 (a message-type pipe server reading one message per read, the pipe bare and as login-only TLS leaves
 it); `mssql-tds/src/connection/transport/network_transport.rs` +
 `every_stream_wrapper_reports_whether_its_inner_stream_delimits_writes`;
-`mssql-tds/src/connection/transport/named_pipes.rs` (`delimits_writes`);
-`mssql-tds/src/message/login.rs` + `mars_over_tls_caps_the_requested_packet_size`.
+`mssql-tds/src/connection/transport/named_pipes.rs` (`delimits_writes`).
 
 ## MC-SMP 3.1.3.1 / 3.1.5.2.3 — Receive window wider than the initial four packets
 
@@ -247,8 +243,7 @@ containers): the server streams up to the advertised credit with no error, up to
 `SYN` window, and accepts a `WNDW` that jumps by hundreds of packets in one ACK, on every one of
 these versions. SQL Server itself still advertises four packets and ACKs every two, so
 client-to-server throughput is unchanged: a 1 MiB batch through a MARS request takes 2.5× as long
-as over plain TDS on SQL Server 2025, and 2.8× with TLS (`mssql-tds-bench`
-`mars_workloads/big_send`).
+as over plain TDS on SQL Server 2025, and 2.8× with TLS.
 
 Beyond about 64 packets, credit stops being the limit; **ACK frequency** is. With 64 packets of
 credit and an ACK every 16, the server still holds 31–60 credits after each burst of DATA, but its
@@ -266,14 +261,11 @@ the current response at 32 MiB/s or faster grows its window ×4, up to `8 MiB / 
 per-connection pool, so the sessions of one connection together hold at most one grown window
 beyond their base windows. One queued ACK per session is stamped with the latest window. Every
 other peer, including Azure SQL Database's fixed `12.0` version, keeps the spec default of 4 packets
-and an ACK every 2, and never grows. With it, a 4 MiB read through a MARS request
-(`mars_workloads/big_result`) runs at 535 / 354 MiB/s (TLS off / on) on SQL Server 2025, against
-539 / 403 MiB/s over plain TDS.
+and an ACK every 2, and never grows. With it, a 4 MiB read through a MARS request runs at
+535 / 354 MiB/s (TLS off / on) on SQL Server 2025, against 539 / 403 MiB/s over plain TDS.
 
 **Authoritative source.** Empirical measurement against `mcr.microsoft.com/mssql/server`
-`2017-latest`, `2019-latest`, `2022-latest`, and `2025-latest`. `mssql-tds-bench` measures the
-shipped configuration: `native-perf pairs` runs `mars_workloads` with MARS off and on, and
-`mars_overlap` with it on.
+`2017-latest`, `2019-latest`, `2022-latest`, and `2025-latest`.
 
 **Pinned by.** `mssql-tds/src/connection/transport/smp/session.rs` +
 `wide_window_admits_full_credit_and_acks_every_quarter`,
@@ -284,14 +276,7 @@ shipped configuration: `native-perf pairs` runs `mars_workloads` with MARS off a
 `growth_pool_is_conserved_across_sessions`;
 `mssql-tds/src/connection/transport/smp/driver.rs` +
 `wide_receive_window_streams_without_acks_and_acks_every_quarter`,
-`fast_reader_advertises_a_grown_window`, `slow_reader_keeps_its_base_window`;
-`mssql-tds/src/connection/mars.rs` + `recv_window_targets_bytes_only_on_verified_servers`,
-`grown_sessions_are_closed_instead_of_cached`; `mssql-tds/tests/test_mars.rs` +
-`mock_mars_sessions_advertise_the_window_their_server_version_earns` (major versions 10–19, on the
-first connection and the one session recovery opens);
-live `mssql-tds/tests/test_mars_live.rs` on each version, including
-`live_mars_large_reads_grow_per_request_and_keep_growth_per_lease` and
-`live_mars_interleaved_large_reads_share_window_growth`.
+`fast_reader_advertises_a_grown_window`, `slow_reader_keeps_its_base_window`.
 
 ## MC-SMP 3.3.2.2 — SID of a new session
 
