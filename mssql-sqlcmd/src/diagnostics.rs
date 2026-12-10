@@ -8300,6 +8300,10 @@ fn tls_category(error: &Error) -> Option<&'static str> {
 
 /// The kind of TLS failure the text of an error names (see [`tls_category`]).
 fn tls_category_of_text(text: &str) -> Option<&'static str> {
+    // macOS: Security.framework's own message for the status, or its code.
+    if let Some(category) = plain::apple_status_category(text) {
+        return Some(category);
+    }
     let text = text.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| text.contains(n));
     if has(&[
@@ -8657,6 +8661,104 @@ pub(crate) mod tests {
                 &sql_login(),
             );
             assert_eq!(classified.tls_category, Some(category), "{text}");
+        }
+
+        // macOS: Security.framework's message for the status (the comment
+        // after the constant in SecBase.h) or `error code <N>`, as
+        // security-framework displays it. A status is a category and a
+        // symbolic name; the finding says it in words, with the name only.
+        for (message, category, name) in [
+            (
+                "invalid certificate chain",
+                "trustChain",
+                "errSSLXCertChainInvalid",
+            ),
+            (
+                "Invalid certificate chain",
+                "trustChain",
+                "errSSLXCertChainInvalid",
+            ),
+            (
+                "valid cert chain, untrusted root",
+                "trustChain",
+                "errSSLUnknownRootCert",
+            ),
+            (
+                "cert chain not verified by root",
+                "trustChain",
+                "errSSLNoRootCert",
+            ),
+            (
+                "The certificate was not trusted.",
+                "trustChain",
+                "errSecNotTrusted",
+            ),
+            ("chain had an expired cert", "expired", "errSSLCertExpired"),
+            (
+                "An expired certificate was detected.",
+                "expired",
+                "errSecCertificateExpired",
+            ),
+            (
+                "chain had a cert not yet valid",
+                "expired",
+                "errSSLCertNotYetValid",
+            ),
+            (
+                "The certificate is not yet valid.",
+                "expired",
+                "errSecCertificateNotValidYet",
+            ),
+            (
+                "peer host name mismatch",
+                "hostnameMismatch",
+                "errSSLHostNameMismatch",
+            ),
+            (
+                "A host name mismatch has occurred.",
+                "hostnameMismatch",
+                "errSecHostNameMismatch",
+            ),
+            ("error code -9807", "trustChain", "errSSLXCertChainInvalid"),
+            ("error code -9815", "expired", "errSSLCertNotYetValid"),
+        ] {
+            let error = Error::TlsHandshakeError {
+                source: message.into(),
+                expected_host: "127.0.0.1".to_string(),
+            };
+            let classified = classify(&error, Some(Stage::Tls), &sql_login());
+            assert_eq!(classified.tls_category, Some(category), "{message}");
+            assert_eq!(classified.coverage, Coverage::Classified, "{message}");
+            let finding = classified.finding.render("en-US");
+            assert!(
+                finding.contains(&format!("({name})")),
+                "{message}: {finding}"
+            );
+            assert!(
+                !finding.contains("-9")
+                    && !finding.contains("-67")
+                    && plain::leaks(&finding).is_empty(),
+                "{message}: {finding}"
+            );
+            let record = classified
+                .errors
+                .iter()
+                .find(|e| e.source == "tls")
+                .unwrap();
+            assert_eq!(record.code.as_deref(), Some(name), "{message}");
+        }
+        // A bare number that is not the status's is not read as one.
+        for message in [
+            "error code -98071",
+            "error code -9806",
+            "no certificate chain",
+        ] {
+            let error = Error::TlsHandshakeError {
+                source: message.into(),
+                expected_host: "127.0.0.1".to_string(),
+            };
+            let classified = classify(&error, Some(Stage::Tls), &sql_login());
+            assert_eq!(classified.tls_category, None, "{message}");
         }
 
         let reset = classify(
@@ -21054,9 +21156,12 @@ pub(crate) mod tests {
             .lines()
             .find(|l| l.starts_with("  Connection attempt"))
             .unwrap();
+        // The library's text for the failed handshake is in the TLS phase's
+        // details, which the debug output of the check shows: a platform
+        // whose wording is not classified shows it here.
         assert!(
             row.contains("TLS ") && row.contains("FAILED") && row.contains("; TLS failure: "),
-            "{row}"
+            "{row}\n{attempt:#?}"
         );
         assert!(!row.contains("diagnose's own check"), "{row}");
         let own = report

@@ -237,6 +237,116 @@ pub(super) fn symbolic_status(text: &str) -> Option<String> {
             })
         })
         .map(str::to_string)
+        .or_else(|| apple_status(text).map(|status| status.name.to_string()))
+}
+
+/// A Security.framework / Secure Transport status that macOS's TLS stack
+/// returns for a certificate failure, as the client library's error text
+/// shows it. The text is `SecCopyErrorMessageString`'s message for the status
+/// (or `error code <N>` when it has none), as `security-framework`'s
+/// `Error` displays it. Apple builds those messages from the comments that
+/// follow the constants in `SecBase.h` (`generateErrStrings.pl`), so each
+/// `message` below is that comment, and `name` and `code` that constant
+/// (apple-oss-distributions/Security, `base/SecBase.h`, which
+/// `security-framework-sys` mirrors for the errSSL codes and errSecNotTrusted).
+struct AppleStatus {
+    code: i32,
+    name: &'static str,
+    /// The `tlsFailure` category the status belongs to.
+    category: &'static str,
+    /// The message, lower case.
+    message: &'static str,
+}
+
+const APPLE_TLS_STATUSES: [AppleStatus; 11] = [
+    AppleStatus {
+        code: -9807,
+        name: "errSSLXCertChainInvalid",
+        category: "trustChain",
+        message: "invalid certificate chain",
+    },
+    AppleStatus {
+        code: -9812,
+        name: "errSSLUnknownRootCert",
+        category: "trustChain",
+        message: "valid cert chain, untrusted root",
+    },
+    AppleStatus {
+        code: -9813,
+        name: "errSSLNoRootCert",
+        category: "trustChain",
+        message: "cert chain not verified by root",
+    },
+    AppleStatus {
+        code: -67843,
+        name: "errSecNotTrusted",
+        category: "trustChain",
+        message: "the certificate was not trusted",
+    },
+    AppleStatus {
+        code: -67826,
+        name: "errSecInvalidCertAuthority",
+        category: "trustChain",
+        message: "the certificate authority was not valid",
+    },
+    AppleStatus {
+        code: -9814,
+        name: "errSSLCertExpired",
+        category: "expired",
+        message: "chain had an expired cert",
+    },
+    AppleStatus {
+        code: -67818,
+        name: "errSecCertificateExpired",
+        category: "expired",
+        message: "an expired certificate was detected",
+    },
+    AppleStatus {
+        code: -9815,
+        name: "errSSLCertNotYetValid",
+        category: "expired",
+        message: "chain had a cert not yet valid",
+    },
+    AppleStatus {
+        code: -67819,
+        name: "errSecCertificateNotValidYet",
+        category: "expired",
+        message: "the certificate is not yet valid",
+    },
+    AppleStatus {
+        code: -9843,
+        name: "errSSLHostNameMismatch",
+        category: "hostnameMismatch",
+        message: "peer host name mismatch",
+    },
+    AppleStatus {
+        code: -67602,
+        name: "errSecHostNameMismatch",
+        category: "hostnameMismatch",
+        message: "a host name mismatch has occurred",
+    },
+];
+
+/// The status in [`APPLE_TLS_STATUSES`] a text carries, by its message or by
+/// `error code <N>`.
+fn apple_status(text: &str) -> Option<&'static AppleStatus> {
+    let text = text.to_ascii_lowercase();
+    APPLE_TLS_STATUSES.iter().find(|status| {
+        text.contains(status.message) || {
+            let code = format!("error code {}", status.code);
+            text.match_indices(&code).any(|(at, _)| {
+                !text[at + code.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+            })
+        }
+    })
+}
+
+/// The `tlsFailure` category a macOS TLS status in the text belongs to.
+pub(super) fn apple_status_category(text: &str) -> Option<&'static str> {
+    apple_status(text).map(|status| status.category)
 }
 
 /// Why a TLS handshake failed, in the words the report uses.
@@ -927,6 +1037,33 @@ mod tests {
         );
         assert_eq!(symbolic_status("certificate verify failed"), None);
         assert_eq!(symbolic_status("SEC_E_"), None);
+        // macOS: the status's name from Security.framework's message or code,
+        // after the Windows names, and none for a number that is not one.
+        assert_eq!(
+            symbolic_status("TLS handshake failed for 'h': Invalid certificate chain").as_deref(),
+            Some("errSSLXCertChainInvalid")
+        );
+        assert_eq!(
+            symbolic_status("error code -9812.").as_deref(),
+            Some("errSSLUnknownRootCert")
+        );
+        assert_eq!(
+            symbolic_status("SEC_E_UNTRUSTED_ROOT invalid certificate chain").as_deref(),
+            Some("SEC_E_UNTRUSTED_ROOT")
+        );
+        assert_eq!(symbolic_status("error code -98120"), None);
+        assert_eq!(
+            apple_status_category("chain had an expired cert"),
+            Some("expired")
+        );
+        // Every status is distinct and its message is lower case.
+        let mut seen = std::collections::HashSet::new();
+        for status in &APPLE_TLS_STATUSES {
+            assert!(seen.insert(status.code), "{}", status.name);
+            assert_eq!(status.message, status.message.to_ascii_lowercase());
+            assert!(status.name.starts_with("errSS") || status.name.starts_with("errSec"));
+            assert!(["trustChain", "expired", "hostnameMismatch"].contains(&status.category));
+        }
     }
 
     /// Every reason a TLS failure can have is one plain sentence of its own,

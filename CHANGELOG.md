@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-sqlcmd`: sqlcmd diagnose recognizes the certificate failures macOS's
+  TLS stack reports (Security.framework's messages for an invalid or untrusted
+  certificate chain, an expired or not yet valid certificate, and a host name
+  mismatch, or their `error code <N>` form), so the Connection attempt row,
+  the finding and the JSON `tlsFailure` name the reason on macOS as on other
+  platforms. The status's symbolic name (for example `errSSLXCertChainInvalid`)
+  is shown like `SEC_E_UNTRUSTED_ROOT`, never the number.
+
 - `mssql-sqlcmd`: sqlcmd diagnose words the client library's own I/O errors in
   plain words, in the text and the JSON `errors[].message`: a LocalDB instance
   that could not be started or queried, or LocalDB that could not be loaded
