@@ -1044,12 +1044,12 @@ pub(crate) fn execute<'py>(
             }
             Err(error) => {
                 record_result_set_status("error");
-                let breaks_session = error.breaks_session(has_open_batch);
-                // Producer failures reach here only after streamed-write withdrawal.
-                if error.python_error.is_none() || breaks_session {
+                // Producer errors have already gone through withdrawal; settlement
+                // discards the session if recovery failed.
+                if error.python_error.is_none() {
                     client.discard_on_error(&error.error);
                 }
-                operation_guard.settle(breaks_session);
+                operation_guard.settle(error.breaks_session(has_open_batch));
                 worker_control.complete_if_released();
                 Err(error
                     .python_error

@@ -834,6 +834,7 @@ impl PyAsyncCursor {
         self.description_state.get(py)
     }
 
+    /// Native TDS type IDs in description order, or `None` when there is no result metadata.
     #[getter]
     fn native_column_type_ids(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
         self.description_state.native_type_ids(py)
