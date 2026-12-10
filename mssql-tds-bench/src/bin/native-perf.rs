@@ -126,6 +126,9 @@ const COUNTED: [&str; 2] = [MARS_WORKLOADS.0, OVERLAP.0];
 /// SQL Server CPU counters `mssql_tds_bench::server_cpu` records: its
 /// schedulers' workers' and its whole process's.
 const SHARE_COUNTERS: [&str; 2] = ["server_cpu_seconds", "server_process_cpu_seconds"];
+/// The client's own CPU in the same passes, reported but not gated: seconds,
+/// and on Windows also cycles.
+const CLIENT_COUNTERS: [&str; 2] = ["client_cpu_seconds", "client_cpu_cycles"];
 /// The ON/OFF margin of a workload without an allowance; every allowance is
 /// derived from it.
 const DEFAULT_THRESHOLD: &str = "1.05";
@@ -272,12 +275,13 @@ fn records(
 }
 
 /// A counted pass of `mssql_tds_bench::server_cpu`: `iterations` runs that took
-/// `wall_seconds` of their own time, and the CPU each counter SQL Server
-/// reports advanced meanwhile.
+/// `wall_seconds` of their own time, and the CPU each counter SQL Server or the
+/// client reports advanced meanwhile.
 fn valid_server_cpu(record: &Value) -> bool {
     let seconds = |key: &str| record[key].as_f64().filter(|v| v.is_finite() && *v >= 0.0);
     let counters: Vec<_> = SHARE_COUNTERS
         .into_iter()
+        .chain(CLIENT_COUNTERS)
         .filter(|&counter| record.get(counter).is_some())
         .collect();
     record["iterations"].as_u64().is_some_and(|n| n > 0)
@@ -302,9 +306,6 @@ fn valid_model(record: &Value) -> bool {
 /// off wall time per iteration, for each counter both legs measured: the ODBC
 /// comparator's `server_share`, per iteration of the counted passes.
 fn shares(off: &Value, on: &Value) -> BTreeMap<&'static str, f64> {
-    let per_iteration = |record: &Value, key: &str| {
-        Some(record.get(key)?.as_f64()? / record["iterations"].as_u64()? as f64)
-    };
     SHARE_COUNTERS
         .into_iter()
         .filter_map(|counter| {
@@ -312,6 +313,32 @@ fn shares(off: &Value, on: &Value) -> BTreeMap<&'static str, f64> {
             Some((counter, extra / per_iteration(off, "wall_seconds")? * 100.0))
         })
         .collect()
+}
+
+/// The client's extra CPU per iteration with MARS on, for each counter both
+/// legs measured: seconds as a percent of the MARS off wall time, as SQL
+/// Server's share is, and cycles as a percent of MARS off's own cycles.
+fn client_cpu(off: &Value, on: &Value) -> BTreeMap<&'static str, f64> {
+    let [seconds, cycles] = CLIENT_COUNTERS;
+    let mut extra = BTreeMap::new();
+    if let (Some(off_cpu), Some(on_cpu), Some(wall)) = (
+        per_iteration(off, seconds),
+        per_iteration(on, seconds),
+        per_iteration(off, "wall_seconds"),
+    ) {
+        extra.insert(seconds, (on_cpu - off_cpu) / wall * 100.0);
+    }
+    if let (Some(off_cycles), Some(on_cycles)) =
+        (per_iteration(off, cycles), per_iteration(on, cycles))
+        && off_cycles > 0.0
+    {
+        extra.insert(cycles, (on_cycles - off_cycles) / off_cycles * 100.0);
+    }
+    extra
+}
+
+fn per_iteration(record: &Value, key: &str) -> Option<f64> {
+    Some(record.get(key)?.as_f64()? / record["iterations"].as_u64()? as f64)
 }
 
 /// The median, as the report shows a workload's SQL Server share.
@@ -535,7 +562,14 @@ fn pair_result(id: &str, first_mode: &str, off: &Sample, on: &Sample) -> Result<
     if let (Some(off_cpu), Some(on_cpu)) = (&off.server_cpu, &on.server_cpu) {
         result["mars_off_server_cpu"] = off_cpu.clone();
         result["mars_on_server_cpu"] = on_cpu.clone();
-        result["sql_server_share_percent"] = json!(shares(off_cpu, on_cpu));
+        let shares = shares(off_cpu, on_cpu);
+        if !shares.is_empty() {
+            result["sql_server_share_percent"] = json!(shares);
+        }
+        let client = client_cpu(off_cpu, on_cpu);
+        if !client.is_empty() {
+            result["client_cpu_percent"] = json!(client);
+        }
     }
     // The send-window model describes the MARS ON leg's own request.
     if let Some(model) = &on.model {
@@ -680,21 +714,28 @@ fn decide(
                 result
             })
             .collect();
-        let share_medians: BTreeMap<_, _> = SHARE_COUNTERS
-            .into_iter()
-            .filter_map(|counter| {
-                let pair_shares = reports
-                    .iter()
-                    .filter_map(|p| p["sql_server_share_percent"][counter].as_f64())
-                    .collect();
-                Some((counter, median(pair_shares)?))
-            })
-            .collect();
+        let medians = |key: &str, counters: [&'static str; 2]| -> BTreeMap<_, _> {
+            counters
+                .into_iter()
+                .filter_map(|counter| {
+                    let pair_values = reports
+                        .iter()
+                        .filter_map(|p| p[key][counter].as_f64())
+                        .collect();
+                    Some((counter, median(pair_values)?))
+                })
+                .collect()
+        };
+        let share_medians = medians("sql_server_share_percent", SHARE_COUNTERS);
+        let client_medians = medians("client_cpu_percent", CLIENT_COUNTERS);
         let mut workload = json!({
             "screening": reports[0], "confirmations": reports[1..], "hits": hits, "verdict": verdict
         });
         if !share_medians.is_empty() {
             workload["sql_server_share_percent"] = json!(share_medians);
+        }
+        if !client_medians.is_empty() {
+            workload["client_cpu_percent"] = json!(client_medians);
         }
         if let Some(Rule {
             kind: Kind::ServerCpu { counter, basis, .. },
@@ -868,6 +909,9 @@ fn run_modes(
             );
             if let Some(shares) = workload.get("sql_server_share_percent") {
                 println!("{id}: SQL Server share {shares}");
+            }
+            if let Some(client) = workload.get("client_cpu_percent") {
+                println!("{id}: client CPU with MARS on, not gated {client}");
             }
             if let Some(warnings) = workload.get("warnings") {
                 println!("WARNING {id}: {warnings}");

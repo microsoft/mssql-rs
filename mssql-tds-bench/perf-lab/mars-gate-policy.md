@@ -89,7 +89,9 @@ allocates nothing, such as a copy into a reused buffer, more CPU, or a longer
 wait. In this gate only the loose budget bounds that. The ODBC labs'
 `write/stream_varbinary_1mb/insert_putdata` guards the same `[MC-SMP]` send path
 at the 25% cap, in a separate pipeline on the same revisions; this gate does not
-check its result.
+check its result. Full runs also record the client's own CPU per pair
+(`client_cpu_percent`), reported and not gated, to measure whether a client CPU
+ratchet could hold that class.
 
 The ratchet and the ceiling change only with an edit of this policy that cites
 its evidence. They are never re-derived automatically.

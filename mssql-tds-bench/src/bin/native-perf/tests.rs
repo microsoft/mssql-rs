@@ -447,6 +447,60 @@ fn sql_server_share_is_per_iteration_over_the_off_wall_time() {
 }
 
 #[test]
+fn client_cpu_is_reported_per_iteration_and_never_gated() {
+    // Binary-exact: 4 OFF iterations of 0.5 s with 0.25 s and 1,000 cycles of
+    // client CPU each, 5 ON iterations of 0.6 s with 0.3125 s and 1,250 cycles.
+    let off = json!({"iterations": 4, "wall_seconds": 2.0, "client_cpu_seconds": 1.0, "client_cpu_cycles": 4000});
+    let on = json!({"iterations": 5, "wall_seconds": 3.0, "client_cpu_seconds": 1.5625, "client_cpu_cycles": 6250});
+    assert_eq!(
+        super::client_cpu(&off, &on).into_iter().collect::<Vec<_>>(),
+        [("client_cpu_cycles", 25.0), ("client_cpu_seconds", 12.5)]
+    );
+    let mut no_off_cycles = off.clone();
+    no_off_cycles["client_cpu_cycles"] = json!(0);
+    assert_eq!(
+        super::client_cpu(&no_off_cycles, &on)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [("client_cpu_seconds", 12.5)]
+    );
+
+    // A client-only record, as from a server that reports no CPU: no share,
+    // a client percentage, and the same time verdict however large it is.
+    let sample = |ns: f64, cpu: &Value| Sample {
+        ns,
+        throughput: json!(null),
+        allocations: None,
+        server_cpu: Some(cpu.clone()),
+        model: None,
+    };
+    let id = "prepared_params/int_1000";
+    let result = pair_result(id, "off", &sample(1e6, &off), &sample(1e6, &on)).unwrap();
+    assert!(result.get("sql_server_share_percent").is_none(), "{result}");
+    assert_eq!(
+        result["client_cpu_percent"],
+        json!({"client_cpu_cycles": 25.0, "client_cpu_seconds": 12.5})
+    );
+    let pair = Pair::from([(id.to_owned(), result)]);
+    let gate = Gate { runs: 4, quorum: 3 };
+    let decided = decide(
+        &[id],
+        &pair,
+        &[],
+        &BTreeMap::new(),
+        Dec::parse("1.05").unwrap(),
+        &gate,
+        false,
+    )
+    .unwrap();
+    assert_eq!(decided[0].1, "no confirmed regression above threshold");
+    assert_eq!(
+        decided[0].2["client_cpu_percent"],
+        json!({"client_cpu_cycles": 25.0, "client_cpu_seconds": 12.5})
+    );
+}
+
+#[test]
 fn sql_server_cpu_records_are_optional_but_never_invalid() {
     let cwd = std::env::current_dir().unwrap();
     let dir = tempfile::tempdir_in(cwd).unwrap();
@@ -496,6 +550,19 @@ fn sql_server_cpu_records_are_optional_but_never_invalid() {
     no_counter["server_process_cpu_seconds"] = json!(1.5);
     write(no_counter.clone());
     assert_eq!(read().unwrap()[ids[1]], no_counter);
+    // Without a monitor connection, the pass records only the client's CPU.
+    let client_only = json!({"iterations": 3, "wall_seconds": 2.5, "client_cpu_seconds": 0.75, "client_cpu_cycles": 12});
+    write(client_only.clone());
+    assert_eq!(read().unwrap()[ids[1]], client_only);
+    for (key, value) in [
+        ("client_cpu_seconds", json!(-0.5)),
+        ("client_cpu_cycles", json!("12")),
+    ] {
+        let mut invalid = client_only.clone();
+        invalid[key] = value;
+        write(invalid);
+        assert!(read().is_err(), "{key}");
+    }
 }
 
 #[test]

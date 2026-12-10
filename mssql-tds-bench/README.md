@@ -111,7 +111,11 @@ and `sys.dm_os_sys_info`, which need `VIEW SERVER STATE`). Each pair then
 reports SQL Server's extra CPU per iteration with MARS on, as a percent of the
 MARS off time (`sql_server_share_percent`), and each workload the median of
 its pairs. A counter SQL Server does not report leaves its share unmeasured:
-Express and LocalDB report only the process's CPU.
+Express and LocalDB report only the process's CPU. The same passes record the
+client's own CPU (`client_cpu_percent`: its extra CPU per iteration with MARS
+on, as a percent of the MARS off time, and on Windows its extra cycles, which
+do not wait for a 15.6 ms clock tick). The gate reports it and does not decide
+on it.
 
 An allowance raises one workload's limit on one host by a cost measured, or
 predicted, on SQL Server's side: [perf-lab/mars-gate-policy.md](perf-lab/mars-gate-policy.md)
