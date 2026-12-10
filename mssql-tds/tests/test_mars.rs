@@ -1663,6 +1663,307 @@ async fn mock_mars_reset_connection_missing_ack_fails_closed() {
     let _ = server_handle.await;
 }
 
+/// How the request carrying a connection reset ends: the reset's column of the
+/// exit matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CarrierEnd {
+    /// Its response is read to its end.
+    Answered,
+    /// The server answers it with an error, after the reset's acknowledgement.
+    Failed,
+    /// Part of it was on the wire when it was withdrawn with `EOM | IGNORE`, so
+    /// the server ignored all of it, reset bit included (`MS-TDS 2.2.3.1.2`).
+    Withdrawn,
+    /// Cancelled with ATTENTION once its response, which opens with the reset's
+    /// acknowledgement, began.
+    CancelledAfterTheAcknowledgement,
+    /// Dropped while the server runs it: its session is settled without reading
+    /// the response, so the acknowledgement is never seen.
+    DroppedAwaitingTheResponse,
+}
+
+impl CarrierEnd {
+    const ALL: [Self; 5] = [
+        Self::Answered,
+        Self::Failed,
+        Self::Withdrawn,
+        Self::CancelledAfterTheAcknowledgement,
+        Self::DroppedAwaitingTheResponse,
+    ];
+
+    /// Whether the carrier's call failed the way this end does; `None` when it
+    /// was dropped.
+    fn ended_this_way(self, outcome: &Option<mssql_tds::core::TdsResult<()>>) -> bool {
+        match (self, outcome) {
+            (Self::Answered, Some(Ok(()))) => true,
+            (Self::Failed, Some(Err(error))) => matches!(error, Error::SqlServerError { .. }),
+            (Self::Withdrawn, Some(Err(error))) => matches!(
+                error,
+                Error::OperationCancelledError(_) | Error::UsageError(_)
+            ),
+            (Self::CancelledAfterTheAcknowledgement, Some(Err(error))) => {
+                matches!(error, Error::OperationCancelledError(_))
+            }
+            (Self::DroppedAwaitingTheResponse, None) => true,
+            _ => false,
+        }
+    }
+}
+
+/// The streamed statement a carrier withdraws.
+const STREAMED_CARRIER: &str = "SELECT 1 WHERE @v IS NOT NULL";
+
+fn streamed_value() -> mssql_tds::message::parameters::rpc_parameters::RpcParameter {
+    use mssql_tds::message::parameters::rpc_parameters::{
+        RpcParameter, StatusFlags, StreamedSqlType,
+    };
+    RpcParameter::data_at_exec(
+        Some("@v".to_string()),
+        StatusFlags::NONE,
+        StreamedSqlType::NVarcharMax,
+    )
+}
+
+/// Ends the primary's reset-carrying command the way `end` says, as a caller
+/// would; `None` when the call was dropped.
+async fn end_primary_carrier(
+    end: CarrierEnd,
+    client: &mut TdsClient,
+    store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+) -> Option<mssql_tds::core::TdsResult<()>> {
+    use mssql_tds::connection::tds_client::StreamedParamStatus;
+    let mut cancel = CancelHandle::new();
+    // A configured budget is what lets a cancelled write withdraw the request.
+    cancel.set_cancel_timeout_secs(5);
+    let cancellable = ExecuteOptions {
+        cancel: Some(&cancel),
+        ..Default::default()
+    };
+    let call = async {
+        match end {
+            CarrierEnd::Answered => {
+                client.execute("SELECT 9".to_string(), ()).await?;
+                drain_results(client).await
+            }
+            CarrierEnd::Failed => client
+                .execute("SELECT FAIL".to_string(), ())
+                .await
+                .map(drop),
+            CarrierEnd::Withdrawn => {
+                let status = client
+                    .begin_sp_executesql(
+                        STREAMED_CARRIER.to_string(),
+                        vec![streamed_value()],
+                        cancellable,
+                    )
+                    .await?;
+                assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+                // More than a packet of the value is on the wire when the write is cancelled.
+                client.write_streamed_chunk(&[0x41; 20_000]).await?;
+                cancel.cancel();
+                client.write_streamed_chunk(&[0x41, 0x00]).await
+            }
+            CarrierEnd::CancelledAfterTheAcknowledgement => {
+                client
+                    .execute("SELECT BIG".to_string(), cancellable)
+                    .await?;
+                client.next_row().await?;
+                cancel.cancel();
+                while client.next_row().await?.is_some() {}
+                Ok(())
+            }
+            CarrierEnd::DroppedAwaitingTheResponse => client
+                .execute("SELECT SLOW".to_string(), ())
+                .await
+                .map(drop),
+        }
+    };
+    if end == CarrierEnd::DroppedAwaitingTheResponse {
+        drop_once_received(store, call).await
+    } else {
+        Some(call.await)
+    }
+}
+
+/// [`end_primary_carrier`] for a request's command.
+async fn end_request_carrier(
+    end: CarrierEnd,
+    request: &mut mssql_tds::connection::mars::TdsRequest,
+    store: &std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+) -> Option<mssql_tds::core::TdsResult<()>> {
+    use mssql_tds::connection::tds_client::StreamedParamStatus;
+    let mut cancel = CancelHandle::new();
+    // A configured budget is what lets a cancelled write withdraw the request.
+    cancel.set_cancel_timeout_secs(5);
+    let cancellable = ExecuteOptions {
+        cancel: Some(&cancel),
+        ..Default::default()
+    };
+    let call = async {
+        match end {
+            CarrierEnd::Answered => {
+                request.execute("SELECT 9".to_string(), ()).await?;
+                drain_request(request).await
+            }
+            CarrierEnd::Failed => request
+                .execute("SELECT FAIL".to_string(), ())
+                .await
+                .map(drop),
+            CarrierEnd::Withdrawn => {
+                let status = request
+                    .begin_sp_executesql(
+                        STREAMED_CARRIER.to_string(),
+                        vec![streamed_value()],
+                        cancellable,
+                    )
+                    .await?;
+                assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+                // More than a packet of the value is on the wire when the write is cancelled.
+                request.write_streamed_chunk(&[0x41; 20_000]).await?;
+                cancel.cancel();
+                request.write_streamed_chunk(&[0x41, 0x00]).await
+            }
+            CarrierEnd::CancelledAfterTheAcknowledgement => {
+                request
+                    .execute("SELECT BIG".to_string(), cancellable)
+                    .await?;
+                request.next_row().await?;
+                cancel.cancel();
+                while request.next_row().await?.is_some() {}
+                Ok(())
+            }
+            CarrierEnd::DroppedAwaitingTheResponse => request
+                .execute("SELECT SLOW".to_string(), ())
+                .await
+                .map(drop),
+        }
+    };
+    if end == CarrierEnd::DroppedAwaitingTheResponse {
+        drop_once_received(store, call).await
+    } else {
+        Some(call.await)
+    }
+}
+
+/// Arms a connection reset, ends the request that carries it the way `end`
+/// says, on the primary or on a request, then sends the next request the same
+/// way; returns what went wrong, if anything.
+async fn reset_carrier_ending(end: CarrierEnd, on_request: bool) -> Option<String> {
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    let values: Vec<i32> = (0..100_000).collect();
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT 9", int_rows_response("v", &[9]));
+        reg.register(
+            "SELECT FAIL",
+            QueryResponse::error_only(mssql_mock_tds::TerminalError::new(
+                50000,
+                16,
+                "failed on purpose",
+            )),
+        );
+        // More than the 64-frame receive window, so the response is still
+        // arriving when it is cancelled.
+        reg.register("SELECT BIG", int_rows_response("v", &values));
+        reg.register(
+            "SELECT SLOW",
+            int_rows_response("v", &[1]).with_delay(Duration::from_secs(3)),
+        );
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    client.try_prepare_reset_connection(false).unwrap();
+    // Created once the reset is armed, which revokes the requests before it.
+    let mut request = on_request.then(|| client.create_request().unwrap());
+    let ended = match request.as_mut() {
+        Some(request) => end_request_carrier(end, request, &store).await,
+        None => end_primary_carrier(end, &mut client, &store).await,
+    };
+    if end == CarrierEnd::DroppedAwaitingTheResponse {
+        // A dropped request's session is settled in the background.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !client.is_connection_dead() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let pending = client.reset_pending();
+    let next = async {
+        let row = match request.as_mut() {
+            Some(request) => {
+                request.execute("SELECT 9".to_string(), ()).await?;
+                let row = request.next_row().await?;
+                request.close_query().await?;
+                row
+            }
+            None => {
+                client.execute("SELECT 9".to_string(), ()).await?;
+                let row = client.next_row().await?;
+                client.close_query().await?;
+                row
+            }
+        };
+        Ok::<_, Error>(row.map(|row| expect_int(&row)))
+    }
+    .await;
+    drop(request);
+    let seen = (
+        end.ended_this_way(&ended),
+        pending,
+        match &next {
+            Ok(Some(9)) => "answered",
+            Err(Error::ConnectionClosed(_)) => "refused",
+            _ => "other",
+        },
+        client.is_connection_dead(),
+        client.reset_pending(),
+    );
+    let _ = client.close_connection().await;
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    let bits = reset_bits(&first_smp_details(&store).await);
+    let objections = mock_objections(&store).await;
+    // The reset bit on the wire, request by request.
+    let (expected, expected_bits) = match end {
+        CarrierEnd::Withdrawn => ((true, true, "answered", false, false), vec![0x08, 0x08]),
+        CarrierEnd::DroppedAwaitingTheResponse => {
+            ((true, false, "refused", true, false), vec![0x08])
+        }
+        _ => ((true, false, "answered", false, false), vec![0x08]),
+    };
+    (seen != expected || bits != expected_bits || !objections.is_empty()).then(|| {
+        format!(
+            "{end:?} (on a request: {on_request}): (ended this way, reset pending, next \
+             request, dead, reset pending after it) = {seen:?} after {ended:?}; next: \
+             {next:?}; reset bits {bits:?}; the server recorded {objections:?}"
+        )
+    })
+}
+
+/// A connection reset is settled however the request carrying it ends, on the
+/// primary and on a request, and the next request shows it. Read to its end,
+/// failing after its acknowledgement or cancelled after it, the reset is done:
+/// the next request carries no reset bit. Withdrawn with `EOM | IGNORE`, it was
+/// ignored with the rest of the message, so it is armed again and the next
+/// request carries it (`MS-TDS 2.2.3.1.2`). Dropped while the server runs it,
+/// its acknowledgement is never read, so the connection is retired
+/// (`ResetCarrierGuard`) and the next request refused.
+#[tokio::test]
+async fn mock_mars_reset_is_settled_however_its_carrier_ends() {
+    let rows = CarrierEnd::ALL
+        .into_iter()
+        .flat_map(|end| [(end, false), (end, true)]);
+    let failures: Vec<String> = futures::future::join_all(
+        rows.map(|(end, on_request)| Box::pin(reset_carrier_ending(end, on_request))),
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 #[tokio::test]
 async fn mock_mars_dirty_drop_of_buffered_response_drains_locally() {
     let (addr, registry, store, shutdown_tx, server_handle) =
