@@ -176,6 +176,9 @@ pub(crate) unsafe fn read_sized_struct(
 /// converting it (`sqlccmd.cpp:7740-7773`), for a NULL and a value alike: the
 /// struct's own dimension and base type, after [`read_sized_struct`]'s size
 /// agreement (`22027`), then the dimension (`22028`) and base type (`22029`).
+/// An unknown base type reports `22029`; msodbcsql's element size is `-1`
+/// there (`sqlcfunc.cpp:3627-3638`), so its size check usually fails first
+/// and it reports `22027` (measured with 18.07.0001).
 ///
 /// # Safety
 /// `ptr` must address a readable vector struct when `buffer_length` covers one.

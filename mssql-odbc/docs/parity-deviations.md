@@ -1677,10 +1677,20 @@ msodbcsql build is measured.
     SQL Database with `VectorTypeSupport=v2`: 60 setter scenarios (three
     fields, FLOAT32 and FLOAT16, sizes 8 through 1,000,000, plus focused TVP
     columns) agree on return code, SQLSTATE, stored value and execution. They
-    differ only in the post-bind read-back above. Pinned by
-    `ipd_vector_size_aliases_match_msodbcsql` and
+    differ only in the post-bind read-back above. `SQLSetDescRec` was measured
+    in the same environment on an IPD vector record later executed as an
+    `OUTPUT` parameter, with (`Length`, `Precision`) = (0, 28), (40, 28) and
+    (28, 0). The first two read 36 there and 28 here (the read-back units
+    difference above), and both drivers declare `vector(3)` and return the
+    value. (28, 0) reads 8 there and 0 here, and both refuse the execution:
+    msodbcsql with `22028`, because its 16-bit dimension arithmetic wraps
+    (`odbc/sqlccmd.cpp:7684-7685`), and this driver with `22027` for a size
+    below `sizeof(SQL_SS_VECTOR_STRUCT)`. Pinned by
+    `ipd_vector_size_aliases_match_msodbcsql`,
     `focused_ipd_vector_size_aliases_match_msodbcsql`
-    (`mssql-odbc/src/api/set_desc_field.rs`). Decided by the change author for
+    (`mssql-odbc/src/api/set_desc_field.rs`) and
+    `ipd_vector_record_takes_its_size_from_precision`
+    (`mssql-odbc/src/api/set_desc_rec.rs`). Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
 49. **A NULL vector input with a null value pointer is sent as a typed vector
