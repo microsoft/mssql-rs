@@ -19,17 +19,59 @@ use super::identity::CallerIdentity;
 use super::stages::Step;
 use super::{CheckId, Coverage, Domain, ErrorRecord, LocalizedText};
 
+#[cfg_attr(not(unix), allow(dead_code))]
+mod ber;
 #[cfg(unix)]
 mod ccache;
 mod credentials;
+#[cfg(unix)]
+mod ldap;
 #[cfg(windows)]
 mod lsa;
+mod spn_lookup;
+#[cfg(windows)]
+mod wldap;
 
 pub(super) use credentials::{
     Credentials, FIELD_KEYS, not_checked_fields, not_checked_limitation, value_words,
 };
 #[cfg(test)]
 pub(super) use credentials::{Failure, State, Store, Ticket};
+#[cfg(test)]
+pub(super) use spn_lookup::{Account, AccountKind, Failure as SpnFailure, Scope};
+pub(super) use spn_lookup::{
+    Lookup as SpnLookup, Query as SpnQuery, Reported as SpnReported, directory_form,
+    report as spn_report,
+};
+
+/// How the SPN is looked up in the directory on this platform.
+pub(super) fn spn_directory() -> Option<fn(SpnQuery) -> SpnLookup> {
+    #[cfg(windows)]
+    return Some(wldap::lookup);
+    #[cfg(unix)]
+    return Some(ldap::lookup);
+    #[cfg(not(any(windows, unix)))]
+    None
+}
+
+/// Looks `query` up with `directory` as `caller`, the identity of the thread
+/// the login ran on, which the thread this runs on takes on: the bind uses
+/// the thread's credentials. When it cannot, the lookup failed with that
+/// system error, rather than binding as the process.
+pub(super) fn look_up_spn_as(
+    directory: fn(SpnQuery) -> SpnLookup,
+    caller: Result<CallerIdentity, i32>,
+    query: SpnQuery,
+) -> SpnLookup {
+    caller
+        .and_then(|caller| caller.run(|| directory(query)))
+        .unwrap_or_else(|code| {
+            SpnLookup::Failed(spn_lookup::Failure::Os {
+                code: Some(code),
+                message: std::io::Error::from_raw_os_error(code).to_string(),
+            })
+        })
+}
 
 /// How the caller's own Kerberos credentials are read; tests read their own.
 #[derive(Clone, Copy)]
@@ -503,6 +545,23 @@ impl SecuritySignal {
             }
             _ => (Coverage::Diagnosed, Domain::specific(KERBEROS_DOMAIN)),
         }
+    }
+
+    /// Whether how the SPN is registered can explain the failure, so that
+    /// looking it up in the directory says something about it. An SPN on
+    /// another account than the service's can also end in SSPI's wrong
+    /// principal or in a service key the server does not have.
+    pub(super) fn spn_related(self) -> bool {
+        matches!(
+            self,
+            Self::ServicePrincipalUnknown
+                | Self::ServicePrincipalNotUnique
+                | Self::TargetUnknown
+                | Self::KeyMismatch
+                | Self::ServiceKeyUnavailable
+                | Self::WrongPrincipal
+                | Self::NoCommonEncryptionType
+        )
     }
 
     /// The finding: what the signal establishes, with `code`, the code that
