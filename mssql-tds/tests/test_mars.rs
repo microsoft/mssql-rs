@@ -8193,6 +8193,73 @@ async fn mock_mars_environment_resync_is_bounded_by_the_command() {
     let _ = server_handle.await;
 }
 
+/// A resync that completes is charged to the command that needed it, once: the
+/// command runs on what is left of its timeout, on the primary and on a
+/// request. Budgets are charged in whole elapsed seconds.
+#[tokio::test]
+async fn mock_mars_completed_resync_is_charged_to_the_command_once() {
+    for primary in [false, true] {
+        let (addr, registry, _store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        {
+            let mut reg = registry.lock().await;
+            reg.register(
+                ENV_PROBE,
+                env_probe_response("A_DB", "us_english").with_delay(Duration::from_millis(1200)),
+            );
+            reg.register(
+                "SELECT OVERRUN",
+                int_rows_response("v", &[1]).with_delay(Duration::from_millis(2500)),
+            );
+            reg.register(
+                "SELECT FITS",
+                int_rows_response("v", &[2]).with_delay(Duration::from_millis(1500)),
+            );
+        }
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        // A 1.2 s resync leaves 2 s of a 3 s budget, which a 2.5 s answer
+        // overruns and a 1.5 s answer fits. Charged twice, it would leave 1 s.
+        for (sql, fits) in [("SELECT OVERRUN", false), ("SELECT FITS", true)] {
+            overlap_database_changes(&mut client, &registry).await;
+            let mut request = client.create_request().unwrap();
+            let started = std::time::Instant::now();
+            let result = if primary {
+                client.execute(sql.to_string(), timeout_after(3)).await
+            } else {
+                request.execute(sql.to_string(), timeout_after(3)).await
+            };
+            let elapsed = started.elapsed();
+            let case = format!("primary {primary}, {sql}");
+            assert_eq!(client.current_database(), "A_DB", "{case}: resynced");
+            if fits {
+                let result = result.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                assert_eq!(result, StatementResult::Rows, "{case}");
+                if primary {
+                    client.close_query().await.unwrap();
+                } else {
+                    request.close_query().await.unwrap();
+                }
+            } else {
+                // Not charged, the answer would arrive within the timeout.
+                assert!(
+                    matches!(result, Err(Error::TimeoutError(_))),
+                    "{case}: {result:?}"
+                );
+                assert!(
+                    elapsed >= Duration::from_millis(2900) && elapsed < Duration::from_millis(3800),
+                    "{case}: {elapsed:?}"
+                );
+            }
+        }
+
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+    }
+}
+
 /// A database change made while a resync's query runs makes its answer stale,
 /// so the answer is not published and the next command resyncs again.
 #[tokio::test]
@@ -10667,72 +10734,87 @@ async fn mock_mars_primary_internal_bulk_transaction_waits_for_its_own_tail() {
 }
 
 /// The wait for finished requests' responses counts against a transaction
-/// request's own timeout: a wait and a response each within it, but not
-/// together, time out, on the primary's path and on a leased session's.
+/// request's own timeout, once: a request ends at the deadline its timeout set
+/// when it was called, and one whose wait and response fit within it succeeds,
+/// on the primary's path and on a leased session's.
 #[tokio::test]
 async fn mock_mars_transaction_request_timeout_covers_its_settlement_wait() {
+    let tail = Duration::from_millis(1200);
+    // After the 1.2 s wait, a COMMIT answered in 1.2 s overruns its 2 s timeout
+    // and one answered in 300 ms fits.
     for leased in [false, true] {
-        let tail = Duration::from_millis(1200);
-        let (addr, registry, _store, shutdown_tx, server_handle) =
-            start_mars_server(delayed_tail(tail)).await;
-        {
-            let mut registry = registry.lock().await;
-            registry.register("SELECT 1", int_rows_response("v", &[1]));
-            registry.register(
-                mssql_mock_tds::TM_COMMIT_DELAY_KEY,
-                QueryResponse::select_one().with_delay(tail),
-            );
-        }
-        let mut client = connect_client(mars_context(addr), addr)
-            .await
-            .expect("MARS connect");
-        let handle = client.mars_handle().unwrap();
-        let mut lease = if leased {
-            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
-            lease
-                .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
-                .await
-                .unwrap();
-            Some(lease)
-        } else {
-            client
-                .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
-                .await
-                .unwrap();
-            None
-        };
-        // Lets the BEGIN's own response end first.
-        tokio::time::sleep(tail + Duration::from_millis(200)).await;
-        let mut sibling = client.create_request().unwrap();
-        sibling.execute("SELECT 1".to_string(), ()).await.unwrap();
-        assert!(sibling.next_row().await.unwrap().is_some());
-        assert!(sibling.next_row().await.unwrap().is_none());
-        sibling.close_query().await.unwrap();
-
-        let options = ExecuteOptions {
-            timeout: Some(2),
-            ..Default::default()
-        };
-        let committed = match lease.as_mut() {
-            Some(lease) => {
-                lease
-                    .commit_transaction_with_options(None, None, options)
-                    .await
+        for (answer, fits) in [(tail, false), (Duration::from_millis(300), true)] {
+            let (addr, registry, _store, shutdown_tx, server_handle) =
+                start_mars_server(delayed_tail(tail)).await;
+            {
+                let mut registry = registry.lock().await;
+                registry.register("SELECT 1", int_rows_response("v", &[1]));
+                registry.register(
+                    mssql_mock_tds::TM_COMMIT_DELAY_KEY,
+                    QueryResponse::select_one().with_delay(answer),
+                );
             }
-            None => client.commit_transaction_shared(None, options).await,
-        };
-        // With the timeout restarting after the wait, the COMMIT would succeed.
-        assert!(
-            matches!(committed, Err(Error::TimeoutError(_))),
-            "leased {leased}: {committed:?}"
-        );
+            let mut client = connect_client(mars_context(addr), addr)
+                .await
+                .expect("MARS connect");
+            let handle = client.mars_handle().unwrap();
+            let mut lease = if leased {
+                let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+                lease
+                    .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+                    .await
+                    .unwrap();
+                Some(lease)
+            } else {
+                client
+                    .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+                    .await
+                    .unwrap();
+                None
+            };
+            // Lets the BEGIN's own response end first.
+            tokio::time::sleep(tail + Duration::from_millis(200)).await;
+            let mut sibling = client.create_request().unwrap();
+            sibling.execute("SELECT 1".to_string(), ()).await.unwrap();
+            assert!(sibling.next_row().await.unwrap().is_some());
+            assert!(sibling.next_row().await.unwrap().is_none());
+            sibling.close_query().await.unwrap();
 
-        if let Some(lease) = lease {
-            drop(lease);
+            let options = timeout_after(2);
+            let started = std::time::Instant::now();
+            let committed = match lease.as_mut() {
+                Some(lease) => {
+                    lease
+                        .commit_transaction_with_options(None, None, options)
+                        .await
+                }
+                None => client.commit_transaction_shared(None, options).await,
+            };
+            let elapsed = started.elapsed();
+            let case = format!("leased {leased}, answered in {answer:?}");
+            if fits {
+                // Charged twice, the wait would leave the COMMIT no time.
+                assert!(committed.is_ok(), "{case}: {committed:?}");
+            } else {
+                // With the timeout restarting after the wait, the COMMIT would
+                // succeed; charged twice, it would time out as the wait ends.
+                assert!(
+                    matches!(committed, Err(Error::TimeoutError(_))),
+                    "{case}: {committed:?}"
+                );
+                assert!(
+                    elapsed >= Duration::from_millis(1900),
+                    "{case}: {elapsed:?}"
+                );
+            }
+
+            if let Some(lease) = lease {
+                drop(lease);
+            }
+            drop(sibling);
+            let _ = client.close_connection().await;
+            let _ = shutdown_tx.send(());
+            let _ = server_handle.await;
         }
-        drop(sibling);
-        let _ = client.close_connection().await;
-        let _ = shutdown_tx.send(());
-        let _ = server_handle.await;
     }
 }
