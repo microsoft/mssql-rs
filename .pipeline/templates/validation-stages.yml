@@ -171,6 +171,35 @@ stages:
           enableOdbcE2E: true
           runSqlPoolKeyTests: true
           runRecoveryAuthTests: true
+      # MARS over plaintext named pipes: the provider connects LocalDB with PreferOff, and
+      # SQL Server drops a pipe whose message merges SMP frames (MC-SMP 2.1 in
+      # docs/protocols/spec-ambiguities.md). Both named-pipe steps run without retries,
+      # since a pass that needed one is not a pass, on the nextest build-template.yml
+      # installs above on every build reason (runSqlPoolKeyTests).
+      - pwsh: |
+          $ErrorActionPreference = 'Stop'
+          # Session recovery reconnects to the unresolved LocalDB name (#751):
+          # https://github.com/microsoft/mssql-rs/issues/751#issuecomment-7570868673
+          cargo nextest run --frozen -p mssql-tds --test test_mars_live --no-tests=fail --retries 0 `
+            -E 'not test(=mars_live_tests::live_mars_reset_of_a_broken_idle_connection_is_satisfied_by_recovery)'
+          if ($LASTEXITCODE -ne 0) { throw "MARS live tests over LocalDB failed (exit $LASTEXITCODE)" }
+        displayName: Run MARS live tests over LocalDB named pipes (Windows)
+        timeoutInMinutes: 30
+        env:
+          # An explicit data source switches the suite to integrated auth.
+          MARS_LIVE_DATASOURCE: '(localdb)\MSSQLLocalDB'
+      # The same suite over SQLDEV's named pipes, where its PreferOff passes run plaintext
+      # and its On passes TLS. The agent's identity is sysadmin there (sql-setup-template.yml).
+      - pwsh: |
+          $ErrorActionPreference = 'Stop'
+          # Unlike LocalDB's, this source parses to SQLDEV's default pipe, which recovery
+          # reconnects to (#751).
+          cargo nextest run --frozen -p mssql-tds --test test_mars_live --no-tests=fail --retries 0
+          if ($LASTEXITCODE -ne 0) { throw "MARS live tests over SQLDEV named pipes failed (exit $LASTEXITCODE)" }
+        displayName: Run MARS live tests over SQLDEV named pipes (Windows)
+        timeoutInMinutes: 30
+        env:
+          MARS_LIVE_DATASOURCE: 'np:localhost\SQLDEV'
       - pwsh: |
           $ErrorActionPreference = 'Stop'
           $venv = Join-Path $env:AGENT_TEMPDIRECTORY 'pycore-platform-venv'
