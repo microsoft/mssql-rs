@@ -46,6 +46,11 @@ parameters:
   type: boolean
   default: false
 
+- name: runRecoveryAuthTests
+  displayName: Run Python recovery authentication tests
+  type: boolean
+  default: false
+
 steps:
 - template: coverage-attempt-template.yml
   parameters:
@@ -487,6 +492,35 @@ steps:
   env:
     SQL_PASSWORD: $(SQL_PASSWORD)
 
+# PR runs include these contracts in the coverage run above.
+- script: |
+    BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
+
+    bash .pipeline/scripts/docker-cargo-run.sh --rm \
+      -v $PWD:/workspace \
+      -v $HOME/.cargo/registry:/root/.cargo/registry \
+      -v $HOME/.cargo/git:/root/.cargo/git \
+      -w /workspace \
+      $BUILD_IMAGE \
+      /workspace/.pipeline/scripts/containerized-pycore-rust-test.sh --pool-key-only
+  displayName: Run SQL-auth pool-key contracts (mssql-py-core)
+  condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), ne('${{ parameters.architecture }}', 'ARM64'))
+  env:
+    ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
+      CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
+      CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
+
+- task: PublishTestResults@2
+  condition: and(succeededOrFailed(), ne('${{ parameters.architecture }}', 'ARM64'))
+  displayName: Publish SQL-auth pool-key contract results (mssql-py-core)
+  inputs:
+    testResultsFormat: JUnit
+    searchFolder: $(Build.SourcesDirectory)/mssql-py-core/target
+    testResultsFiles: '**/nextest/pool-key/junit.xml'
+    testRunTitle: $(System.PhaseName)-PyCore-PoolKey
+    failTaskOnFailedTests: true
+    failTaskOnMissingResultsFile: true
+
 - task: PublishTestResults@2
   condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'), ne('${{ parameters.architecture }}', 'ARM64'))
   displayName: Publish mssql-py-core Rust test results
@@ -498,6 +532,34 @@ steps:
     testRunTitle: $(System.PhaseName)-PyCore-Rust
     failTaskOnFailedTests: false
     publishRunAttachments: true
+
+- ${{ if eq(parameters.runRecoveryAuthTests, true) }}:
+  - script: |
+      set -euo pipefail
+      BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
+
+      bash .pipeline/scripts/docker-cargo-run.sh --rm \
+        -v "$PWD:/workspace" \
+        -v "$HOME/.cargo/registry:/root/.cargo/registry" \
+        -v "$HOME/.cargo/git:/root/.cargo/git" \
+        -w /workspace \
+        $BUILD_IMAGE \
+        bash /workspace/.pipeline/scripts/run_recovery_auth_tests.sh
+    displayName: Build extensions and verify Python recovery authentication
+    env:
+        ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
+          CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
+          CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
+
+  - task: PublishTestResults@2
+    condition: succeededOrFailed()
+    displayName: Publish Python recovery-authentication results
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/target/recovery-auth-junit.xml
+      testRunTitle: $(System.PhaseName)-PythonRecoveryAuth
+      failTaskOnFailedTests: true
+      failTaskOnMissingResultsFile: true
 
 # Cobertura from the mssql-py-core Rust unit tests (produced by the step above).
 # Merged with the mssql-py-core Python coverage under the same crate prefix in
