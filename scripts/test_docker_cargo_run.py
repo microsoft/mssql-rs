@@ -289,5 +289,6 @@ def test_linux_job_enforces_bash_regressions():
     assert step["bash"].startswith("set -euo pipefail\n")
     command = next(line for line in step["bash"].splitlines() if "-m pytest" in line)
     assert "scripts/test_docker_cargo_run.py" in command.split()
+    assert "scripts/test_pre_commit_hook.py" in command.split()
     assert step.get("condition", "succeeded()") == "succeeded()"
     assert not step.get("continueOnError", False)
