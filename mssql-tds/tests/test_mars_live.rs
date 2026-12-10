@@ -1308,8 +1308,9 @@ mod mars_live_tests {
     /// Window growth needs a block of one session's packets read at 32 MiB/s or
     /// faster (`SmpSessionCore::count_toward_growth`), so a debug build on a
     /// loaded or remote host may never grow. Growth counts are asserted exactly
-    /// only when a session's whole read, first row included, ran at one and a
-    /// half times that rate.
+    /// only when a session read its rows at one and a half times that rate,
+    /// timed from the first as a block is timed from its first packet: the
+    /// server's time to that row counts toward no block.
     const FAST_READ_BYTES_PER_SEC: f64 = 48.0 * 1024.0 * 1024.0;
 
     /// Whether one session read `rows` rows fast enough for its window growth to
@@ -1352,8 +1353,8 @@ mod mars_live_tests {
             let mut req = client.create_request()?;
             for round in 0..2 {
                 let before = growths(&client);
-                let started = std::time::Instant::now();
                 req.execute(LARGE_READ.to_string(), ()).await?;
+                let started = std::time::Instant::now();
                 assert_eq!(read_large(&mut req).await?, LARGE_ROWS);
                 let fast = read_was_fast(LARGE_ROWS, started.elapsed());
                 req.close_query().await?;
@@ -1368,16 +1369,18 @@ mod mars_live_tests {
             let handle = client.mars_handle().expect("MARS");
             let mut lease = handle.acquire_session(true, None, None).await?;
             let before = growths(&client);
-            let started = std::time::Instant::now();
+            let mut reading = std::time::Duration::ZERO;
             for _ in 0..2 {
                 lease.execute(LARGE_READ.to_string(), ()).await?;
+                let started = std::time::Instant::now();
                 assert_eq!(read_large(&mut *lease).await?, LARGE_ROWS);
+                reading += started.elapsed();
                 lease.close_query().await?;
             }
             assert_growths(
                 growths(&client) - before,
                 expected,
-                read_was_fast(2 * LARGE_ROWS, started.elapsed()),
+                read_was_fast(2 * LARGE_ROWS, reading),
                 &format!("{encryption:?} lease"),
             );
             lease.release();
