@@ -2624,7 +2624,8 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
 
     /// Copies one row into `dbo.t` on a MARS cursor with a `timeout` in
     /// seconds, delayed as `delays` says. Returns the outcome and how long the
-    /// call took.
+    /// call took, once the cursor's session was given back and the cursor ran
+    /// its next command, whatever the copy ended with.
     fn copy_delayed(
         arrow: bool,
         timeout: u64,
@@ -2636,6 +2637,7 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
         let source = OneRowSource::new(arrow);
         let mock = super::SyncMarsMock::start(|registry| {
             register_dbo_t_after(registry, delays.metadata);
+            registry.register("SELECT 1", super::mock_int_rows("n", &[1]));
             if let Some(delay) = delays.reset_ends {
                 registry.register("SELECT SLOW", QueryResponse::select_one().with_delay(delay));
             }
@@ -2698,9 +2700,32 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
             mock.runtime
                 .block_on(async { carrier.await.unwrap().unwrap() });
         }
+        settles_and_runs_next(&mock, &mut cursor, &format!("arrow {arrow}: {result:?}"));
         drop(cursor);
         let _ = mock.shutdown.send(());
         (result, elapsed)
+    }
+
+    /// Whatever a MARS cursor's last call ended with, every session settles and
+    /// is given back, and the cursor runs its next command.
+    fn settles_and_runs_next(mock: &super::SyncMarsMock, cursor: &mut PyCoreCursor, context: &str) {
+        use std::time::{Duration, Instant};
+        let settled = Instant::now() + Duration::from_secs(5);
+        while mock.active_requests() > 0 {
+            assert!(
+                Instant::now() < settled,
+                "{context}: a session was never given back"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let next = Python::attach(|py| {
+            cursor
+                .execute(py, "SELECT 1".to_string(), None)
+                .and_then(|_| cursor.fetchone(py))
+                .map(|row| row.is_some())
+                .map_err(|error| error.to_string())
+        });
+        assert_eq!(next, Ok(true), "{context}: the next command");
     }
 
     /// Copies one row into `dbo.t`, with a 3-second timeout, on a MARS cursor
@@ -2953,12 +2978,16 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
     }
 
     /// A MARS bulk copy gives back the session it was admitted on, whether it
-    /// copies its rows or fails after admission, through both entry points. A
-    /// held session keeps a sibling's internal-transaction bulk copy out and
-    /// turns an idle failure unrecoverable.
+    /// copies its rows or fails after admission, through both entry points, and
+    /// its cursor runs its next command. A held session keeps a sibling's
+    /// internal-transaction bulk copy out and turns an idle failure
+    /// unrecoverable.
     #[test]
     fn mars_bulkcopy_gives_its_session_back_whether_it_copies_or_fails() {
-        let mock = super::SyncMarsMock::start(register_dbo_t);
+        let mock = super::SyncMarsMock::start(|registry| {
+            register_dbo_t(registry);
+            registry.register("SELECT 1", super::mock_int_rows("n", &[1]));
+        });
         for arrow in [false, true] {
             for (table, copies) in [("dbo.t", true), ("T", false)] {
                 let mut cursor = mock.cursor();
@@ -2968,6 +2997,11 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
                     mock.active_requests(),
                     0,
                     "arrow {arrow}, {table}: {result:?}"
+                );
+                settles_and_runs_next(
+                    &mock,
+                    &mut cursor,
+                    &format!("arrow {arrow}, {table}: {result:?}"),
                 );
             }
         }

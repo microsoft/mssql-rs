@@ -1041,8 +1041,8 @@ mod tests {
 
     /// Cancelling a MARS cursor's fetch sends ATTENTION on that cursor's
     /// session alone (MS-TDS 2.2.3.1.1, packet type 6): the cursor settles
-    /// inside the open transaction, and a sibling streaming beside it reads on
-    /// to its last row.
+    /// inside the open transaction and runs its next request there, and a
+    /// sibling streaming beside it reads on to its last row.
     #[tokio::test]
     async fn mars_cancel_settles_only_its_cursor_while_a_sibling_streams() {
         const SQL_BATCH: u8 = 1;
@@ -1119,6 +1119,21 @@ mod tests {
         assert_ne!(batches[0], batches[1]);
         assert_eq!(attentions, vec![batches[0]]);
         drop(store);
+
+        let next = session.claim_execute(1).unwrap();
+        {
+            let mut cursor = connection
+                .lock_cursor_operation(next.operation_id)
+                .await
+                .unwrap();
+            cursor
+                .execute("SELECT BIG".into(), ExecuteOptions::default())
+                .await
+                .unwrap();
+            assert!(cursor.next_row_into(&mut writer).await.unwrap());
+            assert!(cursor.has_active_transaction());
+        }
+        assert!(session.finish_execute(next.operation_id, true));
         let _ = shutdown.send(());
     }
 }
