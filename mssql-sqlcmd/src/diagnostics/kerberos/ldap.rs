@@ -59,14 +59,17 @@ pub(super) fn lookup(query: Query) -> Lookup {
     let Some(realm) = realm.as_deref() else {
         return Lookup::NoCredentials;
     };
-    lookup_on(&directory_servers(realm), &query)
+    lookup_on(&directory_servers(realm, srv), &query, srv)
 }
+
+/// How SRV records are found: DNS, or a test's.
+type Resolve = fn(&str) -> Vec<Srv>;
 
 /// Looks the SPN up on the first of `servers` that takes the connection.
 /// Each connection has an equal share of the time left among the servers
 /// still to try, so that one whose port is filtered leaves time for the
 /// next; the bind and search have all that is left.
-fn lookup_on(servers: &[Server], query: &Query) -> Lookup {
+fn lookup_on(servers: &[Server], query: &Query, resolve: Resolve) -> Lookup {
     let mut unreachable = None;
     for (tried, server) in servers.iter().enumerate() {
         let Some(left) = left(query.deadline) else {
@@ -74,7 +77,7 @@ fn lookup_on(servers: &[Server], query: &Query) -> Lookup {
         };
         let share = connect_share(left, servers.len() - tried);
         match Connection::open(server, Instant::now() + share, query.deadline) {
-            Ok(mut connection) => return connection.lookup(server, &query.spn),
+            Ok(mut connection) => return connection.lookup(server, query, resolve),
             Err(failure) => unreachable = Some(failure),
         }
     }
@@ -97,10 +100,13 @@ fn default_credentials_realm() -> Option<String> {
     principal_realm(&principal).map(str::to_string)
 }
 
-/// The realm's global catalogs, then its domain controllers, as DNS lists
-/// them: Active Directory's own records, which no other directory has, so
-/// that an empty answer means that no account has the SPN.
-fn directory_servers(realm: &str) -> Vec<Server> {
+/// The realm's global catalogs, then its domain controllers, as `resolve`
+/// lists them: Active Directory's own records, which no other directory
+/// has, so that an empty answer means that no account has the SPN. A realm
+/// that is a child domain has no global catalog records of its own: its
+/// domain controllers name the forest whose are searched
+/// ([`Connection::lookup`]).
+fn directory_servers(realm: &str, resolve: Resolve) -> Vec<Server> {
     let domain = realm.to_ascii_lowercase();
     let naming_context = domain
         .split('.')
@@ -108,24 +114,48 @@ fn directory_servers(realm: &str) -> Vec<Server> {
         .map(|label| format!("DC={label}"))
         .collect::<Vec<_>>()
         .join(",");
-    let mut servers = Vec::new();
-    for (service, scope, base) in [
-        ("_gc._tcp", Scope::Forest, String::new()),
-        ("_ldap._tcp.dc._msdcs", Scope::Domain, naming_context),
-    ] {
-        for record in srv(&format!("{service}.{domain}"))
-            .into_iter()
-            .take(SERVERS_PER_KIND)
-        {
-            servers.push(Server {
-                host: record.target,
-                port: record.port,
-                scope,
-                base: base.clone(),
-            });
-        }
+    let mut servers = global_catalogs(&domain, resolve);
+    for record in resolve(&format!("_ldap._tcp.dc._msdcs.{domain}"))
+        .into_iter()
+        .take(SERVERS_PER_KIND)
+    {
+        servers.push(Server {
+            host: record.target,
+            port: record.port,
+            scope: Scope::Domain,
+            base: naming_context.clone(),
+        });
     }
     servers
+}
+
+/// The global catalogs `resolve` lists for the forest whose root domain is
+/// `forest` (a DNS name): only the forest's root has their records.
+fn global_catalogs(forest: &str, resolve: Resolve) -> Vec<Server> {
+    resolve(&format!("_gc._tcp.{forest}"))
+        .into_iter()
+        .take(SERVERS_PER_KIND)
+        .map(|record| Server {
+            host: record.target,
+            port: record.port,
+            scope: Scope::Forest,
+            base: String::new(),
+        })
+        .collect()
+}
+
+/// The DNS name of a domain's naming context (`DC=contoso,DC=com`), if it
+/// is one.
+fn dns_name(naming_context: &str) -> Option<String> {
+    let labels = naming_context
+        .split(',')
+        .map(|component| {
+            let (attribute, label) = component.trim().split_once('=')?;
+            (attribute.trim().eq_ignore_ascii_case("DC") && !label.trim().is_empty())
+                .then(|| label.trim().to_ascii_lowercase())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!labels.is_empty()).then(|| labels.join("."))
 }
 
 /// An SRV record (RFC 2782).
@@ -406,6 +436,27 @@ fn search_request(base: &str, attribute: &str, value: &str, seconds: i64) -> Vec
     ber::tlv(0x63, &content)
 }
 
+/// A read of the server's RootDSE (RFC 4512) for the naming context of its
+/// forest's root domain (Active Directory's `rootDomainNamingContext`),
+/// within `seconds`.
+fn root_dse_request(seconds: i64) -> Vec<u8> {
+    let mut content = ber::tlv(0x04, b"");
+    content.extend(ber::number(0x0A, 0)); // baseObject
+    content.extend(ber::number(0x0A, 0)); // neverDerefAliases
+    content.extend(ber::number(0x02, 1));
+    content.extend(ber::number(0x02, seconds));
+    content.extend(ber::tlv(0x01, &[0x00])); // typesOnly: FALSE
+    content.extend(ber::tlv(0x87, b"objectClass")); // present
+    content.extend(ber::tlv(
+        0x30,
+        &ber::tlv(0x04, ROOT_DOMAIN_NAMING_CONTEXT.as_bytes()),
+    ));
+    ber::tlv(0x63, &content)
+}
+
+/// The RootDSE attribute naming the forest's root domain.
+const ROOT_DOMAIN_NAMING_CONTEXT: &str = "rootDomainNamingContext";
+
 /// The security layer RFC 4752 lets the client choose from the server's
 /// offer: confidentiality, when the established context provides it, else
 /// integrity; and the reply that chooses it, with the largest buffer the
@@ -490,13 +541,61 @@ impl Connection {
         Err(last.unwrap_or_else(|| os_failure(timed_out())))
     }
 
-    /// Binds, then searches for the SPN, and says what it came to.
-    fn lookup(&mut self, server: &Server, spn: &str) -> Lookup {
-        let looked_up = self
-            .bind(&server.host)
-            .and_then(|()| self.search(server, "servicePrincipalName", spn));
+    /// Binds, then searches for the SPN, and says what it came to. On a
+    /// domain controller of a domain that is not its forest's root, a
+    /// global catalog of the forest is searched first, as only it covers
+    /// the forest; the domain, when none completes the search.
+    fn lookup(&mut self, server: &Server, query: &Query, resolve: Resolve) -> Lookup {
+        let looked_up = self.bind(&server.host).and_then(|()| {
+            if let Some(catalogs) = self.forest_catalogs(server, resolve)
+                && let found @ Lookup::Searched { .. } = lookup_on(&catalogs, query, resolve)
+            {
+                return Ok(found);
+            }
+            self.search(server, "servicePrincipalName", &query.spn)
+        });
         let _ = self.send(&[0x42, 0x00]); // UnbindRequest, as far as time allows
         looked_up.unwrap_or_else(|lookup| lookup)
+    }
+
+    /// On a domain controller (`server`), the global catalogs of its
+    /// domain's forest when its domain is not the forest's root, as its
+    /// RootDSE names the root: a child domain has none under its own name.
+    /// `None` on a global catalog, for a forest's root domain, or when the
+    /// root could not be read.
+    fn forest_catalogs(&mut self, server: &Server, resolve: Resolve) -> Option<Vec<Server>> {
+        if server.scope != Scope::Domain {
+            return None;
+        }
+        let root = self.root_domain_naming_context()?;
+        if root.eq_ignore_ascii_case(&server.base) {
+            return None;
+        }
+        Some(global_catalogs(&dns_name(&root)?, resolve))
+    }
+
+    /// The naming context of the forest's root domain, as the server's
+    /// RootDSE gives it.
+    fn root_domain_naming_context(&mut self) -> Option<String> {
+        let seconds = left(self.deadline)
+            .map_or(1, |left| i64::try_from(left.as_secs()).unwrap_or(i64::MAX))
+            .clamp(1, i64::from(i32::MAX));
+        let id = self.send(&root_dse_request(seconds)).ok()?;
+        let mut root = None;
+        loop {
+            match self.receive(id).ok()? {
+                Operation::Entry(attributes) => {
+                    root = root.or_else(|| {
+                        attributes
+                            .into_iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case(ROOT_DOMAIN_NAMING_CONTEXT))
+                            .and_then(|(_, values)| values.into_iter().next())
+                    });
+                }
+                Operation::Done(result) => return root.filter(|_| result.code == 0),
+                Operation::Other | Operation::Bind { .. } => {}
+            }
+        }
     }
 
     /// A SASL GSSAPI bind, as RFC 4752 runs it. It succeeds only once the
@@ -1057,6 +1156,109 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_domains_naming_context_gives_its_dns_name() {
+        assert_eq!(
+            dns_name("DC=contoso,DC=com").as_deref(),
+            Some("contoso.com")
+        );
+        assert_eq!(
+            dns_name("dc=Child, DC=Contoso,DC=com").as_deref(),
+            Some("child.contoso.com")
+        );
+        assert_eq!(dns_name("CN=Configuration,DC=contoso,DC=com"), None);
+        assert_eq!(dns_name("DC=,DC=com"), None);
+        assert_eq!(dns_name(""), None);
+    }
+
+    #[test]
+    fn the_rootdse_is_read_for_the_forests_root() {
+        let request = root_dse_request(7);
+        let (content, rest) = ber::element(&request, 0x63).unwrap();
+        assert!(rest.is_empty());
+        let (base, rest) = ber::element(content, 0x04).unwrap();
+        assert_eq!(base, b"");
+        assert_eq!(ber::tagged_integer(rest, 0x0A), Some(0), "baseObject");
+        assert_eq!(
+            ber::field(content, 0x87),
+            Some(&b"objectClass"[..]),
+            "present"
+        );
+        let (attributes, _) = ber::element(ber::field(content, 0x30).unwrap(), 0x04).unwrap();
+        assert_eq!(attributes, ROOT_DOMAIN_NAMING_CONTEXT.as_bytes());
+    }
+
+    /// The answer a RootDSE read gets: the root domain's naming context.
+    fn rootdse_answer(root: &str) -> Vec<u8> {
+        let mut attribute = ber::tlv(0x04, ROOT_DOMAIN_NAMING_CONTEXT.as_bytes());
+        attribute.extend(ber::tlv(0x31, &ber::tlv(0x04, root.as_bytes())));
+        let mut entry = ber::tlv(0x04, b"");
+        entry.extend(ber::tlv(0x30, &ber::tlv(0x30, &attribute)));
+        let mut answer = message(1, &ber::tlv(0x64, &entry));
+        answer.extend(message(1, &result(0x65, 0, "", &[])));
+        answer
+    }
+
+    /// A child domain has no global catalog records of its own: a domain
+    /// controller of it names its forest's root, whose global catalogs are
+    /// the ones to search. A forest's root domain, or a global catalog,
+    /// needs none.
+    #[test]
+    fn a_child_domains_controller_names_the_forests_global_catalogs() {
+        fn resolve(name: &str) -> Vec<Srv> {
+            match name {
+                "_gc._tcp.contoso.com" => vec![Srv {
+                    priority: 0,
+                    weight: 100,
+                    port: 3268,
+                    target: "gc1.contoso.com".to_string(),
+                }],
+                "_ldap._tcp.dc._msdcs.child.contoso.com" => vec![Srv {
+                    priority: 0,
+                    weight: 100,
+                    port: 389,
+                    target: "dc1.child.contoso.com".to_string(),
+                }],
+                _ => Vec::new(),
+            }
+        }
+        let servers = directory_servers("CHILD.CONTOSO.COM", resolve);
+        assert_eq!(
+            servers,
+            [Server {
+                host: "dc1.child.contoso.com".to_string(),
+                port: 389,
+                scope: Scope::Domain,
+                base: "DC=child,DC=contoso,DC=com".to_string(),
+            }]
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let catalogs = |root: &str, server: &Server| {
+            let answering = answering_server(rootdse_answer(root));
+            let mut connection = Connection::open(&answering, deadline, deadline).unwrap();
+            connection.forest_catalogs(server, resolve)
+        };
+        assert_eq!(
+            catalogs("DC=contoso,DC=com", &servers[0]),
+            Some(vec![Server {
+                host: "gc1.contoso.com".to_string(),
+                port: 3268,
+                scope: Scope::Forest,
+                base: String::new(),
+            }])
+        );
+        let root = Server {
+            base: "DC=contoso,DC=com".to_string(),
+            ..servers[0].clone()
+        };
+        assert_eq!(catalogs("DC=contoso,DC=com", &root), None);
+        let catalog = Server {
+            scope: Scope::Forest,
+            base: String::new(),
+            ..servers[0].clone()
+        };
+        assert_eq!(catalogs("DC=contoso,DC=com", &catalog), None);
+    }
     /// A connection has an equal share of the time left among the servers
     /// still to try, a second at least and never more than is left.
     #[test]
@@ -1121,7 +1323,7 @@ mod tests {
             credentials_unread: false,
             deadline: started + Duration::from_secs(6),
         };
-        let looked_up = lookup_on(&[unconnectable, next], &query);
+        let looked_up = lookup_on(&[unconnectable, next], &query, |_| Vec::new());
         assert!(
             reached.load(std::sync::atomic::Ordering::SeqCst),
             "{looked_up:?}"
@@ -1224,7 +1426,7 @@ mod tests {
             return;
         }
         let deadline = || Instant::now() + Duration::from_secs(10);
-        let servers = directory_servers("EXAMPLE.LOCAL");
+        let servers = directory_servers("EXAMPLE.LOCAL", srv);
         let dc = Server {
             host: "dc.example.local".to_string(),
             port: 389,
@@ -1250,7 +1452,13 @@ mod tests {
             let deadline = deadline();
             Connection::open(&dc, deadline, deadline).unwrap()
         };
-        match connection.lookup(&dc, "MSSQLSvc/sql.example.local:1433") {
+        let query = Query {
+            spn: "MSSQLSvc/sql.example.local:1433".to_string(),
+            realm: Some("EXAMPLE.LOCAL".to_string()),
+            credentials_unread: false,
+            deadline: deadline(),
+        };
+        match connection.lookup(&dc, &query, srv) {
             Lookup::Searched { scope, accounts } => {
                 assert_eq!(scope, Scope::Domain);
                 assert_eq!(accounts.len(), 1, "{accounts:?}");
@@ -1264,6 +1472,12 @@ mod tests {
             Connection::open(&dc, deadline, deadline).unwrap()
         };
         connection.bind(&dc.host).unwrap();
+        // A forest's root domain: its domain controller names itself.
+        assert!(
+            connection
+                .root_domain_naming_context()
+                .is_some_and(|root| root.eq_ignore_ascii_case(&dc.base))
+        );
         match connection.search(&dc, "objectClass", "computer") {
             Ok(Lookup::Searched { accounts, .. }) => {
                 assert_eq!(accounts.len(), 2, "{accounts:?}");

@@ -580,17 +580,29 @@ that identity on fails the lookup), within what is left of the attempt's time
 limit, and
 never for this computer's own name. A host-based SPN (`MSSQLSvc@host`) is
 searched as the directory holds it (`MSSQLSvc/host`, shown as `spnSearched`).
-On Windows, Windows LDAP (`wldap32.dll`, loaded at run time) binds to the
-forest's global catalog as Windows finds it, signed and sealed; elsewhere, a
+On Windows, Windows LDAP (`wldap32.dll`, loaded at run time) binds to a
+global catalog of the client's forest: the forest of the client's realm (its
+Kerberos principal's, which a logon session gives whatever its ticket's
+state), as Windows' domain controller locator names it, else this computer's
+domain's forest. The session is signed and sealed, or not bound at all, and
+each of the bind's round trips waits no longer than what is left of the time
+limit (Windows LDAP's default is two minutes). Elsewhere, a
 global catalog of the client's realm (on macOS, whose cache is not read, the
 realm of the default credentials GSSAPI finds for the bind), else one of its
 domain controllers, is
 found through Active Directory's DNS records (`_gc._tcp`, then
-`_ldap._tcp.dc._msdcs`), which no other directory has, and bound to with the
-user's Kerberos ticket (SASL GSSAPI), which needs a valid ticket-granting
-ticket. The bind must authenticate the server and agree a sealed (else signed)
-layer before its answer is used: a server that ends the bind sooner, or offers
-neither, is a failed lookup. `spnLookup` is `found`, `notFound` or
+`_ldap._tcp.dc._msdcs`), which no other directory has, each connection with a
+share of the time left among the servers still to try, and bound to with the
+user's Kerberos ticket (SASL GSSAPI with the Kerberos V5 mechanism), which
+needs a valid ticket-granting ticket. A domain controller of a realm that is
+a child domain, which has no global catalog records of its own, names its
+forest's root domain (its RootDSE's `rootDomainNamingContext`): a global
+catalog of the forest is searched then, else the domain. The bind must
+authenticate the server, with integrity and sequencing, and agree a sealed
+layer (when the Kerberos context provides confidentiality), else a signed
+one, before its answer is used: a server that ends the bind sooner, or offers
+neither, is a failed lookup, and so is a message on a sealed layer that was
+not sealed. `spnLookup` is `found`, `notFound` or
 `multiple` within `spnLookupScope` (`forest` or `domain`): no account, or more
 than one, is a confirmed finding, and one account is shown (`spnAccounts`, a
 label) with its `spnAccountType` and, from a domain controller, the
@@ -598,7 +610,9 @@ label) with its `spnAccountType` and, from a domain controller, the
 does not hold them, and a limitation says so. `noDirectory`, `noCredentials`,
 `refused`, `failed` and `notChecked` (no time left) claim nothing about the
 SPN: a limitation says so, and a directory's own error follows the attempt's
-in the error chain (`"source": "ldap"`). The search does not reach a trusted
+in the error chain (`"source": "ldap"`, with the system error of a directory
+not reached), never worded as the login's own connection failing. The search
+does not reach a trusted
 forest and, through a domain controller, only that domain. sqlcmd's own driver
 requests the same SPN: its check gets the lookup when the server refused its
 login with 18452 or the diagnostic client's evidence login failed that way or
