@@ -74,8 +74,13 @@ pub struct InteractiveTokenFactory {
 }
 
 impl InteractiveTokenFactory {
-    /// `login_hint` pre-fills the prompt and keys the token cache; `server`
-    /// labels the sign-in window.
+    /// `login_hint` pre-fills the prompt and keys the process-wide OneAuth
+    /// context cache; `server` labels the sign-in window.
+    ///
+    /// Without a `login_hint` (`None` or an empty string), every connection in
+    /// the process to the same authority reuses whichever account signed in
+    /// first, with no prompt and no way to switch. Pass a hint whenever the
+    /// process may sign in as more than one user.
     pub fn new(login_hint: Option<String>, server: String) -> Self {
         Self {
             login_hint: login_hint.unwrap_or_default(),

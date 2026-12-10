@@ -93,7 +93,8 @@ authentication loads GSSAPI at runtime.
 Enabling it registers nothing and starts no authentication: the application
 picks a factory for each connection and inserts it into
 `ClientContext::auth_method_map`. See the
-[module documentation](https://docs.rs/mssql-tds) for an example. You can still
+[`entra_callbacks` module source and docs](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/src/security/entra_callbacks/mod.rs)
+for an example. You can still
 supply your own `EntraIdTokenFactory` instead.
 
 The default Network.framework feature requires a macOS deployment target of

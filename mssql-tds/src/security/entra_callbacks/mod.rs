@@ -14,8 +14,8 @@
 //! |---|---|---|
 //! | [`EntraTokenFactory`] with [`CredentialConfig::ServicePrincipalSecret`] | `ActiveDirectoryServicePrincipal` | all |
 //! | [`EntraTokenFactory`] with [`CredentialConfig::ManagedIdentity`] | `ActiveDirectoryManagedIdentity` | all |
-//! | [`IntegratedTokenFactory`] | `ActiveDirectoryIntegrated` | Windows (OneAuth through `mssql-auth.dll`); Linux and macOS (Kerberos to ADFS WS-Trust) |
-//! | `InteractiveTokenFactory` | `ActiveDirectoryInteractive` | Windows only |
+//! | [`IntegratedTokenFactory`] | `ActiveDirectoryIntegrated` | Windows (OneAuth through `mssql-auth.dll`, which must be present in System32); Linux and macOS (Kerberos to ADFS WS-Trust) |
+//! | `InteractiveTokenFactory` | `ActiveDirectoryInteractive` | Windows only (also needs `mssql-auth.dll`) |
 //!
 //! # Enabling
 //!
@@ -62,6 +62,12 @@
 //!   process-wide by identity, so concurrent connections share one credential
 //!   and its token cache. The integrated factory caches nothing, matching
 //!   msodbcsql; the interactive factory reuses OneAuth's per-account context.
+//! - On Windows, the integrated and interactive factories load `mssql-auth.dll`
+//!   (OneAuth), the library the Microsoft ODBC Driver for SQL Server uses, from
+//!   System32 only. `mssql-tds` does not ship or install it. If it is missing,
+//!   the first login that needs a token fails with
+//!   [`SecurityError::LoadLibraryFailed`](crate::security::SecurityError::LoadLibraryFailed).
+//!   Linux and macOS do not need it.
 //! - The integrated and interactive factories (and the Kerberos flow behind
 //!   integrated authentication off Windows) present msodbcsql's Entra
 //!   application id and redirect URI, with no way for the caller to choose
