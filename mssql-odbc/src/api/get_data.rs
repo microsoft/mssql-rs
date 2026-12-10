@@ -241,6 +241,7 @@ fn sql_get_data_operation(
     // Resolved once, ahead of every dispatch below, so the captured, PLP, and
     // continuation paths all see a concrete C type and cannot disagree about
     // what the placeholder meant for this column.
+    let requested_type = target_type;
     let target_type = match default_odbc_version {
         Some(version) => resolve_default_target(&stmt_state, col_index, version, buffer_length),
         None => target_type,
@@ -258,11 +259,14 @@ fn sql_get_data_operation(
         );
         return SQL_ERROR;
     }
+    // msodbcsql makes these checks on the requested C type (`sqlcdata.cpp:269`,
+    // `:521`), so a `SQL_C_DEFAULT` request skips them: a NULL then returns
+    // `SQL_NULL_DATA`, and an undersized value fails in the conversion.
     if let Some(diagnostic) = stmt_state
         .column_metadata
         .get(col_index - 1)
         .and_then(|meta| {
-            crate::conversion::vector::column_target_error(meta, target_type, buffer_length)
+            crate::conversion::vector::column_target_error(meta, requested_type, buffer_length)
         })
     {
         post_diag(&mut stmt_state, diagnostic);
@@ -1174,9 +1178,14 @@ fn resolve_default_target(
         return SQL_C_DEFAULT;
     };
 
-    // Zero for a character or binary target, which the application sizes.
+    // Zero for a character or binary target, which the application sizes. A
+    // vector target checks its own capacity before writing (`22027`, as in
+    // msodbcsql's conversion).
     let fixed_width = element_stride(target_type, 0);
-    if fixed_width > 0 && (buffer_length.max(0) as usize) < fixed_width {
+    if target_type != SQL_C_SS_VECTOR
+        && fixed_width > 0
+        && (buffer_length.max(0) as usize) < fixed_width
+    {
         error!(
             col_index,
             target_type,
@@ -6027,6 +6036,71 @@ mod tests {
                 None => {
                     assert_eq!(rc, SQL_SUCCESS, "{name}");
                     assert_eq!(indicator, SQL_NULL_DATA, "{name}");
+                }
+            }
+        }
+    }
+
+    /// msodbcsql makes the metadata checks on the requested C type, so a
+    /// `SQL_C_DEFAULT` read skips them: a NULL returns `SQL_NULL_DATA` whatever
+    /// the buffer, and an undersized value fails in the vector conversion with
+    /// `22027` (`VectorConverter.h:94-100`, `:119`) without writing anything.
+    #[test]
+    fn vector_get_data_default_target_checks_capacity_only_for_a_value() {
+        use crate::conversion::vector::{buffer_size, vector_column};
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let value = ColumnValues::Vector(SqlVector::try_from_f32(vec![1.0, 2.0, 3.0]).unwrap());
+        for (row, length, expected) in [
+            (ColumnValues::Null, 4, None),
+            (ColumnValues::Null, 20, None),
+            (value.clone(), 4, Some(ERR_VECTOR_BUFFER_SIZE)),
+            (value.clone(), 20, Some(ERR_VECTOR_BUFFER_SIZE)),
+            (value, buffer_size(3), None),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let is_null = matches!(row, ColumnValues::Null);
+            stmt_with_captured_columns(&h, vec![vector_column(3, VectorBaseType::Float32)], row);
+            let mut elements = [99.0f32; 3];
+            let mut buffer = [0xccu8; 64];
+            unsafe {
+                buffer
+                    .as_mut_ptr()
+                    .cast::<crate::api::odbc_types::SqlSsVectorLayout>()
+                    .write_unaligned(crate::api::odbc_types::SqlSsVectorLayout {
+                        dimensions: 0,
+                        base_type: 0,
+                        data: elements.as_mut_ptr(),
+                    })
+            };
+            let before = buffer;
+            let mut indicator: SqlLen = -7;
+            let rc = unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    1,
+                    SQL_C_DEFAULT,
+                    buffer.as_mut_ptr().cast(),
+                    length as SqlLen,
+                    &mut indicator,
+                )
+            };
+            let case = format!("null={is_null} length={length}");
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            match expected {
+                Some(diagnostic) => {
+                    assert_eq!(rc, SQL_ERROR, "{case}");
+                    assert_last_diag(&stmt.inner.lock().unwrap().diag_records, diagnostic);
+                    assert_eq!(buffer, before, "{case}: nothing is written");
+                    assert_eq!(elements, [99.0; 3], "{case}");
+                }
+                None if is_null => {
+                    assert_eq!(rc, SQL_SUCCESS, "{case}");
+                    assert_eq!(indicator, SQL_NULL_DATA, "{case}");
+                }
+                None => {
+                    assert_eq!(rc, SQL_SUCCESS, "{case}");
+                    assert_eq!(elements, [1.0, 2.0, 3.0], "{case}");
                 }
             }
         }

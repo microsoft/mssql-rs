@@ -23,8 +23,9 @@ use crate::api::odbc_types::{
     SQL_C_UBIGINT, SQL_C_ULONG, SQL_C_USHORT, SQL_C_UTINYINT, SQL_C_WCHAR, SQL_DATA_AT_EXEC,
     SQL_DEFAULT_PARAM, SQL_HANDLE_DBC, SQL_HANDLE_ENV, SQL_HANDLE_STMT,
     SQL_LEN_DATA_AT_EXEC_OFFSET, SQL_NTS, SQL_NULL_DATA, SQL_NULL_HANDLE, SQL_OV_ODBC3_80,
-    SQL_PARAM_INPUT, SQL_SS_UDT, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SQL_VARCHAR, SQL_WVARCHAR,
-    SqlHandle, SqlInteger, SqlLen, SqlPointer, SqlSmallInt, SqlULen, SqlUSmallInt, SqlWChar,
+    SQL_PARAM_INPUT, SQL_SS_UDT, SQL_SS_VECTOR, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SQL_VARCHAR,
+    SQL_WVARCHAR, SqlHandle, SqlInteger, SqlLen, SqlPointer, SqlSmallInt, SqlSsVectorLayout,
+    SqlULen, SqlUSmallInt, SqlWChar,
 };
 use crate::api::util::{read_utf16, read_utf16_attr, read_utf16_long};
 use crate::api::util::{rewrite_param_markers, rewrite_param_markers_reference};
@@ -40,6 +41,7 @@ use crate::conversion::fetch_convert::{
 };
 use crate::conversion::numeric::{narrow_i128, parse_numeric_text};
 use crate::conversion::param_convert::{DaeTranscode, bound_param_to_rpc};
+use crate::conversion::vector::buffer_size as vector_buffer_size;
 use crate::handles::dbc::ConnectionState;
 use crate::handles::desc::UdtNames;
 use crate::handles::{DbcHandle, handle_from_raw};
@@ -532,6 +534,53 @@ pub fn fuzz_bound_param(data: &[u8]) {
     });
 
     let mut value_buf = cur.rest();
+    // `SQL_C_BINARY` to `SQL_SS_VECTOR` reads a vector struct whose `data`
+    // points at an external float array, so fuzzer bytes in that pointer would
+    // make the harness, not the driver, read wild memory. Build the struct
+    // around an array this function owns instead, still drawing the dimension,
+    // base type, elements and a null data pointer from the input. The value
+    // buffer spans the struct-plus-elements length the application declares.
+    let mut elements: Vec<f32> = Vec::new();
+    if c_type == SQL_C_BINARY && sql_type == SQL_SS_VECTOR {
+        let mut bytes = ByteCursor::new(&value_buf);
+        let flags = bytes.u8();
+        let low = bytes.u8();
+        // Mostly a small count so conversions succeed; the raw 16-bit value
+        // keeps negative and oversized counts reachable.
+        let dimensions = if flags & 0x40 != 0 {
+            i16::from_le_bytes([low, bytes.u8()])
+        } else {
+            i16::from(low) - 2
+        };
+        elements.extend(bytes.rest().chunks(4).map(|chunk| {
+            let mut element = [0u8; 4];
+            element[..chunk.len()].copy_from_slice(chunk);
+            f32::from_le_bytes(element)
+        }));
+        let backing = usize::try_from(dimensions).unwrap_or(0);
+        if elements.len() < backing {
+            elements.resize(backing, 0.0);
+        }
+        let data = if flags & 0x80 != 0 {
+            std::ptr::null_mut()
+        } else {
+            elements.as_mut_ptr()
+        };
+        let header = SqlSsVectorLayout {
+            dimensions,
+            // 2 is not a base type, so the refusal stays reachable.
+            base_type: SqlInteger::from(flags % 3),
+            data,
+        };
+        value_buf = vec![0u8; vector_buffer_size(elements.len())];
+        // SAFETY: the buffer is at least one struct long; the write is unaligned.
+        unsafe {
+            value_buf
+                .as_mut_ptr()
+                .cast::<SqlSsVectorLayout>()
+                .write_unaligned(header)
+        };
+    }
     let fuzz_len = value_buf.len() as SqlLen;
     // Pad past the widest fixed-width C target the matrix now routes -- the
     // 20-byte `SqlSsTimestampoffsetStruct` -- so a struct read from a short fuzz

@@ -253,7 +253,7 @@ pub(crate) unsafe fn bound_param_to_rpc(
     udt_names: Option<&UdtNames>,
     long_as_max: bool,
 ) -> Result<(RpcParameter, ConvOk), ParamBuildError> {
-    let ((value, type_metadata), outcome) = match unsafe { null_vector_from_struct(param) }? {
+    let ((value, type_metadata), outcome) = match unsafe { vector_struct_shape(param) }? {
         Some(value) => ((value, None), ConvOk::Exact),
         None => unsafe { bound_param_to_value_with_outcome(param, udt_names) }?,
     };
@@ -326,31 +326,43 @@ pub(crate) unsafe fn buffered_dae_template(
         .map_err(|_| ParamBuildError::Value(ConvError::Internal))
 }
 
-/// msodbcsql declares a NULL input vector from its bound struct whenever the
-/// value pointer is set (`sqlccmd.cpp:7740-7842`), so the declaration matches
-/// the dimension `SQL_CA_SS_VECTOR_DIMENSION` reports. Like a value, it never
-/// reads `ColumnSize` or `DecimalDigits` there (`CheckSqlPrecScale` has no
-/// vector check, `sqlcdesc.cpp:11834`). Returns `None` for every other binding:
-/// a NULL value pointer keeps the `ColumnSize` shape, and TVP cells are left
-/// alone because their column definitions fix the shape.
+/// msodbcsql checks an input vector's bound struct against `BufferLength`
+/// before converting the value (`sqlccmd.cpp:7743-7773`): the size first
+/// (`22027`), then the dimension (`22028`) and base type (`22029`). The value's
+/// own conversion repeats the checks on its length (`VerifyVectorStruct`). A
+/// NULL is declared from the same struct, so the declaration matches the
+/// dimension `SQL_CA_SS_VECTOR_DIMENSION` reports. Neither reads `ColumnSize`
+/// or `DecimalDigits` (`CheckSqlPrecScale` has no vector check,
+/// `sqlcdesc.cpp:11834`).
+///
+/// Returns the NULL's declaration, or `None` to convert the value. Bindings
+/// without a struct are not checked: a NULL value pointer keeps the
+/// `ColumnSize` shape, data-at-execution takes it from `ColumnSize` as
+/// msodbcsql does (`:7698`), and TVP cells are fixed by their column
+/// definitions.
 ///
 /// # Safety
 /// A non-null value pointer must address a readable vector struct.
-unsafe fn null_vector_from_struct(param: &BoundParam) -> Result<Option<SqlType>, ParamBuildError> {
-    let null_with_struct = param.sql_type == SQL_SS_VECTOR
+unsafe fn vector_struct_shape(param: &BoundParam) -> Result<Option<SqlType>, ParamBuildError> {
+    let with_struct = param.sql_type == SQL_SS_VECTOR
         && !is_output_only(param.input_output_type)
         && matches!(param.c_type, SQL_C_SS_VECTOR | SQL_C_BINARY)
-        && !param.parameter_value_ptr.is_null()
-        && !param.strlen_or_ind_ptr.is_null()
-        && unsafe { param.strlen_or_ind_ptr.read_unaligned() } == SQL_NULL_DATA;
-    if !null_with_struct {
+        && !param.parameter_value_ptr.is_null();
+    if !with_struct {
+        return Ok(None);
+    }
+    let indicator = (!param.strlen_or_ind_ptr.is_null())
+        .then(|| unsafe { param.strlen_or_ind_ptr.read_unaligned() });
+    if indicator
+        .is_some_and(|value| value == SQL_DATA_AT_EXEC || value <= SQL_LEN_DATA_AT_EXEC_OFFSET)
+    {
         return Ok(None);
     }
     let (dimensions, base_type) = unsafe {
-        crate::conversion::vector::read_null_shape(param.parameter_value_ptr, param.buffer_length)
+        crate::conversion::vector::read_struct_shape(param.parameter_value_ptr, param.buffer_length)
     }
     .map_err(ParamBuildError::Vector)?;
-    Ok(Some(SqlType::Vector(None, dimensions, base_type)))
+    Ok((indicator == Some(SQL_NULL_DATA)).then_some(SqlType::Vector(None, dimensions, base_type)))
 }
 
 /// Reads the application's value buffer and produces the corresponding
@@ -8347,6 +8359,80 @@ mod tests {
     }
 
     #[test]
+    fn a_vector_value_checks_buffer_length_before_its_shape() {
+        use crate::conversion::vector::{VectorError, buffer_size};
+        let mut values = [1.0f32; 3];
+        let data = values.as_mut_ptr();
+        // (dimensions, data, BufferLength, indicator, expected): msodbcsql
+        // compares `BufferLength` with the size the struct needs before it
+        // checks the dimension or the element array (`sqlccmd.cpp:7745-7773`).
+        let cases = [
+            (
+                0,
+                data,
+                buffer_size(3),
+                buffer_size(3),
+                Err(VectorError::BufferSize),
+            ),
+            (
+                3,
+                std::ptr::null_mut(),
+                buffer_size(3),
+                buffer_size(3),
+                Err(VectorError::BufferSize),
+            ),
+            (
+                0,
+                data,
+                buffer_size(0),
+                buffer_size(0),
+                Err(VectorError::Dimension),
+            ),
+            (
+                3,
+                data,
+                buffer_size(3),
+                buffer_size(2),
+                Err(VectorError::BufferSize),
+            ),
+            (3, data, buffer_size(3), buffer_size(3), Ok(())),
+        ];
+        for (dimensions, data, buffer_length, length, expected) in cases {
+            let mut header = SqlSsVectorLayout {
+                dimensions,
+                base_type: 0,
+                data,
+            };
+            let mut indicator = length as SqlLen;
+            let param = BoundParam {
+                input_output_type: SQL_PARAM_INPUT,
+                c_type: SQL_C_SS_VECTOR,
+                sql_type: SQL_SS_VECTOR,
+                column_size: 0,
+                decimal_digits: 0,
+                app_datetime_interval_code: None,
+                sql_datetime_interval_code: None,
+                app_precision: 0,
+                app_scale: 0,
+                parameter_value_ptr: (&raw mut header).cast(),
+                buffer_length: buffer_length as SqlLen,
+                strlen_or_ind_ptr: &raw mut indicator,
+                octet_length_ptr: &raw mut indicator,
+            };
+            let result = unsafe { bound_param_to_rpc(Some("@P1".into()), &param, None, false) }
+                .map(|_| ())
+                .map_err(|error| match error {
+                    ParamBuildError::Vector(error) => error,
+                    other => panic!("unexpected {other:?}"),
+                });
+            assert_eq!(
+                result, expected,
+                "dimensions {dimensions}, BufferLength {buffer_length}, length {length}"
+            );
+        }
+    }
+
+    #[test]
     fn a_null_vector_with_a_struct_is_declared_from_the_struct() {
         use crate::conversion::vector::{VectorError, buffer_size};
         use mssql_tds::test_client_support::rpc_parameter_declaration;
@@ -8375,7 +8461,7 @@ mod tests {
             octet_length_ptr: indicator_ptr,
         };
         let declare = |param: &BoundParam| unsafe {
-            match null_vector_from_struct(param)? {
+            match vector_struct_shape(param)? {
                 Some(value) => Ok(value),
                 None => typed_null(param.sql_type, param.column_size, 0, None).map(|v| v.0),
             }

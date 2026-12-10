@@ -143,14 +143,16 @@ pub(crate) unsafe fn read_header(
     Ok(header)
 }
 
-/// The shape msodbcsql declares for a NULL bound with a vector struct
-/// (`sqlccmd.cpp:7740-7790`): the struct's own dimension and base type, with
-/// the same `BufferLength` agreement it requires of a value. A struct without
-/// an element array needs only the struct's size.
+/// The shape msodbcsql takes from an input's bound vector struct before
+/// converting it (`sqlccmd.cpp:7740-7773`), for a NULL and a value alike: the
+/// struct's own dimension and base type, after `BufferLength` agrees with the
+/// size they need. A struct without an element array needs only the struct's
+/// size. Unlike msodbcsql, a `BufferLength` shorter than the struct is refused
+/// before the struct is read.
 ///
 /// # Safety
 /// `ptr` must address a readable vector struct when `buffer_length` covers one.
-pub(crate) unsafe fn read_null_shape(
+pub(crate) unsafe fn read_struct_shape(
     ptr: SqlPointer,
     buffer_length: SqlLen,
 ) -> Result<(u16, VectorBaseType), VectorError> {

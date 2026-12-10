@@ -857,9 +857,12 @@ fn resolve_default_bindings(
             continue;
         };
         // Zero for a character or binary target, which is sized by the
-        // application and needs no check.
+        // application and needs no check. A vector target checks its own
+        // capacity per row (`22027`, as in msodbcsql's conversion); the
+        // struct stride still addresses the rowset.
         let fixed_width = element_stride(target_type, 0);
-        if fixed_width > 0
+        if target_type != SQL_C_SS_VECTOR
+            && fixed_width > 0
             && binding.buffer_length > 0
             && (binding.buffer_length as usize) < fixed_width
         {
@@ -1013,10 +1016,12 @@ fn fetch_scroll_operation(
         release_fetch_claim(stmt, Some("Internal error reading column bindings"));
         return SQL_ERROR;
     };
-    if bindings
+    let default_columns: Vec<SqlUSmallInt> = bindings
         .iter()
-        .any(|binding| binding.target_type == SQL_C_DEFAULT)
-    {
+        .filter(|binding| binding.target_type == SQL_C_DEFAULT)
+        .map(|binding| binding.column_number)
+        .collect();
+    if !default_columns.is_empty() {
         let Ok(stmt_state) = stmt.inner.lock() else {
             // Clearing the fetch flag or posting a diagnostic requires this poisoned lock.
             error!("SQLFetchScroll: stmt mutex poisoned resolving default bindings");
@@ -1045,6 +1050,7 @@ fn fetch_scroll_operation(
         statement_handle,
         stmt,
         &bindings,
+        &default_columns,
         row_array_size,
         column_count,
         rows_fetched_ptr,
@@ -1071,6 +1077,7 @@ fn fill_rowset(
     statement_handle: SqlHandle,
     stmt: &StmtHandle,
     bindings: &[ColumnBinding],
+    default_columns: &[SqlUSmallInt],
     row_array_size: SqlULen,
     column_count: usize,
     rows_fetched_ptr: *mut SqlULen,
@@ -1116,9 +1123,14 @@ fn fill_rowset(
         // msodbcsql validates every binding's conversion before reading a row
         // (`sqlccurs.cpp:1453`), so even a NULL row cannot get past it. It
         // checks a vector buffer's size per row before reading the column and
-        // stops delivering that row there (`:1643-1653`).
+        // stops delivering that row there (`:1643-1653`). Both test the C type
+        // as bound, so a `SQL_C_DEFAULT` binding skips them: a NULL is
+        // delivered, and an undersized value fails in the row's conversion.
         let mut first_undersized_vector = None;
         for binding in bindings.iter() {
+            if default_columns.contains(&binding.column_number) {
+                continue;
+            }
             let column = usize::from(binding.column_number);
             let Some(meta) = stmt_state.column_metadata.get(column.saturating_sub(1)) else {
                 continue;
@@ -4928,20 +4940,27 @@ mod tests {
     /// advancing (`sqlccurs.cpp:1453`). An undersized vector buffer is checked
     /// per row before the read: that row fails, nothing is written, and the
     /// cursor moves on (`:1643`). Both hold for NULL rows, which carry no value
-    /// to check.
+    /// to check. A `SQL_C_DEFAULT` binding skips the metadata check, as in
+    /// msodbcsql, which tests the C type as bound: its rows reach the per-row
+    /// conversion, which refuses these scripted `int` values with `07006`.
     #[test]
     fn vector_bindings_are_checked_from_column_metadata_before_each_row() {
         use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_ROW_ERROR};
         use crate::conversion::vector::vector_column;
         use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
-        for undersized_vector in [false, true] {
+        for (vector_column_bound, target) in [
+            (false, SQL_C_SS_VECTOR),
+            (true, SQL_C_SS_VECTOR),
+            (true, SQL_C_DEFAULT),
+        ] {
+            let undersized_vector = vector_column_bound && target == SQL_C_SS_VECTOR;
             let h = TestHandles::with_env_dbc_stmt();
             h.mark_dbc_connected();
             let mut value = [0xcc_u8; 16];
             let mut indicator: SqlLen = -7;
             let mut status = SQL_ROW_NOROW;
             let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-            let columns = if undersized_vector {
+            let columns = if vector_column_bound {
                 vec![vector_column(3, VectorBaseType::Float32)]
             } else {
                 int_columns(1)
@@ -4957,7 +4976,7 @@ mod tests {
                     sql_bind_col(
                         h.stmt,
                         1,
-                        SQL_C_SS_VECTOR,
+                        target,
                         value.as_mut_ptr().cast(),
                         value.len() as SqlLen,
                         &mut indicator,
@@ -4981,21 +5000,24 @@ mod tests {
             } else {
                 *b"07006"
             };
+            // A per-row failure consumes the row; the upfront conversion check
+            // does not.
+            let consumes_rows = vector_column_bound;
             for call in 0..3 {
                 let rc = unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) };
-                if undersized_vector && call == 2 {
+                if consumes_rows && call == 2 {
                     assert_eq!(rc, SQL_NO_DATA, "two rows were consumed");
                     break;
                 }
-                assert_eq!(rc, SQL_ERROR, "call {call}");
+                assert_eq!(rc, SQL_ERROR, "{target} call {call}");
                 assert_eq!(
                     stmt.inner.lock().unwrap().diag_records[0].sql_state,
                     expected_state,
-                    "call {call}"
+                    "{target} call {call}"
                 );
                 assert_eq!(indicator, -7, "call {call}: nothing is written");
                 assert_eq!(value, [0xcc; 16], "call {call}");
-                if undersized_vector {
+                if consumes_rows {
                     assert_eq!(status, SQL_ROW_ERROR, "call {call}");
                 }
             }
@@ -5824,6 +5846,48 @@ mod tests {
         )];
         resolve_default_bindings(&mut wide, &guid_columns(1), OdbcVersion::Odbc3_80);
         assert_eq!(wide[0].target_type, SQL_C_GUID);
+    }
+
+    /// A narrow `SQL_C_DEFAULT` slot on a vector column still resolves:
+    /// msodbcsql delivers a NULL there and fails an undersized value in the
+    /// vector conversion with `22027` (`VectorConverter.h:94-100`, `:119`),
+    /// where an unresolved default would be refused with `07006`.
+    #[test]
+    fn a_narrow_default_vector_binding_resolves_and_checks_capacity_per_value() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_SS_VECTOR};
+        use crate::conversion::vector::VectorError;
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+        for length in [4, 20] {
+            let mut slot = [0xcc_u8; 32];
+            let mut indicator: SqlLen = -7;
+            let mut bindings = vec![binding(
+                1,
+                SQL_C_DEFAULT,
+                slot.as_mut_ptr().cast(),
+                length,
+                &mut indicator,
+            )];
+            resolve_default_bindings(&mut bindings, &[SQL_SS_VECTOR], OdbcVersion::Odbc3_80);
+            assert_eq!(bindings[0].target_type, SQL_C_SS_VECTOR, "length {length}");
+
+            let text = TextOutput::UTF8;
+            let outcome = unsafe { deliver_bound(&bindings[0], 0, 0, &ColumnValues::Null, text) };
+            assert!(matches!(outcome, RowOutcome::Success), "length {length}");
+            assert_eq!(indicator, SQL_NULL_DATA, "length {length}");
+
+            indicator = -7;
+            let value = ColumnValues::Vector(SqlVector::try_from_f32(vec![1.0, 2.0, 3.0]).unwrap());
+            let outcome = unsafe { deliver_bound(&bindings[0], 0, 0, &value, text) };
+            assert!(
+                matches!(
+                    outcome,
+                    RowOutcome::Error(RowIssue::Vector(VectorError::BufferSize))
+                ),
+                "length {length}"
+            );
+            assert_eq!(indicator, -7, "length {length}: nothing is written");
+            assert_eq!(slot, [0xcc; 32], "length {length}");
+        }
     }
 
     /// The narrow-slot guard must actually stop the write: a regression that

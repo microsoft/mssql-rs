@@ -3244,6 +3244,53 @@ mod tests {
         }
     }
 
+    /// msodbcsql accepts `SQL_CA_SS_VECTOR_DIMENSION` on an IPD record only
+    /// when the record's SQL type is `SQL_SS_VECTOR`.
+    #[test]
+    fn ipd_vector_dimension_is_refused_on_a_non_vector_record() {
+        use crate::api::odbc_types::{SQL_C_SLONG, SQL_CA_SS_VECTOR_DIMENSION, SQL_PARAM_INPUT};
+        let h = TestHandles::with_env_dbc_stmt();
+        unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }.publish_vector_version(2);
+        let mut value = 0i32;
+        assert_eq!(
+            unsafe {
+                crate::api::SQLBindParameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_INPUT,
+                    SQL_C_SLONG,
+                    SQL_INTEGER,
+                    0,
+                    0,
+                    (&raw mut value).cast(),
+                    0,
+                    ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(bind_vector_parameter(&h, 2, 0), SQL_SUCCESS);
+        let set = |record: SqlSmallInt| unsafe {
+            sql_set_desc_field_w(
+                h.ipd(),
+                record,
+                SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                3usize as SqlPointer,
+                0,
+            )
+        };
+        let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+
+        assert_eq!(set(1), SQL_ERROR);
+        {
+            let state = ipd.inner.lock().unwrap();
+            assert_eq!(state.diag_records[0].sql_state, *b"HY091");
+            assert_eq!(state.records[0].vector_dimension, 0);
+        }
+        assert_eq!(set(2), SQL_SUCCESS);
+        assert_eq!(ipd.inner.lock().unwrap().records[1].vector_dimension, 3);
+    }
+
     #[test]
     fn ipd_vector_size_aliases_match_msodbcsql() {
         for base in [0, 1] {
