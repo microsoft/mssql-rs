@@ -21,6 +21,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   The status's symbolic name (for example `errSSLXCertChainInvalid`)
   is shown like `SEC_E_UNTRUSTED_ROOT`, never the number.
 
+- `mssql-sqlcmd`: the JSON `tlsFailure` of sqlcmd diagnose follows the TLS
+  failure's reason, never the user's input: a certificate file that is missing
+  or unreadable has no `tlsFailure` whatever its path says (a path with
+  "self-signed certificate" no longer reads `trustChain`), and a host name
+  that holds a status or phrase no longer changes the reason, the `code` or
+  the wording.
+
 - `mssql-sqlcmd`: sqlcmd diagnose words the client library's own I/O errors in
   plain words, in the text and the JSON `errors[].message`: a LocalDB instance
   that could not be started or queried, or LocalDB that could not be loaded

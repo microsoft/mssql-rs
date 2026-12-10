@@ -220,10 +220,20 @@ fn tds_io_words(text: &str) -> Option<LocalizedText> {
     Some(LocalizedText::new(id, english, vec![]))
 }
 
+/// A TLS failure's text without the host it names
+/// (`TLS handshake failed for '<host>': `): the host is the user's input, so a
+/// status or phrase in it is not the failure's.
+fn without_host(text: &str) -> &str {
+    text.strip_prefix("TLS handshake failed for '")
+        .and_then(|rest| rest.split_once("': "))
+        .map_or(text, |(_, failure)| failure)
+}
+
 /// The stable symbolic status a library text carries (`SEC_E_UNTRUSTED_ROOT`),
 /// as the platform documents it, without the function that returned it or the
 /// hex value.
 pub(super) fn symbolic_status(text: &str) -> Option<String> {
+    let text = without_host(text);
     const PREFIXES: [&str; 5] = ["SEC_E_", "SEC_I_", "CERT_E_", "TRUST_E_", "CRYPT_E_"];
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .find(|token| {
@@ -360,11 +370,6 @@ fn apple_status(text: &str) -> Option<&'static AppleStatus> {
         .find(|status| text.contains(status.message) || code == Some(status.code))
 }
 
-/// The `tlsFailure` category a macOS TLS status in the text belongs to.
-pub(super) fn apple_status_category(text: &str) -> Option<&'static str> {
-    apple_status(text).and_then(|status| status.reason.category())
-}
-
 /// Why a TLS handshake failed, in the words the report uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TlsReason {
@@ -406,7 +411,8 @@ impl TlsReason {
     ];
 
     /// The reason a TLS failure shows: the typed error first, then the
-    /// category read from the library's text (see `tls_category`).
+    /// reason read from the library's text. The certificate file errors are
+    /// typed, so their text, which holds the user's path, is never read.
     pub(super) fn of(error: &Error) -> Option<Self> {
         Self::typed(error).or_else(|| Self::of_text(&error.to_string()))
     }
@@ -424,8 +430,7 @@ impl TlsReason {
     }
 
     /// The `tlsFailure` category token a reason is reported under, the inverse
-    /// of the match in [`TlsReason::of_text`] (and, for the typed reasons, of
-    /// `tls_category`'s): a certificate valid for too long is, like a pinned
+    /// of the match in [`TlsReason::of_text`]: a certificate valid for too long is, like a pinned
     /// certificate that differs or none presented, not acceptable to the
     /// client's trust evaluation, so `trustChain`. The certificate file
     /// errors have none.
@@ -447,6 +452,7 @@ impl TlsReason {
     /// The reason read from the library's text, for a failure only its text
     /// is known of (a handshake phase the client recorded).
     fn of_text(text: &str) -> Option<Self> {
+        let text = without_host(text);
         // macOS: Security.framework's status first, which can be a reason
         // of its own within a category.
         if let Some(status) = apple_status(text) {
@@ -1057,31 +1063,39 @@ mod tests {
         ] {
             let reason = TlsReason::of_text(text).unwrap();
             assert_eq!(reason.category(), Some(category), "{text}");
-            assert_eq!(super::super::tls_category_of_text(text), Some(category));
         }
         for status in &APPLE_TLS_STATUSES {
+            assert_eq!(TlsReason::of_text(status.message), Some(status.reason));
             assert_eq!(
-                apple_status_category(status.message),
+                TlsReason::of_text(status.message).and_then(TlsReason::category),
                 status.reason.category(),
                 "{}",
                 status.name
             );
-            assert_eq!(TlsReason::of_text(status.message), Some(status.reason));
             assert!(status.reason.category().is_some(), "{}", status.name);
         }
-        // The typed reasons are reported under the categories `tls_category`
-        // gives their errors; the certificate file errors have none.
-        for (error, reason) in [
-            (Error::CertificateExpired, TlsReason::CertificateExpired),
+        // The typed errors give the category of their reason; a certificate
+        // file error has none, whatever its path says.
+        for (error, category) in [
+            (Error::CertificateExpired, Some("expired")),
+            (Error::CertificateMismatch, Some("trustChain")),
+            (Error::NoServerCertificate, Some("trustChain")),
             (
-                Error::CertificateMismatch,
-                TlsReason::PinnedCertificateDiffers,
+                Error::CertificateNotFound {
+                    path: "self-signed certificate.pem".into(),
+                },
+                None,
             ),
-            (Error::NoServerCertificate, TlsReason::NoCertificate),
+            (
+                Error::InvalidCertificateFormat {
+                    path: "not trusted.pem".into(),
+                },
+                None,
+            ),
         ] {
             assert_eq!(
-                super::super::tls_category(&error),
-                reason.category(),
+                TlsReason::of(&error).and_then(TlsReason::category),
+                category,
                 "{error}"
             );
         }
@@ -1181,7 +1195,7 @@ mod tests {
         );
         assert_eq!(symbolic_status("error code -98071"), None);
         assert_eq!(
-            apple_status_category("chain had an expired cert"),
+            TlsReason::of_text("chain had an expired cert").and_then(TlsReason::category),
             Some("expired")
         );
         // Every status is distinct and its message is lower case.

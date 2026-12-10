@@ -7928,7 +7928,8 @@ fn classify_connection_error(
     }
 
     if phase == Some(Stage::Tls) || is_tls_error(error) {
-        let category = tls_category(error);
+        let reason = plain::TlsReason::of(error);
+        let category = reason.and_then(plain::TlsReason::category);
         // The client's own certificate errors are definite evidence; a
         // category read from the error text is weaker.
         let typed = matches!(
@@ -7955,7 +7956,7 @@ fn classify_connection_error(
         for record in &mut errors {
             record.from_message_text |= from_message_text;
         }
-        let plain_failure = is_tls_error(error) || plain::TlsReason::of(error).is_some();
+        let plain_failure = is_tls_error(error) || reason.is_some();
         return Classified {
             coverage,
             domain,
@@ -8285,30 +8286,11 @@ fn is_tls_error(error: &Error) -> bool {
         .contains("tls handshake")
 }
 
-/// The kind of TLS failure: `expired`, `trustChain`, `hostnameMismatch`,
-/// `protocol`, `cipher`, or `reset` for a handshake the peer ended. Typed
-/// errors first, then the error text (Schannel, OpenSSL and Security.framework
-/// wording).
-fn tls_category(error: &Error) -> Option<&'static str> {
-    match error {
-        Error::CertificateExpired => return Some("expired"),
-        // A pinned certificate that differs from the server's is not the
-        // certificate the connection trusts; it says nothing about the name.
-        Error::CertificateMismatch => return Some("trustChain"),
-        Error::NoServerCertificate => return Some("trustChain"),
-        _ => {}
-    }
-    tls_category_of_text(&error.to_string())
-}
-
-/// The kind of TLS failure the text of an error names (see [`tls_category`]).
-fn tls_category_of_text(text: &str) -> Option<&'static str> {
-    // macOS: Security.framework's own message for the status, or its code.
-    plain::apple_status_category(text).or_else(|| tls_category_by_needles(text))
-}
-
-/// The kind of TLS failure the text names by Schannel's and OpenSSL's wording
-/// (and Security.framework's validity names).
+/// The kind of TLS failure a text names by Schannel's and OpenSSL's wording
+/// (and Security.framework's validity names): `expired`, `trustChain`,
+/// `hostnameMismatch`, `protocol`, `cipher`, or `reset` for a handshake the
+/// peer ended. Only [`plain::TlsReason::of_text`] reads it; the JSON's
+/// `tlsFailure` is the category of the reason.
 fn tls_category_by_needles(text: &str) -> Option<&'static str> {
     let text = text.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| text.contains(n));
@@ -8580,6 +8562,92 @@ pub(crate) mod tests {
         );
         assert_eq!(c.domain, Domain::specific("target.sqlServer"));
         assert_eq!(c.auth, AuthOutcome::Succeeded);
+    }
+
+    /// The path of a certificate file and the host a handshake names are the
+    /// user's input, not evidence: a path or host that holds a status or a
+    /// phrase the classifier looks for changes neither the JSON `tlsFailure`,
+    /// the `code`, nor the words of the reports.
+    #[test]
+    fn a_certificate_path_or_host_name_never_picks_the_tls_category() {
+        for needle in [
+            "self-signed certificate",
+            "not trusted",
+            "certificate verify failed",
+            "certificate has expired",
+            "SEC_E_UNTRUSTED_ROOT",
+        ] {
+            let path = std::path::PathBuf::from(format!("/certs/{needle}.pem"));
+            for error in [
+                Error::CertificateNotFound { path: path.clone() },
+                Error::InvalidCertificateFormat { path: path.clone() },
+            ] {
+                let classified = classify(&error, Some(Stage::Tls), &sql_login());
+                assert_eq!(classified.tls_category, None, "{error}");
+                assert!(!classified.from_message_text, "{error}");
+                assert!(
+                    classified.errors.iter().all(|e| !e.from_message_text),
+                    "{error}"
+                );
+                let json = report::json(&report_of_failure(error)).unwrap();
+                assert!(!json.contains("tlsFailure"), "{json}");
+                assert!(!json.contains("trustChain"), "{json}");
+            }
+        }
+
+        // A host that holds a needle: the reason and the status are those of
+        // the text after the host.
+        for (host, text, category, code) in [
+            (
+                "SEC_E_UNTRUSTED_ROOT",
+                "peer closed connection",
+                Some("reset"),
+                None,
+            ),
+            (
+                "sec_e_cert_expired",
+                "SEC_E_WRONG_PRINCIPAL",
+                Some("hostnameMismatch"),
+                Some("SEC_E_WRONG_PRINCIPAL"),
+            ),
+            ("not trusted", "something odd", None, None),
+            ("error code -9807", "something odd", None, None),
+            ("self-signed certificate", "something odd", None, None),
+            (
+                "certificate has expired",
+                "The validity period in the certificate exceeds the maximum allowed.",
+                Some("trustChain"),
+                Some("errSecCertificateValidityPeriodTooLong"),
+            ),
+        ] {
+            let on = |host: &str| Error::TlsHandshakeError {
+                source: text.into(),
+                expected_host: host.to_string(),
+            };
+            let error = on(host);
+            let classified = classify(&error, Some(Stage::Tls), &sql_login());
+            assert_eq!(classified.tls_category, category, "{host}: {text}");
+            let record = classified
+                .errors
+                .iter()
+                .find(|e| e.source == "tls")
+                .unwrap();
+            assert_eq!(record.code.as_deref(), code, "{host}: {text}");
+            // The words are those of an ordinary host.
+            let plain_host = on("db01");
+            assert_eq!(
+                classified.finding.render("en-US"),
+                classify(&plain_host, Some(Stage::Tls), &sql_login())
+                    .finding
+                    .render("en-US"),
+                "{host}: {text}"
+            );
+            assert_eq!(
+                plain::phase_words(Stage::Tls, &error.to_string()).render("en-US"),
+                plain::phase_words(Stage::Tls, &plain_host.to_string()).render("en-US"),
+                "{host}: {text}"
+            );
+        }
     }
 
     #[test]
@@ -19564,7 +19632,10 @@ pub(crate) mod tests {
     /// The report of a connection attempt that failed with `error`, at the
     /// handshake for a TLS failure and at the login for any other.
     fn report_of_failure(error: Error) -> Report {
-        let tls_failed = is_tls_error(&error) || tls_category(&error).is_some();
+        let tls_failed = is_tls_error(&error)
+            || plain::TlsReason::of(&error)
+                .and_then(plain::TlsReason::category)
+                .is_some();
         let mut stages = Stages::new()
             .add(
                 Stage::Dns,
@@ -19699,10 +19770,9 @@ pub(crate) mod tests {
             assert!(!json.contains("tlsRowReason"), "{json}");
             // The status's number, in either form, reaches no report.
             for rendered in [&text, &json] {
-                assert!(
-                    !rendered.contains("-67901") && !rendered.contains("error code -"),
-                    "{rendered}"
-                );
+                // `leaks` finds the `error code -` form; the number is its
+                // own check.
+                assert!(!rendered.contains("-67901"), "{rendered}");
                 assert!(plain::leaks(rendered).is_empty(), "{rendered}");
             }
             (row, text)
