@@ -28,19 +28,21 @@ job-local random passwords.
   for the endpoint, then decrypts `sql-cred-<S>` (RSA-OAEP SHA-256) and sets
   the job-local secret `SQL_PASSWORD`, `SQL_PASSWORD_GENERATED`, `DB_HOST`, and
   `DB_PORT`. A missing, undecryptable, or malformed credential fails the step.
-- **wait-for-teardown.sh** — Serves each expected consumer once by encrypting
-  the password to its `sql-key-<S>` and publishing `sql-cred-<S>`. Warns about
-  and skips keys under 3072 bits or unreadable keys. Releases the SQL host once
-  every expected teardown sentinel has been published.
+- **wait-for-teardown.sh / consumer-state.py** — Serves active consumers once
+  by encrypting the password to `sql-key-<S>` and publishing `sql-cred-<S>`.
+  Reads the build timeline to skip consumers that succeeded in an earlier
+  attempt, wait for the current attempt's sentinels, and fail the SQL host if a
+  dependent job fails. Warns about and skips keys under 3072 bits or unreadable
+  keys.
 - **teardown.sh** — Stops and removes the SQL container and network.
 
 All artifact names are namespaced by the generation ID and stage attempt.
 Endpoints also carry the generation ID; both Linux and Windows pollers reject a
-mismatch before continuing. Artifacts never contain the plaintext credential,
-and private keys never leave the consumer step. Rerun the entire consuming
-stage to restart its host alongside tests. Local tests use a fake artifact
-store; artifact uploads and downloads in fork builds require a scoped live
-validation.
+mismatch before continuing. Artifacts never contain the plaintext credential, and private keys never
+leave the consumer step. A failed dependent job also fails the SQL host, so
+**Rerun failed jobs** restarts the host with the consumer. Local tests use a
+fake artifact store; artifact uploads and downloads in fork builds require a
+scoped live validation.
 
 `scripts/test_shared_sql_credentials.py` runs in both the Windows packaging
 checks and a focused Linux build-job step. The suite requires PowerShell on
