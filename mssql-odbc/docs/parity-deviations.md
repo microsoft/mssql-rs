@@ -1808,14 +1808,17 @@ msodbcsql build is measured.
     Whether a request declares is asked of the connection when the execute
     claims it (`TdsClient::reuses_prepared`): a reconnect or connection reset
     clears the plan's handle, so that execute re-declares through
-    `sp_prepexec` and records the struct's dimension, as msodbcsql's
-    re-preparation would (a source reading: the recovery path is not
-    measured). Only a socket that dies between that check and the
+    `sp_prepexec` and records the struct's dimension, as msodbcsql does when
+    it re-prepares after recovery (`FIsReprepareRequired`,
+    `odbc/sqlcfunc.cpp:886-893`, from `SQLExecute` at
+    `odbc/sqlccmd.cpp:1893`). Only a socket that dies between that check and the
     send re-declares without the record; the value sent is correct either
     way.
 
-    **Evidence level: measured.** Same environment as entry 48,
-    `SQLPrepare("SELECT ?")` and a first execution with a three-element
+    **Evidence level: measured**, except the session-recovery case above,
+    which is a source reading; measuring it needs a session killed between
+    two executes of a prepared vector statement. Same environment as entry
+    48, `SQLPrepare("SELECT ?")` and a first execution with a three-element
     struct. The re-execute followed a rebind to `ColumnSize` for four
     elements, a rebind to `DecimalDigits` 1 with a FLOAT16 struct, a rebind
     and an in-place change to a four-element struct under the same
