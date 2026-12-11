@@ -28,12 +28,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::core::TdsResult;
+use crate::error::Error;
+use crate::security::{SecurityContext, SecurityError};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use mssql_tds::core::TdsResult;
-use mssql_tds::error::Error;
-use mssql_tds::security::{SecurityContext, SecurityError};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tracing::debug;
 
@@ -718,7 +718,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    tokio::task::spawn_blocking(mssql_tds::trace_context::propagate(call))
+    tokio::task::spawn_blocking(crate::trace_context::propagate(call))
         .await
         .map_err(|e| {
             Error::Security(SecurityError::InternalError(format!(
@@ -747,8 +747,8 @@ fn quote(body: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mssql_tds::security::SspiAuthToken;
-    use mssql_tds::security::mock::MockSecurityContext;
+    use crate::security::SspiAuthToken;
+    use crate::security::mock::MockSecurityContext;
     use std::sync::Mutex;
 
     const STS: &str = "https://login.microsoftonline.com/contoso-tenant/";
