@@ -1682,9 +1682,14 @@ mod tests {
         ] {
             let h = TestHandles::with_env_dbc_stmt();
             let dbc = unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) };
+            let wire_sql = if mixed {
+                "WAITFOR DELAY '00:00:08'; SELECT @P1, @P2"
+            } else {
+                "WAITFOR DELAY '00:00:08'; SELECT @P1"
+            };
             let server = crate::test_support::connect_mock_server(
                 dbc,
-                "WAITFOR",
+                wire_sql,
                 QueryResponse::select_one().with_delay(Duration::from_secs(8)),
             );
             server.register_query("SELECT 1", QueryResponse::select_one());

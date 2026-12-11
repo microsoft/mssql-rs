@@ -409,15 +409,16 @@ pub const ATTENTION_DELAY_KEY: &str = "__MOCK_TDS_ATTENTION_DELAY__";
 /// Reserved [`QueryRegistry`] key that delays the mock server's answer to an
 /// RPC request that matched no specific registration.
 ///
-/// RPC responses are otherwise matched by finding the registered (upper-cased)
-/// query text inside the request body, which works for `sp_prepexec`-style
-/// calls that carry caller-controlled SQL. It cannot address a call whose
-/// wire text the test does not choose — a catalog procedure, `sp_datatype_info`
-/// or `sp_describe_undeclared_parameters` — because the driver sends those
-/// proc names in lower case. This key delays those instead, so a test can
-/// prove `SQL_ATTR_QUERY_TIMEOUT` bounds the RPC itself rather than only the
-/// steps around it. Like [`TM_BEGIN_DELAY_KEY`], only its
-/// [`QueryResponse::delay`] is consulted.
+/// Statement-carrying system RPCs (`sp_executesql`, `sp_prepare`,
+/// `sp_prepexec`, `sp_cursoropen`, `sp_cursorprepare`, `sp_cursorprepexec`)
+/// parse their `@stmt` parameter and match it case-insensitively and exact;
+/// other RPCs fall back to [`QueryRegistry::find_by_contained_utf16_text`].
+/// Calls whose procedure name no registration matches — such as a catalog
+/// procedure, `sp_datatype_info`, `sp_describe_undeclared_parameters`, or
+/// `sp_unprepare` — are delayed by this key instead, so a test can prove
+/// `SQL_ATTR_QUERY_TIMEOUT` bounds the RPC itself rather than only the steps
+/// around it. Like [`TM_BEGIN_DELAY_KEY`], only its [`QueryResponse::delay`]
+/// is consulted.
 pub const RPC_DELAY_KEY: &str = "__MOCK_TDS_RPC_DELAY__";
 
 /// Reserved [`QueryRegistry`] key that delays the mock server's answer to a
@@ -731,16 +732,19 @@ impl QueryRegistry {
     /// UTF-16LE, matching the wire encoding of an RPC string parameter —
     /// anywhere inside `haystack`.
     ///
-    /// Used to match `sp_prepexec` / `sp_execute` RPC requests (whose `@stmt`
-    /// / declared SQL text carries the query verbatim) without needing a full
-    /// RPC parameter parser: the mock server only needs to recognize a
-    /// specific, test-registered statement, not decode arbitrary parameters.
+    /// Used as a fallback for RPCs that do not carry a parsed `@stmt`
+    /// parameter (such as `sp_cursorexecute` or a substring-matched catalog
+    /// call) without needing a full RPC parameter parser. Statement-carrying
+    /// system procedures parse `@stmt` and look it up via [`get`](Self::get)
+    /// instead.
     ///
     /// The comparison is byte-exact against the *uppercased* registered
     /// query (matching `register`'s case-insensitive key), so callers using
     /// this path must register and send the same-case (conventionally
     /// upper-case) SQL text — unlike [`get`](Self::get), which decodes and
-    /// uppercases the incoming text before comparing.
+    /// uppercases the incoming text before comparing. When several keys match,
+    /// the longest one wins (tie-broken lexicographically), so results never
+    /// depend on `HashMap` iteration order.
     pub fn get_by_contained_utf16_text(&self, haystack: &[u8]) -> Option<&QueryResponse> {
         self.get_by_contained_utf16_text_with_trailing_info(haystack)
             .map(|(response, _)| response)
@@ -771,19 +775,24 @@ impl QueryRegistry {
         ))
     }
 
-    /// The registered (upper-cased) query whose text appears in `haystack` as
-    /// UTF-16LE; see [`get_by_contained_utf16_text`](Self::get_by_contained_utf16_text).
+    /// The longest registered (upper-cased) query whose text appears in
+    /// `haystack` as UTF-16LE, tie-broken lexicographically; see
+    /// [`get_by_contained_utf16_text`](Self::get_by_contained_utf16_text).
     /// Use it as the key for [`data_classification`](Self::data_classification),
     /// [`following_result_sets`](Self::following_result_sets), and
     /// [`trailing_info`](Self::trailing_info).
     pub fn find_by_contained_utf16_text(&self, haystack: &[u8]) -> Option<&str> {
-        self.responses.keys().map(String::as_str).find(|query| {
-            let needle: Vec<u8> = query
-                .encode_utf16()
-                .flat_map(|unit| unit.to_le_bytes())
-                .collect();
-            !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
-        })
+        self.responses
+            .keys()
+            .map(String::as_str)
+            .filter(|query| {
+                let needle: Vec<u8> = query
+                    .encode_utf16()
+                    .flat_map(|unit| unit.to_le_bytes())
+                    .collect();
+                !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+            })
+            .max_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
     }
 }
 
@@ -1044,5 +1053,39 @@ mod tests {
                 .following_result_sets("SELECT a; SELECT b")
                 .is_empty()
         );
+    }
+
+    /// When two overlapping keys match the same UTF-16LE buffer, the longest
+    /// one wins deterministically rather than whichever `HashMap` visits first;
+    /// equal-length matches break ties lexicographically.
+    #[test]
+    fn contained_utf16_lookup_prefers_the_longest_match_deterministically() {
+        let rpc_body: Vec<u8> = "SELECT 10"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let tied_body: Vec<u8> = "SELECT A; SELECT B"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for attempt in 0..20 {
+            let mut registry = QueryRegistry::new();
+            registry.register("SELECT 1", QueryResponse::select_one());
+            registry.register("SELECT 10", QueryResponse::select_one());
+            assert_eq!(
+                registry.find_by_contained_utf16_text(&rpc_body),
+                Some("SELECT 10"),
+                "attempt {attempt}"
+            );
+
+            let mut tied = QueryRegistry::new();
+            tied.register("SELECT A", QueryResponse::select_one());
+            tied.register("SELECT B", QueryResponse::select_one());
+            assert_eq!(
+                tied.find_by_contained_utf16_text(&tied_body),
+                Some("SELECT B"),
+                "tie attempt {attempt}"
+            );
+        }
     }
 }

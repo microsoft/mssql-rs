@@ -29,6 +29,15 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   that does not fit, a required header missing, text of an odd byte count, data in a packet whose
   type carries none) is recorded like a MUST. Check every packet type, not only those whose body
   the mock parses.
+- **Parse the field you dispatch on; never substring-scan a map.** A mock dispatcher that scans
+  raw wire bytes across `HashMap` keys lets a default or prefix registration shadow an unregistered
+  or longer request and makes overlapping registrations depend on `HashMap` iteration order (and
+  for stateful operations such as prepared handles, binds future requests to the wrong plan). Parse
+  the spec-defined wire field and look it up exactly; where a fallback substring scan must remain,
+  choose deterministically (longest match, tie-broken lexicographically). Unit tests for mock
+  dispatchers must build spec-framed requests — never raw payloads tailored to a shortcut — and
+  include an unregistered superstring of a default registration plus overlapping prefix keys across
+  multiple fresh registries.
 - **Settle a request's state however it ends.** A request ends answered, failed, rejected,
   withdrawn by EOM | IGNORE or cancelled by ATTENTION (MS-TDS 2.2.1.7), and an ATTENTION can come
   before its response starts, after its first part or after its end. Whatever the request leaves
@@ -48,8 +57,8 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   the mock's telemetry, such as a fuzz fixture, a smoke run or a benchmark harness, and each
   binding that exposes that telemetry exposes the violation list too.
 - Known gap: the non-MARS path records no violations yet (#989).
-- Known gap: RPC parameters and transaction manager payloads are not parsed, so their breaches go
-  unrecorded (#999).
+- Known gap: RPC parameter rule breaches (beyond statement lookup) and transaction manager
+  payloads go unrecorded (#999).
 
 ## Tables, not single cells
 

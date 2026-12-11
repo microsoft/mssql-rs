@@ -689,11 +689,17 @@ mod tests {
         let wire = classified_token(false);
         let registered = wire.clone();
         let server = Server::start(DataClassificationAck::Requested, |registry| {
-            registry.register_with_data_classification(
-                CLASSIFIED,
-                int_response(&["ssn", "phone", "id"]),
-                registered,
-            );
+            for query in [
+                CLASSIFIED.to_string(),
+                format!("{CLASSIFIED} WHERE ID = @P1"),
+                format!("{CLASSIFIED} WHERE ID = @P1 OR ID = @P2"),
+            ] {
+                registry.register_with_data_classification(
+                    query,
+                    int_response(&["ssn", "phone", "id"]),
+                    registered.clone(),
+                );
+            }
             registry.register(UNCLASSIFIED, int_response(&["id"]));
         });
         (server, wire[1..].to_vec())
@@ -1529,7 +1535,7 @@ mod tests {
             );
 
             server.register(
-                CLASSIFIED,
+                &format!("{CLASSIFIED} WHERE ID = @P1"),
                 QueryResponse::error_only(TerminalError::new(208, 16, "Invalid object name.")),
             );
             assert_eq!(unsafe { sql_execute(stmt) }, SQL_NEED_DATA, "{sql_type}");
@@ -1848,7 +1854,7 @@ mod tests {
         assert_eq!(classification(ird(stmt)), (SQL_SUCCESS, payload.clone()));
 
         server.register(
-            CLASSIFIED,
+            &format!("{CLASSIFIED} WHERE ID = @P1 OR ID = @P2"),
             QueryResponse::error_only(TerminalError::new(208, 16, "Invalid object name.")),
         );
         send_first_parameter();

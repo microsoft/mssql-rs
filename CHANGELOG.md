@@ -466,6 +466,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   than the header does. Before, the mock answered such a packet, or waited for
   the rest of it.
 
+- `mssql-mock-tds`: statement-carrying system RPCs (`sp_executesql`,
+  `sp_prepare`, `sp_prepexec`, `sp_cursoropen`, `sp_cursorprepare`,
+  `sp_cursorprepexec`) now parse their `@stmt` parameter and match it
+  case-insensitively and exact; unknown or freed `sp_execute` and
+  `sp_unprepare` handles return an empty DONE; and
+  `find_by_contained_utf16_text` picks the longest matching key
+  deterministically. Before, every RPC substring-matched the raw body in
+  `HashMap` order, so the default `SELECT 1` could shadow unregistered or
+  overlapping queries such as `SELECT 10` and bind prepared handles to the
+  wrong plan.
+
 - `mssql-mock-tds`: TLS handshake output longer than one packet is now split
   into packets of at most 4,096 bytes, with EOM on the last. Before, each
   write went out as one packet of any length, and one over 64 KB wrapped its
