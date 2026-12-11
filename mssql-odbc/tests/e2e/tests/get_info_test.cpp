@@ -1087,6 +1087,53 @@ TEST_F(GetInfoLiveTest, WorkItem47996CapabilitiesDescribeThisDriver) {
     }
 }
 
+// AB#49810: SQL_GETDATA_EXTENSIONS. msodbcsql adds SQL_GD_ANY_COLUMN,
+// SQL_GD_ANY_ORDER and SQL_GD_BOUND only when SQL_COPT_SS_GETDATA_EXTENSIONS is
+// set (sqlcinfo.cpp:784-800), which defaults off, so by default neither driver
+// claims them, under ODBC 3.8 or 3.0.
+TEST_F(GetInfoLiveTest, GetDataExtensionsLeaveTheOptInBitsClear) {
+    SQLCHAR version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                  SQL_HANDLE_DBC, dbc_);
+    RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+
+    ProbeConnection odbc3;
+    ASSERT_TRUE(odbc3.Open(ODBCTestUtils::BuildConnectionString()))
+        << "ODBC 3.0 connection failed: "
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, odbc3.dbc);
+
+    const SQLUINTEGER optIn = SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER | SQL_GD_BOUND;
+    for (SQLHDBC dbc : {static_cast<SQLHDBC>(dbc_), odbc3.dbc}) {
+        SQLRETURN rc = SQL_ERROR;
+        SQLSMALLINT len = -1;
+        EXPECT_EQ(0u, GetInfoU32(dbc, SQL_GETDATA_EXTENSIONS, &rc, &len) & optIn);
+        EXPECT_EQ(SQL_SUCCESS, rc);
+        EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUINTEGER)), len);
+    }
+}
+
+// This driver implements no SQL_GD_* extension, so it reports 0 under both ODBC
+// versions; the GetDataExtensions* tests in get_data_test.cpp show each
+// refusal. msodbcsql reports SQL_GD_BLOCK, plus SQL_GD_OUTPUT_PARAMS for an
+// ODBC 3.8 application, which this driver lacks (capability ledger in
+// docs/sql-get-info-plan.md), so the msodbcsql run is skipped.
+TEST_F(GetInfoLiveTest, GetDataExtensionsDescribeThisDriver) {
+    SKIP_IF_COMPARING_MSODBCSQL();
+
+    ProbeConnection odbc3;
+    ASSERT_TRUE(odbc3.Open(ODBCTestUtils::BuildConnectionString()))
+        << "ODBC 3.0 connection failed: "
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, odbc3.dbc);
+
+    for (SQLHDBC dbc : {static_cast<SQLHDBC>(dbc_), odbc3.dbc}) {
+        SQLRETURN rc = SQL_ERROR;
+        SQLSMALLINT len = -1;
+        EXPECT_EQ(0u, GetInfoU32(dbc, SQL_GETDATA_EXTENSIONS, &rc, &len));
+        EXPECT_EQ(SQL_SUCCESS, rc);
+        EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUINTEGER)), len);
+    }
+}
+
 // AB#47996: information types that carry a `SQLUSMALLINT`.
 TEST_F(GetInfoLiveTest, WorkItem47996U16ValuesMatchMsodbcsql) {
     struct Case { SQLUSMALLINT infoType; SQLUSMALLINT expected; const char* name; };
