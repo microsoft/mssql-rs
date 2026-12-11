@@ -67,16 +67,16 @@ pub enum CredentialConfig {
     },
 }
 
-/// Acquires Entra ID access tokens via the Azure SDK during the FedAuth handshake.
+/// Acquires Azure access tokens via the Azure SDK during the FedAuth handshake.
 ///
 /// Constructing it only captures the credentials. Nothing is built or
 /// requested until the server asks for a token during login.
 #[derive(Clone)]
-pub struct EntraTokenFactory {
+pub struct AzureTokenFactory {
     config: CredentialConfig,
 }
 
-impl EntraTokenFactory {
+impl AzureTokenFactory {
     /// Creates a factory for `config`.
     pub fn new(config: CredentialConfig) -> Self {
         Self { config }
@@ -165,7 +165,7 @@ impl EntraTokenFactory {
 }
 
 #[async_trait]
-impl EntraIdTokenFactory for EntraTokenFactory {
+impl EntraIdTokenFactory for AzureTokenFactory {
     async fn create_token(
         &self,
         spn: String,
@@ -330,19 +330,19 @@ mod tests {
     #[test]
     fn service_principal_key_differs_by_tenant_client_and_secret() {
         let sts = "https://login.microsoftonline.com/tenant-a";
-        let base = EntraTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
+        let base = AzureTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
             client_id: "cache-key-client".to_string(),
             secret: Secret::from("cache-key-secret-1".to_string()),
         });
-        let same_again = EntraTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
+        let same_again = AzureTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
             client_id: "cache-key-client".to_string(),
             secret: Secret::from("cache-key-secret-1".to_string()),
         });
-        let different_secret = EntraTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
+        let different_secret = AzureTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
             client_id: "cache-key-client".to_string(),
             secret: Secret::from("cache-key-secret-2".to_string()),
         });
-        let different_client = EntraTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
+        let different_client = AzureTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
             client_id: "cache-key-client-2".to_string(),
             secret: Secret::from("cache-key-secret-1".to_string()),
         });
@@ -386,11 +386,11 @@ mod tests {
 
     #[test]
     fn managed_identity_key_distinguishes_system_and_user_assigned() {
-        let system = EntraTokenFactory::new(CredentialConfig::ManagedIdentity { client_id: None });
-        let user_a = EntraTokenFactory::new(CredentialConfig::ManagedIdentity {
+        let system = AzureTokenFactory::new(CredentialConfig::ManagedIdentity { client_id: None });
+        let user_a = AzureTokenFactory::new(CredentialConfig::ManagedIdentity {
             client_id: Some("uid-cache-key-a".to_string()),
         });
-        let user_b = EntraTokenFactory::new(CredentialConfig::ManagedIdentity {
+        let user_b = AzureTokenFactory::new(CredentialConfig::ManagedIdentity {
             client_id: Some("uid-cache-key-b".to_string()),
         });
 
@@ -427,7 +427,7 @@ mod tests {
 
     #[test]
     fn constructing_a_factory_builds_no_credential_and_registers_nothing() {
-        let factory = EntraTokenFactory::new(CredentialConfig::ManagedIdentity {
+        let factory = AzureTokenFactory::new(CredentialConfig::ManagedIdentity {
             client_id: Some("constructed-but-never-used".to_string()),
         });
         let key = factory.cache_key("unused").unwrap();

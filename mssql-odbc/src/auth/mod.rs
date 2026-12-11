@@ -7,7 +7,7 @@
 //! a token factory registered in the `ClientContext`. The factories (service
 //! principal, managed identity, integrated and, on Windows, interactive
 //! sign-in) are shared with other consumers and live in mssql-tds behind its
-//! `entra-callbacks` feature, which this crate enables. This module only
+//! `azure-authentication` feature, which this crate enables. This module only
 //! re-exports the connect-flow entry point.
 
 mod entra;

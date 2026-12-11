@@ -12,19 +12,19 @@
 //!
 //! | Factory | Method | Platforms |
 //! |---|---|---|
-//! | [`EntraTokenFactory`] with [`CredentialConfig::ServicePrincipalSecret`] | `ActiveDirectoryServicePrincipal` | all |
-//! | [`EntraTokenFactory`] with [`CredentialConfig::ManagedIdentity`] | `ActiveDirectoryManagedIdentity` | all |
+//! | [`AzureTokenFactory`] with [`CredentialConfig::ServicePrincipalSecret`] | `ActiveDirectoryServicePrincipal` | all |
+//! | [`AzureTokenFactory`] with [`CredentialConfig::ManagedIdentity`] | `ActiveDirectoryManagedIdentity` | all |
 //! | [`IntegratedTokenFactory`] | `ActiveDirectoryIntegrated` | Windows (OneAuth through `mssql-auth.dll`, which must be present in System32); Linux and macOS (Kerberos to ADFS WS-Trust) |
 //! | `InteractiveTokenFactory` | `ActiveDirectoryInteractive` | Windows only (also needs `mssql-auth.dll`) |
 //!
 //! # Enabling
 //!
 //! The module and its dependencies (the Azure SDK, `reqwest`, and on Windows
-//! extra `windows` bindings) are compiled only when the `entra-callbacks` Cargo
-//! feature is on. It is not a default feature:
+//! extra `windows` bindings) are compiled only when the `azure-authentication`
+//! Cargo feature is on. It is not a default feature:
 //!
 //! ```toml
-//! mssql-tds = { version = "0.6", features = ["entra-callbacks"] }
+//! mssql-tds = { version = "0.6", features = ["azure-authentication"] }
 //! ```
 //!
 //! Enabling the feature compiles the factories and nothing more. `mssql-tds`
@@ -36,10 +36,12 @@
 //!
 //! ```rust,no_run
 //! use mssql_tds::connection::client_context::{ClientContext, TdsAuthenticationMethod};
-//! use mssql_tds::security::entra_callbacks::{CredentialConfig, EntraTokenFactory, Secret};
+//! use mssql_tds::security::azure_authentication::{
+//!     AzureTokenFactory, CredentialConfig, Secret,
+//! };
 //!
 //! let mut context = ClientContext::default();
-//! let factory = EntraTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
+//! let factory = AzureTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
 //!     client_id: "00000000-0000-0000-0000-000000000000".to_string(),
 //!     secret: Secret::from("client-secret".to_string()),
 //! });
@@ -92,7 +94,7 @@ mod interactive;
 #[cfg(windows)]
 mod msqa;
 
-pub use credential::{CredentialConfig, EntraTokenFactory};
+pub use credential::{AzureTokenFactory, CredentialConfig};
 pub use integrated::IntegratedTokenFactory;
 #[cfg(windows)]
 pub use interactive::{

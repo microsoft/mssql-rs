@@ -38,12 +38,12 @@ tls-network-framework = ["dep:block2"]
 # `default-features = false` to fall back to a socket and native-tls (Secure
 # Transport, TLS 1.2 maximum).
 tls-network-framework-on-macos = ["tls-network-framework"]
-# Ready-made Microsoft Entra ID token factories (`security::entra_callbacks`):
+# Ready-made Azure authentication token factories (`security::azure_authentication`):
 # service principal, managed identity, and integrated/interactive sign-in.
 # Off by default; the optional dependencies below exist only for this feature.
 # The Windows bindings are the `windows` features `msqa` (OneAuth) needs.
 # Enabling it registers nothing: the application chooses a factory per connection.
-entra-callbacks = [
+azure-authentication = [
     "dep:azure_core",
     "dep:azure_identity",
     "dep:reqwest",
@@ -68,7 +68,7 @@ test-util = []
 # docs.rs builds only the default target unless told otherwise. Add Windows so
 # the SSPI and LocalDB surface is documented too.
 targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
-features = ["entra-callbacks"]
+features = ["azure-authentication"]
 
 
 [lints]
@@ -105,7 +105,7 @@ dns-lookup = "2.0"
 # Required to deserialize Vector(Float16) values from the TDS stream (Vector feature v2)
 half = "2.7.1"
 
-# Optional: only compiled for the `entra-callbacks` feature.
+# Optional: only compiled for the `azure-authentication` feature.
 # The azure SDK only ships a rustls-based reqwest transport (its `reqwest_rustls`
 # default), which drags in the vulnerable `ring` crate. Disable those defaults and
 # force reqwest onto native-tls (OpenSSL/Schannel), matching this crate's TLS stack.
@@ -220,4 +220,4 @@ tempfile = "3.13"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 # Self dev-dependency: enables the `test-util` feature when building this crate's
 # integration tests (which use the in-process test helpers above).
-mssql-tds = { path = ".", features = ["test-util", "entra-callbacks"] }
+mssql-tds = { path = ".", features = ["test-util", "azure-authentication"] }

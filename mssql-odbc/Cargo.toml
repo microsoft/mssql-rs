@@ -18,7 +18,7 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [dependencies]
-mssql-tds = { path = "../mssql-tds", features = ["entra-callbacks"] }
+mssql-tds = { path = "../mssql-tds", features = ["azure-authentication"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 tracing = { version = "0.1.43", features = ["log"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

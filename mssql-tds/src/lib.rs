@@ -24,7 +24,7 @@
 //! | `tls-schannel-direct` | via `tls-schannel-direct-on-windows` | Windows: TLS through the in-tree Schannel engine instead of `native-tls`. No effect on other targets. |
 //! | `tls-network-framework-on-macos` | **yes** | Enables `tls-network-framework` |
 //! | `tls-network-framework` | via `tls-network-framework-on-macos` | macOS: Network.framework for Strict TCP connections, including TLS 1.3. No effect on other targets. |
-//! | `entra-callbacks` | no | Ready-made Microsoft Entra ID token factories in `security::entra_callbacks`, with the Azure SDK dependencies they need. Compiling them registers nothing; the application registers a factory per connection. |
+//! | `azure-authentication` | no | Ready-made Azure authentication token factories in `security::azure_authentication`, with the Azure SDK dependencies they need. Compiling them registers nothing; the application registers a factory per connection. |
 //!
 //! The Network.framework feature requires a macOS deployment target of 10.15 or
 //! later. For x86_64 macOS builds, set `MACOSX_DEPLOYMENT_TARGET=10.15` or later
@@ -92,7 +92,7 @@
 //! - [`message`] — TDS message types (prelogin, login7, etc.).
 //! - [`query`] — Query metadata and column descriptors.
 //! - [`security`] — Integrated authentication (SSPI/GSSAPI), Always Encrypted and,
-//!   with the `entra-callbacks` feature, ready-made Entra ID token factories.
+//!   with the `azure-authentication` feature, ready-made Azure authentication token factories.
 //! - [`token`] — TDS token stream parsing (COLMETADATA, ROW, DONE, etc.).
 
 pub mod connection;

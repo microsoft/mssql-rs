@@ -5,7 +5,7 @@
 //! [`ClientContext`] (mssql-odbc T2).
 //!
 //! The token acquisition itself lives in mssql-tds
-//! (`mssql_tds::security::entra_callbacks`, behind the `entra-callbacks`
+//! (`mssql_tds::security::azure_authentication`, behind the `azure-authentication`
 //! feature). This module is the ODBC consumer: it decides which factory a
 //! connection gets, builds it from the connection-string inputs in
 //! `do_connect`, and registers it in `ClientContext::auth_method_map`, from
@@ -13,11 +13,11 @@
 //! federated-authentication token.
 
 use mssql_tds::connection::client_context::{ClientContext, TdsAuthenticationMethod};
-use mssql_tds::security::entra_callbacks::{
-    CredentialConfig, EntraTokenFactory, IntegratedTokenFactory, Secret,
+use mssql_tds::security::azure_authentication::{
+    AzureTokenFactory, CredentialConfig, IntegratedTokenFactory, Secret,
 };
 #[cfg(windows)]
-use mssql_tds::security::entra_callbacks::{
+use mssql_tds::security::azure_authentication::{
     INTERACTIVE_LOGIN_TIMEOUT_SECS, InteractiveTokenFactory,
 };
 
@@ -57,7 +57,7 @@ pub(crate) fn configure_auth(
             context.access_token = resolved.access_token;
         }
         TdsAuthenticationMethod::ActiveDirectoryServicePrincipal => {
-            let factory = EntraTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
+            let factory = AzureTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
                 client_id: resolved.user_name,
                 secret: Secret::from(resolved.password),
             });
@@ -69,7 +69,7 @@ pub(crate) fn configure_auth(
         TdsAuthenticationMethod::ActiveDirectoryManagedIdentity => {
             // A non-empty UID selects a user-assigned identity (its client id).
             let client_id = (!resolved.user_name.is_empty()).then_some(resolved.user_name);
-            let factory = EntraTokenFactory::new(CredentialConfig::ManagedIdentity { client_id });
+            let factory = AzureTokenFactory::new(CredentialConfig::ManagedIdentity { client_id });
             context.auth_method_map.insert(
                 TdsAuthenticationMethod::ActiveDirectoryManagedIdentity,
                 Box::new(factory),
