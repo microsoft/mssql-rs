@@ -340,9 +340,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   claims, not commentary.** Execute or resolve, at that commit, every command, flag,
   test target and link anchor a changed doc, README or script names: a command labeled
   as one tool that runs another, a test target that a later change adds, and a link to
-  an entry that lands later have all passed review. Run each command, or its `list` or
-  `--help` form when it needs a server; a check that only resolves names passes one
-  missing its subcommand. A count or measurement names the revision it was measured at.
+  an entry that lands later have all passed review. When prose cites a ledger or
+  reference doc for a concrete rule or example, check that the cited entry exists in
+  that document at this commit, not only that the file path resolves. Run each command,
+  or its `list` or `--help` form when it needs a server; a check that only resolves
+  names passes one missing its subcommand. A count or measurement names the revision it
+  was measured at.
   Byte counts, code points and expansion arithmetic in a design doc are load-bearing for
   whoever picks up the deferred work, and cost seconds to verify. One revision called
   `&#9749;` (U+2615) an "eight-byte numeric character reference" and totalled three of
@@ -445,7 +448,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `eq(variables['Build.Reason'], 'PullRequest')` — format, clippy, the workspace Rust
   tests and their coverage — and the ODBC Miri steps. Also ask which caller selects a
   template branch a step was added to (an `${{ if eq(parameters.osType, …) }}` arm no
-  pipeline passes is dead), whether a CI filter such as `-E 'test(…)'` covers every test
+  pipeline passes is dead), whether the pipeline's PR path exclusions skip PRs touching
+  only the files the gate guards (such as `.github/**` or `**/*.md`), whether a CI
+  filter such as `-E 'test(…)'` covers every test
   the target declares, whether a test drives each gate to its failure, and whether a
   recorded provenance field (toolchain, version, commit) is compared to its pin. A shell
   gate needs `set -e` and a subshell per `cd`: a failure inside `cd dir && cmd && cd ..`

@@ -46,9 +46,9 @@ Do not force citations onto mechanical Rust helpers with no protocol rule.
   writer.write_u16::<BigEndian>(length)?; // MS-TDS 2.2.3.1.3: packet length is big-endian
   const SMP_ID: u8 = 0x53; // MC-SMP 2.2.1: SMID magic byte
   ```
-- Non-obvious server trap:
+- Non-obvious server trap (when an entry is recorded in the ledger):
   ```rust
-  // MC-SMP 2.2.1: emit each SMP frame in one TLS record — see docs/protocols/spec-ambiguities.md
+  // MS-TDS X.Y.Z: <verified server behavior> — see docs/protocols/spec-ambiguities.md
   ```
 
 ## Validate

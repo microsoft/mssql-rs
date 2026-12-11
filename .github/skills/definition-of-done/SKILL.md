@@ -132,11 +132,12 @@ There is no "silently partial" bucket:
 - Every outcome-1 item has a concrete verified observable; wire elements include fixed-bytes tests.
 - Every claimed deferred/remaining item was re-verified against the current tree.
 - Every new test target, script test and customization file names the CI step that runs or
-  validates it, on a template branch some caller selects and under a filter that covers it.
+  validates it, on a template branch some caller selects, under a filter that covers it, and in a
+  workflow whose PR path triggers still fire when a PR changes only those guarded files.
 - Every gate's failure path is executed by a test, and every recorded provenance field is
   compared to its pin.
-- Every command, target and anchor a changed doc or script names resolves at that commit, and
-  every count or measurement names its revision.
+- Every command, target, link anchor, and specific ledger or reference entry a changed doc or
+  script names resolves at that commit, and every count or measurement names its revision.
 - Every transport and encryption mode the feature runs over has a test leg, or a named gap.
 - All relevant format, clippy (`-D warnings`), and test gates pass, each with its exit code from a
   full log on the final head.

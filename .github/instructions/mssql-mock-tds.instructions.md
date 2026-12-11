@@ -30,9 +30,9 @@ against behavior the protocol forbids.
 - **Settle a request's state however it ends.** A request ends answered, failed, rejected,
   withdrawn by EOM | IGNORE or cancelled by ATTENTION (MS-TDS 2.2.1.7), and an ATTENTION can come
   before its response starts, after its first part or after its end. Whatever the request leaves
-  owed, such as a reset acknowledgment, is settled on each as SQL Server settles it, not dropped:
-  a request cancelled before its response starts still sends its acknowledgment, ahead of the
-  DONE_ATTN ([`docs/protocols/spec-ambiguities.md`](../../docs/protocols/spec-ambiguities.md)).
+  owed, such as a reset acknowledgment, is settled on each as SQL Server settles it, not dropped
+  (record verified server-ordering traps in
+  [`docs/protocols/spec-ambiguities.md`](../../docs/protocols/spec-ambiguities.md)).
   A test sends the next request after each.
 - **Emit only what a server may send, in every state.** Every site that writes a packet or frame
   — responses, acknowledgments, the server's own close, timers and background tasks included —

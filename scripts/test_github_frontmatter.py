@@ -8,12 +8,14 @@ parse, without an error, so these tests parse every one.
 """
 
 from pathlib import Path
+import re
 
 import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 GITHUB = ROOT / ".github"
+WORKFLOW = GITHUB / "workflows" / "github-frontmatter.yml"
 
 SKILLS = sorted(GITHUB.glob("skills/*/SKILL.md"))
 INSTRUCTIONS = sorted(GITHUB.glob("instructions/*.instructions.md"))
@@ -95,3 +97,53 @@ def test_instructions_name_the_paths_they_apply_to(path):
     data = frontmatter(path)
     assert isinstance(data, dict), f"{_name(path)}: no frontmatter mapping"
     assert isinstance(data.get("applyTo"), str) and data["applyTo"].strip()
+
+
+def _matches_actions_glob(path, pattern):
+    """Match a POSIX path against a GitHub Actions `paths` glob pattern."""
+    parts = []
+    index = 0
+    while index < len(pattern):
+        if pattern[index : index + 3] == "**/":
+            parts.append("(?:[^/]+/)*")
+            index += 3
+        elif pattern[index : index + 2] == "**":
+            parts.append(".*")
+            index += 2
+        elif pattern[index] == "*":
+            parts.append("[^/]*")
+            index += 1
+        elif pattern[index] == "?":
+            parts.append("[^/]")
+            index += 1
+        else:
+            parts.append(re.escape(pattern[index]))
+            index += 1
+    return re.fullmatch("".join(parts), path) is not None
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".github/copilot-instructions.md",
+        ".github/instructions/example.instructions.md",
+        ".github/skills/example/SKILL.md",
+        ".github/agents/example.agent.md",
+        ".github/prompts/example.prompt.md",
+        ".github/workflows/github-frontmatter.yml",
+        "scripts/test_github_frontmatter.py",
+        *(_name(path) for path in WITH_FRONTMATTER),
+    ],
+)
+def test_customization_only_changes_trigger_frontmatter_workflow(path):
+    config = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    pr_trigger = config["on"]["pull_request"]
+    assert "paths-ignore" not in pr_trigger
+    patterns = pr_trigger["paths"]
+    assert any(_matches_actions_glob(path, pattern) for pattern in patterns), (path, patterns)
+    assert not any(_matches_actions_glob("mssql-tds/src/lib.rs", pattern) for pattern in patterns)
+    assert config["permissions"] == {}
+    job = config["jobs"]["frontmatter-tests"]
+    assert job["permissions"] == {"contents": "read"}
+    assert job["steps"][0]["with"]["persist-credentials"] == "false"
+    assert "python -m pytest scripts/test_github_frontmatter.py -q" in job["steps"][-1]["run"]

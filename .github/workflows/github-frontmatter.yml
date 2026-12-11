@@ -1,0 +1,35 @@
+name: GitHub Customization Frontmatter Tests
+
+# ADO PR validation skips .github/** and **/*.md changes, so protect Copilot
+# customization files with a lightweight GitHub Actions check.
+on:
+  pull_request:
+    paths:
+      - '.github/*.md'
+      - '.github/**/*.md'
+      - '.github/workflows/github-frontmatter.yml'
+      - 'scripts/test_github_frontmatter.py'
+
+permissions: {}
+
+concurrency:
+  group: github-frontmatter-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  frontmatter-tests:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Run customization frontmatter tests
+        run: |
+          python -m pip install --quiet pytest pyyaml
+          python -m pytest scripts/test_github_frontmatter.py -q
