@@ -1085,9 +1085,14 @@ async fn mock_mars_idle_primary_admits_every_send_entry_point() {
         {
             let mut registry = registry.lock().await;
             registry.register("SELECT 1", int_rows_response("v", &[1]));
+            registry.register(
+                "SELECT 1 WHERE @v IS NOT NULL",
+                int_rows_response("v", &[1]),
+            );
             // A server cursor opens on its COLMETADATA (`MS-TDS 2.2.7.4`) without
             // rows, as `consume_cursor_open_response` reads it.
             registry.register("SELECT 2", int_rows_response("v", &[]));
+            registry.register("SELECT 2 WHERE @v = 1", int_rows_response("v", &[]));
         }
         let mut client = connect_client(mars_context(addr), addr)
             .await
@@ -5689,7 +5694,12 @@ async fn mock_mars_recovery_refreshes_connection_identity_trace_and_negotiated_s
             )
             .await
             .unwrap();
-        assert_eq!(ok, StatementResult::End, "{case}");
+        assert_eq!(ok, StatementResult::Rows, "{case}");
+        assert_eq!(
+            expect_int(&client.next_row().await.unwrap().unwrap()),
+            7,
+            "{case}"
+        );
         client.close_query().await.unwrap();
         let sent_after = requests_on_the_recovered_connection(&store).await;
         assert_eq!(
