@@ -100,6 +100,8 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     path vs. fallback, stale vs. current). Assert the path taken — a probe, counter, exact error or
     frame trace — not only the outcome, and count wakes on the future's own waker. Removing the
     guarded branch must fail the test, and each gate needs a test that drives it to its failure.
+    Pair custom compatibility or validation heuristics with valid edge-case controls that the real
+    target accepts so over-broad rules do not produce false positives.
     Assert the negotiated configuration (e.g. `is_encrypted()`) where the environment guarantees
     it, and record it where it does not. Count every branch whose condition is an observed value,
     not only host-speed gates, and record the value and the arm it took. Record in output the run

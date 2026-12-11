@@ -39,29 +39,41 @@ def extract_converter_snippet(markdown):
 
 
 def assert_python_311_compatible(source):
-    """Compile source and reject PEP 701-only f-string constructs invalid before Python 3.12."""
+    """Compile source and reject f-string expression backslashes invalid before Python 3.12.
+
+    The Python 3.11 CI matrix job enforces the full 3.11 grammar via `compile()`;
+    the AST check supplements Python 3.12+ runs where `feature_version=(3, 11)`
+    still accepts PEP 701 backslashes inside f-string expressions.
+    """
     compile(source, "docs/protocols/README.md", "exec")
     tree = ast.parse(source, feature_version=(3, 11))
     issues = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.JoinedStr):
+        if not isinstance(node, ast.FormattedValue):
             continue
-        raw = ast.get_source_segment(source, node) or ""
-        quote_match = re.match(r"^[rRbBuUfF]+('''|\"\"\"|'|\")", raw)
-        outer_quote = quote_match.group(1) if quote_match else None
-        for part in node.values:
-            if not isinstance(part, ast.FormattedValue):
-                continue
-            expr = ast.get_source_segment(source, part.value) or ""
-            if "\\" in expr:
-                issues.append(f"line {part.lineno}: backslash in f-string expression: {expr}")
-            if "\n" in expr:
-                issues.append(f"line {part.lineno}: newline in f-string expression: {expr}")
-            if outer_quote and len(outer_quote) == 1 and outer_quote in expr:
-                issues.append(f"line {part.lineno}: reused {outer_quote} in f-string expression: {expr}")
-            if any(isinstance(sub, ast.JoinedStr) for sub in ast.walk(part.value)):
-                issues.append(f"line {part.lineno}: nested f-string in expression: {expr}")
+        expr = ast.get_source_segment(source, node.value) or ""
+        if "\\" in expr:
+            issues.append(f"line {node.lineno}: backslash in f-string expression: {expr}")
     assert not issues, "\n".join(issues)
+
+
+VALID_PYTHON_311_FSTRINGS = {
+    "multiline parenthesized expression in triple-quoted f-string": (
+        'x = f"""{(\n    1\n    + 2\n)}"""\n'
+    ),
+    "nested f-string with distinct quote delimiters": "x = f\"{f'inner {1}'}\"\n",
+    "mixed-quote implicitly concatenated f-strings": "x = f'a {1} ' f\"b {d['k']}\"\n",
+    "backslash in literal part of f-string": 'x = f"a\\nb {1}"\n',
+}
+
+
+@pytest.mark.parametrize(
+    "source",
+    VALID_PYTHON_311_FSTRINGS.values(),
+    ids=VALID_PYTHON_311_FSTRINGS.keys(),
+)
+def test_python_311_guard_accepts_valid_fstrings(source):
+    assert_python_311_compatible(source)
 
 
 def test_python_311_guard_rejects_fstring_backslash():

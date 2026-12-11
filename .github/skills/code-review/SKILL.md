@@ -458,8 +458,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   pipeline passes is dead), whether the pipeline's PR path exclusions skip PRs touching
   only the files the gate guards (such as `.github/**` or `**/*.md`), whether a CI
   filter such as `-E 'test(…)'` covers every test
-  the target declares, whether a test drives each gate to its failure, and whether a
-  recorded provenance field (toolchain, version, commit) is compared to its pin. A shell
+  the target declares,   whether a test drives each gate to its failure, whether any custom heuristic gate is
+  paired with valid edge-case controls so it cannot false-positive on inputs the real
+  runtime accepts, and whether a recorded provenance field (toolchain, version, commit)
+  is compared to its pin. A shell
   gate needs `set -e` and a subshell per `cd`: a failure inside `cd dir && cmd && cd ..`
   escapes `set -e` and runs the later checks in the wrong directory. Ask whether each
   verification reads what its consumer reads, or only reads back its own step's write
