@@ -2054,6 +2054,47 @@ mod tests {
         assert!(details.protocol_violations.is_empty());
     }
 
+    /// A request's transaction descriptor is the one in the ALL_HEADERS that
+    /// opens its message (MS-TDS 2.2.5.3), not one a later packet's data
+    /// happens to spell.
+    #[tokio::test]
+    async fn only_a_requests_first_packet_records_its_transaction_descriptor() {
+        let mut lookalike = 22u32.to_le_bytes().to_vec();
+        lookalike.extend_from_slice(&18u32.to_le_bytes());
+        lookalike.extend_from_slice(&2u16.to_le_bytes());
+        lookalike.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        lookalike.extend_from_slice(&1u32.to_le_bytes());
+        // The first packet of a batch in two is full (MS-TDS 2.2.3.1.3).
+        let text_units = (MAX_PACKET_SIZE - PACKET_HEADER_SIZE - 22) / 2;
+        let text = format!("SELECT 1{}", " ".repeat(text_units - 8));
+        let mut body = build_sql_batch_packet(&text)[PACKET_HEADER_SIZE..].to_vec();
+        body.extend_from_slice(&lookalike);
+        let (head, tail) = body.split_at(MAX_PACKET_SIZE - PACKET_HEADER_SIZE);
+        let packets = [tds_packet(0x01, 0x00, head), tds_packet(0x01, 0x01, tail)];
+
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        for (seq, packet) in (1..).zip(&packets) {
+            let hdr = SmpHeader::data(0, packet.len(), seq, 4);
+            write_frame(&mut client_io, hdr, packet).await;
+        }
+        message_on(&mut client_io, 0).await;
+        drop(client_io);
+
+        let (result, details) = server_task.await.unwrap();
+        result.unwrap();
+        let descriptors: Vec<_> = details
+            .tds_packets
+            .iter()
+            .map(|packet| (packet.length, packet.transaction_descriptor))
+            .collect();
+        assert_eq!(
+            descriptors,
+            [(MAX_PACKET_SIZE as u16, Some((0, 1))), (30, None)]
+        );
+        assert!(details.protocol_violations.is_empty());
+    }
+
     #[tokio::test]
     async fn fin_while_a_request_is_active_is_recorded() {
         let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
@@ -2972,82 +3013,103 @@ mod tests {
         assert!(outlived.is_empty(), "delay tasks outlived: {outlived:?}");
     }
 
-    /// The output knobs keep their contracts in combination. Splitting chunks
-    /// the stream, and without it each DATA frame carries one TDS packet.
+    /// The output knobs keep their contracts in combination, for a response
+    /// of one packet and for one of several. Splitting chunks the stream, and
+    /// without it each DATA frame carries one TDS packet.
     /// `empty_eom_after_response` ends the message with a payload-free packet,
-    /// and `empty_eom_delay` holds that packet back.
+    /// and `empty_eom_delay` holds that packet back. Either way the client
+    /// gets the whole response the plain path frames.
     #[tokio::test]
     async fn output_knobs_keep_their_contracts_in_combination() {
         let delay = Duration::from_millis(200);
-        for split in [None, Some(5)] {
-            for (empty_eom, held) in [(false, false), (true, false), (true, true)] {
-                let case = format!("split {split:?}, empty EOM {empty_eom}, held {held}");
-                let config = SmpMockConfig {
-                    split_smp_data_chunk_size: split,
-                    empty_eom_after_response: empty_eom,
-                    empty_eom_delay: held.then_some(delay),
-                    ..Default::default()
-                };
-                let (mut client_io, _server_task) = spawn_mock(config);
-                write_frame(&mut client_io, SmpHeader::syn(0, 64), &[]).await;
-                let batch = build_sql_batch_packet("SELECT 1");
-                let sent = tokio::time::Instant::now();
-                write_frame(
-                    &mut client_io,
-                    SmpHeader::data(0, batch.len(), 1, 64),
-                    &batch,
-                )
-                .await;
+        let many = QueryResponse::new(
+            vec![ColumnDefinition::new("n", SqlDataType::Int)],
+            (0..1000)
+                .map(|i| Row::new(vec![ColumnValue::Int(i)]))
+                .collect(),
+        );
+        for (query, response) in [
+            ("SELECT 1", QueryResponse::select_one()),
+            ("SELECT MANY", many),
+        ] {
+            let expected = message_payload(&build_query_results(&response, &[], &[], &[]));
+            for split in [None, Some(5)] {
+                for (empty_eom, held) in [(false, false), (true, false), (true, true)] {
+                    let case =
+                        format!("{query}, split {split:?}, empty EOM {empty_eom}, held {held}");
+                    let config = SmpMockConfig {
+                        split_smp_data_chunk_size: split,
+                        empty_eom_after_response: empty_eom,
+                        empty_eom_delay: held.then_some(delay),
+                        ..Default::default()
+                    };
+                    let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+                    registry.lock().await.register(query, response.clone());
+                    let (mut client_io, _server_task) = spawn_mock_with(config, registry);
+                    write_frame(&mut client_io, SmpHeader::syn(0, 64), &[]).await;
+                    let batch = build_sql_batch_packet(query);
+                    let sent = tokio::time::Instant::now();
+                    write_frame(
+                        &mut client_io,
+                        SmpHeader::data(0, batch.len(), 1, 64),
+                        &batch,
+                    )
+                    .await;
 
-                let mut wire = Vec::new();
-                let ends_message = |wire: &[u8]| {
-                    let mut rest = wire;
-                    while rest.len() >= PACKET_HEADER_SIZE {
-                        let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
-                        if rest.len() < length {
-                            return false;
+                    let mut wire = Vec::new();
+                    let ends_message = |wire: &[u8]| {
+                        let mut rest = wire;
+                        while rest.len() >= PACKET_HEADER_SIZE {
+                            let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+                            if rest.len() < length {
+                                return false;
+                            }
+                            if rest[1] & 0x01 != 0 {
+                                return true;
+                            }
+                            rest = &rest[length..];
                         }
-                        if rest[1] & 0x01 != 0 {
-                            return true;
+                        false
+                    };
+                    while !ends_message(&wire) {
+                        let (hdr, body) = read_frame_within(&mut client_io).await;
+                        if hdr.sid != 0 || hdr.flags != SmpFlags::Data {
+                            continue;
                         }
-                        rest = &rest[length..];
+                        match split {
+                            Some(size) => {
+                                assert!(body.len() <= size, "{case}: {} bytes", body.len())
+                            }
+                            None => assert_eq!(
+                                usize::from(u16::from_be_bytes([body[2], body[3]])),
+                                body.len(),
+                                "{case}: one TDS packet per frame"
+                            ),
+                        }
+                        wire.extend_from_slice(&body);
+                        let window = hdr.seqnum.wrapping_add(64);
+                        write_frame(&mut client_io, SmpHeader::ack(0, 1, window), &[]).await;
                     }
-                    false
-                };
-                while !ends_message(&wire) {
-                    let (hdr, body) = read_frame_within(&mut client_io).await;
-                    if hdr.sid != 0 || hdr.flags != SmpFlags::Data {
-                        continue;
-                    }
-                    match split {
-                        Some(size) => assert!(body.len() <= size, "{case}: {} bytes", body.len()),
-                        None => assert_eq!(
-                            usize::from(u16::from_be_bytes([body[2], body[3]])),
-                            body.len(),
-                            "{case}: one TDS packet per frame"
-                        ),
-                    }
-                    wire.extend_from_slice(&body);
+                    let waited = sent.elapsed();
+
+                    assert_eq!(message_payload(&wire), expected, "{case}");
+                    let last_packet_length = {
+                        let mut rest = &wire[..];
+                        loop {
+                            let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+                            if length == rest.len() {
+                                break length;
+                            }
+                            rest = &rest[length..];
+                        }
+                    };
+                    assert_eq!(
+                        last_packet_length == PACKET_HEADER_SIZE,
+                        empty_eom,
+                        "{case}: a payload-free EOM packet ends the message"
+                    );
+                    assert!(!held || waited >= delay, "{case}: EOM after {waited:?}");
                 }
-                let waited = sent.elapsed();
-
-                message_payload(&wire);
-                let last_packet_length = {
-                    let mut rest = &wire[..];
-                    loop {
-                        let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
-                        if length == rest.len() {
-                            break length;
-                        }
-                        rest = &rest[length..];
-                    }
-                };
-                assert_eq!(
-                    last_packet_length == PACKET_HEADER_SIZE,
-                    empty_eom,
-                    "{case}: a payload-free EOM packet ends the message"
-                );
-                assert!(!held || waited >= delay, "{case}: EOM after {waited:?}");
             }
         }
     }
@@ -3319,6 +3381,85 @@ mod tests {
                 "{case}: {:?}",
                 details.protocol_violations
             );
+        }
+    }
+
+    /// A transaction request queued behind its session's response is refused
+    /// as one sent then would be: with 3981 while another session's request
+    /// has output it cannot send, and answered as usual while that session is
+    /// open but idle (MS-TDS 3.3.5.9).
+    #[tokio::test]
+    async fn a_queued_commit_is_refused_only_while_another_session_has_a_pending_request() {
+        const FIRST: &str = "UPDATE T SET A = 1";
+        for other_pending in [true, false] {
+            let case = format!("other session pending: {other_pending}");
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            {
+                let mut registry = registry.lock().await;
+                let rows: Vec<Row> = (0..10_000)
+                    .map(|i| Row::new(vec![ColumnValue::Int(i)]))
+                    .collect();
+                registry.register(
+                    "SELECT BIG",
+                    QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
+                );
+                let delayed = QueryResponse::select_one().with_delay(Duration::from_millis(200));
+                registry.register(FIRST, delayed);
+                registry.set_update_count(FIRST, 1);
+            }
+            let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+            write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+            write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
+            if other_pending {
+                // SID 1's result outgrows the client's window of four frames and stalls.
+                let big = build_sql_batch_packet("SELECT BIG");
+                write_frame(&mut client_io, SmpHeader::data(1, big.len(), 1, 4), &big).await;
+            }
+            let first = build_sql_batch_packet(FIRST);
+            write_frame(
+                &mut client_io,
+                SmpHeader::data(0, first.len(), 1, 4),
+                &first,
+            )
+            .await;
+            let commit = tds_packet(
+                PacketType::TransactionManager as u8,
+                0x01,
+                &tm_body(TM_COMMIT_XACT, 0x55),
+            );
+            write_frame(
+                &mut client_io,
+                SmpHeader::data(0, commit.len(), 2, 4),
+                &commit,
+            )
+            .await;
+
+            message_on(&mut client_io, 0).await;
+            let answer = message_on(&mut client_io, 0).await;
+            let expected = if other_pending {
+                ["ERROR 3981", "DONE"]
+            } else {
+                ["ENVCHANGE 9", "DONE"]
+            };
+            assert_eq!(token_names(&message_payload(&answer)), expected, "{case}");
+
+            drop(client_io);
+            let (result, details) = server_task.await.unwrap();
+            result.unwrap();
+            assert!(
+                matches!(
+                    &details.protocol_violations[..],
+                    [only] if only.starts_with("TransactionManager") && only.contains("SID 0")
+                ),
+                "{case}: the COMMIT was not queued: {:?}",
+                details.protocol_violations
+            );
+            let beside_pending: &[u16] = if other_pending {
+                &[TM_COMMIT_XACT]
+            } else {
+                &[]
+            };
+            assert_eq!(details.tm_requests_beside_pending, beside_pending, "{case}");
         }
     }
 

@@ -2253,6 +2253,36 @@ mod tests {
         );
     }
 
+    /// The client's MARS option is read wherever a well-formed directory puts
+    /// it, and at the directory's edges a malformed PRELOGIN reads as no
+    /// request instead of out of bounds (MS-TDS 2.2.6.5).
+    #[test]
+    fn prelogin_mars_option_is_read_up_to_the_edges_of_the_body() {
+        // VERSION at 11 and MARS at 17, after two entries and the terminator.
+        let directory = [
+            0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x01, 0xFF,
+        ];
+        let version = [16, 0, 0, 0, 0, 0];
+        for (case, body, requested) in [
+            ("MARS on", [&directory[..], &version, &[1]].concat(), true),
+            ("MARS off", [&directory[..], &version, &[0]].concat(), false),
+            (
+                "an entry that ends the body",
+                vec![0x04, 0x00, 0x04, 0x00, 0x01],
+                true,
+            ),
+            (
+                "data offset at the end",
+                vec![0x04, 0x00, 0x05, 0x00, 0x01],
+                false,
+            ),
+            ("no terminator", vec![0x00, 0x00, 0x05, 0x00, 0x00], false),
+            ("an entry cut short", vec![0x04, 0x00], false),
+        ] {
+            assert_eq!(parse_prelogin_mars_requested(&body), requested, "{case}");
+        }
+    }
+
     #[test]
     fn test_select_one_result() {
         use crate::query_response::QueryResponse;
@@ -2465,6 +2495,53 @@ mod tests {
         }
     }
 
+    /// The debug gate fails a response with any packet above the granted
+    /// size, wherever in the response it is, and stops quietly at a packet it
+    /// cannot frame.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn every_packet_of_a_response_must_fit_the_granted_size() {
+        let packet = |length: usize| {
+            let mut packet = vec![0x04, 0x00];
+            packet.extend_from_slice(&(length as u16).to_be_bytes());
+            packet.extend_from_slice(&[0, 0, 1, 0]);
+            packet.resize(length, 0);
+            packet
+        };
+        let full = packet(MAX_PACKET_SIZE);
+        let oversized = packet(MAX_PACKET_SIZE + 1);
+        for (case, wire, fits) in [
+            ("a full packet", full.clone(), true),
+            ("an oversized packet", oversized.clone(), false),
+            (
+                "an oversized packet after a full one",
+                [&full[..], &oversized].concat(),
+                false,
+            ),
+            (
+                "an oversized packet after a payload-free one",
+                [&packet(PACKET_HEADER_SIZE)[..], &oversized].concat(),
+                false,
+            ),
+            (
+                "a packet cut short after a full one",
+                [&full[..], &packet(64)[..32]].concat(),
+                true,
+            ),
+        ] {
+            match std::panic::catch_unwind(|| debug_assert_packets_fit(&wire)) {
+                Ok(()) => assert!(fits, "{case}: no failure"),
+                Err(panic) => {
+                    let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+                    assert!(
+                        !fits && message.contains("above the 4096 bytes it granted"),
+                        "{case}: {message}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_routing_envchange_token() {
         let token = build_routing_envchange_token("sqlserver.database.windows.net", 1433);
@@ -2664,6 +2741,39 @@ mod tests {
             prepend_env_changes(unchanged.clone(), None, None),
             unchanged
         );
+    }
+
+    /// The Database `ENVCHANGE` goes ahead of a response of any size: one
+    /// spanning packets keeps all of its payload, and a payload-free one gets
+    /// the token. A response the walk cannot frame is returned unchanged.
+    #[test]
+    fn database_change_precedes_a_response_of_any_size() {
+        let database = [0xE3, 0x07, 0x00, 0x01, 0x02, b'd', 0, b'b', 0, 0x00];
+        let long: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+        let framed = |payload: &[u8]| frame_message(PacketType::TabularResult, payload.into());
+        for (case, payload) in [
+            ("two packets", &long[..]),
+            ("a payload-free packet", &[][..]),
+        ] {
+            assert_eq!(
+                test_oracle::message_payload(&prepend_database_change(framed(payload), "db")),
+                [&database[..], payload].concat(),
+                "{case}"
+            );
+        }
+        let mut cut_short = framed(&long);
+        cut_short.truncate(MAX_PACKET_SIZE + 100);
+        let short_header = BytesMut::from(&[0x04, 0x01, 0x00][..]);
+        for (case, packets) in [
+            ("a packet cut short", cut_short),
+            ("half a header", short_header),
+        ] {
+            assert_eq!(
+                prepend_database_change(packets.clone(), "db"),
+                packets,
+                "{case}"
+            );
+        }
     }
 
     #[test]

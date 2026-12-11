@@ -1156,6 +1156,20 @@ async fn raw_prelogin_activates_mars_only_when_requested() {
                 [0x53, 8, 0, 0, 0x3f, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0]
             );
             assert_eq!(payload, RESULT_A);
+            // The store publishes the session while the connection is open.
+            let id = *store.lock().await.all().keys().next().expect("logged in");
+            tokio::time::timeout(WAIT, async {
+                while store
+                    .lock()
+                    .await
+                    .smp_details(id)
+                    .is_none_or(|details| details.opened_sids != [0])
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("SID 0 published before the connection closed");
             client
                 .write_all(&frame(8, 0, 2, 4, &MALFORMED_BATCH))
                 .await
@@ -1200,10 +1214,29 @@ async fn raw_prelogin_activates_mars_only_when_requested() {
             .unwrap()
             .unwrap()
             .unwrap();
-        let store = store.lock().await;
-        let &id = store.all().keys().next().expect("authenticated connection");
+        let id = *store
+            .lock()
+            .await
+            .all()
+            .keys()
+            .next()
+            .expect("authenticated connection");
+        tokio::time::timeout(WAIT, async {
+            while !store.lock().await.is_transport_closed(id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the connection released its transport");
+        let mut store = store.lock().await;
         let details = store.smp_details(id).unwrap();
         assert_eq!(details.mars_negotiated, mars);
         assert_eq!(details.smp_syn_count, u64::from(mars));
+        assert!(store.login_details(id).is_some());
+        store.clear();
+        assert!(store.all().is_empty());
+        assert!(store.login_details(id).is_none());
+        assert!(store.smp_details(id).is_none());
+        assert!(!store.is_transport_closed(id));
     }
 }
