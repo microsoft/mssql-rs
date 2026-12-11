@@ -2254,8 +2254,10 @@ mod tests {
     }
 
     /// The client's MARS option is read wherever a well-formed directory puts
-    /// it, and at the directory's edges a malformed PRELOGIN reads as no
-    /// request instead of out of bounds (MS-TDS 2.2.6.5).
+    /// it (MS-TDS 2.2.6.5). The parser checks bounds, not the directory's
+    /// shape: an entry that ends the body is still read, even with its data
+    /// inside the directory, and one that would read past the end reads as no
+    /// request.
     #[test]
     fn prelogin_mars_option_is_read_up_to_the_edges_of_the_body() {
         // VERSION at 11 and MARS at 17, after two entries and the terminator.
@@ -2267,7 +2269,7 @@ mod tests {
             ("MARS on", [&directory[..], &version, &[1]].concat(), true),
             ("MARS off", [&directory[..], &version, &[0]].concat(), false),
             (
-                "an entry that ends the body",
+                "an entry ending the body, its data inside it",
                 vec![0x04, 0x00, 0x04, 0x00, 0x01],
                 true,
             ),
