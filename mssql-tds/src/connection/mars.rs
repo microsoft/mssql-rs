@@ -839,6 +839,12 @@ pub(crate) struct AdmittedMarsOp {
 }
 
 /// Shared physical MARS connection backing [`TdsClient`] and all its [`TdsRequest`] handles.
+///
+/// Lock order (outermost to innermost; never drop evicted cached sessions or
+/// clients while holding any lock):
+/// `reconnect_mutex` / `resync_mutex` (async) → `lifecycle` → `txn_state` /
+/// `shared_recovery` / `shared_prepared` → `shared_env` / `session_cache` /
+/// `multiplexer`.
 pub(crate) struct MarsConnection {
     multiplexer: Mutex<Arc<SmpMultiplexer>>,
     template: Mutex<SmpTransportTemplate>,
@@ -973,33 +979,40 @@ impl MarsConnection {
     /// that lock, only after the session retired the connection, so a failure
     /// published before the retirement still sees the admission or the retirement.
     pub(crate) fn on_physical_transport_failure(&self, retired: &dyn Fn() -> bool) {
-        let has_active_txn = self
-            .txn_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .descriptor
-            != 0;
-        let recovery_eligible = self
-            .login_context
-            .as_deref()
-            .is_some_and(|c| c.connect_retry_count > 0)
-            && {
-                let rec = self
-                    .shared_recovery
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                rec.session_recovery_negotiated && rec.session_state_table.is_session_recoverable()
-            };
-
-        {
+        let cached = {
             let mut lc = self.lifecycle.lock();
             match *lc {
                 ConnectionLifecycleState::Live {
                     active_requests: 0,
                     reset: ResetPhase::Idle | ResetPhase::Armed(_),
                     generation,
-                } if !has_active_txn && recovery_eligible && !retired() => {
-                    *lc = ConnectionLifecycleState::BrokenIdle { generation };
+                } => {
+                    // Evaluated under `lifecycle` (order: `lifecycle` -> `txn_state`
+                    // -> `shared_recovery`) so a buffered BEGIN completion or
+                    // SESSIONSTATE recovery-disable cannot slip in before `BrokenIdle`.
+                    let has_active_txn = self
+                        .txn_state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .descriptor
+                        != 0;
+                    let recovery_eligible = self
+                        .login_context
+                        .as_deref()
+                        .is_some_and(|c| c.connect_retry_count > 0)
+                        && {
+                            let rec = self
+                                .shared_recovery
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            rec.session_recovery_negotiated
+                                && rec.session_state_table.is_session_recoverable()
+                        };
+                    if !has_active_txn && recovery_eligible && !retired() {
+                        *lc = ConnectionLifecycleState::BrokenIdle { generation };
+                    } else {
+                        *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                    }
                 }
                 ConnectionLifecycleState::Live { .. }
                 | ConnectionLifecycleState::BrokenIdle { .. } => {
@@ -1008,12 +1021,11 @@ impl MarsConnection {
                 ConnectionLifecycleState::Recovering { .. }
                 | ConnectionLifecycleState::BrokenUnrecoverable => {}
             }
-        }
-        let cached = self
-            .session_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+            self.session_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear()
+        };
         drop(cached);
         self.reset_notify.notify_waiters();
         self.idle_notify.notify_waiters();
@@ -1022,15 +1034,14 @@ impl MarsConnection {
     /// Permanently transitions this physical MARS connection to `BrokenUnrecoverable`
     /// and aborts the underlying `SmpMultiplexer`.
     pub(crate) fn mark_unrecoverable(&self) {
-        {
+        let cached = {
             let mut lc = self.lifecycle.lock();
             *lc = ConnectionLifecycleState::BrokenUnrecoverable;
-        }
-        let cached = self
-            .session_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+            self.session_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear()
+        };
         let mux = Arc::clone(
             &self
                 .multiplexer
@@ -1448,35 +1459,37 @@ impl MarsConnection {
     /// when the cache is full or it is dirty: a `FIN` closes it, unless its
     /// request may still run, which retires the connection instead.
     pub(crate) fn checkin_session(&self, transport: NetworkTransport) {
-        if matches!(
-            *self.lifecycle.lock(),
-            ConnectionLifecycleState::Live { .. }
-        ) {
-            transport.release_smp_recv_arena();
-            let rejected = self
-                .session_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(transport);
-            drop(rejected);
-        }
+        let rejected = {
+            let lc = self.lifecycle.lock();
+            if matches!(*lc, ConnectionLifecycleState::Live { .. }) {
+                transport.release_smp_recv_arena();
+                self.session_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(transport)
+            } else {
+                Some(CachedMarsSession::Transport(transport))
+            }
+        };
+        drop(rejected);
     }
 
     /// Returns a clean child [`TdsClient`] to the 10-session cache, keeping its
     /// allocations intact for the next checkout.
     fn checkin_client(&self, mut client: Box<TdsClient>) {
         client.prepare_for_mars_cache();
-        if matches!(
-            *self.lifecycle.lock(),
-            ConnectionLifecycleState::Live { .. }
-        ) {
-            let rejected = self
-                .session_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push_clean_client(client);
-            drop(rejected);
-        }
+        let rejected = {
+            let lc = self.lifecycle.lock();
+            if matches!(*lc, ConnectionLifecycleState::Live { .. }) {
+                self.session_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_clean_client(client)
+            } else {
+                Some(CachedMarsSession::Client(client))
+            }
+        };
+        drop(rejected);
     }
 
     /// Builds or reuses an internal [`TdsClient`] backed by a checked-out SMP
@@ -2351,17 +2364,19 @@ impl MarsConnection {
     /// closed for good by then, so no later request on it can find the server
     /// session in the kill state (spec-ambiguities.md, MC-SMP 3.1.4.4).
     pub(crate) async fn close_graceful(&self) -> TdsResult<()> {
-        {
-            let mut rec = self
-                .shared_recovery
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            rec.session_recovery_negotiated = false;
-        }
-        {
+        let cached = {
             let mut lc = self.lifecycle.lock();
             *lc = ConnectionLifecycleState::BrokenUnrecoverable;
-        }
+            self.shared_recovery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .session_recovery_negotiated = false;
+            self.session_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear()
+        };
+        drop(cached);
         self.reset_notify.notify_waiters();
         self.idle_notify.notify_waiters();
 
@@ -2762,7 +2777,8 @@ impl MarsConnection {
         database: &str,
         key: &str,
     ) -> CachedDescribe {
-        if self.lifecycle.overlapped_now(request) {
+        let _lc = self.lifecycle.lock();
+        if self.lifecycle.overlapped(request) {
             return CachedDescribe::Bypass;
         }
         let mut prepared = self
@@ -2793,9 +2809,9 @@ impl MarsConnection {
     /// response is still unread (`docs/protocols/spec-ambiguities.md`,
     /// `MS-TDS 2.2.7.9` under MARS). Every environment event the client sees
     /// advances the epoch, and one that overlapped the describe's request also
-    /// clears this cache. Checking under the cache lock (taken before
-    /// `shared_env`) orders the check either before such an event, whose clear
-    /// then removes the entry, or after it.
+    /// clears this cache. Holding `lifecycle` across the overlap check and
+    /// `shared_prepared` -> `shared_env` check eliminates any TOCTOU window
+    /// with a sibling admission.
     pub(crate) fn cache_describe(
         &self,
         request: Option<RequestInterval>,
@@ -2803,7 +2819,8 @@ impl MarsConnection {
         key: String,
         describe: Arc<DescribeParameterEncryptionResult>,
     ) {
-        if self.lifecycle.overlapped_now(request) {
+        let _lc = self.lifecycle.lock();
+        if self.lifecycle.overlapped(request) {
             return;
         }
         let mut prepared = self
@@ -5121,6 +5138,138 @@ mod tests {
 
         mars.mark_unrecoverable();
         assert_eq!(published(&mars), (0, true));
+    }
+
+    /// Physical transport failure must evaluate transaction and session-recovery
+    /// eligibility atomically under the lifecycle lock: if a buffered `BEGIN`
+    /// applies its `ENVCHANGE` (or a `SESSIONSTATE` disables recovery) and
+    /// releases the last admission token after `on_physical_transport_failure`
+    /// begins, the connection must enter `BrokenUnrecoverable`, never
+    /// `BrokenIdle`.
+    #[tokio::test]
+    async fn physical_failure_evaluates_txn_and_recovery_eligibility_under_lifecycle_lock() {
+        let make_recoverable_mars = || {
+            let (client_stream, _server_stream) = duplex(1024);
+            let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+            let mut rec = RecoveryContext::new();
+            rec.session_recovery_negotiated = true;
+            rec.client_context = Some(Box::new(ClientContext {
+                connect_retry_count: 1,
+                ..Default::default()
+            }));
+            MarsConnection::new(
+                mux,
+                test_template(),
+                &create_test_negotiated_settings_internal(),
+                rec,
+            )
+        };
+
+        // 1. Concurrent BEGIN completion + last admission release racing failure.
+        {
+            let mars = make_recoverable_mars();
+            let op = mars.admit_request(None, true, None, None).await.unwrap();
+            let lc = mars.lifecycle.lock();
+            let entered = Arc::new(AtomicBool::new(false));
+            let entered_t = Arc::clone(&entered);
+            let mars_t = Arc::clone(&mars);
+            let fail_thread = std::thread::spawn(move || {
+                entered_t.store(true, Ordering::Release);
+                mars_t.on_physical_transport_failure(&|| false);
+            });
+            while !entered.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            // Give the pre-fix code time to sample stale `txn_state == 0` and
+            // block on `lifecycle.lock()`.
+            std::thread::sleep(Duration::from_millis(50));
+
+            // Simulate buffered BEGIN applying ENVCHANGE + releasing last admission
+            // while holding `lifecycle` (same `lifecycle -> txn_state` order).
+            mars.apply_transaction_envchange(
+                EnvChangeTokenSubType::BeginTransaction,
+                0,
+                0xABCD,
+                true,
+            )
+            .unwrap();
+            let mut lc = lc;
+            if let ConnectionLifecycleState::Live {
+                active_requests, ..
+            } = &mut *lc
+            {
+                *active_requests = 0;
+            }
+            drop(lc);
+            fail_thread.join().unwrap();
+            std::mem::forget(op);
+
+            assert!(
+                matches!(
+                    *mars.lifecycle.lock(),
+                    ConnectionLifecycleState::BrokenUnrecoverable
+                ),
+                "concurrent BEGIN completion must prevent BrokenIdle recovery, got {:?}",
+                *mars.lifecycle.lock()
+            );
+            assert!(mars.is_dead());
+        }
+
+        // 2. Concurrent SESSIONSTATE recovery-disable + last admission release.
+        {
+            let mars = make_recoverable_mars();
+            let op = mars.admit_request(None, true, None, None).await.unwrap();
+            let lc = mars.lifecycle.lock();
+            let entered = Arc::new(AtomicBool::new(false));
+            let entered_t = Arc::clone(&entered);
+            let mars_t = Arc::clone(&mars);
+            let fail_thread = std::thread::spawn(move || {
+                entered_t.store(true, Ordering::Release);
+                mars_t.on_physical_transport_failure(&|| false);
+            });
+            while !entered.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+
+            mars.shared_recovery
+                .lock()
+                .unwrap()
+                .session_state_table
+                .master_recovery_disabled = true;
+            let mut lc = lc;
+            if let ConnectionLifecycleState::Live {
+                active_requests, ..
+            } = &mut *lc
+            {
+                *active_requests = 0;
+            }
+            drop(lc);
+            fail_thread.join().unwrap();
+            std::mem::forget(op);
+
+            assert!(
+                matches!(
+                    *mars.lifecycle.lock(),
+                    ConnectionLifecycleState::BrokenUnrecoverable
+                ),
+                "concurrent recovery disable must prevent BrokenIdle, got {:?}",
+                *mars.lifecycle.lock()
+            );
+            assert!(mars.is_dead());
+        }
+
+        // 3. Positive control: genuinely idle connection with no active
+        // transaction and recoverable session state still enters BrokenIdle.
+        {
+            let mars = make_recoverable_mars();
+            mars.on_physical_transport_failure(&|| false);
+            assert!(matches!(
+                *mars.lifecycle.lock(),
+                ConnectionLifecycleState::BrokenIdle { generation: 1 }
+            ));
+            assert!(!mars.is_dead());
+        }
     }
 
     /// A live MARS connection eligible for idle recovery, and the peer end of its

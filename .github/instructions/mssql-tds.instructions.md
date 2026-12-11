@@ -76,11 +76,18 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   charged by every consumer and never reset per call. Test with a delay injected at each wait
   before the response, waits inside helpers included: the total stays within the budget plus a
   small margin and fails with the timeout error, while rows that fit the budget still succeed.
-- Adopt the generation a request was admitted under. A path admitted with recovery allowed can
+- Adopt the generation a request was admitted under, and evaluate every lifecycle-transition
+  precondition atomically under the lifecycle lock in one documented lock order. A path admitted
+  with recovery allowed can
   return on a new connection generation, recovered by this call or by a sibling between the
   validity check and the admission; never reuse a handle, session, physical connection ID,
   negotiated feature setting, or connection trace captured before it. Install hooks and callbacks
-  before starting the work that can fire them. Test recovery triggered by the call, recovery by a
+  before starting the work that can fire them. Never sample transaction, session-recovery, or
+  overlap state outside the lifecycle lock and then act on it after taking the lifecycle lock
+  (nor push into a session cache after releasing the lifecycle lock); test concurrent state
+  updates (such as a buffered `BEGIN` completing or `SESSIONSTATE` disabling recovery) racing a
+  lifecycle transition while holding the lifecycle lock. Test recovery triggered by the call,
+  recovery by a
   sibling between check and admit (checking idle primary getters, traces, and connection-affinity
   rejection without sending), and a failure before the hook would exist.
 - Keep batch-local environment getters isolated from concurrent siblings under MARS, and refresh
