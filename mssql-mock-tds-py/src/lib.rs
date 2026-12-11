@@ -77,6 +77,10 @@ pub struct PyConnectionInfo {
     pub mars_negotiated: bool,
     #[pyo3(get)]
     pub opened_sids: Vec<u16>,
+    /// Each rule the client broke under MARS, as the SMP engine records it; a
+    /// test that expects success checks that it is empty.
+    #[pyo3(get)]
+    pub protocol_violations: Vec<String>,
     /// Whether Login7 carried session-recovery state.
     #[pyo3(get)]
     pub recovery_login: bool,
@@ -321,6 +325,8 @@ impl PyMockTdsServer {
                         request_count: info.transaction_descriptor_headers.len(),
                         mars_negotiated: smp.is_some_and(|s| s.mars_negotiated),
                         opened_sids: smp.map_or_else(Vec::new, |s| s.opened_sids.clone()),
+                        protocol_violations: smp
+                            .map_or_else(Vec::new, |s| s.protocol_violations.clone()),
                         recovery_login: store
                             .login_details(*id)
                             .is_some_and(|details| details.recovery_login),
