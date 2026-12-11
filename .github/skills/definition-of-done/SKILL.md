@@ -137,10 +137,11 @@ There is no "silently partial" bucket:
 - Every gate's failure path is executed by a test, and every recorded provenance field is
   compared to its pin.
 - Every command, target, link anchor, and specific ledger or reference entry a changed doc or
-  script names resolves at that commit; docs point to manifest sources of truth instead of copying
-  untested version literals, skills referencing host-specific sub-agents or tools name a fallback,
-  feature-specific crate instructions land with (not ahead of) the feature they describe, and every
-  count or measurement names its revision.
+  script names resolves at that commit; embedded doc scripts match their advertised runtime floor,
+  docs point to manifest sources of truth instead of copying untested version literals, skills
+  referencing host-specific sub-agents or tools name a fallback, feature-specific crate
+  instructions land with (not ahead of) the feature they describe, and every count or measurement
+  names its revision.
 - Every transport and encryption mode the feature runs over has a test leg, or a named gap.
 - All relevant format, clippy (`-D warnings`), and test gates pass, each with its exit code from a
   full log on the final head.

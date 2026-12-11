@@ -1,14 +1,16 @@
 name: GitHub Customization Frontmatter Tests
 
 # ADO PR validation skips .github/** and **/*.md changes, so protect Copilot
-# customization files with a lightweight GitHub Actions check.
+# customization files and protocol doc scripts with a lightweight GitHub Actions check.
 on:
   pull_request:
     paths:
       - '.github/*.md'
       - '.github/**/*.md'
       - '.github/workflows/github-frontmatter.yml'
+      - 'docs/protocols/README.md'
       - 'scripts/test_github_frontmatter.py'
+      - 'scripts/test_protocol_docs.py'
 
 permissions: {}
 
@@ -19,6 +21,10 @@ concurrency:
 jobs:
   frontmatter-tests:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12']
     permissions:
       contents: read
     timeout-minutes: 10
@@ -28,8 +34,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
-      - name: Run customization frontmatter tests
+          python-version: ${{ matrix.python-version }}
+      - name: Run customization frontmatter and protocol doc tests
         run: |
           python -m pip install --quiet pytest pyyaml
           python -m pytest scripts/test_github_frontmatter.py -q
+          python -m pytest scripts/test_protocol_docs.py -q

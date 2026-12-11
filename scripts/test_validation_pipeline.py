@@ -1147,6 +1147,7 @@ printf "concurrent:%s\\n" "${{ODBC_E2E_CONCURRENT:-}}"
         "scripts/test_validation_pipeline.py",
         "scripts/test_perf_lab_runner.py",
         "scripts/test_github_frontmatter.py",
+        "scripts/test_protocol_docs.py",
     ],
 )
 def test_pipeline_tests_run_in_shared_validation(selector):

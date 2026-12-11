@@ -349,6 +349,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   version literals into docs or instructions; if a literal copy is kept, pin it against
   its manifest in a test. When a skill invokes a sub-agent or host-specific tool not
   defined in `.github/agents/`, check that it names a fallback for hosts that lack it.
+  When a doc embeds a script or command targeting a broad runtime (such as Python 3),
+  check that it avoids newer-minor-only syntax (for example PEP 701 backslashes in
+  f-string expressions before Python 3.12) and that a test compiles or runs it on the
+  minimum supported version.
   Run each command,
   or its `list` or `--help` form when it needs a server; a check that only resolves
   names passes one missing its subcommand. A count or measurement names the revision it

@@ -145,7 +145,8 @@ with tempfile.TemporaryDirectory() as tmp:
         md, entries = convert_docx(docx_path, code, docx_url)
         (out / f"{code}.md").write_text(md, encoding="utf-8")
         for doc, sec, title, line_no in entries:
-            all_index.append(f"| {doc} | {sec} | {title.replace('|', r'\|')} | {line_no} |")
+            escaped_title = title.replace("|", r"\|")
+            all_index.append(f"| {doc} | {sec} | {escaped_title} | {line_no} |")
 (out / "section-index.md").write_text("\n".join(all_index) + "\n", encoding="utf-8")
 print("Wrote", ", ".join(sorted(p.name for p in out.glob("*.md"))))
 PY
