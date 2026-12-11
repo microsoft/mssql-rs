@@ -115,6 +115,17 @@ fn reuses_prepared_requires_a_live_handle_on_a_live_connection() {
     client.recovery_context.session_recovery_negotiated = true;
     assert!(!client.reuses_prepared(&PreparedStatement::materialized_for_test("SELECT 1", sid(5))));
 }
+
+#[test]
+fn reuses_prepared_does_not_poll_a_busy_connection() {
+    let mut client = create_test_client();
+    client.prepared_handles.insert(sid(5), 5);
+    let statement = PreparedStatement::materialized_for_test("SELECT 1", sid(5));
+    assert!(client.reuses_prepared(&statement));
+    // An open batch would be corrupted by the liveness poll's read.
+    client.execution_context.set_has_open_batch(true);
+    assert!(!client.reuses_prepared(&statement));
+}
 #[tokio::test]
 async fn unprepare_releases_live_handle() {
     // A handle the client still holds is released via sp_unprepare. Asserting

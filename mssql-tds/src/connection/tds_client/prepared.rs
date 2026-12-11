@@ -11,10 +11,15 @@ impl TdsClient {
     /// clears the handles, so either makes the next execute re-declare through
     /// `sp_prepexec`. A socket that dies after this call is still recovered,
     /// and the statement then re-declares.
+    ///
+    /// `false` while a command is busy, which `execute_prepared` refuses
+    /// anyway: the liveness poll may consume a byte, so it runs only on an idle
+    /// connection, as in the pre-send check.
     pub fn reuses_prepared(&self, statement: &PreparedStatement) -> bool {
-        statement
-            .id
-            .is_some_and(|id| self.prepared_handles.contains_key(&id))
+        !self.command_is_busy()
+            && statement
+                .id
+                .is_some_and(|id| self.prepared_handles.contains_key(&id))
             && !self.recovers_before_send()
     }
 
