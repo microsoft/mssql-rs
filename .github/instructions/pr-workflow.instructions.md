@@ -8,6 +8,12 @@ applyTo: "**"
 
 Follow this workflow for pull requests in `microsoft/mssql-rs`.
 
+## PR scope
+
+- Keep each PR focused on one logical, independently reviewable change.
+- Include the tests and documentation needed for that change; put unrelated fixes, refactoring, and formatting in separate PRs.
+- Multiple related issues may be addressed together when they form one cohesive change.
+
 ## Draft-first PRs
 
 - Create pull requests in draft mode first.
