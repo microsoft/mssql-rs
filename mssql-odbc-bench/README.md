@@ -299,6 +299,9 @@ These are microsecond-scale on a shared lab VM, and the regression gate covers
 every benchmark. Measure their run-to-run noise on `main` before relying on them
 to gate.
 
+For a CPU profile of where mssql-odbc spends per-call time compared with msodbcsql, see
+[Small-call latency: where mssql-odbc's CPU goes](../mssql-odbc/docs/perf-small-call-cpu-profile.md).
+
 ### `params`, `lobwrite`, `cursorfetch` — `mssql-python` performance workloads
 
 Each benchmark replays one workload of the `mssql-python` performance suite
