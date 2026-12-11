@@ -233,13 +233,24 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
         Err(rc) => return rc,
     };
     // Recorded once the wire is claimed: a busy connection rejects the execute unsent.
-    let record_dimensions = |client| {
+    // msodbcsql records the dimensions only while declaring (`sqlccmd.cpp:7755`),
+    // and a reused plan runs through `sp_execute` with no declaration, so the
+    // IPD keeps its dimensions then. Asked of the claimed client, because a
+    // reconnect or reset clears its handles and the execute re-declares
+    // (parity registry entry 53).
+    let record_dimensions = |client: crate::handles::wire::WireLease,
+                             statement: &PreparedStatement| {
+        let dimensions: &[(usize, u16)] = if client.reuses_prepared(statement) {
+            &[]
+        } else {
+            &sent_dimensions
+        };
         super::exec_common::record_sent_vector_dimensions(
             dbc,
             stmt,
             statement_handle,
             client,
-            &sent_dimensions,
+            dimensions,
         )
     };
 
@@ -255,7 +266,7 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             query_timeout,
         }) => {
             let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute")
-                .and_then(record_dimensions)
+                .and_then(|client| record_dimensions(client, &prepared.stmt))
             {
                 Ok(client) => client,
                 Err(rc) => {
@@ -372,7 +383,7 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             query_timeout,
         }) => {
             let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute")
-                .and_then(record_dimensions)
+                .and_then(|client| record_dimensions(client, &prepared.stmt))
             {
                 Ok(client) => client,
                 Err(rc) => {
@@ -518,8 +529,14 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             query_timeout,
         }) => {
             if active_rows.is_empty() {
-                // Nothing is sent, but msodbcsql still declares the parameters.
-                if super::exec_common::write_vector_dimensions(stmt, &sent_dimensions).is_err() {
+                // Nothing is sent, but msodbcsql still declares the parameters
+                // of a plan it has not prepared yet.
+                let dimensions: &[(usize, u16)] = if prepared.stmt.id().is_some() {
+                    &[]
+                } else {
+                    &sent_dimensions
+                };
+                if super::exec_common::write_vector_dimensions(stmt, dimensions).is_err() {
                     if let Ok(mut stmt_state) = stmt.inner.lock() {
                         stmt_state.prepared = Some(prepared);
                         stmt_state.pending_unprepare = orphaned;
@@ -549,7 +566,7 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             }
 
             let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute")
-                .and_then(record_dimensions)
+                .and_then(|client| record_dimensions(client, &prepared.stmt))
             {
                 Ok(client) => client,
                 Err(rc) => {
@@ -1312,17 +1329,6 @@ fn stage_execution_claimed(
     };
     // Only parameters the statement's markers declare reach the request.
     sent_dimensions.retain(|&(index, _)| index < marker_count);
-    // A materialized plan is re-executed through `sp_execute`, which sends no
-    // declaration. msodbcsql records the dimensions only while declaring
-    // (`sqlccmd.cpp:7755`), so the IPD keeps the ones the plan was prepared
-    // with (parity registry entry 53).
-    if stmt_state
-        .prepared
-        .as_ref()
-        .is_some_and(|plan| plan.stmt.id().is_some())
-    {
-        sent_dimensions.clear();
-    }
 
     let paramset_size = header.array_size;
     if paramset_size > 1 {
@@ -1720,17 +1726,25 @@ mod tests {
         );
     }
 
-    /// `sp_execute` sends no declaration, so a re-executed plan leaves the IPD's
-    /// vector dimension alone, as msodbcsql does (parity registry entry 53).
+    /// `sp_execute` sends no declaration, so a re-execute through it leaves the
+    /// IPD's vector dimension alone, as msodbcsql does. A plan whose handle the
+    /// client no longer holds - after a reconnect or connection reset - is
+    /// re-declared, so its dimension is recorded (parity registry entry 53).
     #[test]
-    fn a_materialized_plan_records_no_vector_dimension() {
-        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout};
+    fn only_a_reused_plan_handle_keeps_the_ipd_vector_dimension() {
+        use crate::api::odbc_types::{
+            SQL_C_SS_VECTOR, SQL_CA_SS_VECTOR_DIMENSION, SQL_SS_VECTOR, SqlSmallInt,
+            SqlSsVectorLayout,
+        };
         use crate::conversion::vector::buffer_size;
-        for materialized in [false, true] {
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+        // (plan materialized, client holds its handle, expected IPD dimension)
+        for (materialized, held, expected) in [(false, false, 4), (true, true, 9), (true, false, 4)]
+        {
             let h = TestHandles::with_env_dbc_stmt();
             h.mark_dbc_connected();
-            unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }
-                .publish_vector_version(2);
+            let dbc = unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) };
+            dbc.publish_vector_version(2);
             let mut values = [1.0f32; 4];
             let mut header = SqlSsVectorLayout {
                 dimensions: 4,
@@ -1755,8 +1769,15 @@ mod tests {
                 },
                 SQL_SUCCESS
             );
+            let mut client = tds_client_from_tokens(Vec::new());
+            let held_id = client.register_prepared_handle_for_test(7);
             if materialized {
-                materialize_test_plan(h.stmt, StatementId::from_raw_for_test(42));
+                let id = if held {
+                    held_id
+                } else {
+                    StatementId::from_raw_for_test(4242)
+                };
+                materialize_test_plan(h.stmt, id);
             } else {
                 let sql: Vec<u16> = "SELECT ?".encode_utf16().collect();
                 assert_eq!(
@@ -1766,18 +1787,29 @@ mod tests {
                     SQL_SUCCESS
                 );
             }
-            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-            let Ok((_, _, sent)) = stage_execution_with_dimensions(stmt) else {
-                panic!(
-                    "staging failed: {:?}",
-                    stmt.inner.lock().unwrap().diag_records
-                );
-            };
-            let expected: &[(usize, u16)] = if materialized { &[] } else { &[(0, 4)] };
-            assert_eq!(sent, expected, "materialized={materialized}");
+            dbc.inner.lock().unwrap().wire.put_client_for_test(client);
+            assert_eq!(
+                unsafe {
+                    crate::api::SQLSetDescFieldW(
+                        h.ipd(),
+                        1,
+                        SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                        9usize as SqlPointer,
+                        0,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            // The empty mock fails the reply; recording happens before that.
+            unsafe { crate::api::SQLExecute(h.stmt) };
+            let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+            assert_eq!(
+                ipd.inner.lock().unwrap().records[0].vector_dimension,
+                expected,
+                "materialized={materialized} held={held}"
+            );
         }
     }
-
     /// msodbcsql keeps a prepared vector declaration when only `ColumnSize` or
     /// `DecimalDigits` changes; this driver re-prepares, as for every other
     /// type (parity registry entry 53).

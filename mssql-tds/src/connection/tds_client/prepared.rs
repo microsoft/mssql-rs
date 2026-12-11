@@ -4,6 +4,34 @@
 use super::*;
 
 impl TdsClient {
+    /// Whether [`execute_prepared`](Self::execute_prepared) would run
+    /// `statement` through `sp_execute`, sending no parameter declaration: the
+    /// client still holds its live handle, and the pre-send connection check
+    /// will not recover the session first. A reconnect or connection reset
+    /// clears the handles, so either makes the next execute re-declare through
+    /// `sp_prepexec`. A socket that dies after this call is still recovered,
+    /// and the statement then re-declares.
+    pub fn reuses_prepared(&self, statement: &PreparedStatement) -> bool {
+        statement
+            .id
+            .is_some_and(|id| self.prepared_handles.contains_key(&id))
+            && !self.recovers_before_send()
+    }
+
+    /// The recovery condition of the pre-send connection check
+    /// (`check_connection`): session recovery negotiated, a retry allowed, and
+    /// the connection dead by verdict or by its non-blocking poll.
+    fn recovers_before_send(&self) -> bool {
+        let connect_retry_count = self
+            .recovery_context
+            .client_context
+            .as_ref()
+            .map_or(0, |context| context.connect_retry_count);
+        self.recovery_context.session_recovery_negotiated
+            && connect_retry_count > 0
+            && (self.transport.connection_known_dead() || self.transport.is_connection_dead())
+    }
+
     /// Executes `statement`, transparently recovering the connection and
     /// re-preparing the server handle when it no longer belongs to the live
     /// session.

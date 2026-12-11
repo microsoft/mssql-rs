@@ -100,6 +100,21 @@ async fn unprepare_skips_absent_handle_without_rpc() {
     client.unprepare(sid(5), ()).await.unwrap();
 }
 
+#[test]
+fn reuses_prepared_requires_a_live_handle_on_a_live_connection() {
+    let mut client = create_test_client();
+    client.prepared_handles.insert(sid(5), 5);
+    assert!(!client.reuses_prepared(&PreparedStatement::new("SELECT 1")));
+    assert!(client.reuses_prepared(&PreparedStatement::materialized_for_test("SELECT 1", sid(5))));
+    // A reconnect or reset cleared this one, so the execute re-declares.
+    assert!(!client.reuses_prepared(&PreparedStatement::materialized_for_test("SELECT 1", sid(6))));
+    // A dead connection without session recovery is not recovered, so the
+    // handle is still used; with recovery it is cleared before sending.
+    client.mark_connection_dead();
+    assert!(client.reuses_prepared(&PreparedStatement::materialized_for_test("SELECT 1", sid(5))));
+    client.recovery_context.session_recovery_negotiated = true;
+    assert!(!client.reuses_prepared(&PreparedStatement::materialized_for_test("SELECT 1", sid(5))));
+}
 #[tokio::test]
 async fn unprepare_releases_live_handle() {
     // A handle the client still holds is released via sp_unprepare. Asserting

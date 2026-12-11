@@ -15,6 +15,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   data-at-execution, fetch, metadata, `SQL_CA_SS_VECTOR_DIMENSION`, and
   SQLSTATEs `22027`–`22031` (AB#50911).
 
+- `mssql-tds`: `TdsClient::reuses_prepared` reports whether `execute_prepared`
+  would reuse a statement's live handle through `sp_execute` rather than
+  re-declare it after a reconnect or connection reset (AB#50911).
+
 - `mssql-sqlcmd`: sqlcmd diagnose recognizes the certificate failures macOS's
   TLS stack reports (Security.framework's messages for an invalid or untrusted
   certificate chain, an expired or not yet valid certificate, and a host name

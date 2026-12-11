@@ -1805,14 +1805,14 @@ msodbcsql build is measured.
     fails with `22027`. This driver applies that check on every execution, so
     the re-execute fails with `22027` too.
 
-    One case is not aligned yet. After a transparent session recovery between
-    two executes, `execute_prepared` re-declares through `sp_prepexec`
-    (`mssql-tds/src/connection/tds_client/prepared.rs:53-61`), so msodbcsql
-    would record the new dimension. This driver decides before the
-    recovery that no declaration is sent, so its IPD keeps the earlier
-    dimension. The value sent is correct, and mssql-python does not read
-    this field. This sentence is a source reading; measuring it needs a
-    session killed between two executes of a prepared vector statement.
+    Whether a request declares is asked of the connection when the execute
+    claims it (`TdsClient::reuses_prepared`): a reconnect or connection reset
+    clears the plan's handle, so that execute re-declares through
+    `sp_prepexec` and records the struct's dimension, as msodbcsql's
+    re-preparation would (a source reading: the recovery path is not
+    measured). Only a socket that dies between that check and the
+    send re-declares without the record; the value sent is correct either
+    way.
 
     **Evidence level: measured.** Same environment as entry 48,
     `SQLPrepare("SELECT ?")` and a first execution with a three-element
@@ -1823,8 +1823,10 @@ msodbcsql build is measured.
     and `SQL_CA_SS_VECTOR_DIMENSION` set to 9 between executions. Pinned by
     `a_vector_value_checks_buffer_length_before_its_shape`
     (`mssql-odbc/src/conversion/param_convert.rs`) and
-    `a_materialized_plan_records_no_vector_dimension` and
+    `only_a_reused_plan_handle_keeps_the_ipd_vector_dimension` and
     `a_vector_column_size_or_scale_rebind_invalidates_a_materialized_plan`
-    (`mssql-odbc/src/api/execute.rs`). Decided by the change author for
+    (`mssql-odbc/src/api/execute.rs`), and
+    `reuses_prepared_requires_a_live_handle_on_a_live_connection`
+    (`mssql-tds/src/connection/tds_client/tests/prepared_execution.rs`). Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
