@@ -1,0 +1,197 @@
+---
+name: audit-test-honesty
+description: Catch cheating or vacuous tests — self-referential oracles, unanchored round-trips,
+  vacuous asserts, swallowed failures, vacuously-satisfied loops, diverted paths, aggregate-keyed
+  oracles, setup inside timing windows, self-counted reuse, and single-point coverage — and
+  falsify load-bearing guards via targeted mutations. Use when writing or reviewing tests across
+  mssql-rs crates, during periodic test sweeps, or after a weak test lets a bug slip through.
+---
+
+# Audit Test Honesty
+
+A green test you cannot trust is worse than no test: it advertises coverage that does not exist.
+This skill catches vacuous and tautological tests **before** PR review, complementing the
+post-hoc checks in [`code-review`](../code-review/SKILL.md).
+
+In a TDS/SMP driver, the most common trap is an unanchored round-trip (`decode(encode(x)) == x`)
+where both halves share the same wrong byte layout. Always anchor against an independent oracle:
+literal spec bytes from `[MS-TDS]` / `[MC-SMP]` (`docs/protocols/.local/` or
+[`docs/protocols/README.md`](../../../docs/protocols/README.md)), `mssql-mock-tds` wire capture,
+live SQL Server, or a verified reference driver (`msodbcsql` / `Microsoft.Data.SqlClient`).
+
+## When to use
+
+- Before finishing tests for any value-producing code (wire serializers/parsers, type conversions,
+  token readers, FFI marshalling, ODBC diagnostics).
+- When reviewing a diff that adds or changes tests.
+- As a targeted sweep after [`harvest-lesson`](../harvest-lesson/SKILL.md) finds a test gap.
+
+## When NOT to use
+
+Do not flag legitimate patterns: explicit negative-case rejection checks (`is_err()` paired with
+error-variant/SQLSTATE assertions), clearly commented smoke tests, or intentional opt-in
+integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in `mssql-tds/tests/`).
+
+## The fourteen cheating-smell patterns
+
+1. **Tautological / self-referential oracle.** Expected values are produced by calling the same
+   function (or a copy of its logic) under test. *Fix:* assert against hand-computed literals, spec
+   bytes, or an independent external oracle.
+2. **Round-trip with no fixed-bytes anchor.** `decode(encode(x)) == x` lets symmetric bugs cancel.
+   *Fix:* pair with a fixed-bytes test pinning exact wire bytes
+   ([`protocol-to-tests`](../protocol-to-tests/SKILL.md)).
+3. **Vacuous value oracle.** Only checking `is_ok()` / `is_some()` / `!is_empty()` /
+   `matches!(_, Variant(_))` without inspecting the decoded value, SQLSTATE, or bytes. *Fix:*
+   assert the exact value/error. A check that reads a mock's evidence (negotiated modes, tokens,
+   counts) but not the violations the mock recorded while answering is this smell: the mock may
+   still answer deviations a server tolerates, so the evidence looks right for a broken client.
+   *Falsify:* a record carrying one tolerated violation, or a client mutant that commits one, must
+   fail the check and name it.
+4. **Assertion-free smoke test.** Unwraps operations and asserts nothing without stating in a
+   comment that it is strictly a no-panic smoke check.
+5. **Vacuously satisfied loop or branch.** `assert!` inside a `for`/`while`/`if` that can run zero
+   times (e.g., an empty result set or token stream). *Fix:* assert the expected count first
+   (`assert_eq!(row_count, N)`).
+6. **Swallowed failure.** An error on the tested path becomes a value the assertion accepts:
+   - `unwrap_or(None)`, `unwrap_or_default()` or `unwrap_or_else(|_| …)` on a `Result`, turning
+     the error into the "no value" the test then expects;
+   - `.ok()` followed by an `is_none()` / `is_some()` assertion, which passes on an error as
+     readily as on the expected outcome;
+   - `let _ =`, `if let Err(_) = … {}` or `.ok();` on the call whose outcome the test asserts.
+
+   *Fix:* propagate with `?` / `unwrap()`, or match the exact error variant a test that expects an
+   error is about, and assert the outcome. `let _ =` on cleanup after the asserted result was
+   captured is acceptable when a comment says why the cleanup's outcome does not matter.
+7. **Always-true predicate.** `assert!(true)`, `assert_eq!(x, x)`, `assert!(len >= 0)` on `usize`,
+   or dead branches asserted as tautologies. *Fix:* replace with a falsifiable assertion.
+8. **Fossilized disabled test.** Forgotten `#[ignore]` or commented-out assertions not tied to a
+   documented opt-in test matrix (unlike documented `VECTOR16_TEST` / `KERBEROS_TEST` gates).
+   *Fix:* re-enable with a real assertion or remove and track the gap in an issue.
+9. **Honest-but-narrow (single-point) coverage.** Real oracle, but only one point of a multi-valued
+   space is tested — e.g., only nullable columns (missing `NOT NULL`), only 2 packets (missing
+   multi-packet overflow/flow control), only short values below `PacketWriter` flush threshold, or
+   only `mssql-tds` without the binding path. Two shapes recur: a **success-path-only invariant**,
+   where a release, reset or cleanup is asserted after success but never after an error return,
+   early exit, cancellation or timeout; and a **knob in isolation**, where a configuration option
+   is tested alone while the other options acting on the same output are never combined with it.
+   *Fix:* enumerate load-bearing dimensions, exit kinds and knob combinations included, and run
+   [`variant-hunting`](../variant-hunting/SKILL.md).
+10. **Diverted path: the test never runs the branch it names.** Setup or the harness sends
+    execution elsewhere while the outcome assertion still passes:
+    - setup pokes internal state (a private setter clears a cache tag, a generation counter is
+      bumped instead of reconnecting, a gate is stubbed away), so the production branch is never
+      reached;
+    - the input takes another route than the one named (handled inline where the test means
+      queued, or before the state the test set up exists);
+    - an earlier or sibling guard rejects first with the same outcome (a liveness check ahead of
+      a rollback, a write error ahead of an end of stream, a later check rejecting the same input);
+    - a timeout guard (e.g. tokio's `Timeout`) polls its inner future once more on expiry, so a
+      test that counts polls or wakes through the guard can pass while the future never yielded;
+    - a gate or check whose failure path no test executes, so a green run says nothing about
+      whether it can fail;
+    - the environment overrides the configuration the test requests: a server that forces
+      encryption, or a provider override such as LocalDB's plaintext connection, so a loop over
+      encryption modes can run one transport twice;
+    - a branch on an observed runtime value picks which assertion runs: a host-speed gate, but
+      also a measured rate or count (`grew == 0`, a result inside an expected range), so a run
+      can take the weaker arm and still pass.
+
+    *Fix:* drive the real state transition and verify both sides of the branch (hit vs. miss, fast
+    path vs. fallback, stale vs. current). Assert the path taken — a probe, counter, exact error or
+    frame trace — not only the outcome, and count wakes on the future's own waker. Removing the
+    guarded branch must fail the test, and each gate needs a test that drives it to its failure.
+    Pair custom compatibility or validation heuristics with valid edge-case controls that the real
+    target accepts so over-broad rules do not produce false positives.
+    Assert the negotiated configuration (e.g. `is_encrypted()`) where the environment guarantees
+    it, and record it where it does not. Count every branch whose condition is an observed value,
+    not only host-speed gates, and record the value and the arm it took. Record in output the run
+    keeps: nextest prints a passing test's output only with `--success-output` (or the profile's
+    `success-output`) or `--no-capture`, and pytest only with `-s`, `-rP` or `-rA`.
+11. **Aggregate-keyed oracle.** A gate or assertion keys on an aggregate (combined throughput,
+    pooled connections, whole-run counts) while the behavior under test is per unit (per session,
+    leg, or connection), so it can pass when no unit qualifies and fail falsely when one does.
+    *Fix:* key the oracle on the unit.
+12. **Setup inside a timing window.** A test that bounds elapsed time, or races an operation
+    against a delay (a held lock, a delayed answer), starts its clock or the delay before
+    variable-cost setup is done: an import, a source or fixture build, a connection, first-use
+    initialization. The setup's cost then lands inside the window. Against an upper bound it
+    fails a correct run; against a lower bound it can stand in for a wait that never happened;
+    and a delay that runs out during setup lets the operation arrive after it, so the race the
+    test names never runs (#10). What counts as setup follows from the production clock the
+    window stands in for, not from the test's stated intent: when production times a block from
+    its first packet, the server's time to that packet is setup.
+    *Fix:* name the production clock the window predicts, where it starts and stops, then finish
+    all setup before starting the clock and the delays it races.
+    *Falsify:* inject a slow setup (e.g. 800 ms). A window with an upper bound, or a race, must
+    still pass with the setup before it and fail with the setup moved inside. A window with only
+    a lower bound passes either way, so also remove the wait under test: the test must then fail
+    with the setup before the window. The mirror case: a counter divided by the window's seconds,
+    such as SQL Server CPU per timed second, is read around the whole sample while the clock
+    excludes the sample's setup, cleanup or validation (a TRUNCATE, a commit, a correctness
+    query), so their cost lands in the numerator only. *Fix:* read the counter where the clock
+    starts and stops, and make an untimed request fail while a counter window is open. *Falsify:*
+    a scripted counter that advances only between windows must leave the total unchanged, and an
+    untimed request moved inside a window must fail the sample.
+13. **Self-counted reuse.** A reuse or caching test asserts only the cache's own hit and miss
+    counters, which cannot see the reused resource reallocated, re-created or grown on a hit.
+    *Fix:* assert the reused resource itself: its capacity, its identity or address, or the
+    allocation count around the hit.
+    *Falsify:* a mutant that reallocates the resource on reuse must fail the test.
+14. **Undereferenced index or offset.** A test checks that a generated index, offset, or pointer
+    contains an expected key without dereferencing every entry against the target output, and
+    without testing multi-line or boundary inputs that shift physical offsets.
+    *Fix:* dereference every emitted index or offset against the written artifact, including
+    inputs with embedded line breaks or variable-width items.
+
+## Falsification protocol
+
+Static inspection alone misses tests that pass through an unintended path or a coincidentally
+coupled side effect. For every behavior-bearing diff (wire parsing, caches, perf fast paths,
+lifecycle/origin guards, FFI boundaries):
+
+1. **Enumerate every load-bearing guard introduced or changed in the diff:** `if`/`match`
+   conditions, cache hit/skip predicates, fast-path gates, origin/generation checks, invalidation
+   or reset writes, and boundary comparisons (`<` vs. `<=`, `==` vs. `!=`).
+2. **Apply one surgical mutant per guard class:**
+   - **Cache / skip guard:** test both an always-hit mutant (e.g. `if cached.is_some()`) and an
+     always-miss mutant (`false`) so staleness rejection and fast-path entry are both guarded.
+   - **Fast-path / cold-outline gate:** bypass the gate (take the fast path while cancelled,
+     expired, or contended) or disable the cold path.
+   - **Invalidation / reset write:** delete the clear or invalidation line and confirm an
+     *observable* behavioral assertion fails — not only a white-box field read.
+   - **Boundary / validation check:** flip `<`↔`<=`, drop a check, or invert a predicate.
+3. **Isolate coincidentally-coupled side effects and verify test comments:** if another step in
+   the test already produces the same end state (e.g., a commit bumping a shared counter, masking
+   whether a local invalidation ran), split or adjust the test so only the guard under test can
+   satisfy the assertion. Check every comment explaining what a test block proves against what
+   actually fails under its mutant — never leave a comment advertising coverage that holds only via
+   a coupled side effect or a separate white-box assertion.
+4. **Run targeted `cargo nextest` on each mutant:** edit the source in place (never restore via
+   mtime-preserving `cp -p` / `Copy-Item`, which lets Cargo skip recompilation), confirm the target
+   test fails for the expected reason, then revert and confirm green. Build mutants in a scratch
+   worktree only with a `CARGO_TARGET_DIR` of its own: Cargo names a workspace member's artifacts
+   by its path within the workspace, so worktrees sharing a target directory share them, and a
+   mutant built in one can pass as fresh in the other.
+5. **Triage every surviving mutant immediately:** a green suite under a broken guard proves a
+   diverted path (#10), a single-point blind spot (#9), or dead code. Fix the test or
+   remove the dead code before committing. When an inner wait's mutant survives because an
+   outer `timeout_at` carries the same deadline, record the inner wait as defensive in a comment
+   naming the outer guard, or pin it with a test that reaches it without the outer guard.
+
+## Quick ripgrep sweep
+
+Scope to changed test files or affected crate directories (never rely on grep alone for #1/#2/#10 —
+read the setup and assertion sides):
+
+```powershell
+rg -n "#\[ignore\]|assert!\(true\)|\.len\(\) >= 0|>= 0usize" mssql-tds mssql-rs mssql-odbc mssql-py-core mssql-mock-tds mssql-sqlcmd
+rg -n "assert!\([^;]*\.is_some\(\)\)|assert!\(![^;]*\.is_empty\(\)\)" mssql-tds mssql-rs mssql-odbc mssql-py-core
+rg -n "let _ = |if let Err\(_\)|\.ok\(\);|unwrap_or\(None\)|unwrap_or_default\(\)|unwrap_or_else\(\|_\|" mssql-tds\tests mssql-rs\tests mssql-odbc\tests mssql-py-core\tests mssql-mock-tds\tests
+rg -n -U "\.ok\(\)\s*\.is_(none|some)\(\)|\.ok\(\);\s*\n\s*assert!\([^;]*\.is_(none|some)\(\)" mssql-tds mssql-rs mssql-odbc mssql-py-core mssql-mock-tds
+```
+
+## Validate
+
+- Every flagged test uses an independent oracle or has an explicit justification comment.
+- Every load-bearing guard in the diff was falsified per the Falsification protocol above: breaking
+  it turned the target `cargo nextest` run red for the right assertion, and reverting restored green.
