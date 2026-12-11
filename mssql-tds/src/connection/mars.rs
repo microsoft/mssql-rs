@@ -711,6 +711,7 @@ impl SharedPreparedState {
 
 /// What the connection's describe cache holds for one client's statement
 /// ([`MarsConnection::cached_describe`]).
+#[derive(Debug)]
 pub(crate) enum CachedDescribe {
     Hit(Arc<DescribeParameterEncryptionResult>),
     /// Not cached. A describe made now may be cached while the environment is
@@ -2748,8 +2749,22 @@ impl MarsConnection {
     }
 
     /// Looks `key`, a statement in `database`, up in the connection's
-    /// `sp_describe_parameter_encryption` cache.
-    pub(crate) fn cached_describe(&self, database: &str, key: &str) -> CachedDescribe {
+    /// `sp_describe_parameter_encryption` cache for the request `request`
+    /// describes.
+    ///
+    /// Bypasses the cache whenever `request` has overlapped another request
+    /// (matching [`Self::cache_describe`]): a sibling may already have switched
+    /// databases on the server while its final DONE remains unread, leaving the
+    /// published environment still reporting `database`.
+    pub(crate) fn cached_describe(
+        &self,
+        request: Option<RequestInterval>,
+        database: &str,
+        key: &str,
+    ) -> CachedDescribe {
+        if self.lifecycle.overlapped_now(request) {
+            return CachedDescribe::Bypass;
+        }
         let mut prepared = self
             .shared_prepared
             .lock()
@@ -4931,37 +4946,41 @@ mod tests {
         let mars = MarsConnection::new(mux, test_template(), &ns, RecoveryContext::new());
         let here = ns.database.clone();
         let key = |sql: &str| QueryMetadataCache::key(&here, sql);
-        let miss = |sql: &str| match mars.cached_describe(&here, &key(sql)) {
-            CachedDescribe::Miss(epoch) => epoch,
-            _ => panic!("{sql} is not a cacheable miss"),
-        };
-        let is_miss = |sql: &str| {
-            matches!(
-                mars.cached_describe(&here, &key(sql)),
-                CachedDescribe::Miss(_)
-            )
-        };
         let describe = Arc::new(DescribeParameterEncryptionResult::default());
         let alone = mars.admit_request(None, true, None, None).await.unwrap();
         let request = Some(alone.token.interval());
+        let miss = |req: Option<RequestInterval>, sql: &str| match mars.cached_describe(
+            req,
+            &here,
+            &key(sql),
+        ) {
+            CachedDescribe::Miss(epoch) => epoch,
+            other => panic!("{sql} is not a cacheable miss: {other:?}"),
+        };
+        let is_miss = |req: Option<RequestInterval>, sql: &str| {
+            matches!(
+                mars.cached_describe(req, &here, &key(sql)),
+                CachedDescribe::Miss(_)
+            )
+        };
 
-        mars.cache_describe(request, miss("a"), key("a"), Arc::clone(&describe));
+        mars.cache_describe(request, miss(request, "a"), key("a"), Arc::clone(&describe));
         assert!(matches!(
-            mars.cached_describe(&here, &key("a")),
+            mars.cached_describe(request, &here, &key("a")),
             CachedDescribe::Hit(hit) if Arc::ptr_eq(&hit, &describe)
         ));
         assert!(matches!(
-            mars.cached_describe("elsewhere", &key("a")),
+            mars.cached_describe(request, "elsewhere", &key("a")),
             CachedDescribe::Bypass
         ));
         mars.shared_env.lock().unwrap().env_state_uncertain = true;
         assert!(matches!(
-            mars.cached_describe(&here, &key("a")),
+            mars.cached_describe(request, &here, &key("a")),
             CachedDescribe::Bypass
         ));
         mars.shared_env.lock().unwrap().env_state_uncertain = false;
 
-        let epoch = miss("b");
+        let epoch = miss(request, "b");
         mars.mark_env_uncertain();
         // A resync finds the connection back in the same database.
         {
@@ -4970,19 +4989,57 @@ mod tests {
             env.database_change_count = env.database_change_count.wrapping_add(1);
         }
         mars.cache_describe(request, epoch, key("b"), Arc::clone(&describe));
-        assert!(is_miss("b"), "cached a describe made across a change");
         assert!(
-            is_miss("a"),
+            is_miss(request, "b"),
+            "cached a describe made across a change"
+        );
+        assert!(
+            is_miss(request, "a"),
             "kept a describe across an uncertain environment"
         );
 
+        // Warm "a" while still alone, then admit a sibling: BOTH the overlapped
+        // original request and the sibling must bypass the warmed cache hit,
+        // and neither can cache a new entry while overlapped.
+        let epoch_a = miss(request, "a");
+        mars.cache_describe(request, epoch_a, key("a"), Arc::clone(&describe));
+        assert!(matches!(
+            mars.cached_describe(request, &here, &key("a")),
+            CachedDescribe::Hit(_)
+        ));
+        let epoch_c = miss(request, "c");
         let beside = mars.admit_request(None, true, None, None).await.unwrap();
-        mars.cache_describe(request, miss("c"), key("c"), Arc::clone(&describe));
+        let beside_req = Some(beside.token.interval());
         assert!(
-            is_miss("c"),
+            matches!(
+                mars.cached_describe(request, &here, &key("a")),
+                CachedDescribe::Bypass
+            ),
+            "warmed entry must be bypassed once a sibling was admitted"
+        );
+        assert!(
+            matches!(
+                mars.cached_describe(beside_req, &here, &key("a")),
+                CachedDescribe::Bypass
+            ),
+            "sibling admitted beside another request must bypass warmed entry"
+        );
+        mars.cache_describe(request, epoch_c, key("c"), Arc::clone(&describe));
+        drop((alone, beside));
+        let fresh = mars.admit_request(None, true, None, None).await.unwrap();
+        let fresh_req = Some(fresh.token.interval());
+        assert!(
+            is_miss(fresh_req, "c"),
             "cached a describe whose request overlapped another"
         );
-        drop((alone, beside));
+        assert!(
+            matches!(
+                mars.cached_describe(fresh_req, &here, &key("a")),
+                CachedDescribe::Hit(hit) if Arc::ptr_eq(&hit, &describe)
+            ),
+            "alone request after siblings finish still hits intact DB-A entry"
+        );
+        drop(fresh);
     }
     #[tokio::test]
     async fn lifecycle_active_failure_never_enters_broken_idle() {
@@ -8299,6 +8356,204 @@ mod tests {
         assert!(req.complete_current_result().await.unwrap());
 
         drop(req);
+        client.close_connection().await.unwrap();
+        peer.abort();
+    }
+
+    /// A warmed Always Encrypted `query_metadata_cache` entry for database A
+    /// must be bypassed whenever the requesting MARS session overlapped another
+    /// request — including when a sibling ran `USE B; SELECT ...` whose final
+    /// DONE is still unread (so `shared_env` still says A and
+    /// `is_environment_known()` is still true). Both overlap orders (admitted
+    /// while the sibling is open, or sibling admitted after this request) must
+    /// bypass the cache and receive B's encryption metadata instead of A's,
+    /// without overwriting A's cache entry; an alone request in A still hits.
+    #[tokio::test]
+    async fn describe_cache_bypasses_warmed_entry_beside_unread_sibling_database_switch() {
+        const LATIN1_BYTES: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
+
+        fn tds_describe_tokens(database_id: i32) -> Vec<u8> {
+            let mut t = Vec::new();
+            // Result set 1: 9 columns (4 INT4, 2 VARBINARY, 3 NVARCHAR).
+            t.push(0x81);
+            t.extend_from_slice(&9u16.to_le_bytes());
+            for col in 0..9 {
+                t.extend_from_slice(&0u32.to_le_bytes());
+                t.extend_from_slice(&0u16.to_le_bytes());
+                match col {
+                    0..=3 => t.push(0x38), // Int4
+                    4 | 5 => {
+                        t.push(0xA5); // BigVarBinary
+                        t.extend_from_slice(&64u16.to_le_bytes());
+                    }
+                    _ => {
+                        t.push(0xE7); // NVarChar
+                        t.extend_from_slice(&64u16.to_le_bytes());
+                        t.extend_from_slice(&LATIN1_BYTES);
+                    }
+                }
+                t.push(0); // empty column name
+            }
+            // One CEK row carrying `database_id` (ordinal 0, db_id, cek_id=10, ver=1, md_ver=8B, enc=4B, provider/path/alg).
+            t.push(0xD1);
+            for v in [0i32, database_id, 10, 1] {
+                t.extend_from_slice(&v.to_le_bytes());
+            }
+            // md_version (8 bytes)
+            t.extend_from_slice(&8u16.to_le_bytes());
+            t.extend_from_slice(&[0x01; 8]);
+            // encrypted_key (4 bytes)
+            t.extend_from_slice(&4u16.to_le_bytes());
+            t.extend_from_slice(&[0xAA; 4]);
+            for s in ["PROV", "PATH", "RSA_OAEP"] {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                t.extend_from_slice(&((units.len() * 2) as u16).to_le_bytes());
+                for u in units {
+                    t.extend_from_slice(&u.to_le_bytes());
+                }
+            }
+            // DONE(DONE_MORE)
+            t.extend_from_slice(&tds_done_token(0x0001, 1));
+            // Result set 2: 0 parameter rows (empty metadata + DONE final).
+            t.push(0x81);
+            t.extend_from_slice(&1u16.to_le_bytes());
+            t.extend_from_slice(&0u32.to_le_bytes());
+            t.extend_from_slice(&0u16.to_le_bytes());
+            t.push(0x38);
+            t.push(0);
+            t.extend_from_slice(&tds_done_token(0x0000, 0));
+            t
+        }
+
+        let server_db_id = Arc::new(std::sync::atomic::AtomicI32::new(1));
+        let server_db_id_peer = Arc::clone(&server_db_id);
+        let (mut client, mars, peer) = start_mars_duplex(move |_sid, pkt_type, sql| {
+            if pkt_type == 0x03 {
+                return DuplexReply::Tokens(tds_describe_tokens(
+                    server_db_id_peer.load(Ordering::SeqCst),
+                ));
+            }
+            match sql {
+                "USE DB_B; SELECT 1" => {
+                    // Server switches connection default to DB_B (id=2), sends
+                    // ENVCHANGE + 1 row; client leaves row/DONE unread so
+                    // shared_env still publishes "master" (known!).
+                    server_db_id_peer.store(2, Ordering::SeqCst);
+                    let mut tokens = tds_envchange_str(1, "DB_B", "master");
+                    tokens.extend_from_slice(&tds_int_row_tokens(1));
+                    DuplexReply::Tokens(tokens)
+                }
+                other => panic!("unexpected SQL {other:?}"),
+            }
+        });
+
+        let sql = "SELECT @p";
+        let decl = "@p int";
+
+        // 1. Alone request warms cache in DB A (database_id == 1).
+        let mut req1 = client.create_request().unwrap();
+        let warmed = {
+            let s = req1.acquire_session_mut(true, None, None).await.unwrap();
+            s.describe_parameters_cached(sql, decl, false, None, None)
+                .await
+                .unwrap()
+        };
+        assert_eq!(warmed.cek_entries.get(&0).unwrap().database_id, 1);
+        assert_eq!(mars.describe_round_trips(), 1);
+        req1.close_query().await.unwrap();
+
+        // 2. Positive control: second alone request in DB A hits the cache.
+        let hit = {
+            let s = req1.acquire_session_mut(true, None, None).await.unwrap();
+            s.describe_parameters_cached(sql, decl, false, None, None)
+                .await
+                .unwrap()
+        };
+        assert!(Arc::ptr_eq(&hit, &warmed));
+        assert_eq!(mars.describe_round_trips(), 1);
+        req1.close_query().await.unwrap();
+
+        // 3a. Overlap order 1 (others_running): sibling runs `USE DB_B; SELECT 1`
+        // leaving its final DONE unread. Published env STILL reports "master"
+        // and known, yet a concurrent request must bypass the warmed cache and
+        // get DB_B's metadata (database_id == 2).
+        let mut sibling = client.create_request().unwrap();
+        assert_eq!(
+            sibling
+                .execute("USE DB_B; SELECT 1".to_string(), ())
+                .await
+                .unwrap(),
+            StatementResult::Rows
+        );
+        assert_eq!(client.current_database(), "master");
+        assert!(client.is_environment_known());
+
+        let mut concurrent = client.create_request().unwrap();
+        let described_b = {
+            let s = concurrent
+                .acquire_session_mut(true, None, None)
+                .await
+                .unwrap();
+            s.describe_parameters_cached(sql, decl, false, None, None)
+                .await
+                .unwrap()
+        };
+        assert_eq!(
+            mars.describe_round_trips(),
+            2,
+            "warmed cache must be bypassed while sibling's USE DB_B is unread"
+        );
+        assert_eq!(
+            described_b.cek_entries.get(&0).unwrap().database_id,
+            2,
+            "concurrent request must receive DB_B metadata, not DB_A's cached entry"
+        );
+        concurrent.close_query().await.unwrap();
+        sibling.close_query().await.unwrap();
+
+        // 3b. Overlap order 2 (admissions != interval.admission): retained lease
+        // was admitted alone in DB_A (id=1), then sibling runs `USE DB_B; SELECT 1`
+        // (unread). Lease's cached lookup must bypass and get DB_B's metadata.
+        {
+            let mut env = mars.shared_env.lock().unwrap();
+            env.database = "master".to_string();
+            env.env_state_uncertain = false;
+            env.database_change_count = env.database_change_count.wrapping_add(1);
+        }
+        server_db_id.store(1, Ordering::SeqCst);
+        let handle = client.mars_handle().unwrap();
+        let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+        let warmed_again = lease
+            .describe_parameters_cached(sql, decl, false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(warmed_again.cek_entries.get(&0).unwrap().database_id, 1);
+        assert_eq!(mars.describe_round_trips(), 3);
+
+        assert_eq!(
+            sibling
+                .execute("USE DB_B; SELECT 1".to_string(), ())
+                .await
+                .unwrap(),
+            StatementResult::Rows
+        );
+        assert_eq!(client.current_database(), "master");
+        assert!(client.is_environment_known());
+
+        let lease_b = lease
+            .describe_parameters_cached(sql, decl, false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            mars.describe_round_trips(),
+            4,
+            "retained lease overlapped by later sibling must bypass warmed cache"
+        );
+        assert_eq!(lease_b.cek_entries.get(&0).unwrap().database_id, 2);
+
+        lease.release();
+        sibling.close_query().await.unwrap();
+        drop((req1, sibling, concurrent));
         client.close_connection().await.unwrap();
         peer.abort();
     }

@@ -99,7 +99,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   switch, test a retained session running a `varchar` RPC after a sibling's collation-changing
   `USE` (with wire-byte assertions) plus open-response and active-stream preservation, and test
   that an invalidated admission probe does not double-probe while subsequent retained-session
-  commands still resync.
+  commands still resync. Apply the same overlap guard symmetrically to BOTH lookup and insertion
+  of any database-keyed shared cache (such as Always Encrypted query metadata): a warmed cache
+  entry must be bypassed whenever the requesting session overlapped another request whose unread
+  response may already have switched the server's database.
 - Keep async futures compact: box large non-primitive fields in long-lived client-context structs
   and respect workspace `large_futures` / `await_holding_lock` lints.
 - Keep `test-util` helpers gated behind `#[cfg(any(test, feature = "test-util"))]` — never leak

@@ -1953,7 +1953,7 @@ impl TdsClient {
     ///
     /// When `skip_cache` is set (a statement with output parameters), the fresh
     /// describe result is returned but not stored, matching SqlClient.
-    pub(super) async fn describe_parameters_cached(
+    pub(in crate::connection) async fn describe_parameters_cached(
         &mut self,
         sql: &str,
         params_decl: &str,
@@ -1968,10 +1968,11 @@ impl TdsClient {
         use crate::security::query_metadata_cache::QueryMetadataCache;
 
         let key = QueryMetadataCache::key(&self.negotiated_settings.database, sql);
+        let request = self.mars_state.as_ref().and_then(|s| s.request_interval);
         // On MARS, the environment epoch a fresh describe may be cached under.
         let mut shared_epoch = None;
         if let Some(mars) = &self.mars {
-            match mars.cached_describe(&self.negotiated_settings.database, &key) {
+            match mars.cached_describe(request, &self.negotiated_settings.database, &key) {
                 CachedDescribe::Hit(describe) => return Ok(describe),
                 CachedDescribe::Miss(epoch) => shared_epoch = Some(epoch),
                 CachedDescribe::Bypass => {}
@@ -1992,7 +1993,6 @@ impl TdsClient {
         if !skip_cache {
             match (&self.mars, shared_epoch) {
                 (Some(mars), Some(epoch)) => {
-                    let request = self.mars_state.as_ref().and_then(|s| s.request_interval);
                     mars.cache_describe(request, epoch, key, Arc::clone(&describe));
                 }
                 (Some(_), None) => {}
