@@ -84,12 +84,12 @@ pub(crate) enum AppValue {
 ///
 /// Vector arrays stride by struct size; their float arrays are external.
 ///
-/// The variable-width arm is exactly msodbcsql's `IsFixedCType`
-/// (`sqlcprot.h:1301`), negated:
-/// `(a != SQL_C_CHAR && a != SQL_C_WCHAR && a != SQL_C_BINARY && a != SQL_C_SS_VECTOR)`.
-/// Those four are the only C types msodbcsql treats as application-sized, so
-/// every other type here is fixed by construction and no further one can be
-/// stranded on `BufferLength`.
+/// The variable-width arm is msodbcsql's `IsFixedCType` (`sqlcprot.h:1301`)
+/// negated, except `SQL_C_SS_VECTOR`: `BindOffset` strides it by
+/// `sizeof(SQL_SS_VECTOR_STRUCT)`, and a `SQL_C_BINARY` vector parameter the
+/// same way (`sqlcfunc.cpp:2246-2277`), which `BoundParam::for_row` applies
+/// since this function does not see the SQL type. Every other type here is
+/// fixed by construction, so no further one can be stranded on `BufferLength`.
 pub(crate) fn parameter_value_stride(c_type: SqlSmallInt, buffer_length: SqlLen) -> Option<usize> {
     let width = match c_type {
         SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY => {

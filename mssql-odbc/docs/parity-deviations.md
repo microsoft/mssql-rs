@@ -1778,33 +1778,44 @@ msodbcsql build is measured.
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
 
-53. **A vector's `BufferLength` is checked on every execution, including a
-    prepared re-execute.** Both drivers re-prepare only when the parameter
-    type, SQL type, `ColumnSize` or `DecimalDigits` changes (msodbcsql's
-    `ParamInfoSnapshot::FHasChanged`, `odbc/sqlcdesc.cpp:3337-3346`). So a
-    prepared statement keeps the vector shape of its first execution: a
-    struct rebound or rewritten with another dimension under the same
-    `ColumnSize` fails at the server with `42000` (42204 "The vector
-    dimensions 4 and 3 do not match") in both, and the IPD's
-    `SQL_CA_SS_VECTOR_DIMENSION` keeps the plan's dimension in both because
-    the dimension is recorded only while declaring (`odbc/sqlccmd.cpp:7755`).
-    msodbcsql checks
-    `BufferLength` against the struct only while it builds the parameter
-    declaration (`odbc/sqlccmd.cpp:7745-7753`), which a re-execute through
-    `sp_execute` does not send. There, a `BufferLength` that no longer
-    matches an unchanged struct is accepted, although the first execution of
-    the same binding fails with `22027`. This driver applies that check on
-    every execution, so the re-execute fails with `22027` too.
+53. **A prepared vector parameter re-prepares when its `ColumnSize` or
+    `DecimalDigits` changes, and its `BufferLength` is checked on every
+    execution.** msodbcsql re-prepares a vector parameter only when its
+    parameter type or SQL type changes: `ParamInfoSnapshot::FHasChanged`
+    compares `ColumnSize` and `DecimalDigits` only for the character, binary
+    and decimal types (`odbc/sqlcprot.h:1681-1704`, called at
+    `odbc/sqlcdesc.cpp:3346`). So after its first execution a prepared
+    statement keeps that execution's vector declaration. Rebound with
+    `ColumnSize` for four elements and a four-element struct, it fails at the
+    server with `42000` (42204 "The vector dimensions 4 and 3 do not match").
+    Rebound with `DecimalDigits` 1 and a FLOAT16 struct, it still sends and
+    returns FLOAT32. This driver treats a changed `ColumnSize` or
+    `DecimalDigits` as a new parameter definition, as it does for every other
+    type, so both re-executes send the new shape and succeed.
+
+    A struct rebound or rewritten with another dimension under the same
+    `ColumnSize` and `DecimalDigits` reuses the plan in both drivers and fails
+    at the server with 42204. The IPD's `SQL_CA_SS_VECTOR_DIMENSION` keeps the
+    plan's dimension in both, because it is recorded only while declaring
+    (`odbc/sqlccmd.cpp:7755`), which a re-execute through `sp_execute` does
+    not do. For the same reason msodbcsql checks `BufferLength` against the
+    struct (`:7745-7753`) only on an execution that declares. On a
+    re-execute, a `BufferLength` that no longer matches an unchanged struct
+    is accepted there, although the first execution of the same binding
+    fails with `22027`. This driver applies that check on every execution, so
+    the re-execute fails with `22027` too.
 
     **Evidence level: measured.** Same environment as entry 48,
-    `SQLPrepare("SELECT ?")`, a first execution with a matching struct, then
-    a re-execute after rebinding a four-element struct under the same
-    `ColumnSize`, after changing the struct in place, and after rebinding
-    `BufferLength` 40 with indicator 28 and with indicator 40, plus the IPD
-    dimension after a re-execute. Pinned by
+    `SQLPrepare("SELECT ?")` and a first execution with a three-element
+    struct. The re-execute followed a rebind to `ColumnSize` for four
+    elements, a rebind to `DecimalDigits` 1 with a FLOAT16 struct, a rebind
+    and an in-place change to a four-element struct under the same
+    `ColumnSize`, `BufferLength` 40 with indicator 28 and with indicator 40,
+    and `SQL_CA_SS_VECTOR_DIMENSION` set to 9 between executions. Pinned by
     `a_vector_value_checks_buffer_length_before_its_shape`
     (`mssql-odbc/src/conversion/param_convert.rs`) and
-    `a_materialized_plan_records_no_vector_dimension`
+    `a_materialized_plan_records_no_vector_dimension` and
+    `a_vector_column_size_or_scale_rebind_invalidates_a_materialized_plan`
     (`mssql-odbc/src/api/execute.rs`). Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.

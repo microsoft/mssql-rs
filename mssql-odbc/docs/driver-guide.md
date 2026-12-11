@@ -161,9 +161,10 @@ reports the dimensions declared for each parameter the statement's markers
 use, which for a parameter array come from the first set's struct, as in
 msodbcsql. A struct whose `BufferLength` does not match its size fails with
 `22027` and is not recorded. A prepared statement keeps the vector shape it
-first executed with until `ColumnSize` or `DecimalDigits` changes, as in
-msodbcsql, so bind the new size to send another dimension. A re-execute of that
-prepared statement sends no declaration and leaves the IPD dimension as it is. A vector bound past the markers keeps its value. An execution
+first executed with until `ColumnSize` or `DecimalDigits` changes, so bind
+the new size to send another dimension; msodbcsql keeps the first shape even
+then (parity registry entry 53). A re-execute of that prepared statement sends
+no declaration and leaves the IPD dimension as it is. A vector bound past the markers keeps its value. An execution
 refused before its request is built, such as one on a busy connection, leaves
 the IPD unchanged; as in msodbcsql, a FLOAT16 vector refused with `22031` on a
 v1 session still records its dimension. Pass `SQL_IS_SMALLINT` as the `BufferLength` when

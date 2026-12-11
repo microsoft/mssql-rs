@@ -1778,6 +1778,70 @@ mod tests {
         }
     }
 
+    /// msodbcsql keeps a prepared vector declaration when only `ColumnSize` or
+    /// `DecimalDigits` changes; this driver re-prepares, as for every other
+    /// type (parity registry entry 53).
+    #[test]
+    fn a_vector_column_size_or_scale_rebind_invalidates_a_materialized_plan() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout};
+        use crate::conversion::vector::buffer_size;
+        for (column_size, decimal_digits, invalidated) in [
+            (buffer_size(3), 0, false),
+            (buffer_size(4), 0, true),
+            (buffer_size(3), 1, true),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            h.mark_dbc_connected();
+            unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }
+                .publish_vector_version(2);
+            let mut values = [1.0f32; 4];
+            let mut header = SqlSsVectorLayout {
+                dimensions: 3,
+                base_type: 0,
+                data: values.as_mut_ptr(),
+            };
+            let mut indicator = buffer_size(3) as SqlLen;
+            let mut bind = |column_size: usize, decimal_digits: SqlSmallInt, header: SqlPointer| {
+                assert_eq!(
+                    unsafe {
+                        sql_bind_parameter(
+                            h.stmt,
+                            1,
+                            SQL_PARAM_INPUT,
+                            SQL_C_SS_VECTOR,
+                            SQL_SS_VECTOR,
+                            column_size as SqlULen,
+                            decimal_digits,
+                            header,
+                            buffer_size(3) as SqlLen,
+                            &raw mut indicator,
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+            };
+            let header_ptr: SqlPointer = (&raw mut header).cast();
+            bind(buffer_size(3), 0, header_ptr);
+            materialize_test_plan(h.stmt, StatementId::from_raw_for_test(42));
+            bind(column_size, decimal_digits, header_ptr);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let id = stmt
+                .inner
+                .lock()
+                .unwrap()
+                .prepared
+                .as_ref()
+                .unwrap()
+                .stmt
+                .id();
+            assert_eq!(
+                id.is_none(),
+                invalidated,
+                "ColumnSize {column_size}, DecimalDigits {decimal_digits}"
+            );
+        }
+    }
+
     #[test]
     fn changed_ipd_invalidates_materialized_plan() {
         use crate::api::odbc_types::{SQL_DESC_CONCISE_TYPE, SQL_SMALLINT};
