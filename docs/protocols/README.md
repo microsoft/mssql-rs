@@ -96,19 +96,21 @@ def convert_docx(docx_path, code, source_url):
             m = re.fullmatch(r"Heading([1-6])", sid)
             if m:
                 lvl = int(m.group(1))
+                title = re.sub(r"\s+", " ", txt)
                 p_num = child.find("w:pPr/w:numPr/w:numId", NS)
                 if p_num is not None and p_num.attrib.get(f"{{{W}}}val") == "0":
-                    heading = f"{'#' * lvl} {txt}"
+                    heading = f"{'#' * lvl} {title}"
                 else:
                     counters[lvl - 1] += 1
                     for j in range(lvl, 6):
                         counters[j] = 0
                     sec = ".".join(str(counters[j]) for j in range(lvl) if counters[j] > 0)
-                    heading = f"{'#' * lvl} {sec} {txt}"
-                    index.append((code, sec, txt, len(lines) + 1))
+                    heading = f"{'#' * lvl} {sec} {title}"
+                    index.append((code, sec, title, len(lines) + 1))
                 lines.extend([heading, ""])
             else:
-                lines.extend([txt, ""])
+                lines.extend(txt.splitlines())
+                lines.append("")
         elif tag == "tbl":
             rows = [
                 [re.sub(r"\s+", " ", text_of(tc).strip()).replace("|", r"\|") for tc in tr.findall("w:tc", NS)]
@@ -123,7 +125,7 @@ def convert_docx(docx_path, code, source_url):
                 for r in rows[1:]:
                     lines.append("| " + " | ".join(pad(r)) + " |")
                 lines.append("")
-    return "\n".join(lines), index
+    return "\n".join(lines) + "\n", index
 
 out = Path("docs/protocols/.local")
 out.mkdir(parents=True, exist_ok=True)
