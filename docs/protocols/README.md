@@ -113,7 +113,10 @@ def convert_docx(docx_path, code, source_url):
                 lines.append("")
         elif tag == "tbl":
             rows = [
-                [re.sub(r"\s+", " ", text_of(tc).strip()).replace("|", r"\|") for tc in tr.findall("w:tc", NS)]
+                [
+                    re.sub(r"\s+", " ", " ".join(text_of(p).strip() for p in tc.findall(".//w:p", NS))).strip().replace("|", r"\|")
+                    for tc in tr.findall("w:tc", NS)
+                ]
                 for tr in child.findall("w:tr", NS)
             ]
             rows = [r for r in rows if r]
