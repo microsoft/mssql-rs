@@ -1,6 +1,8 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import time
+
 import mssql_py_core
 import pytest
 
@@ -23,9 +25,18 @@ def test_two_cursor_results_on_one_transport(mock_client_context, mock_tds_serve
         second.close()
         physical, = mock_tds_server.get_connections()
         assert physical.mars_negotiated is mars
+        assert physical.protocol_violations == []
         if mars:
             assert len(set(physical.opened_sids)) >= 2
         else:
             assert not physical.opened_sids
     finally:
         conn.close()
+    deadline = time.monotonic() + 5.0
+    while True:
+        physical, = mock_tds_server.get_connections()
+        if physical.transport_closed or time.monotonic() >= deadline:
+            break
+        time.sleep(0.01)
+    assert physical.transport_closed
+    assert physical.protocol_violations == []

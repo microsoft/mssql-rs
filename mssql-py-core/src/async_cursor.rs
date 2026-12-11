@@ -869,6 +869,9 @@ asyncio.run(run())
             assert!(closed.is_ok(), "{closed:?}");
             assert_eq!(sent.last(), Some(&TM_COMMIT_XACT), "{sent:?}");
             assert!(beside_pending.is_empty(), "{beside_pending:?}");
+            drop(cursor);
+            drop(connection);
+            crate::async_handle::assert_no_protocol_violations(&store).await;
             let _ = shutdown.send(());
         });
     }
@@ -909,6 +912,8 @@ asyncio.run(run())
             assert!(closed.is_ok(), "{closed:?}");
             assert_eq!(sent.last(), Some(&TM_COMMIT_XACT), "{sent:?}");
             assert!(beside_pending.is_empty(), "{beside_pending:?}");
+            drop(connection);
+            crate::async_handle::assert_no_protocol_violations(&store).await;
             let _ = shutdown.send(());
         });
     }

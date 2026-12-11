@@ -3,6 +3,7 @@
 
 //! End-to-end MARS tests for `mssql-rs` against `mssql-mock-tds`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -43,10 +44,38 @@ fn int_rows(col: &str, values: &[i32]) -> QueryResponse {
     )
 }
 
+async fn assert_no_protocol_violations(store: &Arc<Mutex<ConnectionStore>>) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        {
+            let store = store.lock().await;
+            let ids: Vec<u64> = store.all().keys().copied().collect();
+            if ids.iter().all(|&id| store.is_transport_closed(id)) {
+                for id in ids {
+                    if let Some(smp) = store.smp_details(id) {
+                        assert!(
+                            smp.protocol_violations.is_empty(),
+                            "SMP protocol violations on connection {id}: {:?}",
+                            smp.protocol_violations
+                        );
+                    }
+                }
+                return;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a mock connection is still open"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn mars_preserves_ordinary_sequential_queries() {
     let server = MockTdsServer::new("127.0.0.1:0").await.expect("bind");
     let addr = server.local_addr();
+    let store = server.connection_store();
     server
         .query_registry()
         .lock()
@@ -68,6 +97,7 @@ async fn mars_preserves_ordinary_sequential_queries() {
             assert!(rows.next().await.is_none());
         }
     }
+    assert_no_protocol_violations(&store).await;
     shutdown.send(()).expect("shutdown");
     task.await.expect("join server").expect("server");
 }
@@ -79,6 +109,7 @@ async fn mars_concurrent_interleaved_streams_and_shared_transaction() {
         .expect("bind mock server")
         .with_smp_config(SmpMockConfig::default());
     let addr = server.local_addr();
+    let store = server.connection_store();
     let registry = server.query_registry();
     {
         let mut reg = registry.lock().await;
@@ -129,6 +160,10 @@ async fn mars_concurrent_interleaved_streams_and_shared_transaction() {
         .commit_transaction_shared()
         .await
         .expect("commit shared txn");
+    drop(r1);
+    drop(r2);
+    drop(client);
+    assert_no_protocol_violations(&store).await;
 
     tx.send(()).expect("shutdown mock server");
     handle
@@ -209,6 +244,7 @@ async fn mars_deadpool_reset_and_ping_recycling() {
         assert!(smp.mars_negotiated);
         assert_eq!(smp.reset_connection_count, 1);
     }
+    assert_no_protocol_violations(&store).await;
 
     tx.send(()).expect("shutdown mock server");
     handle
@@ -273,6 +309,7 @@ async fn mars_pool_keeps_a_connection_whose_dropped_request_is_settling() {
         }
         drop(pool);
         assert_eq!(store.lock().await.count(), 1, "{label}: connection kept");
+        assert_no_protocol_violations(&store).await;
 
         tx.send(()).expect("shutdown mock server");
         handle
@@ -291,6 +328,7 @@ async fn mars_ping_reports_an_unfinished_stream_without_waiting() {
         .expect("bind mock server")
         .with_smp_config(SmpMockConfig::default());
     let addr = server.local_addr();
+    let store = server.connection_store();
     server
         .query_registry()
         .lock()
@@ -317,6 +355,7 @@ async fn mars_ping_reports_an_unfinished_stream_without_waiting() {
         "{pinged:?}"
     );
     drop(client);
+    assert_no_protocol_violations(&store).await;
 
     tx.send(()).expect("shutdown mock server");
     handle
@@ -332,6 +371,7 @@ async fn mars_request_interrupted_mid_operation_is_not_reused() {
         .expect("bind mock server")
         .with_smp_config(SmpMockConfig::default());
     let addr = server.local_addr();
+    let store = server.connection_store();
     {
         let registry = server.query_registry();
         let mut reg = registry.lock().await;
@@ -392,6 +432,7 @@ async fn mars_request_interrupted_mid_operation_is_not_reused() {
     assert_eq!(rows.len(), 3);
     drop(sibling);
     drop(client);
+    assert_no_protocol_violations(&store).await;
 
     tx.send(()).expect("shutdown mock server");
     handle
@@ -416,6 +457,7 @@ async fn mars_commit_waits_for_a_finished_streams_response_end() {
                 ..Default::default()
             });
         let addr = server.local_addr();
+        let store = server.connection_store();
         server
             .query_registry()
             .lock()
@@ -448,6 +490,7 @@ async fn mars_commit_waits_for_a_finished_streams_response_end() {
 
         drop(request);
         drop(client);
+        assert_no_protocol_violations(&store).await;
         tx.send(()).expect("shutdown mock server");
         handle
             .await
@@ -585,6 +628,7 @@ async fn mars_dropped_bulk_insert_retires_the_connection_its_transaction_holds()
     );
 
     drop(client);
+    assert_no_protocol_violations(&store).await;
     tx.send(()).expect("shutdown mock server");
     handle
         .await
@@ -664,6 +708,7 @@ async fn mars_bulk_insert_returning_with_its_transaction_open_retires_the_connec
     );
 
     drop(client);
+    assert_no_protocol_violations(&store).await;
     tx.send(()).expect("shutdown mock server");
     handle
         .await
@@ -682,6 +727,7 @@ async fn mars_request_revoked_by_a_siblings_recovery_gives_way_to_a_new_one() {
         .expect("bind mock server")
         .with_smp_config(SmpMockConfig::default());
     let addr = server.local_addr();
+    let store = server.connection_store();
     {
         let registry = server.query_registry();
         let mut reg = registry.lock().await;
@@ -730,6 +776,7 @@ async fn mars_request_revoked_by_a_siblings_recovery_gives_way_to_a_new_one() {
     drop(recovering);
     drop(revoked);
     drop(client);
+    assert_no_protocol_violations(&store).await;
     tx.send(()).expect("shutdown mock server");
     handle
         .await

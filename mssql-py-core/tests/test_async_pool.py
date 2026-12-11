@@ -6,6 +6,7 @@
 import asyncio
 import gc
 import inspect
+import time
 
 import pytest
 import mssql_py_core as core
@@ -296,6 +297,14 @@ def test_pooled_mars_cursors_partition_and_reuse(mock_tds_server, pooled_mock_co
                 await direct.close()
             assert mock_tds_server.connection_count() == 3
     asyncio.run(run())
+    deadline = time.monotonic() + 5.0
+    while True:
+        conns = mock_tds_server.get_connections()
+        if len(conns) == 3 and all(c.transport_closed for c in conns):
+            break
+        assert time.monotonic() < deadline, "mock connections did not close"
+        time.sleep(0.01)
+    assert [c.protocol_violations for c in conns] == [[], [], []]
 
 
 def test_pooled_mars_commit_waits_for_a_finished_cursors_response_end(pooled_mock_context):
@@ -326,6 +335,14 @@ def test_pooled_mars_commit_waits_for_a_finished_cursors_response_end(pooled_moc
     with mssql_mock_tds.PyMockTdsServer(port=0, tls=True, empty_eom_delay_ms=300) as server:
         server.register_int_rows(query, ["n"], [[1], [2]])
         asyncio.run(run(server))
+        deadline = time.monotonic() + 5.0
+        while True:
+            conns = server.get_connections()
+            if conns and all(c.transport_closed for c in conns):
+                break
+            assert time.monotonic() < deadline, "mock connections did not close"
+            time.sleep(0.01)
+        assert all(c.protocol_violations == [] for c in conns)
 
 
 async def scalar(connection, sql):

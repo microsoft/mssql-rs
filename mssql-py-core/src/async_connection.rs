@@ -782,6 +782,7 @@ asyncio.run(run())",
                     None,
                 )
                 .unwrap_or_else(|error| panic!("{case}: {error}"));
+                globals.clear();
             });
             assert!(!state.is_broken(), "{case}");
             assert_eq!(
@@ -791,6 +792,7 @@ asyncio.run(run())",
             );
             // As on a single session, the drained cursor has no result set left.
             assert_eq!(state.claim_fetch(1).unwrap_err(), ClaimError::NoResultSet);
+            runtime.block_on(crate::async_handle::assert_no_protocol_violations(&store));
             let _ = shutdown.send(());
         }
     }
@@ -829,6 +831,7 @@ asyncio.run(run())",
                     None,
                 )
                 .unwrap();
+                globals.clear();
             });
             assert!(!state.is_broken());
             assert_eq!(
@@ -836,6 +839,7 @@ asyncio.run(run())",
                 vec![5, ending],
                 "BEGIN, then {method}"
             );
+            runtime.block_on(crate::async_handle::assert_no_protocol_violations(&store));
             let _ = shutdown.send(());
         }
     }
@@ -846,7 +850,7 @@ asyncio.run(run())",
 
         let runtime = pyo3_async_runtimes::tokio::get_runtime();
         for method in ["commit", "rollback"] {
-            let (connection, shutdown) =
+            let (connection, store, shutdown) =
                 runtime.block_on(crate::async_handle::mars_connection_with_failing_cursor_drain());
             let state = connection.state.clone();
             let wrapper = PyAsyncConnection {
@@ -886,7 +890,9 @@ asyncio.run(run())",
                     None,
                 )
                 .unwrap();
+                globals.clear();
             });
+            runtime.block_on(crate::async_handle::assert_no_protocol_violations(&store));
             let _ = shutdown.send(());
         }
     }

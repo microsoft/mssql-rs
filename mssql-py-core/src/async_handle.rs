@@ -1011,8 +1011,11 @@ pub(crate) async fn mars_connection_with_settling_tail(
 /// server error, while the primary client carries its own INFO message from
 /// `BEGIN`.
 #[cfg(test)]
-pub(crate) async fn mars_connection_with_failing_cursor_drain()
--> (Arc<LogicalConnection>, tokio::sync::oneshot::Sender<()>) {
+pub(crate) async fn mars_connection_with_failing_cursor_drain() -> (
+    Arc<LogicalConnection>,
+    Arc<Mutex<mssql_mock_tds::ConnectionStore>>,
+    tokio::sync::oneshot::Sender<()>,
+) {
     use mssql_mock_tds::{
         ColumnDefinition, ColumnValue, InfoMessage, MockTdsServer, QueryResponse,
         ResultSetResponse, Row, SmpMockConfig, SqlDataType, TM_INFO_KEY, TerminalError,
@@ -1060,6 +1063,7 @@ pub(crate) async fn mars_connection_with_failing_cursor_drain()
             ],
         );
     }
+    let store = server.connection_store();
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
 
@@ -1106,7 +1110,39 @@ pub(crate) async fn mars_connection_with_failing_cursor_drain()
         );
     }
     assert!(connection.state.finish_execute(claim.operation_id, true));
-    (connection, shutdown)
+    (connection, store, shutdown)
+}
+
+/// Waits for every mock connection in `store` to close its transport and
+/// asserts that none recorded SMP/TDS protocol violations.
+#[cfg(test)]
+pub(crate) async fn assert_no_protocol_violations(
+    store: &Arc<Mutex<mssql_mock_tds::ConnectionStore>>,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        {
+            let store = store.lock().await;
+            let ids: Vec<u64> = store.all().keys().copied().collect();
+            if ids.iter().all(|&id| store.is_transport_closed(id)) {
+                for id in ids {
+                    if let Some(smp) = store.smp_details(id) {
+                        assert!(
+                            smp.protocol_violations.is_empty(),
+                            "SMP protocol violations on connection {id}: {:?}",
+                            smp.protocol_violations
+                        );
+                    }
+                }
+                return;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a mock connection is still open"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// Request types of the transaction manager requests the mock received.
@@ -1878,6 +1914,7 @@ mod tests {
             .expect("bind mock server")
             .with_smp_config(SmpMockConfig::default());
         let addr = server.local_addr();
+        let store = server.connection_store();
         let registry = server.query_registry();
         {
             let mut reg = registry.lock().await;
@@ -1994,6 +2031,8 @@ mod tests {
         ))
         .await
         .expect("clean MARS close");
+        drop(connection);
+        super::assert_no_protocol_violations(&store).await;
 
         let _ = shutdown_tx.send(());
         let _ = server_task.await;
@@ -2017,6 +2056,7 @@ mod tests {
             .expect("bind mock server")
             .with_smp_config(SmpMockConfig::default());
         let addr = server.local_addr();
+        let store = server.connection_store();
         server.query_registry().lock().await.register(
             "SELECT FAILS",
             QueryResponse::new(
@@ -2077,6 +2117,8 @@ mod tests {
         ))
         .await
         .expect("clean MARS close");
+        drop(connection);
+        super::assert_no_protocol_violations(&store).await;
         let _ = shutdown_tx.send(());
         let _ = server_task.await;
     }
@@ -2100,6 +2142,8 @@ mod tests {
             vec![5, 7],
             "BEGIN, then COMMIT"
         );
+        drop(connection);
+        super::assert_no_protocol_violations(&store).await;
         let _ = shutdown.send(());
     }
 
@@ -2192,6 +2236,8 @@ mod tests {
             vec![5, 7],
             "one BEGIN, one COMMIT"
         );
+        drop(connection);
+        super::assert_no_protocol_violations(&store).await;
         let _ = shutdown.send(());
         let _ = server_task.await;
     }
@@ -2215,6 +2261,8 @@ mod tests {
             vec![5, 7],
             "BEGIN, then COMMIT"
         );
+        drop(connection);
+        super::assert_no_protocol_violations(&store).await;
         let _ = shutdown.send(());
     }
 
@@ -2224,7 +2272,8 @@ mod tests {
         use pyo3::types::{PyAnyMethods, PyDict, PyList};
 
         for mode in [CloseMode::Commit, CloseMode::Rollback] {
-            let (connection, shutdown) = super::mars_connection_with_failing_cursor_drain().await;
+            let (connection, store, shutdown) =
+                super::mars_connection_with_failing_cursor_drain().await;
             let error =
                 LogicalConnection::wait_closed(connection.start_close(mode, CLOSE_TIMEOUT, None))
                     .await
@@ -2272,14 +2321,19 @@ mod tests {
                     ]
                 );
             });
+            drop(connection);
+            super::assert_no_protocol_violations(&store).await;
             let _ = shutdown.send(());
         }
     }
 
     /// A MARS connection to `mssql-mock-tds` with session recovery negotiated,
     /// so a connection that breaks while idle reconnects on its next command.
-    async fn recoverable_mars_connection()
-    -> (Arc<LogicalConnection>, tokio::sync::oneshot::Sender<()>) {
+    async fn recoverable_mars_connection() -> (
+        Arc<LogicalConnection>,
+        Arc<Mutex<mssql_mock_tds::ConnectionStore>>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         use mssql_mock_tds::{
             ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SmpMockConfig,
             SqlDataType,
@@ -2308,6 +2362,7 @@ mod tests {
             registry.register("SELECT BIG", ints(0..100_000));
             registry.set_session_recovery(true);
         }
+        let store = server.connection_store();
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
 
@@ -2329,7 +2384,7 @@ mod tests {
             .create_client(ctx, &datasource, None)
             .await
             .expect("MARS connect");
-        (Arc::new(LogicalConnection::new(client)), shutdown)
+        (Arc::new(LogicalConnection::new(client)), store, shutdown)
     }
 
     /// Runs `sql` on cursor `cursor_id` as an execute operation does, reading
@@ -2406,7 +2461,7 @@ mod tests {
     /// failing on the revoked one, over the one recovered connection.
     #[tokio::test]
     async fn mars_idle_cursor_takes_a_new_request_after_a_siblings_recovery() {
-        let (connection, shutdown) = recoverable_mars_connection().await;
+        let (connection, store, shutdown) = recoverable_mars_connection().await;
         for cursor_id in [1, 2] {
             assert!(
                 !run_on_cursor(&connection, cursor_id, "SELECT 1", true)
@@ -2426,6 +2481,8 @@ mod tests {
         assert_ne!(recovered, before);
         assert_eq!(cursor_generation(&connection, 2).await, recovered);
         assert_eq!(recoveries(&connection).await, 1);
+        drop(connection);
+        super::assert_no_protocol_violations(&store).await;
         let _ = shutdown.send(());
     }
 
@@ -2435,7 +2492,7 @@ mod tests {
     #[tokio::test]
     async fn mars_cursors_fail_after_a_break_with_results_pending_or_a_transaction_open() {
         for pending in [true, false] {
-            let (connection, shutdown) = recoverable_mars_connection().await;
+            let (connection, store, shutdown) = recoverable_mars_connection().await;
             if !pending {
                 let (begin, _) = connection.state.claim_connection_operation().unwrap();
                 connection
@@ -2471,6 +2528,8 @@ mod tests {
                 );
             }
             assert_eq!(recoveries(&connection).await, 0, "pending {pending}");
+            drop(connection);
+            super::assert_no_protocol_violations(&store).await;
             let _ = shutdown.send(());
         }
     }
@@ -2480,7 +2539,7 @@ mod tests {
     /// handle does not hold up sibling cursors.
     #[tokio::test]
     async fn mars_cursor_runs_while_the_handle_is_held() {
-        let (connection, shutdown) = recoverable_mars_connection().await;
+        let (connection, store, shutdown) = recoverable_mars_connection().await;
         assert!(
             !run_on_cursor(&connection, 1, "SELECT 1", true)
                 .await
@@ -2494,6 +2553,8 @@ mod tests {
         .await;
         drop(held);
         assert!(matches!(ran, Ok(Ok(false))), "{ran:?}");
+        drop(connection);
+        super::assert_no_protocol_violations(&store).await;
         let _ = shutdown.send(());
     }
 }

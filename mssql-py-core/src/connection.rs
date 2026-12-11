@@ -931,6 +931,11 @@ mod tests {
                 beside_pending.is_empty(),
                 "commit {commit}: {beside_pending:?}"
             );
+            drop(connection.tds_client.take());
+            drop(client);
+            connection
+                .runtime()
+                .block_on(crate::async_handle::assert_no_protocol_violations(&store));
             drop(shutdown);
         }
     }
@@ -946,7 +951,7 @@ mod tests {
         let crate::cursor::SyncMarsMock {
             runtime,
             client,
-            store: _,
+            store,
             shutdown,
         } = crate::cursor::SyncMarsMock::start(|_| {});
         let mut connection = PyCoreConnection {
@@ -1005,6 +1010,10 @@ mod tests {
         assert_eq!(connection.mars_requests.lock().unwrap().len(), 2);
         connection.close().unwrap();
         assert!(connection.mars_requests.lock().unwrap().is_empty());
+        drop(client);
+        connection
+            .runtime()
+            .block_on(crate::async_handle::assert_no_protocol_violations(&store));
         drop(shutdown);
     }
 }

@@ -1711,7 +1711,11 @@ async fn lease_with_a_settling_mars_request(
     manager: &AsyncPoolManager,
     attention_delay: Duration,
     in_transaction: bool,
-) -> (PoolLease, tokio::sync::oneshot::Sender<()>) {
+) -> (
+    PoolLease,
+    Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+    tokio::sync::oneshot::Sender<()>,
+) {
     use mssql_mock_tds::{
         ATTENTION_DELAY_KEY, ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row,
         SmpMockConfig, SqlDataType,
@@ -1725,6 +1729,7 @@ async fn lease_with_a_settling_mars_request(
         .unwrap()
         .with_smp_config(SmpMockConfig::default());
     let address = server.local_addr();
+    let store = server.connection_store();
     {
         let registry = server.query_registry();
         let mut registry = registry.lock().await;
@@ -1776,7 +1781,7 @@ async fn lease_with_a_settling_mars_request(
         usize::from(!in_transaction),
         "in_transaction: {in_transaction}"
     );
-    (first, shutdown)
+    (first, store, shutdown)
 }
 
 /// Release lets a dropped MARS request's session settle before rolling back, so
@@ -1786,7 +1791,7 @@ async fn lease_with_a_settling_mars_request(
 async fn release_waits_for_a_settling_mars_request_and_reuses_the_connection() {
     for in_transaction in [false, true] {
         let manager = manager(1);
-        let (mut first, shutdown) = lease_with_a_settling_mars_request(
+        let (mut first, store, shutdown) = lease_with_a_settling_mars_request(
             &manager,
             Duration::from_millis(300),
             in_transaction,
@@ -1809,6 +1814,9 @@ async fn release_waits_for_a_settling_mars_request_and_reuses_the_connection() {
         assert_eq!(reused.client_mut().client_connection_id(), id);
         assert!(quiescent(reused.client_mut()));
         assert_eq!(factory.calls.load(Ordering::SeqCst), 0);
+        drop(reused);
+        manager.shutdown().await.unwrap();
+        crate::async_handle::assert_no_protocol_violations(&store).await;
         let _ = shutdown.send(());
     }
 }
@@ -1816,7 +1824,7 @@ async fn release_waits_for_a_settling_mars_request_and_reuses_the_connection() {
 #[tokio::test]
 async fn release_discards_a_mars_connection_whose_dropped_request_outlasts_the_cleanup_budget() {
     let manager = manager(1);
-    let (first, shutdown) =
+    let (first, store, shutdown) =
         lease_with_a_settling_mars_request(&manager, Duration::from_secs(5), false).await;
     let start = Instant::now();
     assert!(matches!(
@@ -1833,6 +1841,9 @@ async fn release_discards_a_mars_connection_whose_dropped_request_outlasts_the_c
         .unwrap()
         .unwrap();
     assert!(slot.take_value().is_none());
+    drop(slot);
+    manager.shutdown().await.unwrap();
+    crate::async_handle::assert_no_protocol_violations(&store).await;
     let _ = shutdown.send(());
 }
 
@@ -1988,6 +1999,7 @@ async fn release_waits_for_its_rollbacks_settling_response_and_reuses_the_connec
             ..Default::default()
         });
     let address = server.local_addr();
+    let store = server.connection_store();
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(server.run_with_shutdown(shutdown_rx));
     let mut context = ClientContext::default();
@@ -2034,5 +2046,6 @@ async fn release_waits_for_its_rollbacks_settling_response_and_reuses_the_connec
     assert_eq!(factory.calls.load(Ordering::SeqCst), 0);
     drop(reused);
     manager.shutdown().await.unwrap();
+    crate::async_handle::assert_no_protocol_violations(&store).await;
     let _ = shutdown.send(());
 }

@@ -1098,11 +1098,11 @@ mod tests {
         }
         assert_eq!(rows, 100_000);
 
-        let store = store.lock().await;
-        let packets: Vec<_> = store
+        let guard = store.lock().await;
+        let packets: Vec<_> = guard
             .all()
             .keys()
-            .filter_map(|&id| store.smp_details(id))
+            .filter_map(|&id| guard.smp_details(id))
             .flat_map(|smp| smp.tds_packets.iter().cloned())
             .collect();
         let batches: Vec<u16> = packets
@@ -1118,7 +1118,7 @@ mod tests {
         assert_eq!(batches.len(), 2, "{batches:?}");
         assert_ne!(batches[0], batches[1]);
         assert_eq!(attentions, vec![batches[0]]);
-        drop(store);
+        drop(guard);
 
         let next = session.claim_execute(1).unwrap();
         {
@@ -1134,6 +1134,8 @@ mod tests {
             assert!(cursor.has_active_transaction());
         }
         assert!(session.finish_execute(next.operation_id, true));
+        drop(connection);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
         let _ = shutdown.send(());
     }
 }

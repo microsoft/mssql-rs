@@ -1616,7 +1616,7 @@ fn pooled(lease: crate::pool::session::PoolLease) -> Arc<LogicalConnection> {
 fn pooled_mars_cursors_overlap_and_release_for_reuse() {
     pyo3_async_runtimes::tokio::get_runtime().block_on(async {
         let manager = manager();
-        let (factory, _store, _registry, shutdown) = mars_pool_factory(
+        let (factory, store, _registry, shutdown) = mars_pool_factory(
             mssql_mock_tds::SmpMockConfig::default(),
             &[("SELECT A", 3), ("SELECT BIG", 50_000)],
             1,
@@ -1658,6 +1658,8 @@ fn pooled_mars_cursors_overlap_and_release_for_reuse() {
         .await
         .unwrap();
         manager.shutdown().await.unwrap();
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
         let _ = shutdown.send(());
     });
 }
@@ -1668,7 +1670,7 @@ fn pooled_mars_cursors_overlap_and_release_for_reuse() {
 fn pooled_mars_release_revokes_requests_of_the_previous_borrower() {
     pyo3_async_runtimes::tokio::get_runtime().block_on(async {
         let manager = manager();
-        let (factory, _store, _registry, shutdown) = mars_pool_factory(
+        let (factory, store, _registry, shutdown) = mars_pool_factory(
             mssql_mock_tds::SmpMockConfig::default(),
             &[("SELECT A", 1)],
             1,
@@ -1699,6 +1701,9 @@ fn pooled_mars_release_revokes_requests_of_the_previous_borrower() {
         .await
         .unwrap();
         manager.shutdown().await.unwrap();
+        drop(stale);
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
         let _ = shutdown.send(());
     });
 }
@@ -1760,6 +1765,8 @@ fn pooled_mars_commit_on_close_drains_and_settles_before_reuse() {
             assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
             drop(next);
             manager.shutdown().await.unwrap();
+            drop(factory);
+            crate::async_handle::assert_no_protocol_violations(&store).await;
             let _ = shutdown.send(());
         }
     });
@@ -1772,7 +1779,7 @@ fn pooled_mars_commit_on_close_drains_and_settles_before_reuse() {
 fn pooled_mars_dirty_drop_in_a_transaction_discards_the_connection() {
     pyo3_async_runtimes::tokio::get_runtime().block_on(async {
         let manager = manager();
-        let (factory, _store, _registry, shutdown) = mars_pool_factory(
+        let (factory, store, _registry, shutdown) = mars_pool_factory(
             mssql_mock_tds::SmpMockConfig::default(),
             &[("SELECT BIG", 50_000)],
             2,
@@ -1807,6 +1814,8 @@ fn pooled_mars_dirty_drop_in_a_transaction_discards_the_connection() {
         assert_eq!(factory.calls.load(Ordering::SeqCst), 2);
         drop(next);
         manager.shutdown().await.unwrap();
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
         let _ = shutdown.send(());
     });
 }
@@ -1866,6 +1875,8 @@ fn pooled_mars_cleanup_past_its_budget_discards_and_frees_capacity() {
         assert_ne!(next.client_mut().client_connection_id(), physical);
         drop(next);
         manager.shutdown().await.unwrap();
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
         let _ = shutdown.send(());
     });
 }
@@ -1874,11 +1885,11 @@ fn pooled_mars_cleanup_past_its_budget_discards_and_frees_capacity() {
 #[test]
 fn pooled_mars_request_creation_rejects_a_foreign_runtime() {
     let runtime = pyo3_async_runtimes::tokio::get_runtime();
-    let (manager, factory, shutdown) = runtime.block_on(async {
+    let (manager, factory, store, shutdown) = runtime.block_on(async {
         let manager = manager();
-        let (factory, _store, _registry, shutdown) =
+        let (factory, store, _registry, shutdown) =
             mars_pool_factory(mssql_mock_tds::SmpMockConfig::default(), &[], 1).await;
-        (manager, factory, shutdown)
+        (manager, factory, store, shutdown)
     });
     let lease = runtime.block_on(acquire(&manager, &factory));
     let lease = std::thread::spawn(move || {
@@ -1903,6 +1914,8 @@ fn pooled_mars_request_creation_rejects_a_foreign_runtime() {
         assert!(lease.create_mars_request().is_ok());
         drop(lease);
         manager.shutdown().await.unwrap();
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
         let _ = shutdown.send(());
     });
 }
@@ -1914,7 +1927,7 @@ fn pooled_mars_request_creation_rejects_a_foreign_runtime() {
 fn pooled_mars_close_racing_request_creation_returns_an_idle_connection() {
     pyo3_async_runtimes::tokio::get_runtime().block_on(async {
         let manager = manager();
-        let (factory, _store, _registry, shutdown) = mars_pool_factory(
+        let (factory, store, _registry, shutdown) = mars_pool_factory(
             mssql_mock_tds::SmpMockConfig::default(),
             &[("SELECT A", 1)],
             2,
@@ -1947,6 +1960,8 @@ fn pooled_mars_close_racing_request_creation_returns_an_idle_connection() {
         .await
         .unwrap();
         manager.shutdown().await.unwrap();
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
         let _ = shutdown.send(());
     });
 }
@@ -1957,7 +1972,7 @@ fn pooled_mars_close_racing_request_creation_returns_an_idle_connection() {
 fn pooled_mars_sql_error_on_one_cursor_keeps_the_sibling_and_the_connection() {
     pyo3_async_runtimes::tokio::get_runtime().block_on(async {
         let manager = manager();
-        let (factory, _store, registry, shutdown) = mars_pool_factory(
+        let (factory, store, registry, shutdown) = mars_pool_factory(
             mssql_mock_tds::SmpMockConfig::default(),
             &[("SELECT BIG", 50_000)],
             1,
@@ -2007,6 +2022,8 @@ fn pooled_mars_sql_error_on_one_cursor_keeps_the_sibling_and_the_connection() {
         assert_eq!(next.client_mut().client_connection_id(), physical);
         drop(next);
         manager.shutdown().await.unwrap();
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
         let _ = shutdown.send(());
     });
 }
@@ -2017,7 +2034,7 @@ fn pooled_mars_sql_error_on_one_cursor_keeps_the_sibling_and_the_connection() {
 fn pooled_mars_acknowledged_cancel_keeps_the_sibling_and_releases_idle() {
     pyo3_async_runtimes::tokio::get_runtime().block_on(async {
         let manager = manager();
-        let (factory, _store, _registry, shutdown) = mars_pool_factory(
+        let (factory, store, _registry, shutdown) = mars_pool_factory(
             mssql_mock_tds::SmpMockConfig::default(),
             &[("SELECT BIG", 50_000), ("SELECT OTHER", 50_000)],
             1,
@@ -2058,6 +2075,8 @@ fn pooled_mars_acknowledged_cancel_keeps_the_sibling_and_releases_idle() {
         assert!(!next.client_mut().reset_pending());
         drop(next);
         manager.shutdown().await.unwrap();
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
         let _ = shutdown.send(());
     });
 }

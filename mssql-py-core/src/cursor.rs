@@ -1973,6 +1973,15 @@ impl SyncMarsMock {
         self.runtime
             .block_on(async { self.client.lock().await.active_mars_request_count() })
     }
+
+    pub(crate) fn finish(self) {
+        drop(self.client);
+        self.runtime
+            .block_on(crate::async_handle::assert_no_protocol_violations(
+                &self.store,
+            ));
+        let _ = self.shutdown.send(());
+    }
 }
 
 /// A one-column `INT` result for [`SyncMarsMock`]'s registry.
@@ -2358,7 +2367,7 @@ mod tests {
         const RESET_ANSWERED_AFTER: Duration = Duration::from_secs(3);
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let (client, carrier, shutdown) = runtime.block_on(async {
+        let (client, carrier, store, shutdown) = runtime.block_on(async {
             let server = MockTdsServer::new("127.0.0.1:0")
                 .await
                 .unwrap()
@@ -2410,7 +2419,7 @@ mod tests {
                 drop(store);
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            (client, carrier, shutdown)
+            (client, carrier, store, shutdown)
         });
         let client = Arc::new(tokio::sync::Mutex::new(client));
         let request = runtime
@@ -2465,6 +2474,8 @@ mod tests {
             carrier.await.unwrap().unwrap();
             drop(cursor);
             client.lock().await.close_connection().await.unwrap();
+            drop(client);
+            crate::async_handle::assert_no_protocol_violations(&store).await;
         });
         let _ = shutdown.send(());
     }
@@ -2702,7 +2713,7 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
         }
         settles_and_runs_next(&mock, &mut cursor, &format!("arrow {arrow}: {result:?}"));
         drop(cursor);
-        let _ = mock.shutdown.send(());
+        mock.finish();
         (result, elapsed)
     }
 
@@ -2973,7 +2984,7 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
                 "arrow {arrow}: {result:?}"
             );
             drop(cursor);
-            let _ = mock.shutdown.send(());
+            mock.finish();
         }
     }
 
@@ -3005,6 +3016,7 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
                 );
             }
         }
+        mock.finish();
     }
 
     /// A cursor collected with unread rows inside a transaction drains its MARS
@@ -3042,6 +3054,8 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
                 .runtime
                 .block_on(async { mock.client.lock().await.is_connection_dead() })
         );
+        drop(sibling);
+        mock.finish();
     }
 
     fn generation(mock: &super::SyncMarsMock, cursor: &PyCoreCursor) -> u64 {
@@ -3110,6 +3124,8 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
             }
         });
         assert_eq!(mock.active_requests(), 0);
+        drop(cursors);
+        mock.finish();
     }
 
     /// A break with results pending, or inside a transaction, is not recovered:
@@ -3164,6 +3180,9 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
                 "pending {pending}: {failed:?}"
             );
             assert_eq!(recoveries(&mock), 0, "pending {pending}");
+            drop(busy);
+            drop(idle);
+            mock.finish();
         }
     }
 
@@ -3192,5 +3211,7 @@ EXEC sp_tablecollations_100 N'[dbo].[t]';"#;
             drop(held);
             assert!(matches!(ran, Ok(Ok(()))), "{ran:?}");
         });
+        drop(cursor);
+        mock.finish();
     }
 }

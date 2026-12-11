@@ -641,6 +641,23 @@ impl MockServer {
             );
         });
     }
+
+    /// Asserts that no accepted MARS connection recorded SMP/TDS protocol
+    /// violations.
+    pub(crate) fn assert_no_protocol_violations(&self) {
+        self.server_runtime.block_on(async {
+            let store = self.connection_store.lock().await;
+            for &id in store.all().keys() {
+                if let Some(smp) = store.smp_details(id) {
+                    assert!(
+                        smp.protocol_violations.is_empty(),
+                        "SMP protocol violations on connection {id}: {:?}",
+                        smp.protocol_violations
+                    );
+                }
+            }
+        });
+    }
 }
 
 /// Arms `stmt` with a pending `sp_unprepare` that will actually reach the wire.
@@ -679,6 +696,9 @@ impl Drop for MockServer {
             let _ = self.server_runtime.block_on(async {
                 tokio::time::timeout(std::time::Duration::from_secs(2), handle).await
             });
+        }
+        if !std::thread::panicking() {
+            self.assert_no_protocol_violations();
         }
     }
 }
