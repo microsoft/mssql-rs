@@ -23,6 +23,7 @@ Crate-specific requirements for changes under `mssql-odbc/`.
 - [7.1.2. Locking rules](#712-locking-rules-mirroring-msodbcsql)
 - [7.2. Descriptor writes during a fetch or execute](#72-descriptor-writes-during-a-fetch-or-execute)
 - [7.3. Prepared parameter definitions](#73-prepared-parameter-definitions)
+- [7.4. Cached server session state under MARS](#74-cached-server-session-state-under-mars)
 - [8. FFI boundary conventions](#8-ffi-boundary-conventions)
 - [9. Types and casts](#9-types-and-casts)
 - [10. Testing](#10-testing)
@@ -503,6 +504,24 @@ on; these guarantees were verified against msodbcsql's behavior.
   [diagnostic contract](https://learn.microsoft.com/sql/odbc/reference/syntax/sqlbindparameter-function#diagnostics)).
   Cover valid mutations before DAE starts or after it ends, not a new deferred
   invalidation protocol for out-of-contract rebinding.
+
+### 7.4. Cached server session state under MARS
+
+The driver may skip a round trip when a request asks for the value it believes
+the server already holds: the current catalog, language, isolation level,
+`TEXTSIZE` or another SET option. Under MARS that belief can go stale without
+notice. A request that overlapped the change can restore its own, older
+environment when it ends, and most SET options have no ENVCHANGE type to
+announce a change (MS-TDS 2.2.7.9).
+
+- For each cached value, list the server events that change it and confirm the
+  driver observes every one.
+- Once another request overlapped a change, distrust the cache: send the next
+  same-value request to the server, or ask the server before answering from the
+  cache.
+- Test both sides: an overlap row, with a sibling statement running across the
+  change, asserting that the next statement re-sends; and a no-overlap row
+  pinning the saved round trip.
 
 ## 8. FFI boundary conventions
 

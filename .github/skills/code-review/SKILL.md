@@ -445,6 +445,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   and ask for a table test asserting each wrapper reports its inner stream's value, for every value
   it can take. Known gap: `Stream::abort` and `Stream::channel_binding_token` keep default bodies
   that several wrappers do not override (#998).
+- **A client cache of server session state is not trusted under MARS.** A same-value
+  shortcut that skips a round trip because the client "knows" the database, language,
+  isolation level, `TEXTSIZE` or another SET option goes stale once another request
+  overlapped: that request can change the state when it ends, and most SET options have
+  no ENVCHANGE type to announce it (MS-TDS 2.2.7.9). For each cache, list the server
+  events that change it; ask for an overlap row asserting the next statement re-sends
+  and a no-overlap row pinning the saved round trip.
 - **Callers must adopt the generation they were admitted under.** An operation that can
   trigger connection recovery, or race with a sibling's recovery between its validity
   check and its admission, must not keep using a handle or session from the old
