@@ -4318,6 +4318,17 @@ impl TdsRequest {
         unless_active: bool,
     ) -> TdsResult<bool> {
         self.verify_generation()?;
+        self.discard_interrupted();
+        if self
+            .inner
+            .as_ref()
+            .is_some_and(|client| client.has_active_streamed_write())
+        {
+            return Err(Error::UsageError(
+                "Cannot begin transaction while a streamed parameter write is active on this request"
+                    .to_string(),
+            ));
+        }
         let outcome = Box::pin(self.mars.send_shared_transaction_request(
             TransactionManagementType::Begin(
                 crate::message::transaction_management::CreateTxnParams {

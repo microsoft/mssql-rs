@@ -5304,6 +5304,286 @@ async fn mock_mars_request_beside_a_settling_one_keeps_the_environment_unknown()
     assert!(objections.is_empty(), "{objections:?}");
 }
 
+/// Calling a transaction-barrier write entry point or a cursor RPC on a handle
+/// whose own streamed parameter write is still parked (`NeedData`, holding the
+/// `txn_barrier` read guard) must fail at once with `UsageError` rather than
+/// deadlocking on the barrier or corrupting the stream. Covers both
+/// `TdsRequest` BEGIN entry points (via `begin_sp_executesql` and via
+/// `acquire_session_mut` + `begin_execute_prepared`), all four
+/// `*_transaction_shared` entry points on both the primary client and a leased
+/// session, and cursor RPCs while a streamed write is active. The parked stream
+/// still completes cleanly afterwards, and a sibling's `*_transaction_shared`
+/// still succeeds once a separate request finishes its stream.
+#[tokio::test]
+async fn mock_mars_active_streamed_write_rejects_conflicting_transaction_and_cursor_calls() {
+    use mssql_tds::connection::cursor_ops::CursorClient;
+    use mssql_tds::connection::tds_client::{PreparedStatement, StreamedParamStatus};
+    use mssql_tds::cursor::{CursorConcurrency, CursorScrollOption};
+
+    let (addr, registry, store, shutdown_tx, server_handle) =
+        start_mars_server(SmpMockConfig::default()).await;
+    {
+        let mut reg = registry.lock().await;
+        reg.register(STREAMED_CARRIER, int_rows_response("v", &[1]));
+        reg.register("SELECT 1", int_rows_response("v", &[1]));
+    }
+    let mut client = connect_client(mars_context(addr), addr)
+        .await
+        .expect("MARS connect");
+    let bound = Duration::from_millis(500);
+    let mut failures: Vec<String> = Vec::new();
+    let mut check_usage =
+        |label: &str, outcome: Result<mssql_tds::core::TdsResult<()>, _>| match outcome {
+            Ok(Err(Error::UsageError(_))) => {}
+            Ok(other) => failures.push(format!("{label}: expected UsageError, got {other:?}")),
+            Err(_) => failures.push(format!("{label}: timed out (self-deadlock)")),
+        };
+
+    // 1. TdsRequest with an active streamed write via begin_sp_executesql.
+    {
+        let mut req = client.create_request().unwrap();
+        let status = req
+            .begin_sp_executesql(STREAMED_CARRIER.to_string(), vec![streamed_value()], ())
+            .await
+            .unwrap();
+        assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+
+        check_usage(
+            "TdsRequest(begin_sp_executesql)::begin_transaction_with_options",
+            tokio::time::timeout(
+                bound,
+                req.begin_transaction_with_options(
+                    TransactionIsolationLevel::ReadCommitted,
+                    None,
+                    (),
+                ),
+            )
+            .await,
+        );
+        check_usage(
+            "TdsRequest(begin_sp_executesql)::begin_transaction_if_none",
+            tokio::time::timeout(bound, async {
+                req.begin_transaction_if_none(TransactionIsolationLevel::ReadCommitted, None, ())
+                    .await
+                    .map(drop)
+            })
+            .await,
+        );
+
+        req.write_streamed_chunk(&[0x41, 0x00]).await.unwrap();
+        let done = req.end_streamed_param().await.unwrap();
+        assert!(matches!(
+            done,
+            StreamedParamStatus::Complete(StatementResult::Rows)
+        ));
+        assert_eq!(expect_int(&req.next_row().await.unwrap().unwrap()), 1);
+        req.close_query().await.unwrap();
+    }
+
+    // 2. TdsRequest with an active streamed write via acquire_session_mut + begin_execute_prepared.
+    {
+        let mut req = client.create_request().unwrap();
+        let mut prepared = PreparedStatement::new(STREAMED_CARRIER.to_string());
+        let mut orphaned = None;
+        let status = {
+            let session = req.acquire_session_mut(true, None, None).await.unwrap();
+            session
+                .begin_execute_prepared(&mut prepared, vec![streamed_value()], &mut orphaned, ())
+                .await
+                .unwrap()
+        };
+        assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+
+        check_usage(
+            "TdsRequest(begin_execute_prepared)::begin_transaction_with_options",
+            tokio::time::timeout(
+                bound,
+                req.begin_transaction_with_options(
+                    TransactionIsolationLevel::ReadCommitted,
+                    None,
+                    (),
+                ),
+            )
+            .await,
+        );
+        check_usage(
+            "TdsRequest(begin_execute_prepared)::begin_transaction_if_none",
+            tokio::time::timeout(bound, async {
+                req.begin_transaction_if_none(TransactionIsolationLevel::ReadCommitted, None, ())
+                    .await
+                    .map(drop)
+            })
+            .await,
+        );
+
+        req.write_streamed_chunk(&[0x41, 0x00]).await.unwrap();
+        let done = {
+            let session = req.acquire_session_mut(true, None, None).await.unwrap();
+            session
+                .end_execute_prepared_param(&mut prepared, &mut orphaned)
+                .await
+                .unwrap()
+        };
+        assert!(matches!(
+            done,
+            StreamedParamStatus::Complete(StatementResult::Rows)
+        ));
+        req.close_query().await.unwrap();
+    }
+
+    // 3. Primary TdsClient with an active streamed write.
+    {
+        let status = client
+            .begin_sp_executesql(STREAMED_CARRIER.to_string(), vec![streamed_value()], ())
+            .await
+            .unwrap();
+        assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+
+        check_usage(
+            "primary::begin_transaction_shared",
+            tokio::time::timeout(
+                bound,
+                client.begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ()),
+            )
+            .await,
+        );
+        check_usage(
+            "primary::commit_transaction_shared",
+            tokio::time::timeout(bound, client.commit_transaction_shared(None, ())).await,
+        );
+        check_usage(
+            "primary::rollback_transaction_shared",
+            tokio::time::timeout(bound, client.rollback_transaction_shared(None, ())).await,
+        );
+        check_usage(
+            "primary::save_transaction_shared",
+            tokio::time::timeout(bound, client.save_transaction_shared("sp".to_string())).await,
+        );
+        check_usage(
+            "primary::cursor_open",
+            tokio::time::timeout(bound, async {
+                client
+                    .cursor_open(
+                        "SELECT 1",
+                        CursorScrollOption::FORWARD_ONLY,
+                        CursorConcurrency::READONLY,
+                        1,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map(drop)
+            })
+            .await,
+        );
+
+        client.write_streamed_chunk(&[0x41, 0x00]).await.unwrap();
+        let done = client.end_streamed_param().await.unwrap();
+        assert!(matches!(
+            done,
+            StreamedParamStatus::Complete(StatementResult::Rows)
+        ));
+        assert_eq!(expect_int(&client.next_row().await.unwrap().unwrap()), 1);
+        client.close_query().await.unwrap();
+    }
+
+    // 4. MarsSessionLease with an active streamed write.
+    {
+        let handle = client.mars_handle().unwrap();
+        let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+        let status = lease
+            .begin_sp_executesql(STREAMED_CARRIER.to_string(), vec![streamed_value()], ())
+            .await
+            .unwrap();
+        assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+
+        check_usage(
+            "lease::begin_transaction_shared",
+            tokio::time::timeout(
+                bound,
+                lease.begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ()),
+            )
+            .await,
+        );
+        check_usage(
+            "lease::commit_transaction_shared",
+            tokio::time::timeout(bound, lease.commit_transaction_shared(None, ())).await,
+        );
+        check_usage(
+            "lease::rollback_transaction_shared",
+            tokio::time::timeout(bound, lease.rollback_transaction_shared(None, ())).await,
+        );
+        check_usage(
+            "lease::save_transaction_shared",
+            tokio::time::timeout(bound, lease.save_transaction_shared("sp".to_string())).await,
+        );
+        check_usage(
+            "lease::cursor_open",
+            tokio::time::timeout(bound, async {
+                lease
+                    .cursor_open(
+                        "SELECT 1",
+                        CursorScrollOption::FORWARD_ONLY,
+                        CursorConcurrency::READONLY,
+                        1,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map(drop)
+            })
+            .await,
+        );
+
+        lease.write_streamed_chunk(&[0x41, 0x00]).await.unwrap();
+        let done = lease.end_streamed_param().await.unwrap();
+        assert!(matches!(
+            done,
+            StreamedParamStatus::Complete(StatementResult::Rows)
+        ));
+        assert_eq!(expect_int(&lease.next_row().await.unwrap().unwrap()), 1);
+        lease.close_query().await.unwrap();
+        lease.release();
+    }
+
+    // No transaction manager packet (0x0E) went out for any rejected call.
+    assert_eq!(request_count(&store, 0x0E).await, 0);
+
+    // 5. Positive control: a separate handle's `*_transaction_shared` waits for
+    //    another request's streamed write to finish instead of rejecting.
+    {
+        let mut req = client.create_request().unwrap();
+        let status = req
+            .begin_sp_executesql(STREAMED_CARRIER.to_string(), vec![streamed_value()], ())
+            .await
+            .unwrap();
+        assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+
+        let (begun, ended) = tokio::join!(
+            client.begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ()),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                req.write_streamed_chunk(&[0x41, 0x00]).await?;
+                req.end_streamed_param().await
+            }
+        );
+        begun.expect("cross-handle begin_transaction_shared succeeds once sibling finishes stream");
+        assert!(matches!(
+            ended.unwrap(),
+            StreamedParamStatus::Complete(StatementResult::Rows)
+        ));
+        req.close_query().await.unwrap();
+        client.commit_transaction_shared(None, ()).await.unwrap();
+    }
+
+    client.close_connection().await.unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    let objections = mock_objections(&store).await;
+    assert!(objections.is_empty(), "{objections:?}");
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// A response whose final DONE arrives in a packet without EOM, followed by a
 /// packet carrying only EOM, has ended when that DONE is read: its outputs are
 /// kept and its session is cached once the last packet is read, with no

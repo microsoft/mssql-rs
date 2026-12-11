@@ -1597,6 +1597,19 @@ impl TdsClient {
             .is_some_and(NetworkTransport::smp_closed_by_server)
     }
 
+    fn mars_for_shared_transaction(&self, method: &str) -> TdsResult<&Arc<MarsConnection>> {
+        let mars = self
+            .mars
+            .as_ref()
+            .ok_or_else(|| UsageError(format!("{method} requires a MARS-enabled connection")))?;
+        if self.has_active_streamed_write() {
+            return Err(UsageError(format!(
+                "Cannot call {method} while a streamed parameter write is active on this client"
+            )));
+        }
+        Ok(mars)
+    }
+
     /// Begins a shared connection-scoped transaction on a MARS connection via `&self`.
     ///
     /// The server's informational messages for the request are discarded, as
@@ -1608,9 +1621,7 @@ impl TdsClient {
         name: Option<String>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        let mars = self.mars.as_ref().ok_or_else(|| {
-            UsageError("begin_transaction_shared requires a MARS-enabled connection".into())
-        })?;
+        let mars = self.mars_for_shared_transaction("begin_transaction_shared")?;
         let opts = options.into();
         mars.execute_shared_transaction_request(
             TransactionManagementType::Begin(CreateTxnParams {
@@ -1629,9 +1640,7 @@ impl TdsClient {
         name: Option<String>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        let mars = self.mars.as_ref().ok_or_else(|| {
-            UsageError("commit_transaction_shared requires a MARS-enabled connection".into())
-        })?;
+        let mars = self.mars_for_shared_transaction("commit_transaction_shared")?;
         let opts = options.into();
         mars.execute_shared_transaction_request(
             TransactionManagementType::Commit {
@@ -1650,9 +1659,7 @@ impl TdsClient {
         name: Option<String>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        let mars = self.mars.as_ref().ok_or_else(|| {
-            UsageError("rollback_transaction_shared requires a MARS-enabled connection".into())
-        })?;
+        let mars = self.mars_for_shared_transaction("rollback_transaction_shared")?;
         let opts = options.into();
         mars.execute_shared_transaction_request(
             TransactionManagementType::Rollback {
@@ -1667,9 +1674,7 @@ impl TdsClient {
 
     /// Creates a transaction savepoint on a MARS connection via `&self`.
     pub async fn save_transaction_shared(&self, name: String) -> TdsResult<()> {
-        let mars = self.mars.as_ref().ok_or_else(|| {
-            UsageError("save_transaction_shared requires a MARS-enabled connection".into())
-        })?;
+        let mars = self.mars_for_shared_transaction("save_transaction_shared")?;
         mars.execute_shared_transaction_request(
             TransactionManagementType::Save(name),
             ExecuteOptions::default(),

@@ -272,7 +272,7 @@ impl TdsClient {
             ));
         }
 
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
@@ -352,7 +352,7 @@ impl TdsClient {
             ));
         }
 
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
@@ -443,7 +443,7 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
@@ -547,7 +547,7 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
@@ -608,7 +608,7 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
@@ -697,7 +697,7 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
@@ -788,7 +788,7 @@ impl TdsClient {
             ));
         }
 
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
@@ -905,7 +905,7 @@ impl TdsClient {
             ));
         }
 
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
@@ -979,7 +979,7 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<CursorPrepareResponse> {
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
@@ -1078,7 +1078,7 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
