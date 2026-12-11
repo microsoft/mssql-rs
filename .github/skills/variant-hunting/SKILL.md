@@ -36,7 +36,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands, SMP
      flow-control window rollover, a MARS response ending with its final DONE in the EOM packet
      vs a payload-free EOM packet still owed after it — `SmpMockConfig::empty_eom_after_response`
-     and `empty_eom_delay`).
+     and `empty_eom_delay` — crossed with direct-session escape hatches that leave the session
+     attached before a shared transaction request or carrier-guard wait).
    - **Cross-path / sibling features:** same encoder, framing, cancellation, or error-mapping path
      used by another request type or another crate (`mssql-tds`, `mssql-odbc`, `mssql-py-core`,
      `mssql-js`, `mssql-rs`, `mssql-sqlcmd`). Harnesses that share a measurement mechanism are

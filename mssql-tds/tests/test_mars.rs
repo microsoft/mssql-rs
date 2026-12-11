@@ -5706,6 +5706,338 @@ async fn mock_mars_recovery_refreshes_connection_identity_trace_and_negotiated_s
     }
 }
 
+/// Finishing a command through `TdsRequest::acquire_session_mut` leaves the
+/// session attached to the request. Calling either request `BEGIN` method
+/// afterwards must settle that finished session (and any acknowledged reset
+/// carrier guard) before shared transaction admission so a pending empty-EOM
+/// tail does not race `TM_BEGIN` (SQL Server error 3988), while an open result
+/// set stays attached and readable. A retained `MarsSessionLease`'s own
+/// `&mut self` transaction request drains its session's tail before writing.
+#[tokio::test]
+async fn mock_mars_request_begin_settles_acquire_session_mut_tail_and_reset_before_tm() {
+    use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+
+    // 1 & 2. Both TdsRequest BEGIN methods settle a finished acquire_session_mut
+    // command whose empty EOM tail is delayed, avoiding 3988.
+    for if_none in [false, true] {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig {
+                empty_eom_after_response: true,
+                empty_eom_delay: Some(Duration::from_millis(200)),
+                ..Default::default()
+            })
+            .await;
+        registry
+            .lock()
+            .await
+            .register("SELECT 1", int_rows_response("v", &[1]));
+
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        let mut request = client.create_request().unwrap();
+        {
+            let session = request.acquire_session_mut(true, None, None).await.unwrap();
+            assert_eq!(
+                session.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            assert_eq!(expect_int(&session.next_row().await.unwrap().unwrap()), 1);
+            assert!(session.next_row().await.unwrap().is_none());
+            session.close_query().await.unwrap();
+        }
+
+        if if_none {
+            assert!(
+                request
+                    .begin_transaction_if_none(TransactionIsolationLevel::ReadCommitted, None, ())
+                    .await
+                    .unwrap(),
+                "begin_transaction_if_none must succeed after settling tail"
+            );
+        } else {
+            request
+                .begin_transaction_with_options(TransactionIsolationLevel::ReadCommitted, None, ())
+                .await
+                .unwrap();
+        }
+        assert!(request.has_active_transaction());
+        assert!(client.has_active_transaction());
+        let settled = client.mars_unparsed_settlements().unwrap();
+        assert_eq!(settled.attentions, 0, "if_none={if_none}: {settled:?}");
+        assert!(settled.tails >= 1, "if_none={if_none}: {settled:?}");
+
+        let smp = first_smp_details(&store).await;
+        assert!(
+            smp.tm_requests_beside_pending.is_empty(),
+            "if_none={if_none}: TM sent beside pending response: {:?}",
+            smp.tm_requests_beside_pending
+        );
+
+        client.commit_transaction_shared(None, ()).await.unwrap();
+        drop(request);
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+        let objections = mock_objections(&store).await;
+        assert!(objections.is_empty(), "if_none={if_none}: {objections:?}");
+    }
+
+    // 3. An acknowledged reset carried via acquire_session_mut (with delayed tail)
+    // must settle its reset guard and tail before request BEGIN, avoiding a
+    // ResetPhase::InFlight self-deadlock and 3988.
+    {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig {
+                empty_eom_after_response: true,
+                empty_eom_delay: Some(Duration::from_millis(200)),
+                ..Default::default()
+            })
+            .await;
+        registry
+            .lock()
+            .await
+            .register("SELECT 1", int_rows_response("v", &[1]));
+
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        client.try_prepare_reset_connection(false).unwrap();
+        let mut request = client.create_request().unwrap();
+        {
+            let session = request.acquire_session_mut(true, None, None).await.unwrap();
+            assert_eq!(
+                session.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            assert_eq!(expect_int(&session.next_row().await.unwrap().unwrap()), 1);
+            assert!(session.next_row().await.unwrap().is_none());
+            session.close_query().await.unwrap();
+        }
+
+        request
+            .begin_transaction_with_options(
+                TransactionIsolationLevel::ReadCommitted,
+                None,
+                ExecuteOptions {
+                    timeout: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("request BEGIN must settle acked reset guard instead of self-deadlocking");
+        assert!(request.has_active_transaction());
+        assert!(!client.reset_pending());
+
+        let smp = first_smp_details(&store).await;
+        assert_eq!(smp.reset_connection_count, 1);
+        assert!(
+            smp.tm_requests_beside_pending.is_empty(),
+            "TM sent beside pending response: {:?}",
+            smp.tm_requests_beside_pending
+        );
+
+        client.commit_transaction_shared(None, ()).await.unwrap();
+        drop(request);
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+        let objections = mock_objections(&store).await;
+        assert!(objections.is_empty(), "{objections:?}");
+    }
+
+    // 4. An open result set acquired via acquire_session_mut (including one that
+    // carried an acknowledged RESETCONNECTIONSKIPTRAN) must settle its reset
+    // guard while keeping the open result set attached and readable across
+    // request BEGIN.
+    {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        registry
+            .lock()
+            .await
+            .register("SELECT 1, 2", int_rows_response("v", &[11, 22]));
+
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        client
+            .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+            .await
+            .unwrap();
+        client.try_prepare_reset_connection(true).unwrap();
+        let mut request = client.create_request().unwrap();
+        {
+            let session = request.acquire_session_mut(true, None, None).await.unwrap();
+            assert_eq!(
+                session
+                    .execute("SELECT 1, 2".to_string(), ())
+                    .await
+                    .unwrap(),
+                StatementResult::Rows
+            );
+            assert_eq!(expect_int(&session.next_row().await.unwrap().unwrap()), 11);
+        }
+
+        assert!(
+            !request
+                .begin_transaction_if_none(
+                    TransactionIsolationLevel::ReadCommitted,
+                    None,
+                    ExecuteOptions {
+                        timeout: Some(5),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+        );
+        request
+            .begin_transaction_with_options(
+                TransactionIsolationLevel::ReadCommitted,
+                None,
+                ExecuteOptions {
+                    timeout: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!client.reset_pending());
+        assert!(request.has_open_batch());
+        assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 22);
+        assert!(request.next_row().await.unwrap().is_none());
+
+        let smp = first_smp_details(&store).await;
+        assert_eq!(smp.reset_connection_count, 1);
+
+        client.commit_transaction_shared(None, ()).await.unwrap();
+        drop(request);
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+        let objections = mock_objections(&store).await;
+        assert!(objections.is_empty(), "{objections:?}");
+    }
+
+    // 5. Control: a retained MarsSessionLease's own &mut self BEGIN/COMMIT drains
+    // its session's delayed empty EOM tail before writing the TM packet.
+    {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig {
+                empty_eom_after_response: true,
+                empty_eom_delay: Some(Duration::from_millis(200)),
+                ..Default::default()
+            })
+            .await;
+        registry
+            .lock()
+            .await
+            .register("SELECT 1", int_rows_response("v", &[1]));
+
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        let handle = client.mars_handle().unwrap();
+        let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+        assert_eq!(
+            lease.execute("SELECT 1".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        assert_eq!(expect_int(&lease.next_row().await.unwrap().unwrap()), 1);
+        assert!(lease.next_row().await.unwrap().is_none());
+        lease.close_query().await.unwrap();
+
+        lease
+            .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+            .await
+            .unwrap();
+        lease.commit_transaction(None, None).await.unwrap();
+        let smp = first_smp_details(&store).await;
+        assert!(
+            smp.tm_requests_beside_pending.is_empty(),
+            "lease TM sent beside pending response: {:?}",
+            smp.tm_requests_beside_pending
+        );
+
+        lease.release();
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+        let objections = mock_objections(&store).await;
+        assert!(objections.is_empty(), "{objections:?}");
+    }
+
+    // 6. Dropping a command future started directly on `acquire_session_mut`
+    // marks the attached session interrupted; request BEGIN must settle it via
+    // `discard_interrupted()` before shared admission instead of sending
+    // TM_BEGIN beside the pending query.
+    {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        registry.lock().await.register(
+            "SELECT 1",
+            int_rows_response("v", &[1]).with_delay(Duration::from_millis(400)),
+        );
+
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        let mut request = client.create_request().unwrap();
+        {
+            let session = request.acquire_session_mut(true, None, None).await.unwrap();
+            {
+                let exec = session.execute("SELECT 1".to_string(), ());
+                tokio::pin!(exec);
+                tokio::select! {
+                    res = &mut exec => panic!("expected delayed SELECT 1 to remain in flight: {res:?}"),
+                    () = async {
+                        loop {
+                            let sent = {
+                                let s = store.lock().await;
+                                s.all()
+                                    .keys()
+                                    .next()
+                                    .and_then(|&id| s.smp_details(id))
+                                    .is_some_and(|d| d.tds_packets.iter().any(|p| p.packet_type == 0x01))
+                            };
+                            if sent {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    } => {}
+                }
+            }
+            assert!(!session.has_open_batch());
+        }
+
+        request
+            .begin_transaction_with_options(TransactionIsolationLevel::ReadCommitted, None, ())
+            .await
+            .expect(
+                "request BEGIN must settle dropped acquire_session_mut command before TM_BEGIN",
+            );
+        assert!(request.has_active_transaction());
+        let settled = client.mars_unparsed_settlements().unwrap();
+        assert_eq!(settled.attentions, 1, "{settled:?}");
+        let smp = first_smp_details(&store).await;
+        assert!(
+            smp.tm_requests_beside_pending.is_empty(),
+            "TM sent beside unsettled dropped command: {:?}",
+            smp.tm_requests_beside_pending
+        );
+
+        client.commit_transaction_shared(None, ()).await.unwrap();
+        drop(request);
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+        let objections = mock_objections(&store).await;
+        assert!(objections.is_empty(), "{objections:?}");
+    }
+}
+
 /// A response whose final DONE arrives in a packet without EOM, followed by a
 /// packet carrying only EOM, has ended when that DONE is read: its outputs are
 /// kept and its session is cached once the last packet is read, with no

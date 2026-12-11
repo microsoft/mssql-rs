@@ -4377,6 +4377,8 @@ impl TdsRequest {
                     .to_string(),
             ));
         }
+        self.settle_reset_guard();
+        self.release_session_if_clean();
         let outcome = Box::pin(self.mars.send_shared_transaction_request(
             TransactionManagementType::Begin(
                 crate::message::transaction_management::CreateTxnParams {

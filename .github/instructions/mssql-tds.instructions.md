@@ -39,7 +39,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   server-side transaction is released through one RAII guard or one release path covering each
   `?`, early `return`, `break`, drop or cancellation at an `.await`, and timeout. For a server-side
   state change (BEGIN, SET, INSERT BULK), arm the guard *before* sending, disarm it only when the
-  server confirms, and retire the session or connection when it drops still armed. Reset
+  server confirms, and retire the session or connection when it drops still armed. Before sending a
+  shared connection-wide operation (such as a transaction request) from a wrapper handle that can
+  retain an attached session from a direct-session escape hatch, settle any acknowledged carrier
+  guard and release or settle any finished or abandoned non-open session first so a pending framing
+  tail or unread response is waited for under the transaction barrier while open result sets stay
+  attached. Reset
   per-request state at entry, and test the reset by crossing each way the previous request ended
   with the next request's entry. Test the release with an exit-kind matrix — success, a server
   error after the final DONE, an early server error, a client failure after admission but before
