@@ -32,7 +32,7 @@ Do not flag legitimate patterns: explicit negative-case rejection checks (`is_er
 error-variant/SQLSTATE assertions), clearly commented smoke tests, or intentional opt-in
 integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in `mssql-tds/tests/`).
 
-## The thirteen cheating-smell patterns
+## The fourteen cheating-smell patterns
 
 1. **Tautological / self-referential oracle.** Expected values are produced by calling the same
    function (or a copy of its logic) under test. *Fix:* assert against hand-computed literals, spec
@@ -42,7 +42,11 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    ([`protocol-to-tests`](../protocol-to-tests/SKILL.md)).
 3. **Vacuous value oracle.** Only checking `is_ok()` / `is_some()` / `!is_empty()` /
    `matches!(_, Variant(_))` without inspecting the decoded value, SQLSTATE, or bytes. *Fix:*
-   assert the exact value/error.
+   assert the exact value/error. A check that reads a mock's evidence (negotiated modes, tokens,
+   counts) but not the violations the mock recorded while answering is this smell: the mock may
+   still answer deviations a server tolerates, so the evidence looks right for a broken client.
+   *Falsify:* a record carrying one tolerated violation, or a client mutant that commits one, must
+   fail the check and name it.
 4. **Assertion-free smoke test.** Unwraps operations and asserts nothing without stating in a
    comment that it is strictly a no-panic smoke check.
 5. **Vacuously satisfied loop or branch.** `assert!` inside a `for`/`while`/`if` that can run zero
@@ -119,7 +123,13 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     *Falsify:* inject a slow setup (e.g. 800 ms). A window with an upper bound, or a race, must
     still pass with the setup before it and fail with the setup moved inside. A window with only
     a lower bound passes either way, so also remove the wait under test: the test must then fail
-    with the setup before the window.
+    with the setup before the window. The mirror case: a counter divided by the window's seconds,
+    such as SQL Server CPU per timed second, is read around the whole sample while the clock
+    excludes the sample's setup, cleanup or validation (a TRUNCATE, a commit, a correctness
+    query), so their cost lands in the numerator only. *Fix:* read the counter where the clock
+    starts and stops, and make an untimed request fail while a counter window is open. *Falsify:*
+    a scripted counter that advances only between windows must leave the total unchanged, and an
+    untimed request moved inside a window must fail the sample.
 13. **Self-counted reuse.** A reuse or caching test asserts only the cache's own hit and miss
     counters, which cannot see the reused resource reallocated, re-created or grown on a hit.
     *Fix:* assert the reused resource itself: its capacity, its identity or address, or the

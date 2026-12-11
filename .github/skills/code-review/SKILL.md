@@ -405,8 +405,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   or rejects the request as required, and only a rule whose reaction is unverified is
   recorded and answered as before. For each site that writes a packet or frame, timers
   and background tasks included, check it stays conformant in every state and under
-  every hold, stall and delay option. Tests that expect success assert that no violation
-  was recorded. Read every parser the mock applies to peer input: an error arm that only
+  every hold, stall and delay option. Every check that expects success asserts that no
+  violation was recorded: tests, and also fuzz fixtures, smoke runs and benchmark
+  harnesses that read the mock's telemetry as evidence. A binding that exposes that
+  telemetry exposes the violation list with it. Read every parser the mock applies to
+  peer input: an error arm that only
   answers, or a fallback such as `unwrap_or(default)` that reads a malformed field as a
   valid value, hides a malformed message unless it records it. The message grammar is
   part of the rules.
@@ -459,6 +462,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   which only a process-wide counter sees. For each workload class the gate covers, ask
   which counter's scope holds its cost. Ask for a lab-anchored record in which the
   counters disagree, and a validator that rejects an entry that does not name its counter.
+  It also reads that counter over the intervals its denominator times. Ask where each
+  counter is read relative to the clock, and for a server-side trace, such as an Extended
+  Events session, that shows no untimed statement inside a window.
 - **Repository state read from a copied checkout carries the copy's config.** A check that
   reads repository state, such as whether the sources are dirty, from a checkout copied
   from another OS reads it through that OS's git config: on a Windows lab, such a copy

@@ -36,7 +36,10 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands).
    - **Cross-path / sibling features:** same encoder, framing, cancellation, or error-mapping path
      used by another request type or another crate (`mssql-tds`, `mssql-odbc`, `mssql-py-core`,
-     `mssql-js`, `mssql-rs`, `mssql-sqlcmd`).
+     `mssql-js`, `mssql-rs`, `mssql-sqlcmd`). Harnesses that share a measurement mechanism are
+     siblings (such as `mssql-tds-bench` and `mssql-odbc-bench` when they collect timing,
+     telemetry, or SQL Server counters per timed second): a fix to how or where one reads a
+     counter or brackets a window is checked in the other.
    - **Exit kind:** every way out of the operation besides success — a server error after the
      final DONE, an early server error, a client failure after admission but before the send,
      drop or cancellation at each `.await`, and timeout. State acquired on the way in must be
