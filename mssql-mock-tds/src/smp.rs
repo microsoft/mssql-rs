@@ -811,6 +811,10 @@ where
                             if active {
                                 details.fins_on_active_requests.push(header.sid);
                             }
+                            // Publish before writing the FIN reply so a caller reading telemetry
+                            // right after the FIN handshake sees the FIN counts and any FIN-time
+                            // violation (is_transport_closed stays the documented teardown wait).
+                            on_update(details, tx_headers, tm_requests).await;
                             // MC-SMP 3.1.5.1.3: FIN in FIN SENT closes the session; FIN in
                             // ESTABLISHED moves to FIN RECEIVED, and closing from there
                             // sends our FIN (3.1.4.4).
@@ -822,7 +826,6 @@ where
                                 );
                                 write_smp_frame(&mut writer, reply, &[]).await?;
                             }
-                            on_update(details, tx_headers, tm_requests).await;
                         }
                         SmpFlags::Data => {
                             // SQL Server refuses COMMIT, ROLLBACK and a BEGIN outside a
@@ -1987,6 +1990,113 @@ mod tests {
                 published.lock().unwrap().last()
             );
         }
+    }
+
+    /// A client `FIN` and any FIN-time violation are published to the snapshot
+    /// before the mock writes its `FIN` reply, so a caller inspecting telemetry
+    /// right after receiving the `FIN` handshake already sees them.
+    #[tokio::test]
+    async fn a_client_fin_is_published_before_its_fin_reply_is_written() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct SnapshotOnFinWrite {
+            inner: tokio::io::DuplexStream,
+            published: Arc<std::sync::Mutex<Vec<SmpConnectionDetails>>>,
+            at_fin_reply: Arc<std::sync::Mutex<Option<Option<SmpConnectionDetails>>>>,
+        }
+
+        impl AsyncRead for SnapshotOnFinWrite {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for SnapshotOnFinWrite {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if buf.len() >= 2 && buf[0] == 0x53 && buf[1] == SmpFlags::Fin as u8 {
+                    let latest = self.published.lock().unwrap().last().cloned();
+                    *self.at_fin_reply.lock().unwrap() = Some(latest);
+                }
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let published = Arc::new(std::sync::Mutex::new(Vec::<SmpConnectionDetails>::new()));
+        let at_fin_reply = Arc::new(std::sync::Mutex::new(None));
+        let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let io = SnapshotOnFinWrite {
+            inner: server_io,
+            published: Arc::clone(&published),
+            at_fin_reply: Arc::clone(&at_fin_reply),
+        };
+        let snapshots = Arc::clone(&published);
+        let server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails::default();
+            let (mut tx, mut tm) = (Vec::new(), Vec::new());
+            run_smp_connection(
+                io,
+                Arc::new(Mutex::new(QueryRegistry::new())),
+                SmpMockConfig::default(),
+                &mut details,
+                &mut tx,
+                &mut tm,
+                move |details, _, _| {
+                    snapshots.lock().unwrap().push(details.clone());
+                    async {}
+                },
+            )
+            .await
+        });
+
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        // SEQNUM 1 != last DATA SEQNUM 0 triggers a tolerated FIN-time violation
+        // while still eliciting the mock's FIN reply.
+        write_frame(&mut client_io, SmpHeader::fin(0, 1, 4), &[]).await;
+        let (reply, body) = read_frame_within(&mut client_io).await;
+        assert_eq!(reply.flags, SmpFlags::Fin);
+        assert!(body.is_empty());
+        drop(client_io);
+        server_task.await.unwrap().unwrap();
+
+        let snapshot = at_fin_reply
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the mock wrote a FIN reply")
+            .expect("a snapshot was published before the FIN reply");
+        assert_eq!(snapshot.smp_fin_count, 1);
+        assert_eq!(snapshot.fin_sids, [0]);
+        assert!(
+            matches!(
+                &snapshot.protocol_violations[..],
+                [only] if only.contains("SMP FIN SEQNUM 1 on SID 0")
+            ),
+            "{:?}",
+            snapshot.protocol_violations
+        );
     }
 
     #[tokio::test]
