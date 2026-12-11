@@ -4,9 +4,13 @@
 //! Microsoft Entra authentication (`-G`) in `sqlcmd diagnose`.
 //!
 //! An access token that sqlcmd reads from a file (`-G -P <file>`, without
-//! `-U`) is sent as sqlcmd sends it. sqlcmd diagnose does not acquire tokens
-//! yet: with `ActiveDirectoryPassword`, which needs a credential provider for
-//! one, the client goes as far as the server's request for a token
+//! `-U`) is sent as sqlcmd sends it. Integrated authentication (`-G` without
+//! `-U` or `-P`) and the methods a data source names (service principal,
+//! managed identity, interactive sign-in) acquire their token through the
+//! shared credential providers of `mssql-tds` (`azure-authentication`
+//! feature), which the client calls when the server asks for it
+//! ([`Acquiring`]). `ActiveDirectoryPassword` has no credential provider yet:
+//! the client goes as far as the server's request for a token
 //! ([`TokenRequest`]), and the login is not evaluated. No token or credential
 //! is ever reported.
 
@@ -15,9 +19,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
-use mssql_tds::connection::client_context::{EntraIdTokenFactory, TdsAuthenticationMethod};
+use mssql_tds::connection::client_context::{
+    CloneableEntraIdTokenFactory, EntraIdTokenFactory, TdsAuthenticationMethod,
+};
 use mssql_tds::core::TdsResult;
 use mssql_tds::error::Error;
+
+use super::Authentication;
 
 /// The largest access token file sqlcmd reads (`ACCESSTOKEN_MAX`).
 pub const ACCESS_TOKEN_FILE_MAX: u64 = 1_048_576;
@@ -148,6 +156,130 @@ impl EntraIdTokenFactory for TokenRequest {
         Err(Error::UsageError(
             "sqlcmd diagnose does not acquire Microsoft Entra tokens".to_string(),
         ))
+    }
+}
+
+/// Whether the credential provider failed to give the token the server asked
+/// for, which the client's own error does not say: a failed login after a
+/// token was sent is the server's.
+#[derive(Clone, Debug, Default)]
+pub struct TokenAcquisition(Arc<AtomicBool>);
+
+impl TokenAcquisition {
+    /// Whether the provider was asked for a token and returned an error.
+    pub fn failed(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A credential provider that acquires the token, with a note of whether it
+/// failed to. A failure ends the login there (see the implementation) and is
+/// reported without the provider's own error.
+pub struct Acquiring {
+    acquisition: TokenAcquisition,
+    provider: Box<dyn CloneableEntraIdTokenFactory>,
+}
+
+impl Acquiring {
+    /// `provider`'s outcome is recorded in `acquisition`.
+    pub fn new(
+        acquisition: TokenAcquisition,
+        provider: Box<dyn CloneableEntraIdTokenFactory>,
+    ) -> Self {
+        Self {
+            acquisition,
+            provider,
+        }
+    }
+}
+
+impl std::fmt::Debug for Acquiring {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Acquiring(..)")
+    }
+}
+
+impl Clone for Acquiring {
+    fn clone(&self) -> Self {
+        Self {
+            acquisition: self.acquisition.clone(),
+            provider: self.provider.clone_box(),
+        }
+    }
+}
+
+#[async_trait]
+impl EntraIdTokenFactory for Acquiring {
+    async fn create_token(
+        &self,
+        spn: String,
+        sts_url: String,
+        auth_method: TdsAuthenticationMethod,
+    ) -> TdsResult<Vec<u8>> {
+        match self.provider.create_token(spn, sts_url, auth_method).await {
+            Ok(token) => Ok(token),
+            Err(_) => {
+                self.acquisition.0.store(true, Ordering::SeqCst);
+                // A token the provider cannot give would not come on another
+                // transport either, and the client tries the next one after
+                // any transient error (a `ConnectionError`, which is how the
+                // providers report most failures): it would ask again, and
+                // show an interactive sign-in a second time, and the error
+                // the attempt ends on would be the last transport's. This one
+                // ends it. The provider's own error, which can name the
+                // tenant, the application or the account, goes no further.
+                Err(Error::UsageError(
+                    "the credential provider did not give a Microsoft Entra token".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// The shared credential provider for `authentication`, or `None` for a
+/// method that has none here: `ActiveDirectoryPassword` still has no
+/// provider, and the others are not Microsoft Entra token methods.
+/// `login_timeout_secs` bounds how long Windows retries a transient
+/// failure of the integrated sign-in. Constructing a provider acquires
+/// nothing: a token is requested when the server asks for it.
+pub(super) fn credential_provider(
+    authentication: &Authentication,
+    login_timeout_secs: Option<u32>,
+    server: &str,
+) -> Option<Box<dyn CloneableEntraIdTokenFactory>> {
+    use mssql_tds::security::azure_authentication::{
+        AzureTokenFactory, CredentialConfig, IntegratedTokenFactory, Secret,
+    };
+    match authentication {
+        Authentication::EntraIntegrated => {
+            Some(Box::new(IntegratedTokenFactory::new(login_timeout_secs)))
+        }
+        Authentication::EntraServicePrincipal { client_id, secret } => Some(Box::new(
+            AzureTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
+                client_id: client_id.clone(),
+                secret: Secret::from(secret.clone()),
+            }),
+        )),
+        Authentication::EntraManagedIdentity { client_id } => Some(Box::new(
+            AzureTokenFactory::new(CredentialConfig::ManagedIdentity {
+                client_id: client_id.clone(),
+            }),
+        )),
+        // The sign-in window exists on Windows only, as in the ODBC driver;
+        // elsewhere that driver signs in as the operating-system identity.
+        #[cfg(windows)]
+        Authentication::EntraInteractive { login_hint } => Some(Box::new(
+            mssql_tds::security::azure_authentication::InteractiveTokenFactory::new(
+                login_hint.clone(),
+                server.to_string(),
+            ),
+        )),
+        #[cfg(not(windows))]
+        Authentication::EntraInteractive { .. } => {
+            let _ = server;
+            Some(Box::new(IntegratedTokenFactory::new(login_timeout_secs)))
+        }
+        _ => None,
     }
 }
 
@@ -323,5 +455,68 @@ mod tests {
             .await;
         assert!(result.is_err());
         assert!(request.made());
+    }
+
+    /// A provider that gives a token, or fails with an error that names the
+    /// tenant.
+    #[derive(Clone)]
+    struct Provider(Result<&'static str, &'static str>);
+
+    #[async_trait]
+    impl EntraIdTokenFactory for Provider {
+        async fn create_token(
+            &self,
+            _spn: String,
+            _sts_url: String,
+            _auth_method: TdsAuthenticationMethod,
+        ) -> TdsResult<Vec<u8>> {
+            match self.0 {
+                Ok(token) => Ok(testing::utf16le(token)),
+                Err(text) => Err(Error::ConnectionError(text.to_string())),
+            }
+        }
+    }
+
+    async fn ask(provider: &Acquiring) -> TdsResult<Vec<u8>> {
+        let factory: &dyn EntraIdTokenFactory = provider;
+        factory
+            .create_token(
+                "https://database.windows.net/".to_string(),
+                "https://login.microsoftonline.com/tenant/".to_string(),
+                TdsAuthenticationMethod::ActiveDirectoryServicePrincipal,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_token_the_provider_gives_goes_to_the_client_and_is_not_a_failure() {
+        let acquisition = TokenAcquisition::default();
+        let provider = Acquiring::new(acquisition.clone(), Box::new(Provider(Ok("token"))));
+        assert_eq!(ask(&provider).await.unwrap(), testing::utf16le("token"));
+        assert!(!acquisition.failed());
+    }
+
+    /// The client tries the next transport after a transient error (a
+    /// `ConnectionError`, how the providers report most failures), which would
+    /// ask the provider again, show an interactive window a second time and end
+    /// the attempt on the last transport's error. A failure is therefore
+    /// another kind of error, which ends the login, and it carries nothing of
+    /// the provider's.
+    #[tokio::test]
+    async fn a_provider_that_fails_ends_the_login_and_its_error_goes_no_further() {
+        let acquisition = TokenAcquisition::default();
+        let provider = Acquiring::new(
+            acquisition.clone(),
+            Box::new(Provider(Err("AADSTS7000215 for tenant sentinel-tenant"))),
+        );
+        let error = ask(&provider).await.unwrap_err();
+        assert!(acquisition.failed());
+        assert!(matches!(error, Error::UsageError(_)), "{error:?}");
+        assert!(!error.to_string().contains("sentinel-tenant"), "{error}");
+        assert!(!error.to_string().contains("AADSTS"), "{error}");
+        // A clone, as the client holds, shares the note.
+        let held = provider.clone();
+        assert!(ask(&held).await.is_err());
+        assert!(acquisition.failed());
     }
 }

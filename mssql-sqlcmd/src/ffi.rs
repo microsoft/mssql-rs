@@ -847,6 +847,26 @@ pub const MSSQL_SQLCMD_AUTH_ENTRA_ACCESS_TOKEN: i32 = 3;
 /// requires it on an encrypted connection, and with Windows authentication
 /// (Kerberos off Windows) otherwise.
 pub const MSSQL_SQLCMD_AUTH_ENTRA_INTEGRATED: i32 = 4;
+/// Microsoft Entra service principal authentication, from a data source's
+/// `Authentication=ActiveDirectoryServicePrincipal` (`-D`): `user` is its `UID`,
+/// the application's client id, and `password` its `PWD`, the client secret;
+/// both required. diagnose acquires the token itself, so the login is
+/// evaluated, and never reports the id's secret.
+pub const MSSQL_SQLCMD_AUTH_ENTRA_SERVICE_PRINCIPAL: i32 = 6;
+/// Microsoft Entra managed identity authentication, from a data source's
+/// `Authentication=ActiveDirectoryMsi` (`-D`): `user` is its `UID`, the client
+/// id of a user-assigned identity, and may be null or empty for the
+/// system-assigned one; `password` is ignored. diagnose acquires the token
+/// itself, which works only where the managed identity does (an Azure host).
+pub const MSSQL_SQLCMD_AUTH_ENTRA_MANAGED_IDENTITY: i32 = 7;
+/// Microsoft Entra interactive sign-in, from a data source's
+/// `Authentication=ActiveDirectoryInteractive` (`-D`): `user` is its `UID`, the
+/// account the sign-in window starts with, and may be null or empty;
+/// `password` is ignored. On Windows diagnose shows the sign-in window only
+/// when sqlcmd's own driver made no connection attempt, and the sign-in has to
+/// finish within the time limit (`-l`); elsewhere, as in the ODBC driver, it signs
+/// in as the operating-system identity.
+pub const MSSQL_SQLCMD_AUTH_ENTRA_INTERACTIVE: i32 = 8;
 /// A login method from outside the ones above, which today only a data source
 /// can give (`-D`, Linux and macOS: its `Authentication` keyword, e.g.
 /// `ActiveDirectoryMsi`). `authentication_name` is required (not null, not
@@ -873,6 +893,9 @@ enum AuthKind {
     EntraPassword,
     EntraAccessToken,
     EntraIntegrated,
+    EntraServicePrincipal,
+    EntraManagedIdentity,
+    EntraInteractive,
     Other,
 }
 
@@ -886,6 +909,9 @@ impl AuthKind {
             MSSQL_SQLCMD_AUTH_ENTRA_PASSWORD => Self::EntraPassword,
             MSSQL_SQLCMD_AUTH_ENTRA_ACCESS_TOKEN => Self::EntraAccessToken,
             MSSQL_SQLCMD_AUTH_ENTRA_INTEGRATED => Self::EntraIntegrated,
+            MSSQL_SQLCMD_AUTH_ENTRA_SERVICE_PRINCIPAL => Self::EntraServicePrincipal,
+            MSSQL_SQLCMD_AUTH_ENTRA_MANAGED_IDENTITY => Self::EntraManagedIdentity,
+            MSSQL_SQLCMD_AUTH_ENTRA_INTERACTIVE => Self::EntraInteractive,
             MSSQL_SQLCMD_AUTH_OTHER => Self::Other,
             _ => return None,
         })
@@ -894,10 +920,13 @@ impl AuthKind {
     /// Whether a login of this kind needs `user`.
     fn needs_user(self) -> bool {
         match self {
-            Self::SqlPassword | Self::EntraPassword => true,
-            Self::Integrated | Self::EntraAccessToken | Self::EntraIntegrated | Self::Other => {
-                false
-            }
+            Self::SqlPassword | Self::EntraPassword | Self::EntraServicePrincipal => true,
+            Self::Integrated
+            | Self::EntraAccessToken
+            | Self::EntraIntegrated
+            | Self::EntraManagedIdentity
+            | Self::EntraInteractive
+            | Self::Other => false,
         }
     }
 
@@ -905,20 +934,30 @@ impl AuthKind {
     /// value, and an access token's is the file `-P` names.
     fn needs_password(self) -> bool {
         match self {
-            Self::SqlPassword | Self::EntraPassword | Self::EntraAccessToken => true,
-            Self::Integrated | Self::EntraIntegrated | Self::Other => false,
+            Self::SqlPassword
+            | Self::EntraPassword
+            | Self::EntraAccessToken
+            | Self::EntraServicePrincipal => true,
+            Self::Integrated
+            | Self::EntraIntegrated
+            | Self::EntraManagedIdentity
+            | Self::EntraInteractive
+            | Self::Other => false,
         }
     }
 
-    /// The option that selects this kind on sqlcmd's command line, or for
-    /// [`Self::Other`] the data source keyword that does.
+    /// The option that selects this kind on sqlcmd's command line, or for the
+    /// kinds only a data source gives the data source keyword that does.
     #[cfg(target_pointer_width = "64")]
     fn command_name(self) -> &'static str {
         match self {
             Self::SqlPassword => "-U",
             Self::Integrated => "-E",
             Self::EntraPassword | Self::EntraAccessToken | Self::EntraIntegrated => "-G",
-            Self::Other => "Authentication",
+            Self::EntraServicePrincipal
+            | Self::EntraManagedIdentity
+            | Self::EntraInteractive
+            | Self::Other => "Authentication",
         }
     }
 }
@@ -1726,6 +1765,19 @@ fn diagnose(input: DiagnosticsInput) -> Option<(String, i32)> {
                 file: input.password,
             },
             AuthKind::EntraIntegrated => Authentication::EntraIntegrated,
+            AuthKind::EntraServicePrincipal => Authentication::EntraServicePrincipal {
+                client_id: input.user,
+                secret: input.password,
+            },
+            // As the ODBC driver reads a `UID` for these: none is the
+            // system-assigned identity, or no account to start the sign-in
+            // window with.
+            AuthKind::EntraManagedIdentity => Authentication::EntraManagedIdentity {
+                client_id: Some(input.user).filter(|user| !user.is_empty()),
+            },
+            AuthKind::EntraInteractive => Authentication::EntraInteractive {
+                login_hint: Some(input.user).filter(|user| !user.is_empty()),
+            },
             AuthKind::Other => Authentication::Other {
                 name: input.authentication_name,
             },
@@ -3446,16 +3498,81 @@ mod tests {
         );
     }
 
+    /// The Microsoft Entra methods a data source gives have kinds of their own:
+    /// named in the report, never showing the client id, the secret or the
+    /// account, and for a managed identity or an interactive sign-in needing
+    /// neither a user nor a password.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn the_entra_methods_a_data_source_gives_have_their_own_kinds() {
+        let (server, user, password) = (
+            utf16("tcp:127.0.0.1,1"),
+            utf16("marker-user-4f1c"),
+            utf16("marker-password-9d3a"),
+        );
+        let dsn = utf16("Prod");
+        for (kind, name) in [
+            (
+                MSSQL_SQLCMD_AUTH_ENTRA_SERVICE_PRINCIPAL,
+                "ActiveDirectoryServicePrincipal",
+            ),
+            (
+                MSSQL_SQLCMD_AUTH_ENTRA_MANAGED_IDENTITY,
+                "ActiveDirectoryManagedIdentity",
+            ),
+            (
+                MSSQL_SQLCMD_AUTH_ENTRA_INTERACTIVE,
+                "ActiveDirectoryInteractive",
+            ),
+        ] {
+            let mut request = diagnostics_request(&server, &user, &password);
+            request.authentication = kind;
+            request.authentication_source = MSSQL_SQLCMD_SOURCE_DSN;
+            request.dsn = text(&dsn);
+            request.dsn_status = MSSQL_SQLCMD_DSN_FOUND;
+            request.depth = MSSQL_SQLCMD_DEPTH_CONNECTION_INPUT;
+            for format in [MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_REPORT_JSON] {
+                let (status, rendered, _) = run_diagnostics(&request, format);
+                assert_eq!(status, MSSQL_SQLCMD_OK, "{name}: {rendered}");
+                // Only the text report names the method at this depth.
+                if format == MSSQL_SQLCMD_REPORT_TEXT {
+                    assert!(rendered.contains(name), "{name}: {rendered}");
+                }
+                for marker in ["marker-user-4f1c", "marker-password-9d3a"] {
+                    assert!(!rendered.contains(marker), "{name}: {marker} in {rendered}");
+                }
+                // Evaluated, not left to the driver.
+                assert!(
+                    !rendered.contains("does not test this login method itself"),
+                    "{name}: {rendered}"
+                );
+            }
+        }
+        // Neither a user nor a password is needed for these two.
+        for kind in [
+            MSSQL_SQLCMD_AUTH_ENTRA_MANAGED_IDENTITY,
+            MSSQL_SQLCMD_AUTH_ENTRA_INTERACTIVE,
+        ] {
+            let mut request = diagnostics_request(&server, &user, &password);
+            request.authentication = kind;
+            request.user = NULL_TEXT;
+            request.password = NULL_TEXT;
+            request.depth = MSSQL_SQLCMD_DEPTH_CONNECTION_INPUT;
+            let (status, rendered, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_TEXT);
+            assert_eq!(status, MSSQL_SQLCMD_OK, "{kind}: {rendered}");
+        }
+    }
+
     #[test]
     fn diagnostics_reject_bad_arguments_before_connecting() {
         let (server, user, password) = (utf16("tcp:127.0.0.1,1"), utf16("sa"), utf16("x"));
         let empty: [u16; 0] = [];
         let mut cases = Vec::new();
         let mut bad = diagnostics_request(&server, &user, &password);
-        bad.authentication = 7;
+        bad.authentication = 99;
         cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_INVALID_ARGUMENT));
         let mut bad = diagnostics_request(&server, &user, &password);
-        bad.authentication = MSSQL_SQLCMD_AUTH_OTHER + 1;
+        bad.authentication = MSSQL_SQLCMD_AUTH_ENTRA_INTERACTIVE + 1;
         cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_INVALID_ARGUMENT));
         // A login method from outside the modeled ones needs its name.
         let mut bad = diagnostics_request(&server, &user, &password);
@@ -3512,6 +3629,16 @@ mod tests {
         cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_NULL_ARGUMENT));
         let mut bad = diagnostics_request(&server, &user, &password);
         bad.authentication = MSSQL_SQLCMD_AUTH_ENTRA_ACCESS_TOKEN;
+        bad.password = NULL_TEXT;
+        cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_NULL_ARGUMENT));
+        // A service principal needs its client id and its secret; a managed
+        // identity or an interactive sign-in needs neither.
+        let mut bad = diagnostics_request(&server, &user, &password);
+        bad.authentication = MSSQL_SQLCMD_AUTH_ENTRA_SERVICE_PRINCIPAL;
+        bad.user = NULL_TEXT;
+        cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_NULL_ARGUMENT));
+        let mut bad = diagnostics_request(&server, &user, &password);
+        bad.authentication = MSSQL_SQLCMD_AUTH_ENTRA_SERVICE_PRINCIPAL;
         bad.password = NULL_TEXT;
         cases.push((bad, MSSQL_SQLCMD_REPORT_TEXT, MSSQL_SQLCMD_NULL_ARGUMENT));
         let mut bad = diagnostics_request(&server, &user, &password);
@@ -3777,6 +3904,18 @@ mod tests {
                 MSSQL_SQLCMD_AUTH_ENTRA_INTEGRATED,
             ),
             ("MSSQL_SQLCMD_AUTH_OTHER", MSSQL_SQLCMD_AUTH_OTHER),
+            (
+                "MSSQL_SQLCMD_AUTH_ENTRA_SERVICE_PRINCIPAL",
+                MSSQL_SQLCMD_AUTH_ENTRA_SERVICE_PRINCIPAL,
+            ),
+            (
+                "MSSQL_SQLCMD_AUTH_ENTRA_MANAGED_IDENTITY",
+                MSSQL_SQLCMD_AUTH_ENTRA_MANAGED_IDENTITY,
+            ),
+            (
+                "MSSQL_SQLCMD_AUTH_ENTRA_INTERACTIVE",
+                MSSQL_SQLCMD_AUTH_ENTRA_INTERACTIVE,
+            ),
             (
                 "MSSQL_SQLCMD_ENCRYPT_OPTIONAL",
                 MSSQL_SQLCMD_ENCRYPT_OPTIONAL,
