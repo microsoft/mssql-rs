@@ -266,9 +266,9 @@ pub struct SmpConnectionDetails {
     /// SEQNUM is not 0 (MC-SMP 2.2.2, 3.2.4.1); and a FIN whose SEQNUM is not
     /// the last DATA's (MC-SMP 2.2.1, 3.1.5.1.3).
     pub protocol_violations: Vec<String>,
-    /// `(SID, call)` of each RPC request calling a procedure by `ProcID`, in
-    /// arrival order (MS-TDS 2.2.6.6), such as `sp_prepexec`, `sp_execute` or
-    /// `sp_unprepare` and the handle it names.
+    /// `(SID, call)` of each RPC request calling a system stored procedure (by
+    /// `ProcID` or normalized name), in arrival order (MS-TDS 2.2.6.6), such as
+    /// `sp_prepexec`, `sp_execute` or `sp_unprepare` and the handle it names.
     pub rpc_calls: Vec<(u16, RpcProcCall)>,
     /// Request types (`MS-TDS 2.2.6.9`) of the transaction manager requests that
     /// arrived while a request on another session was still pending (running or

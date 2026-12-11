@@ -17,12 +17,24 @@ use crate::protocol::{
 };
 use crate::query_response::{QueryRegistry, RPC_DELAY_KEY};
 
-/// `sp_cursoropen`'s `ProcID` (MS-TDS 2.2.6.6).
+/// `sp_cursor`'s `ProcID` (MS-TDS 2.2.6.6).
+const SP_CURSOR: u16 = 1;
+/// `sp_cursoropen`'s `ProcID`.
 const SP_CURSOROPEN: u16 = 2;
 /// `sp_cursorprepare`'s `ProcID`.
 const SP_CURSORPREPARE: u16 = 3;
+/// `sp_cursorexecute`'s `ProcID`.
+const SP_CURSOREXECUTE: u16 = 4;
 /// `sp_cursorprepexec`'s `ProcID`.
 const SP_CURSORPREPEXEC: u16 = 5;
+/// `sp_cursorunprepare`'s `ProcID`.
+const SP_CURSORUNPREPARE: u16 = 6;
+/// `sp_cursorfetch`'s `ProcID`.
+const SP_CURSORFETCH: u16 = 7;
+/// `sp_cursoroption`'s `ProcID`.
+const SP_CURSOROPTION: u16 = 8;
+/// `sp_cursorclose`'s `ProcID`.
+const SP_CURSORCLOSE: u16 = 9;
 /// `sp_executesql`'s `ProcID`.
 const SP_EXECUTESQL: u16 = 10;
 /// `sp_prepare`'s `ProcID`.
@@ -31,6 +43,8 @@ const SP_PREPARE: u16 = 11;
 pub const SP_EXECUTE: u16 = 12;
 /// `sp_prepexec`'s `ProcID`.
 pub const SP_PREPEXEC: u16 = 13;
+/// `sp_prepexecrpc`'s `ProcID`.
+const SP_PREPEXECRPC: u16 = 14;
 /// `sp_unprepare`'s `ProcID`.
 pub const SP_UNPREPARE: u16 = 15;
 
@@ -49,9 +63,10 @@ const PLP_NULL: u64 = u64::MAX;
 /// `UNKNOWN_PLP_LEN` sentinel (MS-TDS 2.2.5.2.3).
 const PLP_UNKNOWN_LEN: u64 = u64::MAX - 1;
 
-/// A procedure an RPC request calls by `ProcID`, with its first parameter's
-/// value when that is a non-NULL INT: the handle `sp_execute` and
-/// `sp_unprepare` take.
+/// A system stored procedure an RPC request calls — either via `ProcID`
+/// shortcut or by a recognized MS-TDS 2.2.6.6 procedure name normalized to its
+/// `ProcID` — together with its first parameter's value when that is a non-NULL
+/// INT (the handle `sp_execute` and `sp_unprepare` take).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RpcProcCall {
     pub proc_id: u16,
@@ -78,8 +93,50 @@ fn decode_utf16le(bytes: &[u8]) -> Option<String> {
         .ok()
 }
 
+/// Maps a special system stored procedure name (`MS-TDS 2.2.6.6`, optionally
+/// `sys.`- or `dbo.`-qualified and bracket-delimited) to its `ProcID`,
+/// case-insensitively.
+fn system_proc_id(name: &str) -> Option<u16> {
+    fn unbracket(ident: &str) -> &str {
+        ident
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(ident)
+    }
+
+    let bare = match name.split_once('.') {
+        None => unbracket(name),
+        Some((schema, proc_name))
+            if unbracket(schema).eq_ignore_ascii_case("sys")
+                || unbracket(schema).eq_ignore_ascii_case("dbo") =>
+        {
+            unbracket(proc_name)
+        }
+        Some(_) => return None,
+    };
+    match bare.to_ascii_lowercase().as_str() {
+        "sp_cursor" => Some(SP_CURSOR),
+        "sp_cursoropen" => Some(SP_CURSOROPEN),
+        "sp_cursorprepare" => Some(SP_CURSORPREPARE),
+        "sp_cursorexecute" => Some(SP_CURSOREXECUTE),
+        "sp_cursorprepexec" => Some(SP_CURSORPREPEXEC),
+        "sp_cursorunprepare" => Some(SP_CURSORUNPREPARE),
+        "sp_cursorfetch" => Some(SP_CURSORFETCH),
+        "sp_cursoroption" => Some(SP_CURSOROPTION),
+        "sp_cursorclose" => Some(SP_CURSORCLOSE),
+        "sp_executesql" => Some(SP_EXECUTESQL),
+        "sp_prepare" => Some(SP_PREPARE),
+        "sp_execute" => Some(SP_EXECUTE),
+        "sp_prepexec" => Some(SP_PREPEXEC),
+        "sp_prepexecrpc" => Some(SP_PREPEXECRPC),
+        "sp_unprepare" => Some(SP_UNPREPARE),
+        _ => None,
+    }
+}
+
 /// Parses `ALL_HEADERS`, `NameLenProcID`, and `OptionFlags` of an `RPCRequest`
-/// (MS-TDS 2.2.6.6).
+/// (MS-TDS 2.2.6.6). Recognized system stored procedure names normalize to
+/// `RpcTarget::ProcId` while preserving the remaining `ParameterData` bytes.
 fn parse_rpc_target(body: &[u8]) -> Option<RpcTarget<'_>> {
     let headers_len = usize::try_from(u32::from_le_bytes(body.get(..4)?.try_into().ok()?)).ok()?;
     if headers_len < 4 {
@@ -98,8 +155,12 @@ fn parse_rpc_target(body: &[u8]) -> Option<RpcTarget<'_>> {
     } else {
         let name_bytes = usize::from(name_len) * 2;
         let name = decode_utf16le(after_headers.get(2..2 + name_bytes)?)?;
-        after_headers.get(2 + name_bytes + 2..)?;
-        Some(RpcTarget::Named(name))
+        let params = after_headers.get(2 + name_bytes + 2..)?;
+        if let Some(proc_id) = system_proc_id(&name) {
+            Some(RpcTarget::ProcId { proc_id, params })
+        } else {
+            Some(RpcTarget::Named(name))
+        }
     }
 }
 
@@ -225,33 +286,41 @@ fn parse_statement_at(mut params: &[u8], target_index: usize) -> Option<String> 
     None
 }
 
+fn parse_first_int(params: &[u8]) -> Option<Option<i32>> {
+    match params {
+        [name_len, rest @ ..] => match rest.get(usize::from(*name_len) * 2..) {
+            Some([status, INTN, 4, 4, value @ ..]) if status & ENCRYPTED_FLAG == 0 => {
+                Some(Some(i32::from_le_bytes(value.get(..4)?.try_into().ok()?)))
+            }
+            Some([status, INT4, value @ ..]) if status & ENCRYPTED_FLAG == 0 => {
+                Some(Some(i32::from_le_bytes(value.get(..4)?.try_into().ok()?)))
+            }
+            _ => Some(None),
+        },
+        [] => Some(None),
+    }
+}
+
 /// Reads an RPC request body (MS-TDS 2.2.6.6) as far as its first parameter:
-/// `ALL_HEADERS`, `0xFFFF` and the `ProcID`, the option flags, then the
-/// parameter's name, status and `INTN`/`INT4` value. `None` for a procedure
-/// called by name.
+/// `ALL_HEADERS`, either `0xFFFF` + `ProcID` or a recognized system procedure
+/// `ProcName` normalized to its `ProcID`, the option flags, then the
+/// parameter's name, status and `INTN`/`INT4` value. `None` for any other
+/// procedure called by name or a truncated header/handle.
 pub fn parse_rpc_proc_call(body: &[u8]) -> Option<RpcProcCall> {
     let RpcTarget::ProcId { proc_id, params } = parse_rpc_target(body)? else {
         return None;
     };
-    let first_int = match params {
-        [name_len, rest @ ..] => match rest.get(usize::from(*name_len) * 2..) {
-            Some([status, INTN, 4, 4, value @ ..]) if status & ENCRYPTED_FLAG == 0 => {
-                Some(i32::from_le_bytes(value.get(..4)?.try_into().ok()?))
-            }
-            Some([status, INT4, value @ ..]) if status & ENCRYPTED_FLAG == 0 => {
-                Some(i32::from_le_bytes(value.get(..4)?.try_into().ok()?))
-            }
-            _ => None,
-        },
-        [] => None,
-    };
-    Some(RpcProcCall { proc_id, first_int })
+    Some(RpcProcCall {
+        proc_id,
+        first_int: parse_first_int(params)?,
+    })
 }
 
 /// The mock's answer to one RPC request.
 #[derive(Debug)]
 pub struct RpcAnswer {
-    /// The procedure the request called by `ProcID`, if it did.
+    /// The system procedure the request called (by `ProcID` or normalized
+    /// name), if it did.
     pub call: Option<RpcProcCall>,
     /// How long to hold `response` back.
     pub delay: Option<Duration>,
@@ -270,19 +339,30 @@ pub struct PreparedPlans {
 impl PreparedPlans {
     /// Answers the RPC request `body` from `registry`.
     ///
-    /// `sp_prepexec` parses its `@stmt` parameter and, when it matches a
-    /// registered query (case-insensitively and exact), prepares it under a new
-    /// handle returned as `@handle`; `sp_execute` runs a handle's query and
-    /// `sp_unprepare` frees it. An unknown or freed handle returns a lone DONE
-    /// after [`RPC_DELAY_KEY`]'s delay. Other statement-carrying system
-    /// procedures (`sp_executesql`, `sp_prepare`, `sp_cursoropen`,
-    /// `sp_cursorprepare`, `sp_cursorprepexec`) also parse `@stmt` and look it
-    /// up exactly. Named procedures try an exact procedure-name match first and
-    /// otherwise fall back, like non-statement system procedures (such as
-    /// `sp_cursorexecute`), to [`QueryRegistry::find_by_contained_utf16_text`].
+    /// Recognized MS-TDS 2.2.6.6 system procedures work identically whether
+    /// encoded by `ProcID` or by `ProcName` (optionally `sys.`/`dbo.`-qualified
+    /// and bracket-delimited). `sp_prepexec` parses its `@stmt` parameter and,
+    /// when it matches a registered query (case-insensitively and exact),
+    /// prepares it under a new handle returned as `@handle`; `sp_execute` runs
+    /// a handle's query and `sp_unprepare` frees it. An unknown or freed handle
+    /// returns a lone DONE after [`RPC_DELAY_KEY`]'s delay. Other
+    /// statement-carrying system procedures (`sp_executesql`, `sp_prepare`,
+    /// `sp_cursoropen`, `sp_cursorprepare`, `sp_cursorprepexec`) also parse
+    /// `@stmt` and look it up exactly. Other named procedures try an exact
+    /// procedure-name match first and otherwise fall back, like non-statement
+    /// system procedures (such as `sp_cursorexecute`), to
+    /// [`QueryRegistry::find_by_contained_utf16_text`].
     pub fn answer(&mut self, body: &[u8], registry: &QueryRegistry) -> RpcAnswer {
         let target = parse_rpc_target(body);
-        let call = parse_rpc_proc_call(body);
+        let call = match &target {
+            Some(RpcTarget::ProcId { proc_id, params }) => {
+                parse_first_int(params).map(|first_int| RpcProcCall {
+                    proc_id: *proc_id,
+                    first_int,
+                })
+            }
+            _ => None,
+        };
         let unmatched_delay = registry.get(RPC_DELAY_KEY).and_then(|r| r.delay);
         let proc_id = call.map(|call| call.proc_id);
         let held = call
@@ -501,7 +581,7 @@ mod tests {
         rpc_body(SP_PREPEXEC, &params)
     }
 
-    fn stmt_rpc_body(proc_id: u16, sql: &str) -> Vec<u8> {
+    fn stmt_params(proc_id: u16, sql: &str) -> Vec<u8> {
         let mut params = Vec::new();
         match proc_id {
             10 => {
@@ -525,7 +605,11 @@ mod tests {
             }
             other => panic!("unexpected statement ProcID {other}"),
         }
-        rpc_body(proc_id, &params)
+        params
+    }
+
+    fn stmt_rpc_body(proc_id: u16, sql: &str) -> Vec<u8> {
+        rpc_body(proc_id, &stmt_params(proc_id, sql))
     }
 
     fn rows(column: &str, value: i32) -> QueryResponse {
@@ -1156,6 +1240,280 @@ mod tests {
         assert_eq!(
             plans.answer(&truncated_named, &registry).response,
             build_done_response()
+        );
+    }
+
+    /// All 15 MS-TDS 2.2.6.6 special stored procedure names (case-insensitive,
+    /// optionally bracketed or `sys.`/`dbo.`-qualified) normalize to their
+    /// `ProcID` while keeping their parameter bytes; non-system names stay
+    /// unnormalized.
+    #[test]
+    fn name_encoded_system_procs_normalize_to_proc_ids_and_keep_parameters() {
+        let system_procs: [(&str, u16); 15] = [
+            ("sp_cursor", 1),
+            ("Sp_CursorOpen", 2),
+            ("SP_CURSORPREPARE", 3),
+            ("sp_cursorexecute", 4),
+            ("sys.sp_cursorprepexec", 5),
+            ("[sys].[sp_cursorunprepare]", 6),
+            ("dbo.sp_cursorfetch", 7),
+            ("[DBO].[SP_CURSOROPTION]", 8),
+            ("[sp_cursorclose]", 9),
+            ("sp_executesql", 10),
+            ("sys.sp_prepare", 11),
+            ("sp_execute", 12),
+            ("Sp_PrepExec", 13),
+            ("dbo.sp_prepexecrpc", 14),
+            ("[sys].sp_unprepare", 15),
+        ];
+        for (name, proc_id) in system_procs {
+            assert_eq!(
+                parse_rpc_proc_call(&named_rpc_body(name, &int_param(7))),
+                Some(RpcProcCall {
+                    proc_id,
+                    first_int: Some(7),
+                }),
+                "{name}"
+            );
+        }
+
+        for non_system in [
+            "pr",
+            "dbo.fail",
+            "sys.sp_tables",
+            "[ZZQUALIFIEDZZ].sys.sp_tables",
+            "app.sp_prepexec",
+            "[app].[sp_execute]",
+            "sys.dbo.sp_prepexec",
+            "[sp_prepexec",
+            "sp_prepexec]",
+            "master.sys.sp_executesql",
+        ] {
+            assert_eq!(
+                parse_rpc_proc_call(&named_rpc_body(non_system, &int_param(7))),
+                None,
+                "{non_system}"
+            );
+        }
+    }
+
+    /// Prepared handles are shared across `ProcID`-encoded and name-encoded
+    /// `sp_prepexec`, `sp_execute`, and `sp_unprepare` calls (`MS-TDS 2.2.6.6`):
+    /// a named `sp_prepexec` allocates a handle, a named `sp_unprepare` frees
+    /// an existing handle, and neither encoding falls back to substring scan.
+    #[test]
+    fn name_encoded_prepared_lifecycle_shares_handles_with_proc_id_calls() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT 1", rows("a", 1));
+        registry.register("SELECT 10", rows("b", 10));
+        let one = registry.get("SELECT 1").unwrap();
+        let ten = registry.get("SELECT 10").unwrap();
+        let mut plans = PreparedPlans::default();
+
+        // Named sp_prepexec parses @stmt exactly and allocates handle 1.
+        let prep_ten = plans.answer(
+            &named_rpc_body("sp_prepexec", &stmt_params(SP_PREPEXEC, "SELECT 10")),
+            &registry,
+        );
+        assert_eq!(
+            prep_ten.call,
+            Some(RpcProcCall {
+                proc_id: SP_PREPEXEC,
+                first_int: None,
+            })
+        );
+        assert_eq!(
+            prep_ten.response,
+            build_procedure_results(ten, &[], &[], &[], Some(1))
+        );
+
+        // Named sp_prepexec on an unregistered superstring allocates no handle.
+        let unmatched = plans.answer(
+            &named_rpc_body("SP_PREPEXEC", &stmt_params(SP_PREPEXEC, "SELECT 100")),
+            &registry,
+        );
+        assert_eq!(unmatched.response, build_done_response());
+
+        // Handle 1 runs via both ProcID sp_execute and named sys.sp_execute.
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(1)), &registry)
+                .response,
+            build_procedure_results(ten, &[], &[], &[], None)
+        );
+        let named_exec = plans.answer(&named_rpc_body("sys.sp_execute", &int_param(1)), &registry);
+        assert_eq!(
+            named_exec.call,
+            Some(RpcProcCall {
+                proc_id: SP_EXECUTE,
+                first_int: Some(1),
+            })
+        );
+        assert_eq!(
+            named_exec.response,
+            build_procedure_results(ten, &[], &[], &[], None)
+        );
+
+        // ProcID sp_prepexec allocates handle 2, then named dbo.sp_unprepare frees it.
+        assert_eq!(
+            plans.answer(&prepexec_body("SELECT 1"), &registry).response,
+            build_procedure_results(one, &[], &[], &[], Some(2))
+        );
+        let named_unprep = plans.answer(
+            &named_rpc_body("dbo.sp_unprepare", &int_param(2)),
+            &registry,
+        );
+        assert_eq!(
+            named_unprep.call,
+            Some(RpcProcCall {
+                proc_id: SP_UNPREPARE,
+                first_int: Some(2),
+            })
+        );
+        assert_eq!(named_unprep.response, build_procedure_done_response());
+
+        // Handle 2 is now gone for both encodings, even with a string parameter
+        // containing "SELECT 1".
+        let mut freed_with_param = int_param(2);
+        freed_with_param.extend_from_slice(&nvarchar_param("@P1", Some("SELECT 1")));
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &freed_with_param), &registry)
+                .response,
+            build_done_response()
+        );
+        assert_eq!(
+            plans
+                .answer(
+                    &named_rpc_body("[sp_execute]", &freed_with_param),
+                    &registry
+                )
+                .response,
+            build_done_response()
+        );
+
+        // Handle 1 is still live until ProcID sp_unprepare frees it; a later
+        // named sp_unprepare on handle 1 returns lone DONE.
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_UNPREPARE, &int_param(1)), &registry)
+                .response,
+            build_procedure_done_response()
+        );
+        assert_eq!(
+            plans
+                .answer(
+                    &named_rpc_body("[sys].[sp_unprepare]", &int_param(1)),
+                    &registry
+                )
+                .response,
+            build_done_response()
+        );
+    }
+
+    /// Name-encoded statement-carrying system procedures parse `@stmt` exactly
+    /// like their `ProcID` equivalents, while non-system procedures with
+    /// similar names keep normal named-procedure dispatch.
+    #[test]
+    fn name_encoded_statement_system_procs_parse_stmt_exactly() {
+        let cases: [(&str, u16); 6] = [
+            ("sp_cursoropen", 2),
+            ("sys.sp_cursorprepare", 3),
+            ("dbo.sp_cursorprepexec", 5),
+            ("sp_executesql", 10),
+            ("[sp_prepare]", 11),
+            ("[sys].[sp_prepexec]", 13),
+        ];
+        for (name, proc_id) in cases {
+            let default_registry = QueryRegistry::new();
+            let mut plans = PreparedPlans::default();
+            let unmatched = plans.answer(
+                &named_rpc_body(name, &stmt_params(proc_id, "SELECT 10")),
+                &default_registry,
+            );
+            assert_eq!(
+                unmatched.response,
+                build_done_response(),
+                "{name}: unregistered SELECT 10 shadowed by default SELECT 1"
+            );
+
+            // User parameter carrying "SELECT 1" must not poison an unregistered @stmt.
+            let mut poisoned_params = stmt_params(proc_id, "SELECT @P1");
+            poisoned_params.extend_from_slice(&nvarchar_param("@P1", Some("SELECT 1")));
+            assert_eq!(
+                plans
+                    .answer(&named_rpc_body(name, &poisoned_params), &default_registry)
+                    .response,
+                build_done_response(),
+                "{name}: user parameter poisoned lookup"
+            );
+
+            for attempt in 0..10 {
+                let mut registry = QueryRegistry::new();
+                registry.register("SELECT 1", rows("a", 1));
+                registry.register("SELECT 10", rows("b", 10));
+                let one = registry.get("SELECT 1").unwrap();
+                let ten = registry.get("SELECT 10").unwrap();
+                let mut plans = PreparedPlans::default();
+                let expected = |r, handle| {
+                    if proc_id == SP_PREPEXEC {
+                        build_procedure_results(r, &[], &[], &[], Some(handle))
+                    } else {
+                        build_query_results(r, &[], &[], &[])
+                    }
+                };
+                assert_eq!(
+                    plans
+                        .answer(
+                            &named_rpc_body(name, &stmt_params(proc_id, "SELECT 10")),
+                            &registry
+                        )
+                        .response,
+                    expected(ten, 1),
+                    "{name} attempt {attempt}: SELECT 10"
+                );
+                assert_eq!(
+                    plans
+                        .answer(
+                            &named_rpc_body(name, &stmt_params(proc_id, "select 1")),
+                            &registry
+                        )
+                        .response,
+                    expected(one, 2),
+                    "{name} attempt {attempt}: select 1"
+                );
+            }
+        }
+
+        // Non-system schema proc keeps Named dispatch rather than normalizing to SP_PREPEXEC.
+        let mut registry = QueryRegistry::new();
+        registry.register("APP.SP_PREPEXEC", rows("u", 42));
+        registry.register("SELECT 2", rows("c", 2));
+        let mut plans = PreparedPlans::default();
+        assert_eq!(
+            plans
+                .answer(&named_rpc_body("app.sp_prepexec", &[]), &registry)
+                .response,
+            build_query_results(registry.get("APP.SP_PREPEXEC").unwrap(), &[], &[], &[])
+        );
+
+        // Non-statement system proc by name falls back to contained UTF-16LE like its ProcID.
+        let mut cursor_exec_params = int_param(1);
+        cursor_exec_params.extend_from_slice(&nvarchar_param("@v", Some("SELECT 2")));
+        let named_ce = plans.answer(
+            &named_rpc_body("sp_cursorexecute", &cursor_exec_params),
+            &registry,
+        );
+        assert_eq!(
+            named_ce.call,
+            Some(RpcProcCall {
+                proc_id: 4,
+                first_int: Some(1),
+            })
+        );
+        assert_eq!(
+            named_ce.response,
+            build_query_results(registry.get("SELECT 2").unwrap(), &[], &[], &[])
         );
     }
 }

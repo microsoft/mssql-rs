@@ -37,7 +37,10 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   choose deterministically (longest match, tie-broken lexicographically). Unit tests for mock
   dispatchers must build spec-framed requests — never raw payloads tailored to a shortcut — and
   include an unregistered superstring of a default registration plus overlapping prefix keys across
-  multiple fresh registries.
+  multiple fresh registries. When a grammar gives more than one wire encoding for the same target
+  (such as a `ProcID` shortcut or a `ProcName` string in `MS-TDS 2.2.6.6`), normalize every
+  encoding to one representation before dispatching, and test each encoding against the same
+  assertions.
 - **Settle a request's state however it ends.** A request ends answered, failed, rejected,
   withdrawn by EOM | IGNORE or cancelled by ATTENTION (MS-TDS 2.2.1.7), and an ATTENTION can come
   before its response starts, after its first part or after its end. Whatever the request leaves
