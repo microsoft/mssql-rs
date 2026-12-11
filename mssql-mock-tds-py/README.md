@@ -56,9 +56,12 @@ negotiated MARS (`mars_negotiated`), the SMP session IDs its client opened,
 in order (`opened_sids`), and each rule the client broke under MARS
 (`protocol_violations`), which a test that expects success checks is empty.
 
-These bindings do not expose the full Rust query-registration API. Unregistered
-queries receive an empty DONE response; the default registered queries include
-`SELECT 1`. See the Rust README for protocol limitations.
+`register_int_rows(query, columns, rows)` registers a result of INT columns for
+`query`; it raises `ValueError` when `columns` is empty or any row's length
+differs from `columns`. These bindings otherwise do not expose the full Rust
+query-registration API. Unregistered queries receive an empty DONE response;
+the default registered queries include `SELECT 1`. See the Rust README for
+protocol limitations.
 
 ## TLS
 

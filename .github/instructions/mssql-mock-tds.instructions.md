@@ -73,9 +73,10 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   injection). Each row asserts both effects, and a combination the mock does not support fails
   loudly instead of dropping one effect. A setter that resets other settings says so in its
   documentation, and a test pins it.
-- Keep package-facing inventory tables and limitations in
-  [`mssql-mock-tds/README.md`](../../mssql-mock-tds/README.md) in step with public modules and
-  supported behavior, using absolute links.
+- Keep package-facing API descriptions, inventory tables and limitations in
+  [`mssql-mock-tds/README.md`](../../mssql-mock-tds/README.md) and
+  [`mssql-mock-tds-py/README.md`](../../mssql-mock-tds-py/README.md) in step with public modules,
+  methods, getters and supported behavior, using absolute links.
 
 ## Validation
 
