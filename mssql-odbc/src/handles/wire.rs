@@ -317,6 +317,86 @@ impl ConnectionWire {
         })
     }
 
+    /// Claims a connection-scoped lease exclusively: no statement or other
+    /// connection lease may run concurrently until this lease is restored.
+    ///
+    /// Used by transaction-mode and transaction-ending operations whose
+    /// work-state decisions and `DbcState` publications must exclude
+    /// overlapping statements even under MARS; catalog and metadata lookups
+    /// keep the shared `claim(WireOwner::Connection, ClaimPolicy::IdleOnly)`
+    /// path.
+    pub(crate) fn claim_exclusive_connection(&mut self) -> Result<WireLease, ClaimError> {
+        if self.is_mars() {
+            if self.lease.is_some() {
+                return Err(ClaimError::Busy(
+                    self.owner.unwrap_or(WireOwner::Connection),
+                ));
+            }
+            if let Some(&stmt) = self.mars_stmts.keys().next() {
+                return Err(ClaimError::Busy(WireOwner::Statement(stmt)));
+            }
+            if !self.mars_conn_leases.is_empty() {
+                return Err(ClaimError::Busy(WireOwner::Connection));
+            }
+            let Some(handle) = self.mars_handle() else {
+                return Err(ClaimError::NoClient);
+            };
+            return match handle.try_acquire_session_now() {
+                Ok(Some(session)) => {
+                    self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
+                    let id = self.next_lease_id;
+                    self.owner = Some(WireOwner::Connection);
+                    self.lease = Some(id);
+                    Ok(WireLease {
+                        client: LeaseClient::Mars(session),
+                        owner_ptr: WireLease::encode_owner(WireOwner::Connection),
+                        id,
+                    })
+                }
+                Ok(None) => Err(ClaimError::NeedsAsyncMars),
+                Err(_) => Err(ClaimError::NoClient),
+            };
+        }
+        self.claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+    }
+
+    /// Registers a [`MarsSessionLease`] acquired off-lock for
+    /// [`claim_exclusive_connection`](Self::claim_exclusive_connection),
+    /// re-checking that no statement or other connection lease arrived while
+    /// waiting.
+    pub(crate) fn register_async_mars_lease_exclusive(
+        &mut self,
+        session: MarsSessionLease,
+    ) -> Result<WireLease, ClaimError> {
+        if !self.is_mars()
+            || !self
+                .mars_handle()
+                .is_some_and(|current| session.is_from(&current))
+        {
+            return Err(ClaimError::NoClient);
+        }
+        if self.lease.is_some() {
+            return Err(ClaimError::Busy(
+                self.owner.unwrap_or(WireOwner::Connection),
+            ));
+        }
+        if let Some(&stmt) = self.mars_stmts.keys().next() {
+            return Err(ClaimError::Busy(WireOwner::Statement(stmt)));
+        }
+        if !self.mars_conn_leases.is_empty() {
+            return Err(ClaimError::Busy(WireOwner::Connection));
+        }
+        self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
+        let id = self.next_lease_id;
+        self.owner = Some(WireOwner::Connection);
+        self.lease = Some(id);
+        Ok(WireLease {
+            client: LeaseClient::Mars(session),
+            owner_ptr: WireLease::encode_owner(WireOwner::Connection),
+            id,
+        })
+    }
+
     /// Claims the primary `TdsClient` exclusively for `SQL_ATTR_RESET_CONNECTION`.
     /// Under MARS, verifies no statement or connection sessions remain checked out
     /// or reserved before handing out the primary `TdsClient`, so the only MARS
@@ -418,6 +498,13 @@ impl ConnectionWire {
                         true
                     }
                     WireOwner::Connection => {
+                        if self.lease == Some(id) {
+                            debug_assert_eq!(self.owner, Some(WireOwner::Connection));
+                            self.lease = None;
+                            self.owner = None;
+                            session.release();
+                            return true;
+                        }
                         let Some(pos) = self.mars_conn_leases.iter().position(|&cur| cur == id)
                         else {
                             warn!(
@@ -868,5 +955,173 @@ mod tests {
         assert!(state.wire.mars_conn_leases.is_empty());
         let reset = state.wire.claim_for_reset().unwrap();
         assert!(state.wire.restore(reset, LeaseReturn::Release));
+    }
+
+    /// An exclusive MARS connection lease blocks statement claims, async
+    /// statement registrations, shared connection leases, and resets until it
+    /// is restored; conversely it refuses to start while any statement slot
+    /// (leased or reserved) or shared connection lease is active, and rejects
+    /// stale sessions from a replaced connection.
+    #[test]
+    fn exclusive_mars_connection_lease_fences_statements_and_shared_leases() {
+        use crate::api::odbc_types::SQL_SUCCESS;
+        use crate::handles::{DbcHandle, handle_from_raw};
+        use crate::test_support::{MockServer, TestHandles, connect_to_mock_with};
+
+        let server = MockServer::start();
+        let h = TestHandles::with_env_dbc();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mars = dbc.inner.lock().unwrap().wire.mars_handle().unwrap();
+
+        // Blocked by a leased statement slot.
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            let stmt_lease = state
+                .wire
+                .claim(WireOwner::Statement(STMT_A), ClaimPolicy::IdleOnly)
+                .unwrap();
+            assert_eq!(
+                state.wire.claim_exclusive_connection().err(),
+                Some(ClaimError::Busy(WireOwner::Statement(STMT_A)))
+            );
+            let async_session = dbc
+                .runtime
+                .block_on(mars.acquire_session(true, None, None))
+                .unwrap();
+            assert_eq!(
+                state
+                    .wire
+                    .register_async_mars_lease_exclusive(async_session)
+                    .err(),
+                Some(ClaimError::Busy(WireOwner::Statement(STMT_A)))
+            );
+            // Also blocked by a reserved statement slot (pending rows).
+            assert!(state.wire.restore(stmt_lease, LeaseReturn::KeepReservation));
+            assert_eq!(
+                state.wire.claim_exclusive_connection().err(),
+                Some(ClaimError::Busy(WireOwner::Statement(STMT_A)))
+            );
+            state.wire.release_reservation(STMT_A);
+        }
+
+        // Blocked by a shared connection lease.
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            let shared = state.wire.claim(COMMIT, ClaimPolicy::IdleOnly).unwrap();
+            assert_eq!(
+                state.wire.claim_exclusive_connection().err(),
+                Some(ClaimError::Busy(COMMIT))
+            );
+            let async_session = dbc
+                .runtime
+                .block_on(mars.acquire_session(true, None, None))
+                .unwrap();
+            assert_eq!(
+                state
+                    .wire
+                    .register_async_mars_lease_exclusive(async_session)
+                    .err(),
+                Some(ClaimError::Busy(COMMIT))
+            );
+            assert!(state.wire.restore(shared, LeaseReturn::Release));
+        }
+
+        // While held, blocks statements, shared leases, another exclusive
+        // claim, async registrations, parked reads, and reset; restoring
+        // reopens admission.
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            let excl = state.wire.claim_exclusive_connection().unwrap();
+            assert!(state.wire.is_leased_to(COMMIT));
+            assert!(state.wire.is_checked_out());
+            assert!(state.wire.client().is_some());
+            assert_eq!(
+                state
+                    .wire
+                    .claim(WireOwner::Statement(STMT_A), ClaimPolicy::IdleOnly)
+                    .err(),
+                Some(ClaimError::Busy(COMMIT))
+            );
+            assert_eq!(
+                state.wire.claim(COMMIT, ClaimPolicy::IdleOnly).err(),
+                Some(ClaimError::Busy(COMMIT))
+            );
+            assert_eq!(
+                state.wire.claim_exclusive_connection().err(),
+                Some(ClaimError::Busy(COMMIT))
+            );
+            assert_eq!(
+                state.wire.claim_for_reset().err(),
+                Some(ClaimError::Busy(COMMIT))
+            );
+            assert_eq!(
+                state
+                    .wire
+                    .parked_client_mut(COMMIT, ClaimPolicy::IdleOnly)
+                    .err(),
+                Some(ClaimError::Busy(COMMIT))
+            );
+            let pending_stmt = dbc
+                .runtime
+                .block_on(mars.acquire_session(true, None, None))
+                .unwrap();
+            assert_eq!(
+                state
+                    .wire
+                    .register_async_mars_lease(WireOwner::Statement(STMT_A), pending_stmt)
+                    .err(),
+                Some(ClaimError::Busy(COMMIT))
+            );
+            assert!(state.wire.restore(excl, LeaseReturn::Release));
+            assert!(!state.wire.is_checked_out());
+
+            // Async exclusive registration succeeds when idle and restores cleanly.
+            let async_excl = dbc
+                .runtime
+                .block_on(mars.acquire_session(true, None, None))
+                .unwrap();
+            let lease = state
+                .wire
+                .register_async_mars_lease_exclusive(async_excl)
+                .unwrap();
+            assert_eq!(
+                state
+                    .wire
+                    .claim(WireOwner::Statement(STMT_A), ClaimPolicy::IdleOnly)
+                    .err(),
+                Some(ClaimError::Busy(COMMIT))
+            );
+            assert!(state.wire.restore(lease, LeaseReturn::Release));
+        }
+
+        // Stale session from before disconnect/reconnect is refused.
+        let stale = dbc
+            .runtime
+            .block_on(mars.acquire_session(true, None, None))
+            .unwrap();
+        assert_eq!(unsafe { crate::api::SQLDisconnect(h.dbc) }, SQL_SUCCESS);
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let mut state = dbc.inner.lock().unwrap();
+        assert_eq!(
+            state.wire.register_async_mars_lease_exclusive(stale).err(),
+            Some(ClaimError::NoClient)
+        );
+        let fresh_mars = state.wire.mars_handle().unwrap();
+        let fresh = dbc
+            .runtime
+            .block_on(fresh_mars.acquire_session(true, None, None))
+            .unwrap();
+        let lease = state
+            .wire
+            .register_async_mars_lease_exclusive(fresh)
+            .unwrap();
+        assert!(state.wire.restore(lease, LeaseReturn::Release));
     }
 }

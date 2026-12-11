@@ -444,6 +444,17 @@ on; these guarantees were verified against msodbcsql's behavior.
   Test it beside another request
   (`test_support::mars_sibling_with_rows_pending`) and with one admitted
   while the SET runs.
+- **Exclusive admission fence for MARS transaction-state changes**: shared
+  MARS connection leases (`ConnectionWire::claim(WireOwner::Connection, _)`)
+  admit concurrent statements and belong only to catalog, metadata, and
+  autocommit-isolation operations. Transaction-mode changes, `SQLEndTran`,
+  disconnect rollback, post-connect transaction settings, and any
+  `SQL_ATTR_TXN_ISOLATION` path that may roll back a transaction must claim an
+  exclusive fence (`ConnectionWire::claim_exclusive_connection` /
+  `register_async_mars_lease_exclusive`) and snapshot work-state (`autocommit`,
+  `local_tran_started`) under that same lock, holding the fence through
+  `DbcState` publication so no statement can execute inside a transaction being
+  rolled back or before its mode flag is published.
 - **APD before IPD**: `SQLBindParameter`'s `bind_param_records` and
   `exec_common::snapshot_bound_params` are the only places in this crate that
   hold two DESC locks at once. Both lock APD before IPD, and that must stay the
