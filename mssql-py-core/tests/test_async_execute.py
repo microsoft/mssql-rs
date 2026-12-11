@@ -5,6 +5,7 @@
 
 import asyncio
 import datetime
+import json
 import threading
 import uuid
 import warnings
@@ -1298,6 +1299,53 @@ def test_execute_binds_table_valued_parameter(client_context, use_prepare, rows)
                 tvp,
                 use_prepare=use_prepare,
             )
+        finally:
+            try:
+                await cursor.execute(f"DROP TYPE IF EXISTS dbo.[{type_name}]")
+            finally:
+                await conn.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("use_prepare", [False, True])
+def test_execute_streams_json_table_valued_parameter(client_context, use_prepare):
+    async def run():
+        conn = await connect(client_context)
+        type_name = f"PyAsyncJsonTvp_{uuid.uuid4().hex}"
+        cursor = conn.cursor()
+        text = "\u4e2d\U0001f600" * 4096
+        pulled = []
+        loop = asyncio.get_running_loop()
+        thread = threading.get_ident()
+
+        def rows():
+            assert asyncio.get_running_loop() is loop
+            assert threading.get_ident() == thread
+            pulled.append(1)
+            yield (1, mssql_py_core._JsonSnapshot('{"text":"' + text + '"}'))
+            pulled.append(2)
+            yield (2, None)
+
+        try:
+            await cursor.execute(
+                f"CREATE TYPE dbo.[{type_name}] AS TABLE (id INT, doc JSON)"
+            )
+            tvp = mssql_py_core._StreamingTableValuedParameter(
+                f"dbo.{type_name}", [4, mssql_py_core.SQL_JSON], rows()
+            )
+            assert pulled == []
+            await cursor.execute(
+                "SELECT id, doc FROM ? ORDER BY id", tvp, use_prepare=use_prepare
+            )
+            assert cursor.native_column_type_ids[1] == mssql_py_core.SQL_JSON
+            result = await cursor.fetchall()
+            assert len(result) == 2
+            assert result[0][0] == 1
+            assert json.loads(result[0][1]) == {"text": text}
+            assert result[1] == (2, None)
+            assert pulled == [1, 2]
         finally:
             try:
                 await cursor.execute(f"DROP TYPE IF EXISTS dbo.[{type_name}]")

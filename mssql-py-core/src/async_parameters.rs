@@ -13,6 +13,7 @@ use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
+use crate::async_tvp::{PyStreamingTableValuedParameter, StreamingTvp};
 use crate::json::JsonSnapshot;
 use crate::types::{ParameterHint, py_to_sql_type, py_to_sql_type_with_hint, tvp_column_sql_type};
 
@@ -248,7 +249,10 @@ impl PyTableValuedParameter {
 }
 
 /// Validates and normalizes a possibly schema-qualified TVP type name.
-fn parse_tvp_type_name(type_name: String, schema: Option<String>) -> PyResult<TvpTypeName> {
+pub(crate) fn parse_tvp_type_name(
+    type_name: String,
+    schema: Option<String>,
+) -> PyResult<TvpTypeName> {
     let parts = type_name.split('.').collect::<Vec<_>>();
     let (schema_name, type_name) = match (schema, parts.as_slice()) {
         (Some(schema), [type_name]) => (Some(schema), *type_name),
@@ -337,7 +341,7 @@ fn build_tvp_table(columns: &Bound<'_, PyAny>, rows: &Bound<'_, PyAny>) -> PyRes
     Ok(TvpTableData::new(column_defs, converted_rows))
 }
 
-fn tvp_cell_sql_type(
+pub(crate) fn tvp_cell_sql_type(
     cell: &Bound<'_, PyAny>,
     hint: ParameterHint,
     column_type: &SqlType,
@@ -358,7 +362,7 @@ fn tvp_cell_sql_type(
     }
 }
 
-fn validate_tvp_cell_length(
+pub(crate) fn validate_tvp_cell_length(
     row_index: usize,
     column_index: usize,
     column_type: &SqlType,
@@ -397,7 +401,7 @@ fn validate_tvp_cell_length(
     Ok(())
 }
 
-fn validate_tvp_cell_temporal_scale(
+pub(crate) fn validate_tvp_cell_temporal_scale(
     row_index: usize,
     column_index: usize,
     column: &TvpColumnDef,
@@ -422,7 +426,7 @@ fn validate_tvp_cell_temporal_scale(
     Ok(())
 }
 
-fn tvp_column_definition(hint: ParameterHint) -> TdsResult<TvpColumnDef> {
+pub(crate) fn tvp_column_definition(hint: ParameterHint) -> TdsResult<TvpColumnDef> {
     let mut column = TvpColumnDef::new(tvp_column_sql_type(hint)?);
     column.precision = hint.precision();
     column.scale = hint.scale();
@@ -482,25 +486,26 @@ pub(crate) fn bind_parameters(
     operation: String,
     parameters: &Bound<'_, PyTuple>,
     hints: Option<&[ParameterHint]>,
+    streams: &mut Vec<StreamingTvp>,
 ) -> PyResult<(String, Vec<RpcParameter>, Vec<ParameterMetadata>)> {
     if parameters.len() == 1 {
         let parameter = parameters.get_item(0)?;
         if let Ok(values) = parameter.cast::<PyDict>() {
-            return bind_named(operation, values, hints);
+            return bind_named(operation, values, hints, streams);
         }
         if let Ok(values) = parameter.cast::<PyTuple>() {
-            return bind_positional(operation, values.iter(), hints);
+            return bind_positional(operation, values.iter(), hints, streams);
         }
         if let Ok(values) = parameter.cast::<PyList>() {
-            return bind_positional(operation, values.iter(), hints);
+            return bind_positional(operation, values.iter(), hints, streams);
         }
         if parameter.get_type().name()? == "Row" {
             let values = parameter.try_iter()?.collect::<PyResult<Vec<_>>>()?;
-            return bind_positional(operation, values.into_iter(), hints);
+            return bind_positional(operation, values.into_iter(), hints, streams);
         }
     }
 
-    bind_positional(operation, parameters.iter(), hints)
+    bind_positional(operation, parameters.iter(), hints, streams)
 }
 
 /// Rewritten SQL and placeholder metadata reused for every ExecuteMany row.
@@ -631,6 +636,7 @@ fn bind_positional<'py>(
     operation: String,
     values: impl Iterator<Item = Bound<'py, PyAny>>,
     hints: Option<&[ParameterHint]>,
+    streams: &mut Vec<StreamingTvp>,
 ) -> PyResult<(String, Vec<RpcParameter>, Vec<ParameterMetadata>)> {
     let values = values.collect::<Vec<_>>();
     let (operation, names) = rewrite_placeholders(&operation, false)?;
@@ -647,10 +653,11 @@ fn bind_positional<'py>(
         .zip(values)
         .enumerate()
         .map(|(index, (placeholder, value))| {
-            rpc_parameter(
+            execute_parameter(
                 placeholder.rpc_name,
                 &value,
                 hints.and_then(|hints| hints.get(index)),
+                streams,
             )
         })
         .collect::<PyResult<Vec<_>>>()?;
@@ -663,6 +670,7 @@ fn bind_named(
     operation: String,
     values: &Bound<'_, PyDict>,
     hints: Option<&[ParameterHint]>,
+    streams: &mut Vec<StreamingTvp>,
 ) -> PyResult<(String, Vec<RpcParameter>, Vec<ParameterMetadata>)> {
     let (operation, names) = rewrite_placeholders(&operation, true)?;
     if names.is_empty() && !values.is_empty() {
@@ -683,10 +691,11 @@ fn bind_named(
             let value = values
                 .get_item(&source_name)?
                 .ok_or_else(|| PyKeyError::new_err(source_name.clone()))?;
-            rpc_parameter(
+            execute_parameter(
                 placeholder.rpc_name,
                 &value,
                 hints.and_then(|hints| hints.get(index)),
+                streams,
             )
         })
         .collect::<PyResult<Vec<_>>>()?;
@@ -706,6 +715,42 @@ fn validate_hint_count(hints: Option<&[ParameterHint]>, parameter_count: usize) 
     Ok(())
 }
 
+/// Binds streaming TVPs without consuming rows; delegates other parameter values.
+fn execute_parameter(
+    name: String,
+    value: &Bound<'_, PyAny>,
+    hint: Option<&ParameterHint>,
+    streams: &mut Vec<StreamingTvp>,
+) -> PyResult<(RpcParameter, ParameterMetadata)> {
+    if let Ok(tvp) = value.cast::<PyStreamingTableValuedParameter>() {
+        if hint.is_some() {
+            return Err(PyTypeError::new_err(
+                "setinputsizes hints cannot be applied to a TableValuedParameter",
+            ));
+        }
+        if streams.iter().any(|stream| stream.source.is(tvp)) {
+            return Err(PyTypeError::new_err(
+                "A streaming TableValuedParameter cannot be bound more than once in an execution",
+            ));
+        }
+        let declaration = tvp.get();
+        let metadata = sql_type_metadata(&SqlType::Table(declaration.type_name.clone(), None));
+        let parameter = RpcParameter::data_at_exec_table(
+            Some(name.clone()),
+            StatusFlags::NONE,
+            declaration.type_name.clone(),
+            declaration.wire_columns(),
+        );
+        streams.push(StreamingTvp {
+            name,
+            source: tvp.clone().unbind(),
+        });
+        Ok((parameter, metadata))
+    } else {
+        rpc_parameter(name, value, hint)
+    }
+}
+
 /// Converts one Python value into an RPC parameter and its declaration metadata.
 ///
 /// TVPs reject `setinputsizes()` hints and use the default-value status for a
@@ -715,6 +760,11 @@ fn rpc_parameter(
     value: &Bound<'_, PyAny>,
     hint: Option<&ParameterHint>,
 ) -> PyResult<(RpcParameter, ParameterMetadata)> {
+    if value.is_instance_of::<PyStreamingTableValuedParameter>() {
+        return Err(PyTypeError::new_err(
+            "Streaming TableValuedParameter is supported by execute, not executemany",
+        ));
+    }
     // TODO(mssql-tds): Expose general parameter description backed by
     // sp_describe_undeclared_parameters. The existing private path is specific
     // to Always Encrypted, so an unhinted Python None falls back to NVARCHAR(1).
@@ -943,7 +993,7 @@ mod tests {
                 let snapshot = py.get_type::<JsonSnapshot>().call1((&text,)).unwrap();
                 let parameters = PyTuple::new(py, [&snapshot]).unwrap();
                 let (_, bound, metadata) =
-                    bind_parameters("SELECT ?".into(), &parameters, None).unwrap();
+                    bind_parameters("SELECT ?".into(), &parameters, None, &mut Vec::new()).unwrap();
                 assert_eq!(metadata, [ParameterMetadata::Scalar("json")]);
                 bound
             });
@@ -968,7 +1018,7 @@ mod tests {
             ] {
                 let arguments = PyTuple::new(py, [row]).unwrap();
                 let (_, parameters, metadata) =
-                    bind_parameters(sql.into(), &arguments, None).unwrap();
+                    bind_parameters(sql.into(), &arguments, None, &mut Vec::new()).unwrap();
                 let plan = ParameterBindingPlan::new(sql, is_named).unwrap();
                 let (batch_parameters, batch_metadata) = plan.bind_row(row, None).unwrap();
                 assert_eq!(metadata, batch_metadata);
@@ -990,13 +1040,14 @@ mod tests {
             let plan = ParameterBindingPlan::new("SELECT ?", false).unwrap();
             for (sql_type, size, scale) in [(12, 0, 0), (4, 0, 0), (244, 1, 0), (244, 0, 1)] {
                 let hints = [ParameterHint::new(sql_type, size, scale).unwrap()];
-                let error = bind_parameters("SELECT ?".into(), &row, Some(&hints)).unwrap_err();
+                let error = bind_parameters("SELECT ?".into(), &row, Some(&hints), &mut Vec::new())
+                    .unwrap_err();
                 assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
                 assert!(error.to_string().contains("zero size and scale"));
                 assert!(plan.bind_row(row.as_any(), Some(&hints)).is_err());
             }
             let hints = [ParameterHint::new(244, 0, 0).unwrap()];
-            bind_parameters("SELECT ?".into(), &row, Some(&hints)).unwrap();
+            bind_parameters("SELECT ?".into(), &row, Some(&hints), &mut Vec::new()).unwrap();
             plan.bind_row(row.as_any(), Some(&hints)).unwrap();
         });
     }

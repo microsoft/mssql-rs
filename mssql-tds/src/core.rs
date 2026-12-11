@@ -108,9 +108,15 @@ impl CancelHandle {
     /// Derive a child handle that is cancelled when this handle is.
     pub fn child_handle(&self) -> Self {
         Self {
-            cancel_token: self.cancel_token.child_token(),
+            cancel_token: self.child_token(),
             settlement: self.settlement.clone(),
         }
+    }
+
+    /// Observe cancellation from an external data producer without granting it
+    /// the ability to cancel the parent request.
+    pub fn child_token(&self) -> CancellationToken {
+        self.cancel_token.child_token()
     }
 
     pub(crate) fn run_until_cancelled<'a, F, ResultType>(
