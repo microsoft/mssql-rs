@@ -75,13 +75,7 @@ impl TdsClient {
 
         self.ensure_force_column_encryption_supported(named_params.iter())?;
 
-        let validation_collation = self
-            .mars
-            .as_ref()
-            .map_or(self.negotiated_settings.database_collation, |mars| {
-                mars.with_env(|env| env.database_collation)
-            });
-        let params = Self::split_and_validate_streamed_params(named_params, &validation_collation)?;
+        let params = Self::split_and_validate_streamed_params(named_params)?;
 
         if params.trailing.is_empty() {
             let result = self
@@ -112,10 +106,8 @@ impl TdsClient {
 
         let (mut timeout_sec, _request_timeout, database_collation) =
             self.prepare_rpc_command(timeout_sec, cancel_handle).await?;
-        if database_collation != validation_collation {
-            for param in params.in_order() {
-                param.validate_named_before_send(&database_collation)?;
-            }
+        for param in params.in_order() {
+            param.validate_named_before_send(&database_collation)?;
         }
         self.ensure_parameter_features_supported(params.in_order())?;
         let txn_guard = self
@@ -225,12 +217,12 @@ impl TdsClient {
         .with_value_binding(ValueBinding::ByOrdinal)
     }
 
-    /// Splits the values at the first data-at-execution one and validates the
-    /// rest up front: they are written on later calls, after earlier packets
-    /// may have left. `serialize_prefix` validates the prefix.
+    /// Splits the values at the first data-at-execution one and runs
+    /// collation-independent structural checks on the trailing values up front.
+    /// Collation-dependent narrow-string length checks run after
+    /// `prepare_rpc_command` refreshes or resynchronizes the active collation.
     pub(super) fn split_and_validate_streamed_params(
         named_params: Vec<RpcParameter>,
-        db_collation: &SqlCollation,
     ) -> TdsResult<StreamedParams> {
         let mut named_params = named_params.into_iter();
         let mut leading = Vec::new();
@@ -256,7 +248,7 @@ impl TdsClient {
                     .to_string(),
                 ));
             }
-            param.validate_named_before_send(db_collation)?;
+            param.validate_named_structure_before_send()?;
             if streamed {
                 param.validate_streamed_configuration()?;
             }

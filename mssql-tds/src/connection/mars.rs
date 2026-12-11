@@ -7518,8 +7518,7 @@ mod tests {
             };
 
             // Under Japanese CP 932, "日本語" is 6 bytes > 4 (under stale Latin1
-            // it would be 3 bytes "???" <= 4 and pass pre-send validation!).
-            let admitted_before = lease.requests_admitted();
+            // it would be 3 bytes "???" <= 4 and pass validation!).
             let err = lease
                 .begin_sp_executesql("SELECT @p, @s".to_string(), make_narrow_and_stream(4), ())
                 .await
@@ -7533,11 +7532,6 @@ mod tests {
                     }
                 ),
                 "got {err:?}"
-            );
-            assert_eq!(
-                lease.requests_admitted(),
-                admitted_before,
-                "begin_sp_executesql must reject before prepare_rpc_command"
             );
 
             let mut stmt = PreparedStatement::new("SELECT @p, @s");
@@ -7555,11 +7549,6 @@ mod tests {
                     }
                 ),
                 "got {err:?}"
-            );
-            assert_eq!(
-                lease.requests_admitted(),
-                admitted_before,
-                "begin_execute_prepared must reject before prepare_rpc_command"
             );
             assert!(
                 rpc_payloads.lock().unwrap().is_empty(),
@@ -8556,5 +8545,288 @@ mod tests {
         drop((req1, sibling, concurrent));
         client.close_connection().await.unwrap();
         peer.abort();
+    }
+
+    /// Both streamed RPC entry points (`begin_sp_executesql` and
+    /// `begin_execute_prepared`) must run only collation-independent structural
+    /// checks before `prepare_rpc_command` and defer narrow-string encoding
+    /// validation until after environment refresh/resynchronization — on both
+    /// the primary client and a retained `MarsSessionLease`.
+    ///
+    /// Reverse-width case: published stale CP 932 rejects trailing `§`
+    /// (`varchar(1)`, 2 bytes `0x81 0x98` in CP 932) and `§§§` (4-byte limit,
+    /// 6 bytes in CP 932), whereas restored CP 1252 encodes them in 1 byte
+    /// (`0xA7`) and 3 bytes (`0xA7 0xA7 0xA7`).
+    #[tokio::test]
+    async fn streamed_rpcs_defer_collation_validation_until_after_env_resync() {
+        use crate::datatypes::sql_string::SqlString;
+        use crate::datatypes::sqltypes::SqlType;
+        use crate::message::parameters::rpc_parameters::{
+            RpcParameter, StatusFlags, StreamedSqlType,
+        };
+
+        const LATIN1_BYTES: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
+        const JAPANESE_BYTES: [u8; 5] = [0x11, 0x04, 0xD0, 0x00, 0x00];
+        const SECTION_CP1252: &[u8] = &[0xA7];
+        const THREE_SECTIONS_CP1252: &[u8] = &[0xA7, 0xA7, 0xA7];
+        const SECTION_CP932: &[u8] = &[0x81, 0x98];
+        let latin1 = SqlCollation::try_from(&LATIN1_BYTES[..]).unwrap();
+        let japanese = SqlCollation::try_from(&JAPANESE_BYTES[..]).unwrap();
+        let contains_subslice =
+            |haystack: &[u8], needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
+
+        let make_server = |initial_coll: SqlCollation,
+                           initial_db: &'static str,
+                           probe_db: &'static str,
+                           probe_coll: [u8; 5]| {
+            let rpc_payloads: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+            let probe_count = Arc::new(AtomicUsize::new(0));
+            let rpc_capture = Arc::clone(&rpc_payloads);
+            let probe_capture = Arc::clone(&probe_count);
+            let (mut client, mars, peer) =
+                start_mars_duplex_raw(move |_sid, pkt_type, sql, payload| {
+                    if pkt_type == 0x03 {
+                        rpc_capture.lock().unwrap().push(payload.to_vec());
+                        return DuplexReply::Tokens(tds_int_row_tokens(1));
+                    }
+                    match sql {
+                        "SELECT 1" => DuplexReply::Tokens(tds_int_row_tokens(1)),
+                        q if q == ENV_RESYNC_QUERY => {
+                            probe_capture.fetch_add(1, Ordering::SeqCst);
+                            DuplexReply::Tokens(tds_env_probe_tokens(
+                                probe_db,
+                                "us_english",
+                                probe_coll,
+                            ))
+                        }
+                        other => panic!("unexpected SQL {other:?} (pkt_type={pkt_type:#x})"),
+                    }
+                });
+            {
+                let mut env = mars.shared_env.lock().unwrap();
+                env.database = initial_db.to_string();
+                env.database_collation = initial_coll;
+                env.login_database_collation = initial_coll;
+                env.env_state_uncertain = true;
+            }
+            mars.negotiated_template.lock().unwrap().database_collation = initial_coll;
+            client.negotiated_settings.database = initial_db.to_string();
+            client.negotiated_settings.database_collation = initial_coll;
+            (client, mars, peer, rpc_payloads, probe_count)
+        };
+
+        // 1. Reverse-width (stale CP 932 -> restored CP 1252): succeeds on BOTH
+        // primary and retained MarsSessionLease, on BOTH begin_sp_executesql
+        // (trailing varchar(1) "£") and begin_execute_prepared (trailing
+        // varchar "£££" with 4-byte limit).
+        for carrier in ["primary", "retained_lease"] {
+            for prepared in [false, true] {
+                let (mut client, mars, peer, rpc_payloads, probe_count) =
+                    make_server(japanese, "DB2", "master", LATIN1_BYTES);
+
+                let mut lease = if carrier == "retained_lease" {
+                    // Acquire beside a sibling so checkout does NOT run ENV_PROBE
+                    // yet; once sibling closes, lease is retained alone with
+                    // stale CP 932 and env_state_uncertain == true.
+                    mars.shared_env.lock().unwrap().env_state_uncertain = false;
+                    let mut hold = client.create_request().unwrap();
+                    hold.execute("SELECT 1".to_string(), ()).await.unwrap();
+                    mars.shared_env.lock().unwrap().env_state_uncertain = true;
+                    let handle = client.mars_handle().unwrap();
+                    let lease = handle.acquire_session(false, None, None).await.unwrap();
+                    hold.close_query().await.unwrap();
+                    drop(hold);
+                    assert_eq!(probe_count.load(Ordering::SeqCst), 0);
+                    assert_eq!(lease.get_collation(), japanese);
+                    Some(lease)
+                } else {
+                    None
+                };
+
+                let trailing_varchar = if prepared {
+                    RpcParameter::new(
+                        Some("@p".to_string()),
+                        StatusFlags::NONE,
+                        SqlType::Varchar(Some(SqlString::from_utf8_string("§§§".to_string())), 64),
+                    )
+                    .with_narrow_string_byte_limit(4)
+                } else {
+                    RpcParameter::new(
+                        Some("@p".to_string()),
+                        StatusFlags::NONE,
+                        SqlType::Varchar(Some(SqlString::from_utf8_string("§".to_string())), 1),
+                    )
+                };
+                let params = vec![
+                    RpcParameter::data_at_exec(
+                        Some("@s".to_string()),
+                        StatusFlags::NONE,
+                        StreamedSqlType::VarBinaryMax,
+                    ),
+                    trailing_varchar,
+                ];
+
+                let target: &mut TdsClient = match lease.as_deref_mut() {
+                    Some(l) => l,
+                    None => &mut client,
+                };
+                let mut stmt = PreparedStatement::new("SELECT @s, @p");
+                let mut orphan = None;
+                let status = if prepared {
+                    target
+                        .begin_execute_prepared(&mut stmt, params, &mut orphan, ())
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("{carrier} prepared={prepared}: reverse-width failed: {e:?}")
+                        })
+                } else {
+                    target
+                        .begin_sp_executesql("SELECT @s, @p".to_string(), params, ())
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("{carrier} prepared={prepared}: reverse-width failed: {e:?}")
+                        })
+                };
+                assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+                assert_eq!(
+                    probe_count.load(Ordering::SeqCst),
+                    1,
+                    "{carrier} prepared={prepared}: ENV_PROBE must run"
+                );
+                assert_eq!(target.get_collation(), latin1);
+                target.write_streamed_chunk(b"ok").await.unwrap();
+                let done = if prepared {
+                    target
+                        .end_execute_prepared_param(&mut stmt, &mut orphan)
+                        .await
+                        .unwrap()
+                } else {
+                    target.end_streamed_param().await.unwrap()
+                };
+                assert!(matches!(
+                    done,
+                    StreamedParamStatus::Complete(StatementResult::Rows)
+                ));
+                target.close_query().await.unwrap();
+
+                {
+                    let payloads = rpc_payloads.lock().unwrap();
+                    assert_eq!(payloads.len(), 1, "{carrier} prepared={prepared}");
+                    let expected = if prepared {
+                        THREE_SECTIONS_CP1252
+                    } else {
+                        SECTION_CP1252
+                    };
+                    assert!(
+                        contains_subslice(&payloads[0], expected),
+                        "{carrier} prepared={prepared}: expected CP1252 bytes on wire"
+                    );
+                    assert!(
+                        contains_subslice(&payloads[0], &LATIN1_BYTES),
+                        "{carrier} prepared={prepared}: expected Latin1 collation on wire"
+                    );
+                    assert!(
+                        !contains_subslice(&payloads[0], SECTION_CP932),
+                        "{carrier} prepared={prepared}: must not encode in stale CP932"
+                    );
+                }
+
+                if let Some(l) = lease {
+                    l.release();
+                }
+                assert!(!mars.is_env_state_uncertain());
+                client.close_connection().await.unwrap();
+                peer.abort();
+            }
+        }
+
+        // 2. Forward-width rejection (stale Latin1 -> restored CP 932) on
+        // primary client: rejects after resync with zero RPCs sent, keeps
+        // orphan intact, and releases the primary session cleanly.
+        for prepared in [false, true] {
+            let (mut client, mars, peer, rpc_payloads, probe_count) =
+                make_server(latin1, "master", "DB2", JAPANESE_BYTES);
+            let params = vec![
+                RpcParameter::data_at_exec(
+                    Some("@s".to_string()),
+                    StatusFlags::NONE,
+                    StreamedSqlType::VarBinaryMax,
+                ),
+                RpcParameter::new(
+                    Some("@p".to_string()),
+                    StatusFlags::NONE,
+                    SqlType::Varchar(Some(SqlString::from_utf8_string("日本語".to_string())), 64),
+                )
+                .with_narrow_string_byte_limit(4),
+            ];
+            let mut stmt = PreparedStatement::new("SELECT @s, @p");
+            let orphan_id = mars.alloc_statement_id();
+            mars.insert_prepared_handle(orphan_id, 99);
+            let mut orphan = Some(orphan_id);
+            let err = if prepared {
+                client
+                    .begin_execute_prepared(&mut stmt, params, &mut orphan, ())
+                    .await
+                    .unwrap_err()
+            } else {
+                client
+                    .begin_sp_executesql("SELECT @s, @p".to_string(), params, ())
+                    .await
+                    .unwrap_err()
+            };
+            assert!(
+                matches!(
+                    err,
+                    Error::EncodedValueTooLong {
+                        actual: 6,
+                        maximum: 4
+                    }
+                ),
+                "prepared={prepared}: got {err:?}"
+            );
+            assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+            assert!(rpc_payloads.lock().unwrap().is_empty());
+            assert_eq!(orphan, Some(orphan_id));
+            assert_eq!(client.active_mars_request_count(), 0);
+
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 3. Structural error (unnamed streamed param) is still rejected BEFORE
+        // admission / ENV_PROBE with zero probes and zero RPCs.
+        for prepared in [false, true] {
+            let (mut client, _mars, peer, rpc_payloads, probe_count) =
+                make_server(japanese, "DB2", "master", LATIN1_BYTES);
+            let bad = vec![RpcParameter::data_at_exec(
+                None,
+                StatusFlags::NONE,
+                StreamedSqlType::VarBinaryMax,
+            )];
+            let mut stmt = PreparedStatement::new("SELECT @s");
+            let mut orphan = None;
+            let err = if prepared {
+                client
+                    .begin_execute_prepared(&mut stmt, bad, &mut orphan, ())
+                    .await
+                    .unwrap_err()
+            } else {
+                client
+                    .begin_sp_executesql("SELECT @s".to_string(), bad, ())
+                    .await
+                    .unwrap_err()
+            };
+            assert!(matches!(err, Error::UsageError(_)), "got {err:?}");
+            assert_eq!(
+                probe_count.load(Ordering::SeqCst),
+                0,
+                "structural check must reject before admission/resync"
+            );
+            assert!(rpc_payloads.lock().unwrap().is_empty());
+            assert_eq!(client.active_mars_request_count(), 0);
+
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
     }
 }

@@ -1447,26 +1447,42 @@ impl SqlType {
     /// it is a larger change than this one - it is tracked in AB#48248 rather
     /// than half-done here. A TVP with invalid table data can therefore still
     /// fail mid-write; do not read this method as covering it.
+    /// Validates collation-independent structural invariants (UDT names,
+    /// `ntext`/`image` length bounds, `sql_variant` inner types, vector
+    /// dimensions/base types) without touching `db_collation`.
+    pub(crate) fn validate_structure_for_send(&self) -> TdsResult<()> {
+        match self {
+            SqlType::Udt(type_name, _) => type_name.validate(),
+            SqlType::NText(Some(value)) => {
+                Self::validate_ntext(value)?;
+                self.validate_legacy_lob_length(&SqlCollation::default(), None)
+            }
+            SqlType::Image(Some(_)) => {
+                self.validate_legacy_lob_length(&SqlCollation::default(), None)
+            }
+            SqlType::Variant(inner) => {
+                Self::validate_variant_inner(inner)?;
+                inner.validate_structure_for_send()
+            }
+            SqlType::Vector(vector, dimensions, base_type) => {
+                Self::validate_vector(vector.as_ref(), *dimensions, *base_type)
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn validate_for_send(
         &self,
         db_collation: &SqlCollation,
         narrow_string_byte_limit: Option<usize>,
     ) -> TdsResult<()> {
+        self.validate_structure_for_send()?;
         let narrow_string_byte_limit =
             self.effective_narrow_string_byte_limit(narrow_string_byte_limit);
         let has_narrow_string_byte_limit = narrow_string_byte_limit.is_some();
 
         match self {
-            SqlType::Udt(type_name, _) => type_name.validate(),
-            SqlType::NText(Some(value)) => {
-                Self::validate_ntext(value)?;
-                self.validate_legacy_lob_length(db_collation, narrow_string_byte_limit)
-            }
-            SqlType::Image(Some(_)) => {
-                self.validate_legacy_lob_length(db_collation, narrow_string_byte_limit)
-            }
             SqlType::Variant(inner) => {
-                Self::validate_variant_inner(inner)?;
                 inner.validate_for_send(db_collation, narrow_string_byte_limit)
             }
             SqlType::Varchar(_, length)
@@ -1477,9 +1493,6 @@ impl SqlType {
             SqlType::VarcharMax(_) if !has_narrow_string_byte_limit => Ok(()),
             SqlType::Text(_) if !has_narrow_string_byte_limit => {
                 self.validate_legacy_lob_length(db_collation, None)
-            }
-            SqlType::Vector(vector, dimensions, base_type) => {
-                Self::validate_vector(vector.as_ref(), *dimensions, *base_type)
             }
             SqlType::Char(_, _)
             | SqlType::Varchar(_, _)

@@ -1179,9 +1179,7 @@ fn streamed_udt_metadata_is_validated_before_the_rpc_opens() {
         StreamedSqlType::Udt(UdtTypeName::new(None, None, "x".repeat(256))),
     );
 
-    let error =
-        TdsClient::split_and_validate_streamed_params(vec![param], &SqlCollation::default())
-            .unwrap_err();
+    let error = TdsClient::split_and_validate_streamed_params(vec![param]).unwrap_err();
     assert!(matches!(error, Error::UsageError(_)));
 }
 

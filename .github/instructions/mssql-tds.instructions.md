@@ -88,10 +88,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   admitted primary holds an open batch or active streamed write, its environment getters (database,
   language, character set, collation, and derived code page) must read the session's own copy
   rather than the connection's published environment; only an idle handle falls back to the
-  published default. Conversely, whenever a retained child session starts a new command (including
-  pre-send parameter validation on streamed RPC entry points), refresh its local environment from
-  the shared environment (and re-sync an uncertain environment when alone outside a transaction and
-  outside any held transaction barrier) before encoding parameters, while suppressing duplicate
+  published default.   Conversely, whenever a retained child session starts a new command, refresh its local
+  environment from the shared environment (and re-sync an uncertain environment when alone outside
+  a transaction and outside any held transaction barrier) before encoding or running
+  collation-dependent parameter validation (keeping only collation-independent structural checks
+  before admission/resync, so stale wide collations never reject valid narrow values), while
+  suppressing duplicate
   probes for commands whose outer admission wrapper already ran resync (using an RAII-cleared
   call scope and a version-keyed one-shot skip for direct-session checkouts so early errors or
   open-row handoffs never leak suppression). Test every getter on every

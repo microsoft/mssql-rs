@@ -310,13 +310,7 @@ impl TdsClient {
         self.current_command_ce_setting = opts.column_encryption;
         self.ensure_force_column_encryption_supported(named_params.iter())?;
 
-        let validation_collation = self
-            .mars
-            .as_ref()
-            .map_or(self.negotiated_settings.database_collation, |mars| {
-                mars.with_env(|env| env.database_collation)
-            });
-        let params = Self::split_and_validate_streamed_params(named_params, &validation_collation)?;
+        let params = Self::split_and_validate_streamed_params(named_params)?;
 
         if params.trailing.is_empty() {
             let result = self
@@ -337,10 +331,8 @@ impl TdsClient {
         let started = Instant::now();
         let (mut timeout_sec, _request_timeout, database_collation) =
             self.prepare_rpc_command(opts.timeout, opts.cancel).await?;
-        if database_collation != validation_collation {
-            for param in params.in_order() {
-                param.validate_named_before_send(&database_collation)?;
-            }
+        for param in params.in_order() {
+            param.validate_named_before_send(&database_collation)?;
         }
 
         self.ensure_parameter_features_supported(params.in_order())?;
