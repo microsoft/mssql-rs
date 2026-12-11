@@ -17,13 +17,16 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::async_connection::PyAsyncConnection;
+use crate::async_entra_credentials::BuiltInEntraCredential;
+use crate::async_entra_token_factory::AsyncPythonEntraIdTokenFactory;
 use crate::async_errors::{InterfaceError, InternalError, map_pool_error};
 use crate::async_handle::{ConnHandle, LogicalConnection};
+use crate::pool::auth::RecoveryAuth;
 use crate::pool::config::PoolConfig;
-use crate::pool::connection::{ConnectionFactory, SqlConnectionFactory};
+use crate::pool::connection::{ConnectionFactory, SqlConnectionFactory, TokenValidity};
 use crate::pool::control::AcquireControl;
 use crate::pool::error::AcquireStage;
-use crate::pool::error::PoolError;
+use crate::pool::error::{PoolError, PoolResult};
 use crate::pool::manager::AsyncPoolManager;
 use crate::pool::session::Isolation;
 use mssql_tds::message::transaction_management::TransactionIsolationLevel;
@@ -43,6 +46,7 @@ pub(crate) fn isolation(value: Option<&str>) -> PyResult<Isolation> {
 struct DeliveryState {
     connection: Option<Arc<LogicalConnection>>,
     attempt: Option<Arc<ConnectAttempt>>,
+    token: Option<(TokenValidity, Duration)>,
 }
 
 pub(crate) struct ConnectDelivery {
@@ -129,6 +133,12 @@ impl ConnectionPublication {
             target.call_method1("set_exception", (error.value(py),))?;
             return Ok(());
         }
+        // Loop congestion can outlast the native publication check.
+        if let Err(error) = self.guard.delivery.verify_token() {
+            self.guard.finish(true)?;
+            target.call_method1("set_exception", (map_pool_error(error).value(py),))?;
+            return Ok(());
+        }
         self.guard.delivery.begin_publication()?;
         target.call_method1("set_result", (result,))?;
         self.guard.finish(false)
@@ -166,8 +176,27 @@ impl ConnectDelivery {
             inner: Mutex::new(DeliveryState {
                 connection: None,
                 attempt: attempt.map(Arc::new),
+                token: None,
             }),
         })
+    }
+
+    pub(crate) fn require_token(&self, validity: TokenValidity, margin: Duration) -> PyResult<()> {
+        self.inner
+            .lock()
+            .map_err(|_| InternalError::new_err("Connection delivery tracking was poisoned"))?
+            .token = Some((validity, margin));
+        Ok(())
+    }
+
+    fn verify_token(&self) -> PoolResult<()> {
+        let inner = self.inner.lock().map_err(|_| PoolError::Internal {
+            reason: "connection delivery tracking was poisoned",
+        })?;
+        match &inner.token {
+            Some((validity, margin)) => validity.verify(*margin),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn store(&self, connection: Arc<LogicalConnection>) -> PyResult<()> {
@@ -359,6 +388,7 @@ pub(crate) fn connect<'py>(
     timeout: Option<&Bound<'_, PyAny>>,
     level: Option<&str>,
     token_provider: bool,
+    managed_identity_tenant: Option<&str>,
     autocommit: bool,
     dispatch: Option<tracing::Dispatch>,
     started: Instant,
@@ -371,7 +401,7 @@ pub(crate) fn connect<'py>(
     let requested = isolation(level)?;
     if token_provider {
         return Err(InterfaceError::new_err(
-            "Pooled connections support only SQL password authentication",
+            "Pooled connections support only SQL password or user-assigned managed identity authentication",
         ));
     }
     let options = options.copy()?;
@@ -399,20 +429,51 @@ pub(crate) fn connect<'py>(
         }
     };
     options.set_item("packet_size", packet_size)?;
-    let prepared = crate::connection_key::prepare_sql_connection(&options).map_err(|error| {
-        if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
-            InterfaceError::new_err("Invalid or unsupported pooled SQL-password connection options")
-        } else {
-            InternalError::new_err("Failed to prepare pooled SQL-password connection options")
+    let prepared = crate::connection_key::prepare_connection(&options, managed_identity_tenant)
+        .map_err(|error| {
+            if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
+                InterfaceError::new_err("Invalid or unsupported pooled connection options")
+            } else {
+                InternalError::new_err("Failed to prepare pooled connection options")
+            }
+        })?;
+    let (key, spec) = prepared.into_parts();
+    let mut auth_cancellation_callback = None;
+    // Build on the caller's running loop; the per-key manager never stores it.
+    let factory: Box<dyn ConnectionFactory> = match spec.managed_identity_tenant() {
+        None => Box::new(SqlConnectionFactory),
+        Some(tenant) => {
+            let adapter = AsyncPythonEntraIdTokenFactory::built_in(
+                py,
+                BuiltInEntraCredential::ManagedIdentity {
+                    client_id: Some(spec.context().user_name.clone()),
+                },
+            )?
+            // Pool shutdown waits for owned-credential cleanup, even after the connect ends.
+            .with_cleanup_guard(Arc::new(pool.inner.register()?));
+            auth_cancellation_callback = Some(adapter.connection_cancellation_callback(py)?);
+            let binding = spec.expected_auth().clone();
+            let retained =
+                RecoveryAuth::new(binding.clone(), tenant.to_owned()).map_err(map_pool_error)?;
+            // The explicit selector is immutable configuration, so its prepared
+            // binding is the current identity epoch for this call.
+            Box::new(
+                retained
+                    .activate(
+                        adapter,
+                        move || Ok(binding.clone()),
+                        pool.inner.config.token_refresh_margin(),
+                    )
+                    .map_err(map_pool_error)?,
+            )
         }
-    })?;
+    };
     let attempt = pool.inner.register()?;
     let control = AcquireControl::from_timeout(started, budget, attempt.cancel.clone())
         .map_err(map_pool_error)?;
     control
         .check(AcquireStage::Admission)
         .map_err(map_pool_error)?;
-    let (key, spec) = prepared.into_parts();
     let pool = pool.inner.clone();
     let delivery = ConnectDelivery::new(Some(attempt), Some(control.deadline()));
     let native_attempt = delivery.native_attempt()?;
@@ -422,42 +483,45 @@ pub(crate) fn connect<'py>(
         let _attempt = native_attempt;
         let deadline = control.deadline();
         let cancel = control.cancellation().clone();
-        let handle = match pool
+        let margin = pool.config.token_refresh_margin();
+        let (handle, validity) = match pool
             .manager
-            .acquire(
-                key,
-                &spec,
-                &SqlConnectionFactory,
-                requested.clone(),
-                control,
-            )
+            .acquire(key, &spec, factory.as_ref(), requested.clone(), control)
             .await
             .map_err(map_pool_error)?
         {
-            Some(lease) => ConnHandle::Pooled(Box::new(lease)),
+            Some(mut lease) => {
+                let validity = lease.token_validity();
+                (ConnHandle::Pooled(Box::new(lease)), validity)
+            }
             None => {
                 // This is the sole bypass: the manager was disabled at admission.
                 let control = AcquireControl::new(deadline, cancel.clone());
-                let opened = control
+                let mut opened = control
                     .run(AcquireStage::Open, async {
                         let cancel = mssql_tds::core::CancelHandle::new();
-                        SqlConnectionFactory
-                            .open(&spec, &cancel)
-                            .await
-                            .map_err(PoolError::from)
+                        factory.open(&spec, &cancel).await.map_err(PoolError::from)
                     })
                     .await
                     .map_err(map_pool_error)?;
-                let (mut client, _) = opened.into_parts();
                 control
                     .run(AcquireStage::Isolation, async {
-                        requested.apply(&mut client).await
+                        requested.apply(opened.client_mut()).await
                     })
                     .await
                     .map_err(map_pool_error)?;
-                ConnHandle::Direct(Box::new(client))
+                // Isolation can consume the token's remaining validity.
+                opened.verify_auth(&spec, margin).map_err(map_pool_error)?;
+                let validity = opened.token_validity();
+                let (client, _) = opened.into_parts();
+                (ConnHandle::Direct(Box::new(client)), validity)
             }
         };
+        // Login is complete; no idle client may keep the caller's credential scope.
+        drop(factory);
+        if let Some(validity) = validity {
+            future_delivery.require_token(validity, margin)?;
+        }
         let connection = Arc::new(LogicalConnection::from_handle(
             handle,
             pool.config.cleanup_timeout(),
@@ -474,13 +538,20 @@ pub(crate) fn connect<'py>(
             .map_err(map_pool_error)?;
         Ok(result)
     };
-    delivery.bind(
+    let public = delivery.bind(
         py,
         Box::pin(crate::async_connection::with_optional_dispatch(
             future,
             future_dispatch,
         )),
-    )
+    )?;
+    // Lets token completion observe public cancellation on the owning loop
+    // before delivery callbacks run.
+    if let Some(callback) = auth_cancellation_callback {
+        callback.borrow(py).bind_future(&public)?;
+        public.call_method1("add_done_callback", (callback,))?;
+    }
+    Ok(public)
 }
 
 pub(crate) fn duration(

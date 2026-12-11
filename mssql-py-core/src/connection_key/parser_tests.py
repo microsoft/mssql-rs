@@ -184,3 +184,41 @@ def verify_pool_keys(same_key):
     )
     check.assertTrue(same_key(_context(timeout=0), _context(timeout=15)))
     check.assertFalse(same_key(baseline, _context(timeout=16)))
+
+def verify_managed_identity_pool_keys(same_key):
+    """Equivalent consumer spellings of one user-assigned identity share a key."""
+    from mssql_python import helpers
+    from mssql_python.connection_string_parser import _ConnectionStringParser
+
+    check = TestCase()
+    parser = _ConnectionStringParser(validate_keywords=True)
+
+    # Released mssql-python (v1.19.0) still rejects non-SqlPassword auth in
+    # build_async_connection_context, so adapt with the helper it delegates to.
+    # Switch to the async builder once a release supports managed identity.
+    def adapt(value):
+        return helpers.connstr_to_pycore_params(parser._parse(value), strict=True)
+
+    client_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    first = adapt(
+        "Server=tcp:localhost,1433;Database={master};"
+        f"Authentication=ActiveDirectoryMSI;UID={client_id};Encrypt=Optional;"
+    )
+    check.assertTrue(
+        same_key(
+            first,
+            adapt(
+                f"Encrypt=No;UID={client_id.upper()};Address=tcp:localhost,1433;"
+                "Database=master;Authentication=ActiveDirectoryMSI;"
+            ),
+        )
+    )
+    check.assertFalse(
+        same_key(
+            first,
+            adapt(
+                "Server=tcp:localhost,1433;Database={master};Authentication=ActiveDirectoryMSI;"
+                "UID=bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee;Encrypt=Optional;"
+            ),
+        )
+    )

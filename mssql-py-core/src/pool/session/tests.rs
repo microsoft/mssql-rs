@@ -20,7 +20,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::super::config::PoolConfig;
-use super::super::connection::{AuthBinding, AuthMetadata, TokenExpiry};
+use super::super::connection::{AuthBinding, AuthMetadata, TokenExpiry, TokenValidity};
 use super::super::error::OpenError;
 use super::*;
 
@@ -112,6 +112,261 @@ fn poll<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(Waker::noop()))
 }
 
+fn managed_identity_spec() -> ConnectSpec {
+    let mut context = ClientContext::with_data_source("tcp:localhost,1433"); // DevSkim: ignore DS162092 -- Scripted pool tests use a nonconnecting context.
+    context.connect_retry_count = 0;
+    context.tds_authentication_method =
+        mssql_tds::connection::client_context::TdsAuthenticationMethod::ActiveDirectoryManagedIdentity;
+    context.user_name = "11111111-2222-3333-4444-555555555555".into();
+    ConnectSpec::user_assigned_identity(context, binding(), "tenant".into())
+}
+
+fn token_connection(client: TdsClient, seconds: i64) -> OpenedConnection {
+    OpenedConnection::with_recovery(
+        client,
+        AuthMetadata {
+            binding: binding(),
+            expiry: TokenExpiry::Known(
+                TokenValidity::new(
+                    chrono::Utc::now() + chrono::Duration::seconds(seconds),
+                    Duration::ZERO,
+                )
+                .unwrap(),
+            ),
+        },
+        super::super::auth::RecoveryAuth::new(binding(), "tenant".into()).unwrap(),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_identity_hit_is_token_free_and_expiry_replaces_with_the_current_factory() {
+    let manager = manager(1);
+    let spec = managed_identity_spec();
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let client = tds_client_from_tokens_gated(
+        vec![
+            done_no_more(),
+            env_change_reset_connection(),
+            done_more_with_count(0),
+            done_no_more(),
+        ],
+        Arc::new(Semaphore::new(10)),
+        destroyed.clone(),
+    );
+    let first_factory = Factory::new(vec![token_connection(client, 600)]);
+    manager
+        .acquire(
+            key(),
+            &spec,
+            &first_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .return_quiescent()
+        .unwrap();
+    let current = Factory::new(vec![token_connection(
+        tds_client_from_tokens(vec![done_no_more()]),
+        3600,
+    )]);
+    manager
+        .acquire(
+            key(),
+            &spec,
+            &current,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .return_quiescent()
+        .unwrap();
+    assert_eq!(current.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+
+    // Only the monotonic clock advances, so the original deadline governs expiry.
+    tokio::time::advance(Duration::from_secs(301)).await;
+    manager
+        .acquire(
+            key(),
+            &spec,
+            &current,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    assert_eq!(first_factory.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(current.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_identity_expiring_during_reset_is_replaced() {
+    let manager = manager(1);
+    let spec = managed_identity_spec();
+    let gate = Arc::new(Semaphore::new(1));
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let client = tds_client_from_tokens_gated(
+        vec![
+            done_no_more(),
+            env_change_reset_connection(),
+            done_more_with_count(0),
+            done_no_more(),
+        ],
+        gate.clone(),
+        destroyed.clone(),
+    );
+    let first = Factory::new(vec![token_connection(client, 302)]);
+    manager
+        .acquire(
+            key(),
+            &spec,
+            &first,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .return_quiescent()
+        .unwrap();
+    let current = Factory::new(vec![token_connection(
+        tds_client_from_tokens(vec![done_no_more()]),
+        3600,
+    )]);
+    let mut acquire = Box::pin(manager.acquire(
+        key(),
+        &spec,
+        &current,
+        isolation(),
+        control(CancellationToken::new()),
+    ));
+    // Passes the checkout check, then crosses the margin while the reset is gated.
+    assert!(poll(acquire.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    gate.add_permits(3);
+    let _lease = acquire.await.unwrap().unwrap();
+    assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    assert_eq!(current.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_identity_expiring_during_initialization_is_not_published_or_retried() {
+    let manager = manager(1);
+    let spec = managed_identity_spec();
+    let gate = Arc::new(Semaphore::new(0));
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let client =
+        tds_client_from_tokens_gated(vec![done_no_more()], gate.clone(), destroyed.clone());
+    let factory = Factory::new(vec![token_connection(client, 302)]);
+    let mut acquire = Box::pin(manager.acquire(
+        key(),
+        &spec,
+        &factory,
+        isolation(),
+        control(CancellationToken::new()),
+    ));
+    assert!(poll(acquire.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    gate.add_permits(1);
+    assert!(matches!(acquire.await, Err(PoolError::TokenExpired)));
+    assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    assert!(
+        manager
+            .reserve(key(), control(CancellationToken::new()))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_identity_login_without_token_metadata_is_destroyed_not_published() {
+    let spec = managed_identity_spec();
+    let missing_recovery = |client| {
+        OpenedConnection::new(
+            client,
+            AuthMetadata {
+                binding: binding(),
+                expiry: token_connection(tds_client_from_tokens(vec![]), 600)
+                    .into_parts()
+                    .1
+                    .expiry,
+            },
+        )
+    };
+    let non_token = |client| {
+        OpenedConnection::new(
+            client,
+            AuthMetadata {
+                binding: binding(),
+                expiry: TokenExpiry::NonToken,
+            },
+        )
+    };
+    for opened in [
+        non_token as fn(TdsClient) -> OpenedConnection,
+        missing_recovery,
+    ] {
+        let manager = manager(1);
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let client = tds_client_from_tokens_gated(
+            vec![done_no_more()],
+            Arc::new(Semaphore::new(10)),
+            destroyed.clone(),
+        );
+        let factory = Factory::new(vec![opened(client)]);
+        let result = manager
+            .acquire(
+                key(),
+                &spec,
+                &factory,
+                isolation(),
+                control(CancellationToken::new()),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(PoolError::InvalidRequest {
+                field: "authentication",
+                ..
+            })
+        ));
+        assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn managed_identity_admission_requires_its_prepared_mode() {
+    managed_identity_spec().validate_pool().unwrap();
+    let mut context = ClientContext::with_data_source("tcp:localhost,1433"); // DevSkim: ignore DS162092 -- Scripted pool tests use a nonconnecting context.
+    context.tds_authentication_method =
+        mssql_tds::connection::client_context::TdsAuthenticationMethod::ActiveDirectoryManagedIdentity;
+    context.user_name = "11111111-2222-3333-4444-555555555555".into();
+    // Without prepared tenant binding, an Entra mode is never admitted.
+    assert!(matches!(
+        ConnectSpec::new(context, binding()).validate_pool(),
+        Err(PoolError::InvalidRequest {
+            field: "authentication",
+            ..
+        })
+    ));
+    let mut sql = spec().context().clone();
+    sql.connect_retry_count = 0;
+    assert!(
+        ConnectSpec::user_assigned_identity(sql, binding(), "tenant".into())
+            .validate_pool()
+            .is_err()
+    );
+}
+
 #[test]
 fn isolation_no_change_is_rejected() {
     assert!(matches!(
@@ -144,7 +399,7 @@ async fn initialize_rejects_unfinished_streamed_write_before_carrier() {
         client.write_streamed_chunk(&[1; 8192]).await.unwrap();
         assert!(!client.has_open_batch());
         assert!(matches!(
-            initialize(opened(client), &spec(), &isolation(), reuse).await,
+            initialize(opened(client), &spec(), &isolation(), reuse, Duration::ZERO).await,
             Err(PoolError::InvalidSession)
         ));
         assert_eq!(dropped.load(Ordering::SeqCst), 1);

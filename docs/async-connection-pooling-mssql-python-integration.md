@@ -665,12 +665,13 @@ No recovery path may switch principal or silently acquire a new token under an
 old exact-token key.
 
 AB#50759 provides the private operation bridge, expiry capture and tracked-lease
-seam, not public AQE wiring or canonical key preparation. Native pooled admission
-still explicitly permits SQL-password authentication only. Trusted, raw-token
-and credential-backed Entra pooling stay gated until their preparation, caller
-binding contract, AQE operation activation and relevant live/platform evidence
-exist. Existing direct async authentication behavior is unchanged; it does not
-become proof of pooled recovery support.
+seam. Native pooled admission permits SQL password and explicit user-assigned
+managed identity with a trusted tenant supplied through the private
+`managed_identity_tenant` seam (section 8.4). Trusted, raw-token, default-chain,
+service-principal and system-assigned identity pooling stay gated until their
+preparation, caller binding contract, AQE operation activation and relevant
+live/platform evidence exist. Existing direct async authentication behavior is
+unchanged; it does not become proof of pooled recovery support.
 
 There is no general automatic async "event loop teardown" callback that the
 design can rely on. Explicit closure is required. A cancelled/timed-out aclose
@@ -812,8 +813,9 @@ normalization also runs after releasing attempt tracking, so Python exception
 construction cannot re-enter a held pool mutex.
 
 `PyAsyncConnection.connect(context, python_logger=None, autocommit=False, *,
-token_provider=None, pool=None, acquire_timeout=None, isolation_level=None)`
-preserves the original positional slots. Supply the native manager as `pool`.
+token_provider=None, pool=None, acquire_timeout=None, isolation_level=None,
+managed_identity_tenant=None)` preserves the original positional slots. Supply
+the native manager as `pool`.
 Isolation accepts exactly `READ UNCOMMITTED`, `READ COMMITTED`, `REPEATABLE READ`,
 `SERIALIZABLE`, or `SNAPSHOT`; omission selects READ COMMITTED for pooled checkout.
 Direct connect without new options retains its existing initialization policy.
@@ -824,10 +826,27 @@ with READ COMMITTED. Requested isolation therefore survives transaction starts
 and subsequent commit/rollback on direct, fresh pooled and reused connections.
 
 Pooled options go through Rust's private key/spec preparation, not a Python key.
-SQL-password authentication is the only enabled pooled mode. Unsupported fields,
-trusted/token/provider authentication, MARS, and Always Encrypted are rejected
-before network I/O, including when a manager is disabled. Omitted pooled recovery
-count is zero; explicit nonzero values are rejected. The adapter resolves omitted
+SQL password and explicit user-assigned managed identity are the enabled pooled
+modes. Unsupported fields, trusted/token/provider authentication, other Entra
+modes, MARS, and Always Encrypted are rejected before network I/O, including when
+a manager is disabled.
+
+Managed identity requires `authentication="ActiveDirectoryMSI"`, the client ID in
+`user_name`, no password, and the trusted concrete Azure Public tenant in
+`managed_identity_tenant`. The tenant is part of the binding and key; it is never
+learned from FEDAUTHINFO or token claims. `managed_identity_tenant` without `pool`
+is rejected rather than ignored. Each connect builds its own aio credential and
+operation scope on the caller's loop for the physical open; hits acquire no token
+and idle clients keep no Python references. Expired cached sessions are replaced,
+not refreshed in place. Synthetic loopback tests cover these contracts; live
+Azure SQL, TLS and platform evidence remain separate gates.
+The credential bridge retains a separately registered pool attempt until its
+Python auth task and owned-credential close task settle, independently of native
+acquisition cancellation or timeout. This includes disabled-at-admission opens.
+`aclose()` waits for that attempt under its original shutdown budget; an
+unsuccessful wait leaves cleanup tracked for a subsequent `aclose()`.
+
+Omitted pooled recovery count is zero; explicit nonzero values are rejected. The adapter resolves omitted
 or zero packet size to the existing async default, 4096, before key preparation.
 Other packet sizes must be in 512–32768; unlike direct legacy adaptation,
 out-of-range values are rejected rather than silently defaulted.

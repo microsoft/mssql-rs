@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Private SQL-authentication preparation shared by keying and pooled physical opening.
+//! Private pooled-connection preparation shared by keying and physical opening.
 
 use std::{fmt, sync::OnceLock};
 
@@ -19,7 +19,10 @@ use pyo3::{
 
 use crate::{
     connection::PyCoreConnection,
-    pool::connection::{AuthBinding, ConnectSpec, PoolKey},
+    pool::{
+        auth::validate_tenant,
+        connection::{AuthBinding, ConnectSpec, PoolKey},
+    },
 };
 
 // These are the outputs of Python's existing connection-string adaptation, not
@@ -71,19 +74,67 @@ impl PreparedSqlConnection {
 }
 
 fn invalid_options() -> PyErr {
-    PyValueError::new_err("Invalid or unsupported SQL-authentication connection options")
+    PyValueError::new_err("Invalid or unsupported pooled connection options")
+}
+
+/// The pooled authentication modes that can establish a binding before lookup.
+enum PooledAuth {
+    SqlPassword,
+    /// The built-in selector is immutable configuration; it cannot switch accounts.
+    UserAssignedIdentity {
+        tenant: String,
+    },
 }
 
 /// Consumes Python-adapted options, never customer-supplied pool fingerprints.
+#[cfg(test)]
 pub(crate) fn prepare_sql_connection(
     options: &Bound<'_, PyDict>,
 ) -> PyResult<PreparedSqlConnection> {
+    prepare_connection(options, None)
+}
+
+/// Consumes Python-adapted options, never customer-supplied pool fingerprints.
+/// `managed_identity_tenant` is trusted caller configuration. Server-supplied
+/// FEDAUTHINFO only arrives after lookup and is validated against it.
+pub(crate) fn prepare_connection(
+    options: &Bound<'_, PyDict>,
+    managed_identity_tenant: Option<&str>,
+) -> PyResult<PreparedSqlConnection> {
     let options = validate_options(options)?;
-    let mut context =
-        PyCoreConnection::dict_to_client_context(&options).map_err(|_| invalid_options())?;
-    if context.tds_authentication_method != TdsAuthenticationMethod::Password {
+    // Adaptation silently drops a managed-identity password; reject it instead.
+    if managed_identity_tenant.is_some()
+        && options
+            .get_item("password")?
+            .map(|value| value.extract::<String>())
+            .transpose()?
+            .is_some_and(|password| !password.is_empty())
+    {
         return Err(invalid_options());
     }
+    let mut context =
+        PyCoreConnection::dict_to_client_context(&options).map_err(|_| invalid_options())?;
+    let auth = match (&context.tds_authentication_method, managed_identity_tenant) {
+        (TdsAuthenticationMethod::Password, None) => PooledAuth::SqlPassword,
+        (
+            TdsAuthenticationMethod::ActiveDirectoryMSI
+            | TdsAuthenticationMethod::ActiveDirectoryManagedIdentity,
+            Some(tenant),
+        ) => {
+            validate_tenant(tenant).map_err(|_| invalid_options())?;
+            let client_id = uuid::Uuid::try_parse(&context.user_name)
+                .ok()
+                .filter(|client_id| !client_id.is_nil())
+                .ok_or_else(invalid_options)?;
+            context.user_name = client_id.hyphenated().to_string();
+            context.tds_authentication_method =
+                TdsAuthenticationMethod::ActiveDirectoryManagedIdentity;
+            PooledAuth::UserAssignedIdentity {
+                tenant: tenant.to_ascii_lowercase(),
+            }
+        }
+        _ => return Err(invalid_options()),
+    };
     context
         .prepare_for_connect()
         .map_err(|_| invalid_options())?;
@@ -96,7 +147,7 @@ pub(crate) fn prepare_sql_connection(
         })
         .as_ref()
         .map_err(|message| PyRuntimeError::new_err(*message))?;
-    fingerprint(context, secret)
+    fingerprint(context, auth, secret)
 }
 
 fn validate_options<'py>(options: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
@@ -174,7 +225,11 @@ fn validate_options<'py>(options: &Bound<'py, PyDict>) -> PyResult<Bound<'py, Py
     Ok(normalized)
 }
 
-fn fingerprint(context: ClientContext, secret: &[u8; 32]) -> PyResult<PreparedSqlConnection> {
+fn fingerprint(
+    context: ClientContext,
+    auth: PooledAuth,
+    secret: &[u8; 32],
+) -> PyResult<PreparedSqlConnection> {
     let encryption = match context.encryption_options.mode {
         EncryptionSetting::PreferOff => "optional",
         EncryptionSetting::On | EncryptionSetting::Required => "mandatory",
@@ -198,8 +253,14 @@ fn fingerprint(context: ClientContext, secret: &[u8; 32]) -> PyResult<PreparedSq
         .as_ref()
         .map(|path| path.to_str().ok_or_else(invalid_options))
         .transpose()?;
+    let (auth_mode, tenant) = match &auth {
+        PooledAuth::SqlPassword => ("sql-password", None),
+        PooledAuth::UserAssignedIdentity { tenant } => {
+            ("user-assigned-managed-identity", Some(tenant.as_str()))
+        }
+    };
     let mut descriptor = serde_json::to_vec(&(
-        "mssql-python/async-pool/v1",
+        "mssql-python/async-pool/v2",
         (
             "endpoint",
             &context.data_source,
@@ -210,7 +271,8 @@ fn fingerprint(context: ClientContext, secret: &[u8; 32]) -> PyResult<PreparedSq
         ),
         (
             "login",
-            "sql-password",
+            auth_mode,
+            tenant,
             &context.user_name,
             &context.password,
             &context.database,
@@ -256,11 +318,22 @@ fn fingerprint(context: ClientContext, secret: &[u8; 32]) -> PyResult<PreparedSq
     descriptor.fill(0);
     let key = key.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
 
-    let mut auth_descriptor = serde_json::to_vec(&(
-        "mssql-python/sql-auth/v1",
-        &context.user_name,
-        &context.password,
-    ))
+    let mut auth_descriptor = match tenant {
+        None => serde_json::to_vec(&(
+            "mssql-python/sql-auth/v1",
+            &context.user_name,
+            &context.password,
+        )),
+        Some(tenant) => serde_json::to_vec(&(
+            "mssql-python/managed-identity/v1",
+            "user-assigned",
+            "azure.identity.aio.ManagedIdentityCredential",
+            "https://login.microsoftonline.com",
+            "https://database.windows.net/.default",
+            tenant,
+            &context.user_name,
+        )),
+    }
     .map_err(|_| invalid_options())?;
     let binding = hmac_sha256(secret, &auth_descriptor);
     auth_descriptor.fill(0);
@@ -270,10 +343,13 @@ fn fingerprint(context: ClientContext, secret: &[u8; 32]) -> PyResult<PreparedSq
         .map_err(|_| PyRuntimeError::new_err("Invalid connection fingerprint"))?;
     let binding = AuthBinding::new(Box::new(binding))
         .map_err(|_| PyRuntimeError::new_err("Invalid authentication fingerprint"))?;
-    Ok(PreparedSqlConnection {
-        key,
-        spec: ConnectSpec::new(context, binding),
-    })
+    let spec = match auth {
+        PooledAuth::SqlPassword => ConnectSpec::new(context, binding),
+        PooledAuth::UserAssignedIdentity { tenant } => {
+            ConnectSpec::user_assigned_identity(context, binding, tenant)
+        }
+    };
+    Ok(PreparedSqlConnection { key, spec })
 }
 
 #[cfg(test)]

@@ -46,6 +46,10 @@ flag, `request_count` (received SQL-batch/RPC headers), and `transport_closed`.
 Before triggering recovery, wait with a timeout for the initial connection's
 `transport_closed` flag.
 
+For pooled-reuse tests, call `set_reset_connection_ack(True)` before connecting
+so cached sessions can be reset on checkout. It is off by default, and models the
+protocol acknowledgement only, not real session cleanup.
+
 These bindings do not expose the full Rust query-registration API. Unregistered
 queries receive an empty DONE response; the default registered queries include
 `SELECT 1`. See the Rust README for protocol limitations.

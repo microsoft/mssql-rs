@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libssl3 \
 WORKDIR /app
 
 COPY *.whl ./
-RUN pip install --no-cache-dir *.whl pytest python-dotenv azure-identity
+RUN pip install --no-cache-dir *.whl pytest python-dotenv azure-identity aiohttp
 
 COPY tests/ tests/
 COPY pytest.ini .

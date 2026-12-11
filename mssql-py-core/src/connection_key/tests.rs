@@ -57,6 +57,28 @@ fn python_parser_builds_compatible_keys() {
             .unwrap()
             .call1((compare,))
             .unwrap();
+        let compare_identity = PyCFunction::new_closure(
+            py,
+            None,
+            None,
+            |args: &Bound<'_, PyTuple>, _| -> PyResult<bool> {
+                let key =
+                    |index| -> PyResult<_> {
+                        Ok(prepare_connection(
+                            args.get_item(index)?.cast::<PyDict>()?,
+                            Some("tenant"),
+                        )?
+                        .key)
+                    };
+                Ok(key(0)? == key(1)?)
+            },
+        )
+        .unwrap();
+        module
+            .getattr("verify_managed_identity_pool_keys")
+            .unwrap()
+            .call1((compare_identity,))
+            .unwrap();
     });
 }
 
@@ -475,8 +497,18 @@ fn prepared_values_and_keys_have_redacted_diagnostics() {
 fn private_key_material_partitions_both_fingerprints() {
     Python::attach(|py| {
         let context = prepared(&options(py));
-        let first = fingerprint(context.spec.context().clone(), &[1; 32]).unwrap();
-        let second = fingerprint(context.spec.context().clone(), &[2; 32]).unwrap();
+        let first = fingerprint(
+            context.spec.context().clone(),
+            PooledAuth::SqlPassword,
+            &[1; 32],
+        )
+        .unwrap();
+        let second = fingerprint(
+            context.spec.context().clone(),
+            PooledAuth::SqlPassword,
+            &[2; 32],
+        )
+        .unwrap();
         assert_ne!(first.key, second.key);
         assert_ne!(first.spec.expected_auth(), second.spec.expected_auth());
     });
@@ -522,4 +554,118 @@ fn process_keys_are_private() {
             .to_owned()
     };
     assert_ne!(child("1"), child("2"));
+}
+
+// Hex letters make the uppercase spelling a real normalization case.
+const CLIENT_ID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+fn identity_options(py: Python<'_>) -> Bound<'_, PyDict> {
+    [
+        ("server", "tcp:localhost,1433"),
+        ("authentication", "ActiveDirectoryMSI"),
+        ("user_name", CLIENT_ID),
+        ("multi_subnet_failover", "No"),
+    ]
+    .into_py_dict(py)
+    .unwrap()
+}
+
+fn prepared_identity(options: &Bound<'_, PyDict>, tenant: &str) -> PreparedSqlConnection {
+    prepare_connection(options, Some(tenant)).unwrap()
+}
+
+#[test]
+fn managed_identity_binding_partitions_tenant_selector_and_mode_before_lookup() {
+    Python::attach(|py| {
+        let first = prepared_identity(&identity_options(py), "tenant.example");
+        assert_eq!(first.spec.managed_identity_tenant(), Some("tenant.example"));
+        assert_eq!(
+            first.spec.context().tds_authentication_method,
+            TdsAuthenticationMethod::ActiveDirectoryManagedIdentity
+        );
+
+        let other_client = identity_options(py);
+        other_client
+            .set_item("user_name", "21111111-2222-3333-4444-555555555555")
+            .unwrap();
+        let sql = options(py);
+        sql.set_item("user_name", CLIENT_ID).unwrap();
+        sql.set_item("password", "").unwrap();
+        for changed in [
+            prepared_identity(&identity_options(py), "other.example"),
+            prepared_identity(&other_client, "tenant.example"),
+            prepared(&sql),
+        ] {
+            assert_ne!(first.key, changed.key);
+            assert_ne!(first.spec.expected_auth(), changed.spec.expected_auth());
+        }
+
+        // Equivalent tenant/selector spellings share the configured identity.
+        let upper = identity_options(py);
+        assert_ne!(CLIENT_ID.to_ascii_uppercase(), CLIENT_ID);
+        upper
+            .set_item("user_name", CLIENT_ID.to_ascii_uppercase())
+            .unwrap();
+        let equivalent = prepared_identity(&upper, "TENANT.EXAMPLE");
+        assert_eq!(first.key, equivalent.key);
+        assert_eq!(first.spec.expected_auth(), equivalent.spec.expected_auth());
+        assert_eq!(equivalent.spec.context().user_name, CLIENT_ID);
+    });
+}
+
+#[test]
+fn managed_identity_requires_trusted_tenant_explicit_selector_and_no_secret() {
+    Python::attach(|py| {
+        assert!(prepare_sql_connection(&identity_options(py)).is_err());
+        for tenant in [
+            "",
+            "common",
+            "Organizations",
+            "consumers",
+            "a/b",
+            "tenant?x",
+        ] {
+            assert!(
+                prepare_connection(&identity_options(py), Some(tenant)).is_err(),
+                "{tenant}"
+            );
+        }
+        for (field, value) in [
+            ("user_name", ""),
+            ("user_name", "not-a-uuid"),
+            ("user_name", "00000000-0000-0000-0000-000000000000"),
+            ("password", "client-secret"),
+            ("authentication", "ActiveDirectoryDefault"),
+            ("authentication", "ActiveDirectoryServicePrincipal"),
+        ] {
+            let input = identity_options(py);
+            input.set_item(field, value).unwrap();
+            let error = prepare_connection(&input, Some("tenant.example")).unwrap_err();
+            assert!(error.is_instance_of::<PyValueError>(py), "{field}={value}");
+            assert!(!error.to_string().contains(value) || value.is_empty());
+        }
+        let sql = options(py);
+        assert!(prepare_connection(&sql, Some("tenant.example")).is_err());
+    });
+}
+
+#[test]
+fn managed_identity_physical_options_still_partition() {
+    Python::attach(|py| {
+        let first = prepared_identity(&identity_options(py), "tenant.example");
+        for (field, value) in [
+            ("server", "tcp:localhost,1434"),
+            ("database", "CaseSensitiveDatabase"),
+            ("encryption", "Optional"),
+            ("host_name_in_certificate", "localhost"),
+        ] {
+            let input = identity_options(py);
+            input.set_item(field, value).unwrap();
+            assert_ne!(
+                first.key,
+                prepared_identity(&input, "tenant.example").key,
+                "{field}"
+            );
+        }
+    });
 }
