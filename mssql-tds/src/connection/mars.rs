@@ -3658,6 +3658,26 @@ impl RequestOutputs {
             && outputs.description.is_none();
         (!empty).then(|| Box::new(outputs))
     }
+
+    /// Clears saved data-classification metadata while retaining column
+    /// metadata, matching `TdsClient::advance_impl` / `reset_statement_walk_state`
+    /// after a batch has already ended.
+    fn clear_classification(&mut self) {
+        if let Some(description) = self.description.as_mut() {
+            description.clear_classification();
+        }
+    }
+
+    /// Mirrors `TdsClient::normalize_after_attention` on detached outputs:
+    /// clears result metadata, counts, and return values while preserving
+    /// `info_messages` and `code_page_conversion_loss`.
+    fn normalize_after_attention(&mut self) {
+        self.description = None;
+        self.last_rows_affected = -1;
+        self.dml_result_counts.clear();
+        self.return_values.clear();
+        self.return_status = None;
+    }
 }
 
 impl TdsRequest {
@@ -4078,7 +4098,13 @@ impl TdsRequest {
 
     /// Returns `true` if positioned on a row-returning result set.
     pub fn on_rows(&self) -> bool {
-        self.inner.as_ref().is_some_and(|c| c.on_rows())
+        match &self.inner {
+            Some(client) => client.on_rows(),
+            None => self
+                .outputs
+                .as_ref()
+                .is_some_and(|outputs| outputs.description.is_some()),
+        }
     }
 
     /// Drains the remainder of the current result set.
@@ -4143,6 +4169,9 @@ impl TdsRequest {
             this.sync_post_token_state();
             res
         } else {
+            if let Some(outputs) = this.outputs.as_deref_mut() {
+                outputs.clear_classification();
+            }
             Ok(())
         }
     }
@@ -4189,6 +4218,9 @@ impl TdsRequest {
     pub async fn advance(&mut self) -> TdsResult<StatementResult> {
         let mut this = self.call();
         let Some(client) = this.client_for_read()? else {
+            if let Some(outputs) = this.outputs.as_deref_mut() {
+                outputs.clear_classification();
+            }
             return Ok(StatementResult::End);
         };
         client.begin_mars_operation();
@@ -4202,6 +4234,9 @@ impl TdsRequest {
     pub async fn advance_to_rows(&mut self) -> TdsResult<bool> {
         let mut this = self.call();
         let Some(client) = this.client_for_read()? else {
+            if let Some(outputs) = this.outputs.as_deref_mut() {
+                outputs.clear_classification();
+            }
             return Ok(false);
         };
         client.begin_mars_operation();
@@ -4312,6 +4347,9 @@ impl TdsRequest {
             this.sync_post_token_state();
             res
         } else {
+            if let Some(outputs) = this.outputs.as_deref_mut() {
+                outputs.clear_classification();
+            }
             Ok(())
         }
     }
@@ -4320,6 +4358,10 @@ impl TdsRequest {
     pub async fn send_attention_with_timeout(&mut self, timeout: Duration) -> TdsResult<bool> {
         let mut this = self.call();
         let Some(client) = this.client_for_read()? else {
+            if let Some(outputs) = this.outputs.as_deref_mut() {
+                outputs.normalize_after_attention();
+            }
+            this.current_result_completed = true;
             return Ok(true);
         };
         client.begin_mars_operation();
@@ -6721,6 +6763,21 @@ mod tests {
     where
         F: Fn(u16, u8, &str, &[u8]) -> DuplexReply + Send + Sync + 'static,
     {
+        start_mars_duplex_raw_with_settings(
+            test_template(),
+            create_test_negotiated_settings_internal(),
+            respond,
+        )
+    }
+
+    fn start_mars_duplex_raw_with_settings<F>(
+        template: SmpTransportTemplate,
+        ns: NegotiatedSettings,
+        respond: F,
+    ) -> (TdsClient, Arc<MarsConnection>, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(u16, u8, &str, &[u8]) -> DuplexReply + Send + Sync + 'static,
+    {
         use crate::connection::transport::any_transport::AnyTransport;
         use crate::connection::transport::network_transport::NetworkTransport;
         use crate::connection::transport::smp::header::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
@@ -6729,8 +6786,6 @@ mod tests {
         let (client_stream, server) = duplex(256 * 1024);
         let (mut server_read, server_write) = tokio::io::split(server);
         let server_write = Arc::new(tokio::sync::Mutex::new(server_write));
-        let template = test_template();
-        let ns = create_test_negotiated_settings_internal();
         let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
         let mars = MarsConnection::new(mux, template.clone(), &ns, RecoveryContext::new());
         let client = TdsClient::new_mars_primary_for_test(
@@ -9041,10 +9096,7 @@ mod tests {
             let handle = client.mars_handle().unwrap();
             let mut lease = handle.acquire_session(false, None, None).await.unwrap();
             assert_eq!(
-                lease
-                    .execute("SELECT BAD".to_string(), ())
-                    .await
-                    .unwrap(),
+                lease.execute("SELECT BAD".to_string(), ()).await.unwrap(),
                 StatementResult::Rows
             );
             assert!(lease.next_row().await.unwrap().is_some());
@@ -9145,10 +9197,7 @@ mod tests {
             {
                 let session = req.acquire_session_mut(true, None, None).await.unwrap();
                 assert_eq!(
-                    session
-                        .execute("SELECT BAD".to_string(), ())
-                        .await
-                        .unwrap(),
+                    session.execute("SELECT BAD".to_string(), ()).await.unwrap(),
                     StatementResult::Rows
                 );
                 assert!(session.next_row().await.unwrap().is_some());
@@ -9175,6 +9224,518 @@ mod tests {
         }
 
         client.close_connection().await.unwrap();
+        peer.abort();
+    }
+
+    /// Differential parity matrix comparing every public status, metadata,
+    /// classification, completion, output, and environment method on
+    /// `TdsRequest` against `TdsClient` across all six lifecycle states
+    /// (fresh, mid-result, detached post-auto-release including detached
+    /// `advance`/`advance_to_rows`/`close_query`/`abandon_query`/
+    /// `send_attention_with_timeout`, multi-result mid-batch, exhausted DML &
+    /// mid-result close, and new-command replacement).
+    #[tokio::test]
+    async fn request_public_state_matches_client_across_lifecycle_states() {
+        use crate::connection::tds_client::ResultSet;
+        use crate::message::features::data_classification::DataClassificationFeature;
+        use crate::message::login::Feature;
+        use crate::token::data_classification::DataClassificationVersion;
+
+        #[derive(Debug, PartialEq)]
+        struct Snapshot {
+            on_rows: bool,
+            metadata_len: usize,
+            has_classification: bool,
+            has_open_batch: bool,
+            command_is_busy: bool,
+            last_rows_affected: i64,
+            return_status: Option<i32>,
+            return_values_len: usize,
+            info_messages: Vec<String>,
+            database: String,
+            language: String,
+            char_set: Option<String>,
+            collation: SqlCollation,
+        }
+
+        fn snap_client(c: &TdsClient) -> Snapshot {
+            Snapshot {
+                on_rows: c.on_rows(),
+                metadata_len: c.get_metadata().len(),
+                has_classification: c.data_classification().is_some(),
+                has_open_batch: c.has_open_batch(),
+                command_is_busy: c.command_is_busy(),
+                last_rows_affected: c.last_rows_affected(),
+                return_status: c.get_return_status(),
+                return_values_len: c.get_return_values().len(),
+                info_messages: c
+                    .info_messages()
+                    .iter()
+                    .map(|m| m.message.clone())
+                    .collect(),
+                database: c.database().to_string(),
+                language: c.language().to_string(),
+                char_set: c.char_set().map(str::to_string),
+                collation: c.get_collation(),
+            }
+        }
+
+        fn snap_req(r: &TdsRequest) -> Snapshot {
+            Snapshot {
+                on_rows: r.on_rows(),
+                metadata_len: r.get_metadata().len(),
+                has_classification: r.data_classification().is_some(),
+                has_open_batch: r.has_open_batch(),
+                command_is_busy: r.command_is_busy(),
+                last_rows_affected: r.last_rows_affected(),
+                return_status: r.get_return_status(),
+                return_values_len: r.get_return_values().len(),
+                info_messages: r
+                    .info_messages()
+                    .iter()
+                    .map(|m| m.message.clone())
+                    .collect(),
+                database: r.database(),
+                language: r.language(),
+                char_set: r.char_set(),
+                collation: r.get_collation(),
+            }
+        }
+
+        fn push_b_varchar(buf: &mut Vec<u8>, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            buf.push(units.len() as u8);
+            for u in units {
+                buf.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+
+        fn push_us_varchar(buf: &mut Vec<u8>, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            buf.extend_from_slice(&(units.len() as u16).to_le_bytes());
+            for u in units {
+                buf.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+
+        fn push_info_token(buf: &mut Vec<u8>, msg: &str) {
+            let mut body = Vec::new();
+            body.extend_from_slice(&50000i32.to_le_bytes()); // number
+            body.push(1); // state
+            body.push(0); // class (INFO)
+            push_us_varchar(&mut body, msg);
+            push_b_varchar(&mut body, "srv");
+            push_b_varchar(&mut body, "");
+            body.extend_from_slice(&1i32.to_le_bytes()); // line
+            buf.push(0xAB);
+            buf.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&body);
+        }
+
+        fn push_v1_classification_token(buf: &mut Vec<u8>) {
+            buf.push(0xA3);
+            buf.extend_from_slice(&1u16.to_le_bytes()); // label_count
+            push_b_varchar(buf, "Confidential");
+            push_b_varchar(buf, "L1");
+            buf.extend_from_slice(&1u16.to_le_bytes()); // info_type_count
+            push_b_varchar(buf, "Financial");
+            push_b_varchar(buf, "I1");
+            buf.extend_from_slice(&1u16.to_le_bytes()); // column_count
+            buf.extend_from_slice(&1u16.to_le_bytes()); // property_count[0]
+            buf.extend_from_slice(&0u16.to_le_bytes()); // label_index
+            buf.extend_from_slice(&0u16.to_le_bytes()); // info_type_index
+        }
+
+        fn push_int_colmetadata(buf: &mut Vec<u8>, col_name: &str) {
+            buf.push(0x81);
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.push(0x38); // INT4TYPE
+            push_b_varchar(buf, col_name);
+        }
+
+        fn push_int_row(buf: &mut Vec<u8>, v: i32) {
+            buf.push(0xD1);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        fn push_done(buf: &mut Vec<u8>, token: u8, status: u16, curcmd: u16, rows: u64) {
+            buf.push(token);
+            buf.extend_from_slice(&status.to_le_bytes());
+            buf.extend_from_slice(&curcmd.to_le_bytes());
+            buf.extend_from_slice(&rows.to_le_bytes());
+        }
+
+        fn push_int_return_value(buf: &mut Vec<u8>, name: &str, value: i32) {
+            buf.push(0xAC); // RETURNVALUE
+            buf.extend_from_slice(&0u16.to_le_bytes()); // param_ordinal
+            push_b_varchar(buf, name);
+            buf.push(0x01); // status = OUTPUT
+            buf.extend_from_slice(&0u32.to_le_bytes()); // user_type
+            buf.extend_from_slice(&0u16.to_le_bytes()); // flags
+            buf.push(0x38); // INT4TYPE
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+
+        fn build_classified_single_row(msg: &str) -> Vec<u8> {
+            let mut t = Vec::new();
+            push_int_colmetadata(&mut t, "c");
+            push_v1_classification_token(&mut t);
+            push_int_row(&mut t, 42);
+            push_info_token(&mut t, msg);
+            push_done(&mut t, 0xFD, 0x0010, 0x00C1, 1); // DONE_COUNT, final
+            t
+        }
+
+        fn build_rich_classified_response() -> Vec<u8> {
+            let mut t = Vec::new();
+            push_int_colmetadata(&mut t, "c");
+            push_v1_classification_token(&mut t);
+            push_int_row(&mut t, 7);
+            push_info_token(&mut t, "rich info");
+            // DONEINPROC (MORE | COUNT) + RETURNSTATUS + RETURNVALUE + final DONEPROC
+            push_done(&mut t, 0xFF, 0x0011, 0x00C1, 4);
+            t.push(0x79); // RETURNSTATUS
+            t.extend_from_slice(&77i32.to_le_bytes());
+            push_int_return_value(&mut t, "@out", 99);
+            push_done(&mut t, 0xFE, 0x0000, 0x00E0, 0);
+            t
+        }
+
+        fn build_two_result_sets() -> Vec<u8> {
+            let mut t = Vec::new();
+            push_int_colmetadata(&mut t, "a");
+            push_v1_classification_token(&mut t);
+            push_int_row(&mut t, 1);
+            push_done(&mut t, 0xFD, 0x0011, 0x00C1, 1); // MORE | COUNT
+            push_int_colmetadata(&mut t, "b");
+            push_int_row(&mut t, 2);
+            push_done(&mut t, 0xFD, 0x0010, 0x00C1, 1); // final
+            t
+        }
+
+        fn build_dml_update() -> Vec<u8> {
+            let mut t = Vec::new();
+            push_done(&mut t, 0xFD, 0x0010, 0x00C4, 5); // UPDATE, 5 rows, final
+            t
+        }
+
+        let mut template = test_template();
+        template.data_classification_version = Some(DataClassificationVersion::Version1);
+        let mut ns = create_test_negotiated_settings_internal();
+        let mut dc_feature = DataClassificationFeature::new(DataClassificationVersion::Version1);
+        dc_feature.set_acknowledged(true);
+        dc_feature.deserialize(&[0x01, 0x01]).unwrap();
+        ns.session_settings
+            .supported_features
+            .push(Box::new(dc_feature));
+
+        let (mut primary, _mars, peer) =
+            start_mars_duplex_raw_with_settings(template, ns, |_sid, _pkt_type, sql, _payload| {
+                match sql {
+                    "SELECT CLASSIFIED" => {
+                        DuplexReply::Tokens(build_classified_single_row("classified info"))
+                    }
+                    "SELECT RICH" => DuplexReply::Tokens(build_rich_classified_response()),
+                    "SELECT TWO" => DuplexReply::Tokens(build_two_result_sets()),
+                    "UPDATE T" => DuplexReply::Tokens(build_dml_update()),
+                    other => panic!("unexpected SQL {other:?}"),
+                }
+            });
+        let mut req = primary.create_request().unwrap();
+
+        macro_rules! assert_parity {
+            ($label:expr) => {
+                assert_eq!(
+                    snap_req(&req),
+                    snap_client(&primary),
+                    "snapshot mismatch at {}",
+                    $label
+                );
+            };
+        }
+
+        // State 1: Fresh (before any command).
+        assert_parity!("state 1: fresh");
+        assert!(!req.on_rows());
+        assert_eq!(
+            req.complete_current_result().await.unwrap(),
+            primary.complete_current_result().await.unwrap()
+        );
+        assert_eq!(
+            req.complete_failed_statement().await.unwrap(),
+            primary.complete_failed_statement().await.unwrap()
+        );
+        assert_eq!(
+            req.advance().await.unwrap(),
+            primary.advance().await.unwrap()
+        );
+        assert_eq!(
+            req.advance_to_rows().await.unwrap(),
+            primary.advance_to_rows().await.unwrap()
+        );
+
+        // State 1b: detached send_attention_with_timeout from fresh state flips
+        // complete_current_result from false -> true on both client and request.
+        assert!(!req.complete_current_result().await.unwrap());
+        assert!(!primary.complete_current_result().await.unwrap());
+        assert_eq!(
+            req.send_attention_with_timeout(Duration::from_secs(1))
+                .await
+                .unwrap(),
+            primary
+                .send_attention_with_timeout(Duration::from_secs(1))
+                .await
+                .unwrap()
+        );
+        assert_parity!("state 1b: fresh after send_attention_with_timeout()");
+        assert_eq!(
+            req.complete_current_result().await.unwrap(),
+            primary.complete_current_result().await.unwrap()
+        );
+        assert!(req.complete_current_result().await.unwrap());
+
+        // State 2: Mid-result (classified single-result SELECT).
+        assert_eq!(
+            primary
+                .execute("SELECT CLASSIFIED".to_string(), ())
+                .await
+                .unwrap(),
+            StatementResult::Rows
+        );
+        assert_eq!(
+            req.execute("SELECT CLASSIFIED".to_string(), ())
+                .await
+                .unwrap(),
+            StatementResult::Rows
+        );
+        assert!(req.inner.is_some());
+        assert_parity!("state 2: mid-result open");
+        assert!(req.on_rows());
+        assert!(req.data_classification().is_some());
+        assert_eq!(req.maybe_has_unread_rows(), primary.maybe_has_unread_rows());
+
+        assert!(primary.next_row().await.unwrap().is_some());
+        assert!(req.next_row().await.unwrap().is_some());
+        assert_parity!("state 2b: after row 1");
+
+        // State 3: After next_row() == None on single-result (auto-release clears req.inner).
+        assert!(primary.next_row().await.unwrap().is_none());
+        assert!(req.next_row().await.unwrap().is_none());
+        assert!(
+            req.inner.is_none(),
+            "single-result exhaustion must auto-release the request session"
+        );
+        assert_parity!("state 3: detached post-auto-release");
+        assert!(req.on_rows(), "detached single-result must stay on_rows");
+        assert!(req.data_classification().is_some());
+        assert_eq!(req.maybe_has_unread_rows(), primary.maybe_has_unread_rows());
+        assert_eq!(
+            req.complete_current_result().await.unwrap(),
+            primary.complete_current_result().await.unwrap()
+        );
+        assert_eq!(
+            req.complete_failed_statement().await.unwrap(),
+            primary.complete_failed_statement().await.unwrap()
+        );
+
+        // State 3a: detached advance() clears classification while keeping metadata & on_rows.
+        assert_eq!(
+            req.advance().await.unwrap(),
+            primary.advance().await.unwrap()
+        );
+        assert_parity!("state 3a: detached after advance()");
+        assert!(req.on_rows());
+        assert!(req.data_classification().is_none());
+
+        // State 3b: detached advance_to_rows() clears classification while keeping metadata & on_rows.
+        primary
+            .execute("SELECT CLASSIFIED".to_string(), ())
+            .await
+            .unwrap();
+        req.execute("SELECT CLASSIFIED".to_string(), ())
+            .await
+            .unwrap();
+        while primary.next_row().await.unwrap().is_some() {}
+        while req.next_row().await.unwrap().is_some() {}
+        assert!(req.inner.is_none());
+        assert_eq!(
+            req.advance_to_rows().await.unwrap(),
+            primary.advance_to_rows().await.unwrap()
+        );
+        assert_parity!("state 3b: detached after advance_to_rows()");
+        assert!(req.data_classification().is_none());
+
+        // State 3c: detached close_query() clears classification while keeping metadata & on_rows.
+        primary
+            .execute("SELECT CLASSIFIED".to_string(), ())
+            .await
+            .unwrap();
+        req.execute("SELECT CLASSIFIED".to_string(), ())
+            .await
+            .unwrap();
+        while primary.next_row().await.unwrap().is_some() {}
+        while req.next_row().await.unwrap().is_some() {}
+        assert!(req.inner.is_none());
+        primary.close_query().await.unwrap();
+        req.close_query().await.unwrap();
+        assert_parity!("state 3c: detached after close_query()");
+        assert!(req.data_classification().is_none());
+
+        // State 3d: detached abandon_query() clears classification while keeping metadata & info_messages.
+        primary
+            .execute("SELECT CLASSIFIED".to_string(), ())
+            .await
+            .unwrap();
+        req.execute("SELECT CLASSIFIED".to_string(), ())
+            .await
+            .unwrap();
+        while primary.next_row().await.unwrap().is_some() {}
+        while req.next_row().await.unwrap().is_some() {}
+        assert!(req.inner.is_none());
+        primary.abandon_query(5).await.unwrap();
+        req.abandon_query(5).await.unwrap();
+        assert_parity!("state 3d: detached after abandon_query()");
+        assert!(req.data_classification().is_none());
+        assert_eq!(req.info_messages().len(), 1);
+
+        // State 3e: detached send_attention_with_timeout() normalizes outputs like TdsClient
+        // (clears metadata, classification, row counts, return status/values; preserves info_messages;
+        // marks current result completed).
+        primary
+            .execute("SELECT RICH".to_string(), ())
+            .await
+            .unwrap();
+        req.execute("SELECT RICH".to_string(), ()).await.unwrap();
+        while primary.next_row().await.unwrap().is_some() {}
+        while req.next_row().await.unwrap().is_some() {}
+        assert!(primary.complete_current_result().await.unwrap());
+        assert!(req.complete_current_result().await.unwrap());
+        assert!(req.inner.is_none());
+        assert_parity!("state 3e-before: detached rich outputs");
+        assert!(req.on_rows());
+        assert!(req.data_classification().is_some());
+        assert_eq!(req.get_return_status(), Some(77));
+        assert_eq!(req.get_return_values().len(), 1);
+
+        let att_primary = primary
+            .send_attention_with_timeout(Duration::from_secs(1))
+            .await
+            .unwrap();
+        let att_req = req
+            .send_attention_with_timeout(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(att_req, att_primary);
+        assert!(att_req);
+        assert_parity!("state 3e-after: detached after send_attention_with_timeout()");
+        assert!(!req.on_rows());
+        assert!(req.get_metadata().is_empty());
+        assert!(req.data_classification().is_none());
+        assert_eq!(req.last_rows_affected(), -1);
+        assert_eq!(
+            req.take_dml_result_counts(),
+            primary.take_dml_result_counts()
+        );
+        assert_eq!(req.get_return_status(), None);
+        assert!(req.get_return_values().is_empty());
+        assert_eq!(req.info_messages().len(), 1);
+        assert_eq!(
+            req.complete_current_result().await.unwrap(),
+            primary.complete_current_result().await.unwrap()
+        );
+
+        // State 4: Multi-result mid-batch.
+        assert_eq!(
+            primary.execute("SELECT TWO".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        assert_eq!(
+            req.execute("SELECT TWO".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        assert_parity!("state 4a: multi-result set 1 open");
+        while primary.next_row().await.unwrap().is_some() {}
+        while req.next_row().await.unwrap().is_some() {}
+        assert!(req.inner.is_some());
+        assert_parity!("state 4b: multi-result between sets");
+        assert_eq!(
+            req.complete_current_result().await.unwrap(),
+            primary.complete_current_result().await.unwrap()
+        );
+        assert_eq!(
+            req.advance().await.unwrap(),
+            primary.advance().await.unwrap()
+        );
+        assert_parity!("state 4c: multi-result set 2 open");
+        while primary.next_row().await.unwrap().is_some() {}
+        while req.next_row().await.unwrap().is_some() {}
+        assert!(req.inner.is_none());
+        assert_parity!("state 4d: multi-result exhausted detached");
+        assert_eq!(
+            req.complete_current_result().await.unwrap(),
+            primary.complete_current_result().await.unwrap()
+        );
+
+        // State 5: Exhausted DML & mid-result close_query().
+        assert_eq!(
+            primary.execute("UPDATE T".to_string(), ()).await.unwrap(),
+            StatementResult::NoRows {
+                rows_affected: Some(5)
+            }
+        );
+        assert_eq!(
+            req.execute("UPDATE T".to_string(), ()).await.unwrap(),
+            StatementResult::NoRows {
+                rows_affected: Some(5)
+            }
+        );
+        assert!(req.inner.is_none());
+        assert_parity!("state 5a: exhausted DML detached");
+        assert_eq!(
+            req.take_dml_result_counts(),
+            primary.take_dml_result_counts()
+        );
+        assert_eq!(
+            req.complete_current_result().await.unwrap(),
+            primary.complete_current_result().await.unwrap()
+        );
+
+        primary
+            .execute("SELECT CLASSIFIED".to_string(), ())
+            .await
+            .unwrap();
+        req.execute("SELECT CLASSIFIED".to_string(), ())
+            .await
+            .unwrap();
+        primary.close_query().await.unwrap();
+        req.close_query().await.unwrap();
+        assert!(req.inner.is_none());
+        assert_parity!("state 5b: mid-result close_query() detached");
+        assert!(!req.on_rows());
+
+        // State 6: New command replaces previous detached outputs.
+        primary
+            .execute("SELECT CLASSIFIED".to_string(), ())
+            .await
+            .unwrap();
+        req.execute("SELECT CLASSIFIED".to_string(), ())
+            .await
+            .unwrap();
+        while primary.next_row().await.unwrap().is_some() {}
+        while req.next_row().await.unwrap().is_some() {}
+        assert!(req.inner.is_none());
+        assert!(req.on_rows());
+        primary.execute("UPDATE T".to_string(), ()).await.unwrap();
+        req.execute("UPDATE T".to_string(), ()).await.unwrap();
+        assert!(req.inner.is_none());
+        assert_parity!("state 6: new command replaces detached outputs");
+        assert!(!req.on_rows());
+        assert!(req.info_messages().is_empty());
+
+        drop(req);
+        primary.close_connection().await.unwrap();
         peer.abort();
     }
 }

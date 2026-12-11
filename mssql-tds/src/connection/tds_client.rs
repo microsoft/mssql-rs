@@ -679,6 +679,10 @@ impl ResultSetDescription {
         let entry = self.classification.as_deref()?;
         Arc::ptr_eq(&self.metadata, &entry.metadata).then_some(&entry.classification)
     }
+
+    pub(crate) fn clear_classification(&mut self) {
+        self.classification = None;
+    }
 }
 
 /// Per-client MARS bookkeeping, boxed inside [`TdsClient`] so non-MARS clients

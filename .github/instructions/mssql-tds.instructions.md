@@ -55,9 +55,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   writes on a session-locally retired child transport asserting zero wire traffic, preserved
   reader buffer, and a healthy physical connection for fresh sessions.
   When a wrapper handle automatically returns its inner session to a cache once a
-  response ends, preserve every post-completion query and completion-status return value (matching
-  the underlying client across fresh, mid-result, multi-result, exhausted, and new-command states)
-  instead of returning a default from the detached branch that diverges after release. Reset
+  response ends, preserve every post-completion query, status, classification, attention, and
+  completion-status return value (matching the underlying client across fresh, mid-result,
+  post-auto-release detached, multi-result, exhausted, post-attention, and new-command states)
+  instead of returning a default or skipping detached state transitions after release; pin this
+  with a side-by-side differential parity test covering every public method on the wrapper against
+  the underlying client across all lifecycle states. Reset
   per-request state at entry, and test the reset by crossing each way the previous request ended
   with the next request's entry. Test the release with an exit-kind matrix — success, a server
   error after the final DONE, an early server error, a client failure after admission but before
