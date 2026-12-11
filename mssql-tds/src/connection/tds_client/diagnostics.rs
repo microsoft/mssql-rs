@@ -434,6 +434,7 @@ impl TdsClient {
         self.last_rows_affected = -1;
         self.dml_result_counts.clear();
         self.reset_statement_walk_state();
+        self.reset_mars_command_state();
     }
 
     /// The live server handle the client holds for `statement_id`, if any.

@@ -900,6 +900,9 @@ impl TdsClient {
                 // A no-row statement has zero columns; `has_open_batch` was set
                 // by `advance_to_result_boundary` based on the DONE MORE flag.
                 self.current_metadata = None;
+                if !self.has_open_batch() {
+                    self.commit_mars_batch_env_if_dirty();
+                }
                 self.release_mars_primary_session_if_clean();
                 StatementResult::NoRows { rows_affected }
             }

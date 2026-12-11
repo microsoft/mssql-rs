@@ -6213,4 +6213,431 @@ mod tests {
         carrier.release();
         assert!(!mars.is_dead());
     }
+
+    enum DuplexReply {
+        Tokens(Vec<u8>),
+        HoldForAttention(Arc<tokio::sync::Notify>),
+    }
+
+    fn tds_tabular_packet(tokens: &[u8]) -> Vec<u8> {
+        let len = (8 + tokens.len()) as u16;
+        let mut pkt = Vec::with_capacity(len as usize);
+        pkt.push(0x04); // TabularResult
+        pkt.push(0x01); // EOM
+        pkt.extend_from_slice(&len.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // SPID
+        pkt.push(1); // PacketID
+        pkt.push(0); // Window
+        pkt.extend_from_slice(tokens);
+        pkt
+    }
+
+    fn tds_done_token(status: u16, row_count: u64) -> [u8; 13] {
+        let mut out = [0u8; 13];
+        out[0] = 0xFD;
+        out[1..3].copy_from_slice(&status.to_le_bytes());
+        out[5..13].copy_from_slice(&row_count.to_le_bytes());
+        out
+    }
+
+    fn tds_envchange_txn(sub_type: u8, new_desc: Option<u64>, old_desc: Option<u64>) -> Vec<u8> {
+        let mut body = vec![sub_type];
+        match new_desc {
+            Some(v) => {
+                body.push(8);
+                body.extend_from_slice(&v.to_le_bytes());
+            }
+            None => body.push(0),
+        }
+        match old_desc {
+            Some(v) => {
+                body.push(8);
+                body.extend_from_slice(&v.to_le_bytes());
+            }
+            None => body.push(0),
+        }
+        let mut token = vec![0xE3];
+        token.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        token.extend_from_slice(&body);
+        token
+    }
+
+    fn tds_envchange_str(sub_type: u8, new_val: &str, old_val: &str) -> Vec<u8> {
+        let mut body = vec![sub_type];
+        for s in [new_val, old_val] {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            body.push(units.len() as u8);
+            for u in units {
+                body.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        let mut token = vec![0xE3];
+        token.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        token.extend_from_slice(&body);
+        token
+    }
+
+    fn tds_env_probe_tokens(database: &str, language: &str, collation: [u8; 5]) -> Vec<u8> {
+        let mut tokens = Vec::new();
+        // COLMETADATA: 3 NVarchar columns (0xE7, max_len=256, collation).
+        tokens.push(0x81);
+        tokens.extend_from_slice(&3u16.to_le_bytes());
+        for _ in 0..3 {
+            tokens.extend_from_slice(&0u32.to_le_bytes()); // UserType
+            tokens.extend_from_slice(&0u16.to_le_bytes()); // Flags
+            tokens.push(0xE7); // NVarChar
+            tokens.extend_from_slice(&256u16.to_le_bytes()); // MaxLen
+            tokens.extend_from_slice(&collation);
+            tokens.push(0); // empty column name
+        }
+        // ROW: database, language, NULL
+        tokens.push(0xD1);
+        for s in [database, language] {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            tokens.extend_from_slice(&((units.len() * 2) as u16).to_le_bytes());
+            for u in units {
+                tokens.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        tokens.extend_from_slice(&0xFFFFu16.to_le_bytes()); // NULL
+        tokens.extend_from_slice(&tds_done_token(0x0000, 1));
+        tokens
+    }
+
+    fn tds_int_row_tokens(value: i32) -> Vec<u8> {
+        let mut tokens = Vec::new();
+        // COLMETADATA: 1 column, INT4TYPE (0x38), name "v".
+        tokens.push(0x81);
+        tokens.extend_from_slice(&1u16.to_le_bytes());
+        tokens.extend_from_slice(&0u32.to_le_bytes()); // UserType
+        tokens.extend_from_slice(&0u16.to_le_bytes()); // Flags
+        tokens.push(0x38); // Int4
+        tokens.push(1); // colname len = 1 char
+        tokens.extend_from_slice(&(b'v' as u16).to_le_bytes());
+        // ROW: 4-byte LE i32.
+        tokens.push(0xD1);
+        tokens.extend_from_slice(&value.to_le_bytes());
+        // DONE(FINAL)
+        tokens.extend_from_slice(&tds_done_token(0x0000, 1));
+        tokens
+    }
+
+    fn tds_error_done_tokens(number: i32, message: &str) -> Vec<u8> {
+        let msg: Vec<u16> = message.encode_utf16().collect();
+        let mut body = Vec::new();
+        body.extend_from_slice(&number.to_le_bytes());
+        body.push(1); // state
+        body.push(16); // class (non-fatal)
+        body.extend_from_slice(&(msg.len() as u16).to_le_bytes());
+        for u in msg {
+            body.extend_from_slice(&u.to_le_bytes());
+        }
+        body.push(0); // server name len
+        body.push(0); // proc name len
+        body.extend_from_slice(&1u32.to_le_bytes()); // line number
+        let mut tokens = vec![0xAA];
+        tokens.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        tokens.extend_from_slice(&body);
+        tokens.extend_from_slice(&tds_done_token(0x0002, 0)); // DONE_ERROR
+        tokens
+    }
+
+    /// Starts a real MARS primary `TdsClient` over an in-memory `duplex` SMP
+    /// peer that answers SQL batches and RPCs with raw TDS token bytes from
+    /// `respond`, and answers `ATTENTION` packets with `DONE_ATTN`.
+    fn start_mars_duplex<F>(
+        respond: F,
+    ) -> (TdsClient, Arc<MarsConnection>, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(u16, u8, &str) -> DuplexReply + Send + Sync + 'static,
+    {
+        use crate::connection::transport::any_transport::AnyTransport;
+        use crate::connection::transport::network_transport::NetworkTransport;
+        use crate::connection::transport::smp::header::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_stream, mut server) = duplex(256 * 1024);
+        let template = test_template();
+        let ns = create_test_negotiated_settings_internal();
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(mux, template.clone(), &ns, RecoveryContext::new());
+        let client = TdsClient::new_mars_primary_for_test(
+            AnyTransport::network(NetworkTransport::from_smp_template_parked(&template)),
+            ns,
+            Arc::clone(&mars),
+        );
+
+        let peer = tokio::spawn(async move {
+            let mut server_seq: HashMap<u16, u32> = HashMap::new();
+            let mut client_seq: HashMap<u16, u32> = HashMap::new();
+            let mut hdr_buf = [0u8; SMP_HEADER_SIZE];
+            while server.read_exact(&mut hdr_buf).await.is_ok() {
+                let hdr = SmpHeader::decode(&hdr_buf).unwrap();
+                let payload_len = (hdr.length as usize).saturating_sub(SMP_HEADER_SIZE);
+                let mut payload = vec![0u8; payload_len];
+                if payload_len > 0 && server.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                match hdr.flags {
+                    SmpFlags::Syn => {
+                        server_seq.insert(hdr.sid, 0);
+                        client_seq.insert(hdr.sid, 0);
+                        let mut ack = [0u8; SMP_HEADER_SIZE];
+                        SmpHeader::ack(hdr.sid, 0, 16).encode(&mut ack);
+                        if server.write_all(&ack).await.is_err() {
+                            break;
+                        }
+                    }
+                    SmpFlags::Fin => {
+                        let sseq = server_seq.remove(&hdr.sid).unwrap_or(0);
+                        let cseq = client_seq.remove(&hdr.sid).unwrap_or(0);
+                        let mut fin = [0u8; SMP_HEADER_SIZE];
+                        SmpHeader::fin(hdr.sid, sseq, cseq + 16).encode(&mut fin);
+                        if server.write_all(&fin).await.is_err() {
+                            break;
+                        }
+                    }
+                    SmpFlags::Ack => {}
+                    SmpFlags::Data => {
+                        client_seq.insert(hdr.sid, hdr.seqnum);
+                        if payload.len() < 8 {
+                            continue;
+                        }
+                        let pkt_type = payload[0];
+                        let status = payload[1];
+                        let mut send_data = |tokens: &[u8]| {
+                            let sseq = server_seq.entry(hdr.sid).or_insert(0);
+                            *sseq = sseq.wrapping_add(1);
+                            let tds = tds_tabular_packet(tokens);
+                            let mut shdr = [0u8; SMP_HEADER_SIZE];
+                            SmpHeader::data(hdr.sid, tds.len(), *sseq, hdr.seqnum + 16)
+                                .unwrap()
+                                .encode(&mut shdr);
+                            let mut frame = Vec::with_capacity(SMP_HEADER_SIZE + tds.len());
+                            frame.extend_from_slice(&shdr);
+                            frame.extend_from_slice(&tds);
+                            frame
+                        };
+                        if pkt_type == 0x06 {
+                            // ATTENTION -> DONE_ATTN
+                            let frame = send_data(&tds_done_token(0x0020, 0));
+                            if server.write_all(&frame).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if status & 0x01 == 0 {
+                            continue;
+                        }
+                        let sql = if pkt_type == 0x01 && payload.len() >= 12 {
+                            let hdr_total =
+                                u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
+                            let text_bytes = payload.get(8 + hdr_total..).unwrap_or(&[]);
+                            let units: Vec<u16> = text_bytes
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|c| u16::from_le_bytes(*c))
+                                .collect();
+                            String::from_utf16_lossy(&units)
+                        } else {
+                            String::new()
+                        };
+                        match respond(hdr.sid, pkt_type, &sql) {
+                            DuplexReply::Tokens(tokens) => {
+                                let frame = send_data(&tokens);
+                                if server.write_all(&frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                            DuplexReply::HoldForAttention(notify) => {
+                                notify.notify_one();
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        (client, mars, peer)
+    }
+
+    /// A completed T-SQL `BEGIN TRAN; COMMIT TRAN` batch sets
+    /// `txn_envchange_applied` while it runs, and that per-request flag must be
+    /// cleared at the next command boundary on both the primary client and a
+    /// retained `MarsSessionLease` (including a cursor RPC boundary). Dropping
+    /// a later unrelated autocommit command then settles with ATTENTION and
+    /// keeps the MARS connection alive instead of retiring it.
+    #[tokio::test]
+    async fn completed_tsql_transaction_does_not_taint_later_dropped_autocommit_command() {
+        use crate::connection::cursor_ops::CursorClient;
+        use crate::cursor::{CursorConcurrency, CursorScrollOption};
+
+        for case in ["primary", "lease_batch", "lease_cursor"] {
+            let held = Arc::new(tokio::sync::Notify::new());
+            let held_server = Arc::clone(&held);
+            let (mut client, mars, peer) = start_mars_duplex(move |_sid, pkt_type, sql| {
+                if pkt_type == 0x03 {
+                    // Cursor RPC held until dropped.
+                    return DuplexReply::HoldForAttention(Arc::clone(&held_server));
+                }
+                match sql {
+                    "BEGIN TRAN; COMMIT TRAN" => {
+                        let mut tokens = tds_envchange_txn(8, Some(0x42), None);
+                        tokens.extend_from_slice(&tds_envchange_txn(9, None, Some(0x42)));
+                        tokens.extend_from_slice(&tds_done_token(0x0000, 0));
+                        DuplexReply::Tokens(tokens)
+                    }
+                    "SELECT SLOW" => DuplexReply::HoldForAttention(Arc::clone(&held_server)),
+                    "SELECT 1" => DuplexReply::Tokens(tds_int_row_tokens(1)),
+                    "SELECT DB_NAME(), @@LANGUAGE, CAST(NULL AS varchar(1))" => {
+                        DuplexReply::Tokens(tds_env_probe_tokens(
+                            "master",
+                            "us_english",
+                            [0x09, 0x04, 0xD0, 0x00, 0x34],
+                        ))
+                    }
+                    other => panic!("{case}: unexpected SQL {other:?}"),
+                }
+            });
+
+            match case {
+                "primary" => {
+                    client
+                        .execute("BEGIN TRAN; COMMIT TRAN".to_string(), ())
+                        .await
+                        .unwrap();
+                    client.close_query().await.unwrap();
+                    assert!(!client.has_active_transaction());
+
+                    tokio::select! {
+                        res = client.execute("SELECT SLOW".to_string(), ()) => {
+                            panic!("{case}: SELECT SLOW is held: {res:?}");
+                        }
+                        () = held.notified() => {}
+                    }
+                    client.wait_for_mars_idle(Some(5), None).await.unwrap();
+                }
+                "lease_batch" => {
+                    let handle = client.mars_handle().unwrap();
+                    let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+                    lease
+                        .execute("BEGIN TRAN; COMMIT TRAN".to_string(), ())
+                        .await
+                        .unwrap();
+                    lease.close_query().await.unwrap();
+                    assert!(!client.has_active_transaction());
+
+                    tokio::select! {
+                        res = lease.execute("SELECT SLOW".to_string(), ()) => {
+                            panic!("{case}: SELECT SLOW is held: {res:?}");
+                        }
+                        () = held.notified() => {}
+                    }
+                    lease.release();
+                    client.wait_for_mars_idle(Some(5), None).await.unwrap();
+                }
+                "lease_cursor" => {
+                    let handle = client.mars_handle().unwrap();
+                    let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+                    lease
+                        .execute("BEGIN TRAN; COMMIT TRAN".to_string(), ())
+                        .await
+                        .unwrap();
+                    lease.close_query().await.unwrap();
+                    assert!(!client.has_active_transaction());
+
+                    tokio::select! {
+                        res = lease.cursor_open(
+                            "SELECT 1",
+                            CursorScrollOption::FORWARD_ONLY,
+                            CursorConcurrency::READONLY,
+                            1,
+                            None,
+                            None,
+                        ) => {
+                            panic!("{case}: cursor_open is held: {res:?}");
+                        }
+                        () = held.notified() => {}
+                    }
+                    lease.release();
+                    client.wait_for_mars_idle(Some(5), None).await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            assert!(
+                !mars.is_dead() && !client.is_connection_dead(),
+                "{case}: dropping an unrelated autocommit command must not retire the connection"
+            );
+            assert_eq!(
+                client.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows,
+                "{case}: connection must stay usable afterwards"
+            );
+            client.close_query().await.unwrap();
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+    }
+
+    /// On a retained `MarsSessionLease`, a `NoRows` final statement that changed
+    /// the database commits its `batch_env` immediately, and an errored RPC that
+    /// left `batch_env` dirty aborts it at the next command boundary instead of
+    /// leaking `active_env_mutators`.
+    #[tokio::test]
+    async fn retained_lease_settles_batch_env_on_norows_and_aborted_command() {
+        let (mut client, mars, peer) = start_mars_duplex(|_sid, pkt_type, sql| {
+            if pkt_type == 0x03 {
+                // sp_executesql fails after changing database.
+                let mut tokens = tds_envchange_str(1, "db3", "db2");
+                tokens.extend_from_slice(&tds_error_done_tokens(50000, "failed"));
+                return DuplexReply::Tokens(tokens);
+            }
+            match sql {
+                "USE db2" => {
+                    let mut tokens = tds_envchange_str(1, "db2", "master");
+                    // DONE with DONE_COUNT (0x0010) and no DONE_MORE -> StatementResult::NoRows.
+                    tokens.extend_from_slice(&tds_done_token(0x0010, 1));
+                    DuplexReply::Tokens(tokens)
+                }
+                "SELECT 1" => DuplexReply::Tokens(tds_int_row_tokens(1)),
+                other => panic!("unexpected SQL {other:?}"),
+            }
+        });
+
+        let handle = client.mars_handle().unwrap();
+        let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+
+        let res = lease.execute("USE db2".to_string(), ()).await.unwrap();
+        assert!(matches!(res, StatementResult::NoRows { .. }), "{res:?}");
+        assert!(!lease.has_open_batch());
+        assert_eq!(
+            mars.with_env(|e| (e.database.clone(), e.active_env_mutators)),
+            ("db2".to_string(), 0),
+            "final NoRows on a retained lease must commit batch_env immediately"
+        );
+
+        let err = lease
+            .execute_sp_executesql("USE db3; RAISERROR".to_string(), vec![], ())
+            .await
+            .expect_err("RPC must return SqlServerError");
+        assert!(matches!(err, Error::SqlServerError { .. }), "{err:?}");
+        assert!(!lease.has_open_batch());
+
+        // Start a fresh command on the same retained lease without calling close_query first.
+        assert_eq!(
+            lease.execute("SELECT 1".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        lease.close_query().await.unwrap();
+        assert_eq!(
+            mars.with_env(|e| (e.active_env_mutators, e.env_state_uncertain)),
+            (0, true),
+            "errored RPC's dirty batch_env must be aborted at the next command boundary"
+        );
+
+        lease.release();
+        client.close_connection().await.unwrap();
+        peer.abort();
+    }
 }

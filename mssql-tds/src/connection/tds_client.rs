@@ -782,6 +782,35 @@ impl MarsClientState {
             ..Self::new_child()
         };
     }
+
+    /// Resets per-command MARS bookkeeping at a new command boundary on a
+    /// primary client or retained session lease. Destructures `Self` so any new
+    /// field must be classified here as per-command vs. across-commands.
+    fn reset_for_command(&mut self) {
+        let Self {
+            txn_envchange_applied,
+            // Lifetime, admission, carrier, and lease-scoped fields preserved
+            // across commands on the same primary client or retained lease:
+            is_child_session: _,
+            primary_token: _,
+            primary_reset_guard: _,
+            reset_acked: _,
+            reset_withdrawn: _,
+            operation_in_flight: _,
+            call_interrupted: _,
+            batch_env: _, // Settled explicitly by commit/abort_mars_batch_env_if_dirty.
+            request_interval: _,
+            in_tm_request: _,
+            session_hold: _,
+            internal_txn_owner: _,
+            admission_elapsed: _,
+            synced_env_version: _,
+            lease_token: _,
+            lease_reset_guard: _,
+            lease_checkout_generation: _,
+        } = self;
+        *txn_envchange_applied = false;
+    }
 }
 
 /// How [`TdsClient::release_mars_primary_session`] treats a session its command
@@ -1292,6 +1321,23 @@ impl TdsClient {
         );
         client.mars = Some(mars);
         client.mars_state = Some(Box::new(MarsClientState::new_child()));
+        client
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_mars_primary_for_test(
+        transport: AnyTransport,
+        negotiated_settings: NegotiatedSettings,
+        mars: Arc<MarsConnection>,
+    ) -> Self {
+        let mut client = Self::from_parts(
+            transport,
+            negotiated_settings,
+            ExecutionContext::new(),
+            RecoveryContext::new(),
+        );
+        client.mars = Some(mars);
+        client.mars_state = Some(Box::new(MarsClientState::new_primary()));
         client
     }
 
@@ -2284,6 +2330,16 @@ impl TdsClient {
         }
     }
 
+    /// Resets per-command MARS flags at a new command boundary on the primary
+    /// client or a retained session lease. Aborts any `batch_env` left dirty by
+    /// a prior command that ended abnormally without `close_query`.
+    pub(super) fn reset_mars_command_state(&mut self) {
+        self.abort_mars_batch_env_if_dirty();
+        if let Some(state) = self.mars_state.as_mut() {
+            state.reset_for_command();
+        }
+    }
+
     pub(crate) async fn execute_internal_resync<'a>(
         &mut self,
         sql_command: String,
@@ -2489,6 +2545,7 @@ impl TdsClient {
                 self.reset_state = ResetAckState::Idle;
             }
             state.reset_acked = false;
+            state.txn_envchange_applied = false;
         }
         let token = self
             .mars_state
@@ -3332,8 +3389,9 @@ impl TdsClient {
         // that reaches it twice costs nothing.
         self.settle_abandoned_reset_verification();
         // Same reasoning: a cursor RPC after a `Continue` batch must not inherit
-        // that batch's error mode.
+        // that batch's error mode or prior command's MARS transaction flag.
         self.reset_statement_walk_state();
+        self.reset_mars_command_state();
 
         #[cfg(test)]
         if let Some(elapsed) = self.reconnect_elapsed_for_test.take() {
