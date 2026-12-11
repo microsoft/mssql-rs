@@ -46,7 +46,13 @@ impl TdsClient {
     /// that was never reset. Verification therefore does not depend on the
     /// consumer issuing any particular request after arming.
     pub fn prepare_reset_connection(&mut self, preserve_transaction: bool) {
-        let mut call = self.primary_call();
+        let Ok(mut call) = self.primary_call() else {
+            if let Some(mars) = &self.mars {
+                mars.mark_unrecoverable();
+            }
+            self.transport.mark_known_dead();
+            return;
+        };
         call.prepare_reset_connection_impl(preserve_transaction);
         call.complete(())
     }
@@ -111,7 +117,7 @@ impl TdsClient {
         sql_command: String,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call.execute_batch(sql_command, options.into(), true).await;
         call.complete(result)
     }
@@ -156,7 +162,7 @@ impl TdsClient {
         isolation_level: TransactionIsolationLevel,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call.initialize_session_impl(isolation_level, options).await;
         call.complete(result)
     }
@@ -296,7 +302,7 @@ impl TdsClient {
         named_params: Vec<RpcParameter>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .execute_sp_executesql_impl(sql, named_params, options)
             .await;

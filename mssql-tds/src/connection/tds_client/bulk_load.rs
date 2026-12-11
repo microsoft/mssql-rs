@@ -83,7 +83,7 @@ impl TdsClient {
     where
         R: BulkLoadRow,
     {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .try_execute_bulk_load_streaming_zerocopy_impl(
                 table_name,

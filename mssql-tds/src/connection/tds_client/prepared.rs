@@ -38,7 +38,7 @@ impl TdsClient {
         orphaned: &mut Option<StatementId>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .execute_prepared_impl(statement, named_params, orphaned, options)
             .await;
@@ -122,7 +122,7 @@ impl TdsClient {
     where
         I: IntoIterator<Item = TdsResult<(usize, Vec<RpcParameter>)>>,
     {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .execute_prepared_batch_inner(statement, rows, orphaned, options, false)
             .await;
@@ -142,7 +142,7 @@ impl TdsClient {
     where
         I: IntoIterator<Item = TdsResult<(usize, Vec<RpcParameter>)>>,
     {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .execute_prepared_batch_inner(statement, rows, orphaned, options, true)
             .await;
@@ -288,7 +288,7 @@ impl TdsClient {
         orphaned: &mut Option<StatementId>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StreamedParamStatus> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .begin_execute_prepared_impl(statement, named_params, orphaned, options)
             .await;
@@ -550,7 +550,7 @@ impl TdsClient {
         statement_id: StatementId,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call.unprepare_impl(statement_id, options).await;
         call.complete(result)
     }
@@ -983,7 +983,7 @@ impl TdsClient {
         named_params: Vec<RpcParameter>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementId> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .execute_sp_prepare_for_test_impl(sql, named_params, options)
             .await;
@@ -1028,7 +1028,7 @@ impl TdsClient {
         statement_id: StatementId,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .execute_sp_unprepare_for_test_impl(statement_id, options)
             .await;
@@ -1058,7 +1058,7 @@ impl TdsClient {
         orphan: &mut Option<StatementId>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<(StatementId, StatementResult)> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .execute_sp_prepexec_for_test_impl(sql, named_params, orphan, options)
             .await;
@@ -1100,7 +1100,7 @@ impl TdsClient {
         named_parameters: Option<Vec<RpcParameter>>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .execute_sp_execute_for_test_impl(
                 statement_id,

@@ -9,7 +9,7 @@ impl TdsClient {
     /// `timeout_secs` bounds cancellation settlement, not the original query.
     /// Zero uses the transport's default settlement timeout.
     pub async fn cancel_query(&mut self, timeout_secs: u32) -> TdsResult<()> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call.cancel_query_impl(timeout_secs).await;
         call.complete(result)
     }
@@ -43,7 +43,7 @@ impl TdsClient {
     /// [`cancel_query`](Self::cancel_query); `timeout_secs` bounds that
     /// settlement.
     pub async fn abandon_query(&mut self, timeout_secs: u32) -> TdsResult<()> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call.abandon_query_impl(timeout_secs).await;
         call.complete(result)
     }
@@ -103,7 +103,7 @@ impl TdsClient {
     /// [MARS lifecycle design](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-design.md).
     #[instrument(skip(self), level = "info")]
     pub async fn close_query(&mut self) -> TdsResult<()> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call.close_query_impl().await;
         call.complete(result)
     }

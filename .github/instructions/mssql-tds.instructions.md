@@ -44,7 +44,11 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   retain an attached session from a direct-session escape hatch, settle any acknowledged carrier
   guard and release or settle any finished or abandoned non-open session first so a pending framing
   tail or unread response is waited for under the transaction barrier while open result sets stay
-  attached. When a wrapper handle automatically returns its inner session to a cache once a
+  attached. When a retained child or leased session drops an awaited call mid-operation, keep its
+  in-flight mark for drop-time settlement and poison the child client permanently so every
+  subsequent sync or async call on that handle fails immediately with `UsageError` (while leaving
+  legitimate nested calls unaffected and keeping the physical connection alive once released).
+  When a wrapper handle automatically returns its inner session to a cache once a
   response ends, preserve every post-completion query and completion-status return value (matching
   the underlying client across fresh, mid-result, multi-result, exhausted, and new-command states)
   instead of returning a default from the detached branch that diverges after release. Reset

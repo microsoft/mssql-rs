@@ -993,9 +993,9 @@ fn command_futures_stay_small() {
 fn an_inner_call_leaves_the_outer_calls_in_flight_mark() {
     let mut client = create_test_client();
     client.mars_state = Some(Box::new(MarsClientState::new_primary()));
-    let mut outer = client.primary_call();
+    let mut outer = client.primary_call().unwrap();
     assert!(outer.mars_operation_interrupted(), "marked while it runs");
-    let inner = outer.primary_call();
+    let inner = outer.primary_call().unwrap();
     inner.complete(());
     assert!(
         outer.mars_operation_interrupted(),
@@ -1003,6 +1003,25 @@ fn an_inner_call_leaves_the_outer_calls_in_flight_mark() {
     );
     outer.complete(());
     assert!(!client.mars_operation_interrupted());
+
+    // Legitimate nested calls also work on a child MARS session, whereas
+    // dropping the outermost call poisons the child session permanently.
+    client.mars_state = Some(Box::new(MarsClientState::new_child()));
+    let mut outer = client.primary_call().unwrap();
+    let inner = outer.primary_call().unwrap();
+    inner.complete(());
+    outer.complete(());
+    assert!(!client.mars_operation_interrupted());
+    client.primary_call().unwrap().complete(());
+
+    let dropped_outer = client.primary_call().unwrap();
+    drop(dropped_outer);
+    assert!(client.mars_operation_interrupted());
+    assert!(matches!(client.primary_call(), Err(UsageError(_))));
+    assert!(matches!(client.primary_read(), Err(UsageError(_))));
+    // Sticky on child sessions: repeated calls keep failing with UsageError.
+    assert!(matches!(client.primary_call(), Err(UsageError(_))));
+    assert!(matches!(client.report_interrupted_call(), Err(UsageError(_))));
 }
 
 /// A read that never waits reports a MARS primary call dropped mid-operation as

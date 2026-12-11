@@ -869,7 +869,7 @@ impl Drop for PrimarySessionHold {
 /// any exit, or by its future being dropped.
 ///
 /// Every public method that can admit the primary or read its response runs its
-/// body through one, as `let mut call = self.primary_call();`, then
+/// body through one, as `let mut call = self.primary_call()?;`, then
 /// `call.<method>_impl(..)` and `call.complete(result)` (`primary_read` for a
 /// call that continues a response), so a response that ends on an error exit is
 /// given back where the call returns, as on its success path, rather than at the
@@ -2440,8 +2440,24 @@ impl TdsClient {
 
     /// Starts a public call that gives the primary's session back when it
     /// returns (see [`PrimaryCall`]). A command, or a call that ends the response,
-    /// discards an earlier call's interruption.
-    pub(in crate::connection) fn primary_call(&mut self) -> PrimaryCall<'_> {
+    /// discards an earlier primary call's interruption.
+    ///
+    /// On a MARS child session (`MarsSessionLease` or `acquire_session_mut`), an
+    /// earlier dropped call leaves the session permanently poisoned until it is
+    /// released or settled, so every subsequent call fails immediately with
+    /// [`UsageError`] instead of running on lost parser or send state.
+    pub(in crate::connection) fn primary_call(&mut self) -> TdsResult<PrimaryCall<'_>> {
+        if self
+            .mars_state
+            .as_ref()
+            .is_some_and(|state| state.is_child_session && state.call_interrupted)
+        {
+            return Err(crate::error::Error::UsageError(
+                "An earlier call on this MARS session was interrupted before it returned; \
+                 release this session before running another operation"
+                    .to_string(),
+            ));
+        }
         let tracked = self.mars_state.as_mut().is_some_and(|state| {
             let outermost = !state.operation_in_flight;
             if outermost {
@@ -2450,10 +2466,10 @@ impl TdsClient {
             }
             outermost
         });
-        PrimaryCall {
+        Ok(PrimaryCall {
             client: self,
             tracked,
-        }
+        })
     }
 
     /// [`Self::primary_call`] for a call that continues the current response,
@@ -2461,18 +2477,32 @@ impl TdsClient {
     /// [`Self::report_interrupted_call`]).
     pub(in crate::connection) fn primary_read(&mut self) -> TdsResult<PrimaryCall<'_>> {
         self.report_interrupted_call()?;
-        Ok(self.primary_call())
+        self.primary_call()
     }
 
-    /// Fails, once, the first call that would continue a response after an
-    /// earlier call on this MARS primary was dropped mid-operation: whatever that
-    /// call was reading or sending was settled unread.
+    /// Fails a call that would continue a response after an earlier call on this
+    /// MARS client was dropped mid-operation.
+    ///
+    /// On the primary client the interrupted session was already detached and
+    /// settled, so the interruption is reported once. On a child session
+    /// (`MarsSessionLease` or `acquire_session_mut`) the client still holds the
+    /// interrupted session, so the poison sticks until the session is released
+    /// or settled by its owning `TdsRequest`.
     pub(in crate::connection) fn report_interrupted_call(&mut self) -> TdsResult<()> {
-        if self
-            .mars_state
-            .as_mut()
-            .is_some_and(|state| std::mem::take(&mut state.call_interrupted))
-        {
+        let Some(state) = self.mars_state.as_mut() else {
+            return Ok(());
+        };
+        if state.is_child_session {
+            if state.call_interrupted {
+                return Err(crate::error::Error::UsageError(
+                    "An earlier call on this MARS session was interrupted before it returned; \
+                     release this session before running another operation"
+                        .to_string(),
+                ));
+            }
+            return Ok(());
+        }
+        if std::mem::take(&mut state.call_interrupted) {
             return Err(crate::error::Error::UsageError(
                 "An earlier call on this MARS connection was interrupted before it returned; \
                  its results were discarded"
@@ -2485,13 +2515,16 @@ impl TdsClient {
     /// Settles what a call dropped mid-operation left behind: its parser and send
     /// state went with its future. A primary's session is settled at once from
     /// transport facts, as a dropped command's is, open result set or not, and
-    /// the next read reports the interruption. A session client keeps its mark
-    /// for the request holding it, which settles the session at its next call.
+    /// the next read reports the interruption. A child session stays marked in
+    /// flight (so releasing the lease or returning to `TdsRequest` settles it
+    /// from transport facts) and is poisoned via `call_interrupted` so direct
+    /// calls on it fail immediately instead of running on corrupted state.
     fn settle_interrupted_call(&mut self) {
         let Some(state) = self.mars_state.as_mut() else {
             return;
         };
         if state.is_child_session {
+            state.call_interrupted = true;
             return;
         }
         state.operation_in_flight = false;
@@ -3727,7 +3760,7 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<Duration> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call.check_and_reconnect(timeout_sec, cancel_handle).await;
         call.complete(result)
     }

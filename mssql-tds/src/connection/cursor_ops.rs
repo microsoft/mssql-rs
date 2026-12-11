@@ -1142,7 +1142,7 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<CursorOpenResponse> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .cursor_open_impl(
                 stmt,
@@ -1167,7 +1167,7 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<CursorOpenResponse> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .cursor_open_with_params_impl(
                 stmt,
@@ -1192,7 +1192,7 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .cursor_fetch_impl(
                 cursor_id,
@@ -1220,7 +1220,7 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .cursor_close_impl(cursor_id, timeout_sec, cancel_handle)
             .await;
@@ -1238,7 +1238,7 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .perform_cursor_operation_impl(
                 cursor_id,
@@ -1262,7 +1262,7 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .set_cursor_option_impl(cursor_id, code, value, timeout_sec, cancel_handle)
             .await;
@@ -1280,7 +1280,7 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<CursorPrepExecResponse> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .cursor_prepexec_impl(
                 stmt,
@@ -1306,7 +1306,7 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<CursorOpenResponse> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .cursor_execute_impl(
                 prepared_handle,
@@ -1331,7 +1331,7 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<CursorPrepareResponse> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .cursor_prepare_impl(
                 stmt,
@@ -1352,7 +1352,7 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .cursor_unprepare_impl(prepared_handle, timeout_sec, cancel_handle)
             .await;

@@ -32,7 +32,7 @@ impl TdsClient {
         named_parameters: Option<Vec<RpcParameter>>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .execute_stored_procedure_inner(
                 stored_procedure_name,
@@ -57,7 +57,7 @@ impl TdsClient {
         options: impl Into<ExecuteOptions<'a>>,
         connection_id: uuid::Uuid,
     ) -> TdsResult<StatementResult> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .execute_stored_procedure_inner(
                 stored_procedure_name,

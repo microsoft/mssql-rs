@@ -46,7 +46,7 @@ impl TdsClient {
         named_params: Vec<RpcParameter>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StreamedParamStatus> {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .begin_sp_executesql_impl(sql, named_params, options)
             .await;
@@ -141,7 +141,7 @@ impl TdsClient {
     where
         I: IntoIterator<Item = TdsResult<(usize, Vec<RpcParameter>)>>,
     {
-        let mut call = self.primary_call();
+        let mut call = self.primary_call()?;
         let result = call
             .execute_sp_execute_batch_for_test_impl(statement_id, rows)
             .await;
@@ -631,7 +631,9 @@ impl TdsClient {
     /// Only if that handshake fails does the transport close, since the request
     /// is then neither complete nor retractable.
     pub async fn cancel_streamed_write(&mut self) {
-        let mut call = self.primary_call();
+        let Ok(mut call) = self.primary_call() else {
+            return;
+        };
         call.cancel_streamed_write_impl().await;
         call.complete(())
     }

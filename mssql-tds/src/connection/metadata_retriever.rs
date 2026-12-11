@@ -331,7 +331,7 @@ pub(crate) async fn fetch_table_metadata(
     timeout_sec: Option<u32>,
     cancel_handle: Option<&CancelHandle>,
 ) -> TdsResult<TableMetadataResult> {
-    let mut call = client.primary_call();
+    let mut call = client.primary_call()?;
     let result =
         fetch_table_metadata_in_call(&mut call, table_name, timeout_sec, cancel_handle).await;
     call.complete(result)

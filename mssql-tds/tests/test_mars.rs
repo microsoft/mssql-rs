@@ -6456,6 +6456,243 @@ async fn mock_mars_bulk_copy_deducts_settlement_wait_from_batch_timeout() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// Dropping an awaited operation mid-flight on a MARS child session
+/// (`MarsSessionLease` or `TdsRequest::acquire_session_mut`) loses that
+/// session's parser/send state and must poison the child session so every
+/// subsequent read, sync `try_*`, command, lifecycle, transaction, cursor, or
+/// streamed call on it fails with `UsageError` (while `cancel_streamed_write`
+/// is a safe no-op), rather than returning `RowEnded` or misparsing leftover
+/// bytes. Releasing the lease or returning to `TdsRequest` still settles the
+/// session cleanly without retiring the MARS connection, and legitimate nested
+/// calls on a healthy lease continue to work.
+#[tokio::test]
+async fn mock_mars_dropped_child_session_call_poisons_lease_and_request_session() {
+    use futures::FutureExt;
+    use mssql_tds::connection::cursor_ops::CursorClient;
+    use mssql_tds::cursor::{CursorConcurrency, CursorScrollOption};
+
+    // 1. MarsSessionLease::read_row_column dropped mid-row poisons every
+    // subsequent direct operation on the lease until release settles it.
+    {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        {
+            let mut reg = registry.lock().await;
+            reg.register("SELECT WIDE", wide_row_response());
+            reg.register("SELECT 9", int_rows_response("v", &[9]));
+            reg.register(ENV_PROBE, env_probe_response("master", "us_english"));
+        }
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        let handle = client.mars_handle().unwrap();
+        let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+
+        // Legitimate nested calls on a healthy lease succeed (close_query drains,
+        // try_peek_past_current_row calls try_next_row_cursor).
+        assert_eq!(
+            lease.execute("SELECT 9".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        let _ = lease.try_peek_past_current_row().unwrap();
+        lease.close_query().await.unwrap();
+
+        assert_eq!(
+            lease.execute("SELECT WIDE".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        assert!(lease.next_row_cursor().await.unwrap());
+        assert!(
+            lease.read_row_column(1).now_or_never().is_none(),
+            "column 1 lies past the initial receive window"
+        );
+
+        let bound = Duration::from_secs(2);
+        let mut failures: Vec<String> = Vec::new();
+        let mut check_timed =
+            |label: &str, res: Result<mssql_tds::core::TdsResult<()>, ()>| match res {
+                Ok(Err(Error::UsageError(msg))) if msg.contains("interrupted") => {}
+                Ok(other) => failures.push(format!(
+                    "{label}: expected interrupted UsageError, got {other:?}"
+                )),
+                Err(()) => failures.push(format!("{label}: timed out on corrupted stream")),
+            };
+
+        check_timed(
+            "read_row_column",
+            tokio::time::timeout(bound, lease.read_row_column(1))
+                .await
+                .map(|r| r.map(drop))
+                .map_err(|_| ()),
+        );
+        check_timed(
+            "try_read_row_column (sticky)",
+            Ok(lease.try_read_row_column(1).map(drop)),
+        );
+        check_timed(
+            "next_row_cursor",
+            tokio::time::timeout(bound, lease.next_row_cursor())
+                .await
+                .map(|r| r.map(drop))
+                .map_err(|_| ()),
+        );
+        check_timed(
+            "try_next_row_cursor",
+            Ok(lease.try_next_row_cursor().map(drop)),
+        );
+        check_timed(
+            "advance",
+            tokio::time::timeout(bound, lease.advance())
+                .await
+                .map(|r| r.map(drop))
+                .map_err(|_| ()),
+        );
+        check_timed(
+            "execute",
+            tokio::time::timeout(bound, lease.execute("SELECT 9".to_string(), ()))
+                .await
+                .map(|r| r.map(drop))
+                .map_err(|_| ()),
+        );
+        check_timed(
+            "close_query",
+            tokio::time::timeout(bound, lease.close_query())
+                .await
+                .map_err(|_| ()),
+        );
+        check_timed(
+            "cancel_query",
+            tokio::time::timeout(bound, lease.cancel_query(5))
+                .await
+                .map_err(|_| ()),
+        );
+        check_timed(
+            "abandon_query",
+            tokio::time::timeout(bound, lease.abandon_query(5))
+                .await
+                .map_err(|_| ()),
+        );
+        check_timed(
+            "send_attention_with_timeout",
+            tokio::time::timeout(
+                bound,
+                lease.send_attention_with_timeout(Duration::from_secs(5)),
+            )
+            .await
+            .map(|r| r.map(drop))
+            .map_err(|_| ()),
+        );
+        check_timed(
+            "begin_transaction",
+            tokio::time::timeout(
+                bound,
+                lease.begin_transaction(TransactionIsolationLevel::ReadCommitted, None),
+            )
+            .await
+            .map_err(|_| ()),
+        );
+        check_timed(
+            "cursor_open",
+            tokio::time::timeout(
+                bound,
+                lease.cursor_open(
+                    "SELECT 9",
+                    CursorScrollOption::FORWARD_ONLY,
+                    CursorConcurrency::READONLY,
+                    0,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .map(|r| r.map(drop))
+            .map_err(|_| ()),
+        );
+        check_timed("write_streamed_null", Ok(lease.write_streamed_null()));
+        // Must be a safe no-op on a poisoned child session (no wire writes).
+        tokio::time::timeout(bound, lease.cancel_streamed_write())
+            .await
+            .expect("cancel_streamed_write must not block on poisoned child session");
+        assert!(failures.is_empty(), "{failures:#?}");
+
+        // Releasing settles the session cleanly and keeps the connection alive.
+        lease.release();
+        client.wait_for_mars_idle(Some(5), None).await.unwrap();
+        assert_eq!(client.mars_unparsed_settlements().unwrap().attentions, 1);
+        assert!(!client.is_connection_dead());
+
+        assert_eq!(
+            client.execute("SELECT 9".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        assert_eq!(expect_int(&client.next_row().await.unwrap().unwrap()), 9);
+        client.close_query().await.unwrap();
+
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+        let objections = mock_objections(&store).await;
+        assert!(objections.is_empty(), "{objections:?}");
+    }
+
+    // 2. Direct calls on an interrupted `acquire_session_mut` child client fail
+    // with UsageError too, and control returning to `TdsRequest` still settles
+    // the session and recovers the request handle for the next command.
+    {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        {
+            let mut reg = registry.lock().await;
+            reg.register("SELECT WIDE", wide_row_response());
+            reg.register("SELECT 9", int_rows_response("v", &[9]));
+            reg.register(ENV_PROBE, env_probe_response("master", "us_english"));
+        }
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        let mut request = client.create_request().unwrap();
+        {
+            let session = request.acquire_session_mut(true, None, None).await.unwrap();
+            session
+                .execute("SELECT WIDE".to_string(), ())
+                .await
+                .unwrap();
+            assert!(session.next_row_cursor().await.unwrap());
+            assert!(session.read_row_column(1).now_or_never().is_none());
+
+            let r1 = session.read_row_column(1).await;
+            assert!(
+                matches!(&r1, Err(Error::UsageError(m)) if m.contains("interrupted")),
+                "direct read_row_column after drop: {r1:?}"
+            );
+            let r2 = session.execute("SELECT 9".to_string(), ()).await;
+            assert!(
+                matches!(&r2, Err(Error::UsageError(m)) if m.contains("interrupted")),
+                "direct execute after drop: {r2:?}"
+            );
+        }
+
+        let r3 = request.next_row_cursor().await;
+        assert!(
+            matches!(&r3, Err(Error::UsageError(m)) if m.contains("interrupted")),
+            "TdsRequest::next_row_cursor after session drop: {r3:?}"
+        );
+        client.wait_for_mars_idle(Some(5), None).await.unwrap();
+        assert_eq!(client.mars_unparsed_settlements().unwrap().attentions, 1);
+
+        request.execute("SELECT 9".to_string(), ()).await.unwrap();
+        assert_eq!(expect_int(&request.next_row().await.unwrap().unwrap()), 9);
+        request.close_query().await.unwrap();
+
+        drop(request);
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+        let objections = mock_objections(&store).await;
+        assert!(objections.is_empty(), "{objections:?}");
+    }
+}
+
 /// A response whose final DONE arrives in a packet without EOM, followed by a
 /// packet carrying only EOM, has ended when that DONE is read: its outputs are
 /// kept and its session is cached once the last packet is read, with no
