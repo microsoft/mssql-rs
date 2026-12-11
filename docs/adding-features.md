@@ -15,10 +15,10 @@ crates use Edition 2024, and [`clippy.toml`](../clippy.toml) enables `check-priv
 
 | Directory | Cargo package (`-p`) | Workspace | Role & key boundary |
 |---|---|---|---|
-| `mssql-tds/` | `mssql-tds` | Member | Core async TDS/SMP protocol client (published to crates.io) |
+| `mssql-tds/` | `mssql-tds` | Member | Core async TDS protocol client (published to crates.io) |
 | `mssql-rs/` | `mssql-rs` | Member | High-level Tiberius-style Rust driver + deadpool over `mssql-tds`; strict panic-free clippy lints in `mssql-rs/Cargo.toml` |
 | `mssql-odbc/` | **`mssqlodbc`** | Member | ODBC 3.x C-API driver (`cdylib` + `rlib`); contract is `msodbcsql` parity |
-| `mssql-js/` | `mssql-js` | Member | NAPI-RS `cdylib` (`src/`) + TypeScript wrapper (`lib/` → `dist/`), Yarn 4.9.2 |
+| `mssql-js/` | `mssql-js` | Member | NAPI-RS `cdylib` (`src/`) + TypeScript wrapper (`lib/` → `dist/`), Yarn 4.12.0 |
 | `mssql-sqlcmd/` | `mssql-sqlcmd` | Member | C-ABI `staticlib` for native `sqlcmd` (JSON output, `diagnose`, localization, telemetry); 64-bit-only `mssql-tds` dep (`win-x86` omits `diagnose`) |
 | `mssql-mock-tds/` | `mssql-mock-tds` | Member | Mock TDS server library + CLI for deterministic offline/wire tests |
 | `mssql-tds-cli/` | `mssql-tds-cli` | Member | Interactive T-SQL CLI demo over `mssql-tds` |

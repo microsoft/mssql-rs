@@ -21,7 +21,7 @@ conventions in [copilot-instructions.md](../copilot-instructions.md).
 
 ## Build, Lint & Test
 
-From `mssql-js/` (package manager pinned to Yarn 4.9.2):
+From `mssql-js/` (package manager pinned to Yarn 4.12.0 in `mssql-js/package.json`):
 
 ```powershell
 yarn build          # NAPI-RS native addon + generated .d.ts (or yarn build:debug)

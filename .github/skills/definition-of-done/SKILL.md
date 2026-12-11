@@ -91,7 +91,7 @@ There is no "silently partial" bucket:
   subcommand. Counts and measurements name the revision they were measured at.
 - **One transport standing in for all.** A feature that runs over several transports — TCP, named
   pipes, shared memory, strict TLS (TDS 8) — has a test leg on each (plaintext after login and
-  TLS, where both apply), or a named gap tracked as an issue. A change to SMP framing, write
+  TLS, where both apply), or a named gap tracked as an issue. A change to packet framing, write
   batching or a transport also runs its live tests over named pipes. On a developer machine,
   LocalDB gives a local named-pipe leg, plaintext only, so it is no TLS evidence: point the live
   suite's data source at `(localdb)\MSSQLLocalDB`.
@@ -136,8 +136,10 @@ There is no "silently partial" bucket:
   workflow whose PR path triggers still fire when a PR changes only those guarded files.
 - Every gate's failure path is executed by a test, and every recorded provenance field is
   compared to its pin.
-- Every command, target, link anchor, and specific ledger or reference entry a changed doc or
-  script names resolves at that commit, and every count or measurement names its revision.
+- Every command, target, link anchor, manifest-pinned version, and specific ledger or reference
+  entry a changed doc or script names resolves at that commit, feature-specific crate instructions
+  land with (not ahead of) the feature they describe, and every count or measurement names its
+  revision.
 - Every transport and encryption mode the feature runs over has a test leg, or a named gap.
 - All relevant format, clippy (`-D warnings`), and test gates pass, each with its exit code from a
   full log on the final head.

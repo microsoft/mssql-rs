@@ -342,7 +342,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   as one tool that runs another, a test target that a later change adds, and a link to
   an entry that lands later have all passed review. When prose cites a ledger or
   reference doc for a concrete rule or example, check that the cited entry exists in
-  that document at this commit, not only that the file path resolves. Run each command,
+  that document at this commit, not only that the file path resolves. Feature-specific
+  crate instructions, known gaps, and review rules belong in the PR that introduces the
+  feature, not ahead of it on `main`; verify that manifest-pinned versions (toolchain,
+  Yarn, PyO3 ABI) match the current manifests. Run each command,
   or its `list` or `--help` form when it needs a server; a check that only resolves
   names passes one missing its subcommand. A count or measurement names the revision it
   was measured at.
@@ -395,15 +398,15 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   request ends at the one deadline; a double-charge mutant must fail.
 - **A test server must be a strict oracle in both directions.** A mock that accepts a
   peer's protocol violation without recording it, or sends what the real server never
-  would — a packet longer than the negotiated size, a frame after its own FIN, a
-  duplicate FIN — lets every client test above it pass against forbidden behavior. For
+  would — such as a packet longer than the negotiated size or an out-of-order response —
+  lets every client test above it pass against forbidden behavior. For
   each rule the spec puts on the peer, check the mock checks it, records it in one place
   and, where the spec names the server's reaction, follows it: it closes the connection
   or rejects the request as required, and only a rule whose reaction is unverified is
-  recorded and answered as before. For each site that writes a frame, timers and
-  background tasks included, check it stays conformant in every state and under every
-  hold, stall and delay option. Tests that expect success assert that no violation was
-  recorded. Read every parser the mock applies to peer input: an error arm that only
+  recorded and answered as before. For each site that writes a packet or frame, timers
+  and background tasks included, check it stays conformant in every state and under
+  every hold, stall and delay option. Tests that expect success assert that no violation
+  was recorded. Read every parser the mock applies to peer input: an error arm that only
   answers, or a fallback such as `unwrap_or(default)` that reads a malformed field as a
   valid value, hides a malformed message unless it records it. The message grammar is
   part of the rules.
@@ -424,13 +427,6 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   and ask for a table test asserting each wrapper reports its inner stream's value, for every value
   it can take. Known gap: `Stream::abort` and `Stream::channel_binding_token` keep default bodies
   that several wrappers do not override (#998).
-- **A client cache of server session state is not trusted under MARS.** A same-value
-  shortcut that skips a round trip because the client "knows" the database, language,
-  isolation level, `TEXTSIZE` or another SET option goes stale once another request
-  overlapped: that request can change the state when it ends, and most SET options have
-  no ENVCHANGE type to announce it (MS-TDS 2.2.7.9). For each cache, list the server
-  events that change it; ask for an overlap row asserting the next statement re-sends
-  and a no-overlap row pinning the saved round trip.
 - **Callers must adopt the generation they were admitted under.** An operation that can
   trigger connection recovery, or race with a sibling's recovery between its validity
   check and its admission, must not keep using a handle or session from the old
@@ -459,10 +455,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   through the channel that made it, which cannot fail.
 - **A cost gate reads the counter whose scope holds the cost.** A gate that measures one
   cost through counters of different scope, and defaults to one of them, cannot see a cost
-  outside that counter: the SQL Server workers' counter misses MARS socket I/O, which only
-  the process counter sees. For each workload class the gate covers, ask which counter's
-  scope holds its cost. Ask for a lab-anchored record in which the counters disagree, and a
-  validator that rejects an entry that does not name its counter.
+  outside that counter: a worker-scoped counter misses I/O work outside that worker pool,
+  which only a process-wide counter sees. For each workload class the gate covers, ask
+  which counter's scope holds its cost. Ask for a lab-anchored record in which the
+  counters disagree, and a validator that rejects an entry that does not name its counter.
 - **Repository state read from a copied checkout carries the copy's config.** A check that
   reads repository state, such as whether the sources are dirty, from a checkout copied
   from another OS reads it through that OS's git config: on a Windows lab, such a copy

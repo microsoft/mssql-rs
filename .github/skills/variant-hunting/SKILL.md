@@ -18,7 +18,7 @@ the original instance; variant hunting proactively sweeps its neighbors before u
 - Immediately after fixing a bug that slipped past existing tests because coverage was
   honest-but-narrow ([`audit-test-honesty`](../audit-test-honesty/SKILL.md) smell #9).
 - When a bug lives in a shared mechanism across `mssql-tds` (SQLBatch ↔ RPC ↔ prepared ↔
-  BulkCopy ↔ TVP ↔ cursor; non-MARS ↔ MARS; short in-buffer ↔ multi-packet flushed; sync ↔ async)
+  BulkCopy ↔ TVP ↔ cursor; short in-buffer ↔ multi-packet flushed; sync ↔ async)
   or across sibling bindings (`mssql-odbc`, `mssql-py-core`, `mssql-js`, `mssql-rs`).
 - During a sweep of a feature whose test suite uses homogeneous minimal fixtures.
 
@@ -33,9 +33,7 @@ the original instance; variant hunting proactively sweeps its neighbors before u
    - **Shape / value-space:** flag or variant tested at one value (e.g., nullable vs `NOT NULL`,
      empty vs non-empty, `NULL` vs typed `NULL`, fixed-length vs PLP/MAX, `float32` vs `float16`).
    - **Scale / threshold:** trivial fixture hiding a threshold (e.g., payload below vs above
-     `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands, SMP
-     flow-control window rollover, a MARS response ending with its final DONE in the EOM packet
-     vs a payload-free EOM packet still owed after it).
+     `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands).
    - **Cross-path / sibling features:** same encoder, framing, cancellation, or error-mapping path
      used by another request type or another crate (`mssql-tds`, `mssql-odbc`, `mssql-py-core`,
      `mssql-js`, `mssql-rs`, `mssql-sqlcmd`).

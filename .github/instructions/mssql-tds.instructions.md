@@ -1,5 +1,5 @@
 ---
-description: "Use when modifying core TDS/SMP wire protocol, I/O, token stream, authentication, encryption, or client code in mssql-tds/."
+description: "Use when modifying core TDS wire protocol, I/O, token stream, authentication, encryption, or client code in mssql-tds/."
 applyTo: "mssql-tds/**"
 ---
 
@@ -35,7 +35,7 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Use `thiserror` error types and `TdsResult<T>`. Never `unwrap()`, `expect()`, or `panic!` on
   paths reachable from network bytes or caller input.
 - Avoid blocking work on the Tokio runtime; thread cooperative cancellation through `CancelHandle`.
-- Restore acquired state on every exit. A MARS session, token, lock or admission, spawned task, or
+- Restore acquired state on every exit. A session, token, lock or admission, spawned task, or
   server-side transaction is released through one RAII guard or one release path covering each
   `?`, early `return`, `break`, drop or cancellation at an `.await`, and timeout. For a server-side
   state change (BEGIN, SET, INSERT BULK), arm the guard *before* sending, disarm it only when the
