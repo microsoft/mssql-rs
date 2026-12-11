@@ -1805,6 +1805,15 @@ msodbcsql build is measured.
     fails with `22027`. This driver applies that check on every execution, so
     the re-execute fails with `22027` too.
 
+    One case is not aligned yet. After a transparent session recovery between
+    two executes, `execute_prepared` re-declares through `sp_prepexec`
+    (`mssql-tds/src/connection/tds_client/prepared.rs:53-61`), so msodbcsql
+    would record the new dimension. This driver decides before the
+    recovery that no declaration is sent, so its IPD keeps the earlier
+    dimension. The value sent is correct, and mssql-python does not read
+    this field. This sentence is a source reading; measuring it needs a
+    session killed between two executes of a prepared vector statement.
+
     **Evidence level: measured.** Same environment as entry 48,
     `SQLPrepare("SELECT ?")` and a first execution with a three-element
     struct. The re-execute followed a rebind to `ColumnSize` for four
