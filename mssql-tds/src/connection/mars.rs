@@ -791,6 +791,7 @@ impl MarsSessionCache {
             crate::io::packet_reader::TdsPacketReader::reset_reader(&mut transport);
             transport.set_on_reset_enqueued(None);
             transport.clear_reset_arm();
+            transport.set_pending_bulk_load_preamble(false);
             self.sessions.push(CachedMarsSession::Transport(transport));
             None
         } else {
@@ -814,6 +815,7 @@ impl MarsSessionCache {
             crate::io::packet_reader::TdsPacketReader::reset_reader(transport);
             transport.set_on_reset_enqueued(None);
             transport.clear_reset_arm();
+            transport.set_pending_bulk_load_preamble(false);
             self.sessions.push(CachedMarsSession::Client(client));
             None
         } else {
@@ -11702,6 +11704,633 @@ mod tests {
                 "leased={leased}: DONE_ATTN-settled TM timeout must keep MARS alive"
             );
             client.close_connection().await.unwrap();
+            peer.abort();
+        }
+    }
+
+    /// An `INSERT BULK` preamble whose complete-EOM response fails parsing
+    /// (unexpected token + `DONE`, unknown token + `DONE`, or unpaired
+    /// `DONE_ERROR`) leaves the server potentially waiting for `BulkLoad` data
+    /// even though `smp_response_owed` is already `false`. Both primary and
+    /// child (`MarsSessionLease` / `TdsRequest::acquire_session_mut`) clients
+    /// must fail closed and retire the connection rather than discarding unread
+    /// tokens, sending `FIN`, or reusing the session. Proven-unsent errors,
+    /// confirmed SQL `ERROR` rejections, and `DONE_ATTN`-settled timeouts keep
+    /// MARS alive, and a STEP 5 post-data `consume_done_token` parse failure
+    /// retires the desynchronized session/connection.
+    #[tokio::test]
+    async fn insert_bulk_preamble_malformed_complete_response_retires_primary_and_child_and_preserves_controls()
+     {
+        use crate::connection::bulk_copy::BulkLoadRow;
+        use crate::core::CancelHandle;
+        use crate::datatypes::bulk_copy_metadata::{BulkCopyColumnMetadata, SqlDbType, TypeLength};
+        use crate::datatypes::column_values::ColumnValues;
+        use crate::datatypes::sqldatatypes::TdsDataType;
+        use crate::message::bulk_load::StreamingBulkLoadWriter;
+
+        struct OneIntRow(i32);
+
+        #[async_trait::async_trait]
+        impl BulkLoadRow for OneIntRow {
+            async fn write_to_packet(
+                &self,
+                writer: &mut StreamingBulkLoadWriter<'_>,
+                column_index: &mut usize,
+            ) -> TdsResult<()> {
+                writer
+                    .write_column_value(*column_index, &ColumnValues::Int(self.0))
+                    .await?;
+                *column_index += 1;
+                Ok(())
+            }
+        }
+
+        fn int_meta() -> Vec<BulkCopyColumnMetadata> {
+            vec![
+                BulkCopyColumnMetadata::new("id", SqlDbType::Int, TdsDataType::Int4 as u8)
+                    .with_length(4, TypeLength::Fixed(4)),
+            ]
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum BulkReply {
+            Ok,
+            /// Single buffered EOM packet: ORDER (0xA9) + DONE(0x0000).
+            UnexpectedOrderThenDone,
+            /// Single buffered EOM packet: unknown token 0x00 + DONE(0x0000).
+            UnknownTokenThenDone,
+            /// Single buffered EOM packet: DONE(DONE_ERROR) with no ERROR token.
+            UnpairedDoneError,
+            /// Confirmed server rejection: non-fatal SQL ERROR 208 + DONE(DONE_ERROR).
+            ConfirmedSqlError,
+            /// Hold INSERT BULK until ATTENTION arrives (settled DONE_ATTN control).
+            HoldForAttention,
+            /// Preamble Ok, then STEP 5 BulkLoad response returns ORDER + DONE.
+            Step5UnexpectedOrderThenDone,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum BulkCaller {
+            Primary,
+            Lease,
+            RequestSession,
+            RequestBulkCopy,
+        }
+
+        let make_bulk_server = |initial_reply: BulkReply| {
+            let reply = Arc::new(Mutex::new(initial_reply));
+            let preamble_count = Arc::new(AtomicUsize::new(0));
+            let bulk_data_count = Arc::new(AtomicUsize::new(0));
+            let select_count = Arc::new(AtomicUsize::new(0));
+            let attn_notify = Arc::new(tokio::sync::Notify::new());
+            let reply_cap = Arc::clone(&reply);
+            let preamble_cap = Arc::clone(&preamble_count);
+            let data_cap = Arc::clone(&bulk_data_count);
+            let select_cap = Arc::clone(&select_count);
+            let attn_cap = Arc::clone(&attn_notify);
+
+            let (client, mars, peer) =
+                start_mars_duplex_raw(move |_sid, pkt_type, sql, _payload| {
+                    if pkt_type == 0x01 && sql.starts_with("INSERT BULK") {
+                        preamble_cap.fetch_add(1, Ordering::SeqCst);
+                        return match *reply_cap.lock().unwrap() {
+                            BulkReply::Ok | BulkReply::Step5UnexpectedOrderThenDone => {
+                                DuplexReply::Tokens(tds_done_token(0x0000, 0).to_vec())
+                            }
+                            BulkReply::UnexpectedOrderThenDone => {
+                                let mut t = vec![0xA9, 0x00, 0x00];
+                                t.extend_from_slice(&tds_done_token(0x0000, 0));
+                                DuplexReply::Tokens(t)
+                            }
+                            BulkReply::UnknownTokenThenDone => {
+                                let mut t = vec![0x00];
+                                t.extend_from_slice(&tds_done_token(0x0000, 0));
+                                DuplexReply::Tokens(t)
+                            }
+                            BulkReply::UnpairedDoneError => {
+                                DuplexReply::Tokens(tds_done_token(0x0002, 0).to_vec())
+                            }
+                            BulkReply::ConfirmedSqlError => {
+                                DuplexReply::Tokens(tds_error_done_tokens(208, "invalid object"))
+                            }
+                            BulkReply::HoldForAttention => {
+                                DuplexReply::HoldForAttention(Arc::clone(&attn_cap))
+                            }
+                        };
+                    }
+                    if pkt_type == 0x07 {
+                        data_cap.fetch_add(1, Ordering::SeqCst);
+                        return match *reply_cap.lock().unwrap() {
+                            BulkReply::Step5UnexpectedOrderThenDone => {
+                                let mut t = vec![0xA9, 0x00, 0x00];
+                                t.extend_from_slice(&tds_done_token(0x0000, 0));
+                                DuplexReply::Tokens(t)
+                            }
+                            _ => DuplexReply::Tokens(tds_done_token(0x0010, 1).to_vec()),
+                        };
+                    }
+                    if pkt_type == 0x01 {
+                        select_cap.fetch_add(1, Ordering::SeqCst);
+                        return DuplexReply::Tokens(tds_int_row_tokens(1));
+                    }
+                    DuplexReply::Tokens(tds_done_token(0x0000, 0).to_vec())
+                });
+            (
+                client,
+                mars,
+                peer,
+                reply,
+                preamble_count,
+                bulk_data_count,
+                select_count,
+            )
+        };
+
+        // 1. Malformed single-EOM INSERT BULK preamble response MUST retire the
+        // physical MARS connection across Primary, MarsSessionLease, and
+        // TdsRequest::acquire_session_mut — and never allow follow-up SQL on
+        // the retained handle or block wait_for_mars_idle().
+        for caller in [
+            BulkCaller::Primary,
+            BulkCaller::Lease,
+            BulkCaller::RequestSession,
+            BulkCaller::RequestBulkCopy,
+        ] {
+            for bad_reply in [
+                BulkReply::UnexpectedOrderThenDone,
+                BulkReply::UnknownTokenThenDone,
+                BulkReply::UnpairedDoneError,
+            ] {
+                let (mut client, mars, peer, _reply, preamble_count, data_count, select_count) =
+                    make_bulk_server(bad_reply);
+
+                let mut lease_opt = if matches!(caller, BulkCaller::Lease) {
+                    Some(
+                        client
+                            .mars_handle()
+                            .unwrap()
+                            .acquire_session(false, None, None)
+                            .await
+                            .unwrap(),
+                    )
+                } else {
+                    None
+                };
+                let mut req_opt = if matches!(
+                    caller,
+                    BulkCaller::RequestSession | BulkCaller::RequestBulkCopy
+                ) {
+                    Some(client.create_request().unwrap())
+                } else {
+                    None
+                };
+
+                let err = match caller {
+                    BulkCaller::Primary => BulkCopy::new(&mut client, "dbo.t")
+                        .with_destination_metadata_for_test(int_meta())
+                        .write_to_server_zerocopy([OneIntRow(1)])
+                        .await
+                        .unwrap_err(),
+                    BulkCaller::Lease => BulkCopy::new(lease_opt.as_mut().unwrap(), "dbo.t")
+                        .with_destination_metadata_for_test(int_meta())
+                        .write_to_server_zerocopy([OneIntRow(1)])
+                        .await
+                        .unwrap_err(),
+                    BulkCaller::RequestSession => {
+                        let child = req_opt
+                            .as_mut()
+                            .unwrap()
+                            .acquire_session_mut(false, None, None)
+                            .await
+                            .unwrap();
+                        BulkCopy::new(child, "dbo.t")
+                            .with_destination_metadata_for_test(int_meta())
+                            .write_to_server_zerocopy([OneIntRow(1)])
+                            .await
+                            .unwrap_err()
+                    }
+                    BulkCaller::RequestBulkCopy => req_opt
+                        .as_mut()
+                        .unwrap()
+                        .bulk_copy("dbo.t")
+                        .await
+                        .unwrap()
+                        .with_destination_metadata_for_test(int_meta())
+                        .write_to_server_zerocopy([OneIntRow(1)])
+                        .await
+                        .unwrap_err(),
+                };
+
+                assert!(
+                    matches!(err, Error::UsageError(_) | Error::ProtocolError(_)),
+                    "{caller:?} + {bad_reply:?}: unexpected error {err:?}"
+                );
+                assert_eq!(preamble_count.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    data_count.load(Ordering::SeqCst),
+                    0,
+                    "{caller:?} + {bad_reply:?}: must not send BulkLoad data after failed preamble"
+                );
+                assert!(
+                    mars.is_dead(),
+                    "{caller:?} + {bad_reply:?}: ambiguous INSERT BULK preamble failure must retire MARS"
+                );
+                assert!(
+                    client.is_connection_dead(),
+                    "{caller:?} + {bad_reply:?}: primary client must observe dead connection"
+                );
+                assert!(
+                    matches!(client.create_request(), Err(Error::ConnectionClosed(_))),
+                    "{caller:?} + {bad_reply:?}: sibling request creation must reject"
+                );
+
+                // Retained child handle must reject follow-up SQL without writing to wire.
+                if let Some(lease) = lease_opt.as_mut() {
+                    assert!(
+                        lease.is_connection_dead(),
+                        "{bad_reply:?}: retained lease must be marked dead"
+                    );
+                    let follow_up = lease.execute("SELECT 1".to_string(), ()).await;
+                    assert!(
+                        matches!(follow_up, Err(Error::ConnectionClosed(_))),
+                        "{bad_reply:?}: follow-up on retained lease must fail with ConnectionClosed, got {follow_up:?}"
+                    );
+                }
+                if let Some(req) = req_opt.as_mut() {
+                    let follow_up = req.execute("SELECT 1".to_string(), ()).await;
+                    assert!(
+                        matches!(follow_up, Err(Error::ConnectionClosed(_))),
+                        "{bad_reply:?}: follow-up on retained request must fail with ConnectionClosed, got {follow_up:?}"
+                    );
+                }
+                assert_eq!(
+                    select_count.load(Ordering::SeqCst),
+                    0,
+                    "{caller:?} + {bad_reply:?}: follow-up SQL must never reach the wire"
+                );
+
+                drop(lease_opt);
+                drop(req_opt);
+                let idle_res = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    client.wait_for_mars_idle(None, None),
+                )
+                .await
+                .expect("wait_for_mars_idle must not hang after retiring failed bulk copy");
+                assert!(
+                    matches!(idle_res, Err(Error::ConnectionClosed(_))),
+                    "{caller:?} + {bad_reply:?}: wait_for_mars_idle must return ConnectionClosed on retired MARS, got {idle_res:?}"
+                );
+                assert_eq!(
+                    mars.active_request_count(),
+                    0,
+                    "{caller:?} + {bad_reply:?}: no active request token may leak"
+                );
+                peer.abort();
+            }
+        }
+
+        // 2. Proven-unsent pre-cancelled bulk copy keeps MARS alive with zero
+        // wire packets and zero spurious ATTENTION, on both primary and lease.
+        for leased in [false, true] {
+            let (mut client, mars, peer, _reply, preamble_count, data_count, _select_count) =
+                make_bulk_server(BulkReply::Ok);
+            let cancel = CancelHandle::new();
+            cancel.cancel();
+
+            let err = if leased {
+                let mut lease = client
+                    .mars_handle()
+                    .unwrap()
+                    .acquire_session(false, None, None)
+                    .await
+                    .unwrap();
+                let r = lease
+                    .execute_bulk_load_streaming_zerocopy(
+                        "dbo.t".to_string(),
+                        int_meta(),
+                        crate::connection::bulk_copy::BulkCopyOptions::default(),
+                        None,
+                        None,
+                        Some(&cancel),
+                        [OneIntRow(1)].into_iter(),
+                        &[],
+                    )
+                    .await
+                    .unwrap_err();
+                lease.release();
+                r
+            } else {
+                client
+                    .execute_bulk_load_streaming_zerocopy(
+                        "dbo.t".to_string(),
+                        int_meta(),
+                        crate::connection::bulk_copy::BulkCopyOptions::default(),
+                        None,
+                        None,
+                        Some(&cancel),
+                        [OneIntRow(1)].into_iter(),
+                        &[],
+                    )
+                    .await
+                    .unwrap_err()
+            };
+            assert!(
+                matches!(err, Error::OperationCancelledError(_)),
+                "leased={leased}: {err:?}"
+            );
+            assert_eq!(preamble_count.load(Ordering::SeqCst), 0);
+            assert_eq!(data_count.load(Ordering::SeqCst), 0);
+            assert!(!mars.is_dead() && !client.is_connection_dead());
+
+            client.execute("SELECT 1".to_string(), ()).await.unwrap();
+            client.close_query().await.unwrap();
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 3. Confirmed SqlServerError rejection of INSERT BULK clears
+        // awaiting_bulk_load and keeps MARS alive on both primary and lease.
+        for leased in [false, true] {
+            let (mut client, mars, peer, reply, preamble_count, data_count, _select_count) =
+                make_bulk_server(BulkReply::ConfirmedSqlError);
+
+            let err = if leased {
+                let mut lease = client
+                    .mars_handle()
+                    .unwrap()
+                    .acquire_session(false, None, None)
+                    .await
+                    .unwrap();
+                let r = BulkCopy::new(&mut lease, "dbo.t")
+                    .with_destination_metadata_for_test(int_meta())
+                    .write_to_server_zerocopy([OneIntRow(1)])
+                    .await
+                    .unwrap_err();
+                assert!(!lease.is_connection_dead());
+                assert!(
+                    !lease.transport.as_network().unwrap().awaiting_bulk_load(),
+                    "confirmed SQL rejection must clear awaiting_bulk_load"
+                );
+                assert_eq!(
+                    lease.transport.as_network().unwrap().smp_settlement(),
+                    SmpSettlement::Clean,
+                    "confirmed SQL rejection must leave session settlement Clean without ATTENTION"
+                );
+                // Lease remains cleanly reusable after confirmed SQL rejection.
+                lease.execute("SELECT 1".to_string(), ()).await.unwrap();
+                lease.close_query().await.unwrap();
+                lease.release();
+                r
+            } else {
+                BulkCopy::new(&mut client, "dbo.t")
+                    .with_destination_metadata_for_test(int_meta())
+                    .write_to_server_zerocopy([OneIntRow(1)])
+                    .await
+                    .unwrap_err()
+            };
+            assert!(
+                matches!(err, Error::SqlServerError { .. }),
+                "leased={leased}: expected SqlServerError, got {err:?}"
+            );
+            assert_eq!(preamble_count.load(Ordering::SeqCst), 1);
+            assert_eq!(data_count.load(Ordering::SeqCst), 0);
+            assert!(!mars.is_dead() && !client.is_connection_dead());
+
+            // Subsequent bulk copy succeeds cleanly on the same connection.
+            *reply.lock().unwrap() = BulkReply::Ok;
+            let res = BulkCopy::new(&mut client, "dbo.t")
+                .with_destination_metadata_for_test(int_meta())
+                .write_to_server_zerocopy([OneIntRow(42)])
+                .await
+                .unwrap();
+            assert_eq!(res.rows_affected, 1);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 4. DONE_ATTN-settled timeout on INSERT BULK preamble keeps MARS alive.
+        {
+            let (mut client, mars, peer, _reply, preamble_count, data_count, _select_count) =
+                make_bulk_server(BulkReply::HoldForAttention);
+            let err = BulkCopy::new(&mut client, "dbo.t")
+                .timeout(Duration::from_secs(1))
+                .with_destination_metadata_for_test(int_meta())
+                .write_to_server_zerocopy([OneIntRow(1)])
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::TimeoutError(_)), "{err:?}");
+            assert_eq!(preamble_count.load(Ordering::SeqCst), 1);
+            assert_eq!(data_count.load(Ordering::SeqCst), 0);
+            assert!(
+                !mars.is_dead() && !client.is_connection_dead(),
+                "DONE_ATTN-settled INSERT BULK preamble timeout must keep MARS alive"
+            );
+            client.execute("SELECT 1".to_string(), ()).await.unwrap();
+            client.close_query().await.unwrap();
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 5. STEP 5 consume_done_token ambiguous parse failure (ORDER + DONE
+        // after BulkLoad data) retires the desynchronized primary / leased
+        // transport instead of leaving unread tokens on a live session.
+        for leased in [false, true] {
+            let (mut client, mars, peer, _reply, preamble_count, data_count, select_count) =
+                make_bulk_server(BulkReply::Step5UnexpectedOrderThenDone);
+            if leased {
+                let mut lease = client
+                    .mars_handle()
+                    .unwrap()
+                    .acquire_session(false, None, None)
+                    .await
+                    .unwrap();
+                let err = BulkCopy::new(&mut lease, "dbo.t")
+                    .with_destination_metadata_for_test(int_meta())
+                    .write_to_server_zerocopy([OneIntRow(1)])
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, Error::UsageError(_)), "{err:?}");
+                assert_eq!(preamble_count.load(Ordering::SeqCst), 1);
+                assert_eq!(data_count.load(Ordering::SeqCst), 1);
+                assert!(
+                    lease.is_connection_dead(),
+                    "STEP 5 ambiguous parse failure must mark leased child transport dead"
+                );
+                let follow_up = lease.execute("SELECT 1".to_string(), ()).await;
+                assert!(
+                    matches!(follow_up, Err(Error::ConnectionClosed(_))),
+                    "follow-up on desynced lease must fail with ConnectionClosed, got {follow_up:?}"
+                );
+                assert_eq!(select_count.load(Ordering::SeqCst), 0);
+                drop(lease);
+            } else {
+                let err = BulkCopy::new(&mut client, "dbo.t")
+                    .with_destination_metadata_for_test(int_meta())
+                    .write_to_server_zerocopy([OneIntRow(1)])
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, Error::UsageError(_)), "{err:?}");
+                assert_eq!(preamble_count.load(Ordering::SeqCst), 1);
+                assert_eq!(data_count.load(Ordering::SeqCst), 1);
+                assert!(
+                    mars.is_dead() && client.is_connection_dead(),
+                    "STEP 5 ambiguous parse failure on primary must retire MARS"
+                );
+            }
+            peer.abort();
+        }
+
+        // 6a. Dropping BulkCopy after INSERT BULK EOM commits and its DONE
+        // reply is read (smp_response_owed == false) but before any BulkLoad
+        // packet is flushed MUST still settle with ATTENTION (proving
+        // `set_pending_bulk_load_preamble(true)` armed `awaiting_bulk_load` at
+        // wire commit rather than leaving the session Clean).
+        {
+            use crate::connection::transport::any_transport::AnyTransport;
+            use crate::connection::transport::network_transport::NetworkTransport;
+            use crate::connection::transport::smp::header::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            struct HangingRow(Arc<tokio::sync::Notify>);
+            #[async_trait::async_trait]
+            impl BulkLoadRow for HangingRow {
+                async fn write_to_packet(
+                    &self,
+                    _writer: &mut StreamingBulkLoadWriter<'_>,
+                    _column_index: &mut usize,
+                ) -> TdsResult<()> {
+                    self.0.notify_one();
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            }
+
+            let (client_stream, server) = duplex(256 * 1024);
+            let (mut server_read, mut server_write) = tokio::io::split(server);
+            let template = test_template();
+            let ns = create_test_negotiated_settings_internal();
+            let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+            let mars = MarsConnection::new(mux, template.clone(), &ns, RecoveryContext::new());
+            let mut client = TdsClient::new_mars_primary_for_test(
+                AnyTransport::network(NetworkTransport::from_smp_template_parked(&template)),
+                ns,
+                Arc::clone(&mars),
+            );
+            let attn_count = Arc::new(AtomicUsize::new(0));
+            let attn_cap = Arc::clone(&attn_count);
+            let send_fin_on_malformed = Arc::new(AtomicBool::new(false));
+            let fin_cap = Arc::clone(&send_fin_on_malformed);
+            let peer = tokio::spawn(async move {
+                let mut server_seq: HashMap<u16, u32> = HashMap::new();
+                let mut hdr_buf = [0u8; SMP_HEADER_SIZE];
+                while server_read.read_exact(&mut hdr_buf).await.is_ok() {
+                    let hdr = SmpHeader::decode(&hdr_buf).unwrap();
+                    let payload_len = (hdr.length as usize).saturating_sub(SMP_HEADER_SIZE);
+                    let mut payload = vec![0u8; payload_len];
+                    if payload_len > 0 && server_read.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    match hdr.flags {
+                        SmpFlags::Syn => {
+                            server_seq.insert(hdr.sid, 0);
+                            let mut ack = [0u8; SMP_HEADER_SIZE];
+                            SmpHeader::ack(hdr.sid, 0, 16).encode(&mut ack);
+                            if server_write.write_all(&ack).await.is_err() {
+                                break;
+                            }
+                        }
+                        SmpFlags::Fin => {
+                            let sseq = server_seq.remove(&hdr.sid).unwrap_or(0);
+                            let mut fin = [0u8; SMP_HEADER_SIZE];
+                            SmpHeader::fin(hdr.sid, sseq, hdr.seqnum + 16).encode(&mut fin);
+                            if server_write.write_all(&fin).await.is_err() {
+                                break;
+                            }
+                        }
+                        SmpFlags::Ack => {}
+                        SmpFlags::Data => {
+                            if payload.len() < 8 {
+                                continue;
+                            }
+                            let pkt_type = payload[0];
+                            let sseq = server_seq.entry(hdr.sid).or_insert(0);
+                            *sseq = sseq.wrapping_add(1);
+                            let (tokens, send_fin) = if pkt_type == 0x06 {
+                                attn_cap.fetch_add(1, Ordering::SeqCst);
+                                (tds_done_token(0x0020, 0).to_vec(), false)
+                            } else if fin_cap.load(Ordering::SeqCst) {
+                                let mut t = vec![0xA9, 0x00, 0x00];
+                                t.extend_from_slice(&tds_done_token(0x0000, 0));
+                                (t, true)
+                            } else {
+                                (tds_done_token(0x0000, 0).to_vec(), false)
+                            };
+                            let tds = tds_tabular_packet(&tokens);
+                            let mut shdr = [0u8; SMP_HEADER_SIZE];
+                            SmpHeader::data(hdr.sid, tds.len(), *sseq, hdr.seqnum + 16)
+                                .unwrap()
+                                .encode(&mut shdr);
+                            if server_write.write_all(&shdr).await.is_err()
+                                || server_write.write_all(&tds).await.is_err()
+                            {
+                                break;
+                            }
+                            if send_fin {
+                                let mut fin = [0u8; SMP_HEADER_SIZE];
+                                SmpHeader::fin(hdr.sid, *sseq, hdr.seqnum + 16).encode(&mut fin);
+                                if server_write.write_all(&fin).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            let entered_step3 = Arc::new(tokio::sync::Notify::new());
+            let entered_cap = Arc::clone(&entered_step3);
+            {
+                let mut bulk = BulkCopy::new(&mut client, "dbo.t")
+                    .with_destination_metadata_for_test(int_meta());
+                let fut = bulk.write_to_server_zerocopy([HangingRow(entered_cap)]);
+                tokio::pin!(fut);
+                tokio::select! {
+                    _ = &mut fut => panic!("HangingRow must not complete"),
+                    _ = entered_step3.notified() => {}
+                }
+                // Drop `fut` after INSERT BULK DONE was read (smp_response_owed == false)
+                // and before any BulkLoad packet was flushed.
+            }
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                client.wait_for_mars_idle(None, None),
+            )
+            .await
+            .expect("settlement must complete")
+            .unwrap();
+            assert_eq!(
+                attn_count.load(Ordering::SeqCst),
+                1,
+                "dropping BulkCopy after preamble DONE must settle with ATTENTION, not Clean"
+            );
+            assert!(!mars.is_dead() && !client.is_connection_dead());
+
+            // 6b. Malformed INSERT BULK preamble followed immediately by server
+            // FIN (SmpSessionState::FinReceived) STILL retires MARS synchronously
+            // via `mars.mark_unrecoverable()` even though `retire_if_request_may_be_active`
+            // only runs for `SmpSessionState::Established`.
+            send_fin_on_malformed.store(true, Ordering::SeqCst);
+            let err = BulkCopy::new(&mut client, "dbo.t")
+                .with_destination_metadata_for_test(int_meta())
+                .write_to_server_zerocopy([OneIntRow(1)])
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::UsageError(_)), "{err:?}");
+            assert!(
+                mars.is_dead() && client.is_connection_dead(),
+                "malformed INSERT BULK preamble followed by server FIN must still retire MARS"
+            );
             peer.abort();
         }
     }

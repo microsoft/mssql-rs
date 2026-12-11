@@ -244,12 +244,6 @@ impl TdsClient {
             cancel_handle,
         )
         .await?;
-        // SQL Server now waits for the bulk data this preamble announced, so the
-        // session is not settled until a BulkLoad packet follows or an ATTENTION
-        // ends the wait.
-        if let Some(net) = self.transport.as_network_mut() {
-            net.note_awaiting_bulk_load();
-        }
 
         // STEP 3: Create streaming writer and begin
         let default_collation = self.get_collation();
@@ -331,7 +325,12 @@ impl TdsClient {
         }
         // Its returned count is informational only; callers receive the client-side
         // `rows_written` (see the `# Returns` doc and `consume_done_token`).
-        self.consume_done_token().await?;
+        if let Err(error) = self.consume_done_token().await {
+            if !matches!(error, crate::error::Error::SqlServerError { .. }) {
+                self.retire_after_failed_drain(&error);
+            }
+            return Err(error);
+        }
         // MS-TDS 2.2.7.6: that DONE, without DONE_MORE, is the request's final one.
         self.release_mars_primary_session_if_clean();
 
@@ -348,6 +347,7 @@ impl TdsClient {
     /// This helper method implements the standard TDS response consumption pattern,
     /// handling INFO, ERROR, and DONE tokens appropriately.
     pub(super) async fn consume_done_token(&mut self) -> TdsResult<u64> {
+        self.interrupted_read_settled = false;
         let parser_context = ParserContext::None(());
         let mut rows_affected = 0_u64;
         let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
@@ -443,18 +443,70 @@ impl TdsClient {
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<u64> {
         let batch = SqlBatch::new(sql_command, &self.execution_context);
+        // Arm the bulk-load obligation before dispatch so committing the
+        // INSERT BULK EOM packet atomically marks `awaiting_bulk_load = true`
+        // (MS-TDS 2.2.6.1), before any response token is parsed.
+        if let Some(net) = self.transport.as_network_mut() {
+            net.set_pending_bulk_load_preamble(true);
+        }
         let mut packet_writer =
             batch.create_packet_writer(self.transport.as_writer(), timeout_sec, cancel_handle);
         packet_writer.set_operation_deadline(operation_deadline);
         let serialize_result = batch.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
-        self.finish_send(serialize_result, message).await?;
+        if let Some(net) = self.transport.as_network_mut() {
+            net.set_pending_bulk_load_preamble(false);
+        }
+        let send_attempted = message.send_attempted();
+        if let Err(error) = self.finish_send(serialize_result, message).await {
+            if send_attempted
+                && self
+                    .transport
+                    .as_network()
+                    .is_some_and(|net| net.awaiting_bulk_load())
+            {
+                self.retire_after_ambiguous_bulk_preamble(&error);
+            }
+            return Err(error);
+        }
 
         // Consume the response
         if let Some(deadline) = operation_deadline {
             self.remaining_request_timeout =
                 Some(deadline.saturating_duration_since(tokio::time::Instant::now().into_std()));
         }
-        self.consume_done_token().await
+        match self.consume_done_token().await {
+            Ok(rows_affected) => Ok(rows_affected),
+            Err(error @ crate::error::Error::SqlServerError { .. }) => {
+                // Confirmed server rejection through final DONE: SQL Server is
+                // not waiting for bulk data. Fatal SQL errors already retired
+                // the connection in `record_error_token`.
+                if let Some(net) = self.transport.as_network_mut() {
+                    net.clear_awaiting_bulk_load();
+                }
+                Err(error)
+            }
+            Err(error) => {
+                if !self.take_settled_drain_interruption(&error) {
+                    // Ambiguous preamble failure (e.g. unexpected token + DONE
+                    // in a fully buffered EOM packet, unpaired DONE_ERROR, or
+                    // unsettled timeout): SQL Server may still be waiting for
+                    // BulkLoad data, so fail closed on primary, child, and
+                    // non-MARS connections alike.
+                    self.retire_after_ambiguous_bulk_preamble(&error);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn retire_after_ambiguous_bulk_preamble(&mut self, error: &crate::error::Error) {
+        self.transport.mark_known_dead();
+        if let Some(mars) = &self.mars {
+            mars.mark_unrecoverable();
+        }
+        if !Self::drain_failure_lost_the_transport(error) {
+            self.recovery_context.session_recovery_negotiated = false;
+        }
     }
 }

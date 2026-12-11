@@ -1586,8 +1586,13 @@ struct SmpRequestFacts {
     /// The last message was withdrawn with `EOM | IGNORE` and its answer (see
     /// [`answers_withdrawal`]) has not been read.
     withdrawal_owed: bool,
-    /// An INSERT BULK preamble's response ended and no BulkLoad packet followed:
-    /// the server waits for bulk data (MS-TDS 2.2.6.1).
+    /// The next non-ignored EOM packet committed to `SmpDriver` is an
+    /// `INSERT BULK` preamble, so committing it promotes `awaiting_bulk_load`
+    /// atomically (before any response token is read).
+    pending_bulk_load_preamble: bool,
+    /// An `INSERT BULK` preamble's EOM packet committed to the wire and neither
+    /// a `BulkLoad` packet nor a confirmed rejection / `ATTENTION` has ended
+    /// the obligation: the server may be waiting for bulk data (MS-TDS 2.2.6.1).
     awaiting_bulk_load: bool,
     /// Packet type of the message `smp_mid_message` says is partly sent.
     partial_type: u8,
@@ -1850,6 +1855,12 @@ impl NetworkWriter for NetworkTransport {
                             *response_owed = true;
                             request.withdrawal_owed = is_ignored;
                             request.sent_packets = 0;
+                            if request.pending_bulk_load_preamble {
+                                request.pending_bulk_load_preamble = false;
+                                if !is_ignored {
+                                    request.awaiting_bulk_load = true;
+                                }
+                            }
                         } else {
                             request.partial_type = packet_type;
                             request.partial_next_id = packet_id.wrapping_add(1);
@@ -2087,8 +2098,29 @@ impl NetworkTransport {
         self.smp_response_owed
     }
 
+    /// Arms (or disarms) promotion of `awaiting_bulk_load` when the next
+    /// non-ignored EOM packet commits to `SmpDriver`.
+    pub(crate) fn set_pending_bulk_load_preamble(&mut self, pending: bool) {
+        self.smp_request.pending_bulk_load_preamble = pending;
+    }
+
+    /// Clears `awaiting_bulk_load` once the server has confirmed rejection of
+    /// the `INSERT BULK` preamble (a complete `SqlServerError` through final
+    /// `DONE`).
+    pub(crate) fn clear_awaiting_bulk_load(&mut self) {
+        self.smp_request.awaiting_bulk_load = false;
+    }
+
+    /// True when an `INSERT BULK` preamble committed to the wire and the
+    /// bulk-load obligation has not yet been cleared by a `BulkLoad` packet,
+    /// confirmed rejection, or `ATTENTION` acknowledgement.
+    pub(crate) fn awaiting_bulk_load(&self) -> bool {
+        self.smp_request.awaiting_bulk_load
+    }
+
     /// The server waits for the bulk data an INSERT BULK preamble announced; any
     /// other request on the session would fail, so it is cancelled first.
+    #[cfg(test)]
     pub(crate) fn note_awaiting_bulk_load(&mut self) {
         self.smp_request.awaiting_bulk_load = true;
     }
@@ -8454,6 +8486,88 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(transport.smp_settlement(), SmpSettlement::Withdrawal);
+    }
+
+    /// `pending_bulk_load_preamble` promotes `awaiting_bulk_load` atomically
+    /// when a non-ignored EOM packet commits (not on non-EOM or `EOM | IGNORE`),
+    /// so even when a complete EOM response containing unexpected tokens + DONE
+    /// is already buffered (`smp_response_owed() == false`), `smp_settlement()`
+    /// stays `Attention` rather than `Discard`/`Clean`/`Close` until confirmed
+    /// rejection clears it.
+    #[tokio::test]
+    async fn pending_bulk_load_preamble_arms_awaiting_bulk_load_at_eom_commit() {
+        use crate::connection::transport::smp::SmpHeader;
+        use crate::io::packet_reader::TdsPacketReader;
+
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+
+        // 1. Non-EOM followed by EOM | IGNORE consumes the pending arm without
+        // setting awaiting_bulk_load.
+        transport.set_pending_bulk_load_preamble(true);
+        transport
+            .send(&[0x01, 0x00, 0x00, 0x09, 0x00, 0x00, 0x01, 0x00, 0xAA])
+            .await
+            .unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+        assert!(!transport.awaiting_bulk_load());
+        transport
+            .send(&[0x01, 0x03, 0x00, 0x08, 0x00, 0x00, 0x02, 0x00])
+            .await
+            .unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+        assert!(!transport.awaiting_bulk_load());
+        // Acknowledge the withdrawal DONE_ERROR so the session is clean again.
+        let withdraw_ack = tabular_packet(&done_token(0x0002), true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, withdraw_ack.len(), 1, 4).unwrap(),
+            &withdraw_ack,
+        )
+        .await;
+        let mut drain = [0u8; 13];
+        transport.read_bytes(&mut drain).await.unwrap();
+        assert!(transport.is_smp_clean());
+
+        // 2. Non-ignored EOM commits awaiting_bulk_load immediately; even after
+        // reading the first token of a fully buffered EOM reply (so
+        // smp_response_owed() is already false while DONE stays unread),
+        // smp_settlement() must be Attention, never Discard or Clean.
+        transport.set_pending_bulk_load_preamble(true);
+        transport
+            .send(&[0x01, 0x01, 0x00, 0x09, 0x00, 0x00, 0x01, 0x00, 0xAA])
+            .await
+            .unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+        assert!(transport.awaiting_bulk_load());
+
+        let mut malformed_tokens = vec![0xA9, 0x00, 0x00]; // ORDER + DONE in one EOM packet
+        malformed_tokens.extend_from_slice(&done_token(0x0000));
+        let pkt = tabular_packet(&malformed_tokens, true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, pkt.len(), 2, 5).unwrap(),
+            &pkt,
+        )
+        .await;
+        let mut order = [0u8; 3];
+        transport.read_bytes(&mut order).await.unwrap();
+        assert!(
+            !transport.smp_response_owed(),
+            "entire single-packet EOM reply is already framed in the read buffer"
+        );
+        assert!(transport.awaiting_bulk_load());
+        assert_eq!(
+            transport.smp_settlement(),
+            SmpSettlement::Attention,
+            "buffered unread bytes after failed preamble must settle with Attention, not Discard"
+        );
+
+        // 3. Clearing awaiting_bulk_load after draining the rest of a confirmed
+        // rejection restores Clean settlement.
+        let mut rest = [0u8; 13];
+        transport.read_bytes(&mut rest).await.unwrap();
+        transport.clear_awaiting_bulk_load();
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Clean);
     }
 
     /// A session whose request may still run is never closed with a FIN, which

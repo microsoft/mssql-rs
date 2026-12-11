@@ -38,15 +38,21 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Restore acquired state on every exit. A MARS session, token, lock or admission, spawned task, or
   server-side transaction is released through one RAII guard or one release path covering each
   `?`, early `return`, `break`, drop or cancellation at an `.await`, and timeout. For a server-side
-  state change (BEGIN, COMMIT, ROLLBACK, SAVE, SET, INSERT BULK), arm the guard *before* sending,
-  disarm it *only* on a confirmed server outcome (normal completion through final `!done.has_more()`,
-  confirmed SQL error through final `DONE`, or a `DONE_ATTN`-settled interruption with all control
-  tokens replayed) or a proven-unsent pre-dispatch error (`!send_attempted`), drop the guard before
-  releasing admission tokens or transaction barriers, and retire the session or connection whenever
-  it drops still armed (including after a malformed complete-EOM response where `smp_response_owed`
-  is already `false`); test malformed complete-EOM responses across every operation and path
-  (shared and leased) alongside proven-unsent, SQL-error (including `DONE_MORE` + final `DONE`),
-  and `DONE_ATTN`-settled controls. For an async
+  state change or multi-phase server expectation (BEGIN, COMMIT, ROLLBACK, SAVE, SET, INSERT BULK),
+  arm the guard or obligation *before* or atomically at wire EOM commit (never only after parsing
+  the response, and clearing any pre-send arm on non-EOM withdrawal or session cache check-in),
+  clear or disarm it *only* on a confirmed server outcome (normal completion through final
+  `!done.has_more()`, confirmed SQL error through final `DONE`, or a `DONE_ATTN`-settled
+  interruption with all control tokens replayed) or a proven-unsent pre-dispatch error
+  (`!send_attempted`), reset any stale settled-interruption flag at the entry of each response
+  drainer, drop the guard before releasing admission tokens or transaction barriers, and retire
+  the session or connection (including non-MARS `Direct` transport death and disabling session
+  recovery) whenever the outcome is ambiguous or the guard drops still armed (including after a
+  malformed complete-EOM response where `smp_response_owed` is already `false`, and after an
+  ambiguous post-data `DONE` drain); test malformed complete-EOM responses across every operation
+  and client path (primary, request, leased, and non-MARS `Direct`) alongside proven-unsent,
+  SQL-error (including `DONE_MORE` + final `DONE` and asserting the obligation is cleared), and
+  `DONE_ATTN`-settled controls. For an async
   graceful close or transport shutdown, take ownership of the stream or arm an abort-on-drop guard
   before the first `.await` (and disarm it only once shutdown finishes cleanly) so an outer timeout
   or cancellation that drops the future and its inner timer while the caller retains the client
