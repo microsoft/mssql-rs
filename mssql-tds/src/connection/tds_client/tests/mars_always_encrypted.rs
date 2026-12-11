@@ -143,8 +143,17 @@ async fn admit(primary: &mut TdsClient, mars: &Arc<MarsConnection>) {
     state.primary_token = Some(admitted.token);
 }
 
-fn cached(mars: &MarsConnection, database: &str) -> CachedDescribe {
-    mars.cached_describe(None, database, &QueryMetadataCache::key(database, SQL))
+async fn cached(mars: &Arc<MarsConnection>, database: &str) -> CachedDescribe {
+    let probe = mars.admit_request(None, true, None, None).await.unwrap();
+    assert!(
+        probe.token.interval().admitted_alone(),
+        "cache check must run alone or cached_describe bypasses"
+    );
+    mars.cached_describe(
+        Some(probe.token.interval()),
+        database,
+        &QueryMetadataCache::key(database, SQL),
+    )
 }
 
 /// One client's describe serves the others, and every client counts the
@@ -152,14 +161,18 @@ fn cached(mars: &MarsConnection, database: &str) -> CachedDescribe {
 #[tokio::test]
 async fn a_describe_made_by_one_mars_client_serves_the_others() {
     let (mut primary, mars, _peer) = always_encrypted_mars(empty_describe_response());
-    let mut session = mars.build_session_client(None).unwrap();
     admit(&mut primary, &mars).await;
 
     let described = primary
         .describe_parameters_cached(SQL, PARAMS, false, None, None)
         .await
         .unwrap();
-    // A miss would wait for a server this session has not got.
+    primary.close_query().await.unwrap();
+
+    // Admitted alone after the primary finishes, the session hits the cache;
+    // a miss would wait for a server this session has not got.
+    let admitted = mars.admit_request(None, true, None, None).await.unwrap();
+    let mut session = mars.build_admitted_client(&admitted).unwrap();
     let served = tokio::time::timeout(
         Duration::from_secs(5),
         session.describe_parameters_cached(SQL, PARAMS, false, None, None),
@@ -235,7 +248,7 @@ async fn a_describe_made_beside_another_request_is_not_shared() {
             None
         };
         admit(&mut primary, &mars).await;
-        let _beside = match running {
+        let beside = match running {
             Some(running) => running,
             None => mars.admit_request(None, true, None, None).await.unwrap(),
         };
@@ -246,8 +259,10 @@ async fn a_describe_made_beside_another_request_is_not_shared() {
             .unwrap();
 
         let database = primary.negotiated_settings.database.clone();
+        primary.close_query().await.unwrap();
+        drop(beside);
         assert!(
-            matches!(cached(&mars, &database), CachedDescribe::Miss(_)),
+            matches!(cached(&mars, &database).await, CachedDescribe::Miss(_)),
             "other request running first: {other_running_first}"
         );
     }
@@ -279,9 +294,10 @@ async fn a_mars_client_in_another_database_keeps_its_describe_to_itself() {
 
     assert_eq!(primary.describe_round_trips(), 1);
     assert!(!Arc::ptr_eq(&described, &earlier));
+    primary.close_query().await.unwrap();
     mars.shared_env.lock().unwrap().database = "elsewhere".to_string();
     assert!(matches!(
-        cached(&mars, "elsewhere"),
+        cached(&mars, "elsewhere").await,
         CachedDescribe::Hit(kept) if Arc::ptr_eq(&kept, &earlier)
     ));
 }

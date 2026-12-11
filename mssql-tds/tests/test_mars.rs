@@ -9700,20 +9700,20 @@ async fn mock_mars_internal_bulk_transaction_requires_exclusive_use() {
 }
 
 /// Looks up the destination while another session begins a transaction.
-struct BeginsTransactionDuringLookup;
+struct BeginsTransactionDuringLookup(TdsRequest);
 
 #[async_trait::async_trait]
 impl mssql_tds::test_client_support::MetadataRetriever for BeginsTransactionDuringLookup {
     async fn retrieve_metadata(
         &mut self,
-        client: &mut mssql_tds::connection::tds_client::TdsClient,
+        _client: &mut mssql_tds::connection::tds_client::TdsClient,
         _table_name: &str,
         _timeout_sec: u32,
     ) -> mssql_tds::core::TdsResult<
         Vec<mssql_tds::datatypes::bulk_copy_metadata::BulkCopyColumnMetadata>,
     > {
-        client
-            .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+        self.0
+            .begin_transaction_with_options(TransactionIsolationLevel::ReadCommitted, None, ())
             .await?;
         Ok(bulk_int_destination())
     }
@@ -9729,13 +9729,14 @@ async fn mock_mars_internal_bulk_transaction_rejects_a_transaction_begun_during_
     let mut client = connect_client(mars_context(addr), addr)
         .await
         .expect("MARS connect");
+    let other = client.create_request().unwrap();
     let mut bulk = client.create_request().unwrap();
     let session = bulk.acquire_session_mut(true, None, None).await.unwrap();
 
     let error = mssql_tds::connection::bulk_copy::BulkCopy::with_retriever(
         session,
         "dbo.t",
-        Box::new(BeginsTransactionDuringLookup),
+        Box::new(BeginsTransactionDuringLookup(other)),
     )
     .use_internal_transaction(true)
     .write_to_server_zerocopy([BulkIntRow {
