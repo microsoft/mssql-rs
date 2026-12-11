@@ -530,9 +530,17 @@ announce a change (MS-TDS 2.2.7.9).
 - Once another request overlapped a change, distrust the cache: send the next
   same-value request to the server, or ask the server before answering from the
   cache.
+- Invalidate the cached value and advance a monotonic generation counter under
+  the DBC lock *before* sending a session SET, re-read the cache after any
+  preceding round trip (such as an implicit `BEGIN`), and sample
+  `TdsClient::has_run_alone()` together with the generation check *under the
+  same DBC lock* that publishes the new value — never off-lock before acquiring
+  it — so no concurrent statement running between wire completion and
+  publication can skip its own SET or have its invalidation clobbered.
 - Test both sides: an overlap row, with a sibling statement running across the
-  change, asserting that the next statement re-sends; and a no-overlap row
-  pinning the saved round trip.
+  change (including between wire completion and cache publication), asserting
+  that the next statement re-sends; and a no-overlap row pinning the saved
+  round trip.
 
 ## 8. FFI boundary conventions
 

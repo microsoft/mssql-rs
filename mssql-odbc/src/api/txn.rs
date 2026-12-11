@@ -707,38 +707,74 @@ pub(super) fn apply_statement_options(
     started: std::time::Instant,
     cancel: &CancelHandle,
 ) -> Result<(), mssql_tds::error::Error> {
-    let (autocommit, already_recorded, generation, applied) = match dbc.inner.lock() {
-        Ok(state) => (
-            state.autocommit,
-            state.local_tran_started,
-            state.session_generation,
-            state.applied_max_length,
-        ),
-        Err(_) => {
-            error!("{op}: dbc mutex poisoned reading autocommit");
-            return Err(mssql_tds::error::Error::ImplementationError(
-                "connection state is poisoned".to_string(),
-            ));
-        }
-    };
+    enum TextsizePlan {
+        CheckAfterBegin,
+        Send {
+            remaining: u32,
+            textsize_generation: u64,
+        },
+    }
+
     let requested = stmt.max_length.load(std::sync::atomic::Ordering::Relaxed);
     // Charge each request from the start of the statement, including any deferred unprepare.
     let remaining = || {
         super::exec_common::deduct_query_timeout(budget, started.elapsed())
             .map_err(|()| super::exec_common::query_timeout_expired_error())
     };
-    if !(autocommit || already_recorded && client.has_active_transaction()) {
-        begin_manual_transaction(dbc, client, op, remaining()?, cancel, generation)?;
-    }
-    if applied == Some(requested) {
-        return Ok(());
-    }
+    let (generation, textsize_plan) = {
+        let Ok(mut state) = dbc.inner.lock() else {
+            error!("{op}: dbc mutex poisoned reading autocommit");
+            return Err(mssql_tds::error::Error::ImplementationError(
+                "connection state is poisoned".to_string(),
+            ));
+        };
+        let needs_begin =
+            !(state.autocommit || state.local_tran_started && client.has_active_transaction());
+        let plan = if needs_begin {
+            TextsizePlan::CheckAfterBegin
+        } else if state.applied_max_length == Some(requested) {
+            return Ok(());
+        } else {
+            let rem = remaining()?;
+            // Invalidate before sending so a concurrent MARS statement cannot
+            // take the same-value shortcut while this SET is in flight or has
+            // just copied the new TEXTSIZE back to the connection environment.
+            state.applied_max_length = None;
+            state.textsize_generation = state.textsize_generation.wrapping_add(1);
+            TextsizePlan::Send {
+                remaining: rem,
+                textsize_generation: state.textsize_generation,
+            }
+        };
+        (state.session_generation, plan)
+    };
+    let (remaining, textsize_generation) = match textsize_plan {
+        TextsizePlan::CheckAfterBegin => {
+            let Some(prepared) = begin_manual_transaction(
+                dbc,
+                client,
+                op,
+                remaining()?,
+                cancel,
+                generation,
+                requested,
+                remaining,
+            )?
+            else {
+                return Ok(());
+            };
+            prepared
+        }
+        TextsizePlan::Send {
+            remaining,
+            textsize_generation,
+        } => (remaining, textsize_generation),
+    };
 
     // CheckOptions sends one language batch for all changed SET options, after
     // any separate transaction-manager BEGIN. TEXTSIZE is currently our only
     // wire SET here (MAX_ROWS is enforced at fetch). Append future SET options
     // to this batch rather than issuing more requests.
-    let remaining = remaining()?;
     let sql = if requested == 0 {
         String::from("SET TEXTSIZE -1")
     } else {
@@ -753,12 +789,8 @@ pub(super) fn apply_statement_options(
             .await?;
         client.close_query().await
     });
-    // Under MARS a request that overlapped this SET copies its older TEXTSIZE
-    // back when it ends, with no ENVCHANGE (spec-ambiguities.md, MS-TDS 2.2.7.9
-    // under MARS). The value is cached only if the SET ran alone; otherwise the
-    // next statement sends it again, where msodbcsql trusts its cache
-    // (parity-deviations.md, 50).
-    let final_on_server = client.has_run_alone();
+    #[cfg(test)]
+    test_hooks::before_textsize_publish();
     let mut state = dbc.inner.lock().map_err(|_| {
         mssql_tds::error::Error::ImplementationError("connection state is poisoned".to_owned())
     })?;
@@ -769,11 +801,20 @@ pub(super) fn apply_statement_options(
             "the session ended while setting TEXTSIZE".to_owned(),
         ));
     }
+    // Under MARS a request that overlapped this SET copies its older TEXTSIZE
+    // back when it ends, with no ENVCHANGE (spec-ambiguities.md, MS-TDS 2.2.7.9
+    // under MARS). Sample `has_run_alone()` under this same DBC lock and
+    // require `textsize_generation` unchanged so no statement that ran before
+    // publication can have its invalidation clobbered (parity-deviations.md, 50).
     // A cancelled SET may already have been applied on the server.
-    state.applied_max_length = (result.is_ok() && final_on_server).then_some(requested);
+    state.applied_max_length = (result.is_ok()
+        && state.textsize_generation == textsize_generation
+        && client.has_run_alone())
+    .then_some(requested);
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn begin_manual_transaction(
     dbc: &DbcHandle,
     client: &mut TdsClient,
@@ -781,7 +822,9 @@ fn begin_manual_transaction(
     timeout_secs: u32,
     cancel: &CancelHandle,
     generation: u64,
-) -> Result<(), mssql_tds::error::Error> {
+    requested: usize,
+    remaining: impl FnOnce() -> Result<u32, mssql_tds::error::Error>,
+) -> Result<Option<(u32, u64)>, mssql_tds::error::Error> {
     let result = if client.has_active_transaction() {
         Ok(())
     } else {
@@ -803,6 +846,8 @@ fn begin_manual_transaction(
 
     // ATTENTION may arrive after BEGIN succeeded. Preserve the transaction
     // state observed during settlement even when the owning statement is cancelled.
+    #[cfg(test)]
+    test_hooks::after_begin_manual_transaction();
     let Ok(mut state) = dbc.inner.lock() else {
         error!("{op}: dbc mutex poisoned recording transaction state");
         return Err(mssql_tds::error::Error::ImplementationError(
@@ -817,7 +862,14 @@ fn begin_manual_transaction(
         ));
     }
     state.local_tran_started = client.has_active_transaction();
-    result
+    result?;
+    if state.applied_max_length == Some(requested) {
+        return Ok(None);
+    }
+    let rem = remaining()?;
+    state.applied_max_length = None;
+    state.textsize_generation = state.textsize_generation.wrapping_add(1);
+    Ok(Some((rem, state.textsize_generation)))
 }
 
 /// Applies `SQL_ATTR_AUTOCOMMIT`.
@@ -1059,6 +1111,7 @@ pub(super) fn reset_connection(dbc: &DbcHandle, value: u64) -> SqlReturn {
         // processes the carrying request, so the driver's view catches up here.
         state.local_tran_started = false;
         state.applied_max_length = Some(0);
+        state.textsize_generation = state.textsize_generation.wrapping_add(1);
         // The reset restores the login's defaults — security context included, so
         // an `EXECUTE AS` this borrower ran is undone — but the cached principal
         // would survive it. The catalog key cannot catch that: the reset returns
@@ -1204,6 +1257,8 @@ pub(super) mod test_hooks {
         static AFTER_CONNECTION_RELEASE: Hook = const { RefCell::new(None) };
         static AFTER_UNSENT_ARRAY_RELEASE: Hook = const { RefCell::new(None) };
         static AFTER_ISOLATION_BATCH: Hook = const { RefCell::new(None) };
+        static BEFORE_TEXTSIZE_PUBLISH: Hook = const { RefCell::new(None) };
+        static AFTER_BEGIN_MANUAL_TRANSACTION: Hook = const { RefCell::new(None) };
     }
 
     fn set(slot: &'static LocalKey<Hook>, hook: impl FnOnce() + 'static) {
@@ -1271,8 +1326,29 @@ pub(super) mod test_hooks {
         set(&AFTER_ISOLATION_BATCH, hook);
     }
 
+    /// Runs `hook` once, right after `apply_statement_options`'s `SET TEXTSIZE`
+    /// batch finishes on the wire and before it acquires the DBC lock to
+    /// publish `applied_max_length`, on this thread.
+    pub(super) fn set_before_textsize_publish(hook: impl FnOnce() + 'static) {
+        set(&BEFORE_TEXTSIZE_PUBLISH, hook);
+    }
+
+    /// Runs `hook` once, after `begin_manual_transaction`'s `BEGIN` finishes
+    /// and before it acquires the DBC lock, on this thread.
+    pub(super) fn set_after_begin_manual_transaction(hook: impl FnOnce() + 'static) {
+        set(&AFTER_BEGIN_MANUAL_TRANSACTION, hook);
+    }
+
     pub(super) fn after_isolation_batch() {
         run(&AFTER_ISOLATION_BATCH);
+    }
+
+    pub(super) fn before_textsize_publish() {
+        run(&BEFORE_TEXTSIZE_PUBLISH);
+    }
+
+    pub(super) fn after_begin_manual_transaction() {
+        run(&AFTER_BEGIN_MANUAL_TRANSACTION);
     }
 
     pub(in crate::api) fn after_unsent_array_release() {
@@ -2962,6 +3038,261 @@ mod tests {
             server.mars_sql_batch_count() - sent,
             2,
             "the SET another request overlapped while it ran is sent again"
+        );
+    }
+
+    /// Regression for TOCTOU between `SET TEXTSIZE` finishing on the wire and
+    /// publishing `applied_max_length` under the DBC lock:
+    /// 1. A sibling running `SET TEXTSIZE 8000` between `SET TEXTSIZE -1` and
+    ///    its cache publication must not have its invalidation clobbered by a
+    ///    stale `Some(0)` so later unlimited queries skip their `SET`.
+    /// 2. While `SET TEXTSIZE 8000` is in flight (before publication), the old
+    ///    `Some(0)` must already be invalidated so a concurrent unlimited query
+    ///    cannot skip `SET TEXTSIZE -1`.
+    /// 3. A sibling MARS request that does not touch `textsize_generation`
+    ///    (here an autocommit `SQL_ATTR_TXN_ISOLATION` SET) arriving before
+    ///    publication must still be observed by sampling `has_run_alone()`
+    ///    under the publication DBC lock.
+    #[test]
+    fn a_mars_textsize_overlapped_before_cache_publication_is_sent_again() {
+        use crate::api::odbc_types::SQL_ATTR_MAX_LENGTH;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let set_max_len = |stmt: SqlHandle, len: usize| {
+            assert_eq!(
+                unsafe { crate::api::SQLSetStmtAttrW(stmt, SQL_ATTR_MAX_LENGTH, len as _, 0) },
+                SQL_SUCCESS
+            );
+        };
+
+        // Sub-case 1: Statement 1 (unlimited 0) finishes `SET TEXTSIZE -1`
+        // alone, then Statement 2 (`max_length = 8000`) runs before Statement 1
+        // acquires the DBC lock to publish `applied_max_length`.
+        let server = MockServer::start();
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let stmt_16000 = h.alloc_extra_stmt();
+        let stmt_8000 = h.alloc_extra_stmt();
+        set_max_len(stmt_16000, 16000);
+        set_max_len(stmt_8000, 8000);
+        exec_and_close(stmt_16000, "SELECT 1");
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert_eq!(dbc.inner.lock().unwrap().applied_max_length, Some(16000));
+
+        let stmt_8000_raw = stmt_8000 as usize;
+        test_hooks::set_before_textsize_publish(move || {
+            exec_and_close(stmt_8000_raw as SqlHandle, "SELECT 1");
+        });
+        exec_and_close(h.stmt, "SELECT 1");
+        assert_eq!(
+            dbc.inner.lock().unwrap().applied_max_length,
+            None,
+            "stale Some(0) must not clobber sibling's TEXTSIZE 8000 invalidation"
+        );
+        let sent = server.mars_sql_batch_count();
+        exec_and_close(h.stmt, "SELECT 1");
+        assert_eq!(
+            server.mars_sql_batch_count() - sent,
+            2,
+            "later unlimited query must re-send SET TEXTSIZE -1"
+        );
+
+        // Sub-case 2: In-flight `SET TEXTSIZE 8000` must invalidate the prior
+        // `Some(0)` before sending so a concurrent unlimited statement does not
+        // skip `SET TEXTSIZE -1` after `SET TEXTSIZE 8000` finished on the wire.
+        let server = MockServer::start();
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert_eq!(dbc.inner.lock().unwrap().applied_max_length, Some(0));
+        let stmt_8000 = h.alloc_extra_stmt();
+        set_max_len(stmt_8000, 8000);
+        let stmt_0_raw = h.stmt as usize;
+        let stmt_0_batches = Rc::new(Cell::new(0usize));
+        let record_batches = Rc::clone(&stmt_0_batches);
+        // Capture server batch count inside the hook around stmt_0's execution.
+        let server_ptr = &server as *const MockServer as usize;
+        test_hooks::set_before_textsize_publish(move || {
+            let server = unsafe { &*(server_ptr as *const MockServer) };
+            let before = server.mars_sql_batch_count();
+            exec_and_close(stmt_0_raw as SqlHandle, "SELECT 1");
+            record_batches.set(server.mars_sql_batch_count() - before);
+        });
+        exec_and_close(stmt_8000, "SELECT 1");
+        assert_eq!(
+            stmt_0_batches.get(),
+            2,
+            "concurrent unlimited statement must send SET TEXTSIZE -1 while TEXTSIZE 8000 is in flight"
+        );
+        assert_eq!(dbc.inner.lock().unwrap().applied_max_length, None);
+
+        // Sub-case 3: A sibling MARS request that does not touch
+        // `textsize_generation` (autocommit isolation SET) arrives between
+        // `SET TEXTSIZE -1` and publication; sampling `has_run_alone()` under
+        // the publication DBC lock catches the overlap.
+        let server = MockServer::start();
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let stmt_16000 = h.alloc_extra_stmt();
+        set_max_len(stmt_16000, 16000);
+        exec_and_close(stmt_16000, "SELECT 1");
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert_eq!(dbc.inner.lock().unwrap().applied_max_length, Some(16000));
+        let dbc_raw = h.dbc as usize;
+        test_hooks::set_before_textsize_publish(move || {
+            assert_eq!(
+                unsafe {
+                    crate::api::SQLSetConnectAttrW(
+                        dbc_raw as SqlHandle,
+                        SQL_ATTR_TXN_ISOLATION,
+                        usize::try_from(SQL_TXN_SERIALIZABLE).unwrap() as SqlPointer,
+                        0,
+                    )
+                },
+                SQL_SUCCESS
+            );
+        });
+        exec_and_close(h.stmt, "SELECT 1");
+        assert_eq!(
+            dbc.inner.lock().unwrap().applied_max_length,
+            None,
+            "overlap admitted before DBC lock must be observed under the publication lock"
+        );
+        let sent = server.mars_sql_batch_count();
+        exec_and_close(h.stmt, "SELECT 1");
+        assert_eq!(server.mars_sql_batch_count() - sent, 2);
+    }
+
+    /// Under MARS in manual-commit mode, if a sibling statement changes
+    /// `TEXTSIZE` while `begin_manual_transaction` is in flight, this statement
+    /// must re-read `applied_max_length` after `BEGIN` rather than skipping
+    /// `SET TEXTSIZE` on its stale pre-`BEGIN` snapshot.
+    #[test]
+    fn a_mars_textsize_changed_during_manual_begin_is_not_skipped() {
+        use crate::api::odbc_types::{SQL_ATTR_MAX_LENGTH, SQL_AUTOCOMMIT_OFF};
+        use mssql_tds::message::transaction_management::TransactionManagementType;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let server = MockServer::start();
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mars = dbc.inner.lock().unwrap().wire.mars_handle().expect("MARS");
+        dbc.runtime
+            .block_on(mars.execute_shared_transaction_request(
+                TransactionManagementType::Commit {
+                    name: None,
+                    create_txn_params: None,
+                },
+                ExecuteOptions::default(),
+            ))
+            .unwrap();
+        assert_eq!(dbc.inner.lock().unwrap().applied_max_length, Some(0));
+
+        let stmt_8000 = h.alloc_extra_stmt();
+        assert_eq!(
+            unsafe {
+                crate::api::SQLSetStmtAttrW(stmt_8000, SQL_ATTR_MAX_LENGTH, 8000usize as _, 0)
+            },
+            SQL_SUCCESS
+        );
+        let stmt_8000_raw = stmt_8000 as usize;
+        let sibling_batches = Rc::new(Cell::new(0usize));
+        let record_sibling = Rc::clone(&sibling_batches);
+        let server_ptr = &server as *const MockServer as usize;
+        test_hooks::set_after_begin_manual_transaction(move || {
+            let server = unsafe { &*(server_ptr as *const MockServer) };
+            let before = server.mars_sql_batch_count();
+            exec_and_close(stmt_8000_raw as SqlHandle, "SELECT 1");
+            record_sibling.set(server.mars_sql_batch_count() - before);
+        });
+        let total_before = server.mars_sql_batch_count();
+        exec_and_close(h.stmt, "SELECT 1");
+        let total_batches = server.mars_sql_batch_count() - total_before;
+        assert_eq!(
+            sibling_batches.get(),
+            2,
+            "sibling sent SET TEXTSIZE 8000 + SELECT 1"
+        );
+        assert_eq!(
+            total_batches - sibling_batches.get(),
+            2,
+            "statement must re-check applied_max_length after BEGIN and send SET TEXTSIZE -1"
+        );
+    }
+
+    /// Independently of MARS `has_run_alone()`, `textsize_generation` prevents
+    /// an earlier `apply_statement_options` from clobbering a later one that
+    /// ran between its wire batch and its DBC lock publication.
+    #[test]
+    fn textsize_generation_rejects_stale_publication_even_without_mars() {
+        use mssql_tds::test_client_support::{done_no_more, tds_client_from_tokens};
+        use std::sync::atomic::Ordering;
+
+        let mut h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let stmt_1 = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let stmt_2_raw = h.alloc_extra_stmt();
+        dbc.inner.lock().unwrap().applied_max_length = Some(4096);
+        stmt_1.max_length.store(0, Ordering::Relaxed);
+
+        let dbc_raw = h.dbc as usize;
+        let stmt_2_addr = stmt_2_raw as usize;
+        test_hooks::set_before_textsize_publish(move || {
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(dbc_raw as SqlHandle) };
+            let stmt_2 = unsafe { handle_from_raw::<StmtHandle>(stmt_2_addr as SqlHandle) };
+            stmt_2.max_length.store(8000, Ordering::Relaxed);
+            let mut client_2 = tds_client_from_tokens(vec![done_no_more()]);
+            apply_statement_options(
+                dbc,
+                stmt_2,
+                &mut client_2,
+                "test-2",
+                0,
+                Instant::now(),
+                &CancelHandle::new(),
+            )
+            .unwrap();
+        });
+
+        let mut client_1 = tds_client_from_tokens(vec![done_no_more()]);
+        apply_statement_options(
+            dbc,
+            stmt_1,
+            &mut client_1,
+            "test-1",
+            0,
+            Instant::now(),
+            &CancelHandle::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            dbc.inner.lock().unwrap().applied_max_length,
+            None,
+            "earlier apply_statement_options must not publish stale Some(0) over a newer textsize_generation"
         );
     }
 

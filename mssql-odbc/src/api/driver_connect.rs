@@ -582,6 +582,7 @@ fn do_connect(
     state.server_version = client.server_version();
     state.wire.install(client);
     state.applied_max_length = Some(0);
+    state.textsize_generation = state.textsize_generation.wrapping_add(1);
     state.connection_state = ConnectionState::Connected;
     debug!("SQLDriverConnectW: connected successfully");
 
