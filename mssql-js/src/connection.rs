@@ -765,4 +765,33 @@ mod tests {
         assert!(!registry.register(&after));
         assert!(registry.close().is_empty());
     }
+
+    /// Creating and dropping MARS requests without closing the connection must
+    /// not grow the registry without bound: expired weak entries are pruned on
+    /// register while live requests stay registered.
+    #[test]
+    fn expired_requests_are_pruned_on_register() {
+        let registry = MarsRequestRegistry::new();
+        for _ in 0..16 {
+            let transient: MarsRequestSlot = Arc::new(Mutex::new(None));
+            assert!(registry.register(&transient));
+        }
+
+        let live_a: MarsRequestSlot = Arc::new(Mutex::new(None));
+        assert!(registry.register(&live_a));
+        assert_eq!(registry.0.lock().unwrap().as_ref().unwrap().len(), 1);
+
+        for _ in 0..4 {
+            let transient: MarsRequestSlot = Arc::new(Mutex::new(None));
+            assert!(registry.register(&transient));
+        }
+        let live_b: MarsRequestSlot = Arc::new(Mutex::new(None));
+        assert!(registry.register(&live_b));
+        assert_eq!(registry.0.lock().unwrap().as_ref().unwrap().len(), 2);
+
+        let revoked = registry.close();
+        assert_eq!(revoked.len(), 2);
+        assert!(Arc::ptr_eq(&revoked[0], &live_a));
+        assert!(Arc::ptr_eq(&revoked[1], &live_b));
+    }
 }

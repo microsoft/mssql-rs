@@ -32,6 +32,9 @@ Crate-specific rules for `mssql-py-core/` (published as `mssql-python-rs`, consu
   execution.
 - Preserve cancellation settlement (`_cancel_and_settle()`), session-ownership handoff, and
   explicit close teardown contracts documented in [mssql-py-core/README.md](../../mssql-py-core/README.md).
+- Prune expired entries (`strong_count() > 0`) before pushing into any connection-scoped `Weak`
+  registry, and clear it on close, so long-lived connections that create and drop cursors without
+  `commit()` or `rollback()` stay bounded in memory.
 - Keep TDS protocol logic in `mssql-tds`; do not duplicate wire framing or type decoding here.
 - An `await` added deep in a pool or connection future can fail to compile with `E0275` (overflow
   evaluating whether a future is `Send`). Box that step as a type-erased

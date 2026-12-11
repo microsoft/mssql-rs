@@ -113,6 +113,10 @@ impl PyCoreConnection {
                     }
                 });
             }
+            self.mars_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             self.is_closed = true;
         }
         Ok(())
@@ -137,10 +141,9 @@ impl PyCoreConnection {
                     })?;
                 let cursor = crate::cursor::PyCoreCursor::new_mars(client.clone(), req, handle);
                 if let Some(request) = cursor.mars_request() {
-                    self.mars_requests
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(Arc::downgrade(request));
+                    let mut requests = self.mars_requests.lock().unwrap_or_else(|e| e.into_inner());
+                    requests.retain(|existing| existing.strong_count() > 0);
+                    requests.push(Arc::downgrade(request));
                 }
                 return Ok(cursor);
             }
@@ -930,5 +933,78 @@ mod tests {
             );
             drop(shutdown);
         }
+    }
+
+    /// Creating and dropping MARS cursors without `commit()` or `rollback()`
+    /// must not grow `PyCoreConnection::mars_requests` without bound: expired
+    /// weak entries are pruned before each insert while live cursors remain
+    /// tracked, and `close()` clears the registry.
+    #[test]
+    fn mars_cursor_creation_prunes_dropped_requests_without_commit_or_rollback() {
+        use std::time::{Duration, Instant};
+
+        let crate::cursor::SyncMarsMock {
+            runtime,
+            client,
+            store: _,
+            shutdown,
+        } = crate::cursor::SyncMarsMock::start(|_| {});
+        let mut connection = PyCoreConnection {
+            runtime: Some(runtime),
+            tds_client: Some(Arc::clone(&client)),
+            mars_enabled: true,
+            is_closed: false,
+            mars_requests: StdMutex::default(),
+        };
+
+        let wait_expired = |weak: &Weak<Mutex<TdsRequest>>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while weak.strong_count() > 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "dropped cursor request never released its Arc"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        Python::attach(|py| {
+            for _ in 0..16 {
+                let cursor = connection.cursor(py).unwrap();
+                let weak = Arc::downgrade(cursor.mars_request().unwrap());
+                drop(cursor);
+                wait_expired(&weak);
+            }
+
+            let live_a = connection.cursor(py).unwrap();
+            assert_eq!(
+                connection.mars_requests.lock().unwrap().len(),
+                1,
+                "expired weak entries must be pruned on cursor creation"
+            );
+
+            for _ in 0..4 {
+                let transient = connection.cursor(py).unwrap();
+                let weak = Arc::downgrade(transient.mars_request().unwrap());
+                drop(transient);
+                wait_expired(&weak);
+            }
+
+            let live_b = connection.cursor(py).unwrap();
+            assert_eq!(connection.mars_requests.lock().unwrap().len(), 2);
+            assert_eq!(connection.live_mars_requests().len(), 2);
+
+            let weak_a = Arc::downgrade(live_a.mars_request().unwrap());
+            let weak_b = Arc::downgrade(live_b.mars_request().unwrap());
+            drop(live_a);
+            drop(live_b);
+            wait_expired(&weak_a);
+            wait_expired(&weak_b);
+        });
+
+        assert_eq!(connection.mars_requests.lock().unwrap().len(), 2);
+        connection.close().unwrap();
+        assert!(connection.mars_requests.lock().unwrap().is_empty());
+        drop(shutdown);
     }
 }
