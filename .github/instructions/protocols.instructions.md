@@ -25,3 +25,10 @@ applyTo: "docs/protocols/**"
   `MC-SMP` section numbers before citing them in code comments or tests (see
   [`spec-cited-comments`](../skills/spec-cited-comments/SKILL.md)); otherwise consult the official
   links in `docs/protocols/README.md`.
+- **Recreating or refreshing from the web:** if `docs/protocols/.local/` is missing when offline
+  lookup is needed, or when the user asks to update the local spec copies, follow
+  [`docs/protocols/README.md#recreating-or-updating-the-local-spec-cache`](../../docs/protocols/README.md#recreating-or-updating-the-local-spec-cache)
+  to fetch the latest Published Version DOCX from the official `[MS-TDS]` and `[MC-SMP]` Microsoft
+  Learn pages, convert them with recomputed `Heading1`–`Heading6` section numbers, regenerate
+  `section-index.md`, delete temporary `.docx` downloads, spot-check known sections (`MS-TDS
+  2.2.1.7`, `MS-TDS 2.2.3.1.3`, `MC-SMP 2.2.1`), and verify `git status` remains clean.
