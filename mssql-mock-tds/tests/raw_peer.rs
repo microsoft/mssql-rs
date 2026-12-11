@@ -254,6 +254,11 @@ async fn raw_peer_interleaves_distinct_results_and_recycles_a_sid() {
     result.unwrap();
     assert_eq!(details.opened_sids, [0, 1, 0]);
     assert_eq!(details.smp_fin_count, 2);
+    assert!(
+        details.protocol_violations.is_empty(),
+        "{:?}",
+        details.protocol_violations
+    );
 }
 
 #[tokio::test]
@@ -1156,20 +1161,26 @@ async fn raw_prelogin_activates_mars_only_when_requested() {
                 [0x53, 8, 0, 0, 0x3f, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0]
             );
             assert_eq!(payload, RESULT_A);
-            // The store publishes the session while the connection is open.
+            // The store publishes the session while the connection is open, and
+            // the well-formed exchange so far broke no rule.
             let id = *store.lock().await.all().keys().next().expect("logged in");
             tokio::time::timeout(WAIT, async {
-                while store
-                    .lock()
-                    .await
-                    .smp_details(id)
-                    .is_none_or(|details| details.opened_sids != [0])
-                {
+                while store.lock().await.smp_details(id).is_none_or(|details| {
+                    details.opened_sids != [0] || details.tds_packets.len() != 1
+                }) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
-            .expect("SID 0 published before the connection closed");
+            .expect("SID 0 and its batch published before the connection closed");
+            let violations = store
+                .lock()
+                .await
+                .smp_details(id)
+                .unwrap()
+                .protocol_violations
+                .clone();
+            assert!(violations.is_empty(), "{violations:?}");
             client
                 .write_all(&frame(8, 0, 2, 4, &MALFORMED_BATCH))
                 .await
@@ -1232,6 +1243,26 @@ async fn raw_prelogin_activates_mars_only_when_requested() {
         let details = store.smp_details(id).unwrap();
         assert_eq!(details.mars_negotiated, mars);
         assert_eq!(details.smp_syn_count, u64::from(mars));
+        // Only the malformed batch and frame this test sends break a rule. The
+        // plain path records none yet (#989).
+        let expected: &[&str] = if mars {
+            &[
+                "SqlBatch message on SID 0 has no Transaction Descriptor header",
+                "SqlBatch message on SID 0 has a SQLText of 3 bytes",
+                "SMP DATA SEQNUM error on SID 0",
+            ]
+        } else {
+            &[]
+        };
+        assert_eq!(
+            details.protocol_violations.len(),
+            expected.len(),
+            "{:?}",
+            details.protocol_violations
+        );
+        for (violation, start) in details.protocol_violations.iter().zip(expected) {
+            assert!(violation.starts_with(start), "{violation}");
+        }
         assert!(store.login_details(id).is_some());
         store.clear();
         assert!(store.all().is_empty());

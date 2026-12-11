@@ -281,7 +281,9 @@ gets no `FIN`, and one also given `close_connection_after` closes the
 connection instead, with no `FIN` first. A request sent before
 the response to the previous one ended waits for that response, as MS-TDS
 3.3.5.9 asks of a server; under MARS it is also recorded in
-`SmpConnectionDetails::protocol_violations`. Under MARS from TDS 7.3 on, a
+`SmpConnectionDetails::protocol_violations`. A caller that expects success
+checks that this list is empty: the mock keeps answering after a deviation it
+tolerates. Under MARS from TDS 7.3 on, a
 request packet that does not end its message but is shorter than the packet
 size (MS-TDS 2.2.3.1.3) is recorded there too; the mock still answers the
 request. A request carrying

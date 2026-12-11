@@ -51,7 +51,9 @@ on a MARS session with a payload-free end-of-message packet sent that many
 milliseconds later. A request that read its final DONE stays pending
 server-side until then, and a COMMIT or ROLLBACK sent meanwhile fails with
 error 3981 (a BEGIN outside a transaction with error 3988), as the mock models
-SQL Server.
+SQL Server. `get_connections()` also reports whether each connection
+negotiated MARS (`mars_negotiated`) and the SMP session IDs its client opened,
+in order (`opened_sids`).
 
 These bindings do not expose the full Rust query-registration API. Unregistered
 queries receive an empty DONE response; the default registered queries include

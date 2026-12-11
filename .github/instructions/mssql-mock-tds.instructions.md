@@ -44,7 +44,9 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   negotiated size (MS-TDS 2.2.3.1.3), nothing after its own FIN, and one FIN per session
   (MC-SMP 3.1.5.1.1-3.1.5.1.3).
 - **Tests that expect success prove the client conformed.** They assert that no violation was
-  recorded, not only that the client got its answer.
+  recorded, not only that the client got its answer. So does every other success check that reads
+  the mock's telemetry, such as a fuzz fixture, a smoke run or a benchmark harness, and each
+  binding that exposes that telemetry exposes the violation list too.
 - Known gap: the non-MARS path records no violations yet (#989).
 - Known gap: RPC parameters and transaction manager payloads are not parsed, so their breaches go
   unrecorded (#999).
