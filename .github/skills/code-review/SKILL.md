@@ -336,8 +336,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `cancel_current_message` plus consuming the server's DONE token, as that method's
   own doc comment states. A test written with a short value pins only the benign
   regime and leaves the risky one uncovered.
-- **Worked examples in `docs/*.md` are checkable claims, not commentary.** Byte
-  counts, code points and expansion arithmetic in a design doc are load-bearing for
+- **Worked examples, commands, targets and anchors in docs and scripts are checkable
+  claims, not commentary.** Execute or resolve, at that commit, every command, flag,
+  test target and link anchor a changed doc, README or script names: a command labeled
+  as one tool that runs another, a test target that a later change adds, and a link to
+  an entry that lands later have all passed review. Run each command, or its `list` or
+  `--help` form when it needs a server; a check that only resolves names passes one
+  missing its subcommand. A count or measurement names the revision it was measured at.
+  Byte counts, code points and expansion arithmetic in a design doc are load-bearing for
   whoever picks up the deferred work, and cost seconds to verify. One revision called
   `&#9749;` (U+2615) an "eight-byte numeric character reference" and totalled three of
   them as 24 bytes offered to a `varchar(3)`; it is seven bytes, so 21. The 8 belonged
@@ -349,6 +355,126 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   branch. Such a stage is dead config on `main`. One merged a
   `Json_Catalog_PR_Validation` stage gated on its own PR number after five reviews
   passed over it.
+- **State an operation acquires must be restored on every exit, not only on success.**
+  For each session, token, lock, admission, spawned task or server-side transaction the
+  change acquires, list every exit of the enclosing operation — each `?`, early `return`,
+  `break`, drop or cancellation at an `.await`, and timeout — and find the one RAII guard
+  or release path that covers each. A server-side state change (BEGIN, SET, INSERT BULK)
+  needs a guard armed before the send and disarmed only when the server confirms;
+  per-request state is reset on entry, tested by crossing each way the previous request
+  ended with the next request's entry. Ask for an exit-kind matrix: success, a server
+  error after the final DONE, an early server error, a client failure after admission but
+  before the send, drop at each await, and timeout, each row showing the state free for
+  a sibling. A release guard that infers completion from held state reads a call dropped
+  while it legitimately holds the resource, such as an open result set or a parked write,
+  as a normal return. Ask whether each guard knows its call completed, or infers that
+  from state a normal return can also leave. Ask for a test that drops each call
+  continuing a held resource at an `.await` reached while the resource is held, and
+  asserts the resource is settled and the next call reports the interruption.
+- **A request timeout must charge every wait to one deadline.** A budget applied per
+  phase — admission, a lock or barrier wait, the send, the response drain — with a fresh
+  allowance each time lets the total exceed what the caller asked for. Flag any
+  `timeout(budget, …)` whose budget is not derived from one absolute deadline taken at
+  entry. When an operation carries an absolute deadline, from the caller or an
+  operation-level timeout, every helper that waits on its behalf takes that deadline as a
+  parameter: a waiting helper whose signature accepts only a relative timeout cannot honor
+  it, so treat that signature as a red flag. Work budgets follow the same rule: poll,
+  frame and byte caps are one per operation, charged by every consumer, never reset per
+  call. Charge each wait once: a relative budget derived from a deadline already counts
+  every wait since the clock started, so charging it such a wait counts the wait twice.
+  For each per-command charge (admission, recovery, a lock wait), ask whether a request
+  that receives it can also take its budget from a deadline that started before the
+  charged wait. Ask for a delay injected at each wait before the response, waits inside
+  helpers included, asserting the total stays within the budget and the error is the
+  timeout, with rows inside the budget still succeeding. For each charge, ask for its
+  source crossed with each path that carries it, such as each kind of session a request
+  runs on, and with each clock start (before the wait, after it, none), asserting the
+  request ends at the one deadline; a double-charge mutant must fail.
+- **A test server must be a strict oracle in both directions.** A mock that accepts a
+  peer's protocol violation without recording it, or sends what the real server never
+  would — a packet longer than the negotiated size, a frame after its own FIN, a
+  duplicate FIN — lets every client test above it pass against forbidden behavior. For
+  each rule the spec puts on the peer, check the mock checks it, records it in one place
+  and, where the spec names the server's reaction, follows it: it closes the connection
+  or rejects the request as required, and only a rule whose reaction is unverified is
+  recorded and answered as before. For each site that writes a frame, timers and
+  background tasks included, check it stays conformant in every state and under every
+  hold, stall and delay option. Tests that expect success assert that no violation was
+  recorded. Read every parser the mock applies to peer input: an error arm that only
+  answers, or a fallback such as `unwrap_or(default)` that reads a malformed field as a
+  valid value, hides a malformed message unless it records it. The message grammar is
+  part of the rules.
+- **A configuration knob tested alone hides its interactions.** For each new or changed
+  knob, list the other knobs acting on the same response or frame path and look for a
+  cross-product test asserting both effects, or a documented exclusion that fails
+  loudly. A setter that silently resets other settings is the same defect. Transport kind
+  is such a knob for any rule on what one write or read may hold, such as coalescing or
+  frame and record boundaries: TCP is a byte stream, but SQL Server reads each TLS record,
+  and each message on its message-type named pipes, as one unit. Shared memory and LocalDB
+  connect over named pipes too, so a rule keyed on TLS versus plaintext misses them.
+- **A delegating impl forwards every capability.** A capability query on a trait — what an
+  implementor is or can do — has no default body unless that default is right for every impl.
+  Then every impl decides, and the compiler flags a new impl that hasn't. An impl holding another
+  implementor (`Box<dyn _>`, a shared or extractable handle, a framing or TLS decorator) forwards
+  each capability and delegation method to it, unless it changes the answer itself, as a TLS
+  engine does. When a change adds such a method, list every impl of the trait as leaf or wrapper,
+  and ask for a table test asserting each wrapper reports its inner stream's value, for every value
+  it can take. Known gap: `Stream::abort` and `Stream::channel_binding_token` keep default bodies
+  that several wrappers do not override (#998).
+- **A client cache of server session state is not trusted under MARS.** A same-value
+  shortcut that skips a round trip because the client "knows" the database, language,
+  isolation level, `TEXTSIZE` or another SET option goes stale once another request
+  overlapped: that request can change the state when it ends, and most SET options have
+  no ENVCHANGE type to announce it (MS-TDS 2.2.7.9). For each cache, list the server
+  events that change it; ask for an overlap row asserting the next statement re-sends
+  and a no-overlap row pinning the saved round trip.
+- **Callers must adopt the generation they were admitted under.** An operation that can
+  trigger connection recovery, or race with a sibling's recovery between its validity
+  check and its admission, must not keep using a handle or session from the old
+  generation. A hook or callback must be installed before the work that can fire it
+  starts. Ask for rows where the call itself triggers recovery, where a sibling recovers
+  between check and admit, and where the operation fails before the hook would exist.
+- **A check that never runs protects nothing.** For each new test target, script test
+  or customization file, name the CI step that runs or validates it: a crate missing
+  from every CI test list, or a skill whose frontmatter does not parse, is invisible. A
+  "passes" claim needs the exit code from a full log on the final head; a filtered or
+  remembered run is not evidence. A green CI run is evidence only for the steps it ran:
+  check its `Build.Reason` and skipped steps, because manual runs of the PR-validation
+  pipeline (definition 2267) skip every step that
+  `.pipeline/templates/build-template.yml` conditions on
+  `eq(variables['Build.Reason'], 'PullRequest')` — format, clippy, the workspace Rust
+  tests and their coverage — and the ODBC Miri steps. Also ask which caller selects a
+  template branch a step was added to (an `${{ if eq(parameters.osType, …) }}` arm no
+  pipeline passes is dead), whether a CI filter such as `-E 'test(…)'` covers every test
+  the target declares, whether a test drives each gate to its failure, and whether a
+  recorded provenance field (toolchain, version, commit) is compared to its pin. A shell
+  gate needs `set -e` and a subshell per `cd`: a failure inside `cd dir && cmd && cd ..`
+  escapes `set -e` and runs the later checks in the wrong directory. Ask whether each
+  verification reads what its consumer reads, or only reads back its own step's write
+  through the channel that made it, which cannot fail.
+- **A cost gate reads the counter whose scope holds the cost.** A gate that measures one
+  cost through counters of different scope, and defaults to one of them, cannot see a cost
+  outside that counter: the SQL Server workers' counter misses MARS socket I/O, which only
+  the process counter sees. For each workload class the gate covers, ask which counter's
+  scope holds its cost. Ask for a lab-anchored record in which the counters disagree, and a
+  validator that rejects an entry that does not name its counter.
+- **Repository state read from a copied checkout carries the copy's config.** A check that
+  reads repository state, such as whether the sources are dirty, from a checkout copied
+  from another OS reads it through that OS's git config: on a Windows lab, such a copy
+  read a clean head as dirty because its `core.filemode` was true. Ask whether the check
+  depends on config the copy carries, such as `core.filemode`, `core.autocrlf` or
+  symlinks. Ask for a scratch repository with the foreign config, in which plain
+  `git status` reports changes the check must not.
+- **A recycled buffer is cleared before it is sized.** `Vec::reserve(n)` counts from
+  `len()`, so reserving on a recycled buffer that still holds its last contents
+  reallocates, copies those bytes and grows the buffer past any bound its pool
+  documents. On each reuse path, ask whether the buffer is cleared before it is sized
+  (`clear()`, then `reserve_exact(n)`) or sized from its capacity. A pool's own hit and
+  miss counters cannot see the reallocation, so ask for a test that asserts the buffer
+  itself ([`audit-test-honesty`](../audit-test-honesty/SKILL.md) smell #13).
+- **A package README's inventories follow the public surface.** No test reads a README's
+  module table or its future-work list, so both drift silently. Compare the table with the
+  crate's public modules, and the future work with what the change delivers.
 
 ## Reviewing Alongside Other Reviewers
 
