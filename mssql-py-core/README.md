@@ -53,7 +53,10 @@ For SDK authors integrating the native runtime:
   use native input-hint triples. Construction validates declarations without
   iterating rows. After exclusive connection admission, synchronous producers run
   on the initiating event-loop thread with its Python context; keep them
-  short-running. Driver-owned source and iterator references are also released on
+  short-running. The driver requests one row at a time rather than reading ahead.
+  Each row costs a cross-thread round trip to the event loop, not a network round
+  trip. For large inputs with inexpensive rows, scheduling can cost more than
+  converting the cells. Driver-owned source and iterator references are also released on
   that loop, even if execution fails before the first pull, so interrupted
   generators can finalize there. Closing the connection cancels a pending row
   wait without starting a queued producer callback; it does not interrupt Python
