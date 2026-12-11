@@ -605,7 +605,7 @@ async fn prepared_batch_rejects_float16_without_negotiated_vector_v2() {
             .await
             .expect_err("float16 needs negotiated vector version 2");
         assert!(
-            matches!(&error, UsageError(message) if message.contains("negotiated vector version 2")),
+            matches!(&error, crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::Parameters, .. }),
             "{ack:?}"
         );
         assert!(sent.lock().unwrap().is_empty(), "{ack:?}");
@@ -620,7 +620,7 @@ async fn prepared_batch_rejects_float16_without_negotiated_vector_v2() {
             .await
             .expect_err("a later float16 row must be rejected too");
         assert!(
-            matches!(&error, UsageError(message) if message.contains("negotiated vector version 2")),
+            matches!(&error, crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::Parameters, .. }),
             "{ack:?}"
         );
     }

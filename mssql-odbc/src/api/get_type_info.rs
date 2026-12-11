@@ -677,6 +677,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn vector_type_info_is_accepted_without_negotiated_support() {
+        use crate::handles::dbc::DbcHandle;
+        use mssql_mock_tds::QueryResponse;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let _server =
+            crate::test_support::connect_mock_server(dbc, "SELECT 1", QueryResponse::select_one());
+        assert_eq!(
+            unsafe { crate::api::exports::SQLGetTypeInfoW(h.stmt, SQL_SS_VECTOR) },
+            crate::api::odbc_types::SQL_SUCCESS
+        );
+    }
+
     /// `SQLGetTypeInfo` sends the Yukon pseudo-version, not the 3 the catalog
     /// functions send (`sqlcdd.cpp:2206` versus `sqlcdd.cpp:1814`). Asserted
     /// over the constructed parameters rather than the constant, so replacing

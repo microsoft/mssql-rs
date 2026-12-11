@@ -36,6 +36,11 @@ pub(crate) const SQLSTATE_22007: [u8; 5] = *b"22007";
 pub(crate) const SQLSTATE_22008: [u8; 5] = *b"22008";
 pub(crate) const SQLSTATE_22018: [u8; 5] = *b"22018";
 pub(crate) const SQLSTATE_22026: [u8; 5] = *b"22026";
+pub(crate) const SQLSTATE_22027: [u8; 5] = *b"22027";
+pub(crate) const SQLSTATE_22028: [u8; 5] = *b"22028";
+pub(crate) const SQLSTATE_22029: [u8; 5] = *b"22029";
+pub(crate) const SQLSTATE_22030: [u8; 5] = *b"22030";
+pub(crate) const SQLSTATE_22031: [u8; 5] = *b"22031";
 pub(crate) const SQLSTATE_24000: [u8; 5] = *b"24000";
 pub(crate) const SQLSTATE_25000: [u8; 5] = *b"25000";
 /// Syntax error or access violation — the state a server error carries when it
@@ -223,6 +228,11 @@ diag_msgs! {
     );
     ERR_INVALID_C_DATA_TYPE = (SQLSTATE_HY003, "Invalid application buffer type");
     ERR_RESTRICTED_DATA_TYPE = (SQLSTATE_07006, "Restricted data type attribute violation");
+    ERR_VECTOR_BUFFER_SIZE = (SQLSTATE_22027, "Provided buffer length too small/large. Vector data buffer size must be sizeof(SQL_SS_VECTOR_STRUCT) + size of float array.");
+    ERR_VECTOR_DIMENSION = (SQLSTATE_22028, "Invalid vector dimension");
+    ERR_VECTOR_BASE_TYPE = (SQLSTATE_22029, "Invalid vector base type");
+    ERR_VECTOR_DATA_NULL = (SQLSTATE_22030, "Float array pointer in vector struct is NULL. It must be populated.");
+    ERR_VECTOR_VERSION = (SQLSTATE_22031, "Requested vector base type is not supported for the negotiated vector version.");
     ERR_INTERNAL_CONVERSION = (SQLSTATE_HY000, "Internal error converting value");
     // `SQL_DEFAULT_PARAM` is only legal for a canonical procedure call, which this
     // driver does not support, so the state is terminal rather than "not yet"
@@ -791,6 +801,15 @@ pub(crate) fn post_tds_error_with_info(
     while let TdsError::TvpCellSerialization { source, .. } = cause {
         cause = source;
     }
+    if matches!(cause, TdsError::VectorVersionUnsupported { .. }) {
+        if std::ptr::eq(cause, err) {
+            post_diag(state, ERR_VECTOR_VERSION);
+        } else {
+            post_sql_error(state, ERR_VECTOR_VERSION.state, 0, err.to_string());
+        }
+        post_tds_info_messages(state, additional_info_messages);
+        return;
+    }
     let sqlstate = match cause {
         TdsError::ConnectionResetNotAcknowledged => SQLSTATE_08S01,
         TdsError::TimeoutError(_) => SQLSTATE_HYT00,
@@ -893,6 +912,41 @@ mod tests {
         fn diag_records_mut(&mut self) -> &mut crate::error::DiagRecords {
             &mut self.records
         }
+    }
+
+    #[test]
+    fn post_tds_error_reports_vector_version_with_canonical_diagnostic() {
+        let mut state = FakeState::default();
+        post_tds_error(
+            &mut state,
+            &TdsError::VectorVersionUnsupported {
+                version: 1,
+                operation: mssql_tds::error::VectorOperation::Parameters,
+            },
+            SQLSTATE_HY000,
+        );
+        assert_eq!(state.records.len(), 1);
+        assert_eq!(state.records[0].sql_state, ERR_VECTOR_VERSION.state);
+        assert!(state.records[0].message.ends_with(ERR_VECTOR_VERSION.text));
+
+        let mut state = FakeState::default();
+        let error = TdsError::TvpCellSerialization {
+            parameter: mssql_tds::error::TvpParameterRef::OdbcOrdinal(1),
+            row: 2,
+            column: 3,
+            source: Box::new(TdsError::VectorVersionUnsupported {
+                version: 1,
+                operation: mssql_tds::error::VectorOperation::Parameters,
+            }),
+        };
+        post_tds_error(&mut state, &error, SQLSTATE_HY000);
+        assert_eq!(state.records.len(), 1);
+        assert_eq!(state.records[0].sql_state, ERR_VECTOR_VERSION.state);
+        assert!(
+            state.records[0]
+                .message
+                .contains("ODBC ordinal 1, row 2, column 3")
+        );
     }
 
     #[test]

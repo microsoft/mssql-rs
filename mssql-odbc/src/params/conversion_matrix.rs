@@ -20,11 +20,12 @@
 use crate::api::odbc_types::{
     SQL_BIGINT, SQL_BINARY, SQL_BIT, SQL_C_BINARY, SQL_C_BIT, SQL_C_CHAR, SQL_C_DEFAULT,
     SQL_C_DOUBLE, SQL_C_FLOAT, SQL_C_GUID, SQL_C_NUMERIC, SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET,
-    SQL_C_TYPE_DATE, SQL_C_TYPE_TIME, SQL_C_TYPE_TIMESTAMP, SQL_C_WCHAR, SQL_CHAR, SQL_DECIMAL,
-    SQL_DOUBLE, SQL_FLOAT, SQL_GUID, SQL_INTEGER, SQL_LONGVARBINARY, SQL_LONGVARCHAR, SQL_NUMERIC,
-    SQL_REAL, SQL_SMALLINT, SQL_SS_TIME2, SQL_SS_TIMESTAMPOFFSET, SQL_SS_UDT, SQL_SS_VARIANT,
-    SQL_SS_XML, SQL_TINYINT, SQL_TYPE_DATE, SQL_TYPE_TIME, SQL_TYPE_TIMESTAMP, SQL_VARBINARY,
-    SQL_VARCHAR, SQL_WCHAR, SQL_WLONGVARCHAR, SQL_WVARCHAR, SqlSmallInt,
+    SQL_C_SS_VECTOR, SQL_C_TYPE_DATE, SQL_C_TYPE_TIME, SQL_C_TYPE_TIMESTAMP, SQL_C_WCHAR, SQL_CHAR,
+    SQL_DECIMAL, SQL_DOUBLE, SQL_FLOAT, SQL_GUID, SQL_INTEGER, SQL_LONGVARBINARY, SQL_LONGVARCHAR,
+    SQL_NUMERIC, SQL_REAL, SQL_SMALLINT, SQL_SS_TIME2, SQL_SS_TIMESTAMPOFFSET, SQL_SS_UDT,
+    SQL_SS_VARIANT, SQL_SS_VECTOR, SQL_SS_XML, SQL_TINYINT, SQL_TYPE_DATE, SQL_TYPE_TIME,
+    SQL_TYPE_TIMESTAMP, SQL_VARBINARY, SQL_VARCHAR, SQL_WCHAR, SQL_WLONGVARCHAR, SQL_WVARCHAR,
+    SqlSmallInt,
 };
 use crate::api::type_rules::is_integer_c_type;
 
@@ -106,7 +107,12 @@ pub(crate) fn is_supported_conversion(c_type: SqlSmallInt, sql_type: SqlSmallInt
             CHARACTER_PAYLOAD_SQL_TARGETS,
             &[SQL_SS_VARIANT],
         ],
-        SQL_C_BINARY => &[BINARY_SQL_TARGETS, &[SQL_SS_VARIANT], UDT_SQL_TARGETS],
+        SQL_C_BINARY => &[
+            BINARY_SQL_TARGETS,
+            &[SQL_SS_VARIANT, SQL_SS_VECTOR],
+            UDT_SQL_TARGETS,
+        ],
+        SQL_C_SS_VECTOR => &[&[SQL_SS_VECTOR]],
         SQL_C_BIT => &[&[SQL_BIT]],
         SQL_C_FLOAT | SQL_C_DOUBLE => &[&[SQL_REAL, SQL_FLOAT, SQL_DOUBLE]],
         SQL_C_GUID => &[&[SQL_GUID]],
@@ -235,11 +241,11 @@ mod tests {
 
     #[test]
     fn c_types_without_a_row_are_unsupported() {
-        // `SQL_C_SS_VECTOR` is a real ODBC C type with no row yet (AB#47790).
         for sql_type in every_supported_sql_type() {
-            assert!(
-                !is_supported_conversion(SQL_C_SS_VECTOR, sql_type),
-                "SQL_C_SS_VECTOR should reach nothing, but reached {sql_type}"
+            assert_eq!(
+                is_supported_conversion(SQL_C_SS_VECTOR, sql_type),
+                sql_type == SQL_SS_VECTOR,
+                "unexpected SQL_C_SS_VECTOR conversion to {sql_type}"
             );
         }
     }
@@ -380,12 +386,11 @@ mod tests {
         }
     }
 
-    /// The rows still deferred: `vector` is P9g (AB#48326) and TVP is a feature
-    /// of its own (its top-level bind is validated in `bind_param`, not through
-    /// this scalar matrix). Pinned so adding one is a deliberate edit here
-    /// rather than a side effect of widening something else.
+    /// TVP is a feature of its own: its top-level bind is validated in
+    /// `bind_param`, not through this scalar matrix. Pinned so adding it is a
+    /// deliberate edit here rather than a side effect of widening something else.
     #[test]
-    fn the_deferred_sql_types_are_reached_by_nothing() {
+    fn the_tvp_sql_type_is_reached_by_nothing() {
         let c_types = [
             SQL_C_CHAR,
             SQL_C_WCHAR,
@@ -397,12 +402,10 @@ mod tests {
             SQL_C_TYPE_TIMESTAMP,
         ];
         for c_type in c_types {
-            for sql_type in [SQL_SS_VECTOR, SQL_SS_TABLE] {
-                assert!(
-                    !is_supported_conversion(c_type, sql_type),
-                    "{c_type} -> {sql_type} should not be supported"
-                );
-            }
+            assert!(
+                !is_supported_conversion(c_type, SQL_SS_TABLE),
+                "{c_type} -> SQL_SS_TABLE should not be supported"
+            );
         }
     }
 }

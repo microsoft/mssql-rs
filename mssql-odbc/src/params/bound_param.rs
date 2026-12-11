@@ -5,7 +5,8 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use crate::api::odbc_types::{
-    SQL_BIND_BY_COLUMN, SQL_C_DEFAULT, SQL_PARAM_INPUT, SqlLen, SqlPointer, SqlSmallInt, SqlULen,
+    SQL_BIND_BY_COLUMN, SQL_C_BINARY, SQL_C_DEFAULT, SQL_PARAM_INPUT, SQL_SS_VECTOR, SqlLen,
+    SqlPointer, SqlSmallInt, SqlULen,
 };
 use crate::api::set_desc_field::datetime_interval_code_for;
 use crate::api::type_rules::{parameter_size_is_precision, resolve_default_c_type};
@@ -139,7 +140,12 @@ impl BoundParam {
             return Ok(positioned);
         }
         let (value_stride, indicator_stride) = if param_bind_type == SQL_BIND_BY_COLUMN {
-            let Some(value_stride) = parameter_value_stride(self.c_type, self.buffer_length) else {
+            let value_stride = if self.c_type == SQL_C_BINARY && self.sql_type == SQL_SS_VECTOR {
+                Some(size_of::<crate::api::odbc_types::SqlSsVectorLayout>())
+            } else {
+                parameter_value_stride(self.c_type, self.buffer_length)
+            };
+            let Some(value_stride) = value_stride else {
                 return Err(ParamArrayLayoutError::InvalidValueStride {
                     c_type: self.c_type,
                     buffer_length: self.buffer_length,
@@ -230,12 +236,16 @@ impl BoundParam {
             // same logical type.
             ipd_record.precision = self.decimal_digits;
             ipd_record.length = self.column_size;
+        } else if self.sql_type == crate::api::odbc_types::SQL_SS_VECTOR {
+            ipd_record.set_ipd_vector_size(self.column_size);
         } else {
             ipd_record.length = self.column_size;
             ipd_record.precision = 0;
         }
         // SQLBindParameter is an explicit application choice: describe_param.rs's
         // refine_ipd must never override it with the server's informational answer.
+        // The IPD's SQL_CA_SS_VECTOR_DIMENSION deliberately survives: SetIPDRec
+        // updates the record in place rather than zeroing it like SetADRecBP.
         ipd_record.explicitly_bound = true;
     }
 

@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-odbc`: native FLOAT32 and FLOAT16 `vector` support, consistent with
+  Microsoft ODBC Driver 18.7.1.1. Negotiation is off by default; enable it with
+  `VectorTypeSupport=v1|v2` or `SQL_COPT_SS_VECTOR_TYPE_SUPPORT` (1405). Covers
+  `SQL_C_SS_VECTOR`/`SQL_C_BINARY` parameters, arrays, output parameters,
+  data-at-execution, fetch, metadata, `SQL_CA_SS_VECTOR_DIMENSION`, and
+  SQLSTATEs `22027`–`22031` (AB#50911).
+
+- `mssql-tds`: `TdsClient::reuses_prepared` reports whether `execute_prepared`
+  would reuse a statement's live handle through `sp_execute` rather than
+  re-declare it after a reconnect or connection reset (AB#50911).
+
 - `mssql-sqlcmd`: sqlcmd diagnose recognizes the certificate failures macOS's
   TLS stack reports (Security.framework's messages for an invalid or untrusted
   certificate chain, an expired or not yet valid certificate, and a host name
@@ -298,6 +309,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- `mssql-tds`: sending a FLOAT16 vector when the server acknowledged only
+  vector v1, as a parameter or by bulk copy, returns the new
+  `Error::VectorVersionUnsupported { version, operation }` instead of
+  `Error::UsageError`. Its display text is unchanged, and `mssql-py-core`
+  raises the same Python exceptions as before. Code that exhaustively matches
+  `Error` needs a new arm; this is a breaking public API change.
 - `mssql-sqlcmd`: sqlcmd diagnose tries a server's IPv4 addresses first when
   no `IpAddressPreference` is given, as the ODBC driver does, so the address
   order `tcpConnect` reports changes for every run; the text `Client:` line

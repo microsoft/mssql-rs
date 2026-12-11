@@ -1270,7 +1270,7 @@ async fn float16_rpc_requires_acknowledged_version_two_before_writes() {
                     } else {
                         let err = result.expect_err(route);
                         assert!(
-                            matches!(&err, UsageError(message) if message.contains("float16") && message.contains("version")),
+                            matches!(&err, crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::Parameters, .. }),
                             "{route}: {err}"
                         );
                         assert!(sent.lock().unwrap().is_empty(), "{route}");
@@ -1394,7 +1394,7 @@ async fn vector_tvp_checks_templates_and_cells_before_writes() {
                     .await
                     .expect_err(case);
                 assert!(
-                    matches!(&err, UsageError(message) if message.contains("float16") && message.contains("version")),
+                    matches!(&err, crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::Parameters, .. }),
                     "{case}/{route}: {err}"
                 );
                 assert!(sent.lock().unwrap().is_empty(), "{case}/{route}");
@@ -1531,8 +1531,7 @@ async fn vector_bulk_load_checks_negotiation_before_insert_bulk() {
                     && !map_only_int
                     && acknowledgement != Some((2, true))
                 {
-                    assert!(matches!(result, Err(UsageError(message))
-                        if message.contains("float16 bulk copy requires negotiated vector version 2")));
+                    assert!(matches!(result, Err(crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::BulkCopy, .. })));
                     assert!(sent.lock().unwrap().is_empty());
                     assert!(!client.has_open_batch());
                 } else {
@@ -1570,7 +1569,7 @@ async fn vector_validation_runs_after_recovery_check() {
         let err = execute_vector_rpc(&mut client, route, param)
             .await
             .unwrap_err();
-        assert!(matches!(err, UsageError(_)), "{route}");
+        assert!(matches!(err, crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::Parameters, .. }), "{route}");
         assert!(client.reconnect_elapsed_for_test.is_none(), "{route}");
         assert!(sent.lock().unwrap().is_empty(), "{route}");
     }

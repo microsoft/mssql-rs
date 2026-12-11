@@ -19,7 +19,7 @@ use crate::api::odbc_types::{
     SQL_C_TYPE_TIMESTAMP, SQL_C_UBIGINT, SQL_C_ULONG, SQL_C_USHORT, SQL_C_UTINYINT, SQL_C_WCHAR,
     SQL_DATA_AT_EXEC, SQL_DEFAULT_PARAM, SQL_LEN_DATA_AT_EXEC_OFFSET, SQL_NTS, SQL_NULL_DATA,
     SqlDateStruct, SqlGuid, SqlLen, SqlNumericStruct, SqlPointer, SqlSmallInt, SqlSsTime2Struct,
-    SqlSsTimestampoffsetStruct, SqlTimeStruct, SqlTimestampStruct,
+    SqlSsTimestampoffsetStruct, SqlSsVectorLayout, SqlTimeStruct, SqlTimestampStruct,
 };
 use crate::api::type_rules::effective_param_c_type;
 use crate::params::BoundParam;
@@ -59,6 +59,7 @@ pub(crate) enum AppValue {
     /// Any of the five date/time C structs, normalised onto the same calendar
     /// breakdown the fetch direction fills those structs from.
     DateTime(DateTimeParts),
+    Vector(mssql_tds::datatypes::sql_vector::SqlVector),
 }
 
 /// Byte stride between consecutive values in a column-wise parameter array.
@@ -81,16 +82,14 @@ pub(crate) enum AppValue {
 /// This matches [`crate::api::fetch_scroll::element_stride`], which already
 /// treats both as fixed.
 ///
-/// `SQL_C_SS_VECTOR` is intentionally absent until AB#47790 defines this
-/// driver's application-buffer ABI. `c_type` must already be resolved from
-/// `SQL_C_DEFAULT` by the binding path.
+/// Vector arrays stride by struct size; their float arrays are external.
 ///
-/// The variable-width arm is exactly msodbcsql's `IsFixedCType`
-/// (`sqlcprot.h:1301`), negated:
-/// `(a != SQL_C_CHAR && a != SQL_C_WCHAR && a != SQL_C_BINARY && a != SQL_C_SS_VECTOR)`.
-/// Those four are the only C types msodbcsql treats as application-sized, so
-/// every other type here is fixed by construction and no further one can be
-/// stranded on `BufferLength`.
+/// The variable-width arm is msodbcsql's `IsFixedCType` (`sqlcprot.h:1301`)
+/// negated, except `SQL_C_SS_VECTOR`: `BindOffset` strides it by
+/// `sizeof(SQL_SS_VECTOR_STRUCT)`, and a `SQL_C_BINARY` vector parameter the
+/// same way (`sqlcfunc.cpp:2246-2277`), which `BoundParam::for_row` applies
+/// since this function does not see the SQL type. Every other type here is
+/// fixed by construction, so no further one can be stranded on `BufferLength`.
 pub(crate) fn parameter_value_stride(c_type: SqlSmallInt, buffer_length: SqlLen) -> Option<usize> {
     let width = match c_type {
         SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY => {
@@ -98,6 +97,7 @@ pub(crate) fn parameter_value_stride(c_type: SqlSmallInt, buffer_length: SqlLen)
         }
         SQL_C_SS_TIME2 => std::mem::size_of::<SqlSsTime2Struct>(),
         SQL_C_SS_TIMESTAMPOFFSET => std::mem::size_of::<SqlSsTimestampoffsetStruct>(),
+        SQL_C_SS_VECTOR => std::mem::size_of::<SqlSsVectorLayout>(),
         SQL_C_BIT | SQL_C_TINYINT | SQL_C_UTINYINT => std::mem::size_of::<u8>(),
         SQL_C_STINYINT => std::mem::size_of::<i8>(),
         SQL_C_SHORT | SQL_C_SSHORT => std::mem::size_of::<i16>(),
@@ -232,6 +232,16 @@ pub(crate) unsafe fn read_param_value(
         return Err(ParamBuildError::NullValuePointer);
     }
     match param.c_type {
+        SQL_C_SS_VECTOR => {
+            let length = if len_spec == SqlLen::from(SQL_NTS) {
+                param.buffer_length
+            } else {
+                len_spec
+            };
+            unsafe { super::vector::read(param.parameter_value_ptr, length) }
+                .map(AppValue::Vector)
+                .map_err(ParamBuildError::Vector)
+        }
         SQL_C_CHAR => Ok(AppValue::NarrowText(unsafe {
             read_char_bytes(param.parameter_value_ptr as *const u8, len_spec)
         })),
@@ -1062,13 +1072,7 @@ mod tests {
 
     #[test]
     fn parameter_array_stride_rejects_unresolved_or_unknown_c_types() {
-        for c_type in [
-            SQL_C_DEFAULT,
-            SQL_C_SS_VECTOR,
-            0,
-            SqlSmallInt::MIN,
-            SqlSmallInt::MAX,
-        ] {
+        for c_type in [SQL_C_DEFAULT, 0, SqlSmallInt::MIN, SqlSmallInt::MAX] {
             assert_eq!(parameter_value_stride(c_type, 8), None, "C type {c_type}");
         }
     }
@@ -1146,9 +1150,9 @@ mod tests {
     fn unsupported_c_type_is_rejected() {
         let mut ind: SqlLen = 4;
         let mut val: [u8; 8] = [0; 8];
-        let p = param(SQL_C_SS_VECTOR, val.as_mut_ptr() as *mut c_void, &mut ind);
+        let p = param(12345, val.as_mut_ptr() as *mut c_void, &mut ind);
         let err = read(&p).unwrap_err();
-        assert_eq!(err, ParamBuildError::UnsupportedCType(SQL_C_SS_VECTOR));
+        assert_eq!(err, ParamBuildError::UnsupportedCType(12345));
     }
 
     /// msodbcsql reads the buffer as one `SCHAR` and widens it like a tinyint

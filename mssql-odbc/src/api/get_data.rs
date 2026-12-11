@@ -9,8 +9,8 @@ use std::sync::MutexGuard;
 
 use super::odbc_types::{
     SQL_C_BINARY, SQL_C_BIT, SQL_C_CHAR, SQL_C_DEFAULT, SQL_C_DOUBLE, SQL_C_FLOAT, SQL_C_GUID,
-    SQL_C_SBIGINT, SQL_C_SLONG, SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET, SQL_C_SSHORT,
-    SQL_C_TYPE_DATE, SQL_C_TYPE_TIMESTAMP, SQL_C_UTINYINT, SQL_C_WCHAR, SQL_ERROR,
+    SQL_C_SBIGINT, SQL_C_SLONG, SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET, SQL_C_SS_VECTOR,
+    SQL_C_SSHORT, SQL_C_TYPE_DATE, SQL_C_TYPE_TIMESTAMP, SQL_C_UTINYINT, SQL_C_WCHAR, SQL_ERROR,
     SQL_INVALID_HANDLE, SQL_NO_DATA, SQL_NO_TOTAL, SQL_NULL_DATA, SQL_SUCCESS,
     SQL_SUCCESS_WITH_INFO, SqlDateStruct, SqlGuid, SqlHandle, SqlLen, SqlPointer, SqlReturn,
     SqlSmallInt, SqlSsTime2Struct, SqlSsTimestampoffsetStruct, SqlTimestampStruct, SqlUSmallInt,
@@ -241,6 +241,7 @@ fn sql_get_data_operation(
     // Resolved once, ahead of every dispatch below, so the captured, PLP, and
     // continuation paths all see a concrete C type and cannot disagree about
     // what the placeholder meant for this column.
+    let requested_type = target_type;
     let target_type = match default_odbc_version {
         Some(version) => resolve_default_target(&stmt_state, col_index, version, buffer_length),
         None => target_type,
@@ -256,6 +257,19 @@ fn sql_get_data_operation(
             &mut stmt_state,
             crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
         );
+        return SQL_ERROR;
+    }
+    // msodbcsql makes these checks on the requested C type (`sqlcdata.cpp:269`,
+    // `:521`), so a `SQL_C_DEFAULT` request skips them: a NULL then returns
+    // `SQL_NULL_DATA`, and an undersized value fails in the conversion.
+    if let Some(diagnostic) = stmt_state
+        .column_metadata
+        .get(col_index - 1)
+        .and_then(|meta| {
+            crate::conversion::vector::column_target_error(meta, requested_type, buffer_length)
+        })
+    {
+        post_diag(&mut stmt_state, diagnostic);
         return SQL_ERROR;
     }
 
@@ -345,7 +359,7 @@ fn sql_get_data_operation(
             row.values
                 .get(col_index - 1)
                 .and_then(Option::as_ref)
-                .filter(|value| !matches!(value, ColumnValues::Null))
+                .filter(|value| !matches!(value, ColumnValues::Null | ColumnValues::Vector(_)))
                 .map(|value| {
                     (
                         binary_length(value),
@@ -1164,9 +1178,14 @@ fn resolve_default_target(
         return SQL_C_DEFAULT;
     };
 
-    // Zero for a character or binary target, which the application sizes.
+    // Zero for a character or binary target, which the application sizes. A
+    // vector target checks its own capacity before writing (`22027`, as in
+    // msodbcsql's conversion).
     let fixed_width = element_stride(target_type, 0);
-    if fixed_width > 0 && (buffer_length.max(0) as usize) < fixed_width {
+    if target_type != SQL_C_SS_VECTOR
+        && fixed_width > 0
+        && (buffer_length.max(0) as usize) < fixed_width
+    {
         error!(
             col_index,
             target_type,
@@ -1358,6 +1377,7 @@ fn write_captured_column(
     let binary_probe = target_type == SQL_C_BINARY && buffer_length == 0;
     let typed_target = is_typed_c_target(target_type);
     let deliverable_target = typed_target
+        || target_type == SQL_C_SS_VECTOR
         || target_type == SQL_C_CHAR
         || target_type == SQL_C_WCHAR
         || target_type == SQL_C_BINARY;
@@ -1388,6 +1408,34 @@ fn write_captured_column(
         );
         return SQL_ERROR;
     };
+
+    if let ColumnValues::Vector(value) = value {
+        if !matches!(target_type, SQL_C_SS_VECTOR | SQL_C_BINARY) {
+            post_diag(stmt_state, ERR_RESTRICTED_DATA_TYPE);
+            return SQL_ERROR;
+        }
+        // SAFETY: SQLGetData retains the application buffers through this call.
+        if let Err(error) = unsafe {
+            crate::conversion::vector::write(
+                value,
+                target_type,
+                target_value_ptr,
+                buffer_length,
+                strlen_or_ind_ptr,
+            )
+        } {
+            post_diag(stmt_state, error.diag());
+            return SQL_ERROR;
+        }
+        stmt_state.current_row_last_col = col_index;
+        stmt_state.last_captured = None;
+        stmt_state.partial_text_offset = None;
+        return SQL_SUCCESS;
+    }
+    if target_type == SQL_C_SS_VECTOR {
+        post_diag(stmt_state, ERR_RESTRICTED_DATA_TYPE);
+        return SQL_ERROR;
+    }
 
     // Fixed / typed C targets deliver the whole value in one call through the
     // shared conversion core; only the character targets chunk.
@@ -5769,13 +5817,293 @@ mod tests {
     /// for column 1, which is the state `SQLGetData` sees after the row decoder
     /// has resumed to that column.
     fn stmt_with_captured(h: &TestHandles, value: ColumnValues) {
+        stmt_with_captured_columns(h, int_columns(2), value);
+    }
+
+    fn stmt_with_captured_columns(
+        h: &TestHandles,
+        columns: Vec<mssql_tds::query::metadata::ColumnMetadata>,
+        value: ColumnValues,
+    ) {
         let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         let mut s = stmt_handle.inner.lock().unwrap();
         s.set_state(STMT_STATE_CURSOR_OPEN);
-        s.column_metadata = int_columns(2);
+        s.column_metadata = columns;
         s.row_positioned = true;
         s.last_captured = Some((1, value));
         s.captured_narrow_copy = None;
+    }
+
+    #[test]
+    fn vector_get_data_uses_native_struct_and_retains_value_after_small_buffer() {
+        use crate::api::odbc_types::SqlSsVectorLayout;
+        use crate::conversion::vector::buffer_size;
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+        for value in [
+            SqlVector::try_from_f32(vec![1.0, -2.0, 3.5]).unwrap(),
+            SqlVector::try_from_f16(vec![1.0, -2.0, 3.5]).unwrap(),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            stmt_with_captured_columns(
+                &h,
+                vec![crate::conversion::vector::vector_column(
+                    3,
+                    value.base_type(),
+                )],
+                ColumnValues::Vector(value.clone()),
+            );
+            let mut elements = [99.0f32; 3];
+            let mut header = SqlSsVectorLayout {
+                dimensions: 0,
+                base_type: 0,
+                data: elements.as_mut_ptr(),
+            };
+            let mut indicator = -1;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        SQL_C_SS_VECTOR,
+                        (&raw mut header).cast(),
+                        buffer_size(2) as SqlLen,
+                        &raw mut indicator,
+                    )
+                },
+                SQL_ERROR
+            );
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                ERR_VECTOR_BUFFER_SIZE,
+            );
+            assert_eq!(elements, [99.0; 3]);
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        SQL_C_SS_VECTOR,
+                        (&raw mut header).cast(),
+                        buffer_size(3) as SqlLen,
+                        &raw mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(elements, [1.0, -2.0, 3.5]);
+            assert_eq!(indicator, buffer_size(3) as SqlLen);
+            assert_eq!(header.dimensions, 3);
+            assert_eq!(
+                header.base_type,
+                i32::from(
+                    value.base_type()
+                        == mssql_tds::datatypes::sqldatatypes::VectorBaseType::Float16
+                )
+            );
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        SQL_C_SS_VECTOR,
+                        (&raw mut header).cast(),
+                        buffer_size(3) as SqlLen,
+                        &raw mut indicator,
+                    )
+                },
+                SQL_NO_DATA
+            );
+        }
+    }
+
+    #[test]
+    fn vector_get_data_rejects_text_and_delivers_null_without_touching_struct() {
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let h = TestHandles::with_env_dbc_stmt();
+        let vector_column = || {
+            vec![crate::conversion::vector::vector_column(
+                1,
+                VectorBaseType::Float32,
+            )]
+        };
+        stmt_with_captured_columns(
+            &h,
+            vector_column(),
+            ColumnValues::Vector(SqlVector::try_from_f32(vec![1.0]).unwrap()),
+        );
+        let mut buffer = [0xcc_u8; 32];
+        let mut indicator = -1;
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    1,
+                    SQL_C_CHAR,
+                    buffer.as_mut_ptr().cast(),
+                    32,
+                    &mut indicator,
+                )
+            },
+            SQL_ERROR
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_RESTRICTED_DATA_TYPE,
+        );
+        stmt_with_captured_columns(&h, vector_column(), ColumnValues::Null);
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    1,
+                    SQL_C_SS_VECTOR,
+                    buffer.as_mut_ptr().cast(),
+                    32,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(indicator, SQL_NULL_DATA);
+        assert_eq!(buffer, [0xcc; 32]);
+    }
+
+    /// msodbcsql checks the conversion and the vector buffer size from the
+    /// column's metadata before reading the value (`sqlcdata.cpp:269`, `:520`),
+    /// so a NULL row fails exactly as a value would.
+    #[test]
+    fn vector_get_data_checks_a_null_row_from_column_metadata() {
+        use crate::api::sqlstate::SQLSTATE_07006;
+        use crate::conversion::vector::{buffer_size, vector_column};
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let cases: [(_, SqlUSmallInt, SqlSmallInt, usize, Option<[u8; 5]>); 6] = [
+            ("vector as char", 1, SQL_C_CHAR, 64, Some(SQLSTATE_07006)),
+            ("undersized vector", 1, SQL_C_SS_VECTOR, 4, Some(*b"22027")),
+            ("binary probe", 1, SQL_C_BINARY, 0, Some(*b"22027")),
+            (
+                "int as vector",
+                2,
+                SQL_C_SS_VECTOR,
+                64,
+                Some(SQLSTATE_07006),
+            ),
+            ("vector", 1, SQL_C_SS_VECTOR, buffer_size(3), None),
+            (
+                "float16 sized by its wire length",
+                1,
+                SQL_C_SS_VECTOR,
+                22,
+                None,
+            ),
+        ];
+        for (name, column, target, length, expected) in cases {
+            let h = TestHandles::with_env_dbc_stmt();
+            let base = if length == 22 {
+                VectorBaseType::Float16
+            } else {
+                VectorBaseType::Float32
+            };
+            let mut columns = vec![vector_column(3, base)];
+            columns.extend(int_columns(1));
+            stmt_with_captured_columns(&h, columns, ColumnValues::Null);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt.inner.lock().unwrap().last_captured = Some((column.into(), ColumnValues::Null));
+            let mut buffer = [0u8; 64];
+            let mut indicator: SqlLen = -7;
+            let rc = unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    column,
+                    target,
+                    buffer.as_mut_ptr().cast(),
+                    length as SqlLen,
+                    &mut indicator,
+                )
+            };
+            match expected {
+                Some(state) => {
+                    assert_eq!(rc, SQL_ERROR, "{name}");
+                    assert_eq!(
+                        stmt.inner.lock().unwrap().diag_records[0].sql_state,
+                        state,
+                        "{name}"
+                    );
+                    assert_eq!(indicator, -7, "{name}: nothing is written");
+                }
+                None => {
+                    assert_eq!(rc, SQL_SUCCESS, "{name}");
+                    assert_eq!(indicator, SQL_NULL_DATA, "{name}");
+                }
+            }
+        }
+    }
+
+    /// msodbcsql makes the metadata checks on the requested C type, so a
+    /// `SQL_C_DEFAULT` read skips them: a NULL returns `SQL_NULL_DATA` whatever
+    /// the buffer, and an undersized value fails in the vector conversion with
+    /// `22027` (`VectorConverter.h:94-100`, `:119`) without writing anything.
+    #[test]
+    fn vector_get_data_default_target_checks_capacity_only_for_a_value() {
+        use crate::conversion::vector::{buffer_size, vector_column};
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let value = ColumnValues::Vector(SqlVector::try_from_f32(vec![1.0, 2.0, 3.0]).unwrap());
+        for (row, length, expected) in [
+            (ColumnValues::Null, 4, None),
+            (ColumnValues::Null, 20, None),
+            (value.clone(), 4, Some(ERR_VECTOR_BUFFER_SIZE)),
+            (value.clone(), 20, Some(ERR_VECTOR_BUFFER_SIZE)),
+            (value, buffer_size(3), None),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let is_null = matches!(row, ColumnValues::Null);
+            stmt_with_captured_columns(&h, vec![vector_column(3, VectorBaseType::Float32)], row);
+            let mut elements = [99.0f32; 3];
+            let mut buffer = [0xccu8; 64];
+            unsafe {
+                buffer
+                    .as_mut_ptr()
+                    .cast::<crate::api::odbc_types::SqlSsVectorLayout>()
+                    .write_unaligned(crate::api::odbc_types::SqlSsVectorLayout {
+                        dimensions: 0,
+                        base_type: 0,
+                        data: elements.as_mut_ptr(),
+                    })
+            };
+            let before = buffer;
+            let mut indicator: SqlLen = -7;
+            let rc = unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    1,
+                    SQL_C_DEFAULT,
+                    buffer.as_mut_ptr().cast(),
+                    length as SqlLen,
+                    &mut indicator,
+                )
+            };
+            let case = format!("null={is_null} length={length}");
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            match expected {
+                Some(diagnostic) => {
+                    assert_eq!(rc, SQL_ERROR, "{case}");
+                    assert_last_diag(&stmt.inner.lock().unwrap().diag_records, diagnostic);
+                    assert_eq!(buffer, before, "{case}: nothing is written");
+                    assert_eq!(elements, [99.0; 3], "{case}");
+                }
+                None if is_null => {
+                    assert_eq!(rc, SQL_SUCCESS, "{case}");
+                    assert_eq!(indicator, SQL_NULL_DATA, "{case}");
+                }
+                None => {
+                    assert_eq!(rc, SQL_SUCCESS, "{case}");
+                    assert_eq!(elements, [1.0, 2.0, 3.0], "{case}");
+                }
+            }
+        }
     }
 
     fn client_code_page(h: &TestHandles, code_page: u32, warn: bool) {
@@ -7319,6 +7647,50 @@ mod tests {
             SQL_SUCCESS
         );
         assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn buffered_vector_binary_probe_is_a_buffer_size_error_and_retains_value() {
+        use crate::conversion::vector::buffer_size;
+        let h = TestHandles::with_env_dbc_stmt();
+        let value =
+            mssql_tds::datatypes::sql_vector::SqlVector::try_from_f16(vec![1.0, -2.0]).unwrap();
+        stmt_with_buffered_values(&h, vec![ColumnValues::Vector(value)]);
+        let mut indicator: SqlLen = -7;
+        let rc = unsafe {
+            sql_get_data(
+                h.stmt,
+                1,
+                SQL_C_BINARY,
+                std::ptr::null_mut(),
+                0,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_ERROR);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_VECTOR_BUFFER_SIZE,
+        );
+
+        let mut bytes = vec![0u8; buffer_size(2)];
+        let rc = unsafe {
+            sql_get_data(
+                h.stmt,
+                1,
+                SQL_C_BINARY,
+                bytes.as_mut_ptr().cast(),
+                bytes.len() as SqlLen,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(indicator, buffer_size(2) as SqlLen);
+        let result =
+            unsafe { crate::conversion::vector::read(bytes.as_mut_ptr().cast(), indicator) }
+                .unwrap();
+        assert_eq!(result.as_f32(), Some(&[1.0, -2.0][..]));
     }
 
     /// The buffered fast path in `sql_get_data_safe` answers the probe before

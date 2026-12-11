@@ -27,9 +27,9 @@ use crate::api::odbc_types::{
     SQL_COPT_SS_DATACLASSIFICATION_VERSION, SQL_COPT_SS_ENCRYPT, SQL_COPT_SS_INTEGRATED_SECURITY,
     SQL_COPT_SS_LONGASMAX, SQL_COPT_SS_MULTISUBNET_FAILOVER, SQL_COPT_SS_RESET_CONNECTION,
     SQL_COPT_SS_TNIR, SQL_COPT_SS_TRUST_SERVER_CERTIFICATE, SQL_COPT_SS_TXN_ISOLATION,
-    SQL_COPT_SS_WARN_ON_CP_ERROR, SQL_EN_OFF, SQL_EN_ON, SQL_EN_STRICT, SQL_ERROR,
-    SQL_INVALID_HANDLE, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SQL_WARN_NO, SQL_WARN_YES, SqlHandle,
-    SqlInteger, SqlPointer, SqlReturn,
+    SQL_COPT_SS_VECTOR_TYPE_SUPPORT, SQL_COPT_SS_WARN_ON_CP_ERROR, SQL_EN_OFF, SQL_EN_ON,
+    SQL_EN_STRICT, SQL_ERROR, SQL_INVALID_HANDLE, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SQL_WARN_NO,
+    SQL_WARN_YES, SqlHandle, SqlInteger, SqlPointer, SqlReturn,
 };
 #[cfg(not(windows))]
 use crate::api::odbc_types::{SQL_NTS, SYSNAMELEN, SqlWChar};
@@ -58,6 +58,8 @@ const MAX_LOGIN_TIMEOUT_SECS: u64 = 0xfffe;
 /// - For `SQL_ATTR_CURRENT_CATALOG`, `value_ptr` must point to `string_length`
 ///   readable bytes of UTF-16, or to a NUL-terminated wide string when
 ///   `string_length` is `SQL_NTS`.
+/// - For `SQL_COPT_SS_VECTOR_TYPE_SUPPORT`, `value_ptr` must be null or point
+///   to a NUL-terminated WCHAR string: off, v1, or v2. NULL selects off.
 pub(crate) unsafe fn sql_set_connect_attr_w(
     connection_handle: SqlHandle,
     attribute: SqlInteger,
@@ -118,7 +120,10 @@ pub(crate) unsafe fn sql_set_connect_attr(
 
 #[cfg(not(windows))]
 fn requires_ansi_transcoding(attribute: SqlInteger) -> bool {
-    matches!(attribute, SQL_ATTR_CURRENT_CATALOG)
+    matches!(
+        attribute,
+        SQL_ATTR_CURRENT_CATALOG | SQL_COPT_SS_VECTOR_TYPE_SUPPORT
+    )
 }
 
 /// # Safety
@@ -155,9 +160,12 @@ unsafe fn sql_set_connect_attr_impl(
     let text = String::from_utf8_lossy(bytes);
     // More than SYSNAMELEN units is rejected by the shared wide implementation;
     // retaining one extra unit preserves that decision without a large allocation.
-    let wide: Vec<SqlWChar> = text.encode_utf16().take(SYSNAMELEN + 1).collect();
+    let mut wide: Vec<SqlWChar> = text.encode_utf16().take(SYSNAMELEN + 1).collect();
     let wide_byte_len =
         SqlInteger::try_from(wide.len() * std::mem::size_of::<SqlWChar>()).unwrap_or_default();
+    // Terminated for setters that read to NUL, such as the vector mode; the
+    // byte length still excludes it.
+    wide.push(0);
 
     unsafe {
         sql_set_connect_attr_w_impl(
@@ -175,6 +183,8 @@ unsafe fn sql_set_connect_attr_impl(
 /// native-endian length followed by that many readable token bytes. For
 /// `SQL_ATTR_CURRENT_CATALOG`, it must be readable for `string_length` bytes of
 /// UTF-16, or through a NUL terminator when `string_length` is `SQL_NTS`.
+/// `SQL_COPT_SS_VECTOR_TYPE_SUPPORT` requires a NUL-terminated WCHAR string
+/// regardless of `string_length`, or NULL for off.
 unsafe fn sql_set_connect_attr_w_impl(
     connection_handle: SqlHandle,
     attribute: SqlInteger,
@@ -283,6 +293,21 @@ unsafe fn sql_set_connect_attr_w_impl(
                     SQL_ERROR
                 }
             }
+        }
+        SQL_COPT_SS_VECTOR_TYPE_SUPPORT => {
+            if state.connection_state != ConnectionState::Disconnected {
+                post_diag(&mut state, ERR_ATTRIBUTE_CANNOT_BE_SET_NOW);
+                return SQL_ERROR;
+            }
+            // SAFETY: this attribute requires a NUL-terminated WCHAR string,
+            // independent of StringLength; NULL selects the default OFF.
+            let version = unsafe { decode_vector_type_support(value_ptr) };
+            let Some(version) = version else {
+                post_diag(&mut state, ERR_INVALID_ATTRIBUTE_VALUE);
+                return SQL_ERROR;
+            };
+            state.vendor_overrides.vector_type_support = Some(version);
+            SQL_SUCCESS
         }
         // The attribute forms of Encrypt / TrustServerCertificate /
         // Trusted_Connection. All three are pre-connect only (measured: HY011
@@ -653,6 +678,30 @@ unsafe fn decode_access_token(value_ptr: SqlPointer) -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
+/// # Safety
+/// A non-null pointer must address a readable NUL-terminated WCHAR string.
+unsafe fn decode_vector_type_support(
+    value_ptr: SqlPointer,
+) -> Option<mssql_tds::connection::client_context::VectorVersion> {
+    use mssql_tds::connection::client_context::VectorVersion;
+    if value_ptr.is_null() {
+        return Some(VectorVersion::Off);
+    }
+    // Every accepted spelling fits in three WCHARs plus its terminator.
+    let mut value = [0_u8; 3];
+    for index in 0..=value.len() {
+        // SAFETY: the caller retains the readable WCHAR string through this
+        // call; unaligned reads also accept packed application buffers.
+        let unit = unsafe { value_ptr.cast::<u16>().add(index).read_unaligned() };
+        if unit == 0 {
+            let text = std::str::from_utf8(value.get(..index)?).ok()?;
+            return crate::connection::connection_string_parser::vector_type_support(text);
+        }
+        *value.get_mut(index)? = u8::try_from(unit).ok()?;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,6 +797,55 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
+    fn ansi_setter_transcodes_preconnect_vector_type_support() {
+        use mssql_tds::connection::client_context::VectorVersion;
+        for (value, length, expected) in [
+            (
+                &b"v2\0"[..],
+                SqlInteger::from(SQL_NTS),
+                Some(VectorVersion::V2),
+            ),
+            (&b"V1-ignored"[..], 2, Some(VectorVersion::V1)),
+            (
+                &b"off\0"[..],
+                SqlInteger::from(SQL_NTS),
+                Some(VectorVersion::Off),
+            ),
+        ] {
+            let h = TestHandles::with_env_dbc();
+            let ret = unsafe {
+                sql_set_connect_attr(
+                    h.dbc,
+                    SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                    value.as_ptr() as SqlPointer,
+                    length,
+                )
+            };
+            assert_eq!(ret, SQL_SUCCESS, "{value:?}");
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            assert_eq!(
+                dbc.inner
+                    .lock()
+                    .unwrap()
+                    .vendor_overrides
+                    .vector_type_support,
+                expected
+            );
+        }
+        let h = TestHandles::with_env_dbc();
+        let ret = unsafe {
+            sql_set_connect_attr(
+                h.dbc,
+                SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                c"bad".as_ptr() as SqlPointer,
+                SqlInteger::from(SQL_NTS),
+            )
+        };
+        assert_eq!(ret, SQL_ERROR);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
     fn ansi_setter_respects_explicit_byte_length() {
         let h = TestHandles::with_env_dbc();
         let catalog = b"tempdb-not-part-of-value";
@@ -800,6 +898,100 @@ mod tests {
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         let state = dbc.inner.lock().unwrap();
         assert_eq!(state.access_token.as_deref(), Some(jwt));
+    }
+
+    #[test]
+    fn vector_attribute_wide_string_roundtrip_and_invalid_value_preserves_option() {
+        use crate::api::exports::{SQLGetConnectAttrW, SQLSetConnectAttrW};
+        use crate::api::odbc_types::SQL_NTS;
+        let h = TestHandles::with_env_dbc();
+        for (text, expected) in [("V1", 1_u32), ("v2", 2), ("oFf", 0)] {
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            assert_eq!(
+                unsafe {
+                    SQLSetConnectAttrW(
+                        h.dbc,
+                        SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                        wide.as_ptr() as SqlPointer,
+                        SqlInteger::from(SQL_NTS),
+                    )
+                },
+                SQL_SUCCESS
+            );
+            let invalid = [u16::from(b'b'), u16::from(b'a'), u16::from(b'd'), 0];
+            assert_eq!(
+                unsafe {
+                    SQLSetConnectAttrW(
+                        h.dbc,
+                        SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                        invalid.as_ptr() as SqlPointer,
+                        SqlInteger::from(SQL_NTS),
+                    )
+                },
+                SQL_ERROR
+            );
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            assert_eq!(
+                dbc.inner.lock().unwrap().diag_records[0].sql_state,
+                SQLSTATE_HY024
+            );
+            let mut value = u32::MAX;
+            let mut length = 0;
+            assert_eq!(
+                unsafe {
+                    SQLGetConnectAttrW(
+                        h.dbc,
+                        SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                        (&mut value as *mut u32).cast(),
+                        0,
+                        &mut length,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!((value, length), (expected, 4));
+        }
+        assert_eq!(
+            unsafe {
+                SQLSetConnectAttrW(
+                    h.dbc,
+                    SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            },
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert_eq!(
+            dbc.inner
+                .lock()
+                .unwrap()
+                .vendor_overrides
+                .vector_type_support,
+            Some(mssql_tds::connection::client_context::VectorVersion::Off)
+        );
+    }
+
+    #[test]
+    fn vector_attribute_postconnect_is_hy011_without_reading_pointer() {
+        let h = TestHandles::with_env_dbc();
+        h.mark_dbc_connected();
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLSetConnectAttrW(
+                    h.dbc,
+                    SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            },
+            SQL_ERROR
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let state = dbc.inner.lock().unwrap();
+        assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY011);
+        assert_eq!(state.vendor_overrides.vector_type_support, None);
     }
 
     #[test]

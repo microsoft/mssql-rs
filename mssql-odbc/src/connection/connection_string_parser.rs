@@ -148,6 +148,7 @@ enum ConnAttrKey {
     HostNameInCert,
     ServerCertificate,
     LongAsMax,
+    VectorTypeSupport,
     Count,
 }
 
@@ -221,6 +222,7 @@ pub(crate) struct ConnectionParams {
     pub(crate) host_name_in_certificate: Option<String>,
     pub(crate) server_certificate: Option<String>,
     pub(crate) long_as_max: Option<usize>,
+    pub(crate) vector_type_support: Option<mssql_tds::connection::client_context::VectorVersion>,
 }
 
 impl ConnectionParams {
@@ -317,6 +319,17 @@ impl ConnectionParams {
                 if long_as_max == 1 { "yes" } else { "no" }
             ));
         }
+        if let Some(version) = self.vector_type_support {
+            use mssql_tds::connection::client_context::VectorVersion;
+            parts.push(format!(
+                "VectorTypeSupport={}",
+                match version {
+                    VectorVersion::Off => "off",
+                    VectorVersion::V1 => "v1",
+                    VectorVersion::V2 => "v2",
+                }
+            ));
+        }
 
         parts.join(";")
     }
@@ -365,6 +378,7 @@ impl fmt::Debug for ConnectionParams {
             .field("host_name_in_certificate", &self.host_name_in_certificate)
             .field("server_certificate", &self.server_certificate)
             .field("long_as_max", &self.long_as_max)
+            .field("vector_type_support", &self.vector_type_support)
             .finish()
     }
 }
@@ -429,6 +443,7 @@ const MAPPED_KEYS: &[(&str, ConnAttrKey)] = &[
     ("hostnameincertificate", ConnAttrKey::HostNameInCert),
     ("servercertificate", ConnAttrKey::ServerCertificate),
     ("longasmax", ConnAttrKey::LongAsMax),
+    ("vectortypesupport", ConnAttrKey::VectorTypeSupport),
 ];
 
 fn classify_key(lower: &str) -> KeyClass {
@@ -544,9 +559,28 @@ fn assign_value(
             // Like msodbcsql's checkbox keyword, only "yes" enables the option.
             params.long_as_max = Some(usize::from(is_yes(value)));
         }
+        ConnAttrKey::VectorTypeSupport => {
+            validate_attr(lower, value, &["off", "v1", "v2"])?;
+            params.vector_type_support = vector_type_support(value);
+        }
         ConnAttrKey::Count => {}
     }
     Ok(())
+}
+
+pub(crate) fn vector_type_support(
+    value: &str,
+) -> Option<mssql_tds::connection::client_context::VectorVersion> {
+    use mssql_tds::connection::client_context::VectorVersion;
+    if value.eq_ignore_ascii_case("off") {
+        Some(VectorVersion::Off)
+    } else if value.eq_ignore_ascii_case("v1") {
+        Some(VectorVersion::V1)
+    } else if value.eq_ignore_ascii_case("v2") {
+        Some(VectorVersion::V2)
+    } else {
+        None
+    }
 }
 
 /// Parse an ODBC connection string into [`ConnectionParams`].
@@ -831,6 +865,40 @@ fn parse_uint_in_range(
 mod tests {
     use super::*;
     use crate::test_support::cs;
+
+    #[test]
+    fn vector_keyword_validates_case_insensitive_values_and_first_wins() {
+        use mssql_tds::connection::client_context::VectorVersion;
+        for (value, expected) in [
+            ("OFF", VectorVersion::Off),
+            ("V1", VectorVersion::V1),
+            ("v2", VectorVersion::V2),
+        ] {
+            let (params, warnings) = parse_connection_string(&cs(&format!(
+                "Server=h;vEcToRtYpEsUpPoRt={value};VectorTypeSupport=bad"
+            )))
+            .unwrap();
+            assert!(!warnings);
+            assert_eq!(params.vector_type_support, Some(expected));
+            let (roundtrip, warnings) =
+                parse_connection_string(&cs(&params.fmt_as_odbc_conn_str())).unwrap();
+            assert!(!warnings);
+            assert_eq!(roundtrip.vector_type_support, Some(expected));
+        }
+        for value in ["bad", "1", "v3"] {
+            assert!(
+                parse_connection_string(&cs(&format!("Server=h;VectorTypeSupport={value}")))
+                    .is_err()
+            );
+        }
+        assert!(
+            parse_connection_string(&cs("Server=h"))
+                .unwrap()
+                .0
+                .vector_type_support
+                .is_none()
+        );
+    }
 
     #[test]
     fn long_as_max_is_case_insensitive_first_wins_and_only_yes_enables() {
