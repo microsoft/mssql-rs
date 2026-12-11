@@ -70,7 +70,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      objects, can block or deadlock (Msg 1205) with another test's DDL. The `system_health`
      session's `xml_deadlock_report` names the resource.
    - **Recovery / generation:** recovery triggered by the call itself or by a sibling in between,
-     and state captured under the old connection generation reused afterwards.
+     and state captured under the old connection generation reused afterwards (including physical
+     connection IDs, connection traces, and negotiated feature/transport settings read on an idle
+     primary or checked by connection-affinity RPCs).
    - **Transport:** TCP, named pipes, shared memory and strict TLS (TDS 8) are each a distinct
      path for framing, timeouts, recovery and data-source resolution. A feature verified over one
      says nothing about the others. A rule on what one write may hold is keyed on the transport

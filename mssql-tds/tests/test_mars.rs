@@ -5584,6 +5584,128 @@ async fn mock_mars_active_streamed_write_rejects_conflicting_transaction_and_cur
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// After idle MARS session recovery — whether triggered by the primary itself
+/// or by a sibling `TdsRequest` — the primary client's physical connection ID,
+/// `ConnectionTrace`, and negotiated feature settings reflect the replacement
+/// physical connection. `execute_stored_procedure_on_connection(..., old_id)`
+/// rejects the stale ID with `UsageError` without sending an RPC on the
+/// replacement connection, while the new ID succeeds.
+#[tokio::test]
+async fn mock_mars_recovery_refreshes_connection_identity_trace_and_negotiated_settings() {
+    use mssql_tds::trace_context::ConnectionTrace;
+
+    for sibling_recovers in [false, true] {
+        let case = format!("sibling_recovers={sibling_recovers}");
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        {
+            let mut reg = registry.lock().await;
+            reg.register("SELECT 1", int_rows_response("v", &[1]));
+            reg.register("dbo.sp_affinity", int_rows_response("v", &[7]));
+            reg.set_session_recovery(true);
+            reg.set_json_ack(None);
+        }
+        let trace = std::sync::Arc::new(ConnectionTrace::default());
+        let mut ctx = mars_context(addr);
+        ctx.connect_retry_count = 1;
+        ctx.connect_retry_interval = 0;
+        ctx.set_connection_trace(std::sync::Arc::clone(&trace));
+        let mut client = connect_client(ctx, addr).await.expect("MARS connect");
+
+        let old_id = client.client_connection_id();
+        assert_eq!(trace.client_connection_id(), Some(old_id), "{case}");
+        assert_eq!(client.negotiated_json_version(), None, "{case}");
+
+        // Replacement physical login negotiates JSON v1.
+        registry.lock().await.set_json_ack(Some(vec![1]));
+        let mut sibling = client.create_request().unwrap();
+        client.abort_mars_transport();
+        assert!(client.mars_awaits_recovery(), "{case}");
+
+        if sibling_recovers {
+            assert_eq!(
+                sibling.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows,
+                "{case}"
+            );
+            sibling.close_query().await.unwrap();
+            assert_eq!(client.connection_recovery_count(), 1, "{case}");
+            // Even before any primary command runs, the idle primary and trace
+            // must reflect the replacement physical connection.
+            let new_id = client.client_connection_id();
+            assert_ne!(new_id, old_id, "{case}: idle primary kept old id");
+            assert_eq!(
+                trace.client_connection_id(),
+                Some(new_id),
+                "{case}: trace kept old id after sibling recovery"
+            );
+            assert_eq!(
+                client.negotiated_json_version(),
+                Some(1),
+                "{case}: idle primary kept old json version"
+            );
+        }
+        drop(sibling);
+
+        let stale_err = client
+            .execute_stored_procedure_on_connection(
+                "dbo.sp_affinity".to_string(),
+                None,
+                None,
+                (),
+                old_id,
+            )
+            .await
+            .expect_err(&format!("{case}: old connection id must be rejected"));
+        assert!(
+            matches!(stale_err, Error::UsageError(_)),
+            "{case}: expected UsageError, got {stale_err:?}"
+        );
+        assert_eq!(client.connection_recovery_count(), 1, "{case}");
+        assert_eq!(
+            client.active_mars_request_count(),
+            0,
+            "{case}: rejected affinity RPC must release primary session"
+        );
+        let new_id = client.client_connection_id();
+        assert_ne!(new_id, old_id, "{case}");
+        assert_eq!(trace.client_connection_id(), Some(new_id), "{case}");
+        assert_eq!(client.negotiated_json_version(), Some(1), "{case}");
+
+        let sent_on_recovered = requests_on_the_recovered_connection(&store).await;
+        assert!(
+            sent_on_recovered.iter().all(|(ty, _)| *ty != 0x03),
+            "{case}: stale-id RPC must not be sent on replacement connection: {sent_on_recovered:?}"
+        );
+
+        // Positive control: the replacement connection's ID succeeds and sends the RPC.
+        let ok = client
+            .execute_stored_procedure_on_connection(
+                "dbo.sp_affinity".to_string(),
+                None,
+                None,
+                (),
+                new_id,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok, StatementResult::End, "{case}");
+        client.close_query().await.unwrap();
+        let sent_after = requests_on_the_recovered_connection(&store).await;
+        assert_eq!(
+            sent_after.iter().filter(|(ty, _)| *ty == 0x03).count(),
+            1,
+            "{case}: {sent_after:?}"
+        );
+
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+        let objections = mock_objections(&store).await;
+        assert!(objections.is_empty(), "{case}: {objections:?}");
+    }
+}
+
 /// A response whose final DONE arrives in a packet without EOM, followed by a
 /// packet carrying only EOM, has ended when that DONE is read: its outputs are
 /// kept and its session is cached once the last packet is read, with no

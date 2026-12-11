@@ -63,9 +63,11 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   small margin and fails with the timeout error, while rows that fit the budget still succeed.
 - Adopt the generation a request was admitted under. A path admitted with recovery allowed can
   return on a new connection generation, recovered by this call or by a sibling between the
-  validity check and the admission; never reuse a handle or session captured before it. Install
-  hooks and callbacks before starting the work that can fire them. Test recovery triggered by the
-  call, recovery by a sibling between check and admit, and a failure before the hook would exist.
+  validity check and the admission; never reuse a handle, session, physical connection ID,
+  negotiated feature setting, or connection trace captured before it. Install hooks and callbacks
+  before starting the work that can fire them. Test recovery triggered by the call, recovery by a
+  sibling between check and admit (checking idle primary getters, traces, and connection-affinity
+  rejection without sending), and a failure before the hook would exist.
 - Keep async futures compact: box large non-primitive fields in long-lived client-context structs
   and respect workspace `large_futures` / `await_holding_lock` lints.
 - Keep `test-util` helpers gated behind `#[cfg(any(test, feature = "test-util"))]` — never leak

@@ -1517,7 +1517,7 @@ impl TdsClient {
         if !preserve_transaction {
             self.execution_context.set_transaction_descriptor(0);
         }
-        mars.sync_env_into_settings(&mut self.negotiated_settings);
+        mars.sync_negotiated_and_env(&mut self.negotiated_settings);
         Ok(())
     }
 
@@ -2527,7 +2527,7 @@ impl TdsClient {
             }
         }
         self.commit_mars_batch_env_if_dirty();
-        mars.sync_env_into_settings(&mut self.negotiated_settings);
+        mars.sync_negotiated_and_env(&mut self.negotiated_settings);
         self.execution_context
             .set_transaction_descriptor(mars.current_transaction_descriptor());
 
@@ -3117,21 +3117,33 @@ impl TdsClient {
     /// rejects mid-session packet-size changes), so this always reflects the
     /// value negotiated at login.
     pub fn packet_size(&self) -> u32 {
-        self.negotiated_settings.session_settings.packet_size
+        if let Some(mars) = &self.mars {
+            mars.with_negotiated(|ns| ns.session_settings.packet_size)
+        } else {
+            self.negotiated_settings.session_settings.packet_size
+        }
     }
 
     /// Returns whether application traffic remains encrypted after login.
     pub fn is_encrypted(&self) -> bool {
-        matches!(
-            self.transport.as_writer_ref().get_encryption_setting(),
-            NegotiatedEncryptionSetting::Mandatory | NegotiatedEncryptionSetting::Strict
-        )
+        if let Some(mars) = &self.mars {
+            mars.is_encrypted()
+        } else {
+            matches!(
+                self.transport.as_writer_ref().get_encryption_setting(),
+                NegotiatedEncryptionSetting::Mandatory | NegotiatedEncryptionSetting::Strict
+            )
+        }
     }
 
     /// Returns the SQL Server version reported in the `LOGINACK` token, if the
     /// server sent one during login.
     pub fn server_version(&self) -> Option<crate::core::Version> {
-        self.negotiated_settings.login_ack_server_version
+        if let Some(mars) = &self.mars {
+            mars.with_negotiated(|ns| ns.login_ack_server_version)
+        } else {
+            self.negotiated_settings.login_ack_server_version
+        }
     }
 
     /// Returns the instance name the server reported for itself during login
@@ -3143,7 +3155,11 @@ impl TdsClient {
     /// The GUID sent in PRELOGIN for the current physical connection.
     /// Changes after transparent recovery, but not after a pool reset.
     pub fn client_connection_id(&self) -> uuid::Uuid {
-        self.negotiated_settings.client_connection_id
+        if let Some(mars) = &self.mars {
+            mars.with_negotiated(|ns| ns.client_connection_id)
+        } else {
+            self.negotiated_settings.client_connection_id
+        }
     }
 
     /// Returns the character-set name from the latest `CHARACTER_SET`
@@ -3232,16 +3248,24 @@ impl TdsClient {
     /// it was not requested or the server declined it. Result sets carry
     /// classification only when this is `Some`.
     pub fn negotiated_data_classification_version(&self) -> Option<DataClassificationVersion> {
-        self.negotiated_settings
-            .session_settings
-            .data_classification_version()
+        if let Some(mars) = &self.mars {
+            mars.with_negotiated(|ns| ns.session_settings.data_classification_version())
+        } else {
+            self.negotiated_settings
+                .session_settings
+                .data_classification_version()
+        }
     }
 
     /// Native JSON version enabled for the current physical session.
     /// `None` means the server omitted the acknowledgement or returned version
     /// zero. Routing and session recovery replace this with the new login's value.
     pub fn negotiated_json_version(&self) -> Option<u8> {
-        self.negotiated_settings.session_settings.json_version()
+        if let Some(mars) = &self.mars {
+            mars.with_negotiated(|ns| ns.session_settings.json_version())
+        } else {
+            self.negotiated_settings.session_settings.json_version()
+        }
     }
 
     /// Moves the current result set's description out, for a request whose
@@ -3259,7 +3283,11 @@ impl TdsClient {
     /// VECTOR version enabled for the current physical session, or zero when
     /// the server did not acknowledge it. Recovery replaces the negotiated value.
     pub fn negotiated_vector_version(&self) -> u8 {
-        self.negotiated_settings.vector_version()
+        if let Some(mars) = &self.mars {
+            mars.with_negotiated(|ns| ns.vector_version())
+        } else {
+            self.negotiated_settings.vector_version()
+        }
     }
 
     /// Rows affected by the most recently executed statement.
@@ -3509,7 +3537,7 @@ impl TdsClient {
 
         let net = mars.checkout_session()?;
         self.transport = AnyTransport::network(net);
-        mars.sync_env_into_settings(&mut self.negotiated_settings);
+        mars.sync_negotiated_and_env(&mut self.negotiated_settings);
         self.execution_context
             .set_transaction_descriptor(mars.current_transaction_descriptor());
 

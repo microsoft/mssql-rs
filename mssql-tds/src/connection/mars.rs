@@ -1475,18 +1475,21 @@ impl MarsConnection {
     ) -> TdsResult<Box<TdsClient>> {
         let transport = match self.checkout_cached_or_open()? {
             CachedMarsSession::Client(mut client) => {
-                let current_login = self
-                    .negotiated_template
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .client_connection_id;
-                if client.negotiated_settings.client_connection_id != current_login {
-                    // Preserve the clean SMP session even if login settings changed.
+                let refreshed = {
                     let tmpl = self
                         .negotiated_template
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    client.negotiated_settings = Self::clone_negotiated_settings(&tmpl);
+                    if client.negotiated_settings.client_connection_id != tmpl.client_connection_id
+                    {
+                        // Preserve the clean SMP session even if login settings changed.
+                        client.negotiated_settings = Self::clone_negotiated_settings(&tmpl);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if refreshed {
                     client.set_mars_synced_env_version(None);
                 }
                 self.sync_env_into_client(&mut client);
@@ -1914,6 +1917,9 @@ impl MarsConnection {
                 "MARS connection was closed during recovery".to_string(),
             ));
         };
+        if let Some(trace) = &client_context.connection_trace {
+            trace.establish(new_settings.client_connection_id);
+        }
         recovering.settled = true;
         self.reset_notify.notify_waiters();
         info!(new_gen, "MARS idle session recovery succeeded");
@@ -2584,6 +2590,48 @@ impl MarsConnection {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .query_metadata_cache = QueryMetadataCache::new();
+    }
+
+    /// Reads the current physical connection's login-negotiated settings under
+    /// their lock without cloning them.
+    pub(crate) fn with_negotiated<R>(&self, read: impl FnOnce(&NegotiatedSettings) -> R) -> R {
+        read(
+            &self
+                .negotiated_template
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Returns whether the current physical MARS transport remains encrypted
+    /// after login.
+    pub(crate) fn is_encrypted(&self) -> bool {
+        matches!(
+            self.template
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .encryption,
+            Some(
+                crate::core::NegotiatedEncryptionSetting::Mandatory
+                    | crate::core::NegotiatedEncryptionSetting::Strict
+            )
+        )
+    }
+
+    /// Refreshes login-negotiated identity and feature settings in `ns` when
+    /// idle MARS recovery replaced the physical connection, then copies the
+    /// shared environment fields into `ns`.
+    pub(crate) fn sync_negotiated_and_env(&self, ns: &mut NegotiatedSettings) -> u64 {
+        {
+            let tmpl = self
+                .negotiated_template
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if ns.client_connection_id != tmpl.client_connection_id {
+                *ns = Self::clone_negotiated_settings(&tmpl);
+            }
+        }
+        self.sync_env_into_settings(ns)
     }
 
     /// Reads the connection-default environment under its lock without cloning it.
@@ -6637,6 +6685,75 @@ mod tests {
         );
 
         lease.release();
+        client.close_connection().await.unwrap();
+        peer.abort();
+    }
+
+    /// After idle MARS recovery replaces `negotiated_template` and `template`,
+    /// an idle primary client immediately reports the new physical connection's
+    /// identity, packet size, version, encryption, and negotiated feature
+    /// versions, and `sync_negotiated_and_env` updates its local
+    /// `negotiated_settings` (including `server_reported_name`).
+    #[tokio::test]
+    async fn primary_client_sees_all_recovered_negotiated_settings_and_encryption() {
+        use crate::core::NegotiatedEncryptionSetting;
+        use crate::message::features::data_classification::DataClassificationFeature;
+        use crate::message::features::jsonfeature::JsonFeature;
+        use crate::message::features::vectorfeature::VectorFeature;
+        use crate::message::login::Feature;
+        use crate::token::data_classification::DataClassificationVersion;
+
+        let (mut client, mars, peer) =
+            start_mars_duplex(|_sid, _pkt_type, _sql| DuplexReply::Tokens(tds_int_row_tokens(1)));
+
+        let old_id = client.client_connection_id();
+        assert!(!client.is_encrypted());
+        assert_eq!(client.negotiated_json_version(), None);
+        assert_eq!(client.negotiated_vector_version(), 0);
+        assert_eq!(client.negotiated_data_classification_version(), None);
+        assert_eq!(client.server_reported_name(), None);
+
+        // Simulate idle MARS recovery installing new physical login settings & template.
+        let new_id = uuid::Uuid::new_v4();
+        let new_version = Version::new(17, 0, 1000, 1);
+        let mut recovered = create_test_negotiated_settings_internal();
+        recovered.client_connection_id = new_id;
+        recovered.session_settings.packet_size = 8000;
+        recovered.login_ack_server_version = Some(new_version);
+        recovered.server_reported_name = Some("REPLICA_B".to_string());
+        let mut json = JsonFeature::default();
+        json.deserialize(&[1]).unwrap();
+        json.set_acknowledged(true);
+        let mut vector = VectorFeature::default();
+        vector.deserialize(&[2]).unwrap();
+        vector.set_acknowledged(true);
+        let mut dc = DataClassificationFeature::new(DataClassificationVersion::Version2);
+        dc.deserialize(&[0x02, 0x01]).unwrap();
+        dc.set_acknowledged(true);
+        recovered.session_settings.supported_features =
+            vec![Box::new(json), Box::new(vector), Box::new(dc)];
+        *mars.negotiated_template.lock().unwrap() = recovered;
+        mars.template.lock().unwrap().encryption = Some(NegotiatedEncryptionSetting::Mandatory);
+
+        // Idle primary getters immediately reflect the replacement physical connection.
+        assert_ne!(client.client_connection_id(), old_id);
+        assert_eq!(client.client_connection_id(), new_id);
+        assert_eq!(client.packet_size(), 8000);
+        assert_eq!(client.server_version(), Some(new_version));
+        assert!(client.is_encrypted());
+        assert_eq!(client.negotiated_json_version(), Some(1));
+        assert_eq!(client.negotiated_vector_version(), 2);
+        assert_eq!(
+            client.negotiated_data_classification_version(),
+            Some(DataClassificationVersion::Version2)
+        );
+
+        // Primary admission refreshes `negotiated_settings` including `server_reported_name`.
+        client.execute("SELECT 1".to_string(), ()).await.unwrap();
+        assert_eq!(client.server_reported_name(), Some("REPLICA_B"));
+        assert_eq!(client.negotiated_settings.client_connection_id, new_id);
+        client.close_query().await.unwrap();
+
         client.close_connection().await.unwrap();
         peer.abort();
     }

@@ -379,7 +379,7 @@ impl TdsClient {
                 }
                 self.execution_context
                     .set_transaction_descriptor(mars.current_transaction_descriptor());
-                mars.sync_env_into_settings(&mut self.negotiated_settings);
+                mars.sync_negotiated_and_env(&mut self.negotiated_settings);
                 return outcome.result;
             }
             // Child MARS session (e.g. `MarsSessionLease` in `mssql-odbc`):
