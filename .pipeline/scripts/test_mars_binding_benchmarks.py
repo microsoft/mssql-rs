@@ -63,7 +63,7 @@ class MockSmokeEvidenceTests(unittest.TestCase):
                 server.connections.append(SimpleNamespace(
                     addr=f"127.0.0.1:{50000 + len(server.connections)}",
                     mars_negotiated=negotiated, opened_sids=sids,
-                    protocol_violations=violations[0] if violations else []))
+                    protocol_violations=violations[0] if violations else [], transport_closed=True))
             return {"fetchone": None}
 
         env = {"DB_HOST": "127.0.0.1", "DB_PORT": "1433", "DB_INTEGRATED_SECURITY": "false"}
@@ -108,6 +108,44 @@ class MockSmokeEvidenceTests(unittest.TestCase):
                     self.run_smoke(opened)
                 self.assertEqual(str(raised.exception), expected)
 
+    def test_each_leg_waits_until_the_mock_closed_its_connections(self):
+        # The mock records a connection's last frames, here a FIN with the wrong SEQNUM, after the
+        # client process exits: the leg's first two looks find the connection still open.
+        fin = "SMP FIN SEQNUM 0 on SID 1 is not the last DATA SEQNUM 2 (MC-SMP 2.2.1, 3.1.5.1.3)"
+        connection = SimpleNamespace(addr="127.0.0.1:50000", mars_negotiated=True, opened_sids=[0, 1],
+                                     protocol_violations=[], transport_closed=False)
+        looks = []
+
+        def get_connections():
+            looks.append(None)
+            if len(looks) == 4:
+                connection.protocol_violations, connection.transport_closed = [fin], True
+            return [connection] if len(looks) > 1 else []
+
+        server = SimpleNamespace(get_connections=get_connections)
+        with mock.patch.object(runner, "measure", lambda *args: {"overlap_two_fetchmany": None}), \
+                self.assertRaises(ValueError) as raised:
+            runner.measure_leg(server, {"overlap": []}, "python", "overlap", None, True, None)
+        self.assertEqual(str(raised.exception),
+                         f"python/overlap: mock recorded client protocol violations: {{'127.0.0.1:50000': ['{fin}']}}")
+        self.assertEqual(len(looks), 4)
+
+    def test_a_leg_fails_when_the_mock_never_closes_its_connection(self):
+        connection = SimpleNamespace(addr="127.0.0.1:50000", mars_negotiated=False, opened_sids=[],
+                                     protocol_violations=[], transport_closed=False)
+        server = SimpleNamespace(get_connections=lambda: [connection] if server.looked else [])
+
+        def measure(*args):
+            server.looked = True
+            return {"fetchone": None}
+
+        server.looked = False
+        with mock.patch.object(runner, "measure", measure), mock.patch.object(runner, "CLOSE_TIMEOUT_SECONDS", 0), \
+                self.assertRaises(ValueError) as raised:
+            runner.measure_leg(server, {"off": []}, "python", "off", None, True, None)
+        self.assertEqual(str(raised.exception),
+                         "python/off: mock connections still open after the leg ended: ['127.0.0.1:50000']")
+
     def test_legs_run_one_at_a_time(self):
         # The workloads' catalog row sources deadlock beside another session's DDL.
         server = SimpleNamespace(connections=[])
@@ -123,7 +161,8 @@ class MockSmokeEvidenceTests(unittest.TestCase):
                 negotiated, sids = opened[mode]
                 server.connections.append(SimpleNamespace(
                     addr=f"127.0.0.1:{50000 + len(server.connections)}",
-                    mars_negotiated=negotiated, opened_sids=sids, protocol_violations=[]))
+                    mars_negotiated=negotiated, opened_sids=sids, protocol_violations=[],
+                    transport_closed=True))
                 legs.append((binding, mode))
                 return dict.fromkeys(runner.WORKLOADS[binding][mode == "overlap"])
             finally:

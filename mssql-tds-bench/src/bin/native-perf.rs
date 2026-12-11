@@ -1033,6 +1033,30 @@ fn mock_conformance<'a>(connections: impl IntoIterator<Item = (u64, &'a [String]
     Err(format!("mock recorded client protocol violations: {broken:?}").into())
 }
 
+/// Polls `open`, the mock connections whose handlers are still running, until none is. The mock
+/// records a connection's last frames, such as its FINs, after the benchmark process exits, and
+/// stopping the server does not wait for its handlers.
+#[cfg(any(test, feature = "mock-smoke"))]
+fn wait_until_closed(
+    mut open: impl FnMut() -> Vec<u64>,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let still_open = open();
+        if still_open.is_empty() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "mock connections {still_open:?} were still open after their benchmarks exited"
+            )
+            .into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {

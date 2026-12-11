@@ -1,12 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::{MockEvidence, Result, mock_conformance, mock_evidence, read_json, run_modes};
+use super::{
+    MockEvidence, Result, mock_conformance, mock_evidence, read_json, run_modes, wait_until_closed,
+};
 use mssql_mock_tds::{
     ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SmpMockConfig, SqlDataType,
 };
 use serde_json::json;
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path, time::Duration};
 
 pub(super) fn run(results: &Path) -> Result<()> {
     let runtime = mssql_tds_bench::runtime();
@@ -56,6 +58,14 @@ pub(super) fn run(results: &Path) -> Result<()> {
         .map_err(|_| "mock server exited before shutdown")?;
     runtime.block_on(server_task)??;
     evidence?;
+    wait_until_closed(
+        || {
+            let store = runtime.block_on(store.lock());
+            let open = store.all().keys().copied();
+            open.filter(|id| !store.is_transport_closed(*id)).collect()
+        },
+        Duration::from_secs(30),
+    )?;
     let store = runtime.block_on(store.lock());
     let (mut ordinary_legs, mut overlap, mut violations) = (Vec::new(), Vec::new(), Vec::new());
     for id in store.all().keys() {

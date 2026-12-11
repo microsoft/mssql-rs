@@ -4,7 +4,7 @@
 use super::{
     Gate, MockEvidence, Run, Sample, allocations, applied_rules, check_historical, command,
     confirmation_ids, decide, median, mock_conformance, mock_evidence, native_source_changes,
-    pair_result, records, shares, valid_model, valid_server_cpu,
+    pair_result, records, shares, valid_model, valid_server_cpu, wait_until_closed,
 };
 use crate::allowances::Allowances;
 use crate::limits::{Dec, Kind, Pair, Rule, judge};
@@ -791,5 +791,26 @@ fn mock_smoke_fails_on_a_protocol_violation_the_mock_tolerated() {
     assert_eq!(
         error,
         r#"mock recorded client protocol violations: [(2, ["SMP FIN SEQNUM 0 on SID 1 is not the last DATA SEQNUM 2 (MC-SMP 2.2.1, 3.1.5.1.3)"])]"#
+    );
+}
+
+#[test]
+fn mock_smoke_reads_the_mock_only_once_it_closed_every_connection() {
+    let mut looks = 0;
+    wait_until_closed(
+        || {
+            looks += 1;
+            if looks < 3 { vec![7] } else { Vec::new() }
+        },
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(looks, 3);
+    let error = wait_until_closed(|| vec![7, 9], std::time::Duration::ZERO)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "mock connections [7, 9] were still open after their benchmarks exited"
     );
 }

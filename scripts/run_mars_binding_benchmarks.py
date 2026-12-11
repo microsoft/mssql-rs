@@ -14,8 +14,11 @@ import secrets
 import statistics
 import subprocess
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
+# The mock records a connection's last frames, such as its FINs, after the client exits.
+CLOSE_TIMEOUT_SECONDS = 30
 WORKLOADS = {
     "rust": ({"stream_100k_rows", "buffered_100k_rows", "into_row_stream_100k_rows"},
              {"mars_overlap_two_50k_rows"}),
@@ -107,16 +110,30 @@ def measure(binding, mode, directory, smoke, rust):
     return {name: None if smoke else statistics.median(values) for name, values in samples.items()}
 
 
+def closed_connections(server, prior, leg):
+    """The mock connections this leg opened, once the mock has closed each one."""
+    deadline = time.monotonic() + CLOSE_TIMEOUT_SECONDS
+    while True:
+        opened = [c for c in server.get_connections() if c.addr not in prior]
+        still_open = [c.addr for c in opened if not c.transport_closed]
+        if not still_open:
+            return opened
+        if time.monotonic() >= deadline:
+            raise ValueError(f"{leg}: mock connections still open after the leg ended: {still_open}")
+        time.sleep(0.05)
+
+
 def measure_leg(server, contacts, binding, mode, directory, smoke, rust):
     """measure(), recording (MARS negotiated, distinct SIDs) for each mock connection this leg opened.
 
     The mock answers some client protocol violations as a server may and only records them,
-    so each of the leg's connections must also have none.
+    so each of the leg's connections must also have none. It records a connection's last
+    frames after the client exits, so the check waits until the mock has closed each one.
     """
     prior = {c.addr for c in server.get_connections()} if server is not None else set()
     result = measure(binding, mode, directory, smoke, rust)
     if server is not None:
-        opened = [c for c in server.get_connections() if c.addr not in prior]
+        opened = closed_connections(server, prior, f"{binding}/{mode}")
         broken = {c.addr: list(c.protocol_violations) for c in opened if c.protocol_violations}
         if broken:
             raise ValueError(f"{binding}/{mode}: mock recorded client protocol violations: {broken}")
