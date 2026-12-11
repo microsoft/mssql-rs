@@ -2364,6 +2364,25 @@ impl MarsConnection {
     /// closed for good by then, so no later request on it can find the server
     /// session in the kill state (spec-ambiguities.md, MC-SMP 3.1.4.4).
     pub(crate) async fn close_graceful(&self) -> TdsResult<()> {
+        struct GracefulCloseGuard<'a> {
+            mars: &'a MarsConnection,
+            completed: bool,
+        }
+        impl Drop for GracefulCloseGuard<'_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let mux = Arc::clone(
+                        &self
+                            .mars
+                            .multiplexer
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner),
+                    );
+                    mux.abort();
+                }
+            }
+        }
+
         let cached = {
             let mut lc = self.lifecycle.lock();
             *lc = ConnectionLifecycleState::BrokenUnrecoverable;
@@ -2377,6 +2396,14 @@ impl MarsConnection {
                 .clear()
         };
         drop(cached);
+        // Armed before the first `.await`: if an outer timeout or cancellation
+        // drops this future during cleanup join or `mux.shutdown(true)`, the
+        // inner timer is dropped too and the queued shutdown cannot preempt a
+        // mid-frame write, so `Drop` must abort the multiplexer.
+        let mut close_guard = GracefulCloseGuard {
+            mars: self,
+            completed: false,
+        };
         self.reset_notify.notify_waiters();
         self.idle_notify.notify_waiters();
 
@@ -2416,10 +2443,14 @@ impl MarsConnection {
         // The shutdown command waits behind any frame the driver is writing; a
         // peer that stopped reading would otherwise hold close open forever.
         match tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, mux.shutdown(true)).await {
-            Ok(result) => result,
+            Ok(result) => {
+                close_guard.completed = true;
+                result
+            }
             Err(_) => {
                 warn!("MARS graceful shutdown timed out; aborting the physical transport");
                 mux.abort();
+                close_guard.completed = true;
                 Err(Error::TimeoutError(TimeoutErrorType::String(
                     "MARS graceful shutdown timed out; the transport was aborted".to_string(),
                 )))
@@ -6327,6 +6358,177 @@ mod tests {
         })
         .await
         .expect("the physical stream is aborted");
+    }
+
+    /// An outer timeout cancelling `TdsClient::close_connection()` while the
+    /// driver is wedged mid-frame (or while `close_graceful` is joining cleanup
+    /// tasks) drops the inner shutdown timer; the close drop guard must still
+    /// abort the multiplexer and mark the primary transport dead even when the
+    /// caller retains the client. A non-cancelled graceful close on a healthy
+    /// stream must complete cleanly without aborting the stream.
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_close_connection_aborts_wedged_transport_while_client_retained() {
+        use crate::connection::transport::any_transport::AnyTransport;
+        use crate::connection::transport::network_transport::NetworkTransport;
+
+        // 1. Cancelled during `mux.shutdown(true)` while driver is wedged mid-frame,
+        // with `client` and `mars` both retained.
+        {
+            let aborted = Arc::new(AtomicBool::new(false));
+            let mux = SmpMultiplexer::start(
+                Box::new(WedgedStream {
+                    accepted: 0,
+                    limit: 8,
+                    aborted: Arc::clone(&aborted),
+                }),
+                INITIAL_SMP_WINDOW,
+            );
+            let template = test_template();
+            let ns = create_test_negotiated_settings_internal();
+            let mars = MarsConnection::new(
+                Arc::clone(&mux),
+                template.clone(),
+                &ns,
+                RecoveryContext::new(),
+            );
+            let mut client = TdsClient::new_mars_primary_for_test(
+                AnyTransport::network(NetworkTransport::from_smp_template_parked(&template)),
+                ns,
+                Arc::clone(&mars),
+            );
+            // 16-byte SYN stalls after 8 bytes so `mux.shutdown(true)` blocks.
+            let session = mux.open_session().unwrap();
+            tokio::task::yield_now().await;
+            assert!(!aborted.load(Ordering::SeqCst));
+
+            let cancelled =
+                tokio::time::timeout(Duration::from_millis(100), client.close_connection()).await;
+            assert!(
+                cancelled.is_err(),
+                "outer timeout must cancel wedged close_connection before GRACEFUL_SHUTDOWN_TIMEOUT"
+            );
+
+            // Client and MarsConnection are intentionally still retained here.
+            assert!(mars.is_dead());
+            assert!(client.is_connection_dead());
+            assert!(
+                client.transport.connection_known_dead(),
+                "cancelled primary close_connection must still mark transport known-dead"
+            );
+            assert!(matches!(
+                session.recv_data().await,
+                Err(Error::ConnectionClosed(_))
+            ));
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !aborted.load(Ordering::SeqCst) || mux.read_cell().is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "cancelled close_connection must abort the wedged physical stream even while client is retained",
+            );
+            drop(session);
+            drop(client);
+            drop(mars);
+            drop(mux);
+        }
+
+        // 2. Cancelled during the `cleanup_tasks` join phase before reaching `mux.shutdown(true)`.
+        {
+            let aborted = Arc::new(AtomicBool::new(false));
+            let mux = SmpMultiplexer::start(
+                Box::new(WedgedStream {
+                    accepted: 0,
+                    limit: 8,
+                    aborted: Arc::clone(&aborted),
+                }),
+                INITIAL_SMP_WINDOW,
+            );
+            let template = test_template();
+            let ns = create_test_negotiated_settings_internal();
+            let mars = MarsConnection::new(
+                Arc::clone(&mux),
+                template.clone(),
+                &ns,
+                RecoveryContext::new(),
+            );
+            let mut client = TdsClient::new_mars_primary_for_test(
+                AnyTransport::network(NetworkTransport::from_smp_template_parked(&template)),
+                ns,
+                Arc::clone(&mars),
+            );
+            // Seed a non-retiring pending cleanup task so Phase A blocks until cancelled.
+            mars.cleanup_tasks
+                .lock()
+                .unwrap()
+                .spawn(std::future::pending::<()>());
+            let session = mux.open_session().unwrap();
+            tokio::task::yield_now().await;
+
+            let cancelled =
+                tokio::time::timeout(Duration::from_millis(100), client.close_connection()).await;
+            assert!(cancelled.is_err());
+
+            // Client and MarsConnection are still retained.
+            assert!(mars.is_dead());
+            assert!(client.transport.connection_known_dead());
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !aborted.load(Ordering::SeqCst) || mux.read_cell().is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("cancelling close_connection during cleanup_tasks join must still abort mux");
+            drop(session);
+            drop(client);
+            drop(mars);
+            drop(mux);
+        }
+
+        // 3. Control: non-cancelled graceful close on a healthy stream completes
+        // without calling `stream.abort()`.
+        {
+            let aborted = Arc::new(AtomicBool::new(false));
+            let mux = SmpMultiplexer::start(
+                Box::new(WedgedStream {
+                    accepted: 0,
+                    limit: 4096,
+                    aborted: Arc::clone(&aborted),
+                }),
+                INITIAL_SMP_WINDOW,
+            );
+            let template = test_template();
+            let ns = create_test_negotiated_settings_internal();
+            let mars = MarsConnection::new(
+                Arc::clone(&mux),
+                template.clone(),
+                &ns,
+                RecoveryContext::new(),
+            );
+            let mut client = TdsClient::new_mars_primary_for_test(
+                AnyTransport::network(NetworkTransport::from_smp_template_parked(&template)),
+                ns,
+                Arc::clone(&mars),
+            );
+            let _session = mux.open_session().unwrap();
+            tokio::task::yield_now().await;
+
+            client.close_connection().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while mux.read_cell().is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("driver exits cleanly after graceful close");
+            assert!(mars.is_dead());
+            assert!(client.transport.connection_known_dead());
+            assert!(
+                !aborted.load(Ordering::SeqCst),
+                "clean graceful close must not invoke stream.abort()"
+            );
+        }
     }
 
     /// Clean `MarsSessionLease` checkouts reuse the cached `Box<TdsClient>`

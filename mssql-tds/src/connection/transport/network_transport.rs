@@ -2412,22 +2412,39 @@ impl NetworkTransport {
 
     pub(crate) async fn close_transport(&mut self) -> TdsResult<()> {
         self.retire_if_request_may_be_active("was closed without being settled");
-        match self.stream.as_mut() {
-            Some(TransportIo::Direct(stream)) => {
-                stream.shutdown().await?;
-            }
-            // Dropping the session below queues its FIN (MC-SMP 3.1.4.4) behind its
-            // committed DATA, unless the connection was just retired, without
-            // waiting for the wire: a peer that stopped reading another session's
-            // frame must not hold the close open.
-            Some(TransportIo::Smp(_)) | None => {}
-        }
-        // Drop the stream and record the closed state. `connection_known_dead()`
-        // surfaces this to connection pools so they don't reuse a closed
-        // connection; the live `is_connection_dead()` poll also reports dead
-        // once the stream is gone.
-        self.stream = None;
+        // Take ownership before any `.await` so cancelling or failing `shutdown`
+        // still detaches, aborts, and drops the physical stream even if the
+        // caller retains this transport.
+        let stream = self.stream.take();
+        self.extractable_stream_handle = None;
         self.set_known_dead();
+        // Dropping an `Smp` stream here queues its FIN (MC-SMP 3.1.4.4) behind
+        // its committed DATA, unless the connection was just retired, without
+        // waiting for the wire: a peer that stopped reading another session's
+        // frame must not hold the close open.
+        if let Some(TransportIo::Direct(mut stream)) = stream {
+            struct AbortDirectOnDrop<'a> {
+                stream: &'a mut SharedStream,
+                completed: bool,
+            }
+            impl Drop for AbortDirectOnDrop<'_> {
+                fn drop(&mut self) {
+                    if !self.completed {
+                        self.stream.abort();
+                    }
+                }
+            }
+            let mut guard = AbortDirectOnDrop {
+                stream: &mut stream,
+                completed: false,
+            };
+            let res = guard.stream.shutdown().await;
+            if res.is_ok() {
+                guard.completed = true;
+            }
+            drop(guard);
+            res?;
+        }
         Ok(())
     }
 
@@ -5722,6 +5739,148 @@ pub(crate) mod tests {
         assert!(transport.stream.is_none());
         assert!(transport.extractable_stream_handle.is_none());
         assert!(transport.connection_known_dead());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_transport_aborts_and_drops_direct_stream_on_cancel_or_error_but_not_clean_close()
+    {
+        use crate::connection::transport::tds_transport::TdsTransport;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        enum ShutdownMode {
+            Pending,
+            Error,
+            ReadyOk,
+        }
+
+        struct ShutdownTestStream {
+            mode: ShutdownMode,
+            aborted: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for ShutdownTestStream {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl AsyncRead for ShutdownTestStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl AsyncWrite for ShutdownTestStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                match self.mode {
+                    ShutdownMode::Pending => Poll::Pending,
+                    ShutdownMode::Error => Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "shutdown failed",
+                    ))),
+                    ShutdownMode::ReadyOk => Poll::Ready(Ok(())),
+                }
+            }
+        }
+
+        impl Stream for ShutdownTestStream {
+            fn abort(&mut self) {
+                self.aborted.store(true, Ordering::SeqCst);
+            }
+            fn tls_handshake_starting(&mut self) {}
+            fn tls_handshake_completed(&mut self) {}
+            fn delimits_writes(&self) -> bool {
+                false
+            }
+        }
+
+        fn make_transport(
+            mode: ShutdownMode,
+        ) -> (NetworkTransport, Arc<AtomicBool>, Arc<AtomicBool>) {
+            let aborted = Arc::new(AtomicBool::new(false));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let context = ClientContext::default();
+            let transport = NetworkTransport::new(
+                Box::new(ShutdownTestStream {
+                    mode,
+                    aborted: Arc::clone(&aborted),
+                    dropped: Arc::clone(&dropped),
+                }),
+                SslHandler {
+                    server_host_name: context.transport_context.get_server_name().clone(),
+                    encryption_options: context.encryption_options.clone(),
+                },
+                context.packet_size as u32,
+                context.encryption_options.mode,
+                false,
+            );
+            (transport, aborted, dropped)
+        }
+
+        // 1. Cancelled via outer timeout while transport is retained: aborts and drops stream.
+        {
+            let (mut transport, aborted, dropped) = make_transport(ShutdownMode::Pending);
+            let res =
+                tokio::time::timeout(Duration::from_millis(50), transport.close_transport()).await;
+            assert!(res.is_err());
+            assert!(transport.stream.is_none());
+            assert!(transport.connection_known_dead());
+            assert!(
+                aborted.load(Ordering::SeqCst),
+                "cancelled direct close_transport must abort stream"
+            );
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "cancelled direct close_transport must drop stream while transport is retained"
+            );
+        }
+
+        // 2. Error from poll_shutdown: still aborts, drops stream, and marks dead.
+        {
+            let (mut transport, aborted, dropped) = make_transport(ShutdownMode::Error);
+            let res = transport.close_transport().await;
+            assert!(res.is_err());
+            assert!(transport.stream.is_none());
+            assert!(transport.connection_known_dead());
+            assert!(aborted.load(Ordering::SeqCst));
+            assert!(dropped.load(Ordering::SeqCst));
+        }
+
+        // 3. Control: clean shutdown completes Ok(()) without invoking abort().
+        {
+            let (mut transport, aborted, dropped) = make_transport(ShutdownMode::ReadyOk);
+            transport.close_transport().await.unwrap();
+            assert!(transport.stream.is_none());
+            assert!(transport.connection_known_dead());
+            assert!(
+                !aborted.load(Ordering::SeqCst),
+                "clean direct close_transport must not call abort()"
+            );
+            assert!(dropped.load(Ordering::SeqCst));
+        }
     }
 
     impl AsyncRead for HookTrackingStream {

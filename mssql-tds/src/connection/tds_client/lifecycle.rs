@@ -231,12 +231,18 @@ impl TdsClient {
                     state.primary_reset_guard = None;
                     state.primary_token = None;
                 }
-                // Marked dead only once the connection is closed: a session marked
-                // dead while its request may still run retires the connection,
-                // which would turn this graceful close into an abort.
-                let closed = mars.close_graceful().await;
-                self.transport.mark_known_dead();
-                return closed;
+                // Marked dead only once the connection is closed (or this future
+                // is cancelled): a session marked dead while its request may still
+                // run retires the connection, which would turn this graceful close
+                // into an abort.
+                struct MarkDeadOnExit<'a>(&'a mut AnyTransport);
+                impl Drop for MarkDeadOnExit<'_> {
+                    fn drop(&mut self) {
+                        self.0.mark_known_dead();
+                    }
+                }
+                let _mark_dead = MarkDeadOnExit(&mut self.transport);
+                return mars.close_graceful().await;
             }
         }
         self.transport.mark_known_dead();

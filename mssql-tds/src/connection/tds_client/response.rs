@@ -150,9 +150,7 @@ impl TdsClient {
     /// `ConnectionClosed`, and after a transport loss it attempts session
     /// recovery when it is available. Closing the socket here is the wrong remedy:
     /// `close_transport` writes a TLS close_notify on a socket we just failed to
-    /// read from, and its `?` returns before `self.stream = None`, so a
-    /// swallowed error would leave the stream alive in exactly the degraded case
-    /// retirement exists for. This drain path only marks the session dead;
+    /// read from. This drain path only marks the session dead;
     /// interrupted writes additionally discard their transport without I/O.
     pub(super) fn retire_after_failed_drain(&mut self, error: &crate::error::Error) {
         if self.take_settled_drain_interruption(error) {

@@ -39,7 +39,13 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   server-side transaction is released through one RAII guard or one release path covering each
   `?`, early `return`, `break`, drop or cancellation at an `.await`, and timeout. For a server-side
   state change (BEGIN, SET, INSERT BULK), arm the guard *before* sending, disarm it only when the
-  server confirms, and retire the session or connection when it drops still armed. Before sending a
+  server confirms, and retire the session or connection when it drops still armed. For an async
+  graceful close or transport shutdown, take ownership of the stream or arm an abort-on-drop guard
+  before the first `.await` (and disarm it only once shutdown finishes cleanly) so an outer timeout
+  or cancellation that drops the future and its inner timer while the caller retains the client
+  still aborts the wedged transport and marks the handle dead without aborting a clean close; test
+  outer-timeout cancellation at every shutdown `.await` while retaining the client alongside a
+  non-cancelled clean-close control asserting `abort()` was not called. Before sending a
   shared connection-wide operation (such as a transaction request) from a wrapper handle that can
   retain an attached session from a direct-session escape hatch, settle any acknowledged carrier
   guard and release or settle any finished or abandoned non-open session first so a pending framing
