@@ -66,7 +66,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Charge every wait to one deadline. Derive one absolute deadline when an operation starts, from
   the caller's deadline or the operation's own timeout, and charge every await to it: admission,
   lock or barrier waits, the send and the response drain. A `timeout(budget, …)` whose budget is
-  not derived from the remaining deadline lets the total exceed the caller's timeout. Every helper
+  not derived from the remaining deadline lets the total exceed the caller's timeout, and when a
+  pre-send claim or settlement wait derives a fresh deadline for a step without an earlier clock,
+  carry that same deadline into the subsequent request so the wait is never lost between steps.
+  Every helper
   that waits on the operation's behalf takes that deadline as a parameter; a waiting helper whose
   signature accepts only a relative timeout cannot honor it, so treat that signature as a red
   flag. Work budgets follow the same rule: a poll, frame or byte cap is one per operation,

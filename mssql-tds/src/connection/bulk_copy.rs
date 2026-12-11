@@ -1295,6 +1295,7 @@ impl<'a> BulkCopy<'a> {
                 .as_ref()
                 .filter(|_| started_early)
                 .and_then(BulkCopyTimeoutState::deadline);
+            let mut batch_deadline = operation_deadline;
 
             // ═══════════════════════════════════════════════════════════════════
             // BEGIN TRANSACTION: Start internal transaction before each batch
@@ -1323,11 +1324,17 @@ impl<'a> BulkCopy<'a> {
                 // Another session may have begun a transaction since the check
                 // before the awaited metadata lookup; none can once this is claimed.
                 // A single-session connection has no other session to race with.
-                if claim.is_some()
-                    && let Err(error) = self.validate_transaction_state()
-                {
-                    self.client.extend_info_messages(accumulated_info);
-                    return Err(error);
+                if claim.is_some() {
+                    // Carry the claim's deadline into the batch so any settlement
+                    // wait counts against this batch's timeout even without
+                    // `start_timeout()`, without re-starting an early deadline.
+                    if batch_deadline.is_none() {
+                        batch_deadline = claim_deadline.map(tokio::time::Instant::into_std);
+                    }
+                    if let Err(error) = self.validate_transaction_state() {
+                        self.client.extend_info_messages(accumulated_info);
+                        return Err(error);
+                    }
                 }
                 claim
             } else {
@@ -1369,7 +1376,7 @@ impl<'a> BulkCopy<'a> {
                     dest_column_metadata.clone(),
                     self.options.clone(),
                     timeout_sec,
-                    operation_deadline,
+                    batch_deadline,
                     None,
                     batch_iter,
                     resolved_mappings,

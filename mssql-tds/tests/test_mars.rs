@@ -6252,6 +6252,194 @@ async fn mock_mars_child_session_rejects_shared_transaction_methods() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// Without `start_timeout()`, a MARS internal-transaction bulk copy's
+/// settlement wait (`claim_internal_mars_transaction`) must be deducted from
+/// the subsequent batch timeout (a 2 s copy waiting 1 s for a settling session
+/// and 1.5 s for its bulk response must time out at ~2 s instead of succeeding
+/// at 2.5 s), while a response fitting in the remaining budget still succeeds
+/// and an already-started `start_timeout()` is not double-charged.
+#[tokio::test]
+async fn mock_mars_bulk_copy_deducts_settlement_wait_from_batch_timeout() {
+    use mssql_tds::connection::bulk_copy::BulkCopy;
+
+    #[derive(Clone, Copy, Debug)]
+    struct Case {
+        label: &'static str,
+        on_request_session: bool,
+        started_early: bool,
+        timeout_secs: u64,
+        bulk_delay_ms: u64,
+        expect_timeout: bool,
+    }
+
+    let cases = [
+        Case {
+            label: "primary_at_write_overruns",
+            on_request_session: false,
+            started_early: false,
+            timeout_secs: 2,
+            bulk_delay_ms: 1500,
+            expect_timeout: true,
+        },
+        Case {
+            label: "primary_at_write_fits",
+            on_request_session: false,
+            started_early: false,
+            timeout_secs: 2,
+            bulk_delay_ms: 350,
+            expect_timeout: false,
+        },
+        Case {
+            label: "request_session_at_write_overruns",
+            on_request_session: true,
+            started_early: false,
+            timeout_secs: 2,
+            bulk_delay_ms: 1500,
+            expect_timeout: true,
+        },
+        Case {
+            label: "request_session_at_write_fits",
+            on_request_session: true,
+            started_early: false,
+            timeout_secs: 2,
+            bulk_delay_ms: 350,
+            expect_timeout: false,
+        },
+        Case {
+            label: "primary_started_early_fits_no_double_charge",
+            on_request_session: false,
+            started_early: true,
+            timeout_secs: 3,
+            bulk_delay_ms: 1300,
+            expect_timeout: false,
+        },
+        Case {
+            label: "primary_started_early_overruns",
+            on_request_session: false,
+            started_early: true,
+            timeout_secs: 2,
+            bulk_delay_ms: 1500,
+            expect_timeout: true,
+        },
+    ];
+
+    let run_case = |case: Case| async move {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        let settle_delay = Duration::from_millis(1000);
+        {
+            let mut reg = registry.lock().await;
+            reg.register(
+                "SELECT SETTLING",
+                int_rows_response("v", &[1]).with_delay(Duration::from_secs(5)),
+            );
+            reg.register(
+                ATTENTION_DELAY_KEY,
+                QueryResponse::select_one().with_delay(settle_delay),
+            );
+            reg.register(ENV_PROBE, env_probe_response("master", "us_english"));
+            reg.register(
+                "INSERT BULK [dbo].[t] ([id] int)",
+                QueryResponse::new(Vec::new(), Vec::new())
+                    .with_delay(Duration::from_millis(case.bulk_delay_ms)),
+            );
+            reg.set_update_count("INSERT BULK [dbo].[t] ([id] int)", 0);
+        }
+
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        // For request-session rows, acquire the session BEFORE dropping the
+        // settling sibling so admission is instant and only the settlement wait
+        // consumes time inside write_to_server_zerocopy.
+        let mut session_req = if case.on_request_session {
+            let mut req = client.create_request().unwrap();
+            let _ = req.acquire_session_mut(true, Some(30), None).await.unwrap();
+            Some(req)
+        } else {
+            None
+        };
+
+        let mut settling = client.create_request().unwrap();
+        let interrupted =
+            drop_once_received(&store, settling.execute("SELECT SETTLING".to_string(), ())).await;
+        assert!(interrupted.is_none(), "{}: delayed query", case.label);
+        drop(settling);
+        // Wait until the sibling's ATTENTION reaches the mock (so its 1 s
+        // delayed ACK is already armed), then clear ATTENTION_DELAY_KEY so a
+        // bulk-load timeout's own ATTENTION finishes promptly.
+        wait_for_smp_details(&store, |smp| {
+            smp.tds_packets.iter().any(|p| p.packet_type == 0x06)
+        })
+        .await;
+        registry.lock().await.register(
+            ATTENTION_DELAY_KEY,
+            QueryResponse::select_one().with_delay(Duration::ZERO),
+        );
+
+        let rows = [GatedIntRow {
+            value: 1,
+            gate: None,
+        }];
+        let timeout = Duration::from_secs(case.timeout_secs);
+        let started = std::time::Instant::now();
+        let outcome = if let Some(req) = session_req.as_mut() {
+            let session = req.acquire_session_mut(true, Some(30), None).await.unwrap();
+            let mut bulk = BulkCopy::new(session, "dbo.t")
+                .timeout(timeout)
+                .use_internal_transaction(true)
+                .with_destination_metadata_for_test(int_destination());
+            if case.started_early {
+                bulk.start_timeout_at(started);
+            }
+            bulk.write_to_server_zerocopy(rows).await.map(drop)
+        } else {
+            let mut bulk = BulkCopy::new(&mut client, "dbo.t")
+                .timeout(timeout)
+                .use_internal_transaction(true)
+                .with_destination_metadata_for_test(int_destination());
+            if case.started_early {
+                bulk.start_timeout_at(started);
+            }
+            bulk.write_to_server_zerocopy(rows).await.map(drop)
+        };
+        let took = started.elapsed();
+
+        drop(session_req);
+        let active_txn = client.has_active_transaction();
+        let dead = client.is_connection_dead();
+        let _ = client.close_connection().await;
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+        let objections = mock_objections(&store).await;
+        (case, outcome, took, active_txn, dead, objections)
+    };
+
+    let results = futures::future::join_all(cases.into_iter().map(run_case)).await;
+    let mut failures = Vec::new();
+    for (case, outcome, took, active_txn, dead, objections) in results {
+        let timeout = Duration::from_secs(case.timeout_secs);
+        let ok = if case.expect_timeout {
+            matches!(outcome, Err(Error::TimeoutError(_)))
+                && took >= timeout - Duration::from_millis(150)
+                && took < timeout + Duration::from_millis(600)
+        } else {
+            outcome.is_ok()
+                && took
+                    >= Duration::from_millis(900 + case.bulk_delay_ms)
+                        .saturating_sub(Duration::from_millis(150))
+                && took < timeout + Duration::from_millis(200)
+        };
+        if !ok || active_txn || dead || !objections.is_empty() {
+            failures.push(format!(
+                "{}: outcome={outcome:?} took={took:?} active_txn={active_txn} dead={dead} objections={objections:?}",
+                case.label
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// A response whose final DONE arrives in a packet without EOM, followed by a
 /// packet carrying only EOM, has ended when that DONE is read: its outputs are
 /// kept and its session is cached once the last packet is read, with no
