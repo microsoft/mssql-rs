@@ -1667,19 +1667,39 @@ impl TdsClient {
             .mars
             .as_ref()
             .ok_or_else(|| UsageError(format!("{method} requires a MARS-enabled connection")))?;
+        if self.mars_state.as_ref().is_some_and(|s| s.is_child_session) {
+            return Err(UsageError(format!(
+                "Cannot call {method} on a MARS child session; use the mutable transaction \
+                 methods (begin_transaction, commit_transaction, rollback_transaction, \
+                 save_transaction) or call {method} on the primary client"
+            )));
+        }
         if self.has_active_streamed_write() {
             return Err(UsageError(format!(
                 "Cannot call {method} while a streamed parameter write is active on this client"
             )));
         }
+        if self
+            .mars_state
+            .as_ref()
+            .is_some_and(|s| s.primary_reset_guard.is_some())
+        {
+            return Err(UsageError(format!(
+                "Cannot call {method} while this client carries an unsettled connection reset"
+            )));
+        }
         Ok(mars)
     }
 
-    /// Begins a shared connection-scoped transaction on a MARS connection via `&self`.
+    /// Begins a shared connection-scoped transaction on the primary MARS client via `&self`.
     ///
-    /// The server's informational messages for the request are discarded, as
-    /// `&self` leaves nowhere to keep them; use [`Self::begin_transaction`]
-    /// or a `TdsRequest` to read them.
+    /// Fails with [`UsageError`] on a MARS child session (`MarsSessionLease` or
+    /// `TdsRequest::acquire_session_mut`), where `&self` cannot settle that
+    /// session's carrier guard or framing tail; use the mutable transaction
+    /// methods (or `TdsRequest::begin_transaction_*` / `MarsHandle::execute_shared_transaction_request`)
+    /// there instead. The server's informational messages for the request are
+    /// discarded, as `&self` leaves nowhere to keep them; use
+    /// [`Self::begin_transaction`] or a `TdsRequest` to read them.
     pub async fn begin_transaction_shared<'a>(
         &self,
         isolation_level: TransactionIsolationLevel,
@@ -1699,7 +1719,10 @@ impl TdsClient {
         .await
     }
 
-    /// Commits the shared connection-scoped transaction on a MARS connection via `&self`.
+    /// Commits the shared connection-scoped transaction on the primary MARS client via `&self`.
+    ///
+    /// Fails with [`UsageError`] on a MARS child session; see
+    /// [`Self::begin_transaction_shared`].
     pub async fn commit_transaction_shared<'a>(
         &self,
         name: Option<String>,
@@ -1718,7 +1741,10 @@ impl TdsClient {
         .await
     }
 
-    /// Rolls back the shared connection-scoped transaction on a MARS connection via `&self`.
+    /// Rolls back the shared connection-scoped transaction on the primary MARS client via `&self`.
+    ///
+    /// Fails with [`UsageError`] on a MARS child session; see
+    /// [`Self::begin_transaction_shared`].
     pub async fn rollback_transaction_shared<'a>(
         &self,
         name: Option<String>,
@@ -1737,7 +1763,10 @@ impl TdsClient {
         .await
     }
 
-    /// Creates a transaction savepoint on a MARS connection via `&self`.
+    /// Creates a transaction savepoint on the primary MARS client via `&self`.
+    ///
+    /// Fails with [`UsageError`] on a MARS child session; see
+    /// [`Self::begin_transaction_shared`].
     pub async fn save_transaction_shared(&self, name: String) -> TdsResult<()> {
         let mars = self.mars_for_shared_transaction("save_transaction_shared")?;
         mars.execute_shared_transaction_request(

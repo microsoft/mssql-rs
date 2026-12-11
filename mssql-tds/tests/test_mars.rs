@@ -6048,6 +6048,210 @@ async fn mock_mars_request_begin_settles_acquire_session_mut_tail_and_reset_befo
     }
 }
 
+/// Calling any `&self` `*_transaction_shared` method on a MARS child session
+/// (`MarsSessionLease` or `TdsRequest::acquire_session_mut`) must fail fast
+/// with `UsageError` rather than deadlocking on that session's/request's own
+/// `ResetCarrierGuard` (which `&self` cannot settle) or racing a pending tail,
+/// while the mutable transaction API on the lease/request and `*_transaction_shared`
+/// on the primary client continue to work cleanly.
+#[tokio::test]
+async fn mock_mars_child_session_rejects_shared_transaction_methods() {
+    use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+
+    let bound = Duration::from_millis(500);
+    let mut failures: Vec<String> = Vec::new();
+    let mut check_usage =
+        |label: &str, outcome: Result<mssql_tds::core::TdsResult<()>, _>| match outcome {
+            Ok(Err(Error::UsageError(_))) => {}
+            Ok(other) => failures.push(format!("{label}: expected UsageError, got {other:?}")),
+            Err(_) => failures.push(format!("{label}: timed out (self-deadlock)")),
+        };
+
+    // 1. Reset-carrying MarsSessionLease after execute + close_query (reset_acked
+    // is set, lease_reset_guard still held): all 4 *_transaction_shared fail fast
+    // with UsageError; mutable lease.begin_transaction/commit_transaction work.
+    {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        registry
+            .lock()
+            .await
+            .register("SELECT 1", int_rows_response("v", &[1]));
+
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        client.try_prepare_reset_connection(false).unwrap();
+        let handle = client.mars_handle().unwrap();
+        let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+        assert_eq!(
+            lease.execute("SELECT 1".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        assert_eq!(expect_int(&lease.next_row().await.unwrap().unwrap()), 1);
+        assert!(lease.next_row().await.unwrap().is_none());
+        lease.close_query().await.unwrap();
+
+        check_usage(
+            "reset_lease::begin_transaction_shared",
+            tokio::time::timeout(
+                bound,
+                lease.begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ()),
+            )
+            .await,
+        );
+        check_usage(
+            "reset_lease::commit_transaction_shared",
+            tokio::time::timeout(bound, lease.commit_transaction_shared(None, ())).await,
+        );
+        check_usage(
+            "reset_lease::rollback_transaction_shared",
+            tokio::time::timeout(bound, lease.rollback_transaction_shared(None, ())).await,
+        );
+        check_usage(
+            "reset_lease::save_transaction_shared",
+            tokio::time::timeout(bound, lease.save_transaction_shared("sp".to_string())).await,
+        );
+
+        lease
+            .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+            .await
+            .unwrap();
+        lease.commit_transaction(None, None).await.unwrap();
+        lease.release();
+
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+        let objections = mock_objections(&store).await;
+        assert!(objections.is_empty(), "{objections:?}");
+    }
+
+    // 2. Reset-carrying acquire_session_mut child client after execute + close_query
+    // (outer TdsRequest::reset_guard still held): all 4 *_transaction_shared fail
+    // fast with UsageError; outer request.begin_transaction_with_options works.
+    {
+        let (addr, registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        registry
+            .lock()
+            .await
+            .register("SELECT 1", int_rows_response("v", &[1]));
+
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        client.try_prepare_reset_connection(false).unwrap();
+        let mut request = client.create_request().unwrap();
+        {
+            let session = request.acquire_session_mut(true, None, None).await.unwrap();
+            assert_eq!(
+                session.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            assert_eq!(expect_int(&session.next_row().await.unwrap().unwrap()), 1);
+            assert!(session.next_row().await.unwrap().is_none());
+            session.close_query().await.unwrap();
+
+            check_usage(
+                "reset_acquire_session_mut::begin_transaction_shared",
+                tokio::time::timeout(
+                    bound,
+                    session.begin_transaction_shared(
+                        TransactionIsolationLevel::ReadCommitted,
+                        None,
+                        (),
+                    ),
+                )
+                .await,
+            );
+            check_usage(
+                "reset_acquire_session_mut::commit_transaction_shared",
+                tokio::time::timeout(bound, session.commit_transaction_shared(None, ())).await,
+            );
+            check_usage(
+                "reset_acquire_session_mut::rollback_transaction_shared",
+                tokio::time::timeout(bound, session.rollback_transaction_shared(None, ())).await,
+            );
+            check_usage(
+                "reset_acquire_session_mut::save_transaction_shared",
+                tokio::time::timeout(bound, session.save_transaction_shared("sp".to_string()))
+                    .await,
+            );
+        }
+
+        request
+            .begin_transaction_with_options(TransactionIsolationLevel::ReadCommitted, None, ())
+            .await
+            .unwrap();
+        client.commit_transaction_shared(None, ()).await.unwrap();
+        drop(request);
+
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+        let objections = mock_objections(&store).await;
+        assert!(objections.is_empty(), "{objections:?}");
+    }
+
+    // 3. Ordinary (non-reset) MarsSessionLease rejects all 4 *_transaction_shared
+    // uniformly, while primary client *_transaction_shared succeeds across all 4.
+    {
+        let (addr, _registry, store, shutdown_tx, server_handle) =
+            start_mars_server(SmpMockConfig::default()).await;
+        let mut client = connect_client(mars_context(addr), addr)
+            .await
+            .expect("MARS connect");
+        let handle = client.mars_handle().unwrap();
+        let lease = handle.acquire_session(false, None, None).await.unwrap();
+
+        check_usage(
+            "plain_lease::begin_transaction_shared",
+            tokio::time::timeout(
+                bound,
+                lease.begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ()),
+            )
+            .await,
+        );
+        check_usage(
+            "plain_lease::commit_transaction_shared",
+            tokio::time::timeout(bound, lease.commit_transaction_shared(None, ())).await,
+        );
+        check_usage(
+            "plain_lease::rollback_transaction_shared",
+            tokio::time::timeout(bound, lease.rollback_transaction_shared(None, ())).await,
+        );
+        check_usage(
+            "plain_lease::save_transaction_shared",
+            tokio::time::timeout(bound, lease.save_transaction_shared("sp".to_string())).await,
+        );
+        lease.release();
+
+        client
+            .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+            .await
+            .unwrap();
+        client
+            .save_transaction_shared("sp1".to_string())
+            .await
+            .unwrap();
+        client.rollback_transaction_shared(None, ()).await.unwrap();
+        client
+            .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+            .await
+            .unwrap();
+        client.commit_transaction_shared(None, ()).await.unwrap();
+
+        client.close_connection().await.unwrap();
+        let _ = shutdown_tx.send(());
+        let _ = server_handle.await;
+        let objections = mock_objections(&store).await;
+        assert!(objections.is_empty(), "{objections:?}");
+    }
+
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// A response whose final DONE arrives in a packet without EOM, followed by a
 /// packet carrying only EOM, has ended when that DONE is read: its outputs are
 /// kept and its session is cached once the last packet is read, with no

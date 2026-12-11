@@ -52,13 +52,17 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   with the next request's entry. Test the release with an exit-kind matrix — success, a server
   error after the final DONE, an early server error, a client failure after admission but before
   the send, drop at each await, and timeout — each row asserting a sibling sees the state free.
-- Refuse conflicting re-entry while a handle holds a shared barrier guard or parked operation across
-  caller-driven steps. Any `&self` or `&mut self` entry point on a handle that acquires the
-  exclusive side of a barrier or starts another command on the same session must check whether that
-  same handle holds an unfinished streamed write and fail immediately with `UsageError` before
-  waiting on the barrier. Test every conflicting entry point under unbounded options inside a short
-  timeout wrapper, verify the parked stream still completes cleanly, and keep a cross-handle control
-  proving a separate handle still waits and succeeds.
+- Refuse conflicting re-entry while a handle holds a shared barrier guard, an unsettled carrier
+  guard, or a parked operation across caller-driven steps. Any `&self` or `&mut self` entry point
+  on a handle that acquires the exclusive side of a barrier, waits on a carrier gate, or starts
+  another command on the same session must either settle its own guard first or reject with
+  `UsageError` before waiting — in particular, `&self` shared-admission entry points exposed via
+  `Deref<Target = Client>` on child/leased sessions cannot settle the session's or outer wrapper's
+  carrier guard or framing tail and must fail fast with `UsageError`, directing callers to the
+  mutable API. Test every conflicting entry point under unbounded options inside a short timeout
+  wrapper (including reset-carrying child sessions after `close_query`), verify the parked stream
+  or mutable transaction API still completes cleanly, and keep a cross-handle control proving a
+  separate handle still waits and succeeds.
 - Charge every wait to one deadline. Derive one absolute deadline when an operation starts, from
   the caller's deadline or the operation's own timeout, and charge every await to it: admission,
   lock or barrier waits, the send and the response drain. A `timeout(budget, …)` whose budget is
