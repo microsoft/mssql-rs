@@ -23,8 +23,8 @@ Crate-specific rules for `mssql-py-core/` (published as `mssql-python-rs`, consu
 
 ## PyO3, Async & Ownership Rules
 
-- Crate uses Rust Edition 2024 and PyO3 `abi3-py310` (CPython 3.10+ stable ABI). Avoid Python
-  C-API calls unavailable under `abi3-py310`.
+- Respect the Rust edition and PyO3 `abi3` stable-ABI floor configured in
+  `mssql-py-core/Cargo.toml`; avoid Python C-API calls unavailable under that ABI feature.
 - Release the GIL around blocking or async TDS I/O; never hold the GIL while awaiting network I/O
   or contending on session locks.
 - Preserve the separation between the shared Tokio runtime for `PyAsyncConnection` /

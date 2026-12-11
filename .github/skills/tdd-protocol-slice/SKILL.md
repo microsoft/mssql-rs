@@ -71,7 +71,7 @@ graph LR
    - If the slice exposed a spec ambiguity or server contradiction, add the entry to
      `docs/protocols/spec-ambiguities.md` in the same change
      ([`spec-ambiguity-ledger`](../spec-ambiguity-ledger/SKILL.md)).
-   - Update session `todos` when tracking a multi-slice plan.
+   - Update session `todos` (or your host's task tracker) when tracking a multi-slice plan.
 
 ## Oracle quick-reference
 

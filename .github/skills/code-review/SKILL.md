@@ -344,8 +344,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   reference doc for a concrete rule or example, check that the cited entry exists in
   that document at this commit, not only that the file path resolves. Feature-specific
   crate instructions, known gaps, and review rules belong in the PR that introduces the
-  feature, not ahead of it on `main`; verify that manifest-pinned versions (toolchain,
-  Yarn, PyO3 ABI) match the current manifests. Run each command,
+  feature, not ahead of it on `main`. Prefer pointing at the manifest source of truth
+  (`rust-toolchain.toml`, `package.json`, `Cargo.toml`, pipeline variables) over copying
+  version literals into docs or instructions; if a literal copy is kept, pin it against
+  its manifest in a test. When a skill invokes a sub-agent or host-specific tool not
+  defined in `.github/agents/`, check that it names a fallback for hosts that lack it.
+  Run each command,
   or its `list` or `--help` form when it needs a server; a check that only resolves
   names passes one missing its subcommand. A count or measurement names the revision it
   was measured at.

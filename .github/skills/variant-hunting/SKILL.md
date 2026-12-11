@@ -78,7 +78,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      always runs plaintext.
 
 2. **Enumerate the candidate list.** Write down every uncovered point on that axis and every
-   sibling consumer sharing the mechanism (track in session `todos` if the sweep is large).
+   sibling consumer sharing the mechanism (track in session `todos` or a scratch checklist if the
+   sweep is large).
 
 3. **Check coverage, then probe against a real oracle.**
    - Grep existing tests first so you do not duplicate already-covered cases.

@@ -43,7 +43,8 @@ write a concrete plan and let the `rubber-duck` sub-agent attack it.
    - If live server behavior is uncertain, probe it against SQL Server (see `dev/dev-launchsql.sh`
      and `mssql-tds/tests/TRANSPORT_TESTS_README.md`) before finalizing the plan.
 
-2. **Write the plan in the session `plan.md`** (never commit scratch planning files to the repo).
+2. **Write the plan in the session `plan.md`** (or an untracked scratch note outside the repo when
+   your host has no session `plan.md`; never commit scratch planning files to the repo).
    Include:
    - **Scope** — what is in and explicitly out of this pass.
    - **Vertical slices** — ordered, independently shippable increments (thin end-to-end slices
@@ -57,10 +58,12 @@ write a concrete plan and let the `rubber-duck` sub-agent attack it.
 
 3. **Rubber-duck the plan.** Invoke the `rubber-duck` sub-agent with the full design and explicit
    assumptions to challenge. Ask it to focus on correctness, wire framing, deadlocks/races, and ABI
-   safety — not style.
+   safety — not style. If no `rubber-duck` sub-agent is available in your host, run the same prompt
+   through a fresh general-purpose or code-review agent session (different model when possible) or
+   post the plan for a human design review, and record which reviewer was used.
 
 4. **Triage findings.** For every blocking issue, fix the plan or record an explicit, reasoned
-   trade-off. Re-run `rubber-duck` if the redesign is substantial.
+   trade-off. Re-run the design review if the redesign is substantial.
 
 5. **Execute slice by slice.** Keep each slice green with `cargo bfmt` (or `.\scripts\bfmt.ps1`),
    `cargo bclippy` (or `.\scripts\bclippy.ps1`), and targeted `cargo nextest` / `cargo btest` runs.
@@ -93,6 +96,7 @@ unsafe, explain why and propose the minimal safe version.
 
 ## Validate
 
-- Session `plan.md` defines vertical slices with an explicit evidence test per slice.
-- Every blocking `rubber-duck` finding is resolved in the plan or explicitly deferred with a guard.
+- The session or scratch plan defines vertical slices with an explicit evidence test per slice.
+- Every blocking design-review finding (from `rubber-duck` or its recorded fallback reviewer) is
+  resolved in the plan or explicitly deferred with a guard.
 - No temporary planning Markdown is committed to the repository.

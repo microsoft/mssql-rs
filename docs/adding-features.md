@@ -10,21 +10,21 @@ the crate-specific files in [`.github/instructions/`](../.github/instructions/).
 
 ## 1. Repository & Crate Map
 
-Rust toolchain is pinned in [`rust-toolchain.toml`](../rust-toolchain.toml) (`1.99`); all Rust
-crates use Edition 2024, and [`clippy.toml`](../clippy.toml) enables `check-private-items = true`.
+Rust toolchain is pinned in [`rust-toolchain.toml`](../rust-toolchain.toml); crate Rust editions
+live in each `Cargo.toml`, and [`clippy.toml`](../clippy.toml) enables `check-private-items = true`.
 
 | Directory | Cargo package (`-p`) | Workspace | Role & key boundary |
 |---|---|---|---|
 | `mssql-tds/` | `mssql-tds` | Member | Core async TDS protocol client (published to crates.io) |
 | `mssql-rs/` | `mssql-rs` | Member | High-level Tiberius-style Rust driver + deadpool over `mssql-tds`; strict panic-free clippy lints in `mssql-rs/Cargo.toml` |
 | `mssql-odbc/` | **`mssqlodbc`** | Member | ODBC 3.x C-API driver (`cdylib` + `rlib`); contract is `msodbcsql` parity |
-| `mssql-js/` | `mssql-js` | Member | NAPI-RS `cdylib` (`src/`) + TypeScript wrapper (`lib/` → `dist/`), Yarn 4.12.0 |
+| `mssql-js/` | `mssql-js` | Member | NAPI-RS `cdylib` (`src/`) + TypeScript wrapper (`lib/` → `dist/`); Yarn pinned by `packageManager` in `mssql-js/package.json` |
 | `mssql-sqlcmd/` | `mssql-sqlcmd` | Member | C-ABI `staticlib` for native `sqlcmd` (JSON output, `diagnose`, localization, telemetry); 64-bit-only `mssql-tds` dep (`win-x86` omits `diagnose`) |
 | `mssql-mock-tds/` | `mssql-mock-tds` | Member | Mock TDS server library + CLI for deterministic offline/wire tests |
 | `mssql-tds-cli/` | `mssql-tds-cli` | Member | Interactive T-SQL CLI demo over `mssql-tds` |
 | `mssql-tds-bench/` | `mssql-tds-bench` | Member | Fixed Criterion benchmark harness over `mssql-tds` (`features = ["test-util"]`) |
-| `mssql-py-core/` | `mssql-py-core` | **Excluded** | PyO3 `abi3-py310` native runtime (`mssql-python-rs`) for `mssql-python`; sync + shared-Tokio async cursors, bulk copy, Arrow |
-| `mssql-mock-tds-py/` | `mssql-mock-tds-py` | **Excluded** | PyO3 `abi3-py39` bindings to `mssql-mock-tds` |
+| `mssql-py-core/` | `mssql-py-core` | **Excluded** | PyO3 `abi3` native runtime (`mssql-python-rs`, ABI pinned in `mssql-py-core/Cargo.toml`) for `mssql-python`; sync + shared-Tokio async cursors, bulk copy, Arrow |
+| `mssql-mock-tds-py/` | `mssql-mock-tds-py` | **Excluded** | PyO3 `abi3` bindings to `mssql-mock-tds` (ABI pinned in `mssql-mock-tds-py/Cargo.toml`) |
 
 Supporting non-Cargo directories:
 - `mssql-odbc-bench/` — C++ benchmark harness comparing ODBC drivers via the Driver Manager.
@@ -223,7 +223,7 @@ Never use bare `cargo test` — this repository uses `cargo nextest` and `cargo-
 | Full workspace tests + coverage | `cargo btest` |
 | Live SQL Server integration (`mssql-tds`) | Start SQL Server via `dev/dev-launchsql.sh`, configure `.env` (see [`mssql-tds/tests/TRANSPORT_TESTS_README.md`](../mssql-tds/tests/TRANSPORT_TESTS_README.md)), then `cargo nextest run -p mssql-tds --test <name>` |
 | Opt-in `mssql-tds` suites | Float16 vectors: `VECTOR16_TEST=1` + `--run-ignored ignored-only -E 'test(vector16)'`; Kerberos: `KERBEROS_TEST=1` (uses `kerberos-test/`) |
-| `mssql-odbc` unit, Miri & e2e | `cargo nextest run -p mssqlodbc`; buffer safety under Miri: `cargo +nightly-2026-09-06 miri nextest run --frozen -p mssqlodbc --lib --profile miri-odbc` (setup in [`mssql-odbc/docs/testing.md`](../mssql-odbc/docs/testing.md)); live e2e: `cd mssql-odbc/tests/e2e && ./run_e2e.sh` (use `--compare-with-msodbcsql` for parity) |
+| `mssql-odbc` unit, Miri & e2e | `cargo nextest run -p mssqlodbc`; buffer safety under Miri: `cargo +<miriToolchain> miri nextest run --frozen -p mssqlodbc --lib --profile miri-odbc` (`miriToolchain` in [`.pipeline/templates/validation-stages.yml`](../.pipeline/templates/validation-stages.yml), setup in [`mssql-odbc/docs/testing.md`](../mssql-odbc/docs/testing.md)); live e2e: `cd mssql-odbc/tests/e2e && ./run_e2e.sh` (use `--compare-with-msodbcsql` for parity) |
 | `mssql-py-core` (excluded crate) | Rust unit tests inside `mssql-py-core/`; Python suite: `./dev/test-python.sh` (`--skip-integration` or `--mssql-python`) |
 | `mssql-js` | From `mssql-js/`: `yarn build && yarn buildapi && yarn test && yarn lint && yarn format:check` |
 

@@ -27,8 +27,9 @@ steps, and answer with the evidence.
 
 ### 1. Triage
 
-Record one row per thread before touching code (session SQL table `review_triage`: thread id, PR,
-file:line, class, severity, owner, decision).
+Record one row per thread before touching code (session SQL table `review_triage`, or a scratch
+table in your notes if the host has no session SQL tool: thread id, PR, file:line, class,
+severity, owner, decision).
 
 - **Verify the claim** with a failing test, a mock probe, or a code trace. Reviewers, Copilot
   included, are sometimes wrong, so never fix a claim you haven't reproduced.
