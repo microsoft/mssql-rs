@@ -171,7 +171,7 @@ impl ColumnDefinition {
         Self {
             name: name.into(),
             data_type,
-            collation: [0x09, 0x04, 0xD0, 0x00, 0x34], // SQL_Latin1_General_CP1_CI_AS
+            collation: crate::protocol::DEFAULT_COLLATION,
         }
     }
 }
@@ -394,20 +394,31 @@ pub const TM_COMMIT_DELAY_KEY: &str = "__MOCK_TDS_TM_COMMIT_DELAY__";
 /// Delays a transaction rollback response, using only [`QueryResponse::delay`].
 pub const TM_ROLLBACK_DELAY_KEY: &str = "__MOCK_TDS_TM_ROLLBACK_DELAY__";
 
+/// Makes a transaction commit fail with SQL Server's error 3902 instead of
+/// committing; only the key's presence is consulted.
+pub const TM_COMMIT_ERROR_KEY: &str = "__MOCK_TDS_TM_COMMIT_ERROR__";
+
+/// Makes the mock server send the registered response's
+/// [`QueryResponse::info_tokens`] ahead of every transaction manager response
+/// (begin, commit, rollback, save), failed or not. Nothing else in the
+/// registered response is consulted.
+pub const TM_INFO_KEY: &str = "__MOCK_TDS_TM_INFO__";
+
 /// Delays ATTENTION acknowledgement to exercise cancellation settlement limits.
 pub const ATTENTION_DELAY_KEY: &str = "__MOCK_TDS_ATTENTION_DELAY__";
 /// Reserved [`QueryRegistry`] key that delays the mock server's answer to an
 /// RPC request that matched no specific registration.
 ///
-/// RPC responses are otherwise matched by finding the registered (upper-cased)
-/// query text inside the request body, which works for `sp_prepexec`-style
-/// calls that carry caller-controlled SQL. It cannot address a call whose
-/// wire text the test does not choose — a catalog procedure, `sp_datatype_info`
-/// or `sp_describe_undeclared_parameters` — because the driver sends those
-/// proc names in lower case. This key delays those instead, so a test can
-/// prove `SQL_ATTR_QUERY_TIMEOUT` bounds the RPC itself rather than only the
-/// steps around it. Like [`TM_BEGIN_DELAY_KEY`], only its
-/// [`QueryResponse::delay`] is consulted.
+/// Statement-carrying system RPCs (`sp_executesql`, `sp_prepare`,
+/// `sp_prepexec`, `sp_cursoropen`, `sp_cursorprepare`, `sp_cursorprepexec`)
+/// parse their `@stmt` parameter and match it case-insensitively and exact;
+/// other RPCs fall back to [`QueryRegistry::find_by_contained_utf16_text`].
+/// Calls whose procedure name no registration matches — such as a catalog
+/// procedure, `sp_datatype_info`, `sp_describe_undeclared_parameters`, or
+/// `sp_unprepare` — are delayed by this key instead, so a test can prove
+/// `SQL_ATTR_QUERY_TIMEOUT` bounds the RPC itself rather than only the steps
+/// around it. Like [`TM_BEGIN_DELAY_KEY`], only its [`QueryResponse::delay`]
+/// is consulted.
 pub const RPC_DELAY_KEY: &str = "__MOCK_TDS_RPC_DELAY__";
 
 /// Reserved [`QueryRegistry`] key that delays the mock server's answer to a
@@ -432,6 +443,14 @@ pub struct QueryRegistry {
     following_result_sets: HashMap<String, Vec<ResultSetResponse>>,
     /// Queries after whose response the server closes the connection.
     closing_queries: HashSet<String>,
+    /// Queries after whose response the server closes their `[MC-SMP]` session.
+    fin_queries: HashSet<String>,
+    /// Database each listed SQL batch changes to (see [`Self::set_database_change`]).
+    database_changes: HashMap<String, String>,
+    /// Language each listed SQL batch changes to (see [`Self::set_language_change`]).
+    language_changes: HashMap<String, String>,
+    /// Rows each listed SQL batch reports as updated (see [`Self::set_update_count`]).
+    update_counts: HashMap<String, u64>,
     /// Whether Login7's session-recovery request (feature `0x01`) is acknowledged.
     session_recovery: bool,
     data_classification_ack: DataClassificationAck,
@@ -459,6 +478,10 @@ impl QueryRegistry {
             data_classification: HashMap::new(),
             following_result_sets: HashMap::new(),
             closing_queries: HashSet::new(),
+            fin_queries: HashSet::new(),
+            database_changes: HashMap::new(),
+            language_changes: HashMap::new(),
+            update_counts: HashMap::new(),
             session_recovery: false,
             data_classification_ack: DataClassificationAck::default(),
             json_ack: None,
@@ -479,6 +502,12 @@ impl QueryRegistry {
     /// Replaces any previous registration for `query`, including trailing info
     /// tokens set by [`register_with_trailing_info`](Self::register_with_trailing_info):
     /// leaving those behind would pair a new response with the old warnings.
+    /// It also clears what [`close_connection_after`](Self::close_connection_after),
+    /// [`fin_session_after`](Self::fin_session_after),
+    /// [`set_database_change`](Self::set_database_change),
+    /// [`set_language_change`](Self::set_language_change) and
+    /// [`set_update_count`](Self::set_update_count) set for `query`, so call
+    /// those after registering it.
     pub fn register(&mut self, query: impl Into<String>, response: QueryResponse) {
         let query = query.into().to_uppercase();
         self.responses.insert(query.clone(), response);
@@ -486,12 +515,16 @@ impl QueryRegistry {
         self.data_classification.remove(&query);
         self.following_result_sets.remove(&query);
         self.closing_queries.remove(&query);
+        self.fin_queries.remove(&query);
+        self.database_changes.remove(&query);
+        self.language_changes.remove(&query);
+        self.update_counts.remove(&query);
     }
 
-    /// Closes the connection after answering `query`, which must be registered.
-    /// Models a session killed between requests: the client finds the socket
-    /// closed on its next command, which is what triggers session recovery.
-    /// Applies to SQL batches only.
+    /// Closes the connection after answering `query`, which must be registered
+    /// or given an update count. Models a session killed between requests: the
+    /// client finds the socket closed on its next command, which is what
+    /// triggers session recovery. Applies to SQL batches only.
     pub fn close_connection_after(&mut self, query: impl Into<String>) {
         self.closing_queries.insert(query.into().to_uppercase());
     }
@@ -499,6 +532,64 @@ impl QueryRegistry {
     /// Whether the connection closes after answering `query`.
     pub fn closes_connection_after(&self, query: &str) -> bool {
         self.closing_queries.contains(&query.to_uppercase())
+    }
+
+    /// Under MARS, closes the session that ran `query` with a server `FIN`
+    /// (`MC-SMP 3.1.4.4`) once its response, and an ATTENTION's acknowledgment
+    /// the session still owes, are sent. A query an ATTENTION cancels gets no
+    /// `FIN`, and one also given
+    /// [`close_connection_after`](Self::close_connection_after) closes the
+    /// connection instead, with no `FIN` first. Applies to SQL batches.
+    pub fn fin_session_after(&mut self, query: impl Into<String>) {
+        self.fin_queries.insert(query.into().to_uppercase());
+    }
+
+    /// Whether the session that ran `query` is closed after its response.
+    pub fn fins_session_after(&self, query: &str) -> bool {
+        self.fin_queries.contains(&query.to_uppercase())
+    }
+
+    /// Makes the answer to the SQL batch `query` start with a Database `ENVCHANGE`
+    /// (`MS-TDS 2.2.7.9`) to `database`, as a batch running `USE database` does.
+    pub fn set_database_change(&mut self, query: impl Into<String>, database: impl Into<String>) {
+        self.database_changes
+            .insert(query.into().to_uppercase(), database.into());
+    }
+
+    /// The database the answer to `query` changes to, if any.
+    pub fn database_change(&self, query: &str) -> Option<&str> {
+        self.database_changes
+            .get(&query.to_uppercase())
+            .map(String::as_str)
+    }
+
+    /// Makes the answer to the SQL batch `query` start with a Language
+    /// `ENVCHANGE` (`MS-TDS 2.2.7.9`) to `language`, as a batch running
+    /// `SET LANGUAGE` does; it follows the Database `ENVCHANGE` when both are set.
+    pub fn set_language_change(&mut self, query: impl Into<String>, language: impl Into<String>) {
+        self.language_changes
+            .insert(query.into().to_uppercase(), language.into());
+    }
+
+    /// The language the answer to `query` changes to, if any.
+    pub fn language_change(&self, query: &str) -> Option<&str> {
+        self.language_changes
+            .get(&query.to_uppercase())
+            .map(String::as_str)
+    }
+
+    /// Answers the SQL batch `query` like a DML statement: no result set, only
+    /// a final DONE reporting `rows` rows updated (see
+    /// [`build_update_count_response`](crate::protocol::build_update_count_response)).
+    /// The delay of a response registered for `query`, and
+    /// [`close_connection_after`](Self::close_connection_after), still apply.
+    pub fn set_update_count(&mut self, query: impl Into<String>, rows: u64) {
+        self.update_counts.insert(query.into().to_uppercase(), rows);
+    }
+
+    /// The rows the answer to `query` reports as updated, if set.
+    pub fn update_count(&self, query: &str) -> Option<u64> {
+        self.update_counts.get(&query.to_uppercase()).copied()
     }
 
     /// Acknowledge Login7's session-recovery request so clients can reconnect.
@@ -535,7 +626,9 @@ impl QueryRegistry {
 
     /// Register a response of several result sets, each with optional raw
     /// DATACLASSIFICATION token bytes, sent in order with `DONE_MORE` between
-    /// them. Applies to both SQL batch and RPC responses.
+    /// them. A set with a [`QueryResponse::terminal_error`] ends the response:
+    /// the sets after it are not sent. Only the first set's `delay` and
+    /// `leading_error` apply. Applies to both SQL batch and RPC responses.
     ///
     /// Like [`register`](Self::register), this replaces any previous
     /// registration for `query`.
@@ -639,16 +732,19 @@ impl QueryRegistry {
     /// UTF-16LE, matching the wire encoding of an RPC string parameter —
     /// anywhere inside `haystack`.
     ///
-    /// Used to match `sp_prepexec` / `sp_execute` RPC requests (whose `@stmt`
-    /// / declared SQL text carries the query verbatim) without needing a full
-    /// RPC parameter parser: the mock server only needs to recognize a
-    /// specific, test-registered statement, not decode arbitrary parameters.
+    /// Used as a fallback for RPCs that do not carry a parsed `@stmt`
+    /// parameter (such as `sp_cursorexecute` or a substring-matched catalog
+    /// call) without needing a full RPC parameter parser. Statement-carrying
+    /// system procedures parse `@stmt` and look it up via [`get`](Self::get)
+    /// instead.
     ///
     /// The comparison is byte-exact against the *uppercased* registered
     /// query (matching `register`'s case-insensitive key), so callers using
     /// this path must register and send the same-case (conventionally
     /// upper-case) SQL text — unlike [`get`](Self::get), which decodes and
-    /// uppercases the incoming text before comparing.
+    /// uppercases the incoming text before comparing. When several keys match,
+    /// the longest one wins (tie-broken lexicographically), so results never
+    /// depend on `HashMap` iteration order.
     pub fn get_by_contained_utf16_text(&self, haystack: &[u8]) -> Option<&QueryResponse> {
         self.get_by_contained_utf16_text_with_trailing_info(haystack)
             .map(|(response, _)| response)
@@ -679,19 +775,24 @@ impl QueryRegistry {
         ))
     }
 
-    /// The registered (upper-cased) query whose text appears in `haystack` as
-    /// UTF-16LE; see [`get_by_contained_utf16_text`](Self::get_by_contained_utf16_text).
+    /// The longest registered (upper-cased) query whose text appears in
+    /// `haystack` as UTF-16LE, tie-broken lexicographically; see
+    /// [`get_by_contained_utf16_text`](Self::get_by_contained_utf16_text).
     /// Use it as the key for [`data_classification`](Self::data_classification),
     /// [`following_result_sets`](Self::following_result_sets), and
     /// [`trailing_info`](Self::trailing_info).
     pub fn find_by_contained_utf16_text(&self, haystack: &[u8]) -> Option<&str> {
-        self.responses.keys().map(String::as_str).find(|query| {
-            let needle: Vec<u8> = query
-                .encode_utf16()
-                .flat_map(|unit| unit.to_le_bytes())
-                .collect();
-            !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
-        })
+        self.responses
+            .keys()
+            .map(String::as_str)
+            .filter(|query| {
+                let needle: Vec<u8> = query
+                    .encode_utf16()
+                    .flat_map(|unit| unit.to_le_bytes())
+                    .collect();
+                !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+            })
+            .max_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
     }
 }
 
@@ -750,6 +851,49 @@ mod tests {
     }
 
     #[test]
+    fn scalar_and_plp_values_have_fixed_wire_bytes() {
+        // MS-TDS 2.2.5.4.4, 2.2.5.5 and 2.2.7.20.
+        let cases: Vec<(ColumnValue, &[u8])> = vec![
+            (ColumnValue::TinyInt(255), &[1, 0xff]),
+            (ColumnValue::SmallInt(-12345), &[2, 0xc7, 0xcf]),
+            (ColumnValue::Int(0x1234_5678), &[4, 0x78, 0x56, 0x34, 0x12]),
+            (
+                ColumnValue::BigInt(0x0102_0304_0506_0708),
+                &[8, 8, 7, 6, 5, 4, 3, 2, 1],
+            ),
+            (ColumnValue::Null, &[0]),
+            (ColumnValue::NVarChar(String::new()), &[0, 0]),
+            (
+                ColumnValue::NVarChar("A\u{1f642}".to_string()),
+                &[6, 0, 0x41, 0, 0x3d, 0xd8, 0x42, 0xde],
+            ),
+            (
+                ColumnValue::NVarCharMax(Vec::new()),
+                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            (ColumnValue::NVarCharMaxNull, &[0xff; 8]),
+            (
+                ColumnValue::NVarCharMax(vec![vec![0x41, 0xd83d], vec![0xde42]]),
+                &[
+                    6, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0x41, 0, 0x3d, 0xd8, 2, 0, 0, 0, 0x42,
+                    0xde, 0, 0, 0, 0,
+                ],
+            ),
+            (
+                ColumnValue::VarBinaryMax(vec![vec![1, 2], vec![0xff]]),
+                &[
+                    3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0xff, 0, 0, 0, 0,
+                ],
+            ),
+        ];
+        for (value, expected) in cases {
+            let mut actual = BytesMut::new();
+            value.write_to_buffer(&mut actual);
+            assert_eq!(actual.as_ref(), expected, "{value:?}");
+        }
+    }
+
+    #[test]
     fn test_select_nvarchar_type() {
         let mut registry = QueryRegistry::new();
         registry.register(
@@ -786,6 +930,44 @@ mod tests {
             registry.trailing_info("SELECT trailing").is_empty(),
             "the replacing response must not inherit the old warnings"
         );
+    }
+
+    /// `register` also clears every per-query setting made before it, as its
+    /// documentation says, so a re-registered query starts plain. Each setting
+    /// is checked as set first, so a cleared one proves the reset.
+    #[test]
+    fn register_clears_every_per_query_setting() {
+        const QUERY: &str = "UPDATE T SET A = 1";
+        let mut registry = QueryRegistry::new();
+        registry.register(QUERY, QueryResponse::select_one());
+        registry.close_connection_after(QUERY);
+        registry.fin_session_after(QUERY);
+        registry.set_database_change(QUERY, "tempdb");
+        registry.set_language_change(QUERY, "Deutsch");
+        registry.set_update_count(QUERY, 3);
+        let settings = |registry: &QueryRegistry| {
+            (
+                registry.closes_connection_after(QUERY),
+                registry.fins_session_after(QUERY),
+                registry.database_change(QUERY).map(str::to_owned),
+                registry.language_change(QUERY).map(str::to_owned),
+                registry.update_count(QUERY),
+            )
+        };
+        assert_eq!(
+            settings(&registry),
+            (
+                true,
+                true,
+                Some("tempdb".to_owned()),
+                Some("Deutsch".to_owned()),
+                Some(3)
+            )
+        );
+
+        registry.register(QUERY, QueryResponse::select_one());
+
+        assert_eq!(settings(&registry), (false, false, None, None, None));
     }
 
     /// The same key re-registered with new trailing info must carry only the
@@ -871,5 +1053,39 @@ mod tests {
                 .following_result_sets("SELECT a; SELECT b")
                 .is_empty()
         );
+    }
+
+    /// When two overlapping keys match the same UTF-16LE buffer, the longest
+    /// one wins deterministically rather than whichever `HashMap` visits first;
+    /// equal-length matches break ties lexicographically.
+    #[test]
+    fn contained_utf16_lookup_prefers_the_longest_match_deterministically() {
+        let rpc_body: Vec<u8> = "SELECT 10"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let tied_body: Vec<u8> = "SELECT A; SELECT B"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for attempt in 0..20 {
+            let mut registry = QueryRegistry::new();
+            registry.register("SELECT 1", QueryResponse::select_one());
+            registry.register("SELECT 10", QueryResponse::select_one());
+            assert_eq!(
+                registry.find_by_contained_utf16_text(&rpc_body),
+                Some("SELECT 10"),
+                "attempt {attempt}"
+            );
+
+            let mut tied = QueryRegistry::new();
+            tied.register("SELECT A", QueryResponse::select_one());
+            tied.register("SELECT B", QueryResponse::select_one());
+            assert_eq!(
+                tied.find_by_contained_utf16_text(&tied_body),
+                Some("SELECT B"),
+                "tie attempt {attempt}"
+            );
+        }
     }
 }

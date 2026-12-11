@@ -224,6 +224,35 @@ def test_rust_coverage_publishes_only_cobertura():
         assert "--cobertura" in content, path
 
 
+def test_container_coverage_merges_profraw_instead_of_one_file_per_process():
+    script = (_ROOT / ".pipeline" / "scripts" / "containerized-test.sh").read_text(
+        encoding="utf-8"
+    )
+    match = re.search(r"^export LLVM_PROFILE_FILE_NAME='([^']+)'$", script, re.MULTILINE)
+    assert match, "per-process .profraw files exhaust the Linux agent disk"
+    name = match.group(1)
+    assert "%p" not in name
+    assert re.search(r"%[1-9]m", name)
+    assert name.endswith(".profraw")
+    assert match.start() < script.index("cargo llvm-cov nextest")
+
+
+def test_coverage_merge_fails_when_inputs_exist_but_merge_did_not_finish():
+    stages = load_template("validation-stages.yml")["stages"]
+    coverage = next(stage for stage in stages if stage["stage"] == "Coverage")
+    steps = next(job for job in coverage["jobs"] if job["job"] == "Merge_Coverage")["steps"]
+    names = [step.get("displayName") for step in steps]
+    merge = steps[names.index("Merge Cobertura reports")]
+    guard = steps[names.index("Merge Cobertura reports") + 1]
+    assert guard["displayName"] == "Fail when merged coverage is missing"
+    script = merge["bash"]
+    assert script.index("variable=coverageInputs") < script.index("merge-cobertura.py")
+    assert script.index("merge-cobertura.py") < script.index("variable=coverageMerged")
+    assert "eq(variables['coverageInputs'], 'true')" in guard["condition"]
+    assert "ne(variables['coverageMerged'], 'true')" in guard["condition"]
+    assert "exit 1" in guard["bash"]
+
+
 @pytest.mark.skipif(_BASH is None, reason="needs Bash")
 @pytest.mark.parametrize("fetch_exit", [0, 1])
 def test_container_tests_fetch_locked_dependencies_before_frozen_run(tmp_path, fetch_exit):
@@ -334,6 +363,72 @@ def test_container_pool_validation_receives_sql_and_preserves_unit_results():
     )
     for profile in ("ci", "pool-sql"):
         assert f"/target/nextest/{profile}/junit.xml" in publish["inputs"]["testResultsFiles"]
+
+
+def test_container_sqlclient_reference_check_runs_and_reports():
+    steps = load_template("build-template-container.yml")["steps"]
+    run = next(
+        step for step in steps
+        if step.get("displayName") == "Run SqlClient reference check (mssql-mock-tds)"
+    )
+    assert run["condition"] == (
+        "and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'), "
+        "ne('${{ parameters.architecture }}', 'ARM64'))"
+    )
+    assert "bash /workspace/.pipeline/scripts/containerized-sqlclient-reference.sh" in run["script"]
+    script = (
+        _ROOT / ".pipeline" / "scripts" / "containerized-sqlclient-reference.sh"
+    ).read_text(encoding="utf-8")
+    assert "set -euo pipefail\n" in script
+    start = script.index("cargo nextest run")
+    # The TLS leg serves the mock's test certificate, made in this step.
+    assert script.index("\n/workspace/scripts/generate_mock_tds_server_certs.sh\n") < start
+    command = " ".join(script[start:].replace("\\\n", " ").partition("\n")[0].split())
+    # Both legs are ignored by default, so only --run-ignored with --no-tests=fail
+    # proves they ran rather than passing vacuously, and no filter may drop one.
+    assert command == (
+        "cargo nextest run --frozen --package mssql-mock-tds --test sqlclient_reference "
+        "--run-ignored only --no-tests=fail --profile sqlclient-reference --no-fail-fast"
+    )
+    source = (_ROOT / "mssql-mock-tds" / "tests" / "sqlclient_reference.rs").read_text(
+        encoding="utf-8"
+    )
+    tests = {
+        name: bool(ignore)
+        for ignore, name in re.findall(
+            r"#\[tokio::test\]\s*(#\[ignore\b[^\]]*\]\s*)?async fn (\w+)", source
+        )
+    }
+    assert tests == {
+        "sqlclient_reads_plain_typed_error_and_mars_responses": True,
+        "sqlclient_reads_the_same_responses_over_tls": True,
+    }
+    publish = next(
+        step for step in steps
+        if step.get("displayName") == "Publish SqlClient reference check results (mssql-mock-tds)"
+    )
+    assert publish["condition"] == (
+        "and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'), "
+        "ne('${{ parameters.architecture }}', 'ARM64'))"
+    )
+    assert publish["inputs"]["testResultsFiles"].endswith(
+        "/target/nextest/sqlclient-reference/junit.xml"
+    )
+    config = tomllib.loads((_ROOT / ".config" / "nextest.toml").read_text(encoding="utf-8"))
+    assert config["profile"]["sqlclient-reference"]["junit"]["path"] == "junit.xml"
+    # Each leg builds the same .NET project, so they take turns, and each gets
+    # longer than the default slow-timeout for that build.
+    assert config["test-groups"]["sqlclient-reference"] == {"max-threads": 1}
+    override = next(
+        override for override in config["profile"]["default"]["overrides"]
+        if override.get("test-group") == "sqlclient-reference"
+    )
+    pattern = re.fullmatch(r"test\(/(.+)/\)", override["filter"])
+    assert pattern, override["filter"]
+    for name in tests:
+        assert re.search(pattern.group(1), name), (override["filter"], name)
+    default_limit = config["profile"]["default"]["slow-timeout"]["terminate-after"]
+    assert override["slow-timeout"]["terminate-after"] > default_limit
 
 
 def test_kerberos_archive_flag_matches_bash_comparison():
@@ -1587,8 +1682,8 @@ def test_build_template_test_overlap_parameters():
     prebuild = steps[keys.index(prebuild_key)][prebuild_key][0]
     assert prebuild["script"] == (
         "cargo llvm-cov nextest -E 'none()' --no-tests=pass --frozen --no-report "
-        "--all-targets --package mssql-tds --package mssql-rs --package mssqlodbc "
-        "--package mssql-sqlcmd --features "
+        "--all-targets --package mssql-tds --package mssql-mock-tds --package mssql-rs "
+        "--package mssqlodbc --package mssql-sqlcmd --features "
         "mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time "
         "--profile ci"
     )
@@ -1821,7 +1916,7 @@ def test_alpine_gssapi_compilation_still_runs_on_prs():
         (".pipeline/templates/build-template.yml", "cargo llvm-cov report", 2),
     ],
 )
-def test_rust_driver_is_included_in_ci_archives_and_pr_tests(
+def test_rust_driver_and_mock_are_included_in_ci_archives_and_pr_tests(
     relative_path, command, expected_count
 ):
     source = (_ROOT / relative_path).read_text(encoding="utf-8")
@@ -1829,6 +1924,7 @@ def test_rust_driver_is_included_in_ci_archives_and_pr_tests(
     assert len(commands) == expected_count
     for selected in commands:
         assert "--package mssql-tds" in selected
+        assert "--package mssql-mock-tds" in selected
         assert "--package mssql-rs" in selected
         if command == "cargo llvm-cov report":
             assert "--features" not in selected
@@ -2175,6 +2271,31 @@ def test_miri_is_limited_to_windows_and_linux_x64_pr_jobs():
     assert found == expected.keys()
 
 
+def test_linux_x64_frees_dead_builds_before_the_alpine_build():
+    build = next(
+        stage for stage in load_template("validation-stages.yml")["stages"]
+        if stage["stage"] == "Build"
+    )
+    steps = next(job for job in build["jobs"] if job.get("job") == "Build_Linux")["steps"]
+    publish = next(
+        i for i, step in enumerate(steps)
+        if step.get("displayName") == "Publish ODBC Miri test results (Linux x64)"
+    )
+    free = next(
+        i for i, step in enumerate(steps)
+        if step.get("displayName") == "Free disk space before the Alpine build"
+    )
+    alpine = next(
+        i for i, step in enumerate(steps) if step.get("template") == "build-template-alpine.yml"
+    )
+    assert publish < free < alpine
+    script = steps[free]["bash"]
+    assert "set -euo pipefail" in script
+    assert "target/llvm-cov-target" in script
+    assert "target/miri" in script
+    assert "target/nextest" not in script
+
+
 def test_shared_miri_filter_does_not_require_the_odbc_package():
     config = (_ROOT / ".config" / "nextest.toml").read_text(encoding="utf-8")
     profile = config.split("[profile.miri-odbc]\n", 1)[1].split("\n[", 1)[0]
@@ -2373,7 +2494,7 @@ def test_non_windows_format_installs_rustfmt_first():
     install = next(step for step in branch if step.get("displayName") == "Install Rustfmt")
     fmt = next(
         step for step in branch
-        if step.get("displayName") == "Check Format (workspace + mssql-py-core)"
+        if step.get("displayName") == "Check Format (workspace, mssql-py-core, mssql-mock-tds-py)"
     )
     assert branch.index(install) < branch.index(fmt)
     assert install["script"] == "rustup component add rustfmt"

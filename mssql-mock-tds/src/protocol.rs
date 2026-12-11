@@ -3,10 +3,15 @@
 
 //! TDS Protocol implementation for the mock server
 
+use crate::query_response::{
+    QueryRegistry, TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY,
+    TM_COMMIT_ERROR_KEY, TM_INFO_KEY, TM_ROLLBACK_DELAY_KEY, TerminalError,
+};
 use bytes::{Buf, BufMut, BytesMut};
 use std::io;
+use std::time::Duration;
 use thiserror::Error;
-use tracing::{debug, trace};
+use tracing::debug;
 
 /// TDS Packet Header size (8 bytes)
 pub const PACKET_HEADER_SIZE: usize = 8;
@@ -18,6 +23,13 @@ const PLP_TYPE_LENGTH_MARKER: u16 = 0xFFFF;
 const MAX_BOUNDED_STRING_BYTES: u16 = 8000;
 /// DONE status flag: more result sets follow in this response.
 const DONE_MORE: u16 = 0x0001;
+/// DONE status flag: the completed statement failed (MS-TDS 2.2.7.6).
+const DONE_ERROR: u16 = 0x0002;
+/// SQL_Latin1_General_CP1_CI_AS per `MS-TDS 2.2.5.1.2`: LCID 0x0409 in the low
+/// 20 bits of a little-endian DWORD, case-, kana- and width-insensitive
+/// ColFlags (0x0D), version 0, then SortId 52. The `MS-TDS 4.4` Login Response
+/// example sends these bytes in its SQL Collation ENVCHANGE.
+pub(crate) const DEFAULT_COLLATION: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -42,6 +54,7 @@ pub enum PacketType {
     PreLogin = 0x12,
     TabularResult = 0x04,
     Attention = 0x06,
+    BulkLoad = 0x07,
     Login7 = 0x10,
     RpcRequest = 0x03,
     TransactionManager = 0x0E,
@@ -57,6 +70,7 @@ impl TryFrom<u8> for PacketType {
             0x12 => Ok(PacketType::PreLogin),
             0x04 => Ok(PacketType::TabularResult),
             0x06 => Ok(PacketType::Attention),
+            0x07 => Ok(PacketType::BulkLoad),
             0x10 => Ok(PacketType::Login7),
             0x03 => Ok(PacketType::RpcRequest),
             0x0E => Ok(PacketType::TransactionManager),
@@ -78,6 +92,11 @@ impl PacketStatus {
         Self(0x01)
     }
 
+    /// The raw status byte (`MS-TDS 2.2.3.1.2`).
+    pub fn bits(&self) -> u8 {
+        self.0
+    }
+
     pub fn is_end_of_message(&self) -> bool {
         self.0 & 0x01 != 0
     }
@@ -85,6 +104,16 @@ impl PacketStatus {
     /// Set with EOM when a client withdraws a partly sent message.
     pub fn is_ignore(&self) -> bool {
         self.0 & 0x02 != 0
+    }
+
+    /// MS-TDS 2.2.3.1.2: RESETCONNECTION bit (0x08).
+    pub fn is_reset_connection(&self) -> bool {
+        self.0 & 0x08 != 0
+    }
+
+    /// MS-TDS 2.2.3.1.2: RESETCONNECTIONSKIPTRAN bit (0x10).
+    pub fn is_reset_connection_skip_tran(&self) -> bool {
+        self.0 & 0x10 != 0
     }
 }
 
@@ -121,6 +150,21 @@ impl PacketHeader {
         let packet_type = PacketType::try_from(buf.get_u8())?;
         let status = PacketStatus(buf.get_u8());
         let length = buf.get_u16();
+        // MS-TDS 2.2.3.1.3: Length counts the 8-byte header, so every caller
+        // can slice the body and consume the packet without a check of its own.
+        if usize::from(length) < PACKET_HEADER_SIZE {
+            return Err(ProtocolError::Protocol(format!(
+                "TDS packet length {length} is shorter than its {PACKET_HEADER_SIZE}-byte header"
+            )));
+        }
+        // MS-TDS 2.2.3.1.3 caps a packet at 4,096 bytes until login negotiates
+        // the size, and the mock's login ENVCHANGE keeps 4,096 (MS-TDS 2.2.7.9).
+        if usize::from(length) > MAX_PACKET_SIZE {
+            return Err(ProtocolError::Protocol(format!(
+                "TDS packet length {length} is longer than the {MAX_PACKET_SIZE} bytes the mock \
+                 negotiates"
+            )));
+        }
         let spid = buf.get_u16();
         let packet_id = buf.get_u8();
         let window = buf.get_u8();
@@ -169,6 +213,8 @@ pub enum TokenType {
     Error = 0xAA,
     Info = 0xAB,
     FeatureExtAck = 0xAE,
+    ReturnStatus = 0x79,
+    ReturnValue = 0xAC,
 }
 
 /// Session recovery feature extension ID
@@ -231,12 +277,43 @@ pub fn parse_login7_auth(packet_data: &[u8]) -> Login7AuthInfo {
     parse_login7(packet_data).0
 }
 
-/// [`parse_login7_auth`], plus whether the session-recovery feature carried
-/// session state, which only a reconnect does. Kept out of [`Login7AuthInfo`]
-/// so that published struct keeps its shape.
-pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
+/// What a Login7 SESSIONRECOVERY feature asked the server to restore. Kept out
+/// of [`Login7AuthInfo`] so that published struct keeps its shape.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct SessionRecoveryRequest {
+    /// The feature carried session state, which only a reconnect does.
+    pub(crate) carries_session_state: bool,
+    /// `RecoveryDatabase` of `SessionRecoveryDataToBe`, absent when it keeps
+    /// the initial database.
+    pub(crate) database: Option<String>,
+}
+
+/// The `RecoveryDatabase` of `SessionRecoveryDataToBe`, which follows
+/// `InitSessionRecoveryData` (MS-TDS 2.2.6.4 SESSIONRECOVERY). Each block starts
+/// with a DWORD `Length` that excludes itself, and a database equal to the
+/// initial one is sent with length 0.
+fn replayed_recovery_database(feature_data: &[u8]) -> Option<String> {
+    let initial_len = u32::from_le_bytes(*feature_data.first_chunk::<4>()?) as usize;
+    let replayed = feature_data.get(initial_len.checked_add(8)?..)?;
+    let chars = usize::from(*replayed.first()?);
+    if chars == 0 {
+        return None;
+    }
+    let units: Vec<u16> = replayed
+        .get(1..1 + chars * 2)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+/// [`parse_login7_auth`], plus what the session-recovery feature asked to
+/// restore.
+pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, SessionRecoveryRequest) {
     let mut auth_info = Login7AuthInfo::default();
-    let mut carries_session_state = false;
+    let mut recovery = SessionRecoveryRequest::default();
 
     // Login7 packet structure (offsets from start of Login7 body after TDS header):
     // - 4 bytes: Length (offset 0)
@@ -261,7 +338,7 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
 
     if data.len() < 56 {
         debug!("Login7 packet too short for server name parsing");
-        return (auth_info, false);
+        return (auth_info, recovery);
     }
 
     // Parse ServerName from offset table
@@ -299,7 +376,7 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
 
     if !has_feature_ext {
         debug!("Login7 does not have feature extension");
-        return (auth_info, false);
+        return (auth_info, recovery);
     }
 
     // The FeatureExt entry in the Login7 offset table is at bytes 56-59
@@ -308,7 +385,7 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
     // That DWORD is the actual offset to the feature extension list.
     if data.len() < 60 {
         debug!("Login7 packet too short for FeatureExt offset table entry");
-        return (auth_info, false);
+        return (auth_info, recovery);
     }
 
     let feat_ext_ptr_offset = u16::from_le_bytes([data[56], data[57]]) as usize;
@@ -320,7 +397,7 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
             feat_ext_ptr_offset,
             data.len()
         );
-        return (auth_info, false);
+        return (auth_info, recovery);
     }
 
     let feature_ext_offset = u32::from_le_bytes([
@@ -341,7 +418,7 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
             feature_ext_offset,
             data.len()
         );
-        return (auth_info, false);
+        return (auth_info, recovery);
     }
 
     // Parse feature extension entries starting at feature_ext_offset
@@ -395,7 +472,10 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
         } else if feature_id == FEATURE_EXT_DATA_CLASSIFICATION && feat_len >= 1 {
             auth_info.data_classification_version = data.get(i + 5).copied();
         } else if feature_id == FEATURE_EXT_SESSION_RECOVERY {
-            carries_session_state = feat_len > 0;
+            recovery.carries_session_state = feat_len > 0;
+            recovery.database = data
+                .get(i + 5..i + 5 + feat_len)
+                .and_then(replayed_recovery_database);
         } else if feature_id == FEATURE_EXT_USER_AGENT && i + 5 + feat_len <= data.len() {
             let feat_data = &data[i + 5..i + 5 + feat_len];
             if feat_data.len().is_multiple_of(2) {
@@ -421,17 +501,38 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, bool) {
         i += 5 + feat_len;
     }
 
-    (auth_info, carries_session_state)
+    (auth_info, recovery)
+}
+
+/// Parses the `MARS` (`0x04`) option from a client PRELOGIN packet body (`MS-TDS 2.2.6.5`).
+pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < packet_body.len() {
+        let token = packet_body[pos];
+        if token == 0xFF {
+            break;
+        }
+        if pos + 5 > packet_body.len() {
+            break;
+        }
+        let offset = u16::from_be_bytes([packet_body[pos + 1], packet_body[pos + 2]]) as usize;
+        let length = u16::from_be_bytes([packet_body[pos + 3], packet_body[pos + 4]]) as usize;
+        pos += 5;
+        if token == 0x04 && length >= 1 && offset < packet_body.len() {
+            return packet_body[offset] == 0x01;
+        }
+    }
+    false
 }
 
 /// Build a PreLogin response packet
 pub fn build_prelogin_response() -> BytesMut {
-    build_prelogin_response_with_options(false, false)
+    build_prelogin_response_full(false, false, false, 16)
 }
 
 /// Build a PreLogin response packet with optional encryption support
 pub fn build_prelogin_response_with_encryption(supports_encryption: bool) -> BytesMut {
-    build_prelogin_response_with_options(supports_encryption, false)
+    build_prelogin_response_full(supports_encryption, false, false, 16)
 }
 
 /// Build a PreLogin response packet with encryption and FedAuth support
@@ -439,100 +540,157 @@ pub fn build_prelogin_response_with_fedauth(
     supports_encryption: bool,
     supports_fedauth: bool,
 ) -> BytesMut {
-    build_prelogin_response_with_options(supports_encryption, supports_fedauth)
+    build_prelogin_response_full(supports_encryption, supports_fedauth, false, 16)
 }
 
-/// Build a PreLogin response packet with configurable options
-fn build_prelogin_response_with_options(
+/// Build a PreLogin response packet with configurable encryption, FedAuth, MARS, and version.
+pub fn build_prelogin_response_full(
     supports_encryption: bool,
     supports_fedauth: bool,
+    mars_enabled: bool,
+    major_version: u8,
 ) -> BytesMut {
     let mut response = BytesMut::new();
 
-    // PreLogin response with ENCRYPTION and optionally FEDAUTH
-    // Option tokens (PL_OPTION_TOKEN)
-    //
-    // Option directory format for each option:
-    // - 1 byte: Option token
-    // - 2 bytes: Offset (big-endian) from start of PreLogin data to option value
-    // - 2 bytes: Length (big-endian) of option value
+    // Option directory: VERSION (0x00), ENCRYPTION (0x01), MARS (0x04), optional FEDAUTH (0x06), TERMINATOR (0xFF).
+    let option_count: u16 = if supports_fedauth { 4 } else { 3 };
+    let data_start: u16 = option_count * 5 + 1;
+
+    // VERSION (0x00): 6 bytes
+    response.put_u8(0x00);
+    response.put_u16(data_start);
+    response.put_u16(6);
+
+    // ENCRYPTION (0x01): 1 byte
+    response.put_u8(0x01);
+    response.put_u16(data_start + 6);
+    response.put_u16(1);
+
+    // MARS (0x04): 1 byte (MS-TDS 2.2.6.5)
+    response.put_u8(0x04);
+    response.put_u16(data_start + 7);
+    response.put_u16(1);
 
     if supports_fedauth {
-        // With FEDAUTH: VERSION + ENCRYPTION + FEDAUTH + TERMINATOR
-        // Directory: 5 + 5 + 5 + 1 = 16 bytes
-        // VERSION data at offset 16, length 6
-        // ENCRYPTION data at offset 22, length 1
-        // FEDAUTH data at offset 23, length 1
-
-        // VERSION token (0x00)
-        response.put_u8(0x00); // VERSION
-        response.put_u16(0x0010); // Offset 16
-        response.put_u16(0x0006); // Length 6
-
-        // ENCRYPTION token (0x01)
-        response.put_u8(0x01); // ENCRYPTION
-        response.put_u16(0x0016); // Offset 22
-        response.put_u16(0x0001); // Length 1
-
-        // FEDAUTH token (0x06)
-        response.put_u8(0x06); // FEDAUTH
-        response.put_u16(0x0017); // Offset 23
-        response.put_u16(0x0001); // Length 1
-
-        // TERMINATOR (0xFF)
-        response.put_u8(0xFF);
-
-        // Version data: 16.0.0.0 (6 bytes)
-        response.put_u8(0x10); // Major version (16)
-        response.put_u8(0x00); // Minor version (0)
-        response.put_u16(0x0000); // Build number
-        response.put_u16(0x0000); // Sub-build number
-
-        // ENCRYPTION data (1 byte)
-        if supports_encryption {
-            response.put_u8(0x01); // ENCRYPT_ON
-        } else {
-            response.put_u8(0x02); // ENCRYPT_NOT_SUP
-        }
-
-        // FEDAUTH data (1 byte)
-        // 0x00 = FEDAUTH_OFF
-        // 0x01 = FEDAUTH_ON (FedAuth supported)
-        response.put_u8(0x01); // FEDAUTH_ON
-    } else {
-        // Without FEDAUTH: VERSION + ENCRYPTION + TERMINATOR
-        // Directory: 5 + 5 + 1 = 11 bytes
-        // VERSION data at offset 11, length 6
-        // ENCRYPTION data at offset 17, length 1
-
-        // VERSION token (0x00)
-        response.put_u8(0x00); // VERSION
-        response.put_u16(0x000B); // Offset 11
-        response.put_u16(0x0006); // Length 6
-
-        // ENCRYPTION token (0x01)
-        response.put_u8(0x01); // ENCRYPTION
-        response.put_u16(0x0011); // Offset 17
-        response.put_u16(0x0001); // Length 1
-
-        // TERMINATOR (0xFF)
-        response.put_u8(0xFF);
-
-        // Version data: 16.0.0.0 (6 bytes)
-        response.put_u8(0x10); // Major version (16)
-        response.put_u8(0x00); // Minor version (0)
-        response.put_u16(0x0000); // Build number
-        response.put_u16(0x0000); // Sub-build number
-
-        // ENCRYPTION data (1 byte)
-        if supports_encryption {
-            response.put_u8(0x01); // ENCRYPT_ON
-        } else {
-            response.put_u8(0x02); // ENCRYPT_NOT_SUP
-        }
+        // FEDAUTH (0x06): 1 byte
+        response.put_u8(0x06);
+        response.put_u16(data_start + 8);
+        response.put_u16(1);
     }
 
-    wrap_in_packet(PacketType::TabularResult, response)
+    // TERMINATOR (0xFF)
+    response.put_u8(0xFF);
+
+    // Version data: major.0.0.0 (6 bytes)
+    response.put_u8(major_version);
+    response.put_u8(0x00);
+    response.put_u16(0x0000);
+    response.put_u16(0x0000);
+
+    // ENCRYPTION data (1 byte)
+    response.put_u8(if supports_encryption { 0x01 } else { 0x02 });
+
+    // MARS data (1 byte): 0x01 = On, 0x00 = Off
+    response.put_u8(if mars_enabled { 0x01 } else { 0x00 });
+
+    if supports_fedauth {
+        response.put_u8(0x01);
+    }
+
+    frame_message(PacketType::TabularResult, response)
+}
+
+/// Build an `ENVCHANGE` type 18 (`ResetConnection`) acknowledgement token (`MS-TDS 2.2.7.9`).
+pub fn build_reset_connection_envchange_token() -> BytesMut {
+    let mut token = BytesMut::with_capacity(6);
+    token.put_u8(TokenType::EnvChange as u8);
+    token.put_u16_le(3); // Type (1) + NewValue len 0 (1) + OldValue len 0 (1)
+    token.put_u8(18); // ENVCHANGE type 18 = ResetConnection
+    token.put_u8(0); // NewValue = 0x00
+    token.put_u8(0); // OldValue = 0x00
+    token
+}
+
+/// Prepends an `ENVCHANGE` type 18 (`ResetConnection`) token to the first TDS
+/// `TabularResult` packet in `packets` (re-framing packet lengths if needed).
+pub fn prepend_reset_connection_ack(packets: BytesMut) -> BytesMut {
+    prepend_tokens(packets, &build_reset_connection_envchange_token())
+}
+
+/// `ENVCHANGE` (`MS-TDS 2.2.7.9`) of the `B_VARCHAR` type `env_type` to
+/// `value`, with an empty old value.
+fn build_varchar_envchange_token(env_type: u8, value: &str) -> BytesMut {
+    let name: Vec<u16> = value.encode_utf16().collect();
+    let mut token = BytesMut::with_capacity(5 + 2 * name.len());
+    token.put_u8(TokenType::EnvChange as u8);
+    token.put_u16_le((1 + 1 + 2 * name.len() + 1) as u16);
+    token.put_u8(env_type);
+    token.put_u8(name.len() as u8);
+    for unit in name {
+        token.put_u16_le(unit);
+    }
+    token.put_u8(0);
+    token
+}
+
+/// Database `ENVCHANGE` (`MS-TDS 2.2.7.9`, type 1) to `database`, with an
+/// empty old value.
+pub fn build_database_envchange_token(database: &str) -> BytesMut {
+    build_varchar_envchange_token(1, database)
+}
+
+/// Language `ENVCHANGE` (`MS-TDS 2.2.7.9`, type 2) to `language`, with an
+/// empty old value.
+pub fn build_language_envchange_token(language: &str) -> BytesMut {
+    build_varchar_envchange_token(2, language)
+}
+
+/// Prefixes a framed response with [`build_database_envchange_token`], as the
+/// answer to a batch running `USE database` starts.
+pub fn prepend_database_change(packets: BytesMut, database: &str) -> BytesMut {
+    prepend_env_changes(packets, Some(database), None)
+}
+
+/// Prefixes a framed response with the Database and then the Language
+/// `ENVCHANGE`, as the answer to a batch running `USE database` and
+/// `SET LANGUAGE language` starts; unchanged when both are `None`.
+pub fn prepend_env_changes(
+    packets: BytesMut,
+    database: Option<&str>,
+    language: Option<&str>,
+) -> BytesMut {
+    let mut tokens = BytesMut::new();
+    if let Some(database) = database {
+        tokens.extend_from_slice(&build_database_envchange_token(database));
+    }
+    if let Some(language) = language {
+        tokens.extend_from_slice(&build_language_envchange_token(language));
+    }
+    if tokens.is_empty() {
+        return packets;
+    }
+    prepend_tokens(packets, &tokens)
+}
+
+/// Re-frames a response with `tokens` before its first token.
+fn prepend_tokens(packets: BytesMut, tokens: &[u8]) -> BytesMut {
+    if packets.len() < PACKET_HEADER_SIZE {
+        return packets;
+    }
+    // Extract full TDS payload across all packets, prepend the tokens, and re-packetize.
+    let mut payload = BytesMut::with_capacity(tokens.len() + packets.len());
+    payload.extend_from_slice(tokens);
+    let mut pos = 0usize;
+    while pos + PACKET_HEADER_SIZE <= packets.len() {
+        let len = u16::from_be_bytes([packets[pos + 2], packets[pos + 3]]) as usize;
+        if len < PACKET_HEADER_SIZE || pos + len > packets.len() {
+            return packets;
+        }
+        payload.extend_from_slice(&packets[pos + PACKET_HEADER_SIZE..pos + len]);
+        pos += len;
+    }
+
+    frame_message(PacketType::TabularResult, payload)
 }
 
 /// Build a FeatureExtAck token for FedAuth acknowledgment
@@ -614,7 +772,7 @@ pub fn parse_fedauth_token(packet_data: &[u8]) -> Result<Vec<u8>, ProtocolError>
 pub fn build_fedauth_challenge_response(sts_url: &str, spn: &str) -> BytesMut {
     let mut response = build_feature_ext_ack_fedauth();
     response.extend_from_slice(&build_fedauth_info_token(sts_url, spn));
-    wrap_in_packet(PacketType::TabularResult, response)
+    frame_message(PacketType::TabularResult, response)
 }
 
 fn build_fedauth_info_token(sts_url: &str, spn: &str) -> BytesMut {
@@ -655,6 +813,11 @@ fn build_fedauth_info_token(sts_url: &str, spn: &str) -> BytesMut {
 
 /// Build a LoginAck token response with EnvChange for collation
 pub fn build_login_ack() -> BytesMut {
+    build_login_ack_with_version(0x74000004, 16)
+}
+
+/// Build a LoginAck token response with explicit TDS version and server major version.
+pub fn build_login_ack_with_version(tds_version: u32, server_major_version: u8) -> BytesMut {
     let mut token_data = BytesMut::new();
 
     // LoginAck token (0xAD)
@@ -667,8 +830,8 @@ pub fn build_login_ack() -> BytesMut {
     // Interface (SQL Server)
     token_data.put_u8(0x01);
 
-    // TDS version (7.4) - sent as big-endian (network byte order)
-    token_data.put_u32(0x74000004);
+    // TDS version - sent as big-endian (network byte order)
+    token_data.put_u32(tds_version);
 
     // Program name: "MockTdsServer"
     let prog_name = "MockTdsServer";
@@ -677,8 +840,8 @@ pub fn build_login_ack() -> BytesMut {
         token_data.put_u16_le(ch);
     }
 
-    // Server version (16.0.0.0)
-    token_data.put_u8(16); // Major
+    // Server version
+    token_data.put_u8(server_major_version); // Major
     token_data.put_u8(0); // Minor
     token_data.put_u16_le(0); // Build (little-endian)
 
@@ -699,10 +862,7 @@ pub fn build_login_ack() -> BytesMut {
 
     // New value length: 5 bytes for collation
     token_data.put_u8(5);
-
-    // Collation data: SQL_Latin1_General_CP1_CI_AS (LCID: 0x0409, flags: 0x00D001, sortId: 0x00)
-    token_data.put_u32_le(0x09040000); // LCID (little endian)
-    token_data.put_u8(0xD0); // Flags
+    token_data.put_slice(&DEFAULT_COLLATION);
 
     // Old value length: 0 (no old value)
     token_data.put_u8(0);
@@ -712,30 +872,7 @@ pub fn build_login_ack() -> BytesMut {
     token_data[env_length_pos] = (env_token_length & 0xFF) as u8;
     token_data[env_length_pos + 1] = ((env_token_length >> 8) & 0xFF) as u8;
 
-    // Add EnvChange token for database name (0xE3)
-    token_data.put_u8(TokenType::EnvChange as u8);
-
-    // EnvChange token length (little-endian)
-    let db_env_length_pos = token_data.len();
-    token_data.put_u16_le(0); // Placeholder
-
-    // Type: DATABASE (1)
-    token_data.put_u8(1);
-
-    // New database name: "master"
-    let db_name = "master";
-    token_data.put_u8(db_name.len() as u8);
-    for ch in db_name.encode_utf16() {
-        token_data.put_u16_le(ch);
-    }
-
-    // Old value length: 0 (no old value)
-    token_data.put_u8(0);
-
-    // Update EnvChange length (little-endian)
-    let db_env_token_length = (token_data.len() - db_env_length_pos - 2) as u16;
-    token_data[db_env_length_pos] = (db_env_token_length & 0xFF) as u8;
-    token_data[db_env_length_pos + 1] = ((db_env_token_length >> 8) & 0xFF) as u8;
+    token_data.extend_from_slice(&build_database_envchange_token("master"));
 
     // Add EnvChange token for packet size (0xE3)
     token_data.put_u8(TokenType::EnvChange as u8);
@@ -774,21 +911,39 @@ pub fn build_login_ack() -> BytesMut {
 /// always passes `DONE_FINAL`) and [`build_attention_ack_packet`] (which needs
 /// `DONE_ATTN` instead).
 pub(crate) fn build_done_token_with_status(status: u16, row_count: u64) -> BytesMut {
+    // CurCmd: SELECT (0xC1)
+    build_done_token_for_command(status, 0x00C1, row_count)
+}
+
+/// A DONE token (MS-TDS 2.2.7.6) for the statement whose token is `cur_cmd`.
+fn build_done_token_for_command(status: u16, cur_cmd: u16, row_count: u64) -> BytesMut {
+    build_done_family_token(TokenType::Done, status, cur_cmd, row_count)
+}
+
+/// A DONE, DONEINPROC or DONEPROC token (MS-TDS 2.2.7.6-2.2.7.8), which share
+/// one layout.
+fn build_done_family_token(
+    token: TokenType,
+    status: u16,
+    cur_cmd: u16,
+    row_count: u64,
+) -> BytesMut {
     let mut token_data = BytesMut::new();
-
-    // DONE token (0xFD)
-    token_data.put_u8(TokenType::Done as u8);
-
-    // Status - little-endian
+    token_data.put_u8(token as u8);
     token_data.put_u16_le(status);
-
-    // CurCmd: SELECT (0xC1) - little-endian
-    token_data.put_u16_le(0x00C1);
-
-    // RowCount (8 bytes)
+    token_data.put_u16_le(cur_cmd);
     token_data.put_u64_le(row_count);
-
     token_data
+}
+
+/// The whole answer to a DML batch: no result set, only a final DONE with
+/// `DONE_COUNT` (0x0010, MS-TDS 2.2.7.6) reporting `rows` rows updated, under
+/// SQL Server's UPDATE statement token (`CurCmd` 0xC5).
+pub fn build_update_count_response(rows: u64) -> BytesMut {
+    frame_message(
+        PacketType::TabularResult,
+        build_done_token_for_command(0x0010, 0x00C5, rows),
+    )
 }
 
 /// Build a DONE token
@@ -801,7 +956,7 @@ pub fn build_done_token(row_count: u64) -> BytesMut {
 /// acknowledgment that it stopped processing the cancelled request.
 pub fn build_attention_ack_packet() -> BytesMut {
     let response = build_done_token_with_status(0x0020, 0); // DONE_ATTN
-    wrap_in_packet(PacketType::TabularResult, response)
+    frame_message(PacketType::TabularResult, response)
 }
 
 /// Transaction Manager request types (MS-TDS SQLTransactionManagerRequest).
@@ -967,22 +1122,18 @@ pub fn build_info_token(info: &crate::query_response::InfoMessage) -> BytesMut {
     buf
 }
 
-/// Build a raw ERROR token (0xAA) followed by a DONE token carrying the MORE
-/// and ERROR flags. Models a statement-scoped error inside a multi-statement
-/// batch: the batch is not aborted, so the server keeps streaming afterward.
-/// The returned bytes are raw tokens (no packet wrapper).
-pub fn build_leading_error_tokens(error: &crate::query_response::LeadingError) -> BytesMut {
+fn build_error_token(number: u32, severity: u8, message: &str) -> BytesMut {
     let mut buf = BytesMut::new();
 
     buf.put_u8(TokenType::Error as u8);
     let length_pos = buf.len();
     buf.put_u16_le(0); // placeholder for token length
 
-    buf.put_u32_le(error.number);
+    buf.put_u32_le(number);
     buf.put_u8(1); // state
-    buf.put_u8(error.severity);
+    buf.put_u8(severity);
 
-    let message_utf16: Vec<u16> = error.message.encode_utf16().collect();
+    let message_utf16: Vec<u16> = message.encode_utf16().collect();
     buf.put_u16_le(message_utf16.len() as u16);
     for ch in message_utf16 {
         buf.put_u16_le(ch);
@@ -996,13 +1147,106 @@ pub fn build_leading_error_tokens(error: &crate::query_response::LeadingError) -
     let mut length_bytes = &mut buf[length_pos..length_pos + 2];
     length_bytes.put_u16_le(token_length);
 
+    buf
+}
+
+/// Build a raw ERROR token (0xAA) followed by a DONE token carrying the MORE
+/// and ERROR flags. Models a statement-scoped error inside a multi-statement
+/// batch: the batch is not aborted, so the server keeps streaming afterward.
+/// The returned bytes are raw tokens (no packet wrapper).
+pub fn build_leading_error_tokens(error: &crate::query_response::LeadingError) -> BytesMut {
+    let mut buf = build_error_token(error.number, error.severity, &error.message);
+
     // DONE with DONE_MORE (0x01) | DONE_ERROR (0x02): the batch continues.
-    buf.put_u8(TokenType::Done as u8);
-    buf.put_u16_le(0x0003);
-    buf.put_u16_le(0x00C1); // CurCmd: SELECT
-    buf.put_u64_le(0); // row count
+    buf.extend_from_slice(&build_done_family_token(
+        TokenType::Done,
+        DONE_MORE | DONE_ERROR,
+        0x00C1,
+        0,
+    ));
 
     buf
+}
+
+/// Tokens SQL Server answers a COMMIT with when no transaction is active.
+pub fn build_commit_without_transaction_tokens() -> BytesMut {
+    build_terminal_error_tokens(&crate::query_response::TerminalError::new(
+        3902,
+        16,
+        "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.",
+    ))
+}
+
+/// Prefixes a transaction manager response's `tokens` with INFO tokens.
+pub fn prepend_info_tokens(
+    info: &[crate::query_response::InfoMessage],
+    tokens: BytesMut,
+) -> BytesMut {
+    if info.is_empty() {
+        return tokens;
+    }
+    let mut prefixed = BytesMut::new();
+    for message in info {
+        prefixed.extend_from_slice(&build_info_token(message));
+    }
+    prefixed.extend_from_slice(&tokens);
+    prefixed
+}
+
+/// A transaction manager response (MS-TDS 2.2.6.9) as the registered `TM_*`
+/// keys shape it.
+pub(crate) struct TransactionManagerAnswer {
+    /// How long the request's delay key holds the response back.
+    pub(crate) delay: Option<Duration>,
+    /// [`TM_INFO_KEY`]'s INFO tokens, then the outcome's.
+    pub(crate) tokens: BytesMut,
+    /// How long [`TM_BEGIN_COMPLETION_DELAY_KEY`] holds back a BEGIN's final
+    /// DONE after the rest of its response.
+    pub(crate) completion_delay: Option<Duration>,
+}
+
+/// Answers a transaction manager request, or refuses it with `refusal`. Every
+/// outcome takes its delay and [`TM_INFO_KEY`]'s INFO from `registry`, as
+/// those keys promise for failures too.
+pub(crate) fn answer_transaction_manager_request(
+    registry: &QueryRegistry,
+    request_type: u16,
+    flags: Option<u8>,
+    refusal: Option<&TerminalError>,
+) -> TransactionManagerAnswer {
+    let delay_key = match request_type {
+        TM_BEGIN_XACT => Some(TM_BEGIN_DELAY_KEY),
+        TM_COMMIT_XACT => Some(TM_COMMIT_DELAY_KEY),
+        TM_ROLLBACK_XACT => Some(TM_ROLLBACK_DELAY_KEY),
+        _ => None,
+    };
+    let delay = delay_key
+        .and_then(|key| registry.get(key))
+        .and_then(|response| response.delay);
+    let outcome = match refusal {
+        Some(error) => build_terminal_error_tokens(error),
+        None if request_type == TM_COMMIT_XACT && registry.get(TM_COMMIT_ERROR_KEY).is_some() => {
+            build_commit_without_transaction_tokens()
+        }
+        None => build_transaction_manager_response_for(
+            request_type,
+            flags.is_some_and(|flags| flags & TM_BEGIN_NEW_XACT != 0),
+        ),
+    };
+    let tokens = match registry.get(TM_INFO_KEY) {
+        Some(info) => prepend_info_tokens(&info.info_tokens, outcome),
+        None => outcome,
+    };
+    // A refused BEGIN begins nothing, so it has no ENVCHANGE to send early.
+    let completion_delay = (request_type == TM_BEGIN_XACT && refusal.is_none())
+        .then(|| registry.get(TM_BEGIN_COMPLETION_DELAY_KEY))
+        .flatten()
+        .and_then(|response| response.delay);
+    TransactionManagerAnswer {
+        delay,
+        tokens,
+        completion_delay,
+    }
 }
 
 /// Build a raw ERROR token (0xAA) followed by a DONE token carrying only the
@@ -1010,35 +1254,15 @@ pub fn build_leading_error_tokens(error: &crate::query_response::LeadingError) -
 /// further result set — e.g. SQL Server error 1222 on a lock-timed-out
 /// `SELECT`. The returned bytes are raw tokens (no packet wrapper).
 pub fn build_terminal_error_tokens(error: &crate::query_response::TerminalError) -> BytesMut {
-    let mut buf = BytesMut::new();
-
-    buf.put_u8(TokenType::Error as u8);
-    let length_pos = buf.len();
-    buf.put_u16_le(0); // placeholder for token length
-
-    buf.put_u32_le(error.number);
-    buf.put_u8(1); // state
-    buf.put_u8(error.severity);
-
-    let message_utf16: Vec<u16> = error.message.encode_utf16().collect();
-    buf.put_u16_le(message_utf16.len() as u16);
-    for ch in message_utf16 {
-        buf.put_u16_le(ch);
-    }
-
-    buf.put_u8(0); // server name (empty)
-    buf.put_u8(0); // procedure name (empty)
-    buf.put_u32_le(1); // line number
-
-    let token_length = (buf.len() - length_pos - 2) as u16;
-    let mut length_bytes = &mut buf[length_pos..length_pos + 2];
-    length_bytes.put_u16_le(token_length);
+    let mut buf = build_error_token(error.number, error.severity, &error.message);
 
     // DONE with DONE_ERROR (0x02) only: the batch ends here, no MORE.
-    buf.put_u8(TokenType::Done as u8);
-    buf.put_u16_le(0x0002);
-    buf.put_u16_le(0x00C1); // CurCmd: SELECT
-    buf.put_u64_le(0); // row count
+    buf.extend_from_slice(&build_done_family_token(
+        TokenType::Done,
+        DONE_ERROR,
+        0x00C1,
+        0,
+    ));
 
     buf
 }
@@ -1073,7 +1297,9 @@ pub fn build_query_result_with_extras(
 /// after it, every DONE but the last carrying `DONE_MORE`. `trailing_info`
 /// follows the last set's rows.
 ///
-/// Only the first set's `leading_error` and `terminal_error` are honoured.
+/// Only the first set's `leading_error` is honoured. A set with
+/// `terminal_error` emits its `info_tokens`, the ERROR token, `trailing_info`
+/// and a `DONE` carrying `DONE_ERROR`, and ends the response.
 pub fn build_query_results(
     response: &crate::query_response::QueryResponse,
     data_classification: &[u8],
@@ -1081,17 +1307,95 @@ pub fn build_query_results(
     trailing_info: &[crate::query_response::InfoMessage],
 ) -> BytesMut {
     let mut result = BytesMut::new();
+    append_result_sets(
+        &mut result,
+        response,
+        data_classification,
+        following,
+        trailing_info,
+        TokenType::Done,
+        false,
+    );
+    frame_message(PacketType::TabularResult, result)
+}
 
-    // A terminal error replaces the result set entirely: no ColMetadata, no
-    // rows, no trailing DONE — the error's own DONE ends the batch.
-    if let Some(terminal_error) = &response.terminal_error {
-        result.extend_from_slice(&build_terminal_error_tokens(terminal_error));
-        return wrap_in_packet(PacketType::TabularResult, result);
+/// The answer to `sp_prepexec` or `sp_execute` running `response`
+/// (MS-TDS 2.2.2.5-2.2.2.7): its result sets as [`build_query_results`] sends
+/// them but each closed by DONEINPROC, then the procedure's RETURNSTATUS,
+/// `sp_prepexec`'s `@handle` output parameter when `handle` is given, and
+/// DONEPROC. A terminal error in the first set is answered as by
+/// [`build_query_results`]; one in a later set is the last set sent.
+pub fn build_procedure_results(
+    response: &crate::query_response::QueryResponse,
+    data_classification: &[u8],
+    following: &[crate::query_response::ResultSetResponse],
+    trailing_info: &[crate::query_response::InfoMessage],
+    handle: Option<i32>,
+) -> BytesMut {
+    if response.terminal_error.is_some() {
+        return build_query_results(response, data_classification, following, trailing_info);
     }
+    let mut result = BytesMut::new();
+    append_result_sets(
+        &mut result,
+        response,
+        data_classification,
+        following,
+        trailing_info,
+        TokenType::DoneInProc,
+        true,
+    );
+    append_procedure_end(&mut result, handle);
+    frame_message(PacketType::TabularResult, result)
+}
 
+/// The answer to a procedure that returns no rows, such as `sp_unprepare`.
+pub fn build_procedure_done_response() -> BytesMut {
+    let mut result = BytesMut::new();
+    append_procedure_end(&mut result, None);
+    frame_message(PacketType::TabularResult, result)
+}
+
+/// The answer to a request the mock has nothing registered for: a lone DONE.
+pub fn build_done_response() -> BytesMut {
+    frame_message(PacketType::TabularResult, build_done_token(0))
+}
+
+/// RETURNSTATUS 0, the `@handle` output parameter when there is one, and
+/// DONEPROC under `CurCmd` 0xE0, as in the RPC response of MS-TDS 4.9.
+fn append_procedure_end(result: &mut BytesMut, handle: Option<i32>) {
+    result.extend_from_slice(&build_return_status_token(0));
+    if let Some(handle) = handle {
+        result.extend_from_slice(&build_int_return_value_token(0, "@handle", handle));
+    }
+    result.extend_from_slice(&build_done_family_token(
+        TokenType::DoneProc,
+        0x0000,
+        0x00E0,
+        0,
+    ));
+}
+
+/// Appends `response`'s result set, preceded by its leading error, and each of
+/// `following` up to the first set with a terminal error: that error ends the
+/// batch, so its set takes `trailing_info` and nothing follows it. Every set
+/// is closed by `done`, which carries `DONE_MORE` unless it closes the last
+/// set and `more_after_last` is false.
+fn append_result_sets(
+    result: &mut BytesMut,
+    response: &crate::query_response::QueryResponse,
+    data_classification: &[u8],
+    following: &[crate::query_response::ResultSetResponse],
+    trailing_info: &[crate::query_response::InfoMessage],
+    done: TokenType,
+    more_after_last: bool,
+) {
     // A statement-scoped error preceding the result set: emit the ERROR token
     // and its DONE (MORE) before the ColMetadata so the row set still streams.
-    if let Some(leading_error) = &response.leading_error {
+    // A terminal error takes precedence over it.
+    if let Some(leading_error) = &response.leading_error
+        && response.terminal_error.is_none()
+    {
         result.extend_from_slice(&build_leading_error_tokens(leading_error));
     }
 
@@ -1100,36 +1404,94 @@ pub fn build_query_results(
             .iter()
             .map(|set| (&set.response, set.data_classification.as_slice())),
     );
-    let last = following.len();
-    for (index, (set, data_classification)) in sets.enumerate() {
+    let last = sets
+        .clone()
+        .position(|(set, _)| set.terminal_error.is_some())
+        .unwrap_or(following.len());
+    for (index, (set, data_classification)) in sets.take(last + 1).enumerate() {
         let is_last = index == last;
         append_result_set(
-            &mut result,
+            result,
             set,
             data_classification,
             if is_last { trailing_info } else { &[] },
-            !is_last,
+            !is_last || more_after_last,
+            done,
         );
     }
-    wrap_in_packet(PacketType::TabularResult, result)
+}
+
+/// RETURNSTATUS (MS-TDS 2.2.7.18).
+fn build_return_status_token(status: i32) -> BytesMut {
+    let mut token = BytesMut::with_capacity(5);
+    token.put_u8(TokenType::ReturnStatus as u8);
+    token.put_i32_le(status);
+    token
+}
+
+/// INTN's TYPE_INFO type (MS-TDS 2.2.5.4.3), the nullable INT of every handle.
+pub(crate) const INTN: u8 = 0x26;
+
+/// RETURNVALUE (MS-TDS 2.2.7.19) carrying the nullable INT output parameter
+/// `name` at `ordinal`.
+fn build_int_return_value_token(ordinal: u16, name: &str, value: i32) -> BytesMut {
+    let mut token = BytesMut::new();
+    token.put_u8(TokenType::ReturnValue as u8);
+    token.put_u16_le(ordinal);
+    let name: Vec<u16> = name.encode_utf16().collect();
+    token.put_u8(name.len() as u8);
+    for unit in name {
+        token.put_u16_le(unit);
+    }
+    token.put_u8(0x01); // Status: an output parameter.
+    token.put_u32_le(0); // UserType
+    token.put_u16_le(0x0001); // Flags: fNullable
+    token.put_u8(INTN);
+    token.put_u8(4); // TYPE_INFO: maximum length
+    token.put_u8(4); // Value length
+    token.put_i32_le(value);
+    token
 }
 
 /// Appends ColMetadata, an optional DATACLASSIFICATION token, rows,
-/// `trailing_info`, and the DONE closing the set.
+/// `trailing_info`, and the `done` token (DONE, or DONEINPROC inside a
+/// procedure) closing the set.
 fn append_result_set(
     result: &mut BytesMut,
     response: &crate::query_response::QueryResponse,
     data_classification: &[u8],
     trailing_info: &[crate::query_response::InfoMessage],
     more: bool,
+    done: TokenType,
 ) {
+    if let Some(terminal_error) = &response.terminal_error {
+        for info in &response.info_tokens {
+            result.extend_from_slice(&build_info_token(info));
+        }
+        result.extend_from_slice(&build_error_token(
+            terminal_error.number,
+            terminal_error.severity,
+            &terminal_error.message,
+        ));
+        for info in trailing_info {
+            result.extend_from_slice(&build_info_token(info));
+        }
+        let status = DONE_ERROR | if more { DONE_MORE } else { 0x0000 };
+        result.extend_from_slice(&build_done_family_token(done, status, 0x00C1, 0));
+        return;
+    }
+
     result.put_u8(TokenType::ColMetadata as u8);
     result.put_u16_le(response.columns.len() as u16); // Column count
 
     // Serialize each column
     for col in &response.columns {
         result.put_u32_le(0); // UserType
-        result.put_u16_le(0x0000); // Flags: not nullable, no special flags
+        // MS-TDS 2.2.5.4.2-2.2.5.4.3: SQL Server sends INTN only for nullable
+        // columns, and SqlClient reads a non-nullable INTN column as fixed-length
+        // INT4, skipping the length byte (docs/protocols/spec-ambiguities.md).
+        // Every column here accepts NULL, so all carry fNullable.
+        result.put_u16_le(0x0001);
         result.put_u8(col.data_type.tds_type_code());
         if matches!(
             col.data_type,
@@ -1159,8 +1521,8 @@ fn append_result_set(
             result.put_u8(col.data_type.max_length());
         }
 
-        // Column name (UTF-16LE)
-        let name_len = col.name.chars().count() as u8;
+        // MS-TDS 2.2.5.1 and 2.2.7.4: B_VARCHAR length counts 16-bit units.
+        let name_len = col.name.encode_utf16().count() as u8;
         result.put_u8(name_len);
         for ch in col.name.encode_utf16() {
             result.put_u16_le(ch);
@@ -1190,72 +1552,76 @@ fn append_result_set(
     }
 
     let status = if more { DONE_MORE } else { 0x0000 };
-    result.extend_from_slice(&build_done_token_with_status(
+    result.extend_from_slice(&build_done_family_token(
+        done,
         status,
+        0x00C1,
         response.rows.len() as u64,
     ));
 }
 
 /// Build an error response
 pub fn build_error_response(message: &str) -> BytesMut {
-    let mut response = BytesMut::new();
-
-    // Error token (0xAA)
-    response.put_u8(TokenType::Error as u8);
-
-    // Calculate token length (we'll update this)
-    let length_pos = response.len();
-    response.put_u16(0); // Placeholder for length
-
-    // Error number
-    response.put_u32_le(50000);
-
-    // State
-    response.put_u8(1);
-
-    // Class (severity)
-    response.put_u8(16);
-
-    // Message
-    response.put_u16_le(message.len() as u16);
-    for ch in message.encode_utf16() {
-        response.put_u16_le(ch);
-    }
-
-    // Server name (empty)
-    response.put_u8(0);
-
-    // Procedure name (empty)
-    response.put_u8(0);
-
-    // Line number
-    response.put_u32_le(1);
-
-    // Update the length field
-    let token_length = (response.len() - length_pos - 2) as u16;
-    let mut length_bytes = &mut response[length_pos..length_pos + 2];
-    length_bytes.put_u16(token_length);
-
-    // Add DONE token
-    response.extend_from_slice(&build_done_token(0));
-
-    wrap_in_packet(PacketType::TabularResult, response)
+    let response = build_terminal_error_tokens(&crate::query_response::TerminalError::new(
+        50000, 16, message,
+    ));
+    frame_message(PacketType::TabularResult, response)
 }
 
-/// Wrap token data in a TDS packet
-fn wrap_in_packet(packet_type: PacketType, data: BytesMut) -> BytesMut {
-    let total_length = (PACKET_HEADER_SIZE + data.len()) as u16;
+/// MS-TDS 2.2.3.1.2-.5: length and ID are per packet; only the last carries EOM.
+pub(crate) fn frame_message(packet_type: PacketType, data: BytesMut) -> BytesMut {
+    frame_packets(packet_type, &data, 1, true).0
+}
 
-    let mut packet = BytesMut::with_capacity(total_length as usize);
-    let header = PacketHeader::new(packet_type, total_length, 1);
-    header.write(&mut packet);
-    packet.extend_from_slice(&data);
+/// Frames `data` into packets of at most [`MAX_PACKET_SIZE`] numbered from
+/// `first_id`. Only an `ends_message` part marks its last packet EOM, so a
+/// message can go out in parts. Returns the packets and the ID the next part
+/// starts from.
+pub(crate) fn frame_packets(
+    packet_type: PacketType,
+    data: &[u8],
+    first_id: u8,
+    ends_message: bool,
+) -> (BytesMut, u8) {
+    let max_payload = MAX_PACKET_SIZE - PACKET_HEADER_SIZE;
+    let count = data.len().div_ceil(max_payload).max(1);
+    let mut out = BytesMut::with_capacity(data.len() + count * PACKET_HEADER_SIZE);
+    let mut remaining = data;
+    let mut id = first_id;
+    for _ in 0..count {
+        let (chunk, rest) = remaining.split_at(remaining.len().min(max_payload));
+        let mut header =
+            PacketHeader::new(packet_type, (PACKET_HEADER_SIZE + chunk.len()) as u16, id);
+        if !(ends_message && rest.is_empty()) {
+            header.status = PacketStatus::normal();
+        }
+        header.write(&mut out);
+        out.extend_from_slice(chunk);
+        remaining = rest;
+        id = id.wrapping_add(1);
+    }
+    (out, id)
+}
 
-    trace!(
-        "Built packet: type={:?}, length={}",
-        packet_type, total_length
-    );
-    packet
+/// Asserts, in debug builds, that every packet of a response fits the
+/// [`MAX_PACKET_SIZE`] the login ENVCHANGE grants, so a response framed as one
+/// oversized packet fails every test that draws it.
+pub(crate) fn debug_assert_packets_fit(packets: &[u8]) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let mut rest = packets;
+    while rest.len() >= PACKET_HEADER_SIZE {
+        let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+        assert!(
+            length <= MAX_PACKET_SIZE,
+            "the mock framed a {length}-byte TDS packet, above the {MAX_PACKET_SIZE} bytes it granted"
+        );
+        if length < PACKET_HEADER_SIZE || length > rest.len() {
+            return;
+        }
+        rest = &rest[length..];
+    }
 }
 
 /// EnvChange subtype for Routing
@@ -1415,7 +1781,7 @@ pub fn build_routing_login_response(
     }
     response.extend_from_slice(&build_done_token(0));
 
-    wrap_in_packet(PacketType::TabularResult, response)
+    frame_message(PacketType::TabularResult, response)
 }
 
 /// Parse a SQL batch from packet data
@@ -1423,9 +1789,6 @@ pub fn parse_sql_batch(data: &[u8]) -> Result<String, ProtocolError> {
     if data.is_empty() {
         return Err(ProtocolError::Protocol("Empty SQL batch".to_string()));
     }
-
-    // Skip the ALL_HEADERS section
-    let mut offset = 0;
 
     // Read total length of ALL_HEADERS (DWORD)
     if data.len() < 4 {
@@ -1435,21 +1798,23 @@ pub fn parse_sql_batch(data: &[u8]) -> Result<String, ProtocolError> {
     }
 
     let all_headers_len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
-    offset += all_headers_len;
-
-    if offset > data.len() {
+    if !(4..=data.len()).contains(&all_headers_len) {
         return Err(ProtocolError::Protocol(
             "Invalid ALL_HEADERS length".to_string(),
         ));
     }
 
     // The rest is the SQL text in UTF-16LE
-    let sql_bytes = &data[offset..];
+    let sql_bytes = &data[all_headers_len..];
+    let (chunks, remainder) = sql_bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(ProtocolError::Protocol(
+            "Invalid UTF-16 in SQL batch".to_string(),
+        ));
+    }
 
     // Convert UTF-16LE to String
-    let u16_vec: Vec<u16> = sql_bytes
-        .as_chunks::<2>()
-        .0
+    let u16_vec: Vec<u16> = chunks
         .iter()
         .map(|chunk| u16::from_le_bytes(*chunk))
         .collect();
@@ -1461,9 +1826,11 @@ pub fn parse_sql_batch(data: &[u8]) -> Result<String, ProtocolError> {
     Ok(sql.trim().to_string())
 }
 
-/// Header type for the TransactionDescriptor entry within ALL_HEADERS
-/// (MS-TDS 2.2.5.3.1).
+/// Header types within ALL_HEADERS: Query Notifications (MS-TDS 2.2.5.3.1),
+/// Transaction Descriptor (2.2.5.3.2) and Trace Activity (2.2.5.3.3).
+const HEADER_TYPE_QUERY_NOTIFICATIONS: u16 = 0x0001;
 const HEADER_TYPE_TRANSACTION_DESCRIPTOR: u16 = 0x0002;
+const HEADER_TYPE_TRACE_ACTIVITY: u16 = 0x0003;
 
 /// Parses the ALL_HEADERS block that leads a `SqlBatch`/`RpcRequest` packet
 /// body and returns the TransactionDescriptor header's
@@ -1518,6 +1885,308 @@ pub fn parse_transaction_descriptor_header(data: &[u8]) -> Option<(u64, u32)> {
     None
 }
 
+/// A Transaction Descriptor header's HeaderLength: its own 6 bytes, then an
+/// 8-byte TransactionDescriptor and a 4-byte OutstandingRequestCount
+/// (MS-TDS 2.2.5.3.2).
+const TRANSACTION_DESCRIPTOR_HEADER_LENGTH: usize = 18;
+
+/// A Trace Activity header's HeaderLength: its own 6 bytes, then a 16-byte
+/// activity GUID and a 4-byte ActivitySequence (MS-TDS 2.2.5.3.3).
+const TRACE_ACTIVITY_HEADER_LENGTH: usize = 26;
+
+/// The error answering a request MS-TDS 2.2.5.3.3 requires the server to
+/// reject "with a TDS protocol error". The spec names no error and SQL
+/// Server's is unverified, so this is the mock's own stand-in
+/// (`docs/protocols/spec-ambiguities.md`).
+pub(crate) const TRACE_ACTIVITY_REJECTION: &str =
+    "TDS protocol error: a Trace Activity header below TDS 7.4 (MS-TDS 2.2.5.3.3)";
+
+/// The RequestTypes MS-TDS 2.2.6.9 defines for a transaction manager request.
+const TM_REQUEST_TYPES: [u16; 7] = [0, 1, 5, 6, 7, 8, 9];
+
+/// What [`check_request_body`] found in the body of a request.
+pub(crate) struct RequestBodyCheck {
+    /// Every rule the body breaks, each naming its section.
+    pub(crate) breaches: Vec<String>,
+    /// The error to answer with instead of running the request, when a rule
+    /// it breaks names the server's reaction.
+    pub(crate) rejection: Option<&'static str>,
+}
+
+/// How the body of a batch, RPC or transaction manager request breaks the
+/// rules MS-TDS puts on it, each naming its section: ALL_HEADERS (2.2.5.3 to
+/// 2.2.5.3.3), a batch's SQLText (2.2.6.7) and a transaction manager
+/// request's RequestType (2.2.6.9). `login_ack_tds_version` is the version the
+/// server granted, below 7.4 of which a Trace Activity header is forbidden
+/// and its request rejected.
+///
+/// Header values are not checked: Microsoft.Data.SqlClient sends an
+/// OutstandingRequestCount above 1 under MARS (MS-TDS 2.2.5.3.2 in
+/// `docs/protocols/spec-ambiguities.md`). SQLText is not decoded, as a lone
+/// surrogate is text rather than wire structure, and it follows ALL_HEADERS
+/// directly because the mock negotiates no enclave (2.2.6.7). The body starts
+/// with ALL_HEADERS, as every request parser in the mock assumes; TDS 7.0 and
+/// 7.1, which have none (2.2.5.3), are not modeled.
+pub(crate) fn check_request_body(
+    packet_type: PacketType,
+    body: &[u8],
+    login_ack_tds_version: u32,
+) -> RequestBodyCheck {
+    let mut breaches = Vec::new();
+    let mut rejection = None;
+    let Some(&total) = body.first_chunk::<4>() else {
+        breaches.push(format!(
+            "has {} bytes, too few for ALL_HEADERS' TotalLength (MS-TDS 2.2.5.3)",
+            body.len()
+        ));
+        return RequestBodyCheck {
+            breaches,
+            rejection,
+        };
+    };
+    let total = u32::from_le_bytes(total) as usize;
+    if !(4..=body.len()).contains(&total) {
+        breaches.push(format!(
+            "gives ALL_HEADERS a TotalLength of {total} in a body of {} bytes (MS-TDS 2.2.5.3)",
+            body.len()
+        ));
+        return RequestBodyCheck {
+            breaches,
+            rejection,
+        };
+    }
+
+    // Query Notifications, Transaction Descriptor and Trace Activity headers.
+    let mut counts = [0usize; 3];
+    let mut offset = 4;
+    let mut whole = true;
+    while offset < total {
+        let Some(head) = body[offset..total].first_chunk::<6>() else {
+            breaches.push(format!(
+                "leaves {} bytes of ALL_HEADERS after its last header, too few for another \
+                 (MS-TDS 2.2.5.3)",
+                total - offset
+            ));
+            whole = false;
+            break;
+        };
+        let header_len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let fits = header_len <= total - offset;
+        if header_len < 6 || !fits {
+            breaches.push(format!(
+                "has an ALL_HEADERS header at offset {offset} whose HeaderLength {header_len} \
+                 does not fit TotalLength {total} (MS-TDS 2.2.5.3)"
+            ));
+            whole = false;
+            // Below 6 bytes, HeaderType lies outside the header's own length.
+            if header_len < 6 {
+                break;
+            }
+        }
+        // A header that overruns TotalLength still names its type, so the rules
+        // on that type's presence hold; only its data cannot be checked.
+        match u16::from_le_bytes([head[4], head[5]]) {
+            HEADER_TYPE_QUERY_NOTIFICATIONS => {
+                counts[0] += 1;
+                if fits {
+                    breaches.extend(query_notifications_breaches(
+                        &body[offset + 6..offset + header_len],
+                    ));
+                }
+            }
+            HEADER_TYPE_TRANSACTION_DESCRIPTOR => {
+                counts[1] += 1;
+                if fits && header_len != TRANSACTION_DESCRIPTOR_HEADER_LENGTH {
+                    breaches.push(format!(
+                        "has a Transaction Descriptor header of {header_len} bytes, not \
+                         {TRANSACTION_DESCRIPTOR_HEADER_LENGTH} (MS-TDS 2.2.5.3.2)"
+                    ));
+                }
+            }
+            HEADER_TYPE_TRACE_ACTIVITY => {
+                counts[2] += 1;
+                if fits && header_len != TRACE_ACTIVITY_HEADER_LENGTH {
+                    breaches.push(format!(
+                        "has a Trace Activity header of {header_len} bytes, not \
+                         {TRACE_ACTIVITY_HEADER_LENGTH} (MS-TDS 2.2.5.3.3)"
+                    ));
+                }
+            }
+            undefined => breaches.push(format!(
+                "has an ALL_HEADERS header of undefined type 0x{undefined:04X} (MS-TDS 2.2.5.3)"
+            )),
+        }
+        if !fits {
+            break;
+        }
+        offset += header_len;
+    }
+    // Only an absent header needs the whole walk; a rule on a header that was
+    // seen holds whatever follows it.
+    if whole && counts[1] == 0 {
+        breaches.push(
+            "has no Transaction Descriptor header, which it requires (MS-TDS 2.2.5.3)".to_string(),
+        );
+    }
+    let names = [
+        "Query Notifications",
+        "Transaction Descriptor",
+        "Trace Activity",
+    ];
+    for (name, count) in names.into_iter().zip(counts) {
+        if count > 1 {
+            breaches.push(format!(
+                "has {count} {name} headers, where each appears at most once (MS-TDS 2.2.5.3)"
+            ));
+        }
+    }
+    if counts[0] > 0 && matches!(packet_type, PacketType::TransactionManager) {
+        breaches.push(
+            "carries a Query Notifications header, which a transaction manager request must \
+             not (MS-TDS 2.2.5.3)"
+                .to_string(),
+        );
+    }
+    // LOGINACK names TDS 7.0 to 7.3 with a leading byte of 0x07 or 0x71 to 0x73
+    // (MS-TDS 2.2.7.14). There the server MUST reject the request with a TDS
+    // protocol error (2.2.5.3.3).
+    if counts[2] > 0 && matches!(login_ack_tds_version >> 24, 0x07 | 0x71..=0x73) {
+        breaches.push(
+            "carries a Trace Activity header, which a client must not send below TDS 7.4 \
+             (MS-TDS 2.2.5.3.3)"
+                .to_string(),
+        );
+        rejection = Some(TRACE_ACTIVITY_REJECTION);
+    }
+
+    let rest = &body[total..];
+    match packet_type {
+        PacketType::SqlBatch if rest.len() % 2 == 1 => breaches.push(format!(
+            "has a SQLText of {} bytes, not whole UTF-16 code units (MS-TDS 2.2.6.7)",
+            rest.len()
+        )),
+        PacketType::TransactionManager => match rest.first_chunk::<2>() {
+            None => {
+                breaches.push("has no RequestType after ALL_HEADERS (MS-TDS 2.2.6.9)".to_string())
+            }
+            Some(&request_type) => {
+                let request_type = u16::from_le_bytes(request_type);
+                if !TM_REQUEST_TYPES.contains(&request_type) {
+                    breaches.push(format!(
+                        "names RequestType {request_type}, which is undefined; a server SHOULD \
+                         disconnect (MS-TDS 2.2.6.9)"
+                    ));
+                }
+            }
+        },
+        _ => {}
+    }
+    RequestBodyCheck {
+        breaches,
+        rejection,
+    }
+}
+
+/// How a Query Notifications header's HeaderData breaks MS-TDS 2.2.5.3.1:
+/// NotifyId and SSBDeployment are each a USHORT byte count and that many bytes
+/// of UTF-16, and only a 4-byte NotifyTimeout may follow. A field of an odd
+/// count still ends where its count says, so the fields after it are checked.
+fn query_notifications_breaches(data: &[u8]) -> Vec<String> {
+    let mut breaches = Vec::new();
+    let mut rest = data;
+    for field in ["NotifyId", "SSBDeployment"] {
+        let Some((&count, tail)) = rest.split_first_chunk::<2>() else {
+            breaches.push(format!(
+                "has a Query Notifications header that ends before {field}'s length \
+                 (MS-TDS 2.2.5.3.1)"
+            ));
+            return breaches;
+        };
+        let count = usize::from(u16::from_le_bytes(count));
+        if count > tail.len() {
+            breaches.push(format!(
+                "has a Query Notifications header whose {field} byte count, {count}, runs past \
+                 its HeaderLength (MS-TDS 2.2.5.3.1)"
+            ));
+            return breaches;
+        }
+        if count % 2 == 1 {
+            breaches.push(format!(
+                "has a Query Notifications header whose {field} byte count, {count}, is odd \
+                 (MS-TDS 2.2.5.3.1)"
+            ));
+        }
+        rest = &tail[count..];
+    }
+    if !matches!(rest.len(), 0 | 4) {
+        breaches.push(format!(
+            "has a Query Notifications header with {} bytes after SSBDeployment, where only a \
+             4-byte NotifyTimeout may follow (MS-TDS 2.2.5.3.1)",
+            rest.len()
+        ));
+    }
+    breaches
+}
+
+/// Test oracles for the mock's responses, written from MS-TDS rather than
+/// from the code that frames them.
+#[cfg(test)]
+pub(crate) mod test_oracle {
+    use super::{MAX_PACKET_SIZE, PACKET_HEADER_SIZE};
+
+    /// The payload of `wire`, one message framed as MS-TDS 2.2.3.1 requires:
+    /// every packet within the [`MAX_PACKET_SIZE`] the mock grants, packet IDs
+    /// counting up by one from 1, and EOM on the last packet only.
+    pub(crate) fn message_payload(wire: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        let mut rest = wire;
+        let mut id = 1u8;
+        loop {
+            assert!(rest.len() >= PACKET_HEADER_SIZE, "no EOM in {wire:02X?}");
+            let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+            assert!(
+                (PACKET_HEADER_SIZE..=MAX_PACKET_SIZE).contains(&length) && length <= rest.len(),
+                "packet {id} has Length {length}"
+            );
+            assert_eq!(rest[6], id, "packet ID");
+            payload.extend_from_slice(&rest[PACKET_HEADER_SIZE..length]);
+            let ends_message = rest[1] & 0x01 != 0;
+            rest = &rest[length..];
+            if ends_message {
+                assert!(
+                    rest.is_empty(),
+                    "{} bytes follow the EOM packet",
+                    rest.len()
+                );
+                return payload;
+            }
+            id = id.wrapping_add(1);
+        }
+    }
+
+    /// `tokens` as `"INFO 50010"`, `"ERROR 3981"`, `"ENVCHANGE 8"` (by type) and
+    /// `"DONE"`: ERROR, INFO and ENVCHANGE span a USHORT length, and a DONE
+    /// twelve bytes after its type (MS-TDS 2.2.7).
+    pub(crate) fn token_names(mut tokens: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        while let Some(&token) = tokens.first() {
+            let length =
+                |tokens: &[u8]| 3 + usize::from(u16::from_le_bytes([tokens[1], tokens[2]]));
+            let number = |tokens: &[u8]| u32::from_le_bytes(tokens[3..7].try_into().unwrap());
+            let (name, size) = match token {
+                0xAA => (format!("ERROR {}", number(tokens)), length(tokens)),
+                0xAB => (format!("INFO {}", number(tokens)), length(tokens)),
+                0xE3 => (format!("ENVCHANGE {}", tokens[3]), length(tokens)),
+                0xFD => ("DONE".to_string(), 13),
+                other => panic!("unexpected token 0x{other:02X}"),
+            };
+            names.push(name);
+            tokens = &tokens[size..];
+        }
+        names
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1539,17 +2208,352 @@ mod tests {
         assert_eq!(header.length, 100);
     }
 
+    /// A packet's Length counts its 8-byte header and stays within the 4,096
+    /// bytes the mock negotiates, which are also the limit before login
+    /// (MS-TDS 2.2.3.1.3); its login ENVCHANGE grants no other size (2.2.7.9).
+    #[test]
+    fn packet_header_length_stays_within_the_negotiated_packet_size() {
+        for (length, valid) in [
+            (7, false),
+            (8, true),
+            (4096, true),
+            (4097, false),
+            (u16::MAX, false),
+        ] {
+            let [high, low] = u16::to_be_bytes(length);
+            let header = [0x01, 0x01, high, low, 0, 0, 1, 0];
+            match PacketHeader::parse(&mut &header[..]) {
+                Ok(header) => assert!(valid && header.length == length, "length {length}"),
+                Err(ProtocolError::Protocol(message)) => {
+                    assert!(!valid && message.contains(&length.to_string()), "{message}")
+                }
+                Err(other) => panic!("length {length}: {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn test_prelogin_response() {
-        let response = build_prelogin_response();
-        assert!(response.len() >= PACKET_HEADER_SIZE);
+        // MS-TDS 2.2.6.5: option offsets and lengths are big-endian.
+        assert_eq!(
+            build_prelogin_response().as_ref(),
+            [
+                0x04, 0x01, 0x00, 0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x06, 0x01,
+                0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17, 0x00, 0x01, 0xff, 0x10, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x02, 0x00,
+            ]
+        );
+        assert_eq!(
+            build_prelogin_response_full(true, true, true, 16).as_ref(),
+            [
+                0x04, 0x01, 0x00, 0x26, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x15, 0x00, 0x06, 0x01,
+                0x00, 0x1b, 0x00, 0x01, 0x04, 0x00, 0x1c, 0x00, 0x01, 0x06, 0x00, 0x1d, 0x00, 0x01,
+                0xff, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01,
+            ]
+        );
+        // ENCRYPTION is ENCRYPT_NOT_SUP (0x02) or ENCRYPT_ON (0x01); MARS stays off.
+        for (supported, encryption) in [(false, 0x02), (true, 0x01)] {
+            assert_eq!(
+                build_prelogin_response_with_encryption(supported).as_ref(),
+                [
+                    0x04, 0x01, 0x00, 0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x06,
+                    0x01, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17, 0x00, 0x01, 0xff, 0x10, 0x00,
+                    0x00, 0x00, 0x00, 0x00, encryption, 0x00,
+                ],
+                "encryption supported: {supported}"
+            );
+        }
+    }
+
+    /// The client's MARS option is read wherever a well-formed directory puts
+    /// it (MS-TDS 2.2.6.5). The parser checks bounds, not the directory's
+    /// shape: an entry that ends the body is still read, even with its data
+    /// inside the directory, and one that would read past the end reads as no
+    /// request.
+    #[test]
+    fn prelogin_mars_option_is_read_up_to_the_edges_of_the_body() {
+        // VERSION at 11 and MARS at 17, after two entries and the terminator.
+        let directory = [
+            0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x01, 0xFF,
+        ];
+        let version = [16, 0, 0, 0, 0, 0];
+        for (case, body, requested) in [
+            ("MARS on", [&directory[..], &version, &[1]].concat(), true),
+            ("MARS off", [&directory[..], &version, &[0]].concat(), false),
+            (
+                "an entry ending the body, its data inside it",
+                vec![0x04, 0x00, 0x04, 0x00, 0x01],
+                true,
+            ),
+            (
+                "data offset at the end",
+                vec![0x04, 0x00, 0x05, 0x00, 0x01],
+                false,
+            ),
+            ("no terminator", vec![0x00, 0x00, 0x05, 0x00, 0x00], false),
+            ("an entry cut short", vec![0x04, 0x00], false),
+        ] {
+            assert_eq!(parse_prelogin_mars_requested(&body), requested, "{case}");
+        }
     }
 
     #[test]
     fn test_select_one_result() {
         use crate::query_response::QueryResponse;
-        let response = build_query_result(&QueryResponse::select_one());
-        assert!(response.len() >= PACKET_HEADER_SIZE);
+        // MS-TDS 2.2.7.4, 2.2.7.20 and 2.2.7.6: metadata, row and DONE.
+        assert_eq!(
+            build_query_result(&QueryResponse::select_one()).as_ref(),
+            [
+                0x04, 0x01, 0x00, 0x27, 0x00, 0x00, 0x01, 0x00, 0x81, 0x01, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x01, 0x00, 0x26, 0x04, 0x00, 0xd1, 0x04, 0x01, 0x00, 0x00, 0x00, 0xfd, 0x00,
+                0x00, 0xc1, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ]
+        );
+    }
+
+    #[test]
+    fn column_name_length_counts_utf16_units() {
+        use crate::query_response::{ColumnDefinition, QueryResponse, SqlDataType};
+
+        // MS-TDS 2.2.7.4: column names use B_VARCHAR.
+        let response = QueryResponse::new(
+            vec![ColumnDefinition::new("\u{1f4a1}", SqlDataType::Int)],
+            Vec::new(),
+        );
+        assert_eq!(
+            build_query_result(&response).as_ref(),
+            [
+                0x04, 0x01, 0x00, 0x25, 0x00, 0x00, 0x01, 0x00, 0x81, 0x01, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x01, 0x00, 0x26, 0x04, 0x02, 0x3d, 0xd8, 0xa1, 0xdc, 0xfd, 0x00, 0x00, 0xc1,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ]
+        );
+        for (name, expected) in [
+            ("", &[0][..]),
+            ("\u{e9}", &[1, 0xe9, 0][..]),
+            ("A\u{1f4a1}", &[3, 0x41, 0, 0x3d, 0xd8, 0xa1, 0xdc][..]),
+        ] {
+            let response = QueryResponse::new(
+                vec![ColumnDefinition::new(name, SqlDataType::Int)],
+                Vec::new(),
+            );
+            let packet = build_query_result(&response);
+            assert_eq!(&packet[19..packet.len() - 13], expected);
+        }
+    }
+
+    #[test]
+    fn string_column_metadata_carries_the_sql_latin1_collation() {
+        use crate::query_response::{ColumnDefinition, QueryResponse, SqlDataType};
+
+        // MS-TDS 2.2.7.4; the collation and the "bar" name follow the MS-TDS 4.7
+        // SQL Batch Server Response, whose column is a BIGVARCHR (0xA7).
+        for (data_type, type_info) in [
+            (SqlDataType::VarCharMax, [0xa7, 0xff, 0xff]),
+            (SqlDataType::NVarChar, [0xe7, 0x40, 0x1f]),
+            (SqlDataType::NVarCharMax, [0xe7, 0xff, 0xff]),
+        ] {
+            let response =
+                QueryResponse::new(vec![ColumnDefinition::new("bar", data_type)], Vec::new());
+            let mut expected = vec![0x81, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00];
+            expected.extend(type_info);
+            expected.extend([
+                0x09, 0x04, 0xd0, 0x00, 0x34, 0x03, b'b', 0x00, b'a', 0x00, b'r', 0x00,
+            ]);
+            let packet = build_query_result(&response);
+            assert_eq!(&packet[8..8 + expected.len()], expected, "{data_type:?}");
+        }
+    }
+
+    #[test]
+    fn login_ack_and_envchanges_have_fixed_wire_bytes() {
+        // MS-TDS 2.2.7.14 and 2.2.7.9; the SQL Collation ENVCHANGE
+        // (E3 08 00 07 05 09 04 D0 00 34 00) is copied from the MS-TDS 4.4
+        // Login Response example.
+        assert_eq!(
+            build_login_ack().as_ref(),
+            [
+                0xad, 0x24, 0x00, 0x01, 0x74, 0x00, 0x00, 0x04, 0x0d, b'M', 0x00, b'o', 0x00, b'c',
+                0x00, b'k', 0x00, b'T', 0x00, b'd', 0x00, b's', 0x00, b'S', 0x00, b'e', 0x00, b'r',
+                0x00, b'v', 0x00, b'e', 0x00, b'r', 0x00, 0x10, 0x00, 0x00, 0x00, 0xe3, 0x08, 0x00,
+                0x07, 0x05, 0x09, 0x04, 0xd0, 0x00, 0x34, 0x00, 0xe3, 0x0f, 0x00, 0x01, 0x06, b'm',
+                0x00, b'a', 0x00, b's', 0x00, b't', 0x00, b'e', 0x00, b'r', 0x00, 0x00, 0xe3, 0x13,
+                0x00, 0x04, 0x04, b'4', 0x00, b'0', 0x00, b'9', 0x00, b'6', 0x00, 0x04, b'4', 0x00,
+                b'0', 0x00, b'9', 0x00, b'6', 0x00,
+            ]
+        );
+    }
+
+    #[test]
+    fn info_and_routing_have_fixed_wire_bytes() {
+        // MS-TDS 2.2.7.13 (INFO) and 2.2.7.9 (routing ENVCHANGE).
+        let info = crate::query_response::InfoMessage::new(0x0102_0304, 5, "Hi");
+        assert_eq!(
+            build_info_token(&info).as_ref(),
+            [
+                0xab, 0x12, 0x00, 0x04, 0x03, 0x02, 0x01, 0x01, 0x05, 0x02, 0x00, b'H', 0x00, b'i',
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ]
+        );
+        assert_eq!(
+            build_routing_envchange_token("srv", 1433).as_ref(),
+            [
+                0xe3, 0x10, 0x00, 0x14, 0x0b, 0x00, 0x00, 0x99, 0x05, 0x03, 0x00, b's', 0x00, b'r',
+                0x00, b'v', 0x00, 0x00, 0x00,
+            ]
+        );
+        let mut unicode = crate::query_response::InfoMessage::new(1, 5, "\u{1f4a1}");
+        unicode.server_name = "\u{1f642}".to_string();
+        unicode.proc_name = "\u{e9}".to_string();
+        unicode.line_number = 3;
+        assert_eq!(
+            build_info_token(&unicode).as_ref(),
+            [
+                0xab, 0x18, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x02, 0x00, 0x3d, 0xd8, 0xa1,
+                0xdc, 0x02, 0x3d, 0xd8, 0x42, 0xde, 0x01, 0xe9, 0x00, 0x03, 0x00, 0x00, 0x00,
+            ]
+        );
+    }
+
+    #[test]
+    fn error_response_has_little_endian_length_and_utf16_character_count() {
+        // MS-TDS 2.2.7.10 and 2.2.7.6.
+        assert_eq!(
+            build_error_response("\u{e9}\u{1f4a1}").as_ref(),
+            [
+                0x04, 0x01, 0x00, 0x2c, 0x00, 0x00, 0x01, 0x00, 0xaa, 0x14, 0x00, 0x50, 0xc3, 0x00,
+                0x00, 0x01, 0x10, 0x03, 0x00, 0xe9, 0x00, 0x3d, 0xd8, 0xa1, 0xdc, 0x00, 0x00, 0x01,
+                0x00, 0x00, 0x00, 0xfd, 0x02, 0x00, 0xc1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+            ]
+        );
+    }
+
+    #[test]
+    fn sql_batch_rejects_invalid_header_lengths_and_truncated_utf16() {
+        // MS-TDS 2.2.5.3 and 2.2.6.7.
+        for invalid in [
+            &[0x00, 0x00, 0x00, 0x00, b'S', 0x00][..],
+            &[0x03, 0x00, 0x00, 0x00, b'S', 0x00][..],
+            &[0x07, 0x00, 0x00, 0x00, b'S', 0x00][..],
+        ] {
+            assert!(matches!(
+                parse_sql_batch(invalid),
+                Err(ProtocolError::Protocol(message)) if message == "Invalid ALL_HEADERS length"
+            ));
+        }
+        assert!(matches!(
+            parse_sql_batch(&[0x04, 0x00, 0x00, 0x00, b'S', 0x00, 0xff]),
+            Err(ProtocolError::Protocol(message)) if message == "Invalid UTF-16 in SQL batch"
+        ));
+        assert!(matches!(
+            parse_sql_batch(&[0x04, 0x00, 0x00, 0x00, 0x00, 0xd8]),
+            Err(ProtocolError::Protocol(message)) if message == "Invalid UTF-16 in SQL batch"
+        ));
+        assert_eq!(
+            parse_sql_batch(&[
+                0x04, 0x00, 0x00, 0x00, b' ', 0x00, b'S', 0x00, b'E', 0x00, b'L', 0x00, b'E', 0x00,
+                b'C', 0x00, b'T', 0x00, b' ', 0x00, b'1', 0x00, b' ', 0x00,
+            ])
+            .unwrap(),
+            "SELECT 1"
+        );
+    }
+
+    #[test]
+    fn query_response_fragments_only_after_advertised_packet_limit() {
+        use crate::query_response::{
+            ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType,
+        };
+
+        for (characters, frames) in [(2027, 1), (2028, 2)] {
+            let response = QueryResponse::new(
+                vec![ColumnDefinition::new("", SqlDataType::NVarChar)],
+                vec![Row::new(vec![ColumnValue::NVarChar(
+                    "x".repeat(characters),
+                )])],
+            );
+            let packet = build_query_result(&response);
+            let mut chunks = packet.chunks(4096);
+            assert_eq!(chunks.len(), frames);
+            let first = chunks.next().unwrap();
+            assert_eq!(
+                &first[..8],
+                &[4, u8::from(frames == 1), 0x10, 0, 0, 0, 1, 0]
+            );
+            let mut payload = first[8..].to_vec();
+            if frames == 2 {
+                let last = chunks.next().unwrap();
+                assert_eq!(last, &[4, 1, 0, 10, 0, 0, 2, 0, 0, 0]);
+                payload.extend_from_slice(&last[8..]);
+            }
+            assert_eq!(
+                &payload[payload.len() - 13..],
+                &[0xfd, 0, 0, 0xc1, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+            );
+        }
+    }
+
+    #[test]
+    fn large_response_keeps_payload_and_wraps_packet_id() {
+        let payload: Vec<u8> = (0..4088 * 256 + 3).map(|i| (i % 251) as u8).collect();
+        let wire = frame_message(
+            PacketType::TabularResult,
+            BytesMut::from(payload.as_slice()),
+        );
+        assert_eq!(wire.len(), 4096 * 256 + 11);
+        assert_eq!(&wire[4096 * 255..][..8], &[4, 0, 0x10, 0, 0, 0, 0, 0]);
+        assert_eq!(&wire[4096 * 256..][..8], &[4, 1, 0, 11, 0, 0, 1, 0]);
+        for (packet, expected) in wire.chunks(4096).zip(payload.chunks(4088)) {
+            assert_eq!(&packet[8..], expected);
+        }
+    }
+
+    /// The debug gate fails a response with any packet above the granted
+    /// size, wherever in the response it is, and stops quietly at a packet it
+    /// cannot frame.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn every_packet_of_a_response_must_fit_the_granted_size() {
+        let packet = |length: usize| {
+            let mut packet = vec![0x04, 0x00];
+            packet.extend_from_slice(&(length as u16).to_be_bytes());
+            packet.extend_from_slice(&[0, 0, 1, 0]);
+            packet.resize(length, 0);
+            packet
+        };
+        let full = packet(MAX_PACKET_SIZE);
+        let oversized = packet(MAX_PACKET_SIZE + 1);
+        for (case, wire, fits) in [
+            ("a full packet", full.clone(), true),
+            ("an oversized packet", oversized.clone(), false),
+            (
+                "an oversized packet after a full one",
+                [&full[..], &oversized].concat(),
+                false,
+            ),
+            (
+                "an oversized packet after a payload-free one",
+                [&packet(PACKET_HEADER_SIZE)[..], &oversized].concat(),
+                false,
+            ),
+            (
+                "a packet cut short after a full one",
+                [&full[..], &packet(64)[..32]].concat(),
+                true,
+            ),
+        ] {
+            match std::panic::catch_unwind(|| debug_assert_packets_fit(&wire)) {
+                Ok(()) => assert!(fits, "{case}: no failure"),
+                Err(panic) => {
+                    let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+                    assert!(
+                        !fits && message.contains("above the 4096 bytes it granted"),
+                        "{case}: {message}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1593,7 +2597,7 @@ mod tests {
             body.extend_from_slice(token);
         }
         body.extend_from_slice(&build_done_token(0));
-        wrap_in_packet(PacketType::TabularResult, body)
+        frame_message(PacketType::TabularResult, body)
     }
 
     #[test]
@@ -1719,6 +2723,73 @@ mod tests {
         );
     }
 
+    /// A DML answer is a lone final DONE: `DONE_COUNT`, the UPDATE statement
+    /// token and the row count (MS-TDS 2.2.7.6).
+    #[test]
+    fn test_update_count_response_is_a_final_done_with_its_count() {
+        let packet = build_update_count_response(3);
+        assert_eq!(packet[1] & 0x01, 0x01, "EOM");
+        assert_eq!(
+            &packet[PACKET_HEADER_SIZE..],
+            [0xFD, 0x10, 0x00, 0xC5, 0x00, 3, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn test_env_changes_precede_the_response_database_first() {
+        let packet = prepend_env_changes(build_update_count_response(1), Some("db"), Some("Ab"));
+        assert_eq!(
+            &packet[PACKET_HEADER_SIZE..],
+            [
+                0xE3, 0x07, 0x00, 0x01, 0x02, b'd', 0, b'b', 0, 0x00, // Database
+                0xE3, 0x07, 0x00, 0x02, 0x02, b'A', 0, b'b', 0, 0x00, // Language
+                0xFD, 0x10, 0x00, 0xC5, 0x00, 1, 0, 0, 0, 0, 0, 0, 0,
+            ]
+        );
+        assert_eq!(
+            u16::from_be_bytes([packet[2], packet[3]]) as usize,
+            packet.len()
+        );
+        let unchanged = build_update_count_response(1);
+        assert_eq!(
+            prepend_env_changes(unchanged.clone(), None, None),
+            unchanged
+        );
+    }
+
+    /// The Database `ENVCHANGE` goes ahead of a response of any size: one
+    /// spanning packets keeps all of its payload, and a payload-free one gets
+    /// the token. A response the walk cannot frame is returned unchanged.
+    #[test]
+    fn database_change_precedes_a_response_of_any_size() {
+        let database = [0xE3, 0x07, 0x00, 0x01, 0x02, b'd', 0, b'b', 0, 0x00];
+        let long: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+        let framed = |payload: &[u8]| frame_message(PacketType::TabularResult, payload.into());
+        for (case, payload) in [
+            ("two packets", &long[..]),
+            ("a payload-free packet", &[][..]),
+        ] {
+            assert_eq!(
+                test_oracle::message_payload(&prepend_database_change(framed(payload), "db")),
+                [&database[..], payload].concat(),
+                "{case}"
+            );
+        }
+        let mut cut_short = framed(&long);
+        cut_short.truncate(MAX_PACKET_SIZE + 100);
+        let short_header = BytesMut::from(&[0x04, 0x01, 0x00][..]);
+        for (case, packets) in [
+            ("a packet cut short", cut_short),
+            ("half a header", short_header),
+        ] {
+            assert_eq!(
+                prepend_database_change(packets.clone(), "db"),
+                packets,
+                "{case}"
+            );
+        }
+    }
+
     #[test]
     fn test_parse_login7_data_classification_and_ack() {
         let mut payload = BytesMut::zeroed(64);
@@ -1738,6 +2809,50 @@ mod tests {
             build_feature_ext_ack_data_classification(2).as_ref(),
             [0xAE, 0x09, 2, 0, 0, 0, 2, 1, 0xFF]
         );
+    }
+
+    /// Each `SessionRecoveryData` block is `Length` (excluding itself),
+    /// `RecoveryDatabase`, `RecoveryCollation`, `RecoveryLanguage`, then state;
+    /// a database kept from the initial block has length 0 (MS-TDS 2.2.6.4).
+    #[test]
+    fn test_parse_login7_session_recovery_database() {
+        fn login(feature_data: &[u8]) -> BytesMut {
+            let mut payload = BytesMut::zeroed(64);
+            payload[27] = 0x10; // OptionFlags3 (FeatureExt bit)
+            payload[56] = 60; // FeatureExt table entry -> offset 60
+            payload[60..64].copy_from_slice(&64u32.to_le_bytes());
+            payload.put_u8(FEATURE_EXT_SESSION_RECOVERY);
+            payload.put_u32_le(feature_data.len() as u32);
+            payload.put_slice(feature_data);
+            payload.put_u8(FEATURE_EXT_TERMINATOR);
+            payload
+        }
+        fn block(database: &str) -> Vec<u8> {
+            let units: Vec<u8> = database.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut content = vec![(units.len() / 2) as u8];
+            content.extend(units);
+            content.extend([0, 0]); // empty collation and language, no state
+            let mut block = (content.len() as u32).to_le_bytes().to_vec();
+            block.extend(content);
+            block
+        }
+        let moved = [block("master"), block("tempdb")].concat();
+        let kept = [block("master"), block("")].concat();
+
+        let cases = [
+            (moved.as_slice(), true, Some("tempdb")),
+            (kept.as_slice(), true, None),
+            (&[][..], false, None),
+        ];
+        for (feature_data, carries_session_state, database) in cases {
+            assert_eq!(
+                parse_login7(&login(feature_data)).1,
+                SessionRecoveryRequest {
+                    carries_session_state,
+                    database: database.map(str::to_string),
+                }
+            );
+        }
     }
 
     /// Each set gets its own classification bytes, and every DONE but the
@@ -1837,6 +2952,65 @@ mod tests {
         }
     }
 
+    /// `TM_COMMIT_ERROR_KEY` answers only a COMMIT, with the error SQL Server
+    /// sends when no transaction is active (3902), and
+    /// `TM_BEGIN_COMPLETION_DELAY_KEY` holds back only a BEGIN that is not
+    /// refused, since a refused one begins nothing.
+    #[test]
+    fn transaction_manager_keys_shape_only_the_requests_they_name() {
+        use crate::query_response::QueryResponse;
+        let delay = Duration::from_millis(300);
+        let mut registry = QueryRegistry::new();
+        registry.register(
+            TM_COMMIT_ERROR_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()),
+        );
+        registry.register(
+            TM_BEGIN_COMPLETION_DELAY_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(delay),
+        );
+        let refusal = TerminalError::new(3988, 16, "refused");
+        for (case, request_type, refused, names, completion_delay) in [
+            (
+                "COMMIT",
+                TM_COMMIT_XACT,
+                false,
+                ["ERROR 3902", "DONE"],
+                None,
+            ),
+            (
+                "ROLLBACK",
+                TM_ROLLBACK_XACT,
+                false,
+                ["ENVCHANGE 10", "DONE"],
+                None,
+            ),
+            (
+                "BEGIN",
+                TM_BEGIN_XACT,
+                false,
+                ["ENVCHANGE 8", "DONE"],
+                Some(delay),
+            ),
+            (
+                "refused BEGIN",
+                TM_BEGIN_XACT,
+                true,
+                ["ERROR 3988", "DONE"],
+                None,
+            ),
+        ] {
+            let answer = answer_transaction_manager_request(
+                &registry,
+                request_type,
+                None,
+                refused.then_some(&refusal),
+            );
+            assert_eq!(test_oracle::token_names(&answer.tokens), names, "{case}");
+            assert_eq!(answer.completion_delay, completion_delay, "{case}");
+        }
+    }
+
     #[test]
     fn test_build_transaction_manager_response_unknown() {
         // An unrecognized request type yields just a Done token (no EnvChange).
@@ -1895,19 +3069,17 @@ mod tests {
     #[test]
     fn test_build_leading_error_tokens_layout() {
         use crate::query_response::LeadingError;
-        let tokens = build_leading_error_tokens(&LeadingError::new(1222, 16, "lock timeout"));
-
-        // Starts with an ERROR token carrying the supplied error number.
-        assert_eq!(tokens[0], TokenType::Error as u8);
-        let number = u32::from_le_bytes([tokens[3], tokens[4], tokens[5], tokens[6]]);
-        assert_eq!(number, 1222);
-
-        // Ends with a DONE token whose status carries DONE_MORE | DONE_ERROR,
-        // signalling the batch continues after the statement-scoped error.
-        let done_pos = tokens.len() - 13;
-        assert_eq!(tokens[done_pos], TokenType::Done as u8);
-        let status = u16::from_le_bytes([tokens[done_pos + 1], tokens[done_pos + 2]]);
-        assert_eq!(status, 0x0003);
+        // MS-TDS 2.2.7.10 and 2.2.7.6: ERROR and DONE_MORE | DONE_ERROR.
+        let tokens = build_leading_error_tokens(&LeadingError::new(1222, 16, "lock \u{1f4a1}"));
+        assert_eq!(
+            tokens.as_ref(),
+            [
+                0xaa, 0x1c, 0x00, 0xc6, 0x04, 0x00, 0x00, 0x01, 0x10, 0x07, 0x00, b'l', 0x00, b'o',
+                0x00, b'c', 0x00, b'k', 0x00, b' ', 0x00, 0x3d, 0xd8, 0xa1, 0xdc, 0x00, 0x00, 0x01,
+                0x00, 0x00, 0x00, 0xfd, 0x03, 0x00, 0xc1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+            ]
+        );
     }
 
     #[test]
@@ -1933,6 +3105,124 @@ mod tests {
             without_error[PACKET_HEADER_SIZE],
             TokenType::ColMetadata as u8
         );
+    }
+
+    #[test]
+    fn test_build_query_results_appends_following_terminal_error_with_info() {
+        use crate::query_response::{InfoMessage, QueryResponse, ResultSetResponse, TerminalError};
+
+        let first = QueryResponse::select_one();
+        let failing = QueryResponse::error_only(TerminalError::new(50000, 16, "boom"))
+            .with_info_tokens(vec![InfoMessage::new(50001, 10, "note")]);
+        let packet = build_query_results(
+            &first,
+            &[],
+            &[ResultSetResponse::new(failing, Vec::new())],
+            &[],
+        );
+
+        let payload = &packet[PACKET_HEADER_SIZE..];
+        let mut expected_tail = BytesMut::new();
+        expected_tail.extend_from_slice(&build_info_token(&InfoMessage::new(50001, 10, "note")));
+        expected_tail.extend_from_slice(&build_terminal_error_tokens(&TerminalError::new(
+            50000, 16, "boom",
+        )));
+        assert_eq!(payload[0], TokenType::ColMetadata as u8);
+        assert!(payload.ends_with(&expected_tail));
+        let first_done_start = payload.len() - expected_tail.len() - 13;
+        assert_eq!(payload[first_done_start], TokenType::Done as u8);
+        assert_eq!(
+            u16::from_le_bytes([payload[first_done_start + 1], payload[first_done_start + 2]]),
+            DONE_MORE
+        );
+    }
+
+    /// A terminal error ends the response wherever it is: the sets after it
+    /// are not sent, and it takes the trailing INFO and the flags of the last
+    /// set's DONE, in a batch and in a procedure. It also takes precedence
+    /// over its set's leading error.
+    #[test]
+    fn a_terminal_error_ends_the_response_where_it_is() {
+        use crate::query_response::{
+            InfoMessage, LeadingError, QueryResponse, ResultSetResponse, TerminalError,
+        };
+
+        let empty = QueryResponse::new(Vec::new(), Vec::new());
+        let failing = |number| {
+            QueryResponse::error_only(TerminalError::new(number, 16, "boom"))
+                .with_info_tokens(vec![InfoMessage::new(50001, 10, "note")])
+        };
+        let trailing = [InfoMessage::new(50002, 10, "after")];
+        // TokenType, Status, CurCmd and DoneRowCount (MS-TDS 2.2.7.6-2.2.7.8).
+        let done = |token: TokenType, status: u16, cur_cmd: u16| {
+            let mut bytes = vec![token as u8];
+            bytes.extend(status.to_le_bytes());
+            bytes.extend(cur_cmd.to_le_bytes());
+            bytes.extend([0; 8]);
+            bytes
+        };
+        // COLMETADATA of no columns (MS-TDS 2.2.7.4), closed with DONE_MORE.
+        let empty_set = |token| {
+            let mut bytes = vec![TokenType::ColMetadata as u8, 0, 0];
+            bytes.extend(done(token, DONE_MORE, 0xC1));
+            bytes
+        };
+        let mut error = build_info_token(&InfoMessage::new(50001, 10, "note")).to_vec();
+        error.extend_from_slice(&build_error_token(50000, 16, "boom"));
+        error.extend_from_slice(&build_info_token(&trailing[0]));
+        // RETURNSTATUS 0 (MS-TDS 2.2.7.18) and DONEPROC.
+        let mut procedure_end = vec![TokenType::ReturnStatus as u8, 0, 0, 0, 0];
+        procedure_end.extend(done(TokenType::DoneProc, 0, 0xE0));
+
+        for (case, sets, sent_before) in [
+            ("first", [failing(50000), empty.clone(), empty.clone()], 0),
+            (
+                "first, over a leading error",
+                [
+                    failing(50000).with_leading_error(LeadingError::new(50004, 16, "lead")),
+                    empty.clone(),
+                    empty.clone(),
+                ],
+                0,
+            ),
+            ("middle", [empty.clone(), failing(50000), empty.clone()], 1),
+            ("last", [empty.clone(), empty.clone(), failing(50000)], 2),
+            (
+                "first of two",
+                [empty.clone(), failing(50000), failing(50003)],
+                1,
+            ),
+        ] {
+            let following: Vec<_> = sets[1..]
+                .iter()
+                .map(|set| ResultSetResponse::new(set.clone(), Vec::new()))
+                .collect();
+            let mut batch = empty_set(TokenType::Done).repeat(sent_before);
+            batch.extend_from_slice(&error);
+            batch.extend(done(TokenType::Done, DONE_ERROR, 0xC1));
+            assert_eq!(
+                &build_query_results(&sets[0], &[], &following, &trailing)[PACKET_HEADER_SIZE..],
+                batch.as_slice(),
+                "batch, {case}"
+            );
+
+            // A procedure answers a terminal first set as a batch does.
+            let procedure = if sent_before == 0 {
+                batch
+            } else {
+                let mut bytes = empty_set(TokenType::DoneInProc).repeat(sent_before);
+                bytes.extend_from_slice(&error);
+                bytes.extend(done(TokenType::DoneInProc, DONE_ERROR | DONE_MORE, 0xC1));
+                bytes.extend_from_slice(&procedure_end);
+                bytes
+            };
+            assert_eq!(
+                &build_procedure_results(&sets[0], &[], &following, &trailing, None)
+                    [PACKET_HEADER_SIZE..],
+                procedure.as_slice(),
+                "procedure, {case}"
+            );
+        }
     }
 
     /// Builds the ALL_HEADERS bytes a real client sends: a total-length DWORD

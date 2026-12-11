@@ -930,20 +930,27 @@ asyncio.run(run())
             .unwrap();
             globals.unbind()
         });
-        drop(held);
-        drop(logical);
+        // Keep `held` alive until the cancelled task is aborted: Python's
+        // `pending.cancel()` aborts the pyo3-async-runtimes wrapper
+        // asynchronously on Tokio, so releasing `held` first lets cleanup
+        // finish cleanly before `TaskCancellation::drop` runs `mark_broken()`.
         runtime.block_on(async {
             let mut tasks = state.take_close_tasks();
+            let mut saw_cancelled = false;
             tokio::time::timeout(CLOSE_TIMEOUT, async {
                 while let Some(result) = tasks.join_next().await {
                     if let Err(error) = result {
                         assert!(cancelled && error.is_cancelled(), "{error}");
+                        saw_cancelled = true;
                     }
                 }
             })
             .await
             .unwrap();
+            assert_eq!(saw_cancelled, cancelled);
         });
+        drop(held);
+        drop(logical);
         assert!(state.is_broken());
         assert_eq!(Arc::strong_count(&transport), 1, "cancelled={cancelled}");
         let next = runtime.block_on(acquire(&manager, &factory));

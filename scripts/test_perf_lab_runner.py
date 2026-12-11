@@ -2,13 +2,35 @@
 # Licensed under the MIT License.
 
 from pathlib import Path
+import os
 import shutil
 import subprocess
+import uuid
 
 import pytest
 
 ROOT = Path(__file__).parents[1]
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
+ODBC_LAB_SCRIPT = ROOT / "mssql-odbc-bench" / "perf-lab" / "run-benchmarks.ps1"
+ON_WINDOWS = POWERSHELL is not None and os.name == "nt"
+
+
+def powershell_functions(path, *names):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    blocks = []
+    for name in names:
+        start = lines.index(f"function {name} {{")
+        blocks.append("\n".join(lines[start : lines.index("}", start) + 1]))
+    return "\n\n".join(blocks)
+
+
+def run_powershell(command):
+    return subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
 
 
 @pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
@@ -67,3 +89,78 @@ Write-Output "RESULT:$script:installed"
         text=True,
     )
     assert f"RESULT:{expected}" in result.stdout
+
+
+@pytest.mark.skipif(not ON_WINDOWS, reason="needs PowerShell and the Windows registry")
+@pytest.mark.parametrize(
+    ("harness_resolves", "expected"),
+    [
+        ("build", "ok"),
+        ("build in other case", "ok"),
+        ("stale build", "refused"),
+        ("no alias", "refused"),
+        ("deleted build", "refused"),
+    ],
+)
+def test_driver_registration_is_checked_where_the_harness_resolves_it(
+    tmp_path, harness_resolves, expected
+):
+    build = tmp_path / "candidate" / "mssqlodbc.dll"
+    stale = tmp_path / "stale" / "mssqlodbc.dll"
+    for dll, contents in ((build, b"candidate"), (stale, b"stale")):
+        dll.parent.mkdir()
+        dll.write_bytes(contents)
+    resolved = {
+        "build": f"'{build}'",
+        "build in other case": f"'{str(build).upper()}'",
+        "stale build": f"'{stale}'",
+        "no alias": "$null",
+        "deleted build": f"'{build}'",
+    }[harness_resolves]
+    delete = f"Remove-Item -LiteralPath '{build}'" if harness_resolves == "deleted build" else ""
+    # The registration goes to a scratch HKCU key; what the x64 harness's Driver
+    # Manager resolves is the stand-in below.
+    root = f"HKCU:\\Software\\mssql-rs-tests\\{uuid.uuid4().hex}"
+    functions = powershell_functions(
+        ODBC_LAB_SCRIPT, "Set-DriverRegistration", "Assert-DriverRegistration"
+    )
+    stdout = run_powershell(
+        f"""
+$ErrorActionPreference = 'Stop'
+$script:OdbcInstRoot = '{root}\\ODBCINST.INI'
+$script:DriversRegKey = "$script:OdbcInstRoot\\ODBC Drivers"
+New-Item -Path $script:OdbcInstRoot -Force | Out-Null
+{functions}
+function Get-OdbcDriverPath {{ param($Name) {resolved} }}
+try {{
+    Set-DriverRegistration -Name 'lab alias' -DriverPath '{build}' | Out-Null
+    {delete}
+    Assert-DriverRegistration -Name 'lab alias' -DriverPath '{build}'
+    Write-Output 'RESULT:ok'
+}} catch {{
+    if ($_.Exception.Message -notlike "The lab alias 'lab alias' resolves to *") {{ throw }}
+    Write-Output 'RESULT:refused'
+}} finally {{
+    Remove-Item -LiteralPath '{root}' -Recurse -Force
+}}
+"""
+    )
+    assert f"RESULT:{expected}" in stdout
+
+
+@pytest.mark.skipif(not ON_WINDOWS, reason="needs PowerShell and the Windows registry")
+def test_odbc_driver_path_reads_the_driver_managers_registration():
+    stdout = run_powershell(
+        f"""
+$ErrorActionPreference = 'Stop'
+{powershell_functions(ODBC_LAB_SCRIPT, "Get-OdbcDriverPath")}
+Write-Output "INBOX:$(Get-OdbcDriverPath -Name 'SQL Server')"
+Write-Output "ABSENT:$(Get-OdbcDriverPath -Name 'mssql-rs absent {uuid.uuid4().hex}')"
+"""
+    )
+    # Windows ships the legacy SQL Server ODBC driver in both registry views.
+    assert any(
+        line.startswith("INBOX:") and line.lower().endswith("\\sqlsrv32.dll")
+        for line in stdout
+    ), stdout
+    assert "ABSENT:" in stdout

@@ -844,12 +844,36 @@ async fn cancel_query_does_not_wait_for_an_uncached_encryption_key() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(attention[0], PacketType::Attention as u8);
+        assert_eq!(attention, crate::test_packet_support::ATTENTION_PACKET);
         if !acknowledge {
             assert!(started.elapsed() >= Duration::from_secs(1));
             assert!(started.elapsed() < Duration::from_secs(3));
         }
     }
+}
+
+/// `send_attention_with_timeout`, the cancel that bulk copy, bulk load and
+/// streamed requests use, sends an ATTENTION without data (MS-TDS 2.2.3.1.1).
+/// Unlike `cancel_query`, it sends the ATTENTION as a message of its own.
+#[tokio::test]
+async fn send_attention_with_timeout_sends_the_packet_header_alone() {
+    let acknowledgement = TestPacketBuilder::new(PacketType::TabularResult)
+        .append_bytes(&done_bytes(DoneStatus::ATTN.bits()))
+        .build();
+    let (transport, mut written) =
+        create_network_transport_with_live_peer_capturing_writes(&acknowledgement);
+    let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
+
+    let acknowledged = client
+        .send_attention_with_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(acknowledged);
+    let attention = tokio::time::timeout(Duration::from_secs(1), written.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(attention, crate::test_packet_support::ATTENTION_PACKET);
 }
 
 /// A malicious or corrupt server cannot keep the trailer scanner alive

@@ -1,0 +1,1519 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Prepared execution and statement lookup over RPC (MS-TDS 2.2.6.6):
+//! `sp_prepexec` prepares a registered query under a handle that `sp_execute`
+//! runs and `sp_unprepare` frees, and statement-carrying system procedures
+//! parse their `@stmt` parameter for an exact lookup.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use bytes::BytesMut;
+
+use crate::protocol::{
+    INTN, build_done_response, build_procedure_done_response, build_procedure_results,
+    build_query_results,
+};
+use crate::query_response::{QueryRegistry, RPC_DELAY_KEY};
+
+/// `sp_cursor`'s `ProcID` (MS-TDS 2.2.6.6).
+const SP_CURSOR: u16 = 1;
+/// `sp_cursoropen`'s `ProcID`.
+const SP_CURSOROPEN: u16 = 2;
+/// `sp_cursorprepare`'s `ProcID`.
+const SP_CURSORPREPARE: u16 = 3;
+/// `sp_cursorexecute`'s `ProcID`.
+const SP_CURSOREXECUTE: u16 = 4;
+/// `sp_cursorprepexec`'s `ProcID`.
+const SP_CURSORPREPEXEC: u16 = 5;
+/// `sp_cursorunprepare`'s `ProcID`.
+const SP_CURSORUNPREPARE: u16 = 6;
+/// `sp_cursorfetch`'s `ProcID`.
+const SP_CURSORFETCH: u16 = 7;
+/// `sp_cursoroption`'s `ProcID`.
+const SP_CURSOROPTION: u16 = 8;
+/// `sp_cursorclose`'s `ProcID`.
+const SP_CURSORCLOSE: u16 = 9;
+/// `sp_executesql`'s `ProcID`.
+const SP_EXECUTESQL: u16 = 10;
+/// `sp_prepare`'s `ProcID`.
+const SP_PREPARE: u16 = 11;
+/// `sp_execute`'s `ProcID` (MS-TDS 2.2.6.6).
+pub const SP_EXECUTE: u16 = 12;
+/// `sp_prepexec`'s `ProcID`.
+pub const SP_PREPEXEC: u16 = 13;
+/// `sp_prepexecrpc`'s `ProcID`.
+const SP_PREPEXECRPC: u16 = 14;
+/// `sp_unprepare`'s `ProcID`.
+pub const SP_UNPREPARE: u16 = 15;
+
+/// Fixed 4-byte integer `INT4TYPE` (MS-TDS 2.2.5.4.1).
+const INT4: u8 = 0x38;
+/// Legacy Unicode LOB `NTEXTTYPE` (MS-TDS 2.2.5.4.2).
+const NTEXT: u8 = 0x63;
+/// Variable-length or PLP Unicode string `NVARCHARTYPE` (MS-TDS 2.2.5.4.2, 2.2.5.4.4).
+const NVARCHAR: u8 = 0xE7;
+/// Fixed-width Unicode string `NCHARTYPE` (MS-TDS 2.2.5.4.2).
+const NCHAR: u8 = 0xEF;
+/// `fEncrypted` bit of `ParameterData`'s `StatusFlags` (MS-TDS 2.2.6.6).
+const ENCRYPTED_FLAG: u8 = 0x08;
+/// `PLP_NULL` sentinel (MS-TDS 2.2.5.2.3).
+const PLP_NULL: u64 = u64::MAX;
+/// `UNKNOWN_PLP_LEN` sentinel (MS-TDS 2.2.5.2.3).
+const PLP_UNKNOWN_LEN: u64 = u64::MAX - 1;
+
+/// A system stored procedure an RPC request calls — either via `ProcID`
+/// shortcut or by a recognized MS-TDS 2.2.6.6 procedure name normalized to its
+/// `ProcID` — together with its first parameter's value when that is a non-NULL
+/// INT (the handle `sp_execute` and `sp_unprepare` take).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RpcProcCall {
+    pub proc_id: u16,
+    pub first_int: Option<i32>,
+}
+
+enum RpcTarget<'a> {
+    ProcId { proc_id: u16, params: &'a [u8] },
+    Named(String),
+}
+
+enum RpcParamValue {
+    Text(String),
+    Other,
+}
+
+fn decode_utf16le(bytes: &[u8]) -> Option<String> {
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    char::decode_utf16(chunks.iter().map(|chunk| u16::from_le_bytes(*chunk)))
+        .collect::<Result<String, _>>()
+        .ok()
+}
+
+/// Maps a special system stored procedure name (`MS-TDS 2.2.6.6`, optionally
+/// `sys.`- or `dbo.`-qualified and bracket-delimited) to its `ProcID`,
+/// case-insensitively.
+fn system_proc_id(name: &str) -> Option<u16> {
+    fn unbracket(ident: &str) -> &str {
+        ident
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(ident)
+    }
+
+    let bare = match name.split_once('.') {
+        None => unbracket(name),
+        Some((schema, proc_name))
+            if unbracket(schema).eq_ignore_ascii_case("sys")
+                || unbracket(schema).eq_ignore_ascii_case("dbo") =>
+        {
+            unbracket(proc_name)
+        }
+        Some(_) => return None,
+    };
+    match bare.to_ascii_lowercase().as_str() {
+        "sp_cursor" => Some(SP_CURSOR),
+        "sp_cursoropen" => Some(SP_CURSOROPEN),
+        "sp_cursorprepare" => Some(SP_CURSORPREPARE),
+        "sp_cursorexecute" => Some(SP_CURSOREXECUTE),
+        "sp_cursorprepexec" => Some(SP_CURSORPREPEXEC),
+        "sp_cursorunprepare" => Some(SP_CURSORUNPREPARE),
+        "sp_cursorfetch" => Some(SP_CURSORFETCH),
+        "sp_cursoroption" => Some(SP_CURSOROPTION),
+        "sp_cursorclose" => Some(SP_CURSORCLOSE),
+        "sp_executesql" => Some(SP_EXECUTESQL),
+        "sp_prepare" => Some(SP_PREPARE),
+        "sp_execute" => Some(SP_EXECUTE),
+        "sp_prepexec" => Some(SP_PREPEXEC),
+        "sp_prepexecrpc" => Some(SP_PREPEXECRPC),
+        "sp_unprepare" => Some(SP_UNPREPARE),
+        _ => None,
+    }
+}
+
+/// Parses `ALL_HEADERS`, `NameLenProcID`, and `OptionFlags` of an `RPCRequest`
+/// (MS-TDS 2.2.6.6). Recognized system stored procedure names normalize to
+/// `RpcTarget::ProcId` while preserving the remaining `ParameterData` bytes.
+fn parse_rpc_target(body: &[u8]) -> Option<RpcTarget<'_>> {
+    let headers_len = usize::try_from(u32::from_le_bytes(body.get(..4)?.try_into().ok()?)).ok()?;
+    if headers_len < 4 {
+        return None;
+    }
+    let after_headers = body.get(headers_len..)?;
+    let name_len = u16::from_le_bytes(after_headers.get(..2)?.try_into().ok()?);
+    if name_len == 0xFFFF {
+        let [id_lo, id_hi, _, _, params @ ..] = after_headers.get(2..)? else {
+            return None;
+        };
+        Some(RpcTarget::ProcId {
+            proc_id: u16::from_le_bytes([*id_lo, *id_hi]),
+            params,
+        })
+    } else {
+        let name_bytes = usize::from(name_len) * 2;
+        let name = decode_utf16le(after_headers.get(2..2 + name_bytes)?)?;
+        let params = after_headers.get(2 + name_bytes + 2..)?;
+        if let Some(proc_id) = system_proc_id(&name) {
+            Some(RpcTarget::ProcId { proc_id, params })
+        } else {
+            Some(RpcTarget::Named(name))
+        }
+    }
+}
+
+/// Positional index of `@stmt` for each statement-carrying system `ProcID`
+/// (MS-TDS 2.2.6.6).
+fn statement_param_index(proc_id: u16) -> Option<usize> {
+    match proc_id {
+        SP_EXECUTESQL => Some(0),
+        SP_CURSOROPEN => Some(1),
+        SP_PREPARE | SP_PREPEXEC | SP_CURSORPREPARE => Some(2),
+        SP_CURSORPREPEXEC => Some(3),
+        _ => None,
+    }
+}
+
+fn read_ushort_utf16(max_len: u16, data: &[u8]) -> Option<(RpcParamValue, &[u8])> {
+    let len = u16::from_le_bytes(data.get(..2)?.try_into().ok()?);
+    let rest = &data[2..];
+    if len == u16::MAX {
+        return Some((RpcParamValue::Other, rest));
+    }
+    if len > max_len {
+        return None;
+    }
+    let len = usize::from(len);
+    let bytes = rest.get(..len)?;
+    Some((RpcParamValue::Text(decode_utf16le(bytes)?), &rest[len..]))
+}
+
+fn read_plp_utf16(data: &[u8]) -> Option<(RpcParamValue, &[u8])> {
+    let total_len = u64::from_le_bytes(data.get(..8)?.try_into().ok()?);
+    let mut rest = &data[8..];
+    if total_len == PLP_NULL {
+        return Some((RpcParamValue::Other, rest));
+    }
+    let mut bytes = Vec::new();
+    loop {
+        let chunk_len =
+            usize::try_from(u32::from_le_bytes(rest.get(..4)?.try_into().ok()?)).ok()?;
+        rest = &rest[4..];
+        if chunk_len == 0 {
+            break;
+        }
+        bytes.extend_from_slice(rest.get(..chunk_len)?);
+        rest = &rest[chunk_len..];
+    }
+    if total_len != PLP_UNKNOWN_LEN && total_len != bytes.len() as u64 {
+        return None;
+    }
+    Some((RpcParamValue::Text(decode_utf16le(&bytes)?), rest))
+}
+
+/// Reads one leading `ParameterData` entry (MS-TDS 2.2.6.6) of the integer or
+/// Unicode-text types carried ahead of or in `@stmt` (`INTN`, `INT4`,
+/// `NVARCHAR`, `NVARCHAR(MAX)` PLP, `NCHAR`, `NTEXT`).
+fn read_rpc_param(params: &[u8]) -> Option<(RpcParamValue, &[u8])> {
+    let (&name_len, rest) = params.split_first()?;
+    let after_name = rest.get(usize::from(name_len) * 2..)?;
+    let &[status, type_id, ref after_type @ ..] = after_name else {
+        return None;
+    };
+    if status & ENCRYPTED_FLAG != 0 {
+        return None;
+    }
+    match type_id {
+        INTN => {
+            let &[max_len, len, ref value @ ..] = after_type else {
+                return None;
+            };
+            if len > max_len {
+                return None;
+            }
+            let next = value.get(usize::from(len)..)?;
+            Some((RpcParamValue::Other, next))
+        }
+        INT4 => Some((RpcParamValue::Other, after_type.get(4..)?)),
+        NVARCHAR => {
+            let max_len = u16::from_le_bytes(after_type.get(..2)?.try_into().ok()?);
+            // 2-byte max length + 5-byte COLLATION (MS-TDS 2.2.5.6).
+            let data = after_type.get(7..)?;
+            if max_len == u16::MAX {
+                read_plp_utf16(data)
+            } else {
+                read_ushort_utf16(max_len, data)
+            }
+        }
+        NCHAR => {
+            let max_len = u16::from_le_bytes(after_type.get(..2)?.try_into().ok()?);
+            let data = after_type.get(7..)?;
+            read_ushort_utf16(max_len, data)
+        }
+        NTEXT => {
+            let max_len = u32::from_le_bytes(after_type.get(..4)?.try_into().ok()?);
+            // 4-byte max length + 5-byte COLLATION (MS-TDS 2.2.5.6).
+            let data = after_type.get(9..)?;
+            let len = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
+            let rest = &data[4..];
+            if len == u32::MAX {
+                return Some((RpcParamValue::Other, rest));
+            }
+            if len > max_len {
+                return None;
+            }
+            let len = usize::try_from(len).ok()?;
+            let bytes = rest.get(..len)?;
+            Some((RpcParamValue::Text(decode_utf16le(bytes)?), &rest[len..]))
+        }
+        _ => None,
+    }
+}
+
+fn parse_statement_at(mut params: &[u8], target_index: usize) -> Option<String> {
+    for index in 0..=target_index {
+        let (value, next) = read_rpc_param(params)?;
+        if index == target_index {
+            return match value {
+                RpcParamValue::Text(stmt) => Some(stmt),
+                RpcParamValue::Other => None,
+            };
+        }
+        params = next;
+    }
+    None
+}
+
+fn parse_first_int(params: &[u8]) -> Option<Option<i32>> {
+    match params {
+        [name_len, rest @ ..] => match rest.get(usize::from(*name_len) * 2..) {
+            Some([status, INTN, 4, 4, value @ ..]) if status & ENCRYPTED_FLAG == 0 => {
+                Some(Some(i32::from_le_bytes(value.get(..4)?.try_into().ok()?)))
+            }
+            Some([status, INT4, value @ ..]) if status & ENCRYPTED_FLAG == 0 => {
+                Some(Some(i32::from_le_bytes(value.get(..4)?.try_into().ok()?)))
+            }
+            _ => Some(None),
+        },
+        [] => Some(None),
+    }
+}
+
+/// Reads an RPC request body (MS-TDS 2.2.6.6) as far as its first parameter:
+/// `ALL_HEADERS`, either `0xFFFF` + `ProcID` or a recognized system procedure
+/// `ProcName` normalized to its `ProcID`, the option flags, then the
+/// parameter's name, status and `INTN`/`INT4` value. `None` for any other
+/// procedure called by name or a truncated header/handle.
+pub fn parse_rpc_proc_call(body: &[u8]) -> Option<RpcProcCall> {
+    let RpcTarget::ProcId { proc_id, params } = parse_rpc_target(body)? else {
+        return None;
+    };
+    Some(RpcProcCall {
+        proc_id,
+        first_int: parse_first_int(params)?,
+    })
+}
+
+/// The mock's answer to one RPC request.
+#[derive(Debug)]
+pub struct RpcAnswer {
+    /// The system procedure the request called (by `ProcID` or normalized
+    /// name), if it did.
+    pub call: Option<RpcProcCall>,
+    /// How long to hold `response` back.
+    pub delay: Option<Duration>,
+    pub response: BytesMut,
+}
+
+/// The queries `sp_prepexec` prepared on one connection, by handle. SQL
+/// Server's handles belong to the connection, so every MARS session can run
+/// and free them.
+#[derive(Debug, Default)]
+pub struct PreparedPlans {
+    last_handle: i32,
+    queries: HashMap<i32, String>,
+}
+
+impl PreparedPlans {
+    /// Answers the RPC request `body` from `registry`.
+    ///
+    /// Recognized MS-TDS 2.2.6.6 system procedures work identically whether
+    /// encoded by `ProcID` or by `ProcName` (optionally `sys.`/`dbo.`-qualified
+    /// and bracket-delimited). `sp_prepexec` parses its `@stmt` parameter and,
+    /// when it matches a registered query (case-insensitively and exact),
+    /// prepares it under a new handle returned as `@handle`; `sp_execute` runs
+    /// a handle's query and `sp_unprepare` frees it. An unknown or freed handle
+    /// returns a lone DONE after [`RPC_DELAY_KEY`]'s delay. Other
+    /// statement-carrying system procedures (`sp_executesql`, `sp_prepare`,
+    /// `sp_cursoropen`, `sp_cursorprepare`, `sp_cursorprepexec`) also parse
+    /// `@stmt` and look it up exactly. Other named procedures try an exact
+    /// procedure-name match first and otherwise fall back, like non-statement
+    /// system procedures (such as `sp_cursorexecute`), to
+    /// [`QueryRegistry::find_by_contained_utf16_text`].
+    pub fn answer(&mut self, body: &[u8], registry: &QueryRegistry) -> RpcAnswer {
+        let target = parse_rpc_target(body);
+        let call = match &target {
+            Some(RpcTarget::ProcId { proc_id, params }) => {
+                parse_first_int(params).map(|first_int| RpcProcCall {
+                    proc_id: *proc_id,
+                    first_int,
+                })
+            }
+            _ => None,
+        };
+        let unmatched_delay = registry.get(RPC_DELAY_KEY).and_then(|r| r.delay);
+        let proc_id = call.map(|call| call.proc_id);
+        let held = call
+            .and_then(|call| call.first_int)
+            .filter(|handle| self.queries.contains_key(handle));
+        let query = match target {
+            Some(RpcTarget::ProcId {
+                proc_id: SP_UNPREPARE,
+                ..
+            }) => {
+                if let Some(handle) = held {
+                    self.queries.remove(&handle);
+                    return RpcAnswer {
+                        call,
+                        delay: unmatched_delay,
+                        response: build_procedure_done_response(),
+                    };
+                }
+                None
+            }
+            Some(RpcTarget::ProcId {
+                proc_id: SP_EXECUTE,
+                ..
+            }) => held.map(|handle| self.queries[&handle].clone()),
+            Some(RpcTarget::ProcId { proc_id, params })
+                if statement_param_index(proc_id).is_some() =>
+            {
+                let index = statement_param_index(proc_id).unwrap();
+                parse_statement_at(params, index).map(|stmt| stmt.to_uppercase())
+            }
+            Some(RpcTarget::Named(name)) => {
+                if registry.get(&name).is_some() {
+                    Some(name.to_uppercase())
+                } else {
+                    registry
+                        .find_by_contained_utf16_text(body)
+                        .map(str::to_string)
+                }
+            }
+            Some(RpcTarget::ProcId { .. }) => registry
+                .find_by_contained_utf16_text(body)
+                .map(str::to_string),
+            None => None,
+        };
+        let Some((query, registered)) =
+            query.and_then(|query| registry.get(&query).map(|registered| (query, registered)))
+        else {
+            return RpcAnswer {
+                call,
+                delay: unmatched_delay,
+                response: build_done_response(),
+            };
+        };
+        let data_classification = registry.data_classification(&query);
+        let following = registry.following_result_sets(&query);
+        let trailing_info = registry.trailing_info(&query);
+        let response = match (proc_id, held) {
+            (Some(SP_EXECUTE), Some(_)) => build_procedure_results(
+                registered,
+                data_classification,
+                following,
+                trailing_info,
+                None,
+            ),
+            (Some(SP_PREPEXEC), _) if registered.terminal_error.is_none() => {
+                self.last_handle += 1;
+                self.queries.insert(self.last_handle, query);
+                build_procedure_results(
+                    registered,
+                    data_classification,
+                    following,
+                    trailing_info,
+                    Some(self.last_handle),
+                )
+            }
+            _ => build_query_results(registered, data_classification, following, trailing_info),
+        };
+        RpcAnswer {
+            call,
+            delay: registered.delay,
+            response,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::PACKET_HEADER_SIZE;
+    use crate::query_response::{
+        ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType, TerminalError,
+    };
+
+    /// An RPC request body calling `proc_id` (MS-TDS 2.2.6.6) whose parameters
+    /// are `params`, after an autocommit `ALL_HEADERS` (2.2.5.3).
+    fn rpc_body(proc_id: u16, params: &[u8]) -> Vec<u8> {
+        let mut body = vec![22, 0, 0, 0, 18, 0, 0, 0, 2, 0];
+        body.extend_from_slice(&[0; 8]);
+        body.extend_from_slice(&[1, 0, 0, 0]);
+        body.extend_from_slice(&[0xFF, 0xFF]);
+        body.extend_from_slice(&proc_id.to_le_bytes());
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(params);
+        body
+    }
+
+    const COLLATION: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
+
+    fn utf16le(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    fn param_prefix(name: &str, status: u8) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut out = vec![u8::try_from(units.len()).unwrap()];
+        for unit in units {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out.push(status);
+        out
+    }
+
+    /// An unnamed INT parameter `[name length, status, INTN, max length, length, value]`.
+    fn int_param(value: i32) -> Vec<u8> {
+        let mut param = vec![0, 0, INTN, 4, 4];
+        param.extend_from_slice(&value.to_le_bytes());
+        param
+    }
+
+    fn null_int_param(name: &str, status: u8) -> Vec<u8> {
+        let mut param = param_prefix(name, status);
+        param.extend_from_slice(&[INTN, 4, 0]);
+        param
+    }
+
+    /// An `NVARCHAR(MAX)` PLP parameter (`MS-TDS 2.2.5.2.3`, `2.2.5.4.4`),
+    /// matching what `mssql-tds` sends for `@params` and `@stmt`.
+    fn nvarchar_max_param(name: &str, text: Option<&str>) -> Vec<u8> {
+        let mut param = param_prefix(name, 0);
+        param.extend_from_slice(&[0xE7, 0xFF, 0xFF]);
+        param.extend_from_slice(&COLLATION);
+        match text {
+            None => param.extend_from_slice(&u64::MAX.to_le_bytes()),
+            Some(text) => {
+                param.extend_from_slice(&(u64::MAX - 1).to_le_bytes());
+                let bytes = utf16le(text);
+                if !bytes.is_empty() {
+                    param.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
+                    param.extend_from_slice(&bytes);
+                }
+                param.extend_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        param
+    }
+
+    fn nvarchar_param(name: &str, text: Option<&str>) -> Vec<u8> {
+        let mut param = param_prefix(name, 0);
+        param.push(0xE7);
+        param.extend_from_slice(&8000u16.to_le_bytes());
+        param.extend_from_slice(&COLLATION);
+        match text {
+            None => param.extend_from_slice(&u16::MAX.to_le_bytes()),
+            Some(text) => {
+                let bytes = utf16le(text);
+                param.extend_from_slice(&u16::try_from(bytes.len()).unwrap().to_le_bytes());
+                param.extend_from_slice(&bytes);
+            }
+        }
+        param
+    }
+
+    fn nchar_param(name: &str, text: Option<&str>) -> Vec<u8> {
+        let mut param = param_prefix(name, 0);
+        param.push(0xEF);
+        param.extend_from_slice(&8000u16.to_le_bytes());
+        param.extend_from_slice(&COLLATION);
+        match text {
+            None => param.extend_from_slice(&u16::MAX.to_le_bytes()),
+            Some(text) => {
+                let bytes = utf16le(text);
+                param.extend_from_slice(&u16::try_from(bytes.len()).unwrap().to_le_bytes());
+                param.extend_from_slice(&bytes);
+            }
+        }
+        param
+    }
+
+    fn ntext_param(name: &str, text: Option<&str>) -> Vec<u8> {
+        let mut param = param_prefix(name, 0);
+        param.push(0x63);
+        match text {
+            None => {
+                param.extend_from_slice(&0u32.to_le_bytes());
+                param.extend_from_slice(&COLLATION);
+                param.extend_from_slice(&u32::MAX.to_le_bytes());
+            }
+            Some(text) => {
+                let bytes = utf16le(text);
+                let len = u32::try_from(bytes.len()).unwrap();
+                param.extend_from_slice(&len.to_le_bytes());
+                param.extend_from_slice(&COLLATION);
+                param.extend_from_slice(&len.to_le_bytes());
+                param.extend_from_slice(&bytes);
+            }
+        }
+        param
+    }
+
+    /// `sp_prepexec`: NULL output `@handle`, empty `@params`, and `@stmt`
+    /// encoded as MS-TDS 2.2.6.6 `ParameterData`.
+    fn prepexec_body(sql: &str) -> Vec<u8> {
+        let mut params = null_int_param("", 0x01);
+        params.extend_from_slice(&nvarchar_max_param("", Some("")));
+        params.extend_from_slice(&nvarchar_max_param("", Some(sql)));
+        rpc_body(SP_PREPEXEC, &params)
+    }
+
+    fn stmt_params(proc_id: u16, sql: &str) -> Vec<u8> {
+        let mut params = Vec::new();
+        match proc_id {
+            10 => {
+                params.extend_from_slice(&nvarchar_max_param("", Some(sql)));
+                params.extend_from_slice(&nvarchar_max_param("", Some("")));
+            }
+            2 => {
+                params.extend_from_slice(&null_int_param("", 0x01));
+                params.extend_from_slice(&nvarchar_max_param("", Some(sql)));
+            }
+            3 | 11 | 13 => {
+                params.extend_from_slice(&null_int_param("", 0x01));
+                params.extend_from_slice(&nvarchar_max_param("", Some("")));
+                params.extend_from_slice(&nvarchar_max_param("", Some(sql)));
+            }
+            5 => {
+                params.extend_from_slice(&null_int_param("", 0x01));
+                params.extend_from_slice(&null_int_param("", 0x01));
+                params.extend_from_slice(&nvarchar_max_param("", Some("")));
+                params.extend_from_slice(&nvarchar_max_param("", Some(sql)));
+            }
+            other => panic!("unexpected statement ProcID {other}"),
+        }
+        params
+    }
+
+    fn stmt_rpc_body(proc_id: u16, sql: &str) -> Vec<u8> {
+        rpc_body(proc_id, &stmt_params(proc_id, sql))
+    }
+
+    fn rows(column: &str, value: i32) -> QueryResponse {
+        QueryResponse::new(
+            vec![ColumnDefinition::new(column, SqlDataType::Int)],
+            vec![Row::new(vec![ColumnValue::Int(value)])],
+        )
+    }
+
+    fn payload(packet: &BytesMut) -> &[u8] {
+        &packet[PACKET_HEADER_SIZE..]
+    }
+
+    #[test]
+    fn parse_rpc_proc_call_reads_the_procedure_and_its_int_handle() {
+        assert_eq!(
+            parse_rpc_proc_call(&rpc_body(SP_EXECUTE, &int_param(-7))),
+            Some(RpcProcCall {
+                proc_id: 12,
+                first_int: Some(-7)
+            })
+        );
+        let mut named = vec![7];
+        named.extend("@handle".encode_utf16().flat_map(u16::to_le_bytes));
+        named.extend_from_slice(&[0x01, INTN, 4, 4, 0x34, 0x12, 0, 0]);
+        assert_eq!(
+            parse_rpc_proc_call(&rpc_body(SP_UNPREPARE, &named)),
+            Some(RpcProcCall {
+                proc_id: 15,
+                first_int: Some(0x1234)
+            })
+        );
+        assert_eq!(
+            parse_rpc_proc_call(&prepexec_body("SELECT 1")),
+            Some(RpcProcCall {
+                proc_id: 13,
+                first_int: None
+            }),
+            "a NULL @handle has no value"
+        );
+        assert_eq!(
+            parse_rpc_proc_call(&rpc_body(SP_EXECUTE, &[])),
+            Some(RpcProcCall {
+                proc_id: 12,
+                first_int: None
+            })
+        );
+
+        let mut by_name = vec![22, 0, 0, 0, 18, 0, 0, 0, 2, 0];
+        by_name.extend_from_slice(&[0; 12]);
+        by_name.extend_from_slice(&[2, 0, b'p', 0, b'r', 0, 0, 0]);
+        assert_eq!(parse_rpc_proc_call(&by_name), None);
+
+        // Fixed INT4 (0x38) handle is decoded; encrypted handles are ignored.
+        let int4_param = [0, 0, INT4, 0x34, 0x12, 0, 0];
+        assert_eq!(
+            parse_rpc_proc_call(&rpc_body(SP_EXECUTE, &int4_param)),
+            Some(RpcProcCall {
+                proc_id: SP_EXECUTE,
+                first_int: Some(0x1234),
+            })
+        );
+        for encrypted in [
+            vec![0, ENCRYPTED_FLAG, INTN, 4, 4, 1, 0, 0, 0],
+            vec![0, ENCRYPTED_FLAG, INT4, 1, 0, 0, 0],
+        ] {
+            assert_eq!(
+                parse_rpc_proc_call(&rpc_body(SP_EXECUTE, &encrypted)),
+                Some(RpcProcCall {
+                    proc_id: SP_EXECUTE,
+                    first_int: None,
+                })
+            );
+        }
+
+        // An empty 4-byte ALL_HEADERS is the minimum valid length; shorter
+        // lengths are rejected even when valid-looking ProcID bytes sit there.
+        assert_eq!(
+            parse_rpc_proc_call(&[4, 0, 0, 0, 0xFF, 0xFF, 12, 0, 0, 0]),
+            Some(RpcProcCall {
+                proc_id: SP_EXECUTE,
+                first_int: None,
+            })
+        );
+        assert_eq!(
+            parse_rpc_proc_call(&[0, 0, 0, 0, 0xFF, 0xFF, 12, 0, 0, 0]),
+            None
+        );
+        assert_eq!(
+            parse_rpc_proc_call(&[3, 0, 0, 0, 0xFF, 0xFF, 12, 0, 0, 0]),
+            None
+        );
+
+        let whole = rpc_body(SP_EXECUTE, &int_param(7));
+        for len in [0, 3, 21, 24, 35] {
+            assert_eq!(parse_rpc_proc_call(&whole[..len]), None, "cut at {len}");
+        }
+    }
+
+    /// The tail of `sp_prepexec`'s answer, from the MS-TDS 2.2.7.18, 2.2.7.19
+    /// and 2.2.7.8 layouts and the 4.9 example.
+    #[test]
+    fn a_prepexec_answer_ends_with_status_handle_and_doneproc() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT 1", rows("a", 1));
+        let answer = PreparedPlans::default().answer(&prepexec_body("SELECT 1"), &registry);
+
+        let mut tail = vec![0x79, 0, 0, 0, 0, 0xAC, 0, 0, 7];
+        tail.extend("@handle".encode_utf16().flat_map(u16::to_le_bytes));
+        tail.extend_from_slice(&[0x01, 0, 0, 0, 0, 0x01, 0x00, 0x26, 4, 4, 1, 0, 0, 0]);
+        tail.extend_from_slice(&[0xFE, 0, 0, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(
+            payload(&answer.response).ends_with(&tail),
+            "{:02X?}",
+            answer.response
+        );
+        let done_in_proc = payload(&answer.response).len() - tail.len() - 13;
+        assert_eq!(
+            payload(&answer.response)[done_in_proc..done_in_proc + 5],
+            [0xFF, 0x01, 0x00, 0xC1, 0x00],
+            "the result set closes with DONEINPROC (MORE)"
+        );
+    }
+
+    #[test]
+    fn a_handle_runs_its_own_query_until_it_is_unprepared() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT 1", rows("a", 1));
+        registry.register(
+            "SELECT 2",
+            rows("b", 2).with_delay(Duration::from_millis(5)),
+        );
+        registry.register(
+            RPC_DELAY_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(3)),
+        );
+        let mut plans = PreparedPlans::default();
+        let first = plans.answer(&prepexec_body("SELECT 1"), &registry);
+        let second = plans.answer(&prepexec_body("SELECT 2"), &registry);
+        let b = registry.get("SELECT 2").unwrap();
+        assert_eq!(
+            second.response,
+            build_procedure_results(b, &[], &[], &[], Some(2))
+        );
+        assert_ne!(first.response, second.response);
+
+        let execute = |plans: &mut PreparedPlans, handle| {
+            plans.answer(&rpc_body(SP_EXECUTE, &int_param(handle)), &registry)
+        };
+        let ran = execute(&mut plans, 2);
+        assert_eq!(
+            ran.response,
+            build_procedure_results(b, &[], &[], &[], None)
+        );
+        assert_eq!(ran.delay, Some(Duration::from_millis(5)));
+
+        let unprepare = |plans: &mut PreparedPlans, handle| {
+            plans.answer(&rpc_body(SP_UNPREPARE, &int_param(handle)), &registry)
+        };
+        let freed = unprepare(&mut plans, 1);
+        assert_eq!(freed.response, build_procedure_done_response());
+        assert_eq!(freed.delay, Some(Duration::from_secs(3)));
+        let gone = execute(&mut plans, 1);
+        assert_eq!(gone.response, build_done_response());
+        assert_eq!(gone.delay, Some(Duration::from_secs(3)));
+
+        // A handle this connection never issued is answered like any unmatched RPC.
+        assert_eq!(unprepare(&mut plans, 9).response, build_done_response());
+        assert_eq!(
+            execute(&mut plans, 2).response,
+            build_procedure_results(b, &[], &[], &[], None)
+        );
+    }
+
+    #[test]
+    fn a_failing_prepexec_issues_no_handle() {
+        let mut registry = QueryRegistry::new();
+        let mut failing = rows("a", 1);
+        failing.terminal_error = Some(TerminalError::new(208, 16, "Invalid object name 't'."));
+        registry.register("SELECT * FROM T", failing);
+        registry.register("SELECT 1", rows("a", 1));
+        let mut plans = PreparedPlans::default();
+
+        let failed = plans.answer(&prepexec_body("SELECT * FROM T"), &registry);
+        let failing = registry.get("SELECT * FROM T").unwrap();
+        assert_eq!(failed.response, build_query_results(failing, &[], &[], &[]));
+        let next = plans.answer(&prepexec_body("SELECT 1"), &registry);
+        let one = registry.get("SELECT 1").unwrap();
+        assert_eq!(
+            next.response,
+            build_procedure_results(one, &[], &[], &[], Some(1))
+        );
+    }
+
+    /// `sp_prepexec` parses its third `@stmt` parameter and looks it up
+    /// exactly: the default `SELECT 1` must not match unregistered `SELECT 10`
+    /// or bind a handle to it, and with both registered, each prepare and each
+    /// later `sp_execute` returns its own rows regardless of `HashMap` order.
+    #[test]
+    fn prepexec_matches_overlapping_and_unregistered_statements_exactly() {
+        // Default registry already has "SELECT 1": unregistered "SELECT 10"
+        // must not match it or allocate a handle.
+        let default_registry = QueryRegistry::new();
+        let mut plans = PreparedPlans::default();
+        let unmatched = plans.answer(&prepexec_body("SELECT 10"), &default_registry);
+        assert_eq!(unmatched.response, build_done_response());
+        let no_handle = plans.answer(&rpc_body(SP_EXECUTE, &int_param(1)), &default_registry);
+        assert_eq!(no_handle.response, build_done_response());
+
+        // Repeat across fresh registries so randomized HashMap iteration order
+        // cannot hide a substring-order race between "SELECT 1" and "SELECT 10".
+        for attempt in 0..20 {
+            let mut registry = QueryRegistry::new();
+            registry.register("SELECT 1", rows("a", 1));
+            registry.register("SELECT 10", rows("b", 10));
+            let one = registry.get("SELECT 1").unwrap();
+            let ten = registry.get("SELECT 10").unwrap();
+            let mut plans = PreparedPlans::default();
+
+            let prep_ten = plans.answer(&prepexec_body("SELECT 10"), &registry);
+            assert_eq!(
+                prep_ten.response,
+                build_procedure_results(ten, &[], &[], &[], Some(1)),
+                "attempt {attempt}: sp_prepexec SELECT 10"
+            );
+            let prep_one = plans.answer(&prepexec_body("select 1"), &registry);
+            assert_eq!(
+                prep_one.response,
+                build_procedure_results(one, &[], &[], &[], Some(2)),
+                "attempt {attempt}: sp_prepexec select 1 (case-insensitive)"
+            );
+            let exec_ten = plans.answer(&rpc_body(SP_EXECUTE, &int_param(1)), &registry);
+            assert_eq!(
+                exec_ten.response,
+                build_procedure_results(ten, &[], &[], &[], None),
+                "attempt {attempt}: sp_execute handle 1 (SELECT 10)"
+            );
+            let exec_one = plans.answer(&rpc_body(SP_EXECUTE, &int_param(2)), &registry);
+            assert_eq!(
+                exec_one.response,
+                build_procedure_results(one, &[], &[], &[], None),
+                "attempt {attempt}: sp_execute handle 2 (SELECT 1)"
+            );
+        }
+    }
+
+    /// Every statement-carrying system RPC parses its `@stmt` parameter for an
+    /// exact lookup, so default `SELECT 1` never shadows unregistered
+    /// `SELECT 10` and overlapping registrations always resolve deterministically.
+    #[test]
+    fn every_statement_carrying_system_rpc_matches_stmt_exactly() {
+        for proc_id in [2u16, 3, 5, 10, 11, 13] {
+            let default_registry = QueryRegistry::new();
+            let mut plans = PreparedPlans::default();
+            let unmatched = plans.answer(&stmt_rpc_body(proc_id, "SELECT 10"), &default_registry);
+            assert_eq!(
+                unmatched.response,
+                build_done_response(),
+                "ProcID {proc_id}: unregistered SELECT 10 shadowed by default SELECT 1"
+            );
+
+            for attempt in 0..10 {
+                let mut registry = QueryRegistry::new();
+                registry.register("SELECT 1", rows("a", 1));
+                registry.register("SELECT 10", rows("b", 10));
+                let one = registry.get("SELECT 1").unwrap();
+                let ten = registry.get("SELECT 10").unwrap();
+                let mut plans = PreparedPlans::default();
+                let expected = |r, handle| {
+                    if proc_id == SP_PREPEXEC {
+                        build_procedure_results(r, &[], &[], &[], Some(handle))
+                    } else {
+                        build_query_results(r, &[], &[], &[])
+                    }
+                };
+                assert_eq!(
+                    plans
+                        .answer(&stmt_rpc_body(proc_id, "SELECT 10"), &registry)
+                        .response,
+                    expected(ten, 1),
+                    "ProcID {proc_id} attempt {attempt}: SELECT 10"
+                );
+                assert_eq!(
+                    plans
+                        .answer(&stmt_rpc_body(proc_id, "select 1"), &registry)
+                        .response,
+                    expected(one, 2),
+                    "ProcID {proc_id} attempt {attempt}: select 1"
+                );
+            }
+        }
+    }
+
+    /// A registered query appearing inside a user parameter or `@params`
+    /// declaration must not match an unregistered statement, nor match an
+    /// unknown/freed `sp_execute` or `sp_unprepare` handle.
+    #[test]
+    fn user_parameters_and_unknown_handles_do_not_match_registered_queries() {
+        let registry = QueryRegistry::new(); // has default "SELECT 1"
+        let mut plans = PreparedPlans::default();
+
+        // sp_prepexec with unregistered @stmt and user parameter containing "SELECT 1".
+        let mut prep_params = null_int_param("@handle", 0x01);
+        prep_params.extend_from_slice(&nvarchar_max_param("@params", Some("@P1 nvarchar(20)")));
+        prep_params.extend_from_slice(&nvarchar_max_param("@stmt", Some("SELECT @P1")));
+        prep_params.extend_from_slice(&nvarchar_param("@P1", Some("SELECT 1")));
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_PREPEXEC, &prep_params), &registry)
+                .response,
+            build_done_response(),
+            "sp_prepexec user param poisoned lookup"
+        );
+        // No handle was issued.
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(1)), &registry)
+                .response,
+            build_done_response()
+        );
+
+        // sp_executesql with unregistered @stmt and user param containing "SELECT 1".
+        let mut execsql_params = nvarchar_max_param("", Some("SELECT @P1"));
+        execsql_params.extend_from_slice(&nvarchar_max_param("", Some("@P1 nvarchar(20)")));
+        execsql_params.extend_from_slice(&nvarchar_param("@P1", Some("SELECT 1")));
+        assert_eq!(
+            plans
+                .answer(&rpc_body(10, &execsql_params), &registry)
+                .response,
+            build_done_response(),
+            "sp_executesql user param poisoned lookup"
+        );
+
+        // sp_execute and sp_unprepare with unknown handle + string param containing "SELECT 1".
+        for proc_id in [SP_EXECUTE, SP_UNPREPARE] {
+            let mut params = int_param(99);
+            params.extend_from_slice(&nvarchar_param("@P1", Some("SELECT 1")));
+            assert_eq!(
+                plans
+                    .answer(&rpc_body(proc_id, &params), &registry)
+                    .response,
+                build_done_response(),
+                "ProcID {proc_id} unknown handle poisoned by param"
+            );
+        }
+    }
+
+    fn named_rpc_body(proc_name: &str, params: &[u8]) -> Vec<u8> {
+        let mut body = vec![22, 0, 0, 0, 18, 0, 0, 0, 2, 0];
+        body.extend_from_slice(&[0; 8]);
+        body.extend_from_slice(&[1, 0, 0, 0]);
+        let units: Vec<u16> = proc_name.encode_utf16().collect();
+        body.extend_from_slice(&u16::try_from(units.len()).unwrap().to_le_bytes());
+        for unit in units {
+            body.extend_from_slice(&unit.to_le_bytes());
+        }
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(params);
+        body
+    }
+
+    /// `sp_prepexec` decodes every MS-TDS 2.2.5.4 integer and Unicode-string
+    /// parameter form for `@handle`, `@params` and `@stmt` (including known-
+    /// length multi-chunk PLP and exact `len == max_len`), and rejects NULL,
+    /// encrypted, length-exceeding, mismatched-PLP and malformed encodings
+    /// without issuing a handle or falling back to substring scan.
+    #[test]
+    fn prepexec_decodes_every_handle_and_string_parameter_encoding() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT 1", rows("a", 1));
+        registry.register("SELECT 10", rows("b", 10));
+        let ten = registry.get("SELECT 10").unwrap();
+
+        let plp_known_multichunk = |sql: &str| {
+            let bytes = utf16le(sql);
+            let mut param = param_prefix("@stmt", 0);
+            param.extend_from_slice(&[NVARCHAR, 0xFF, 0xFF]);
+            param.extend_from_slice(&COLLATION);
+            param.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            // Split on an odd byte boundary to prove chunks are reassembled before UTF-16 decode.
+            let (first, second) = bytes.split_at(3);
+            param.extend_from_slice(&u32::try_from(first.len()).unwrap().to_le_bytes());
+            param.extend_from_slice(first);
+            param.extend_from_slice(&u32::try_from(second.len()).unwrap().to_le_bytes());
+            param.extend_from_slice(second);
+            param.extend_from_slice(&0u32.to_le_bytes());
+            param
+        };
+        let exact_ushort = |type_id: u8, sql: &str| {
+            let bytes = utf16le(sql);
+            let len = u16::try_from(bytes.len()).unwrap();
+            let mut param = param_prefix("", 0);
+            param.push(type_id);
+            param.extend_from_slice(&len.to_le_bytes());
+            param.extend_from_slice(&COLLATION);
+            param.extend_from_slice(&len.to_le_bytes());
+            param.extend_from_slice(&bytes);
+            param
+        };
+        let int4_handle = vec![0, 0x01, INT4, 7, 0, 0, 0];
+
+        let valid_cases = [
+            (
+                "piggybacked INTN handle + PLP_NULL params + known multi-chunk PLP stmt",
+                int_param(5),
+                nvarchar_max_param("@params", None),
+                plp_known_multichunk("SELECT 10"),
+            ),
+            (
+                "INT4 handle + inline NVARCHAR params + exact-max inline NVARCHAR stmt",
+                int4_handle,
+                nvarchar_param("", Some("@P1 int")),
+                exact_ushort(NVARCHAR, "SELECT 10"),
+            ),
+            (
+                "named NULL INTN handle + inline NVARCHAR NULL params + exact-max NCHAR stmt",
+                null_int_param("@handle", 0x01),
+                nvarchar_param("", None),
+                exact_ushort(NCHAR, "SELECT 10"),
+            ),
+            (
+                "NULL handle + NCHAR NULL params + NTEXT stmt",
+                null_int_param("", 0x01),
+                nchar_param("", None),
+                ntext_param("@stmt", Some("SELECT 10")),
+            ),
+            (
+                "NULL handle + NTEXT NULL params + NTEXT stmt",
+                null_int_param("", 0x01),
+                ntext_param("", None),
+                ntext_param("", Some("SELECT 10")),
+            ),
+            (
+                "NULL handle + non-empty NCHAR params + inline NVARCHAR stmt",
+                null_int_param("", 0x01),
+                nchar_param("", Some("@P1 int")),
+                nvarchar_param("", Some("SELECT 10")),
+            ),
+            (
+                "NULL handle + non-empty NTEXT params + PLP stmt",
+                null_int_param("", 0x01),
+                ntext_param("", Some("@P1 int")),
+                nvarchar_max_param("", Some("SELECT 10")),
+            ),
+        ];
+
+        let mut plans = PreparedPlans::default();
+        for (i, (case, handle_p, params_p, stmt_p)) in valid_cases.into_iter().enumerate() {
+            let mut body_params = handle_p;
+            body_params.extend_from_slice(&params_p);
+            body_params.extend_from_slice(&stmt_p);
+            let answer = plans.answer(&rpc_body(SP_PREPEXEC, &body_params), &registry);
+            let expected_handle = i32::try_from(i + 1).unwrap();
+            assert_eq!(
+                answer.response,
+                build_procedure_results(ten, &[], &[], &[], Some(expected_handle)),
+                "{case}"
+            );
+        }
+
+        // Malformed or NULL @stmt cases (each carries "SELECT 1" in raw bytes or
+        // in an invalid slot so substring fallback would falsely match).
+        let over_max_ushort = |type_id: u8| {
+            let bytes = utf16le("SELECT 1");
+            let mut p = param_prefix("", 0);
+            p.push(type_id);
+            p.extend_from_slice(&4u16.to_le_bytes()); // max_len = 4 < 16
+            p.extend_from_slice(&COLLATION);
+            p.extend_from_slice(&u16::try_from(bytes.len()).unwrap().to_le_bytes());
+            p.extend_from_slice(&bytes);
+            p
+        };
+        let over_max_ntext = {
+            let bytes = utf16le("SELECT 1");
+            let mut p = param_prefix("", 0);
+            p.push(NTEXT);
+            p.extend_from_slice(&4u32.to_le_bytes()); // max_len = 4 < 16
+            p.extend_from_slice(&COLLATION);
+            p.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
+            p.extend_from_slice(&bytes);
+            p
+        };
+        let mismatched_plp = {
+            let bytes = utf16le("SELECT 1");
+            let mut p = param_prefix("", 0);
+            p.extend_from_slice(&[NVARCHAR, 0xFF, 0xFF]);
+            p.extend_from_slice(&COLLATION);
+            p.extend_from_slice(&((bytes.len() + 2) as u64).to_le_bytes());
+            p.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
+            p.extend_from_slice(&bytes);
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p
+        };
+        let unterminated_plp = {
+            let bytes = utf16le("SELECT 1");
+            let mut p = param_prefix("", 0);
+            p.extend_from_slice(&[NVARCHAR, 0xFF, 0xFF]);
+            p.extend_from_slice(&COLLATION);
+            p.extend_from_slice(&(u64::MAX - 1).to_le_bytes());
+            p.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
+            p.extend_from_slice(&bytes);
+            p
+        };
+        let odd_utf16 = {
+            let mut p = param_prefix("", 0);
+            p.push(NVARCHAR);
+            p.extend_from_slice(&8000u16.to_le_bytes());
+            p.extend_from_slice(&COLLATION);
+            p.extend_from_slice(&3u16.to_le_bytes());
+            p.extend_from_slice(&[b'S', 0, b'E']);
+            p
+        };
+        let unpaired_surrogate = {
+            let mut p = param_prefix("", 0);
+            p.push(NVARCHAR);
+            p.extend_from_slice(&8000u16.to_le_bytes());
+            p.extend_from_slice(&COLLATION);
+            p.extend_from_slice(&2u16.to_le_bytes());
+            p.extend_from_slice(&0xD800u16.to_le_bytes());
+            p
+        };
+        let mut encrypted_stmt = nvarchar_max_param("", Some("SELECT 1"));
+        encrypted_stmt[1] = ENCRYPTED_FLAG;
+        let bad_intn_len = vec![0, 0x01, INTN, 4, 5, 1, 2, 3, 4, 5];
+
+        let mut invalid_cases: Vec<(&str, Vec<u8>)> = vec![
+            ("PLP_NULL @stmt", nvarchar_max_param("", None)),
+            ("inline NVARCHAR NULL @stmt", nvarchar_param("", None)),
+            ("NCHAR NULL @stmt", nchar_param("", None)),
+            ("NTEXT NULL @stmt", ntext_param("", None)),
+            ("INTN @stmt (not text)", int_param(1)),
+            ("encrypted @stmt", encrypted_stmt),
+            ("NVARCHAR len > max_len", over_max_ushort(NVARCHAR)),
+            ("NCHAR len > max_len", over_max_ushort(NCHAR)),
+            ("NTEXT len > max_len", over_max_ntext),
+            ("PLP total_len mismatch", mismatched_plp),
+            ("PLP missing terminator", unterminated_plp),
+            ("odd UTF-16 byte length", odd_utf16),
+            ("unpaired UTF-16 surrogate", unpaired_surrogate),
+            ("unknown parameter type_id", vec![0, 0, 0x99, 0]),
+        ];
+        for (case, bad_stmt) in &mut invalid_cases {
+            let mut body_params = null_int_param("", 0x01);
+            body_params.extend_from_slice(&nvarchar_max_param("", Some("")));
+            body_params.extend_from_slice(bad_stmt);
+            body_params.extend_from_slice(&nvarchar_param("", Some("SELECT 1")));
+            let answer = plans.answer(&rpc_body(SP_PREPEXEC, &body_params), &registry);
+            assert_eq!(answer.response, build_done_response(), "{case}");
+        }
+
+        // Bad INTN len > max_len in @handle, and missing @stmt parameter.
+        let mut bad_handle_body = bad_intn_len;
+        bad_handle_body.extend_from_slice(&nvarchar_max_param("", Some("")));
+        bad_handle_body.extend_from_slice(&nvarchar_max_param("", Some("SELECT 1")));
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_PREPEXEC, &bad_handle_body), &registry)
+                .response,
+            build_done_response(),
+            "INTN len > max_len in @handle"
+        );
+        let mut missing_stmt = null_int_param("", 0x01);
+        missing_stmt.extend_from_slice(&nvarchar_max_param("", Some("SELECT 1")));
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_PREPEXEC, &missing_stmt), &registry)
+                .response,
+            build_done_response(),
+            "missing @stmt with SELECT 1 inside @params"
+        );
+    }
+
+    /// Named procedures match their exact name case-insensitively first and
+    /// fall back to contained UTF-16LE text (for qualified catalog proc tests);
+    /// non-statement system procedures (such as `sp_cursorexecute`) also use
+    /// the fallback; invalid RPC headers never match anything.
+    #[test]
+    fn named_procedures_and_non_statement_procs_resolve_deterministically() {
+        let mut registry = QueryRegistry::new();
+        registry.register("DBO.FAIL", rows("e", 99));
+        registry.register("ZZQUALIFIEDZZ", rows("q", 7));
+        registry.register("SELECT 2", rows("c", 2));
+        let mut plans = PreparedPlans::default();
+
+        // Lower-case named proc matches upper-cased registration directly (raw
+        // UTF-16 substring scan would miss lower-case "dbo.fail").
+        assert_eq!(
+            plans
+                .answer(&named_rpc_body("dbo.fail", &[]), &registry)
+                .response,
+            build_query_results(registry.get("DBO.FAIL").unwrap(), &[], &[], &[])
+        );
+
+        // Qualified catalog procedure matches its registered catalog substring.
+        assert_eq!(
+            plans
+                .answer(
+                    &named_rpc_body("[ZZQUALIFIEDZZ].sys.sp_tables", &[]),
+                    &registry
+                )
+                .response,
+            build_query_results(registry.get("ZZQUALIFIEDZZ").unwrap(), &[], &[], &[])
+        );
+
+        // sp_cursorexecute (ProcID 4) has no @stmt and still matches a query
+        // passed in a parameter value.
+        let mut cursor_exec_params = int_param(1);
+        cursor_exec_params.extend_from_slice(&nvarchar_param("@v", Some("SELECT 2")));
+        assert_eq!(
+            plans
+                .answer(&rpc_body(4, &cursor_exec_params), &registry)
+                .response,
+            build_query_results(registry.get("SELECT 2").unwrap(), &[], &[], &[])
+        );
+
+        // Corrupted RPC header (headers_len < 4 or truncated OptionFlags) never
+        // falls back to substring matching even if "SELECT 1" bytes follow.
+        // With headers_len = 2, bytes [2..6] spell Named("") + OptionFlags(0),
+        // so only rejecting headers_len < 4 keeps it from falling back.
+        let mut bad_hdr = vec![2, 0, 0, 0, 0, 0];
+        bad_hdr.extend_from_slice(&utf16le("SELECT 1"));
+        assert_eq!(
+            plans.answer(&bad_hdr, &registry).response,
+            build_done_response()
+        );
+        let mut truncated_named = named_rpc_body("SELECT 1", &[]);
+        truncated_named.pop(); // cuts OptionFlags to 1 byte
+        assert_eq!(
+            plans.answer(&truncated_named, &registry).response,
+            build_done_response()
+        );
+    }
+
+    /// All 15 MS-TDS 2.2.6.6 special stored procedure names (case-insensitive,
+    /// optionally bracketed or `sys.`/`dbo.`-qualified) normalize to their
+    /// `ProcID` while keeping their parameter bytes; non-system names stay
+    /// unnormalized.
+    #[test]
+    fn name_encoded_system_procs_normalize_to_proc_ids_and_keep_parameters() {
+        let system_procs: [(&str, u16); 15] = [
+            ("sp_cursor", 1),
+            ("Sp_CursorOpen", 2),
+            ("SP_CURSORPREPARE", 3),
+            ("sp_cursorexecute", 4),
+            ("sys.sp_cursorprepexec", 5),
+            ("[sys].[sp_cursorunprepare]", 6),
+            ("dbo.sp_cursorfetch", 7),
+            ("[DBO].[SP_CURSOROPTION]", 8),
+            ("[sp_cursorclose]", 9),
+            ("sp_executesql", 10),
+            ("sys.sp_prepare", 11),
+            ("sp_execute", 12),
+            ("Sp_PrepExec", 13),
+            ("dbo.sp_prepexecrpc", 14),
+            ("[sys].sp_unprepare", 15),
+        ];
+        for (name, proc_id) in system_procs {
+            assert_eq!(
+                parse_rpc_proc_call(&named_rpc_body(name, &int_param(7))),
+                Some(RpcProcCall {
+                    proc_id,
+                    first_int: Some(7),
+                }),
+                "{name}"
+            );
+        }
+
+        for non_system in [
+            "pr",
+            "dbo.fail",
+            "sys.sp_tables",
+            "[ZZQUALIFIEDZZ].sys.sp_tables",
+            "app.sp_prepexec",
+            "[app].[sp_execute]",
+            "sys.dbo.sp_prepexec",
+            "[sp_prepexec",
+            "sp_prepexec]",
+            "master.sys.sp_executesql",
+        ] {
+            assert_eq!(
+                parse_rpc_proc_call(&named_rpc_body(non_system, &int_param(7))),
+                None,
+                "{non_system}"
+            );
+        }
+    }
+
+    /// Prepared handles are shared across `ProcID`-encoded and name-encoded
+    /// `sp_prepexec`, `sp_execute`, and `sp_unprepare` calls (`MS-TDS 2.2.6.6`):
+    /// a named `sp_prepexec` allocates a handle, a named `sp_unprepare` frees
+    /// an existing handle, and neither encoding falls back to substring scan.
+    #[test]
+    fn name_encoded_prepared_lifecycle_shares_handles_with_proc_id_calls() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT 1", rows("a", 1));
+        registry.register("SELECT 10", rows("b", 10));
+        let one = registry.get("SELECT 1").unwrap();
+        let ten = registry.get("SELECT 10").unwrap();
+        let mut plans = PreparedPlans::default();
+
+        // Named sp_prepexec parses @stmt exactly and allocates handle 1.
+        let prep_ten = plans.answer(
+            &named_rpc_body("sp_prepexec", &stmt_params(SP_PREPEXEC, "SELECT 10")),
+            &registry,
+        );
+        assert_eq!(
+            prep_ten.call,
+            Some(RpcProcCall {
+                proc_id: SP_PREPEXEC,
+                first_int: None,
+            })
+        );
+        assert_eq!(
+            prep_ten.response,
+            build_procedure_results(ten, &[], &[], &[], Some(1))
+        );
+
+        // Named sp_prepexec on an unregistered superstring allocates no handle.
+        let unmatched = plans.answer(
+            &named_rpc_body("SP_PREPEXEC", &stmt_params(SP_PREPEXEC, "SELECT 100")),
+            &registry,
+        );
+        assert_eq!(unmatched.response, build_done_response());
+
+        // Handle 1 runs via both ProcID sp_execute and named sys.sp_execute.
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(1)), &registry)
+                .response,
+            build_procedure_results(ten, &[], &[], &[], None)
+        );
+        let named_exec = plans.answer(&named_rpc_body("sys.sp_execute", &int_param(1)), &registry);
+        assert_eq!(
+            named_exec.call,
+            Some(RpcProcCall {
+                proc_id: SP_EXECUTE,
+                first_int: Some(1),
+            })
+        );
+        assert_eq!(
+            named_exec.response,
+            build_procedure_results(ten, &[], &[], &[], None)
+        );
+
+        // ProcID sp_prepexec allocates handle 2, then named dbo.sp_unprepare frees it.
+        assert_eq!(
+            plans.answer(&prepexec_body("SELECT 1"), &registry).response,
+            build_procedure_results(one, &[], &[], &[], Some(2))
+        );
+        let named_unprep = plans.answer(
+            &named_rpc_body("dbo.sp_unprepare", &int_param(2)),
+            &registry,
+        );
+        assert_eq!(
+            named_unprep.call,
+            Some(RpcProcCall {
+                proc_id: SP_UNPREPARE,
+                first_int: Some(2),
+            })
+        );
+        assert_eq!(named_unprep.response, build_procedure_done_response());
+
+        // Handle 2 is now gone for both encodings, even with a string parameter
+        // containing "SELECT 1".
+        let mut freed_with_param = int_param(2);
+        freed_with_param.extend_from_slice(&nvarchar_param("@P1", Some("SELECT 1")));
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &freed_with_param), &registry)
+                .response,
+            build_done_response()
+        );
+        assert_eq!(
+            plans
+                .answer(
+                    &named_rpc_body("[sp_execute]", &freed_with_param),
+                    &registry
+                )
+                .response,
+            build_done_response()
+        );
+
+        // Handle 1 is still live until ProcID sp_unprepare frees it; a later
+        // named sp_unprepare on handle 1 returns lone DONE.
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_UNPREPARE, &int_param(1)), &registry)
+                .response,
+            build_procedure_done_response()
+        );
+        assert_eq!(
+            plans
+                .answer(
+                    &named_rpc_body("[sys].[sp_unprepare]", &int_param(1)),
+                    &registry
+                )
+                .response,
+            build_done_response()
+        );
+    }
+
+    /// Name-encoded statement-carrying system procedures parse `@stmt` exactly
+    /// like their `ProcID` equivalents, while non-system procedures with
+    /// similar names keep normal named-procedure dispatch.
+    #[test]
+    fn name_encoded_statement_system_procs_parse_stmt_exactly() {
+        let cases: [(&str, u16); 6] = [
+            ("sp_cursoropen", 2),
+            ("sys.sp_cursorprepare", 3),
+            ("dbo.sp_cursorprepexec", 5),
+            ("sp_executesql", 10),
+            ("[sp_prepare]", 11),
+            ("[sys].[sp_prepexec]", 13),
+        ];
+        for (name, proc_id) in cases {
+            let default_registry = QueryRegistry::new();
+            let mut plans = PreparedPlans::default();
+            let unmatched = plans.answer(
+                &named_rpc_body(name, &stmt_params(proc_id, "SELECT 10")),
+                &default_registry,
+            );
+            assert_eq!(
+                unmatched.response,
+                build_done_response(),
+                "{name}: unregistered SELECT 10 shadowed by default SELECT 1"
+            );
+
+            // User parameter carrying "SELECT 1" must not poison an unregistered @stmt.
+            let mut poisoned_params = stmt_params(proc_id, "SELECT @P1");
+            poisoned_params.extend_from_slice(&nvarchar_param("@P1", Some("SELECT 1")));
+            assert_eq!(
+                plans
+                    .answer(&named_rpc_body(name, &poisoned_params), &default_registry)
+                    .response,
+                build_done_response(),
+                "{name}: user parameter poisoned lookup"
+            );
+
+            for attempt in 0..10 {
+                let mut registry = QueryRegistry::new();
+                registry.register("SELECT 1", rows("a", 1));
+                registry.register("SELECT 10", rows("b", 10));
+                let one = registry.get("SELECT 1").unwrap();
+                let ten = registry.get("SELECT 10").unwrap();
+                let mut plans = PreparedPlans::default();
+                let expected = |r, handle| {
+                    if proc_id == SP_PREPEXEC {
+                        build_procedure_results(r, &[], &[], &[], Some(handle))
+                    } else {
+                        build_query_results(r, &[], &[], &[])
+                    }
+                };
+                assert_eq!(
+                    plans
+                        .answer(
+                            &named_rpc_body(name, &stmt_params(proc_id, "SELECT 10")),
+                            &registry
+                        )
+                        .response,
+                    expected(ten, 1),
+                    "{name} attempt {attempt}: SELECT 10"
+                );
+                assert_eq!(
+                    plans
+                        .answer(
+                            &named_rpc_body(name, &stmt_params(proc_id, "select 1")),
+                            &registry
+                        )
+                        .response,
+                    expected(one, 2),
+                    "{name} attempt {attempt}: select 1"
+                );
+            }
+        }
+
+        // Non-system schema proc keeps Named dispatch rather than normalizing to SP_PREPEXEC.
+        let mut registry = QueryRegistry::new();
+        registry.register("APP.SP_PREPEXEC", rows("u", 42));
+        registry.register("SELECT 2", rows("c", 2));
+        let mut plans = PreparedPlans::default();
+        assert_eq!(
+            plans
+                .answer(&named_rpc_body("app.sp_prepexec", &[]), &registry)
+                .response,
+            build_query_results(registry.get("APP.SP_PREPEXEC").unwrap(), &[], &[], &[])
+        );
+
+        // Non-statement system proc by name falls back to contained UTF-16LE like its ProcID.
+        let mut cursor_exec_params = int_param(1);
+        cursor_exec_params.extend_from_slice(&nvarchar_param("@v", Some("SELECT 2")));
+        let named_ce = plans.answer(
+            &named_rpc_body("sp_cursorexecute", &cursor_exec_params),
+            &registry,
+        );
+        assert_eq!(
+            named_ce.call,
+            Some(RpcProcCall {
+                proc_id: 4,
+                first_int: Some(1),
+            })
+        );
+        assert_eq!(
+            named_ce.response,
+            build_query_results(registry.get("SELECT 2").unwrap(), &[], &[], &[])
+        );
+    }
+}

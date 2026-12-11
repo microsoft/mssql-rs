@@ -46,9 +46,22 @@ flag, `request_count` (received SQL-batch/RPC headers), and `transport_closed`.
 Before triggering recovery, wait with a timeout for the initial connection's
 `transport_closed` flag.
 
-These bindings do not expose the full Rust query-registration API. Unregistered
-queries receive an empty DONE response; the default registered queries include
-`SELECT 1`. See the Rust README for protocol limitations.
+For MARS tests, `PyMockTdsServer(empty_eom_delay_ms=300)` ends every response
+on a MARS session with a payload-free end-of-message packet sent that many
+milliseconds later. A request that read its final DONE stays pending
+server-side until then, and a COMMIT or ROLLBACK sent meanwhile fails with
+error 3981 (a BEGIN outside a transaction with error 3988), as the mock models
+SQL Server. `get_connections()` also reports whether each connection
+negotiated MARS (`mars_negotiated`), the SMP session IDs its client opened,
+in order (`opened_sids`), and each rule the client broke under MARS
+(`protocol_violations`), which a test that expects success checks is empty.
+
+`register_int_rows(query, columns, rows)` registers a result of INT columns for
+`query`; it raises `ValueError` when `columns` is empty or any row's length
+differs from `columns`. These bindings otherwise do not expose the full Rust
+query-registration API. Unregistered queries receive an empty DONE response;
+the default registered queries include `SELECT 1`. See the Rust README for
+protocol limitations.
 
 ## TLS
 

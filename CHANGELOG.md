@@ -430,6 +430,62 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   answered once, after its last packet. Before, each packet was answered as
   its own batch (AB#50015).
 
+- `mssql-mock-tds`: responses now decode in `Microsoft.Data.SqlClient`. The
+  login SQL collation ENVCHANGE carries `SQL_Latin1_General_CP1_CI_AS`
+  (`09 04 D0 00 34`), and result columns are marked nullable, as SQL Server
+  marks `INTN` columns. Before, SqlClient rejected the login collation and
+  read each integer's length byte as data. The mock's own error responses,
+  such as for an unparsable batch, now use a little-endian ERROR token length
+  and end with DONE_ERROR. Message and column-name lengths count UTF-16 code
+  units, and a SQL batch whose text has an odd byte count is rejected instead
+  of truncated.
+
+- `mssql-mock-tds`: a TDS packet whose header gives a Length shorter than the
+  8-byte header now closes the connection. Before, such a Login7 or request
+  packet panicked the connection task, so the closed transport went
+  unrecorded, or the mock answered or waited on the same bytes forever.
+
+- `mssql-mock-tds`: a terminal error (`QueryResponse::error_only`) now ends the
+  response in whichever result set of `register_result_sets` it is, with the
+  set's own INFO before the ERROR and the trailing INFO of
+  `register_with_trailing_info` after it. Before, a terminal error in a later
+  set was ignored, and one in the first set dropped both kinds of INFO.
+
+- `mssql-mock-tds`: an ATTENTION that reaches the mock in the same read as its
+  request now cancels the request's delayed response at once. Before, it was
+  answered only after the whole delay.
+
+- `mssql-mock-tds`: an ATTENTION that cancels a request carrying
+  RESETCONNECTION or RESETCONNECTIONSKIPTRAN before its response starts is now
+  answered with the reset acknowledgment, ENVCHANGE type 18, ahead of its
+  DONE_ATTN, as SQL Server answers it. Before, the mock dropped the
+  acknowledgment with the response.
+
+- `mssql-mock-tds`: a TDS packet whose header gives a Length longer than the
+  4,096 bytes the mock negotiates now closes the connection, as one shorter
+  than the header does. Before, the mock answered such a packet, or waited for
+  the rest of it.
+
+- `mssql-mock-tds`: statement-carrying system RPCs (`sp_executesql`,
+  `sp_prepare`, `sp_prepexec`, `sp_cursoropen`, `sp_cursorprepare`,
+  `sp_cursorprepexec`) now parse their `@stmt` parameter and match it
+  case-insensitively and exact; unknown or freed `sp_execute` and
+  `sp_unprepare` handles return an empty DONE; and
+  `find_by_contained_utf16_text` picks the longest matching key
+  deterministically. Before, every RPC substring-matched the raw body in
+  `HashMap` order, so the default `SELECT 1` could shadow unregistered or
+  overlapping queries such as `SELECT 10` and bind prepared handles to the
+  wrong plan.
+
+- `mssql-mock-tds`: TLS handshake output longer than one packet is now split
+  into packets of at most 4,096 bytes, with EOM on the last. Before, each
+  write went out as one packet of any length, and one over 64 KB wrapped its
+  Length.
+
+- `mssql-tds`: an ATTENTION that cancels a request now carries no data, as
+  MS-TDS 2.2.3.1.1 requires. Before, some cancellation paths sent it with an
+  empty 4-byte ALL_HEADERS.
+
 - `mssql-tds`: a parallel TCP connect now aborts its remaining attempts when it is cancelled
   or the login deadline expires. Before, those attempts kept their sockets
   open until the OS connect timeout (AB#49293).

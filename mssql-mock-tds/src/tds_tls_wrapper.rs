@@ -11,6 +11,7 @@
 //! but after the handshake completes, raw TLS records (Application Data 0x17) are sent
 //! directly without TDS wrapping.
 
+use crate::protocol::MAX_PACKET_SIZE;
 use bytes::{Buf, BufMut, BytesMut};
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
@@ -242,7 +243,9 @@ impl AsyncRead for TdsTlsWrapper {
                         packet_type, length
                     );
 
-                    if length < TDS_HEADER_SIZE {
+                    // MS-TDS 2.2.3.1.3: Length counts the 8-byte header, and a
+                    // packet sent before login is at most 4,096 bytes.
+                    if !(TDS_HEADER_SIZE..=MAX_PACKET_SIZE).contains(&length) {
                         return Poll::Ready(Err(io::Error::new(
                             ErrorKind::InvalidData,
                             format!("Invalid TDS packet length: {}", length),
@@ -323,27 +326,35 @@ impl AsyncWrite for TdsTlsWrapper {
         loop {
             match this.write_phase {
                 WritePhase::Idle => {
-                    // Wrap data in TDS TabularResult packet
-                    let packet_len = buf.len() + TDS_HEADER_SIZE;
-                    this.write_buffer = BytesMut::with_capacity(packet_len);
-
-                    // TDS header (TabularResult type 0x04 for server responses)
-                    this.write_buffer.put_u8(TDS_TABULAR_RESULT);
-                    this.write_buffer.put_u8(0x01); // status: EOM
-                    this.write_buffer.put_u16(packet_len as u16); // length (big endian)
-                    this.write_buffer.put_u16(0); // SPID
-                    this.write_buffer.put_u8(this.packet_id);
-                    this.write_buffer.put_u8(0); // window
-
-                    this.write_buffer.extend_from_slice(buf);
+                    if buf.is_empty() {
+                        return Poll::Ready(Ok(0));
+                    }
+                    // One TDS message per write, in TabularResult packets no
+                    // longer than the 4,096 bytes allowed before login
+                    // (MS-TDS 2.2.3.1.3), with EOM on the last only.
+                    let chunks = buf.chunks(MAX_PACKET_SIZE - TDS_HEADER_SIZE);
+                    let count = chunks.len();
+                    this.write_buffer =
+                        BytesMut::with_capacity(buf.len() + count * TDS_HEADER_SIZE);
+                    for (index, chunk) in chunks.enumerate() {
+                        let status = u8::from(index + 1 == count); // EOM
+                        this.write_buffer.put_u8(TDS_TABULAR_RESULT);
+                        this.write_buffer.put_u8(status);
+                        this.write_buffer
+                            .put_u16((chunk.len() + TDS_HEADER_SIZE) as u16); // length (big endian)
+                        this.write_buffer.put_u16(0); // SPID
+                        this.write_buffer.put_u8(this.packet_id);
+                        this.write_buffer.put_u8(0); // window
+                        this.write_buffer.extend_from_slice(chunk);
+                        this.packet_id = this.packet_id.wrapping_add(1);
+                    }
 
                     debug!(
-                        "TdsTlsWrapper: wrapping {} bytes of TLS data in TDS packet (total {})",
+                        "TdsTlsWrapper: wrapping {} bytes of TLS data in {} TDS packet(s)",
                         buf.len(),
-                        packet_len
+                        count
                     );
 
-                    this.packet_id = this.packet_id.wrapping_add(1);
                     this.write_bytes_written = 0;
                     this.write_payload_len = buf.len();
                     this.write_phase = WritePhase::Writing;
@@ -381,5 +392,83 @@ impl AsyncWrite for TdsTlsWrapper {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// A handshake packet whose Length is below the eight bytes it counts, or
+    /// above the 4,096 bytes allowed before login (MS-TDS 2.2.3.1.3), fails
+    /// the read at once instead of underflowing the payload size or waiting
+    /// for bytes that are not owed.
+    #[tokio::test]
+    async fn handshake_packet_length_out_of_bounds_is_rejected() {
+        for length in [0u16, 1, 7, 4097, u16::MAX] {
+            let [high, low] = length.to_be_bytes();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let mut wrapper = TdsTlsWrapper::new(listener.accept().await.unwrap().0);
+            client
+                .write_all(&[TDS_PRELOGIN, 0x01, high, low, 0, 0, 1, 0])
+                .await
+                .unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(5), wrapper.read(&mut [0u8; 64]))
+                .await
+                .expect("the read fails at once")
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "length {length}");
+        }
+    }
+
+    /// A TLS write during the handshake goes out as one TDS message, in packets
+    /// no longer than the 4,096 bytes allowed before login (MS-TDS 2.2.3.1.3),
+    /// with EOM on the last only (MS-TDS 2.2.3.1.2).
+    #[tokio::test]
+    async fn a_handshake_write_is_split_into_packets_of_the_negotiated_size() {
+        /// A packet's TDS type, status, Length and packet ID.
+        type Packet = (u8, u8, usize, u8);
+        // The packets a write of each size produces: 4,088 payload bytes fill one.
+        let cases: [(usize, &[Packet]); 4] = [
+            (100, &[(0x04, 0x01, 108, 1)]),
+            (4088, &[(0x04, 0x01, 4096, 1)]),
+            (4089, &[(0x04, 0x00, 4096, 1), (0x04, 0x01, 9, 2)]),
+            (
+                10_000,
+                &[
+                    (0x04, 0x00, 4096, 1),
+                    (0x04, 0x00, 4096, 2),
+                    (0x04, 0x01, 1832, 3),
+                ],
+            ),
+        ];
+        for (size, expected) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let mut wrapper = TdsTlsWrapper::new(listener.accept().await.unwrap().0);
+            let payload: Vec<u8> = (0..size).map(|i| i as u8).collect();
+            wrapper.write_all(&payload).await.unwrap();
+            wrapper.flush().await.unwrap();
+            let (mut packets, mut received) = (Vec::new(), Vec::new());
+            while received.len() < size {
+                let mut header = [0u8; TDS_HEADER_SIZE];
+                client.read_exact(&mut header).await.unwrap();
+                let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+                let mut body = vec![0u8; length - TDS_HEADER_SIZE];
+                client.read_exact(&mut body).await.unwrap();
+                packets.push((header[0], header[1], length, header[6]));
+                received.extend_from_slice(&body);
+            }
+            assert_eq!(packets, expected, "write of {size} bytes");
+            assert_eq!(received, payload, "write of {size} bytes");
+        }
     }
 }
