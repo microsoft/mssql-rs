@@ -292,12 +292,21 @@ impl RowStream {
             )?;
             Ok::<_, PyErr>(())
         })?;
+        Self::wait_for_row(&execution.cancelled, receiver).await
+    }
+
+    async fn wait_for_row(
+        cancelled: &CancellationToken,
+        receiver: impl Future<
+            Output = Result<PyResult<Option<Vec<SqlType>>>, oneshot::error::RecvError>,
+        >,
+    ) -> Result<Option<Vec<SqlType>>, RowStreamError> {
         tokio::select! {
             biased;
-            () = execution.cancelled.cancelled() => Err(RowStreamError::Cancelled),
+            () = cancelled.cancelled() => Err(RowStreamError::Cancelled),
             result = receiver => match result {
                 Ok(row) => row.map_err(RowStreamError::Python),
-                Err(_) if execution.cancelled.is_cancelled() => Err(RowStreamError::Cancelled),
+                Err(_) if cancelled.is_cancelled() => Err(RowStreamError::Cancelled),
                 Err(_) => Err(PyRuntimeError::new_err("TVP row dispatcher ended without a result").into()),
             },
         }
@@ -601,6 +610,103 @@ asyncio.run(run())
             .unwrap();
             py.run(&code, Some(&globals), None).unwrap();
         });
+    }
+
+    #[tokio::test]
+    async fn dispatcher_loss_is_not_a_producer_error_after_cancellation() {
+        for cancel in [false, true] {
+            let token = CancellationToken::new();
+            let (sender, receiver) = oneshot::channel();
+            let error = RowStream::wait_for_row(&token, async {
+                // The biased select has already polled the cancellation arm.
+                if cancel {
+                    token.cancel();
+                }
+                drop(sender);
+                receiver.await
+            })
+            .await
+            .unwrap_err();
+            if cancel {
+                assert!(matches!(error, RowStreamError::Cancelled));
+            } else {
+                Python::attach(|py| {
+                    assert!(producer_error(error).is_instance_of::<PyRuntimeError>(py))
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn closing_during_public_execute_skips_the_queued_row_request() {
+        use crate::async_cursor::PyAsyncCursor;
+        use crate::async_errors::OperationalError;
+        use crate::async_handle::LogicalConnection;
+        use mssql_tds::test_client_support::{done_no_more, tds_client_from_tokens_capturing};
+        use pyo3::types::PyCFunction;
+
+        crate::async_runtime::init();
+        for prepared in [false, true] {
+            let (client, _) = tds_client_from_tokens_capturing(vec![done_no_more()]);
+            let connection = Arc::new(LogicalConnection::new(client));
+            let session = connection.state.clone();
+            let cursor = PyAsyncCursor::new(
+                connection,
+                None,
+                Arc::new(AtomicBool::new(true)),
+                session.clone(),
+                1,
+                0,
+            );
+            Python::attach(|py| {
+                let globals = globals(py);
+                let begin_close = PyCFunction::new_closure(py, None, None, move |_, _| {
+                    session.begin_close();
+                    Ok::<_, PyErr>(())
+                })
+                .unwrap();
+                globals.set_item("begin_close", begin_close).unwrap();
+                globals
+                    .set_item("cursor", Py::new(py, cursor).unwrap())
+                    .unwrap();
+                globals.set_item("prepared", prepared).unwrap();
+                globals
+                    .set_item("RowRequest", py.get_type::<RowRequest>())
+                    .unwrap();
+                globals
+                    .set_item("OperationalError", py.get_type::<OperationalError>())
+                    .unwrap();
+                py.run(c"
+import asyncio
+async def run():
+    loop = asyncio.get_running_loop()
+    schedule = loop.call_soon_threadsafe
+    events = []
+    def intercept(callback, *args, **kwargs):
+        if isinstance(callback, RowRequest):
+            def close_then_dispatch():
+                events.append('close')
+                begin_close()
+                callback()
+            return schedule(close_then_dispatch, **kwargs)
+        return schedule(callback, *args, **kwargs)
+    def rows():
+        events.append('pull')
+        yield [None]
+    loop.call_soon_threadsafe = intercept
+    try:
+        await asyncio.wait_for(cursor.execute('SELECT ?', (TVP('dbo.T', [244], rows()),), use_prepare=prepared), 5)
+    except OperationalError as error:
+        assert 'cancel' in str(error).lower(), str(error)
+    else:
+        raise AssertionError('close should cancel streaming execute')
+    finally:
+        loop.call_soon_threadsafe = schedule
+    assert events == ['close'], events
+asyncio.run(run())
+", Some(&globals), None).unwrap();
+            });
+        }
     }
 
     #[test]
