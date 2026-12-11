@@ -169,6 +169,23 @@ mod tests {
         });
         shutdown.send(()).unwrap();
         rt.block_on(server_task).unwrap().unwrap();
+        // The mock records a connection's last frames, such as its FINs, after
+        // the client closes it, and stopping the server does not wait for that.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let closed = {
+                let store = rt.block_on(store.lock());
+                store.all().keys().all(|id| store.is_transport_closed(*id))
+            };
+            if closed {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the mock never closed the connection"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
 
         let store = rt.block_on(store.lock());
         let ids: Vec<_> = store.all().keys().copied().collect();
