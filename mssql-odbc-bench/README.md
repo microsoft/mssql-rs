@@ -583,7 +583,9 @@ The margin is 5%, unless
 workload more on that host for SQL Server's own, measured MARS cost
 (`perf-lab/mars-gate-allowances.json`). The report shows each workload's
 pairs, bounds, margin and SQL Server share: the extra SQL Server CPU with MARS
-ON, from `server_cpu_seconds`, as a share of the OFF time. No historical or
+ON, as a share of the OFF time, from the counter the workload's allowance names
+(marked `(process)` for `server_process_cpu_seconds`), otherwise from
+`server_cpu_seconds`. No historical or
 Microsoft sample votes. The combined `results/comparison.json` retains the
 historical `benchmarks` and adds `mars.benchmarks` and `mars.overlap`. Native
 JSON is retained separately in `results/mars/round<N>/<scenario>-{off,on}.json`,

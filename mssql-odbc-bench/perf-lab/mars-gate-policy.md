@@ -251,10 +251,7 @@ would at most triple that.
 - The perf host's SQL Server version changes.
 - A workload changes: catalog id, data, operation count or packet size.
 - The driver's MARS I/O model, receive window or ACK policy changes.
-- The harness changes what a share measures. The allowances below come from
-  counters that also covered each sample's untimed TRUNCATE, commits and
-  correctness checks; the counters now cover only the timed intervals, so each
-  is re-derived from the first lab round that measures them that way.
+- The harness changes what a share measures.
 - The report warns that a measured share is more than 2 points above an
   allowance's basis.
 
@@ -297,11 +294,18 @@ The comparator rejects:
 
 ## Allowances
 
+Each entry below is derived from the ODBC lab runs on `c236ead6`, the first
+whose counters cover only each sample's timed intervals: Windows 198795
+(`2326`, SQL Server 2025 17.0.1000.7) and Linux 198794 (`2325`, SQL Server 2022
+16.0.4335.5), both on 2026-12-11. The earlier entries came from lab run P9 and
+official runs 197459 and 197460 (2026-12-07), whose counters also covered each
+sample's untimed TRUNCATE, commits and validation query.
+
 ### SQL Server statement CPU
 
-`write/insert_2000_c3/executemany`,
-`write/insert_1000_rows_c3_33kb/prepare_bind_execute` and
-`write/insert_1000_rows_c10_128kb/prepare_bind_execute`.
+`write/insert_2000_c3/executemany` on Windows. Until 198795 the two `pywrite`
+inserts, `write/insert_1000_rows_c3_33kb/prepare_bind_execute` and
+`write/insert_1000_rows_c10_128kb/prepare_bind_execute`, had allowances too.
 
 SQL Server spends more CPU executing each of these inserts when the request
 arrives on a MARS session. In the lab, statement CPU per `executemany`
@@ -314,32 +318,27 @@ processes barely change (ETW). A sample takes 13–22 ms, too short for
 
 | Workload | Run | ON/OFF median | Pair shares | SQL Server share | Allowed |
 |---|---|---:|---|---:|---:|
-| `executemany` | Windows, P9 | +6.0% | 10.9, 8.9, 6.4, 4.6 | 7.7 | 16% |
-| | Windows, 197459 | +4.9% | 11.8, −10.1, 4.6, 3.7 | 4.1 | |
-| | Linux, 197460 | +3.2% | 4.0, 0.0, 5.9, 3.0 | 3.5 | none |
-| `prepare_bind_execute`, 33 KB | Windows, P9 | +4.8% | 0.0, 0.0, 4.7, 4.6 | 2.3 | 15% |
-| | Windows, 197459 | +5.2% | 4.7, 6.4, 9.6, 7.9 | 7.1 | |
-| | Linux, 197460 | +4.3% | 1.6, 3.2, 4.9, 3.2 | 3.2 | none |
-| `prepare_bind_execute`, 128 KB | Windows, P9 | +3.7% | 3.8, −1.2, 3.8, 9.0 | 3.8 | 14% |
-| | Windows, 197459 | +4.4% | 5.1, 1.3, 5.2, 5.2 | 5.1 | |
-| | Linux, 197460 | +2.0% | −31.8, 1.3, 2.7, 2.7 | 2.0 | none |
+| `executemany` | Windows, 198795 | +7.0% | 4.6, 7.4, 4.6, 5.4 | 5.03 | 13% |
+| | Linux, 198794 | +3.1% | 26.4, 1.0, 2.9, 2.0 | 2.41 | none |
+| `prepare_bind_execute`, 33 KB | Windows, 198795 | +6.4% | 1.5, 1.5, 1.6, 4.6 | 1.56 | none |
+| | Linux, 198794 | +3.1% | 3.1, 6.4, 3.1, 1.6, 1.6, 3.2, 1.6, 0.0 | 2.32 | none |
+| `prepare_bind_execute`, 128 KB | Windows, 198795 | +4.2% | 3.8, 1.3, 5.2, 6.4 | 4.48 | none |
+| | Linux, 198794 | +2.0% | −1.3, 0.0, 1.3, 9.1 | 0.65 | none |
 
 Microsoft ODBC Driver 18, for context, in lab run P9: +6.4%, +6.7% and +5.4%.
 
-Windows: the derivation run is NE perf lab gate emulation P9 on 2026-12-07,
-commit `1f804a84`, SQL Server 2025 on the benchmark's VM over loopback, 4 pairs
-of 5 samples. Official run 197459 (2026-12-07, commit `2db6557d`, SQL Server
-2025 17.0.1000.7) measured more statement CPU for the 33 KB workload, by the
-same mechanism, and its report warned that the share had drifted from the
-basis. That allowance pools both runs: its basis is 9.6, the largest pair share
-of either. Pooled the same way, the other two bases would be 11.8 and 9.0,
-within 2 points of theirs.
+Windows: only `executemany` still meets the need, at a median share of 5.03, so
+its allowance falls from 16% to 13%. The `pywrite` inserts' earlier bases, 9.6
+and 9.0, came from counters that also covered CPU outside the timed calls. Over
+the calls alone, SQL Server's median shares are 1.56 and 4.48, so neither has an
+allowance now. The 128 KB insert takes 4.2% longer with MARS (median pair). The
+33 KB insert takes 6.4% longer, close to Microsoft ODBC's +6.7% in P9, but
+SQL Server's statement CPU explains under 2 points of it. Against 5% its 4 pairs
+leave bounds of 1.049–1.073, so the gate measures it further and may fail it
+until its cost is placed (#1014).
 
-Linux: official run 197460 (2026-12-07, commit `2db6557d`, SQL Server 2022
-16.0.4315.2) measured SQL Server shares of 2.0–3.5 points, within the budget,
-so these workloads have no Linux allowance ([need](#allowance-rules)). Against
-5%, the 33 KB workload's 4 pairs there leave bounds of 1.038–1.053, so the gate
-measures it further.
+Linux: 198794 measured median shares of 0.65–2.41, and all three inserts passed
+against 5%, so none has a Linux allowance ([need](#allowance-rules)).
 
 ### SMP flow control on streamed parameters
 
@@ -362,20 +361,20 @@ ticks.
 
 | Driver, run | ON/OFF median | Pair shares | Allowed |
 |---|---:|---|---:|
-| This driver, Windows P9 | +11.6% | 20.4, 13.0, 15.4, 10.7 | 25% (cap) |
-| This driver, Windows 197459 | +11.4% | 18.6, 6.0, 9.2, 14.2 | |
-| This driver, Linux 197460 | +16.6% | 41.7, 51.8, 36.7, 36.4 | 25% (cap) |
+| This driver, Windows 198795 | +12.5% | 21.8, 10.7, 6.3, 4.7 | 25% (cap) |
+| This driver, Linux 198794 | +13.6% | 73.9, 28.5, 31.5, 34.3, 33.2, 30.0, 26.4, 31.7 | 25% (cap) |
 | Microsoft ODBC, Windows P9, context | +9.3%, 4 of 4 pairs over 5% | 12.4, 15.2, 19.4, 12.3 | — |
 
 With MARS on, the two drivers take the same time: 820 and 815 ms a sample in
 lab run P8. `write/stream_nvarchar_1mb/insert_putdata`, whose client-side
-conversion overlaps the waits, takes 5.7% less time with MARS and needs no
-allowance. Windows evidence as in the section above.
+conversion overlaps the waits, takes less time with MARS (geometric means: −4.9%
+on Windows, 0.0% on Linux) and needs no allowance.
 
-On Linux the protocol costs more. In official run 197460 (2026-12-07, commit
-`2db6557d`, SQL Server 2022 16.0.4315.2) the workload took 16.6% longer with
-MARS, and SQL Server's process used 36% more CPU per sample, a median share of
-39.2 points; on Windows it took 11.4–11.6% longer, with 11–14% more CPU (P9,
-197459). Linux's basis is that run's largest pair share, 51.8, so its allowance
-also stops at the 25% cap. The cap still covers the measured cost there: the
-median pair took 16.6% longer, and the upper bound of the 4 pairs is +23.0%.
+On Linux the protocol costs more: the workload took 13.6% longer with MARS
+(median pair), at a median share of 31.6 points, against 12.5% and 8.5 on
+Windows. Each basis is its run's largest pair share: 21.8 on Windows, and on
+Linux 73.9, from its first pair. MARS on runs first in that pair and takes the
+scenario's warm-up: 1.370, against 1.096–1.144 and shares of 26.4–34.3 for the
+other 7 pairs. The Linux lab on `81d0a612` (198610) peaked on its first pair
+too. Both allowances stop at the 25% cap, which still covers the measured cost:
+the upper bounds of the pairs are +15.2% on Windows and +19.8% on Linux.
