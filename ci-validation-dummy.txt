@@ -1,0 +1,1 @@
+Temporary dummy file to validate mssql-rs PR validation pipeline (definition 2373).
