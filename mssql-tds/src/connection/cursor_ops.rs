@@ -494,6 +494,7 @@ impl TdsClient {
         if metadata.is_none() {
             self.execution_context.set_has_open_batch(false);
             self.current_result_set_has_been_read_till_end = true;
+            self.commit_mars_batch_env_if_dirty();
             self.release_mars_primary_session_if_clean();
         } else {
             self.current_metadata = metadata;
@@ -591,6 +592,11 @@ impl TdsClient {
 
         let server_errors = self.drain_stream_or_retire().await?;
         self.execution_context.set_has_open_batch(false);
+        if server_errors.is_empty() {
+            self.commit_mars_batch_env_if_dirty();
+        } else {
+            self.abort_mars_batch_env_if_dirty();
+        }
         self.release_mars_primary_session_if_clean();
         if !server_errors.is_empty() {
             return Err(crate::error::Error::from_sql_errors(server_errors));
@@ -682,6 +688,11 @@ impl TdsClient {
 
         let server_errors = self.drain_stream_or_retire().await?;
         self.execution_context.set_has_open_batch(false);
+        if server_errors.is_empty() {
+            self.commit_mars_batch_env_if_dirty();
+        } else {
+            self.abort_mars_batch_env_if_dirty();
+        }
         self.release_mars_primary_session_if_clean();
         if !server_errors.is_empty() {
             return Err(crate::error::Error::from_sql_errors(server_errors));
@@ -765,6 +776,11 @@ impl TdsClient {
 
         let server_errors = self.drain_stream_or_retire().await?;
         self.execution_context.set_has_open_batch(false);
+        if server_errors.is_empty() {
+            self.commit_mars_batch_env_if_dirty();
+        } else {
+            self.abort_mars_batch_env_if_dirty();
+        }
         self.release_mars_primary_session_if_clean();
         if !server_errors.is_empty() {
             return Err(crate::error::Error::from_sql_errors(server_errors));
@@ -1122,6 +1138,11 @@ impl TdsClient {
 
         let server_errors = self.drain_stream_or_retire().await?;
         self.execution_context.set_has_open_batch(false);
+        if server_errors.is_empty() {
+            self.commit_mars_batch_env_if_dirty();
+        } else {
+            self.abort_mars_batch_env_if_dirty();
+        }
         self.release_mars_primary_session_if_clean();
         if !server_errors.is_empty() {
             return Err(crate::error::Error::from_sql_errors(server_errors));
@@ -1440,6 +1461,11 @@ impl TdsClient {
         let server_errors = self.drain_stream_or_retire().await?;
         self.execution_context.set_has_open_batch(false);
         self.current_result_set_has_been_read_till_end = true;
+        if server_errors.is_empty() {
+            self.commit_mars_batch_env_if_dirty();
+        } else {
+            self.abort_mars_batch_env_if_dirty();
+        }
         self.release_mars_primary_session_if_clean();
 
         if !server_errors.is_empty() {

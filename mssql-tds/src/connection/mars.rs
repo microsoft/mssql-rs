@@ -9940,4 +9940,565 @@ mod tests {
         primary.close_connection().await.unwrap();
         peer.abort();
     }
+
+    /// Retained MARS child sessions (`MarsSessionLease` and `acquire_session_mut`)
+    /// must publish dirty `batch_env` immediately when a batch closes cleanly
+    /// without a subsequent `close_query()` — via final row DONE, RPC-tail
+    /// `complete_current_result()`, cursor RPCs, or `drain_prepared_batch` — so
+    /// concurrent/subsequent siblings encode `varchar` parameters with the new
+    /// database collation; must NOT publish prematurely mid-batch (multi-result
+    /// batches/RPCs or before `DONEPROC`); and must immediately abort dirty
+    /// `batch_env` when a batch closes via SQL error or `ATTENTION`.
+    #[tokio::test]
+    async fn retained_child_session_publishes_batch_env_on_row_and_rpc_tail_completion() {
+        use crate::connection::cursor_ops::CursorClient;
+        use crate::datatypes::sql_string::SqlString;
+        use crate::datatypes::sqltypes::SqlType;
+        use crate::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
+
+        const LATIN1_BYTES: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
+        const JAPANESE_BYTES: [u8; 5] = [0x11, 0x04, 0xD0, 0x00, 0x00];
+        // "日本語" in Shift-JIS (CP 932): 6 bytes; in CP 1252 it degrades to b"???".
+        const NIHONGO_CP932: &[u8] = &[0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+        let latin1 = SqlCollation::try_from(&LATIN1_BYTES[..]).unwrap();
+        let japanese = SqlCollation::try_from(&JAPANESE_BYTES[..]).unwrap();
+
+        let contains_subslice =
+            |haystack: &[u8], needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
+
+        fn push_int_colmetadata(tokens: &mut Vec<u8>) {
+            tokens.push(0x81);
+            tokens.extend_from_slice(&1u16.to_le_bytes());
+            tokens.extend_from_slice(&0u32.to_le_bytes());
+            tokens.extend_from_slice(&0u16.to_le_bytes());
+            tokens.push(0x38); // INT4TYPE
+            tokens.push(1);
+            tokens.extend_from_slice(&(b'v' as u16).to_le_bytes());
+        }
+
+        fn push_int_row(tokens: &mut Vec<u8>, value: i32) {
+            tokens.push(0xD1);
+            tokens.extend_from_slice(&value.to_le_bytes());
+        }
+
+        fn push_done(tokens: &mut Vec<u8>, kind: u8, status: u16, curcmd: u16, rows: u64) {
+            tokens.push(kind);
+            tokens.extend_from_slice(&status.to_le_bytes());
+            tokens.extend_from_slice(&curcmd.to_le_bytes());
+            tokens.extend_from_slice(&rows.to_le_bytes());
+        }
+
+        fn env_switch_tokens(new_db: &str, new_coll: [u8; 5], old_coll: [u8; 5]) -> Vec<u8> {
+            let mut t = tds_envchange_str(1, new_db, "master");
+            t.extend_from_slice(&tds_envchange_collation(new_coll, old_coll));
+            t
+        }
+
+        #[derive(Clone, Copy)]
+        enum RpcReplyKind {
+            SingleRowSetSwitch,
+            TwoRowSetSwitch,
+            CursorCloseSwitch,
+            PreparedBatchSwitch,
+            SiblingEcho,
+        }
+
+        let make_env_server = || {
+            let rpc_payloads: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+            let next_rpc_reply: Arc<Mutex<RpcReplyKind>> =
+                Arc::new(Mutex::new(RpcReplyKind::SiblingEcho));
+            let rpc_capture = Arc::clone(&rpc_payloads);
+            let reply_mode = Arc::clone(&next_rpc_reply);
+            let (mut client, mars, peer) =
+                start_mars_duplex_raw(move |_sid, pkt_type, sql, payload| {
+                    if pkt_type == 0x03 {
+                        rpc_capture.lock().unwrap().push(payload.to_vec());
+                        let mode = *reply_mode.lock().unwrap();
+                        return match mode {
+                            RpcReplyKind::SingleRowSetSwitch => {
+                                let mut t = env_switch_tokens("DB2", JAPANESE_BYTES, LATIN1_BYTES);
+                                push_int_colmetadata(&mut t);
+                                push_int_row(&mut t, 10);
+                                // DONEINPROC(DONE_MORE | DONE_COUNT) + RETURNSTATUS + final DONEPROC
+                                push_done(&mut t, 0xFF, 0x0011, 0x00C1, 1);
+                                t.push(0x79);
+                                t.extend_from_slice(&0i32.to_le_bytes());
+                                push_done(&mut t, 0xFE, 0x0000, 0x00E0, 0);
+                                DuplexReply::Tokens(t)
+                            }
+                            RpcReplyKind::TwoRowSetSwitch => {
+                                let mut t = env_switch_tokens("DB2", JAPANESE_BYTES, LATIN1_BYTES);
+                                push_int_colmetadata(&mut t);
+                                push_int_row(&mut t, 1);
+                                push_done(&mut t, 0xFF, 0x0011, 0x00C1, 1);
+                                push_int_colmetadata(&mut t);
+                                push_int_row(&mut t, 2);
+                                push_done(&mut t, 0xFF, 0x0011, 0x00C1, 1);
+                                t.push(0x79);
+                                t.extend_from_slice(&0i32.to_le_bytes());
+                                push_done(&mut t, 0xFE, 0x0000, 0x00E0, 0);
+                                DuplexReply::Tokens(t)
+                            }
+                            RpcReplyKind::CursorCloseSwitch => {
+                                let mut t = env_switch_tokens("DB2", JAPANESE_BYTES, LATIN1_BYTES);
+                                push_done(&mut t, 0xFE, 0x0000, 0x00E0, 0);
+                                DuplexReply::Tokens(t)
+                            }
+                            RpcReplyKind::PreparedBatchSwitch => {
+                                let mut t = env_switch_tokens("DB2", JAPANESE_BYTES, LATIN1_BYTES);
+                                push_done(&mut t, 0xFE, 0x0010, 0x00C4, 1);
+                                DuplexReply::Tokens(t)
+                            }
+                            RpcReplyKind::SiblingEcho => DuplexReply::Tokens(tds_int_row_tokens(1)),
+                        };
+                    }
+                    match sql {
+                        "USE DB2; SELECT 1" => {
+                            let mut t = env_switch_tokens("DB2", JAPANESE_BYTES, LATIN1_BYTES);
+                            push_int_colmetadata(&mut t);
+                            push_int_row(&mut t, 1);
+                            push_done(&mut t, 0xFD, 0x0010, 0x00C1, 1); // final DONE
+                            DuplexReply::Tokens(t)
+                        }
+                        "USE DB2; SELECT 1; SELECT 2" => {
+                            let mut t = env_switch_tokens("DB2", JAPANESE_BYTES, LATIN1_BYTES);
+                            push_int_colmetadata(&mut t);
+                            push_int_row(&mut t, 1);
+                            push_done(&mut t, 0xFD, 0x0011, 0x00C1, 1); // DONE_MORE | DONE_COUNT
+                            push_int_colmetadata(&mut t);
+                            push_int_row(&mut t, 2);
+                            push_done(&mut t, 0xFD, 0x0010, 0x00C1, 1); // final DONE
+                            DuplexReply::Tokens(t)
+                        }
+                        "USE DB_ERR; SELECT BAD_ROW" => {
+                            let mut t = env_switch_tokens("DB_ERR", JAPANESE_BYTES, LATIN1_BYTES);
+                            push_int_colmetadata(&mut t);
+                            push_int_row(&mut t, 1);
+                            t.extend_from_slice(&tds_error_done_tokens(50000, "row fail"));
+                            DuplexReply::Tokens(t)
+                        }
+                        "USE DB_ATTN; SELECT OPEN" => {
+                            let mut t = env_switch_tokens("DB_ATTN", JAPANESE_BYTES, LATIN1_BYTES);
+                            push_int_colmetadata(&mut t);
+                            push_int_row(&mut t, 1);
+                            // Omit final DONE so ATTENTION cancels mid-response.
+                            DuplexReply::Tokens(t)
+                        }
+                        "USE DB_CONT; RAISERROR" => {
+                            let mut t = env_switch_tokens("DB_CONT", JAPANESE_BYTES, LATIN1_BYTES);
+                            t.extend_from_slice(&tds_error_done_tokens(50000, "continue fail"));
+                            DuplexReply::Tokens(t)
+                        }
+                        other => panic!("unexpected SQL {other:?} (pkt_type={pkt_type:#x})"),
+                    }
+                });
+            mars.shared_env.lock().unwrap().database_collation = latin1;
+            mars.shared_env.lock().unwrap().login_database_collation = latin1;
+            mars.negotiated_template.lock().unwrap().database_collation = latin1;
+            client.negotiated_settings.database_collation = latin1;
+            (client, mars, peer, rpc_payloads, next_rpc_reply)
+        };
+
+        let varchar_param = |text: &str| {
+            RpcParameter::new(
+                Some("@p".to_string()),
+                StatusFlags::NONE,
+                SqlType::Varchar(Some(SqlString::from_utf8_string(text.to_string())), 64),
+            )
+        };
+
+        // 1. Final row DONE without close_query() on both MarsSessionLease and acquire_session_mut.
+        for carrier in ["lease", "acquire_session_mut"] {
+            let (mut client, mars, peer, rpc_payloads, next_rpc_reply) = make_env_server();
+            let handle = client.mars_handle().unwrap();
+
+            let mut lease_holder = if carrier == "lease" {
+                Some(handle.acquire_session(false, None, None).await.unwrap())
+            } else {
+                None
+            };
+            let mut req_holder = if carrier == "acquire_session_mut" {
+                Some(client.create_request().unwrap())
+            } else {
+                None
+            };
+
+            {
+                let session: &mut TdsClient = if let Some(lease) = lease_holder.as_deref_mut() {
+                    lease
+                } else {
+                    req_holder
+                        .as_mut()
+                        .unwrap()
+                        .acquire_session_mut(true, None, None)
+                        .await
+                        .unwrap()
+                };
+
+                assert_eq!(
+                    session
+                        .execute("USE DB2; SELECT 1".to_string(), ())
+                        .await
+                        .unwrap(),
+                    StatementResult::Rows
+                );
+                // While rows remain open, batch_env is still batch-local.
+                assert_eq!(
+                    mars.with_env(|e| (e.database.clone(), e.active_env_mutators)),
+                    ("master".to_string(), 1),
+                    "{carrier}: batch_env must not publish while rows are open"
+                );
+                assert!(session.next_row().await.unwrap().is_some());
+                assert!(session.next_row().await.unwrap().is_none());
+                // Deliberately NO close_query() and session stays retained!
+                assert!(!session.has_open_batch());
+                assert_eq!(
+                    mars.with_env(|e| (
+                        e.database.clone(),
+                        e.database_collation,
+                        e.active_env_mutators,
+                        e.env_state_uncertain,
+                    )),
+                    ("DB2".to_string(), japanese, 0, false),
+                    "{carrier}: exhausting final row DONE must publish batch_env immediately without close_query()"
+                );
+            }
+
+            // A sibling running while the session is STILL retained must encode
+            // varchar parameters using DB2's Shift-JIS collation, not stale Latin1.
+            *next_rpc_reply.lock().unwrap() = RpcReplyKind::SiblingEcho;
+            let mut sibling = client.create_request().unwrap();
+            sibling
+                .execute_sp_executesql("SELECT @p".to_string(), vec![varchar_param("日本語")], ())
+                .await
+                .unwrap();
+            sibling.close_query().await.unwrap();
+            let last_rpc = rpc_payloads.lock().unwrap().last().unwrap().clone();
+            assert!(
+                contains_subslice(&last_rpc, NIHONGO_CP932),
+                "{carrier}: sibling varchar RPC must use published CP 932 collation bytes"
+            );
+
+            drop(sibling);
+            drop(lease_holder);
+            drop(req_holder);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 2. RPC-tail completion via complete_current_result() without close_query()
+        // on both MarsSessionLease and acquire_session_mut.
+        for carrier in ["lease", "acquire_session_mut"] {
+            let (mut client, mars, peer, rpc_payloads, next_rpc_reply) = make_env_server();
+            let handle = client.mars_handle().unwrap();
+
+            let mut lease_holder = if carrier == "lease" {
+                Some(handle.acquire_session(false, None, None).await.unwrap())
+            } else {
+                None
+            };
+            let mut req_holder = if carrier == "acquire_session_mut" {
+                Some(client.create_request().unwrap())
+            } else {
+                None
+            };
+
+            {
+                let session: &mut TdsClient = if let Some(lease) = lease_holder.as_deref_mut() {
+                    lease
+                } else {
+                    req_holder
+                        .as_mut()
+                        .unwrap()
+                        .acquire_session_mut(true, None, None)
+                        .await
+                        .unwrap()
+                };
+
+                *next_rpc_reply.lock().unwrap() = RpcReplyKind::SingleRowSetSwitch;
+                assert_eq!(
+                    session
+                        .execute_sp_executesql("USE DB2; SELECT 1".to_string(), vec![], ())
+                        .await
+                        .unwrap(),
+                    StatementResult::Rows
+                );
+                assert!(session.next_row().await.unwrap().is_some());
+                assert!(session.next_row().await.unwrap().is_none());
+                // DONEINPROC had DONE_MORE: batch is still open before DONEPROC,
+                // so batch_env must NOT publish yet.
+                assert!(session.has_open_batch());
+                assert_eq!(
+                    mars.with_env(|e| (e.database.clone(), e.active_env_mutators)),
+                    ("master".to_string(), 1),
+                    "{carrier}: RPC DONEINPROC(MORE) must not publish before DONEPROC"
+                );
+
+                // Settling the RPC tail closes the batch -> publishes immediately,
+                // with NO subsequent close_query().
+                assert!(session.complete_current_result().await.unwrap());
+                assert!(!session.has_open_batch());
+                assert_eq!(
+                    mars.with_env(|e| (
+                        e.database.clone(),
+                        e.database_collation,
+                        e.active_env_mutators,
+                        e.env_state_uncertain,
+                    )),
+                    ("DB2".to_string(), japanese, 0, false),
+                    "{carrier}: complete_current_result() closing RPC batch must publish batch_env immediately"
+                );
+            }
+
+            *next_rpc_reply.lock().unwrap() = RpcReplyKind::SiblingEcho;
+            let mut sibling = client.create_request().unwrap();
+            sibling
+                .execute_sp_executesql("SELECT @p".to_string(), vec![varchar_param("日本語")], ())
+                .await
+                .unwrap();
+            sibling.close_query().await.unwrap();
+            let last_rpc = rpc_payloads.lock().unwrap().last().unwrap().clone();
+            assert!(
+                contains_subslice(&last_rpc, NIHONGO_CP932),
+                "{carrier}: sibling varchar RPC after RPC-tail completion must use CP 932"
+            );
+
+            drop(sibling);
+            drop(lease_holder);
+            drop(req_holder);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 3. Multi-result batch & multi-result RPC on a retained lease MUST NOT
+        // publish prematurely after exhausting result set 1.
+        {
+            let (mut client, mars, peer, _rpc_payloads, next_rpc_reply) = make_env_server();
+            let handle = client.mars_handle().unwrap();
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+
+            // 3a. Multi-result batch: USE DB2; SELECT 1; SELECT 2
+            assert_eq!(
+                lease
+                    .execute("USE DB2; SELECT 1; SELECT 2".to_string(), ())
+                    .await
+                    .unwrap(),
+                StatementResult::Rows
+            );
+            while lease.next_row().await.unwrap().is_some() {}
+            assert!(lease.has_open_batch());
+            assert_eq!(
+                mars.with_env(|e| (e.database.clone(), e.active_env_mutators)),
+                ("master".to_string(), 1),
+                "multi-result batch must not publish after set 1"
+            );
+            assert_eq!(lease.advance().await.unwrap(), StatementResult::Rows);
+            while lease.next_row().await.unwrap().is_some() {}
+            assert!(!lease.has_open_batch());
+            assert_eq!(
+                mars.with_env(|e| (e.database.clone(), e.active_env_mutators)),
+                ("DB2".to_string(), 0),
+                "multi-result batch must publish on set 2 final DONE"
+            );
+
+            // Reset shared env back to master/latin1 for 3b.
+            mars.shared_env.lock().unwrap().database = "master".to_string();
+            mars.shared_env.lock().unwrap().database_collation = latin1;
+            lease.negotiated_settings.database = "master".to_string();
+            lease.negotiated_settings.database_collation = latin1;
+
+            // 3b. Multi-result RPC: complete_current_result() after set 1 returns Ok(false)
+            // and MUST NOT publish yet; after set 2 it returns Ok(true) and publishes.
+            *next_rpc_reply.lock().unwrap() = RpcReplyKind::TwoRowSetSwitch;
+            assert_eq!(
+                lease
+                    .execute_sp_executesql("USE DB2; SELECT 1; SELECT 2".to_string(), vec![], ())
+                    .await
+                    .unwrap(),
+                StatementResult::Rows
+            );
+            while lease.next_row().await.unwrap().is_some() {}
+            assert!(!lease.complete_current_result().await.unwrap());
+            assert!(lease.has_open_batch());
+            assert_eq!(
+                mars.with_env(|e| (e.database.clone(), e.active_env_mutators)),
+                ("master".to_string(), 1),
+                "multi-result RPC must not publish when complete_current_result returns false"
+            );
+            assert_eq!(lease.advance().await.unwrap(), StatementResult::Rows);
+            while lease.next_row().await.unwrap().is_some() {}
+            assert!(lease.complete_current_result().await.unwrap());
+            assert!(!lease.has_open_batch());
+            assert_eq!(
+                mars.with_env(|e| (
+                    e.database.clone(),
+                    e.database_collation,
+                    e.active_env_mutators
+                )),
+                ("DB2".to_string(), japanese, 0),
+                "multi-result RPC must publish once set 2 DONEPROC closes batch"
+            );
+
+            lease.release();
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 4. Variant completions on a retained lease without close_query():
+        // cursor RPC, non-row-preserving prepared batch, row-read SQL error, and ATTENTION.
+        {
+            // 4a. Cursor RPC clean completion publishes immediately.
+            let (mut client, mars, peer, _rpc_payloads, next_rpc_reply) = make_env_server();
+            let handle = client.mars_handle().unwrap();
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            *next_rpc_reply.lock().unwrap() = RpcReplyKind::CursorCloseSwitch;
+            lease.cursor_close(1, None, None).await.unwrap();
+            assert_eq!(
+                mars.with_env(|e| (
+                    e.database.clone(),
+                    e.database_collation,
+                    e.active_env_mutators
+                )),
+                ("DB2".to_string(), japanese, 0),
+                "cursor RPC completing cleanly on retained lease must publish batch_env"
+            );
+            lease.release();
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        {
+            // 4b. drain_prepared_batch clean completion publishes immediately.
+            let (mut client, mars, peer, _rpc_payloads, next_rpc_reply) = make_env_server();
+            let handle = client.mars_handle().unwrap();
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            let stmt_id = lease.register_prepared_handle_for_test(42);
+            let mut stmt = PreparedStatement::materialized_for_test("USE DB2", stmt_id);
+            let mut orphan = None;
+            *next_rpc_reply.lock().unwrap() = RpcReplyKind::PreparedBatchSwitch;
+            let res = lease
+                .execute_prepared_batch(&mut stmt, vec![Ok((0, vec![]))], &mut orphan, ())
+                .await
+                .unwrap();
+            assert!(res.complete);
+            assert_eq!(
+                mars.with_env(|e| (
+                    e.database.clone(),
+                    e.database_collation,
+                    e.active_env_mutators
+                )),
+                ("DB2".to_string(), japanese, 0),
+                "drain_prepared_batch completing cleanly on retained lease must publish batch_env"
+            );
+            lease.release();
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        {
+            // 4c. Row-read SQL error immediately aborts batch_env (does not publish or leak mutator count).
+            let (mut client, mars, peer, _rpc_payloads, _next_rpc_reply) = make_env_server();
+            let handle = client.mars_handle().unwrap();
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            assert_eq!(
+                lease
+                    .execute("USE DB_ERR; SELECT BAD_ROW".to_string(), ())
+                    .await
+                    .unwrap(),
+                StatementResult::Rows
+            );
+            assert!(lease.next_row().await.unwrap().is_some());
+            let err = lease.next_row().await.unwrap_err();
+            assert!(matches!(err, Error::SqlServerError { .. }), "{err:?}");
+            assert!(!lease.has_open_batch());
+            assert_eq!(
+                mars.with_env(|e| (
+                    e.database.clone(),
+                    e.active_env_mutators,
+                    e.env_state_uncertain,
+                )),
+                ("master".to_string(), 0, true),
+                "row-read SQL error on retained lease must abort batch_env immediately"
+            );
+            lease.release();
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        {
+            // 4d. Mid-response ATTENTION immediately aborts batch_env (does not publish or leak mutator count).
+            let (mut client, mars, peer, _rpc_payloads, _next_rpc_reply) = make_env_server();
+            let handle = client.mars_handle().unwrap();
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            assert_eq!(
+                lease
+                    .execute("USE DB_ATTN; SELECT OPEN".to_string(), ())
+                    .await
+                    .unwrap(),
+                StatementResult::Rows
+            );
+            assert!(lease.next_row().await.unwrap().is_some());
+            assert_eq!(
+                mars.with_env(|e| (e.database.clone(), e.active_env_mutators)),
+                ("master".to_string(), 1)
+            );
+            assert!(
+                lease
+                    .send_attention_with_timeout(Duration::from_secs(2))
+                    .await
+                    .unwrap()
+            );
+            assert!(!lease.has_open_batch());
+            assert_eq!(
+                mars.with_env(|e| (
+                    e.database.clone(),
+                    e.active_env_mutators,
+                    e.env_state_uncertain,
+                )),
+                ("master".to_string(), 0, true),
+                "send_attention_with_timeout on retained lease must abort batch_env immediately"
+            );
+            lease.release();
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        {
+            // 4e. BatchErrorMode::Continue statement error whose final DONE is read by
+            // complete_failed_statement() immediately aborts batch_env.
+            let (mut client, mars, peer, _rpc_payloads, _next_rpc_reply) = make_env_server();
+            let handle = client.mars_handle().unwrap();
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            let err = lease
+                .execute(
+                    "USE DB_CONT; RAISERROR".to_string(),
+                    ExecuteOptions {
+                        on_error: crate::connection::tds_client::BatchErrorMode::Continue,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::SqlServerError { .. }), "{err:?}");
+            assert!(lease.has_open_batch());
+            assert_eq!(
+                mars.with_env(|e| (e.database.clone(), e.active_env_mutators)),
+                ("master".to_string(), 1)
+            );
+            assert!(!lease.complete_failed_statement().await.unwrap());
+            assert!(!lease.has_open_batch());
+            assert_eq!(
+                mars.with_env(|e| (
+                    e.database.clone(),
+                    e.active_env_mutators,
+                    e.env_state_uncertain,
+                )),
+                ("master".to_string(), 0, true),
+                "complete_failed_statement closing batch on retained lease must abort batch_env"
+            );
+            lease.release();
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+    }
 }

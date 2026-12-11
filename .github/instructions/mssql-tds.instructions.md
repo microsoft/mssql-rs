@@ -127,7 +127,15 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   switch, test a retained session running a `varchar` RPC after a sibling's collation-changing
   `USE` (with wire-byte assertions) plus open-response and active-stream preservation, and test
   that an invalidated admission probe does not double-probe while subsequent retained-session
-  commands still resync. Apply the same overlap guard symmetrically to BOTH lookup and insertion
+  commands still resync. Likewise, every batch-closing site on a client — not only primary session
+  release or explicit `close_query` — must settle dirty batch-local environment changes immediately
+  when `has_open_batch` flips to `false` (committing on clean completion via final row `DONE`,
+  RPC-tail `complete_current_result`, `NoRows`/`End` boundaries, cursor RPCs, bulk loads, or
+  prepared batches; aborting on SQL errors, drain failures, `Continue`-mode failed statement end,
+  or `ATTENTION` normalization) while never publishing prematurely while `has_open_batch` stays
+  `true`; test retained child sessions (`MarsSessionLease` and `acquire_session_mut`) exhausting
+  collation-switching queries and RPCs without `close_query()`, asserting sibling wire-byte
+  collation parity and multi-result non-premature publication. Apply the same overlap guard symmetrically to BOTH lookup and insertion
   of any database-keyed shared cache (such as Always Encrypted query metadata): a warmed cache
   entry must be bypassed whenever the requesting session overlapped another request whose unread
   response may already have switched the server's database.

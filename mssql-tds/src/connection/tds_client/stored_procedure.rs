@@ -361,8 +361,10 @@ impl TdsClient {
         // generic ProtocolError so callers can see the underlying SQL Server
         // diagnostic.
         if !server_errors.is_empty() {
+            self.abort_mars_batch_env_if_dirty();
             return Err(crate::error::Error::from_sql_errors(server_errors));
         }
+        self.commit_mars_batch_env_if_dirty();
         if self.return_values.len() == 1 {
             let returned_parameter = self.return_values.first().unwrap();
             if let ColumnValues::Int(handle) = &returned_parameter.value {
@@ -492,8 +494,10 @@ impl TdsClient {
         // silently discarding them.
         let server_errors = self.drain_stream_or_retire().await?;
         if !server_errors.is_empty() {
+            self.abort_mars_batch_env_if_dirty();
             return Err(crate::error::Error::from_sql_errors(server_errors));
         }
+        self.commit_mars_batch_env_if_dirty();
         Ok(())
     }
 

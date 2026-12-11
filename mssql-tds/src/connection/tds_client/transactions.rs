@@ -566,6 +566,7 @@ impl TdsClient {
         if metadata.is_none() {
             self.execution_context.set_has_open_batch(false);
             self.current_metadata = None;
+            self.commit_mars_batch_env_if_dirty();
             self.release_mars_primary_session_if_clean();
         } else {
             self.current_metadata = metadata;
@@ -579,13 +580,20 @@ impl TdsClient {
     pub(crate) async fn consume_transaction_response(&mut self) -> TdsResult<()> {
         let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
         loop {
-            let token = self.next_response_token(&ParserContext::None(())).await?;
+            let token = match self.next_response_token(&ParserContext::None(())).await {
+                Ok(token) => token,
+                Err(error) => {
+                    self.abort_mars_batch_env_if_dirty();
+                    return Err(error);
+                }
+            };
 
             match token {
                 Tokens::DoneInProc(done) | Tokens::DoneProc(done) | Tokens::Done(done) => {
                     info!("done while consume_transaction_response: {:?}", done);
 
                     if done.has_error() && collected_errors.is_empty() {
+                        self.abort_mars_batch_env_if_dirty();
                         return Err(crate::error::Error::ProtocolError(
                             "Server reported error in DONE token without preceding ERROR token"
                                 .to_string(),
@@ -599,6 +607,7 @@ impl TdsClient {
                     if !done.has_more() {
                         info!("No more rows for current command: {:?}", done.cur_cmd);
                         if !collected_errors.is_empty() {
+                            self.abort_mars_batch_env_if_dirty();
                             return Err(crate::error::Error::from_sql_errors(collected_errors));
                         }
                     }
@@ -616,14 +625,21 @@ impl TdsClient {
                 }
                 Tokens::EnvChange(env_change) => {
                     info!(?env_change);
-                    self.apply_env_change_token(&env_change)?;
+                    if let Err(error) = self.apply_env_change_token(&env_change) {
+                        self.abort_mars_batch_env_if_dirty();
+                        return Err(error);
+                    }
                     continue;
                 }
                 Tokens::SessionState(session_state) => {
-                    self.apply_session_state_token(&session_state)?;
+                    if let Err(error) = self.apply_session_state_token(&session_state) {
+                        self.abort_mars_batch_env_if_dirty();
+                        return Err(error);
+                    }
                     continue;
                 }
                 _ => {
+                    self.abort_mars_batch_env_if_dirty();
                     return Err(crate::error::Error::ProtocolError(format!(
                         "Unexpected token while reading transaction request response: {token:?}"
                     )));
@@ -631,6 +647,7 @@ impl TdsClient {
             }
         }
 
+        self.commit_mars_batch_env_if_dirty();
         Ok(())
     }
 }

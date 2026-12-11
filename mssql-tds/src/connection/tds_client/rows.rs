@@ -1509,6 +1509,7 @@ impl TdsClient {
                 // subsequent `close_query` / `advance` does not block trying to
                 // read a stream we have given up on.
                 self.execution_context.set_has_open_batch(false);
+                self.abort_mars_batch_env_if_dirty();
                 self.current_result_set_has_been_read_till_end = true;
                 self.current_metadata = None;
                 match drain_result {
@@ -1578,9 +1579,15 @@ impl TdsClient {
         // row set's count is not reported; its outcome is the `Err`.
         if !self.row_set_errors.is_empty() {
             self.last_result_row_count = None;
+            if !has_more {
+                self.abort_mars_batch_env_if_dirty();
+            }
             return Err(crate::error::Error::from_sql_errors(
                 self.take_row_set_errors(),
             ));
+        }
+        if !has_more {
+            self.commit_mars_batch_env_if_dirty();
         }
         self.release_mars_primary_session_if_clean();
         Ok(Some(false))

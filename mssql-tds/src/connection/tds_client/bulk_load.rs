@@ -353,13 +353,20 @@ impl TdsClient {
         let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
 
         loop {
-            let token = self.next_response_token(&parser_context).await?;
+            let token = match self.next_response_token(&parser_context).await {
+                Ok(token) => token,
+                Err(error) => {
+                    self.abort_mars_batch_env_if_dirty();
+                    return Err(error);
+                }
+            };
 
             match token {
                 Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
                     info!("Done token: {:?}", done);
 
                     if done.has_error() && collected_errors.is_empty() {
+                        self.abort_mars_batch_env_if_dirty();
                         return Err(crate::error::Error::ProtocolError(
                             "Server reported error in DONE token without preceding ERROR token"
                                 .to_string(),
@@ -389,15 +396,22 @@ impl TdsClient {
                 }
                 Tokens::EnvChange(env_change) => {
                     info!(?env_change);
-                    self.apply_env_change_token(&env_change)?;
+                    if let Err(error) = self.apply_env_change_token(&env_change) {
+                        self.abort_mars_batch_env_if_dirty();
+                        return Err(error);
+                    }
                     continue;
                 }
                 Tokens::SessionState(session_state) => {
-                    self.apply_session_state_token(&session_state)?;
+                    if let Err(error) = self.apply_session_state_token(&session_state) {
+                        self.abort_mars_batch_env_if_dirty();
+                        return Err(error);
+                    }
                     continue;
                 }
                 _ => {
                     info!("Unexpected token during bulk load: {:?}", token);
+                    self.abort_mars_batch_env_if_dirty();
                     return Err(UsageError(format!(
                         "Unexpected token while executing bulk load: {token:?}"
                     )));
@@ -406,9 +420,11 @@ impl TdsClient {
         }
 
         if !collected_errors.is_empty() {
+            self.abort_mars_batch_env_if_dirty();
             return Err(crate::error::Error::from_sql_errors(collected_errors));
         }
 
+        self.commit_mars_batch_env_if_dirty();
         Ok(rows_affected)
     }
 

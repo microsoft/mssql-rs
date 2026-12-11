@@ -593,6 +593,7 @@ impl TdsClient {
     pub(super) async fn abort_streamed_write(&mut self) {
         self.streamed_write_state = StreamedWriteState::Idle;
         self.execution_context.set_has_open_batch(false);
+        self.abort_mars_batch_env_if_dirty();
         // A streamed `sp_prepexec` armed a capture for the `@handle` RETURNVALUE
         // that will now never arrive; leaving it armed would divert an unrelated
         // RPC's first return value into the handle map.
@@ -655,6 +656,7 @@ impl TdsClient {
             // does, keeping the pool's one-shot reset honest.
             context.message.abandon(self.transport.as_writer());
             self.execution_context.set_has_open_batch(false);
+            self.abort_mars_batch_env_if_dirty();
             self.release_mars_primary_session_if_clean();
             return;
         }
@@ -662,6 +664,7 @@ impl TdsClient {
         match self.withdraw_sent_message(context.message).await {
             Withdrawal::Done | Withdrawal::ConnectionAlreadyDead => {
                 self.execution_context.set_has_open_batch(false);
+                self.abort_mars_batch_env_if_dirty();
                 self.release_mars_primary_session_if_clean();
             }
             Withdrawal::Failed(error) => {
@@ -699,6 +702,7 @@ impl TdsClient {
             // Not a plain drop: re-arm the RESETCONNECTION bit this message took.
             message.abandon(self.transport.as_writer());
             self.execution_context.set_has_open_batch(false);
+            self.abort_mars_batch_env_if_dirty();
             return;
         }
 
@@ -731,6 +735,7 @@ impl TdsClient {
         match self.withdraw_sent_message(message).await {
             Withdrawal::Done | Withdrawal::ConnectionAlreadyDead => {
                 self.execution_context.set_has_open_batch(false);
+                self.abort_mars_batch_env_if_dirty();
             }
             Withdrawal::Failed(error) => {
                 warn!(%error, "Failed to withdraw a partially sent request");
@@ -927,6 +932,7 @@ impl TdsClient {
 
     pub(super) fn mark_failed_request_dead(&mut self) {
         self.execution_context.set_has_open_batch(false);
+        self.abort_mars_batch_env_if_dirty();
         self.abort_pending_prepare_capture();
         self.transport.mark_known_dead();
     }

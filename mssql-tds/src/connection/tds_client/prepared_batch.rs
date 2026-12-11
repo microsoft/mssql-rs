@@ -341,6 +341,11 @@ impl TdsClient {
         self.execution_context.set_has_open_batch(false);
         self.current_result_set_has_been_read_till_end = true;
         self.current_metadata = None;
+        if complete && results.iter().all(|r| r.errors.is_empty()) {
+            self.commit_mars_batch_env_if_dirty();
+        } else {
+            self.abort_mars_batch_env_if_dirty();
+        }
 
         let result = PreparedBatchResult {
             rows: results,

@@ -109,6 +109,7 @@ impl TdsClient {
         error: crate::error::Error,
     ) -> crate::error::Error {
         self.execution_context.set_has_open_batch(false);
+        self.abort_mars_batch_env_if_dirty();
         self.current_metadata = None;
         self.current_result_set_has_been_read_till_end = true;
         let dropped = self.row_set_errors.len();

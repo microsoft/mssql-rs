@@ -502,6 +502,7 @@ impl TdsClient {
         if result.is_err() {
             self.prepared_batch = None;
             self.execution_context.set_has_open_batch(false);
+            self.abort_mars_batch_env_if_dirty();
             self.current_result_set_has_been_read_till_end = true;
             self.current_metadata = None;
         }

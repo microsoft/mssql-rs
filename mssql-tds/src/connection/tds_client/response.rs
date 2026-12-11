@@ -201,6 +201,7 @@ impl TdsClient {
             Ok(errors) => Ok(errors),
             Err(error) => {
                 self.execution_context.set_has_open_batch(false);
+                self.abort_mars_batch_env_if_dirty();
                 self.retire_after_failed_drain(&error);
                 Err(error)
             }
@@ -406,6 +407,7 @@ impl TdsClient {
         self.reset_statement_walk_state();
         self.current_command_ce_setting = ExecutionColumnEncryptionSetting::UseConnectionSetting;
         self.execution_context.set_has_open_batch(false);
+        self.abort_mars_batch_env_if_dirty();
     }
 
     /// Applies connection-level control tokens consumed by an ATTENTION drain.
@@ -813,6 +815,7 @@ impl TdsClient {
                     // the `maybe_has_unread_rows` guard and read a stream we have
                     // given up on (mirrors `handle_row_read_token`).
                     self.execution_context.set_has_open_batch(false);
+                    self.abort_mars_batch_env_if_dirty();
                     self.current_result_set_has_been_read_till_end = true;
                     self.current_metadata = None;
                     match drain_result {
@@ -1211,7 +1214,11 @@ impl TdsClient {
                     self.remaining_request_timeout = None;
                     self.cancel_handle = None;
                     self.execution_context.set_has_open_batch(false);
-                    return processing_error.map_or(Ok(()), Err);
+                    if let Some(error) = processing_error {
+                        self.abort_mars_batch_env_if_dirty();
+                        return Err(error);
+                    }
+                    return Ok(());
                 }
                 other => {
                     self.parked_token = Some(Box::new(other));
@@ -1241,11 +1248,13 @@ impl TdsClient {
             }
             self.execution_context.set_has_open_batch(false);
         }
+        self.abort_mars_batch_env_if_dirty();
         error
     }
 
     pub(super) fn fail_rpc_terminator_look_ahead(&mut self, error: &crate::error::Error) {
         self.execution_context.set_has_open_batch(false);
+        self.abort_mars_batch_env_if_dirty();
         self.remaining_request_timeout = None;
         self.cancel_handle = None;
         let attention_error = matches!(
@@ -1395,6 +1404,9 @@ impl TdsClient {
         } else if self.failed_row_set_ended_in_procedure() {
             true
         } else {
+            if !self.has_open_batch() {
+                self.abort_mars_batch_env_if_dirty();
+            }
             self.release_mars_primary_session_if_clean();
             return Ok(self.has_open_batch());
         };
@@ -1404,6 +1416,9 @@ impl TdsClient {
         {
             Err(error) => Err(self.end_walk_on_read_error(error)),
             Ok(open) => {
+                if !open {
+                    self.abort_mars_batch_env_if_dirty();
+                }
                 self.release_mars_primary_session_if_clean();
                 Ok(open)
             }
@@ -1576,9 +1591,17 @@ impl TdsClient {
         if let Err(error) = self.settle_rpc_terminator(&parser_context).await {
             self.current_metadata = None;
             self.abort_pending_prepare_capture();
+            if !self.execution_context.has_open_batch() {
+                self.abort_mars_batch_env_if_dirty();
+            }
             return Err(error);
         }
-        Ok(!self.execution_context.has_open_batch())
+        let batch_closed = !self.execution_context.has_open_batch();
+        if batch_closed {
+            self.commit_mars_batch_env_if_dirty();
+            self.release_mars_primary_session_if_clean();
+        }
+        Ok(batch_closed)
     }
 
     /// This functions returns to the next row in the result set.
@@ -1852,6 +1875,7 @@ impl TdsClient {
             }
             None => {
                 self.execution_context.set_has_open_batch(false);
+                self.abort_mars_batch_env_if_dirty();
                 self.current_metadata = None;
                 self.current_result_set_has_been_read_till_end = true;
                 return Err(crate::error::Error::ColumnEncryptionError(
