@@ -619,3 +619,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   idle-connection reconnect (`TdsClient::reconnect`) now wraps each attempt's
   full connect (DNS through login) in the attempt's remaining budget instead
   of only capping the post-resolution TCP connect step.
+
+- `mssql-tds`: a TDS 7.x TLS handshake packet whose header gives a Length
+  shorter than the 8-byte header now fails the connection with a protocol
+  error naming the length, as packets after the handshake already do. Before,
+  debug builds panicked and release builds read the rest of the stream as one
+  packet. A header-only handshake packet (Length 8) is now skipped instead of
+  ending the handshake as if the server had closed the connection (#983).
+
+- `mssql-tds`: a TDS 7.x TLS handshake now completes when the network splits a
+  server packet's 8-byte header across reads. Before, the client panicked:
+  debug builds on an integer underflow, release builds on a failed assertion
+  after the partial header was overwritten.
