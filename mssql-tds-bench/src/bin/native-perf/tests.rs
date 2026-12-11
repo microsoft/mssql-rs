@@ -3,8 +3,8 @@
 
 use super::{
     Gate, MockEvidence, Run, Sample, allocations, applied_rules, check_historical, command,
-    confirmation_ids, decide, median, mock_evidence, native_source_changes, pair_result, records,
-    shares, valid_model, valid_server_cpu,
+    confirmation_ids, decide, median, mock_conformance, mock_evidence, native_source_changes,
+    pair_result, records, shares, valid_model, valid_server_cpu,
 };
 use crate::allowances::Allowances;
 use crate::limits::{Dec, Kind, Pair, Rule, judge};
@@ -775,5 +775,21 @@ fn mock_evidence_counts_each_phase_by_its_own_connections() {
             two_sid: 2,
             four_sid: 1,
         }
+    );
+}
+
+#[test]
+fn mock_smoke_fails_on_a_protocol_violation_the_mock_tolerated() {
+    let tolerated = [
+        "SMP FIN SEQNUM 0 on SID 1 is not the last DATA SEQNUM 2 (MC-SMP 2.2.1, 3.1.5.1.3)"
+            .to_owned(),
+    ];
+    mock_conformance([(1, &[][..]), (2, &[][..])]).unwrap();
+    let error = mock_conformance([(1, &[][..]), (2, &tolerated[..]), (3, &[][..])])
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        r#"mock recorded client protocol violations: [(2, ["SMP FIN SEQNUM 0 on SID 1 is not the last DATA SEQNUM 2 (MC-SMP 2.2.1, 3.1.5.1.3)"])]"#
     );
 }

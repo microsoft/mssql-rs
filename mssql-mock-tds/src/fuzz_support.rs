@@ -72,6 +72,13 @@ pub fn start_mars_fixture(shape: u8) -> (TdsClient, JoinHandle<SmpConnectionDeta
         )
         .await
         .expect("legal SMP exchange");
+        // The mock answers the deviations a server may tolerate and only records
+        // them, so the fixture's conformance oracle rejects them itself.
+        assert!(
+            details.protocol_violations.is_empty(),
+            "the client broke [MS-TDS] or [MC-SMP]: {:?}",
+            details.protocol_violations
+        );
         details
     });
     (client, peer)

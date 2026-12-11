@@ -108,12 +108,19 @@ def measure(binding, mode, directory, smoke, rust):
 
 
 def measure_leg(server, contacts, binding, mode, directory, smoke, rust):
-    """measure(), recording (MARS negotiated, distinct SIDs) for each mock connection this leg opened."""
+    """measure(), recording (MARS negotiated, distinct SIDs) for each mock connection this leg opened.
+
+    The mock answers some client protocol violations as a server may and only records them,
+    so each of the leg's connections must also have none.
+    """
     prior = {c.addr for c in server.get_connections()} if server is not None else set()
     result = measure(binding, mode, directory, smoke, rust)
     if server is not None:
-        contacts[mode] += sorted((c.mars_negotiated, len(set(c.opened_sids)))
-                                 for c in server.get_connections() if c.addr not in prior)
+        opened = [c for c in server.get_connections() if c.addr not in prior]
+        broken = {c.addr: list(c.protocol_violations) for c in opened if c.protocol_violations}
+        if broken:
+            raise ValueError(f"{binding}/{mode}: mock recorded client protocol violations: {broken}")
+        contacts[mode] += sorted((c.mars_negotiated, len(set(c.opened_sids))) for c in opened)
     return result
 
 

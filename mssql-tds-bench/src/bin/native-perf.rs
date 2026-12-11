@@ -1018,6 +1018,21 @@ fn mock_evidence<'a>(
     })
 }
 
+/// Takes `(connection id, client protocol violations)` for every mock connection. The mock
+/// answers the deviations a server may tolerate and only records them, so a run whose SIDs
+/// look right can still have broken the protocol.
+#[cfg(any(test, feature = "mock-smoke"))]
+fn mock_conformance<'a>(connections: impl IntoIterator<Item = (u64, &'a [String])>) -> Result<()> {
+    let broken: Vec<_> = connections
+        .into_iter()
+        .filter(|(_, violations)| !violations.is_empty())
+        .collect();
+    if broken.is_empty() {
+        return Ok(());
+    }
+    Err(format!("mock recorded client protocol violations: {broken:?}").into())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {

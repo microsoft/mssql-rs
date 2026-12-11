@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::{MockEvidence, Result, mock_evidence, read_json, run_modes};
+use super::{MockEvidence, Result, mock_conformance, mock_evidence, read_json, run_modes};
 use mssql_mock_tds::{
     ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SmpMockConfig, SqlDataType,
 };
@@ -57,7 +57,7 @@ pub(super) fn run(results: &Path) -> Result<()> {
     runtime.block_on(server_task)??;
     evidence?;
     let store = runtime.block_on(store.lock());
-    let (mut ordinary_legs, mut overlap) = (Vec::new(), Vec::new());
+    let (mut ordinary_legs, mut overlap, mut violations) = (Vec::new(), Vec::new(), Vec::new());
     for id in store.all().keys() {
         let smp = store.smp_details(*id).ok_or("missing mock telemetry")?;
         let phase = if ordinary.contains(id) {
@@ -66,7 +66,9 @@ pub(super) fn run(results: &Path) -> Result<()> {
             &mut overlap
         };
         phase.push((smp.mars_negotiated, smp.opened_sids.as_slice()));
+        violations.push((*id, smp.protocol_violations.as_slice()));
     }
+    mock_conformance(violations)?;
     let MockEvidence {
         off,
         two_sid,

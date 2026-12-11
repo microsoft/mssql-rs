@@ -54,15 +54,16 @@ class MockSmokeEvidenceTests(unittest.TestCase):
     """Each mock check must be met by the connections of the leg it describes."""
 
     def run_smoke(self, opened):
-        """Run one binding's mock smoke; opened maps each leg to its connections' (negotiated, SIDs)."""
+        """Run one binding's mock smoke; opened maps each leg to its connections' (negotiated, SIDs[, violations])."""
         server = SimpleNamespace(connections=[])
         server.get_connections = lambda: list(server.connections)
 
         def measure(binding, mode, directory, smoke, rust):
-            for negotiated, sids in opened[mode]:
+            for negotiated, sids, *violations in opened[mode]:
                 server.connections.append(SimpleNamespace(
                     addr=f"127.0.0.1:{50000 + len(server.connections)}",
-                    mars_negotiated=negotiated, opened_sids=sids))
+                    mars_negotiated=negotiated, opened_sids=sids,
+                    protocol_violations=violations[0] if violations else []))
             return {"fetchone": None}
 
         env = {"DB_HOST": "127.0.0.1", "DB_PORT": "1433", "DB_INTEGRATED_SECURITY": "false"}
@@ -92,6 +93,21 @@ class MockSmokeEvidenceTests(unittest.TestCase):
         self.assertEqual(summary["bindings"]["python"]["mock_negotiated_and_distinct_sids"],
                          {"off": [[False, 0]], "on": [[True, 1]], "overlap": [[True, 2]]})
 
+    def test_each_leg_fails_on_a_protocol_violation_the_mock_tolerated(self):
+        # The mock records a FIN with the wrong SEQNUM and keeps the connection, so
+        # the leg's mode and SIDs still look right.
+        fin = "SMP FIN SEQNUM 0 on SID 1 is not the last DATA SEQNUM 2 (MC-SMP 2.2.1, 3.1.5.1.3)"
+        clean = {"off": [(False, [])], "on": [(True, [0])], "overlap": [(True, [0, 1])]}
+        for leg, port in (("off", 50000), ("on", 50001), ("overlap", 50002)):
+            opened = dict(clean)
+            negotiated, sids = clean[leg][0]
+            opened[leg] = [(negotiated, sids, [fin])]
+            expected = f"python/{leg}: mock recorded client protocol violations: {{'127.0.0.1:{port}': ['{fin}']}}"
+            with self.subTest(leg=leg):
+                with self.assertRaises(ValueError) as raised:
+                    self.run_smoke(opened)
+                self.assertEqual(str(raised.exception), expected)
+
     def test_legs_run_one_at_a_time(self):
         # The workloads' catalog row sources deadlock beside another session's DDL.
         server = SimpleNamespace(connections=[])
@@ -107,7 +123,7 @@ class MockSmokeEvidenceTests(unittest.TestCase):
                 negotiated, sids = opened[mode]
                 server.connections.append(SimpleNamespace(
                     addr=f"127.0.0.1:{50000 + len(server.connections)}",
-                    mars_negotiated=negotiated, opened_sids=sids))
+                    mars_negotiated=negotiated, opened_sids=sids, protocol_violations=[]))
                 legs.append((binding, mode))
                 return dict.fromkeys(runner.WORKLOADS[binding][mode == "overlap"])
             finally:
