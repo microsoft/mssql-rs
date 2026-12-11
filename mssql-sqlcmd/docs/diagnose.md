@@ -434,9 +434,10 @@ driver forms its own SPN and reports neither it nor the package it negotiated,
 and a limitation says so (it says sqlcmd's own connection forms its own SPN);
 with a `ServerSPN`, the limitation says only that sqlcmd's own connection does
 not report the package it negotiated.
-These Kerberos entries (`spn`, `spnSource`, `kerberosTicketCache`, and the
-limitations about the SPN, the ticket cache and Kerberos encryption types)
-appear only for endpoints where Kerberos can apply. Where the login's
+These Kerberos entries (`spn`, `spnSource`, the client's Kerberos credentials
+with their records and findings, and the limitations about the SPN, the
+credentials and Kerberos encryption types) appear only for endpoints where
+Kerberos can apply, and the credentials are not read for others. Where the login's
 endpoint is this computer over shared memory (no protocol prefix and a local
 name, or the driver reporting shared memory), or, on Windows only, the
 loopback over TCP (`localhost`, `.`, `(local)` or a loopback address; after a
@@ -445,7 +446,7 @@ routing redirect, the host the last redirect named), the login ends on NTLM
 SPN, for a connection to this computer), so none of them is shown. When
 diagnose's own login to such an endpoint reports its security context, that
 decides: one that recorded its SPN, negotiated Kerberos, and did not end on NTLM or
-retry without the SPN, keeps the SPN, the ticket cache and the limitations;
+retry without the SPN, keeps the SPN, the credentials and the limitations;
 without such a login (only sqlcmd's own connection ran) the endpoint decides,
 as observed (shared memory and loopback TCP both ended on NTLM). The clock
 limitation is not shown for such an endpoint, as a clock difference matters only to
@@ -460,13 +461,82 @@ package asked for (`Negotiate` on Windows, `Kerberos` elsewhere), also when its
 security context could not be made, and, once the
 security context reports them, `negotiatedPackage` (Negotiate's choice of
 `Kerberos` or `NTLM`), `negotiationComplete`, and `retriedWithoutSpn` when it
-retried a connection to this computer without an SPN; off Windows, whether a
-ticket cache exists. Negotiate choosing NTLM is a confirmed finding once the
-negotiation completed, with a limitation that Windows does not say why unless
-that retry explains it; until it completed, `negotiatedPackage` is only the
-package being tried (`negotiated NTLM (incomplete)` in text), and no finding
-says Negotiate chose it. A
-security package's failure keeps its codes in the error chain, outer first:
+retried a connection to this computer without an SPN. Negotiate choosing NTLM
+is a confirmed finding once the negotiation completed, with a limitation that
+Windows does not say why unless that retry explains it; until it completed,
+`negotiatedPackage` is only the package being tried (in text,
+`negotiated NTLM (incomplete)`), and no finding says Negotiate chose it.
+After the attempt, diagnose reads the client's own Kerberos credentials, where
+its Kerberos library or Windows keeps them, without asking a KDC for anything
+or reading a key: `kerberosCredentialsSource` says where (`KRB5CCNAME`,
+`defaultCache`, or Windows' `logonSession`). On Linux, MIT krb5's own
+library (`libkrb5.so.3`, loaded at run time) gives the cache's
+`kerberosCacheType` (`FILE`, `DIR`, `KCM`, `KEYRING`...), its file
+(`kerberosCache`, a label; of a default cache that does not open, as its
+configured name shows them) and its tickets. That cache is the default one, the
+primary cache of a `DIR`, `KCM` or `KEYRING` collection; when the collection
+holds other caches, which the Kerberos library can choose for the server
+instead, or its other caches could not all be listed (their code follows the
+attempt's errors in the error chain), a limitation says so. Only the tickets of
+the cache's own principal count, and whether one has ended is by the library's
+clock: this computer's, moved by the KDC's offset from it that a `FILE` cache
+can hold in its own header (another cache's in the collection does not move
+it). On macOS, whose library is another
+implementation, the cache is not read, and a limitation says so: GSSAPI, the
+interface the two share, finds the default credentials only by acquiring them,
+which can get tickets with a keytab. On Windows,
+the LSA gives the logon session's `logonType`, `logonPackage` and
+`logonAccount` (a label) and lists its tickets as `klist` does, without a
+privilege. They are read, on a thread of their own, as the identity of the
+thread the diagnosis runs on, as the login's own were: the client it
+impersonates, else the process; a thread that cannot take that identity on
+leaves them `unreadable` (`"source": "kerberos"`, with the system error),
+never read as the process. `ticketGrantingTicket` is
+`valid`, `expired`, `notYetValid` (a
+postdated ticket not validated yet, flagged invalid), `absent`, `unreadable`
+(its read's own code follows the attempt's errors in the error chain: the
+Kerberos library's own words, a system error it passed on labeled as the
+operating system's, or, from the LSA, what Windows did not return, with its
+`NTSTATUS` as the code), `unavailable` (no Kerberos library) or `notChecked`
+(no time left, or macOS),
+with `kerberosPrincipal` (a label), `tgtEndTime` and the ticket's encryption
+types; `serviceTicket` is `found` or `notFound` for the SPN, in its realm when
+it names one, with its encryption types and key version
+(`serviceTicketKeyVersion`, off Windows). The text report says these states
+and the logon type in plain words (`not yet valid`, `new credentials`); the
+JSON report keeps the values. The ticket-granting ticket shown is
+the client's own realm's when one is cached, else another realm's; a usable
+ticket is shown before one that has ended or is flagged invalid. Names compare
+as the platform's Kerberos library compares them when it finds the tickets a
+login presents: on Windows ignoring case; on Linux exactly, a host-based SPN's
+host in lower case, as the library puts it in the principal.
+They are read for the SPN shown: sqlcmd's own driver check shows one read, the
+diagnostic client's evidence login's when that login requested the SPN the
+check shows (after a routing redirect, say, another than the check's own read
+was for), else the check's own, each with its own records and limitations.
+`kerberosTicketCache`
+keeps its meaning: `found`, `notFound`, `unverified` when the cache could not
+be read, `notChecked`, and `notApplicable` on Windows. When the client's own
+security package failed at the login without a code that explains it, and the
+cache held no valid ticket-granting ticket and no valid service ticket for the
+SPN, the login had no Kerberos credentials to present: a confirmed finding. It
+is not drawn when the login may have used other credentials: a valid ticket for
+a host-based SPN's service on another host name (`service/host`, without a
+port or another component), which the Kerberos library can
+canonicalize the SPN's host name to, a valid service ticket when the SPN the
+login requested is not known, a valid ticket-granting ticket for another
+realm, which a login to a server in that realm can use (a limitation says
+each), or another cache in the collection, or one not listed. A code
+says more, and a server that
+answered the login was presented credentials, so neither gets it. sqlcmd's own
+driver runs in the same process with the same credentials: its failed login
+gets the finding when the server answered none of it and the diagnostic
+client's evidence login failed at its own login.
+Windows gets tickets when it needs them, so a logon session without one is
+evidence only. A service ticket with DES, triple DES or RC4 is an informational
+finding. The encryption types are those of the tickets found, not every type
+the account allows, and a limitation says so.
+A security package's failure keeps its codes in the error chain, outer first:
 SSPI's `SECURITY_STATUS` (`"source": "sspi"`), or GSSAPI's major status
 (`gssapi`) and the Kerberos library's code beneath it (`kerberos`), each with
 its symbolic name as `code` and its value as `nativeError` (in hex in text).
@@ -585,13 +655,17 @@ English:
 addresses. Review the output before sharing it." Server, instance and host
 names (the `-F` certificate name included), IP addresses, named pipe paths and
 Kerberos SPNs identify the endpoint and are shown as they are. Database and
-user names are replaced with labels (`database-1`, `user-1`) that are stable
-within one run only, in the text and JSON report alike, and in error text
-where they appear as whole words. `--local-detail` shows them as they are
-(JSON `localDetail: true`); the text report's line about how they are shown
-is printed only when the run has a database or user name. Text sqlcmd cannot classify, such as error
-messages, is flagged for review before sharing (the text report's note, on its
-own line after the list, and
+user names, Kerberos principals and logon accounts, and file paths (a Kerberos
+credentials cache's) are replaced with labels (`database-1`, `user-1`,
+`path-1`) that are stable within one run only, in the text and JSON report
+alike, and in error text where they appear as whole words (not one made only
+of punctuation that could be the text's own, such as the database `.` or the
+cache `FILE:.`; a file such as `/---` is replaced). `--local-detail`
+shows them as they are (JSON `localDetail: true`); the text report's line
+about how they are shown is printed only when the run has a database or user
+name (a Kerberos principal or logon account is one). Text sqlcmd cannot
+classify, such as error messages, is flagged for review before sharing (the
+text report's note, on its own line after the list, and
 `reviewBeforeSharing` in JSON: the JSON keeps every error, a superseded one or
 a driver record sqlcmd does not print too, and shows its text, so it has the
 errors note whenever it holds any error (it covers the findings too), and
@@ -599,9 +673,10 @@ otherwise the findings note when a finding quotes a message; the text report
 prints the errors note only when it prints an error, and otherwise the
 findings note when a finding quotes a message),
 with or without local detail.
-Certificate subject and SAN names and file paths (`AttachDBFileName`,
-`ServerCertificate`) are labelled the same way (`certificate-1`, `file-1`).
-The password is never part of the report.
+Certificate subject and SAN names and connection-option file paths
+(`AttachDBFileName`, `ServerCertificate`) are labelled the same way
+(`certificate-1`, `file-1`). The password is never part of the report, and
+neither is a Kerberos key or ticket.
 
 For transport evidence, `mssql-tds` makes one diagnostic connection attempt,
 through its diagnostic entry point (`TdsConnectionProvider::diagnose_client`):
