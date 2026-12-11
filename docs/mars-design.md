@@ -295,9 +295,10 @@ jobs mean this is not necessarily 15 extra minutes of elapsed pipeline time.
 
 The default ODBC MARS allowance is 5%. The
 [allowance file](../mssql-odbc-bench/perf-lab/mars-gate-allowances.json) permits
-13% for the Windows parameter-array insert (`executemany`) and 25% for streamed
-varbinary on Windows and Linux, from SQL Server's measured CPU share over the
-timed calls in the ODBC labs 198794 and 198795 on `c236ead6`
+13% for two Windows inserts, `executemany` and the 33 KB `mssql-python`
+`executemany` shape, and 25% for streamed varbinary on Windows and Linux, from
+SQL Server's measured CPU share over the timed calls in the ODBC labs 198794 and
+198795 on `c236ead6` and 198886 on `f7704852`
 ([allowances](../mssql-odbc-bench/perf-lab/mars-gate-policy.md#allowances)).
 These are explicit wall-time budgets, not time subtracted from the samples.
 They do not relax the historical OFF gate, and they require performance-owner

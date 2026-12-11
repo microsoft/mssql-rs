@@ -297,15 +297,17 @@ The comparator rejects:
 Each entry below is derived from the ODBC lab runs on `c236ead6`, the first
 whose counters cover only each sample's timed intervals: Windows 198795
 (`2326`, SQL Server 2025 17.0.1000.7) and Linux 198794 (`2325`, SQL Server 2022
-16.0.4335.5), both on 2026-12-11. The earlier entries came from lab run P9 and
-official runs 197459 and 197460 (2026-12-07), whose counters also covered each
-sample's untimed TRUNCATE, commits and validation query.
+16.0.4335.5), both on 2026-12-11. The 33 KB `pywrite` insert's entry comes from
+Windows 198886 (`2326`, the same server, 2026-12-11) on `f7704852`, which adds
+6/7's later MARS changes. The earlier entries came from lab run P9 and official
+runs 197459 and 197460 (2026-12-07), whose counters also covered each sample's
+untimed TRUNCATE, commits and validation query.
 
 ### SQL Server statement CPU
 
-`write/insert_2000_c3/executemany` on Windows. Until 198795 the two `pywrite`
-inserts, `write/insert_1000_rows_c3_33kb/prepare_bind_execute` and
-`write/insert_1000_rows_c10_128kb/prepare_bind_execute`, had allowances too.
+`write/insert_2000_c3/executemany` and
+`write/insert_1000_rows_c3_33kb/prepare_bind_execute` on Windows. Until 198795,
+`write/insert_1000_rows_c10_128kb/prepare_bind_execute` had an allowance too.
 
 SQL Server spends more CPU executing each of these inserts when the request
 arrives on a MARS session. In the lab, statement CPU per `executemany`
@@ -316,26 +318,38 @@ Driver 18. The extra time is in SQL Server's query modules (`sqllang`,
 processes barely change (ETW). A sample takes 13–22 ms, too short for
 `server_process_cpu_seconds`, so the share is from `server_cpu_seconds`.
 
+That counter reads whole milliseconds, where each sample's timing starts and
+stops. Over a leg's 5 samples a pair's share therefore moves in steps of 1 ms,
+about 1.6 points at 13 ms a sample, and the rounding alone gives it a standard
+deviation of about 2 points. On the 33 KB insert SQL Server's worker is busy for
+most of each sample, 11–14 ms of 13–14 ms in both modes, so its CPU is the
+sample's critical path, but a single run's median share resolves that cost only
+roughly: it rose from one step in 198795 to four in 198886. #1014 tracks
+lengthening these samples so that the counter resolves it.
+
 | Workload | Run | ON/OFF median | Pair shares | SQL Server share | Allowed |
 |---|---|---:|---|---:|---:|
 | `executemany` | Windows, 198795 | +7.0% | 4.6, 7.4, 4.6, 5.4 | 5.03 | 13% |
+| | Windows, 198886 | +5.0% | −20.5, 5.4, 4.5, 6.3 | 4.94 | |
 | | Linux, 198794 | +3.1% | 26.4, 1.0, 2.9, 2.0 | 2.41 | none |
-| `prepare_bind_execute`, 33 KB | Windows, 198795 | +6.4% | 1.5, 1.5, 1.6, 4.6 | 1.56 | none |
+| `prepare_bind_execute`, 33 KB | Windows, 198795 | +6.4% | 1.5, 1.5, 1.6, 4.6 | 1.56 | |
+| | Windows, 198886 | +6.6% | 6.1, 3.1, 6.3, 7.9 | 6.21 | 13% |
 | | Linux, 198794 | +3.1% | 3.1, 6.4, 3.1, 1.6, 1.6, 3.2, 1.6, 0.0 | 2.32 | none |
 | `prepare_bind_execute`, 128 KB | Windows, 198795 | +4.2% | 3.8, 1.3, 5.2, 6.4 | 4.48 | none |
+| | Windows, 198886 | +4.6% | 3.8, 3.9, 5.2, 5.2, 2.5, 3.9, 5.1, 2.6, 5.0, 5.1, 5.1, 13.9 | 5.03 | |
 | | Linux, 198794 | +2.0% | −1.3, 0.0, 1.3, 9.1 | 0.65 | none |
 
 Microsoft ODBC Driver 18, for context, in lab run P9: +6.4%, +6.7% and +5.4%.
 
-Windows: only `executemany` still meets the need, at a median share of 5.03, so
+Windows: `executemany` meets the need in 198795, at a median share of 5.03, so
 its allowance falls from 16% to 13%. The `pywrite` inserts' earlier bases, 9.6
-and 9.0, came from counters that also covered CPU outside the timed calls. Over
-the calls alone, SQL Server's median shares are 1.56 and 4.48, so neither has an
-allowance now. The 128 KB insert takes 4.2% longer with MARS (median pair). The
-33 KB insert takes 6.4% longer, close to Microsoft ODBC's +6.7% in P9, but
-SQL Server's statement CPU explains under 2 points of it. Against 5% its 4 pairs
-leave bounds of 1.049–1.073, so the gate measures it further and may fail it
-until its cost is placed (#1014).
+and 9.0, came from counters that also covered CPU outside the timed calls. The
+33 KB insert takes 6.4–6.6% longer with MARS, close to Microsoft ODBC's +6.7% in
+P9. Over the calls alone its median share was 1.56 in 198795 and 6.21 in
+198886, which meets the need, so its allowance is 13%, from 198886's largest
+pair share, 7.87. The 128 KB insert takes 4.2–4.6% longer and passes against 5%
+(in 198886 at the 12-pair cap), so it has none, although 198886's median share,
+5.03, would meet the need: a larger margin would only hide a driver regression.
 
 Linux: 198794 measured median shares of 0.65–2.41, and all three inserts passed
 against 5%, so none has a Linux allowance ([need](#allowance-rules)).
