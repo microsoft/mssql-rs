@@ -409,7 +409,7 @@ impl TdsClient {
             if let Some(state) = self.mars_state.as_mut() {
                 state.in_tm_request = true;
             }
-            let res = self
+            let (res, send_attempted) = self
                 .execute_transaction_request_raw(
                     transaction_params,
                     timeout,
@@ -417,10 +417,23 @@ impl TdsClient {
                     deadline.map(tokio::time::Instant::into_std),
                 )
                 .await;
-            in_flight.armed = false;
             if let Some(state) = self.mars_state.as_mut() {
                 state.in_tm_request = false;
             }
+            let confirmed_or_unsent = match &res {
+                Ok(()) | Err(crate::error::Error::SqlServerError { .. }) => true,
+                Err(_) if !send_attempted => true,
+                Err(error) => self.take_settled_drain_interruption(error),
+            };
+            if confirmed_or_unsent {
+                in_flight.armed = false;
+            } else {
+                self.transport.mark_known_dead();
+            }
+            // Drop `in_flight` while `_txn_write_guard` is still held so an
+            // unconfirmed transaction outcome retires the connection before any
+            // sibling can stamp or start a transaction.
+            drop(in_flight);
             // The response's final DONE can still be followed by the packet
             // that ends its message, and this session stays with its owner.
             // Read it while the transaction lock is held, so the next
@@ -451,7 +464,7 @@ impl TdsClient {
             return Ok(false);
         }
         let begin = matches!(transaction_params, TransactionManagementType::Begin(_));
-        let res = self
+        let (res, _) = self
             .execute_transaction_request_raw(
                 transaction_params,
                 timeout,
@@ -464,68 +477,80 @@ impl TdsClient {
         res.map(|()| true)
     }
 
+    /// Sends a TDS Transaction Manager request and consumes its response.
+    ///
+    /// Returns `(result, send_attempted)`: `send_attempted == false` proves no
+    /// packet of this request was committed to the transport (pre-send check,
+    /// timeout, cancellation, or serialization validation failed first).
     pub(super) async fn execute_transaction_request_raw(
         &mut self,
         transaction_params: TransactionManagementType,
         timeout: Option<u32>,
         cancel: Option<&CancelHandle>,
         operation_deadline: Option<Instant>,
-    ) -> TdsResult<()> {
-        self.begin_command();
-        let reconnect_elapsed = if matches!(transaction_params, TransactionManagementType::Begin(_))
-        {
-            self.check_connection(timeout, cancel, true, operation_deadline)
-                .await?
-        } else {
-            if self.is_connection_dead() {
-                return Err(crate::error::Error::ConnectionClosed(
-                    "Cannot complete a transaction on a closed connection".to_string(),
-                ));
-            }
-            Duration::ZERO
-        };
-        let resolved = Self::deduct_timeout(timeout, reconnect_elapsed).into_timeout()?;
-        self.remaining_request_timeout =
-            Self::bulk_copy_time_remaining(operation_deadline)?.or(resolved.duration());
-        self.cancel_handle = cancel.map(|handle| handle.child_handle());
-        let prior_conversion_loss = matches!(
-            transaction_params,
-            TransactionManagementType::Commit { .. } | TransactionManagementType::Rollback { .. }
-        )
-        .then_some(self.code_page_conversion_loss);
-
+    ) -> (TdsResult<()>, bool) {
+        let mut send_attempted = false;
         let result = async {
-            let send_started = self.request_timeout_start();
-            let transaction =
-                TransactionManagementRequest::new(transaction_params, &self.execution_context);
-            let mut packet_writer = transaction.create_packet_writer(
-                self.transport.as_writer(),
-                resolved.seconds(),
-                cancel,
-            );
-            packet_writer.set_operation_deadline(operation_deadline);
-            let sent = transaction.serialize(&mut packet_writer).await;
-            let message = packet_writer.suspend();
-            drop(transaction);
-            self.finish_send(sent, message).await?;
-            if let Some(deadline) = operation_deadline {
-                self.remaining_request_timeout = Some(
-                    deadline.saturating_duration_since(tokio::time::Instant::now().into_std()),
+            self.begin_command();
+            let reconnect_elapsed =
+                if matches!(transaction_params, TransactionManagementType::Begin(_)) {
+                    self.check_connection(timeout, cancel, true, operation_deadline)
+                        .await?
+                } else {
+                    if self.is_connection_dead() {
+                        return Err(crate::error::Error::ConnectionClosed(
+                            "Cannot complete a transaction on a closed connection".to_string(),
+                        ));
+                    }
+                    Duration::ZERO
+                };
+            let resolved = Self::deduct_timeout(timeout, reconnect_elapsed).into_timeout()?;
+            self.remaining_request_timeout =
+                Self::bulk_copy_time_remaining(operation_deadline)?.or(resolved.duration());
+            self.cancel_handle = cancel.map(|handle| handle.child_handle());
+            let prior_conversion_loss = matches!(
+                transaction_params,
+                TransactionManagementType::Commit { .. }
+                    | TransactionManagementType::Rollback { .. }
+            )
+            .then_some(self.code_page_conversion_loss);
+
+            let result = async {
+                let send_started = self.request_timeout_start();
+                let transaction =
+                    TransactionManagementRequest::new(transaction_params, &self.execution_context);
+                let mut packet_writer = transaction.create_packet_writer(
+                    self.transport.as_writer(),
+                    resolved.seconds(),
+                    cancel,
                 );
-            } else if let Some(start) = send_started {
-                self.update_remaining_timeout(start);
+                packet_writer.set_operation_deadline(operation_deadline);
+                let sent = transaction.serialize(&mut packet_writer).await;
+                let message = packet_writer.suspend();
+                send_attempted = message.send_attempted();
+                drop(transaction);
+                self.finish_send(sent, message).await?;
+                if let Some(deadline) = operation_deadline {
+                    self.remaining_request_timeout = Some(
+                        deadline.saturating_duration_since(tokio::time::Instant::now().into_std()),
+                    );
+                } else if let Some(start) = send_started {
+                    self.update_remaining_timeout(start);
+                }
+                self.consume_transaction_response().await
             }
-            self.consume_transaction_response().await
+            .await;
+            // Internal transaction completion must retain the bulk batch's verdict,
+            // including when sending or consuming the transaction response fails.
+            if let Some(had_loss) = prior_conversion_loss {
+                self.code_page_conversion_loss = had_loss;
+            }
+            self.remaining_request_timeout = None;
+            self.cancel_handle = None;
+            result
         }
         .await;
-        // Internal transaction completion must retain the bulk batch's verdict,
-        // including when sending or consuming the transaction response fails.
-        if let Some(had_loss) = prior_conversion_loss {
-            self.code_page_conversion_loss = had_loss;
-        }
-        self.remaining_request_timeout = None;
-        self.cancel_handle = None;
-        result
+        (result, send_attempted)
     }
 
     /// Retrieve the DTC (Distributed Transaction Coordinator) network address from the server.
@@ -578,7 +603,9 @@ impl TdsClient {
 
     #[instrument(skip(self), level = "info")]
     pub(crate) async fn consume_transaction_response(&mut self) -> TdsResult<()> {
+        self.interrupted_read_settled = false;
         let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
+        let mut done_more_count = 0u32;
         loop {
             let token = match self.next_response_token(&ParserContext::None(())).await {
                 Ok(token) => token,
@@ -610,8 +637,19 @@ impl TdsClient {
                             self.abort_mars_batch_env_if_dirty();
                             return Err(crate::error::Error::from_sql_errors(collected_errors));
                         }
+                        break;
                     }
-                    break;
+                    // MS-TDS 2.2.7.6: DONE_MORE means more tokens follow before
+                    // the response ends (e.g. chained commit+begin or multi-DONE
+                    // error). Keep reading through the final DONE.
+                    done_more_count += 1;
+                    if done_more_count > 10_000 {
+                        self.abort_mars_batch_env_if_dirty();
+                        return Err(crate::error::Error::ProtocolError(
+                            "Too many DONE tokens with DONE_MORE in transaction response"
+                                .to_string(),
+                        ));
+                    }
                 }
                 Tokens::Error(error_token) => {
                     info!(?error_token);

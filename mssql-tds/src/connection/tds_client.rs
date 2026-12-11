@@ -2429,7 +2429,7 @@ impl TdsClient {
         transaction_params: TransactionManagementType,
         options: ExecuteOptions<'_>,
         operation_deadline: Option<Instant>,
-    ) -> TdsResult<()> {
+    ) -> (TdsResult<()>, bool) {
         if let Some(state) = self.mars_state.as_mut() {
             state.in_tm_request = true;
         }

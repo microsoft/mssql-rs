@@ -171,7 +171,10 @@ impl TdsClient {
     ///
     /// A successful ATTENTION still returns the original timeout or cancellation,
     /// but DONE_ATTN proves the stream is synchronized and must not be retired.
-    pub(super) fn take_settled_drain_interruption(&mut self, error: &crate::error::Error) -> bool {
+    pub(in crate::connection) fn take_settled_drain_interruption(
+        &mut self,
+        error: &crate::error::Error,
+    ) -> bool {
         let settled = std::mem::take(&mut self.interrupted_read_settled);
         settled
             && matches!(

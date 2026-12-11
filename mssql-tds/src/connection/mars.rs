@@ -3203,19 +3203,32 @@ impl MarsConnection {
                     armed: true,
                 };
                 let begin = matches!(transaction_params, TransactionManagementType::Begin(_));
-                let res = Box::pin(client.execute_transaction_request_mars_direct(
-                    transaction_params,
-                    opts,
-                    deadline.map(tokio::time::Instant::into_std),
-                ))
-                .await;
-                in_flight.armed = false;
+                let (res, send_attempted) =
+                    Box::pin(client.execute_transaction_request_mars_direct(
+                        transaction_params,
+                        opts,
+                        deadline.map(tokio::time::Instant::into_std),
+                    ))
+                    .await;
+                let confirmed_or_unsent = match &res {
+                    Ok(()) | Err(Error::SqlServerError { .. }) => true,
+                    Err(_) if !send_attempted => true,
+                    Err(error) => client.take_settled_drain_interruption(error),
+                };
+                if confirmed_or_unsent {
+                    in_flight.armed = false;
+                }
                 // Judged under the lock, so no other transaction request ran since.
                 began_transaction = begin && !active && self.current_transaction_descriptor() != 0;
                 info_messages = client.take_info_messages();
                 let mut reset_guard = admitted.reset_guard;
                 settle_carrier_guard(&mut client, &mut reset_guard);
                 let mut token = Some(admitted.token);
+                // Drop `in_flight` before releasing `token` or `_txn_write` so
+                // an unconfirmed transaction outcome (e.g. a malformed complete
+                // EOM response) retires the connection atomically while
+                // admission and the transaction barrier are still held.
+                drop(in_flight);
                 // A server error is read to the end of its response; any other error
                 // can leave the session out of step with the server. The response's
                 // final DONE can still be followed by the packet that ends its
@@ -3266,11 +3279,15 @@ pub(crate) struct SharedTransactionOutcome {
     pub(crate) generation: Option<u64>,
 }
 
-/// Retires the connection when a transaction manager request is dropped after it
-/// may have reached the server but before its response was read: the server can
-/// have changed the connection-wide transaction without the client seeing it.
-/// Declared after the `txn_barrier` write guard, it drops first, so the
-/// connection is retired before the barrier is released.
+/// Retires the connection when a transaction manager request is dropped or
+/// fails with an unconfirmed outcome after it may have reached the server (e.g.
+/// a malformed complete-EOM response or unsettled timeout): the server can have
+/// changed the connection-wide transaction without the client seeing it.
+/// Disarmed only after a confirmed response (`Ok(())`, `SqlServerError`, or a
+/// `DONE_ATTN`-settled drain interruption) or a proven-unsent error.
+/// Declared after the `txn_barrier` write guard (and dropped before releasing
+/// admission tokens), so the connection is retired before the barrier or
+/// admission is released.
 pub(crate) struct TmRequestInFlight<'a> {
     pub(crate) mars: &'a MarsConnection,
     pub(crate) armed: bool,
@@ -3280,7 +3297,7 @@ impl Drop for TmRequestInFlight<'_> {
     fn drop(&mut self) {
         if self.armed {
             warn!(
-                "MARS transaction request dropped before its response was read; retiring physical connection"
+                "MARS transaction request ended without a confirmed outcome; retiring physical connection"
             );
             self.mars.mark_unrecoverable();
         }
@@ -11221,6 +11238,469 @@ mod tests {
             assert_eq!(client.active_mars_request_count(), 0);
             assert!(!mars.is_dead());
             assert!(!client.is_environment_known());
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+    }
+
+    /// A malformed complete-EOM Transaction Manager response (`BEGIN`, `COMMIT`,
+    /// `ROLLBACK`, `SAVE`) can fail before applying its transaction `ENVCHANGE`
+    /// while `smp_response_owed` is already `false`; `TmRequestInFlight` must
+    /// stay armed and retire the physical MARS connection on both the shared
+    /// path (`send_shared_transaction_request`) and a leased child session
+    /// (`send_transaction_request`), and `consume_transaction_response` must not
+    /// break early on `DONE(DONE_MORE)`. Proven-unsent pre-dispatch errors,
+    /// confirmed SQL `ERROR` responses (through final `DONE`), and
+    /// `DONE_ATTN`-settled timeouts keep the connection alive.
+    #[tokio::test]
+    async fn tm_request_guard_retires_on_malformed_complete_response_and_disarms_only_when_confirmed_or_unsent()
+     {
+        use crate::core::CancelHandle;
+        use crate::message::transaction_management::TransactionIsolationLevel;
+
+        #[derive(Clone, Copy, Debug)]
+        enum TmReply {
+            /// Normal Begin/Commit/Rollback/Save acknowledgement.
+            Ok,
+            /// Single EOM packet: unknown token 0x00 before BeginTransaction ENVCHANGE + DONE.
+            UnknownTokenBeforeEnvChange,
+            /// Single EOM packet: unexpected ORDER token (0xA9) before BeginTransaction ENVCHANGE + DONE.
+            UnexpectedOrderToken,
+            /// Single EOM packet: DONE with DONE_ERROR (0x0002) and no preceding ERROR token.
+            UnpairedDoneError,
+            /// Single EOM packet: DONE(DONE_MORE) followed by unknown token 0x00 + ENVCHANGE + DONE.
+            DoneMoreThenMalformed,
+            /// Complete non-fatal SQL ERROR (e.g. 3988 / 3902 / 3903) + DONE(FINAL).
+            SqlError(i32),
+            /// Complete non-fatal SQL ERROR 3981 + TransactionEnded ENVCHANGE + DONE(DONE_MORE) + DONE(FINAL).
+            SqlError3981DoneMoreThenFinal,
+            /// Hold for ATTENTION (tests settled DONE_ATTN keeping MARS alive).
+            HoldForAttention,
+        }
+
+        let make_tm_server = |initial_reply: TmReply| {
+            let reply = Arc::new(Mutex::new(initial_reply));
+            let tm_count = Arc::new(AtomicUsize::new(0));
+            let attn_arrived = Arc::new(tokio::sync::Notify::new());
+            let reply_cap = Arc::clone(&reply);
+            let tm_cap = Arc::clone(&tm_count);
+            let attn_cap = Arc::clone(&attn_arrived);
+            let (client, mars, peer) =
+                start_mars_duplex_raw(move |_sid, pkt_type, sql, payload| {
+                    if pkt_type == 0x0E {
+                        tm_cap.fetch_add(1, Ordering::SeqCst);
+                        let body = &payload[8..];
+                        let hdr_len = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+                        let tm_req =
+                            u16::from_le_bytes(body[hdr_len..hdr_len + 2].try_into().unwrap());
+                        let mode = *reply_cap.lock().unwrap();
+                        return match mode {
+                            TmReply::Ok => {
+                                let mut t = match tm_req {
+                                    5 => tds_envchange_txn(8, Some(0xCAFE), None),
+                                    7 => tds_envchange_txn(9, None, Some(0xCAFE)),
+                                    8 => tds_envchange_txn(10, None, Some(0xCAFE)),
+                                    _ => Vec::new(),
+                                };
+                                t.extend_from_slice(&tds_done_token(0x0000, 0));
+                                DuplexReply::Tokens(t)
+                            }
+                            TmReply::UnknownTokenBeforeEnvChange => {
+                                let mut t = vec![0x00];
+                                t.extend_from_slice(&tds_envchange_txn(8, Some(0xCAFE), None));
+                                t.extend_from_slice(&tds_done_token(0x0000, 0));
+                                DuplexReply::Tokens(t)
+                            }
+                            TmReply::UnexpectedOrderToken => {
+                                let mut t = vec![0xA9, 0x00, 0x00];
+                                t.extend_from_slice(&tds_envchange_txn(8, Some(0xCAFE), None));
+                                t.extend_from_slice(&tds_done_token(0x0000, 0));
+                                DuplexReply::Tokens(t)
+                            }
+                            TmReply::UnpairedDoneError => {
+                                DuplexReply::Tokens(tds_done_token(0x0002, 0).to_vec())
+                            }
+                            TmReply::DoneMoreThenMalformed => {
+                                let mut t = tds_done_token(0x0001, 0).to_vec(); // DONE_MORE
+                                t.push(0x00); // unknown token
+                                t.extend_from_slice(&tds_envchange_txn(8, Some(0xCAFE), None));
+                                t.extend_from_slice(&tds_done_token(0x0000, 0));
+                                DuplexReply::Tokens(t)
+                            }
+                            TmReply::SqlError(num) => {
+                                DuplexReply::Tokens(tds_error_done_tokens(num, "tm refused"))
+                            }
+                            TmReply::SqlError3981DoneMoreThenFinal => {
+                                let mut t = tds_envchange_txn(17, None, Some(0xCAFE));
+                                // ERROR + DONE(DONE_MORE | DONE_ERROR) + final DONE(DONE_ERROR)
+                                let err_and_done = tds_error_done_tokens(3981, "error 3981");
+                                // Replace the trailing DONE status (0x0002) with DONE_MORE | DONE_ERROR (0x0003).
+                                let split = err_and_done.len() - 13;
+                                t.extend_from_slice(&err_and_done[..split]);
+                                t.extend_from_slice(&tds_done_token(0x0003, 0));
+                                t.extend_from_slice(&tds_done_token(0x0002, 0));
+                                DuplexReply::Tokens(t)
+                            }
+                            TmReply::HoldForAttention => {
+                                DuplexReply::HoldForAttention(Arc::clone(&attn_cap))
+                            }
+                        };
+                    }
+                    match sql {
+                        "SELECT 1" => DuplexReply::Tokens(tds_int_row_tokens(1)),
+                        other => panic!("unexpected SQL {other:?} (pkt_type={pkt_type:#x})"),
+                    }
+                });
+            (client, mars, peer, reply, tm_count)
+        };
+
+        // 1. Malformed complete-EOM TM responses MUST retire the physical MARS
+        // connection on BOTH shared and leased paths, across all 4 malformed
+        // shapes and all 4 TM operations (BEGIN, COMMIT, ROLLBACK, SAVE).
+        #[derive(Clone, Copy, Debug)]
+        enum TmOp {
+            PrimaryBegin,
+            PrimaryBeginIfNone,
+            RequestBegin,
+            SharedCommit,
+            SharedRollback,
+            SharedSave,
+            LeaseBegin,
+            LeaseCommit,
+            LeaseRollback,
+            LeaseSave,
+        }
+
+        let cases = [
+            (TmOp::PrimaryBegin, TmReply::UnknownTokenBeforeEnvChange),
+            (TmOp::PrimaryBeginIfNone, TmReply::UnexpectedOrderToken),
+            (TmOp::RequestBegin, TmReply::UnpairedDoneError),
+            (TmOp::PrimaryBegin, TmReply::DoneMoreThenMalformed),
+            (TmOp::SharedCommit, TmReply::UnexpectedOrderToken),
+            (TmOp::SharedRollback, TmReply::UnknownTokenBeforeEnvChange),
+            (TmOp::SharedSave, TmReply::UnpairedDoneError),
+            (TmOp::LeaseBegin, TmReply::UnknownTokenBeforeEnvChange),
+            (TmOp::LeaseBegin, TmReply::UnexpectedOrderToken),
+            (TmOp::LeaseBegin, TmReply::UnpairedDoneError),
+            (TmOp::LeaseBegin, TmReply::DoneMoreThenMalformed),
+            (TmOp::LeaseCommit, TmReply::UnexpectedOrderToken),
+            (TmOp::LeaseRollback, TmReply::UnknownTokenBeforeEnvChange),
+            (TmOp::LeaseSave, TmReply::UnpairedDoneError),
+        ];
+
+        for (op, bad_reply) in cases {
+            let (mut client, mars, peer, reply, _tm_count) = make_tm_server(TmReply::Ok);
+            if matches!(
+                op,
+                TmOp::SharedCommit
+                    | TmOp::SharedRollback
+                    | TmOp::SharedSave
+                    | TmOp::LeaseCommit
+                    | TmOp::LeaseRollback
+                    | TmOp::LeaseSave
+            ) {
+                client
+                    .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+                    .await
+                    .unwrap();
+                assert!(client.has_active_transaction());
+            }
+
+            *reply.lock().unwrap() = bad_reply;
+            let mut lease_opt = if matches!(
+                op,
+                TmOp::LeaseBegin | TmOp::LeaseCommit | TmOp::LeaseRollback | TmOp::LeaseSave
+            ) {
+                let handle = client.mars_handle().unwrap();
+                Some(handle.acquire_session(false, None, None).await.unwrap())
+            } else {
+                None
+            };
+
+            let err = match op {
+                TmOp::PrimaryBegin => client
+                    .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+                    .await
+                    .unwrap_err(),
+                TmOp::PrimaryBeginIfNone => client
+                    .begin_transaction_if_none(TransactionIsolationLevel::ReadCommitted, None, ())
+                    .await
+                    .unwrap_err(),
+                TmOp::RequestBegin => {
+                    let mut req = client.create_request().unwrap();
+                    req.begin_transaction_with_options(
+                        TransactionIsolationLevel::ReadCommitted,
+                        None,
+                        (),
+                    )
+                    .await
+                    .unwrap_err()
+                }
+                TmOp::SharedCommit => client
+                    .commit_transaction_shared(None, ())
+                    .await
+                    .unwrap_err(),
+                TmOp::SharedRollback => client
+                    .rollback_transaction_shared(None, ())
+                    .await
+                    .unwrap_err(),
+                TmOp::SharedSave => client
+                    .save_transaction_shared("sp1".to_string())
+                    .await
+                    .unwrap_err(),
+                TmOp::LeaseBegin => lease_opt
+                    .as_mut()
+                    .unwrap()
+                    .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+                    .await
+                    .unwrap_err(),
+                TmOp::LeaseCommit => lease_opt
+                    .as_mut()
+                    .unwrap()
+                    .commit_transaction(None, None)
+                    .await
+                    .unwrap_err(),
+                TmOp::LeaseRollback => lease_opt
+                    .as_mut()
+                    .unwrap()
+                    .rollback_transaction(None, None)
+                    .await
+                    .unwrap_err(),
+                TmOp::LeaseSave => lease_opt
+                    .as_mut()
+                    .unwrap()
+                    .save_transaction("sp1".to_string())
+                    .await
+                    .unwrap_err(),
+            };
+            assert!(
+                matches!(err, Error::ProtocolError(_)),
+                "{op:?} + {bad_reply:?}: expected ProtocolError, got {err:?}"
+            );
+            assert!(
+                mars.is_dead(),
+                "{op:?} + {bad_reply:?}: malformed complete-EOM TM response must retire physical MARS connection"
+            );
+            assert!(
+                client.is_connection_dead(),
+                "{op:?} + {bad_reply:?}: primary client must observe dead connection"
+            );
+            if let Some(lease) = lease_opt.as_ref() {
+                assert!(
+                    lease.transport.connection_known_dead(),
+                    "{op:?} + {bad_reply:?}: leased transport must be marked known-dead"
+                );
+            }
+            assert!(
+                matches!(client.create_request(), Err(Error::ConnectionClosed(_))),
+                "{op:?} + {bad_reply:?}: sibling request creation must fail with ConnectionClosed"
+            );
+
+            drop(lease_opt);
+            peer.abort();
+        }
+
+        // 2. Proven-unsent pre-dispatch errors (pre-cancelled CancelHandle on BEGIN
+        // and invalid empty savepoint name on SAVE) MUST disarm and keep MARS alive,
+        // on BOTH shared and leased paths.
+        for leased in [false, true] {
+            let (mut client, mars, peer, _reply, tm_count) = make_tm_server(TmReply::Ok);
+            let mut lease_opt = if leased {
+                Some(
+                    client
+                        .mars_handle()
+                        .unwrap()
+                        .acquire_session(false, None, None)
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+
+            let pre_cancelled = CancelHandle::new();
+            pre_cancelled.cancel();
+            let opts = ExecuteOptions {
+                cancel: Some(&pre_cancelled),
+                ..Default::default()
+            };
+            let cancel_res = if let Some(lease) = lease_opt.as_mut() {
+                lease
+                    .begin_transaction_with_options(
+                        TransactionIsolationLevel::ReadCommitted,
+                        None,
+                        opts,
+                    )
+                    .await
+            } else {
+                client
+                    .begin_transaction_with_options(
+                        TransactionIsolationLevel::ReadCommitted,
+                        None,
+                        opts,
+                    )
+                    .await
+            };
+            assert!(
+                matches!(cancel_res, Err(Error::OperationCancelledError(_))),
+                "leased={leased}: {cancel_res:?}"
+            );
+            assert_eq!(
+                tm_count.load(Ordering::SeqCst),
+                0,
+                "must not send TM packet"
+            );
+            assert!(
+                !mars.is_dead() && !client.is_connection_dead(),
+                "leased={leased}: proven-unsent pre-cancelled BEGIN must keep MARS alive"
+            );
+
+            // Empty savepoint name fails inside serialize() before finalize() -> proven unsent.
+            let empty_save_res = if let Some(lease) = lease_opt.as_mut() {
+                lease.save_transaction(String::new()).await
+            } else {
+                client.save_transaction(String::new()).await
+            };
+            assert!(
+                empty_save_res.is_err(),
+                "leased={leased}: empty savepoint must fail"
+            );
+            assert_eq!(
+                tm_count.load(Ordering::SeqCst),
+                0,
+                "must not send TM packet"
+            );
+            assert!(
+                !mars.is_dead() && !client.is_connection_dead(),
+                "leased={leased}: proven-unsent empty SAVE must keep MARS alive"
+            );
+
+            // Connection and lease still work for normal commands and transactions.
+            if let Some(lease) = lease_opt.as_mut() {
+                lease.execute("SELECT 1".to_string(), ()).await.unwrap();
+                lease.close_query().await.unwrap();
+            } else {
+                client.execute("SELECT 1".to_string(), ()).await.unwrap();
+                client.close_query().await.unwrap();
+            }
+            drop(lease_opt);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 3. Confirmed SQL ERROR responses (including ERROR + DONE(MORE) + DONE(FINAL)
+        // for error 3981) MUST disarm and keep MARS alive on BOTH shared and leased paths.
+        for leased in [false, true] {
+            let (mut client, mars, peer, reply, _tm_count) = make_tm_server(TmReply::Ok);
+            let mut lease_opt = if leased {
+                Some(
+                    client
+                        .mars_handle()
+                        .unwrap()
+                        .acquire_session(false, None, None)
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+
+            // 3a. Refused BEGIN (error 3988).
+            *reply.lock().unwrap() = TmReply::SqlError(3988);
+            let err = if let Some(lease) = lease_opt.as_mut() {
+                lease
+                    .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+                    .await
+                    .unwrap_err()
+            } else {
+                client
+                    .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+                    .await
+                    .unwrap_err()
+            };
+            assert!(matches!(err, Error::SqlServerError { .. }), "{err:?}");
+            assert!(!mars.is_dead() && !client.is_connection_dead());
+            assert!(!client.has_active_transaction());
+
+            // 3b. Open txn then hit COMMIT error 3981 with DONE(MORE) + final DONE:
+            // must NOT break early on DONE(MORE), must return SqlServerError,
+            // clear active transaction via TransactionEnded, and keep MARS alive.
+            *reply.lock().unwrap() = TmReply::Ok;
+            client
+                .begin_transaction_shared(TransactionIsolationLevel::ReadCommitted, None, ())
+                .await
+                .unwrap();
+            assert!(client.has_active_transaction());
+
+            *reply.lock().unwrap() = TmReply::SqlError3981DoneMoreThenFinal;
+            let err = if let Some(lease) = lease_opt.as_mut() {
+                lease.commit_transaction(None, None).await.unwrap_err()
+            } else {
+                client.commit_transaction(None, None).await.unwrap_err()
+            };
+            assert!(
+                matches!(err, Error::SqlServerError { .. }),
+                "leased={leased}: DONE(MORE)+DONE(FINAL) SQL error must surface SqlServerError, got {err:?}"
+            );
+            assert!(!mars.is_dead() && !client.is_connection_dead());
+            assert!(!client.has_active_transaction());
+
+            // Subsequent query succeeds on the live connection.
+            let mut req = client.create_request().unwrap();
+            assert_eq!(
+                req.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            req.close_query().await.unwrap();
+            drop(req);
+            drop(lease_opt);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 4. Settled ATTENTION timeout (DONE_ATTN acknowledged cleanly) disarms
+        // and keeps MARS alive on BOTH shared and leased paths (matching
+        // mock_mars_begin_failing_after_it_began_a_transaction_reports_it).
+        for leased in [false, true] {
+            let (mut client, mars, peer, _reply, _tm_count) =
+                make_tm_server(TmReply::HoldForAttention);
+            let opts = ExecuteOptions {
+                timeout: Some(1),
+                ..Default::default()
+            };
+            let res = if leased {
+                let mut lease = client
+                    .mars_handle()
+                    .unwrap()
+                    .acquire_session(false, None, None)
+                    .await
+                    .unwrap();
+                let r = lease
+                    .begin_transaction_with_options(
+                        TransactionIsolationLevel::ReadCommitted,
+                        None,
+                        opts,
+                    )
+                    .await;
+                lease.release();
+                r
+            } else {
+                client
+                    .begin_transaction_with_options(
+                        TransactionIsolationLevel::ReadCommitted,
+                        None,
+                        opts,
+                    )
+                    .await
+            };
+            assert!(
+                matches!(res, Err(Error::TimeoutError(_))),
+                "leased={leased}: {res:?}"
+            );
+            assert!(
+                !mars.is_dead() && !client.is_connection_dead(),
+                "leased={leased}: DONE_ATTN-settled TM timeout must keep MARS alive"
+            );
             client.close_connection().await.unwrap();
             peer.abort();
         }
