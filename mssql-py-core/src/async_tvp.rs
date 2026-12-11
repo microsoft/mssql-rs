@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
@@ -13,12 +12,12 @@ use pyo3::types::{PyDict, PyIterator};
 use pyo3::{PyTraverseError, PyVisit};
 use pyo3_async_runtimes::TaskLocals;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use crate::async_parameters::{
     parse_input_sizes, parse_tvp_type_name, tvp_cell_sql_type, tvp_column_definition,
     validate_tvp_cell_length, validate_tvp_cell_temporal_scale,
 };
-use crate::async_query_recovery::QueryControl;
 use crate::json::JsonSnapshot;
 use crate::types::ParameterHint;
 
@@ -93,7 +92,7 @@ pub(crate) struct StreamingTvp {
 
 pub(crate) struct StreamingExecution {
     pub(crate) streams: Vec<(String, RowStream)>,
-    pub(crate) control: Arc<QueryControl>,
+    pub(crate) cancelled: CancellationToken,
 }
 
 pub(crate) fn prepare_streams(
@@ -213,7 +212,7 @@ impl RowProducer {
 struct RowRequest {
     producer: Py<RowProducer>,
     sender: Option<oneshot::Sender<PyResult<Option<Vec<SqlType>>>>>,
-    control: Arc<QueryControl>,
+    cancelled: CancellationToken,
 }
 
 #[pymethods]
@@ -223,7 +222,7 @@ impl RowRequest {
             return;
         };
         // A queued callback must not advance user code after cancellation.
-        if sender.is_closed() || self.control.is_cancelled() {
+        if sender.is_closed() || self.cancelled.is_cancelled() {
             return;
         }
         let result = self.producer.borrow_mut(py).next(py);
@@ -283,7 +282,7 @@ impl RowStream {
                 RowRequest {
                     producer: self.producer.clone_ref(py),
                     sender: Some(sender),
-                    control: execution.control.clone(),
+                    cancelled: execution.cancelled.clone(),
                 },
             )?;
             self.event_loop.bind(py).call_method(
@@ -295,10 +294,12 @@ impl RowStream {
         })?;
         tokio::select! {
             biased;
-            () = execution.control.cancelled() => Err(RowStreamError::Cancelled),
-            result = receiver => result
-                .map_err(|_| PyRuntimeError::new_err("TVP row dispatcher ended without a result"))?
-                .map_err(RowStreamError::Python),
+            () = execution.cancelled.cancelled() => Err(RowStreamError::Cancelled),
+            result = receiver => match result {
+                Ok(row) => row.map_err(RowStreamError::Python),
+                Err(_) if execution.cancelled.is_cancelled() => Err(RowStreamError::Cancelled),
+                Err(_) => Err(PyRuntimeError::new_err("TVP row dispatcher ended without a result").into()),
+            },
         }
     }
 }
@@ -324,11 +325,13 @@ impl Drop for RowStream {
 #[cfg(test)]
 mod tests {
     use std::ffi::CString;
+    use std::sync::Arc;
 
     use pyo3::types::{PyModule, PyTuple};
 
     use super::*;
     use crate::async_parameters::{ParameterBindingPlan, bind_parameters};
+    use crate::async_query_recovery::QueryControl;
     use crate::async_session::AsyncConnectionState;
 
     fn producer_error(error: RowStreamError) -> PyErr {
@@ -537,7 +540,7 @@ assert reference() is None
     ) -> PyResult<Bound<'py, PyAny>> {
         let execution = StreamingExecution {
             streams: Vec::new(),
-            control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
+            cancelled: CancellationToken::new(),
         };
         let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
         let stream = RowStream::new(source, &locals)?;
@@ -624,22 +627,31 @@ asyncio.run(run())
             RowRequest {
                 producer: producer.clone_ref(py),
                 sender: Some(sender),
-                control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
+                cancelled: CancellationToken::new(),
             }
             .__call__(py);
             assert!(!source.get().started.load(Ordering::Acquire));
 
-            let (sender, receiver) = oneshot::channel();
-            let control = QueryControl::new(Arc::new(AsyncConnectionState::new()), "test");
-            let mut request = RowRequest {
-                producer,
-                sender: Some(sender),
-                control: control.clone(),
-            };
-            control.cancel();
-            request.__call__(py);
-            assert!(!source.get().started.load(Ordering::Acquire));
-            drop(receiver);
+            for close in [false, true] {
+                let session = Arc::new(AsyncConnectionState::new());
+                let claim = session.claim_execute(1).unwrap();
+                let (sender, receiver) = oneshot::channel();
+                let mut request = RowRequest {
+                    producer: producer.clone_ref(py),
+                    sender: Some(sender),
+                    cancelled: claim.cancel_handle.child_token(),
+                };
+                if close {
+                    session.begin_close();
+                } else {
+                    let control = QueryControl::new(session, "test");
+                    control.register_execute(claim.operation_id);
+                    control.cancel();
+                }
+                request.__call__(py);
+                assert!(!source.get().started.load(Ordering::Acquire));
+                drop(receiver);
+            }
         });
     }
 
@@ -652,14 +664,14 @@ asyncio.run(run())
     ) -> PyResult<Bound<'py, PyAny>> {
         let execution = StreamingExecution {
             streams: Vec::new(),
-            control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
+            cancelled: CancellationToken::new(),
         };
         let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
         let stream = RowStream::new(source, &locals)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             stream.next(&execution).await.map_err(producer_error)?;
             if cancel {
-                execution.control.cancel();
+                execution.cancelled.cancel();
                 assert!(matches!(
                     stream.next(&execution).await,
                     Err(RowStreamError::Cancelled)
@@ -740,6 +752,52 @@ asyncio.run(run())
     }
 
     #[tokio::test]
+    async fn connection_close_wakes_pending_row_without_running_callback() {
+        let session = AsyncConnectionState::new();
+        let claim = session.claim_execute(1).unwrap();
+        let execution = StreamingExecution {
+            streams: Vec::new(),
+            cancelled: claim.cancel_handle.child_token(),
+        };
+        let (event_loop, stream) = Python::attach(|py| {
+            let event_loop = py
+                .import("asyncio")
+                .unwrap()
+                .call_method0("new_event_loop")
+                .unwrap();
+            let source = py
+                .get_type::<PyStreamingTableValuedParameter>()
+                .call1(("dbo.T", [4], py.None()))
+                .unwrap()
+                .extract()
+                .unwrap();
+            let locals = TaskLocals::new(event_loop.clone());
+            (
+                event_loop.unbind(),
+                RowStream::new(source, &locals).unwrap(),
+            )
+        });
+        {
+            let next = stream.next(&execution);
+            tokio::pin!(next);
+            tokio::select! {
+                biased;
+                _ = &mut next => panic!("row completed before the event loop ran"),
+                () = std::future::ready(()) => {}
+            }
+            session.begin_close();
+            assert!(matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), next)
+                    .await
+                    .unwrap(),
+                Err(RowStreamError::Cancelled)
+            ));
+        }
+        drop(stream);
+        Python::attach(|py| event_loop.bind(py).call_method0("close").unwrap().unbind());
+    }
+
+    #[tokio::test]
     async fn closed_loop_rejects_dispatch_without_consuming_or_panicking_on_drop() {
         let (stream, execution, source) = Python::attach(|py| {
             let event_loop = py
@@ -750,7 +808,7 @@ asyncio.run(run())
             event_loop.call_method0("close").unwrap();
             let execution = StreamingExecution {
                 streams: Vec::new(),
-                control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
+                cancelled: CancellationToken::new(),
             };
             let locals = TaskLocals::new(event_loop);
             let columns = PyTuple::new(py, [244]).unwrap();
@@ -790,7 +848,7 @@ asyncio.run(run())
                     })
                     .collect(),
             )?,
-            control: QueryControl::new(Arc::new(AsyncConnectionState::new()), "test"),
+            cancelled: CancellationToken::new(),
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let result = if pull_first {

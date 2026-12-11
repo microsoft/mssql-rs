@@ -139,10 +139,6 @@ impl QueryControl {
         self.cancelled.cancelled().await;
     }
 
-    pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancelled.is_cancelled()
-    }
-
     fn cancel_target(&self, target: Target) {
         match target {
             Target::Execute(operation_id) => {

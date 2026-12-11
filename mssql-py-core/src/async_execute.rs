@@ -942,7 +942,7 @@ pub(crate) fn execute<'py>(
     let worker_control = query_control.clone();
     request.streaming = (!streams.is_empty()).then(|| StreamingExecution {
         streams,
-        control: worker_control.clone(),
+        cancelled: claim.cancel_handle.child_token(),
     });
 
     let future = async move {
@@ -2050,7 +2050,7 @@ asyncio.run(run())",
             super::bind_parameters("SELECT ?, ?".into(), &parameters, None, &mut streams)?;
         let streaming = super::StreamingExecution {
             streams: super::prepare_streams(py, streams)?,
-            control,
+            cancelled: claim.cancel_handle.child_token(),
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut tokens = Vec::new();
